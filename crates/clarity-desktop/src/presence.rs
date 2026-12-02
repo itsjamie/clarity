@@ -8,10 +8,12 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
-use clarity_client::presence::{PresenceConfig, PresenceEvent, PresenceSession, PresenceState};
+use clarity_client::presence::{
+    HostingAnnouncement, PresenceConfig, PresenceEvent, PresenceSession,
+};
 use clarity_identity::Store;
 
-use crate::state::PresenceView;
+use crate::state::{PresenceLinkState, PresenceView};
 
 pub struct PresenceLink {
     session: PresenceSession,
@@ -19,6 +21,10 @@ pub struct PresenceLink {
     /// The codes currently subscribed, so [`sync`](Self::sync) only resubscribes
     /// when the contact set actually changes.
     subscribed: Vec<String>,
+    /// The room id this link last announced. The server keeps an announced
+    /// room's viewer count and sharing state current on its own, so one
+    /// announcement per room is enough; a new link starts with none.
+    announced: Option<String>,
 }
 
 impl PresenceLink {
@@ -61,16 +67,23 @@ impl PresenceLink {
             session,
             incoming,
             subscribed: Vec::new(),
+            announced: None,
         };
         link.sync(contact_codes(store));
         Some(link)
     }
 
-    /// Announces the room being hosted now (or `None` when sharing stops), so
+    /// The room id last announced, if any.
+    pub fn announced(&self) -> Option<&str> {
+        self.announced.as_deref()
+    }
+
+    /// Announces the room being hosted now (or `None` when it ends), so
     /// mutually-added friends see it in their "Live now". The announcement
     /// carries the presenter secret so the server can verify this app hosts
     /// the room it claims.
-    pub fn announce(&self, hosting: Option<clarity_client::presence::HostingAnnouncement>) {
+    pub fn announce(&mut self, hosting: Option<HostingAnnouncement>) {
+        self.announced = hosting.as_ref().map(|hosting| hosting.room.room_id.clone());
         self.session.announce(hosting);
     }
 
@@ -78,9 +91,7 @@ impl PresenceLink {
     pub fn pump(&mut self, view: &mut PresenceView) {
         while let Ok(event) = self.incoming.try_recv() {
             match event {
-                PresenceEvent::State(state) => {
-                    view.connected = matches!(state, PresenceState::Connected);
-                }
+                PresenceEvent::State(state) => view.link = PresenceLinkState::Running(state),
                 PresenceEvent::Ready { code } => view.self_code = Some(code),
                 PresenceEvent::Snapshot(friends) => {
                     view.friends = friends

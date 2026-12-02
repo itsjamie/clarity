@@ -8,6 +8,7 @@ use clarity_protocol::{ClientMessage, ErrorCode, PROTOCOL_VERSION, ServerMessage
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -31,7 +32,22 @@ pub struct SessionIdentity {
 }
 
 /// Mirrors the web client's signaling states so both clients describe
-/// connection health in the same vocabulary.
+/// connection health in the same vocabulary. Each state is reported once, on
+/// entry:
+///
+/// ```text
+/// Connecting      the first dial
+/// Authenticating  a socket is open and its authentication (resume or fresh) is in flight
+/// Connected       authenticated; sends go straight out
+/// Reconnecting    the link dropped; waiting out the backoff and redialing
+/// Closed          terminal: the session was ended on purpose
+/// Failed          terminal: the configuration is unusable, or the server
+///                 rejected the session's own credentials
+/// ```
+///
+/// A redial that fails keeps the link `Reconnecting` and is not reported
+/// again. Every new socket's authentication is: a resume the server rejects
+/// is followed directly by a second `Authenticating` for the fresh attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalingState {
     Connecting,
@@ -75,13 +91,15 @@ enum Command {
 /// A resume rejected by the server (grace window passed, or the peer already
 /// pruned) falls back to the original authentication instead of failing, so a
 /// session survives arbitrarily long outages as long as its credentials still
-/// admit it.
+/// admit it. A rejection of those original credentials is final, as in the
+/// web client: retrying would only meet the same refusal.
 ///
 /// Messages carrying user intent (approvals, kicks, room close, sharing
 /// state, display name) sent while the connection is down are queued and
 /// replayed once authentication completes. Reactive signaling traffic
 /// (offers, answers, candidates) is dropped instead — the triggering server
-/// message will not arrive again until after the session resumes.
+/// message will not arrive again until after the session resumes. Neither
+/// kind cuts a reconnect backoff short.
 pub struct SignalingClient {
     commands: mpsc::UnboundedSender<Command>,
 }
@@ -170,6 +188,52 @@ pub(crate) fn ensure_crypto_provider() {
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Reconnect pacing shared by the signaling and presence loops: the web
+/// client's curve ([`reconnect_delay`]), one step further for each failed
+/// attempt and back to the start once a handshake completes.
+#[derive(Debug, Default)]
+pub(crate) struct Backoff {
+    attempt: u32,
+}
+
+impl Backoff {
+    /// When the next attempt may start: one step further up the curve,
+    /// measured from `now`.
+    pub(crate) fn next(&mut self, now: Instant, jitter: f64) -> Instant {
+        let delay = reconnect_delay(self.attempt, jitter);
+        self.attempt = self.attempt.saturating_add(1);
+        now + delay
+    }
+
+    /// A handshake completed: the next outage starts again from the
+    /// shortest delay.
+    pub(crate) fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+/// Waits until `until` while still serving commands; a command never ends
+/// the wait early. `serve` returns `false` to stop, as does a closed command
+/// channel. Returns whether the wait ran to its deadline.
+pub(crate) async fn wait_out<C>(
+    until: Instant,
+    commands: &mut mpsc::UnboundedReceiver<C>,
+    mut serve: impl FnMut(C) -> bool,
+) -> bool {
+    let deadline = tokio::time::sleep_until(until);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            () = &mut deadline => return true,
+            command = commands.recv() => {
+                if !command.is_some_and(&mut serve) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 enum Outcome {
     Stopped {
         send_leave: bool,
@@ -178,6 +242,8 @@ enum Outcome {
     /// The server rejected this connection's `session:resume` (expired grace
     /// window or a pruned peer); reconnect immediately with fresh credentials.
     ResumeRejected,
+    /// The server rejected the original credentials. Terminal.
+    Rejected,
 }
 
 /// Whether a message carries user intent that must survive an outage, as
@@ -195,6 +261,200 @@ fn is_user_intent(message: &ClientMessage) -> bool {
     )
 }
 
+/// Where the signaling link stands. Each transition reports the
+/// [`SignalingState`] in the right-hand column as it enters a state:
+///
+/// ```text
+/// Connecting       --socket open-->           Authenticating { resuming }  Authenticating
+/// Connecting       --dial failed-->           Backoff { until }            Reconnecting
+/// Backoff          --until passed, socket open--> Authenticating { resuming } Authenticating
+/// Backoff          --until passed, dial failed--> Backoff { later until }  (not reported again)
+/// Authenticating   --auth:succeeded-->        Connected                    Connected
+/// Authenticating { resuming: true }  --auth:failed | session_expired--> redial at once
+///                                       with the original credentials (resume token dropped)
+/// Authenticating { resuming: false } --auth:failed-->  Failed              Failed (terminal)
+/// Authenticating | Connected --socket lost--> Backoff { until }            Reconnecting
+/// any              --disconnect-->            Closed                       Closed (terminal)
+/// ```
+///
+/// Sends never move the link, so none cuts a backoff short. Before a socket
+/// is open, user intent is queued and reactive traffic dropped. While
+/// authenticating, intent is queued and reactive traffic is held for this
+/// socket, since the server reads anything sent mid-authentication as the
+/// authentication reply. Once connected, everything is written at once.
+/// `auth:succeeded` resets the backoff and replays the queue, intent first,
+/// then the held traffic; held traffic dies with its socket.
+#[derive(Debug)]
+enum Link {
+    Connecting,
+    Backoff {
+        until: Instant,
+    },
+    Authenticating {
+        resuming: bool,
+        held: Vec<ClientMessage>,
+    },
+    Connected,
+    Closed,
+    Failed,
+}
+
+/// What a server message did to an authentication in flight.
+#[derive(Debug, PartialEq)]
+enum AuthStep {
+    /// Nothing: ordinary traffic, or no authentication in flight.
+    Unchanged,
+    /// Authenticated. `flush` is queued intent, then held traffic, to be
+    /// written now in that order.
+    Succeeded { flush: Vec<ClientMessage> },
+    /// The resume was refused: redial at once with the original credentials.
+    ResumeRejected,
+    /// The original credentials were refused. Terminal.
+    Rejected,
+}
+
+/// The signaling link's state machine, free of I/O: [`run`] dials, reads
+/// and writes, and feeds what happened back in. See [`Link`].
+#[derive(Debug)]
+struct Machine {
+    link: Link,
+    backoff: Backoff,
+    resume_token: Option<String>,
+    /// User intent awaiting an authenticated connection, oldest first.
+    pending: VecDeque<ClientMessage>,
+}
+
+impl Machine {
+    fn new() -> Self {
+        Self {
+            link: Link::Connecting,
+            backoff: Backoff::default(),
+            resume_token: None,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn state(&self) -> SignalingState {
+        match self.link {
+            Link::Connecting => SignalingState::Connecting,
+            Link::Backoff { .. } => SignalingState::Reconnecting,
+            Link::Authenticating { .. } => SignalingState::Authenticating,
+            Link::Connected => SignalingState::Connected,
+            Link::Closed => SignalingState::Closed,
+            Link::Failed => SignalingState::Failed,
+        }
+    }
+
+    /// The instant the next dial must wait for, while backing off.
+    fn backoff_until(&self) -> Option<Instant> {
+        match self.link {
+            Link::Backoff { until } => Some(until),
+            _ => None,
+        }
+    }
+
+    /// A socket opened: returns the authentication to send on it, a resume
+    /// while a token is held. Always a newly entered state.
+    fn opened(&mut self, config: &SignalingConfig) -> ClientMessage {
+        let authentication = match &self.resume_token {
+            Some(token) => ClientMessage::SessionResume {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: new_request_id(),
+                room_id: config.room_id.clone(),
+                resume_token: token.clone(),
+                needs_offer: None,
+            },
+            None => config.authentication.clone(),
+        };
+        self.enter(Link::Authenticating {
+            resuming: self.resume_token.is_some(),
+            held: Vec::new(),
+        });
+        authentication
+    }
+
+    /// The dial failed or the socket dropped: back off before the next dial.
+    /// Returns whether this entered the backoff, and so is news; a failed
+    /// redial only pushes the deadline out.
+    fn lost(&mut self, now: Instant, jitter: f64) -> bool {
+        let entered = !matches!(self.link, Link::Backoff { .. });
+        let until = self.backoff.next(now, jitter);
+        self.enter(Link::Backoff { until });
+        entered
+    }
+
+    fn close(&mut self) {
+        self.enter(Link::Closed);
+    }
+
+    /// Routes one outgoing message. `Some` is to be written now; anything
+    /// else was queued, held, or dropped.
+    fn send(&mut self, message: ClientMessage) -> Option<ClientMessage> {
+        match &mut self.link {
+            Link::Connected => Some(message),
+            Link::Authenticating { held, .. } if !is_user_intent(&message) => {
+                held.push(message);
+                None
+            }
+            Link::Connecting | Link::Backoff { .. } | Link::Authenticating { .. } => {
+                if is_user_intent(&message) {
+                    self.pending.push_back(message);
+                }
+                None
+            }
+            Link::Closed | Link::Failed => None,
+        }
+    }
+
+    /// Takes back messages that could not be written: intent returns to the
+    /// head of the queue in its original order, reactive traffic is dropped.
+    fn unsent(&mut self, messages: impl IntoIterator<Item = ClientMessage>) {
+        let intent: Vec<ClientMessage> = messages.into_iter().filter(is_user_intent).collect();
+        for message in intent.into_iter().rev() {
+            self.pending.push_front(message);
+        }
+    }
+
+    /// Reacts to a server message; only an authentication in flight cares.
+    fn on_server(&mut self, message: &ServerMessage) -> AuthStep {
+        let Link::Authenticating { resuming, held } = &mut self.link else {
+            return AuthStep::Unchanged;
+        };
+        let resuming = *resuming;
+        match message {
+            ServerMessage::AuthSucceeded { resume_token, .. } => {
+                let held = std::mem::take(held);
+                self.resume_token = Some(resume_token.clone());
+                self.backoff.reset();
+                self.enter(Link::Connected);
+                let mut flush: Vec<ClientMessage> = self.pending.drain(..).collect();
+                flush.extend(held);
+                AuthStep::Succeeded { flush }
+            }
+            ServerMessage::AuthFailed { .. }
+            | ServerMessage::Error {
+                code: ErrorCode::SessionExpired,
+                ..
+            } if resuming => {
+                self.resume_token = None;
+                AuthStep::ResumeRejected
+            }
+            ServerMessage::AuthFailed { .. } => {
+                self.resume_token = None;
+                self.enter(Link::Failed);
+                AuthStep::Rejected
+            }
+            _ => AuthStep::Unchanged,
+        }
+    }
+
+    fn enter(&mut self, next: Link) {
+        let from = self.state();
+        self.link = next;
+        tracing::debug!(?from, to = ?self.state(), "signaling link");
+    }
+}
+
 async fn run(
     config: SignalingConfig,
     mut commands: mpsc::UnboundedReceiver<Command>,
@@ -204,36 +464,34 @@ async fn run(
         emit_state(&events, SignalingState::Failed);
         return;
     };
-    let mut attempt: u32 = 0;
-    let mut resume_token: Option<String> = None;
-    let mut pending: VecDeque<ClientMessage> = VecDeque::new();
-    emit_state(&events, SignalingState::Connecting);
+    let mut machine = Machine::new();
+    emit_state(&events, machine.state());
     loop {
-        if let Ok((mut socket, _)) = tokio_tungstenite::connect_async(request.clone()).await {
-            emit_state(&events, SignalingState::Authenticating);
-            let resuming = resume_token.is_some();
-            let authentication = match &resume_token {
-                Some(token) => ClientMessage::SessionResume {
-                    protocol_version: PROTOCOL_VERSION,
-                    request_id: new_request_id(),
-                    room_id: config.room_id.clone(),
-                    resume_token: token.clone(),
-                },
-                None => config.authentication.clone(),
-            };
-            if send_message(&mut socket, &authentication).await.is_ok() {
-                match drive(
-                    &mut socket,
-                    &mut commands,
-                    &events,
-                    &config,
-                    resuming,
-                    &mut resume_token,
-                    &mut attempt,
-                    &mut pending,
-                )
-                .await
-                {
+        if let Some(until) = machine.backoff_until() {
+            let waited = wait_out(until, &mut commands, |command| match command {
+                Command::Send(message) => {
+                    machine.send(*message);
+                    true
+                }
+                Command::Disconnect { .. } => false,
+            })
+            .await;
+            if !waited {
+                machine.close();
+                emit_state(&events, machine.state());
+                return;
+            }
+        }
+        let outcome = match tokio_tungstenite::connect_async(request.clone()).await {
+            Ok((mut socket, _)) => {
+                let authentication = machine.opened(&config);
+                emit_state(&events, machine.state());
+                let outcome = if send_message(&mut socket, &authentication).await.is_ok() {
+                    drive(&mut socket, &mut commands, &events, &config, &mut machine).await
+                } else {
+                    Outcome::ConnectionLost
+                };
+                match outcome {
                     Outcome::Stopped { send_leave } => {
                         if send_leave {
                             let leave = ClientMessage::PeerLeave {
@@ -243,73 +501,53 @@ async fn run(
                             let _ = send_message(&mut socket, &leave).await;
                         }
                         let _ = socket.close(None).await;
-                        emit_state(&events, SignalingState::Closed);
-                        return;
                     }
-                    Outcome::ConnectionLost => {}
-                    Outcome::ResumeRejected => {
-                        tracing::info!(
-                            "the resumable session expired; authenticating from scratch"
-                        );
-                        resume_token = None;
-                        continue;
+                    Outcome::Rejected => {
+                        let _ = socket.close(None).await;
                     }
+                    Outcome::ConnectionLost | Outcome::ResumeRejected => {}
                 }
+                outcome
             }
-        }
-        emit_state(&events, SignalingState::Reconnecting);
-        let delay = reconnect_delay(attempt, rand::random::<f64>());
-        attempt = attempt.saturating_add(1);
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            command = commands.recv() => match command {
-                None | Some(Command::Disconnect { .. }) => {
-                    emit_state(&events, SignalingState::Closed);
-                    return;
-                }
-                Some(Command::Send(message)) => {
-                    if is_user_intent(&message) {
-                        pending.push_back(*message);
-                    }
+            Err(_) => Outcome::ConnectionLost,
+        };
+        match outcome {
+            Outcome::Stopped { .. } => {
+                machine.close();
+                emit_state(&events, machine.state());
+                return;
+            }
+            // `drive` reported Failed ahead of the auth:failed itself.
+            Outcome::Rejected => return,
+            Outcome::ResumeRejected => {
+                tracing::info!("the resumable session expired; authenticating from scratch");
+            }
+            Outcome::ConnectionLost => {
+                if machine.lost(Instant::now(), rand::random::<f64>()) {
+                    emit_state(&events, machine.state());
                 }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive(
     socket: &mut Socket,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     events: &mpsc::UnboundedSender<SignalingEvent>,
     config: &SignalingConfig,
-    resuming: bool,
-    resume_token: &mut Option<String>,
-    attempt: &mut u32,
-    pending: &mut VecDeque<ClientMessage>,
+    machine: &mut Machine,
 ) -> Outcome {
-    let mut authenticated = false;
-    // Reactive traffic produced before this connection finishes
-    // authenticating. The server treats anything sent mid-authentication as
-    // the authentication reply, so everything is held back until
-    // `auth:succeeded`; these are dropped if the connection is lost first.
-    let mut held: Vec<ClientMessage> = Vec::new();
     loop {
         tokio::select! {
             command = commands.recv() => match command {
                 None => return Outcome::Stopped { send_leave: false },
                 Some(Command::Disconnect { send_leave }) => return Outcome::Stopped { send_leave },
                 Some(Command::Send(message)) => {
-                    if !authenticated {
-                        if is_user_intent(&message) {
-                            pending.push_back(*message);
-                        } else {
-                            held.push(*message);
-                        }
-                    } else if send_message(socket, &message).await.is_err() {
-                        if is_user_intent(&message) {
-                            pending.push_front(*message);
-                        }
+                    if let Some(message) = machine.send(*message)
+                        && send_message(socket, &message).await.is_err()
+                    {
+                        machine.unsent([message]);
                         return Outcome::ConnectionLost;
                     }
                 }
@@ -362,38 +600,30 @@ async fn drive(
                         }
                         continue;
                     }
-                    ServerMessage::AuthSucceeded { resume_token: token, .. } => {
-                        *resume_token = Some(token.clone());
-                        *attempt = 0;
-                        authenticated = true;
-                        emit_state(events, SignalingState::Connected);
-                        // Replay intent queued during the outage, then the
-                        // reactive traffic held during authentication.
-                        while let Some(queued) = pending.pop_front() {
-                            if send_message(socket, &queued).await.is_err() {
-                                pending.push_front(queued);
-                                return Outcome::ConnectionLost;
-                            }
-                        }
-                        for message in held.drain(..) {
-                            if send_message(socket, &message).await.is_err() {
-                                return Outcome::ConnectionLost;
-                            }
-                        }
-                    }
-                    ServerMessage::AuthFailed { .. } => {
-                        if resuming && !authenticated {
-                            return Outcome::ResumeRejected;
-                        }
-                        *resume_token = None;
-                        emit_state(events, SignalingState::Failed);
-                    }
-                    ServerMessage::Error { code: ErrorCode::SessionExpired, .. }
-                        if resuming && !authenticated =>
-                    {
-                        return Outcome::ResumeRejected;
-                    }
                     _ => {}
+                }
+                match machine.on_server(&message) {
+                    AuthStep::Unchanged => {}
+                    AuthStep::Succeeded { flush } => {
+                        emit_state(events, machine.state());
+                        let mut sent = 0;
+                        for queued in &flush {
+                            if send_message(socket, queued).await.is_err() {
+                                break;
+                            }
+                            sent += 1;
+                        }
+                        if sent < flush.len() {
+                            machine.unsent(flush.into_iter().skip(sent));
+                            return Outcome::ConnectionLost;
+                        }
+                    }
+                    AuthStep::ResumeRejected => return Outcome::ResumeRejected,
+                    AuthStep::Rejected => {
+                        emit_state(events, machine.state());
+                        let _ = events.send(SignalingEvent::Message(Box::new(message)));
+                        return Outcome::Rejected;
+                    }
                 }
                 let _ = events.send(SignalingEvent::Message(Box::new(message)));
             }
@@ -431,6 +661,9 @@ pub(crate) fn reconnect_delay(attempt: u32, jitter: f64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clarity_protocol::{
+        IceConfiguration, PeerRole, RoomAccessPolicy, RoomLifecycle, RoomSnapshot, SharingState,
+    };
 
     #[test]
     fn reconnect_delay_matches_the_web_backoff_curve() {
@@ -456,5 +689,216 @@ mod tests {
             destination_peer_id: "peer".into(),
         };
         assert!(!is_user_intent(&reactive));
+    }
+
+    fn config() -> SignalingConfig {
+        SignalingConfig {
+            url: "ws://127.0.0.1:1/api/v1/ws".into(),
+            origin: "http://127.0.0.1:1".into(),
+            room_id: "room-1".into(),
+            authentication: ClientMessage::AuthViewer {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "auth-1".into(),
+                room_id: "room-1".into(),
+                viewer_secret: "secret".into(),
+                display_name: None,
+            },
+            identity: None,
+        }
+    }
+
+    fn intent(peer: &str) -> ClientMessage {
+        ClientMessage::ViewerApprove {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: new_request_id(),
+            peer_id: peer.into(),
+        }
+    }
+
+    fn reactive(peer: &str) -> ClientMessage {
+        ClientMessage::SignalIceRestart {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: new_request_id(),
+            destination_peer_id: peer.into(),
+        }
+    }
+
+    fn auth_succeeded(resume_token: &str) -> ServerMessage {
+        ServerMessage::AuthSucceeded {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "auth-1".into(),
+            server_timestamp: "2026-01-01T00:00:00Z".into(),
+            room_id: "room-1".into(),
+            peer_id: "peer-1".into(),
+            role: PeerRole::Viewer,
+            resume_token: resume_token.into(),
+            resume_expires_at: "2026-01-01T01:00:00Z".into(),
+            snapshot: RoomSnapshot {
+                room_id: "room-1".into(),
+                lifecycle: RoomLifecycle::Open,
+                sharing_state: SharingState::Idle,
+                access_policy: RoomAccessPolicy::Public,
+                maximum_viewers: 10,
+                expires_at: "2026-01-01T01:00:00Z".into(),
+                expires_in_seconds: 3_600,
+                presenter_connected: true,
+                pending_viewers: vec![],
+                approved_viewers: vec![],
+            },
+            ice_configuration: IceConfiguration {
+                expires_at: "2026-01-01T01:00:00Z".into(),
+                ice_servers: vec![],
+            },
+        }
+    }
+
+    fn auth_failed() -> ServerMessage {
+        ServerMessage::AuthFailed {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "auth-1".into(),
+            server_timestamp: "2026-01-01T00:00:00Z".into(),
+            code: ErrorCode::AuthenticationFailed,
+            message: "rejected".into(),
+        }
+    }
+
+    fn peer_of(message: &ClientMessage) -> &str {
+        match message {
+            ClientMessage::ViewerApprove { peer_id, .. } => peer_id,
+            ClientMessage::SignalIceRestart {
+                destination_peer_id,
+                ..
+            } => destination_peer_id,
+            other => panic!("unexpected message {other:?}"),
+        }
+    }
+
+    /// A machine that authenticated once and then lost its socket.
+    fn backing_off() -> Machine {
+        let mut machine = Machine::new();
+        machine.opened(&config());
+        machine.on_server(&auth_succeeded("resume-1"));
+        assert!(machine.lost(Instant::now(), 0.5));
+        machine
+    }
+
+    #[test]
+    fn the_backoff_climbs_the_curve_and_resets_after_a_handshake() {
+        let now = Instant::now();
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.next(now, 0.5) - now, Duration::from_millis(500));
+        assert_eq!(backoff.next(now, 0.5) - now, Duration::from_millis(1_000));
+        assert_eq!(backoff.next(now, 0.5) - now, Duration::from_millis(2_000));
+        backoff.reset();
+        assert_eq!(backoff.next(now, 0.5) - now, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn sends_during_backoff_are_queued_or_dropped_and_never_move_the_link() {
+        let mut machine = backing_off();
+        let until = machine.backoff_until().expect("backing off");
+        assert_eq!(machine.send(intent("viewer-1")), None);
+        assert_eq!(machine.send(reactive("viewer-1")), None);
+        assert_eq!(machine.send(intent("viewer-2")), None);
+        assert_eq!(
+            machine.backoff_until(),
+            Some(until),
+            "the deadline is untouched"
+        );
+        assert_eq!(machine.state(), SignalingState::Reconnecting);
+        let queued: Vec<&str> = machine.pending.iter().map(peer_of).collect();
+        assert_eq!(queued, ["viewer-1", "viewer-2"], "only intent is kept");
+    }
+
+    #[test]
+    fn a_failed_redial_stays_in_backoff_and_is_not_reported_again() {
+        let mut machine = Machine::new();
+        assert_eq!(machine.state(), SignalingState::Connecting);
+        let first = Instant::now();
+        assert!(machine.lost(first, 0.5), "the first failure is news");
+        let until = machine.backoff_until().expect("backing off");
+        assert!(!machine.lost(until, 0.5), "a failed redial is not");
+        assert!(machine.backoff_until().expect("still backing off") > until);
+        assert_eq!(machine.state(), SignalingState::Reconnecting);
+    }
+
+    #[test]
+    fn authentication_replays_queued_intent_before_held_traffic_and_resets_the_backoff() {
+        let mut machine = backing_off();
+        machine.lost(Instant::now(), 0.5);
+        machine.send(intent("queued"));
+        let resume = machine.opened(&config());
+        assert!(matches!(
+            resume,
+            ClientMessage::SessionResume { ref resume_token, .. } if resume_token == "resume-1"
+        ));
+        assert_eq!(machine.send(reactive("held")), None);
+        assert_eq!(machine.send(intent("late")), None);
+
+        let AuthStep::Succeeded { flush } = machine.on_server(&auth_succeeded("resume-2")) else {
+            panic!("authentication succeeds");
+        };
+        let order: Vec<&str> = flush.iter().map(peer_of).collect();
+        assert_eq!(order, ["queued", "late", "held"]);
+        assert_eq!(machine.state(), SignalingState::Connected);
+        assert!(
+            machine.send(reactive("now")).is_some(),
+            "connected sends go out"
+        );
+
+        let now = Instant::now();
+        machine.lost(now, 0.5);
+        assert_eq!(
+            machine.backoff_until().expect("backing off") - now,
+            Duration::from_millis(500),
+            "the backoff restarted from the bottom of the curve"
+        );
+    }
+
+    #[test]
+    fn a_rejected_resume_falls_back_but_a_rejected_fresh_authentication_is_final() {
+        let mut machine = backing_off();
+        machine.opened(&config());
+        assert_eq!(machine.on_server(&auth_failed()), AuthStep::ResumeRejected);
+        assert_eq!(machine.state(), SignalingState::Authenticating);
+        assert!(
+            matches!(machine.opened(&config()), ClientMessage::AuthViewer { .. }),
+            "the redial carries the original credentials"
+        );
+
+        assert_eq!(machine.on_server(&auth_failed()), AuthStep::Rejected);
+        assert_eq!(machine.state(), SignalingState::Failed);
+        assert_eq!(machine.send(intent("viewer-1")), None);
+        assert!(
+            machine.pending.is_empty(),
+            "nothing is queued after failing"
+        );
+    }
+
+    #[test]
+    fn an_expired_session_error_rejects_only_a_resume() {
+        let expired = ServerMessage::Error {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: None,
+            server_timestamp: "2026-01-01T00:00:00Z".into(),
+            code: ErrorCode::SessionExpired,
+            message: "expired".into(),
+        };
+        let mut machine = backing_off();
+        machine.opened(&config());
+        assert_eq!(machine.on_server(&expired), AuthStep::ResumeRejected);
+
+        let mut fresh = Machine::new();
+        fresh.opened(&config());
+        assert_eq!(fresh.on_server(&expired), AuthStep::Unchanged);
+    }
+
+    #[test]
+    fn unsent_intent_returns_to_the_head_of_the_queue_in_order() {
+        let mut machine = backing_off();
+        machine.send(intent("later"));
+        machine.unsent([intent("first"), reactive("dropped"), intent("second")]);
+        let queued: Vec<&str> = machine.pending.iter().map(peer_of).collect();
+        assert_eq!(queued, ["first", "second", "later"]);
     }
 }

@@ -501,6 +501,13 @@
     {
       "type": "object",
       "properties": {
+        "needsOffer": {
+          "description": "The resuming viewer needs a fresh WebRTC peer connection.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "peerId": {
           "type": "string"
         },

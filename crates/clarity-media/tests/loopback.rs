@@ -491,12 +491,26 @@ async fn rebuilt_viewer_reconnects_and_flows() {
     .await;
 
     // Rebuild: tear down and re-establish both ends, as the recovery escalation
-    // does after an ICE restart fails.
+    // does after an ICE restart fails. Removing forgets the viewer's chat name,
+    // so the caller reads it first and restores it on the rebuilt connection.
+    broadcast.set_viewer_display_name(VIEWER, Some("Ada"));
+    let display_name = broadcast.viewer_display_name(VIEWER);
+    assert_eq!(display_name.as_deref(), Some("Ada"));
     broadcast.remove_viewer(VIEWER);
+    assert_eq!(
+        broadcast.viewer_display_name(VIEWER),
+        None,
+        "removing a viewer forgets its name"
+    );
     playback.close();
     broadcast
         .add_viewer(VIEWER, settings)
         .expect("viewer rebuilds");
+    broadcast.set_viewer_display_name(VIEWER, display_name.as_deref());
+    assert_eq!(
+        broadcast.viewer_display_name(VIEWER).as_deref(),
+        Some("Ada")
+    );
     let (playback, mut playback_events) = Playback::start(PlaybackConfig {
         frames: None,
         native: None,

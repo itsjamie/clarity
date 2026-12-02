@@ -1,4 +1,4 @@
-import { reconnectDelay, SignalingClient } from './signaling-client';
+import { reconnectDelay, SignalingClient, type SignalingState } from './signaling-client';
 
 describe('signaling reconnect backoff', () => {
   it('uses bounded exponential delays with jitter', () => {
@@ -44,20 +44,98 @@ describe('signaling reconnect backoff', () => {
   });
 });
 
+describe('signaling failure states', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reconnects instead of failing on a frame it cannot parse', () => {
+    vi.useFakeTimers();
+    const { client, sockets, states } = presenterClient();
+    client.connect();
+    sockets[0]!.open();
+
+    sockets[0]!.receive('{"type":"not-a-message"}');
+
+    expect(states).not.toContain('failed');
+    expect(client.state).toBe('reconnecting');
+    expect(sockets[0]!.closeCode).toBe(4002);
+    vi.advanceTimersByTime(20_000);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('fails terminally when the original authentication is rejected', () => {
+    vi.useFakeTimers();
+    const { client, sockets, states } = presenterClient();
+    client.connect();
+    sockets[0]!.open();
+
+    sockets[0]!.receive(JSON.stringify({
+      type: 'auth:failed',
+      protocolVersion: 5,
+      requestId: 'auth',
+      serverTimestamp: '2026-01-01T00:00:00Z',
+      code: 'authentication_failed',
+      message: 'Authentication failed.',
+    }));
+    sockets[0]!.finishClose();
+    vi.advanceTimersByTime(20_000);
+
+    expect(states.at(-1)).toBe('failed');
+    expect(sockets).toHaveLength(1);
+  });
+});
+
+function presenterClient(): {
+  client: SignalingClient;
+  sockets: FakeWebSocket[];
+  states: SignalingState[];
+} {
+  const sockets: FakeWebSocket[] = [];
+  const states: SignalingState[] = [];
+  const client = new SignalingClient({
+    url: 'ws://example.test/api/v1/ws',
+    roomId: 'room',
+    role: 'presenter',
+    authentication: {
+      type: 'auth:presenter',
+      protocolVersion: 5,
+      requestId: 'auth',
+      roomId: 'room',
+      presenterSecret: 'secret',
+    },
+    onMessage: vi.fn(),
+    onStateChange: (state) => states.push(state),
+    storage: memoryStorage(),
+    webSocketFactory: () => {
+      const socket = new FakeWebSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  return { client, sockets, states };
+}
+
 class FakeWebSocket extends EventTarget {
   public readyState: number = WebSocket.CONNECTING;
   public readonly sent: string[] = [];
+  public closeCode: number | undefined;
 
   public open(): void {
     this.readyState = WebSocket.OPEN;
     this.dispatchEvent(new Event('open'));
   }
 
+  public receive(data: string): void {
+    this.dispatchEvent(new MessageEvent('message', { data }));
+  }
+
   public send(value: string): void {
     this.sent.push(value);
   }
 
-  public close(): void {
+  public close(code?: number): void {
+    this.closeCode = code;
     this.readyState = WebSocket.CLOSING;
   }
 

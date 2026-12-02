@@ -28,6 +28,8 @@ import { useBitrateHistory } from '@/hooks/use-bitrate-history';
 import { useNow } from '@/hooks/use-now';
 import { useSessionState } from '@/hooks/use-session-state';
 import { formatRemaining } from '@/utils/format';
+import { draftDisplayName } from '../session/name-editor-machine';
+import { describeViewerPhase, type ViewerEndReason } from '../session/viewer-machine';
 import { ViewerSession } from '../session/viewer-session';
 import '@/styles/room.css';
 
@@ -47,10 +49,9 @@ export function ViewerExperience({
   const navigate = useNavigate();
   const state = useSessionState(session);
   const now = useNow();
-  const [displayNameDraft, setDisplayNameDraft] = useState('');
+  const [joinName, setJoinName] = useState('');
   const [displayMode, setDisplayMode] = useState<DisplayMode>('fit');
   const [zoom, setZoom] = useState(1);
-  const [identityEditorOpen, setIdentityEditorOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>('chat');
   const { theatre, toggleTheatre, exitTheatre } = useTheatreMode();
   const [theatreChatOpen, setTheatreChatOpen] = useState(true);
@@ -110,25 +111,14 @@ export function ViewerExperience({
     document.addEventListener('fullscreenchange', updateFullscreenState);
     return () => document.removeEventListener('fullscreenchange', updateFullscreenState);
   }, []);
-  useEffect(() => {
-    if (state.identityStatus === 'saved') setIdentityEditorOpen(false);
-  }, [state.identityStatus]);
 
   const requestAccess = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    session.requestAccess(displayNameDraft.trim() || null);
+    session.requestAccess(draftDisplayName(joinName));
   };
   const saveDisplayName = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    session.updateDisplayName(displayNameDraft.trim() || null);
-  };
-  const openIdentityEditor = () => {
-    setDisplayNameDraft(state.displayName ?? '');
-    setIdentityEditorOpen(true);
-  };
-  const closeIdentityEditor = () => {
-    setDisplayNameDraft(state.displayName ?? '');
-    setIdentityEditorOpen(false);
+    session.saveDisplayName();
   };
   const toggleFullscreen = async () => {
     if (document.fullscreenElement) {
@@ -182,26 +172,28 @@ export function ViewerExperience({
   const volumeStyle = {
     '--viewer-volume': `${muted ? 0 : volume}%`,
   } as CSSProperties;
-  const terminal = ['rejected', 'kicked', 'room-ended', 'room-expired', 'failed'].includes(state.phase);
-  const joining = state.phase === 'idle' || state.phase === 'connecting';
-  const immersive = state.phase === 'negotiating' || state.phase === 'live';
-  const recovering = immersive
-    && (state.connectionState === 'disconnected' || state.connectionState === 'failed');
-  const identityChanged = (displayNameDraft.trim() || null) !== state.displayName;
+  const { phase, nameEditor } = state;
+  const admitted = phase.kind === 'admitted' ? phase : null;
+  const media = admitted?.media ?? null;
+  const sharing = phase.kind === 'admitted' || phase.kind === 'pending' ? phase.sharing : null;
+  const joining = phase.kind === 'joining' || (phase.kind === 'idle' && autoJoin);
+  const recovering = media === 'recovering';
+  const mediaLive = media === 'connected' && admitted?.presenter === 'online';
   const pathLabel = state.metrics?.candidatePath === 'relay'
     ? 'relay'
     : state.metrics?.candidatePath === 'direct'
       ? 'direct'
-      : state.connectionState === 'connected'
+      : media === 'connected'
         ? 'connected'
         : 'connecting';
-  const peerCount = (state.snapshot?.approvedViewers.length ?? 0) + 1;
+  const peerCount = (state.room?.approvedViewerCount ?? 0) + 1;
   const meta = roomMetaLine(
     roomId.slice(0, 8).toUpperCase(),
     pathLabel,
     peerCount,
-    state.snapshot ? formatRemaining(state.snapshot.expiresAt, now) : null,
+    state.room ? formatRemaining(state.room.expiresAt, now) : null,
   );
+  const statusLine = `Viewer state: ${describeViewerPhase(phase)}.`;
 
   const peerRows: PeerDiagnosticsRow[] = [
     {
@@ -244,9 +236,9 @@ export function ViewerExperience({
             setSourceSize({ width: event.currentTarget.videoWidth, height: event.currentTarget.videoHeight })
           }
         />
-        {state.snapshot?.sharingState === 'paused' ? (
+        {sharing === 'paused' ? (
           <SharingPausedSlate />
-        ) : state.snapshot?.sharingState === 'idle' && state.phase === 'live' ? (
+        ) : sharing === 'idle' && (media === 'connected' || media === 'recovering') ? (
           <div className="negotiating-overlay">Nobody is sharing right now. Chat stays open.</div>
         ) : !state.stream ? (
           <div className="negotiating-overlay">Negotiating secure media…</div>
@@ -285,7 +277,7 @@ export function ViewerExperience({
         <div className="viewer-toolbar" role="toolbar" aria-label="Viewing controls">
           <div className="viewer-room-status" aria-label={`Room ${roomId.slice(0, 8)}, ${pathLabel}`}>
             <span
-              className={state.phase === 'live' && !state.presenterDisconnected
+              className={mediaLive
                 ? 'viewer-room-status__dot viewer-room-status__dot--live'
                 : 'viewer-room-status__dot'}
               aria-hidden="true"
@@ -365,7 +357,7 @@ export function ViewerExperience({
           <button type="button" className="viewer-toolbar__text-button" onClick={openChat}>
             Chat
           </button>
-          {state.connectionState !== 'connected' && state.stream ? (
+          {recovering ? (
             <button
               type="button"
               className="viewer-toolbar__text-button"
@@ -377,36 +369,37 @@ export function ViewerExperience({
 
           <span className="viewer-toolbar__separator" aria-hidden="true" />
 
-          <div className={identityEditorOpen ? 'viewer-identity-control viewer-identity-control--open' : 'viewer-identity-control'}>
-            {identityEditorOpen ? (
+          <div className={nameEditor.kind !== 'closed' ? 'viewer-identity-control viewer-identity-control--open' : 'viewer-identity-control'}>
+            {nameEditor.kind !== 'closed' ? (
               <form className="viewer-identity-form" onSubmit={saveDisplayName}>
                 <input
                   autoFocus
                   aria-label="Name shown to presenter"
-                  aria-invalid={state.identityStatus === 'failed'}
-                  value={displayNameDraft}
+                  aria-invalid={nameEditor.kind === 'editing' && nameEditor.error !== undefined}
+                  value={nameEditor.draft}
+                  readOnly={nameEditor.kind === 'saving'}
                   maxLength={48}
                   autoComplete="name"
                   placeholder="Your name"
-                  onChange={(event) => setDisplayNameDraft(event.target.value)}
+                  onChange={(event) => session.changeNameDraft(event.target.value)}
                 />
                 <button
                   type="submit"
                   className="viewer-toolbar__text-button viewer-identity-form__save"
-                  disabled={!identityChanged || state.identityStatus === 'saving'}
+                  disabled={nameEditor.kind === 'saving' || draftDisplayName(nameEditor.draft) === state.displayName}
                 >
-                  {state.identityStatus === 'saving' ? 'Saving…' : 'Save'}
+                  {nameEditor.kind === 'saving' ? 'Saving…' : 'Save'}
                 </button>
                 <button
                   type="button"
                   className="viewer-icon-button viewer-identity-form__cancel"
                   aria-label="Cancel name edit"
-                  onClick={closeIdentityEditor}
+                  onClick={() => session.cancelNameEdit()}
                 >
                   <span aria-hidden="true">×</span>
                 </button>
-                {state.identityError ? (
-                  <span className="viewer-identity-error" role="alert">{state.identityError}</span>
+                {nameEditor.kind === 'editing' && nameEditor.error ? (
+                  <span className="viewer-identity-error" role="alert">{nameEditor.error}</span>
                 ) : null}
               </form>
             ) : (
@@ -414,7 +407,7 @@ export function ViewerExperience({
                 type="button"
                 className="viewer-toolbar__text-button viewer-identity-trigger"
                 aria-label={state.displayName ? 'Edit viewer name' : 'Set viewer name'}
-                onClick={openIdentityEditor}
+                onClick={() => session.openNameEditor()}
               >
                 <span>{state.displayName || 'Set name'}</span>
               </button>
@@ -440,7 +433,11 @@ export function ViewerExperience({
         </div>
       </div>
 
-      {state.presenterDisconnected ? (
+      {admitted?.reconnecting ? (
+        <p className="signaling-banner signaling-banner--overlay" role="status">
+          Reconnecting to the room. Healthy media remains open.
+        </p>
+      ) : admitted?.presenter === 'offline' ? (
         <p className="signaling-banner signaling-banner--overlay" role="status">
           Presenter signaling is reconnecting. Healthy media remains open.
         </p>
@@ -448,12 +445,12 @@ export function ViewerExperience({
     </div>
   );
 
-  if (immersive && !terminal) {
+  if (admitted) {
     return (
       <div className="app-shell viewer-shell viewer-shell--immersive room-shell">
         <RoomHeader
-          live={state.snapshot?.sharingState === 'live'}
-          paused={state.snapshot?.sharingState === 'paused'}
+          live={sharing === 'live'}
+          paused={sharing === 'paused'}
           title="Shared room"
           meta={meta}
         >
@@ -504,9 +501,7 @@ export function ViewerExperience({
           />
         ) : null}
 
-        <div className="sr-only" aria-live="polite">
-          Viewer state {state.phase}. Signaling {state.signaling}. Connection {state.connectionState}.
-        </div>
+        <div className="sr-only" aria-live="polite">{statusLine}</div>
       </div>
     );
   }
@@ -515,7 +510,7 @@ export function ViewerExperience({
     <div className="app-shell viewer-shell">
       <AppHeader />
       <main className="viewer-main">
-        {state.phase === 'idle' && !autoJoin ? (
+        {phase.kind === 'idle' && !autoJoin ? (
           <section className="access-request" aria-labelledby="access-title">
             <p className="eyebrow">Secure room</p>
             <h1 id="access-title">Join the share.</h1>
@@ -524,10 +519,10 @@ export function ViewerExperience({
               <label className="field">
                 <span>Display name <small>optional</small></span>
                 <input
-                  value={displayNameDraft}
+                  value={joinName}
                   maxLength={48}
                   autoComplete="name"
-                  onChange={(event) => setDisplayNameDraft(event.target.value)}
+                  onChange={(event) => setJoinName(event.target.value)}
                   placeholder="How should the presenter recognize you?"
                 />
               </label>
@@ -540,46 +535,54 @@ export function ViewerExperience({
           </section>
         ) : null}
 
-        {!terminal && (state.phase === 'awaiting-approval' || (joining && (state.phase !== 'idle' || autoJoin))) ? (
+        {joining || phase.kind === 'pending' ? (
           <div className="waiting-state" role="status">
             <div className="waiting-state__signal" aria-hidden="true"><span /><span /><span /></div>
             <h1>{joining ? 'Joining the room' : 'Waiting for the presenter'}</h1>
             <p>
-              {joining
-                ? 'Authenticating this secure invitation.'
-                : 'No SDP or media is exchanged until the presenter approves you.'}
+              {phase.kind === 'joining' && phase.retrying
+                ? 'Cannot reach the room server yet. Retrying automatically.'
+                : joining
+                  ? 'Authenticating this secure invitation.'
+                  : 'No SDP or media is exchanged until the presenter approves you.'}
             </p>
           </div>
         ) : null}
 
-        {state.presenterDisconnected && !terminal ? (
-          <p className="signaling-banner" role="status">Presenter signaling is reconnecting. Healthy media remains open.</p>
+        {phase.kind === 'pending' && phase.reconnecting ? (
+          <p className="signaling-banner" role="status">Reconnecting to the room…</p>
         ) : null}
 
-        {terminal ? <TerminalState phase={state.phase} error={state.error} /> : null}
+        {phase.kind === 'ended' ? <TerminalState reason={phase.reason} error={phase.error} /> : null}
       </main>
-      <div className="sr-only" aria-live="polite">
-        Viewer state {state.phase}. Signaling {state.signaling}. Connection {state.connectionState}.
-      </div>
+      <div className="sr-only" aria-live="polite">{statusLine}</div>
     </div>
   );
 }
 
-function TerminalState({ phase, error }: { phase: string; error: string | null }) {
-  const content: Record<string, [string, string]> = {
+function TerminalState({ reason, error }: { reason: ViewerEndReason; error: string | undefined }) {
+  const content: Record<ViewerEndReason, [string, string]> = {
     rejected: ['Access was not approved', 'The presenter rejected this request.'],
+    'request-expired': ['Your request to join expired', 'The presenter did not respond in time. You can ask again.'],
     kicked: ['You were removed', 'The presenter ended this viewer connection.'],
     'room-ended': ['The share has ended', 'The presenter closed the room.'],
     'room-expired': ['This room expired', 'Ask the presenter for a new secure invitation.'],
     failed: ['The connection could not continue', error ?? 'Check the invitation and try again.'],
   };
-  const [title, message] = content[phase] ?? ['Session ended', 'This viewer session is no longer active.'];
+  const [title, message] = content[reason];
   return (
     <section className="centered-state">
       <p className="eyebrow">Viewer session</p>
       <h1>{title}</h1>
       <p>{message}</p>
-      <a className="button button--secondary" href="/">Return home</a>
+      <div className="centered-state__actions">
+        {reason === 'request-expired' ? (
+          // The invitation secret survives a reload in this tab, so reloading
+          // asks again with a fresh request.
+          <Button variant="primary" onClick={() => window.location.reload()}>Ask again</Button>
+        ) : null}
+        <a className="button button--secondary" href="/">Return home</a>
+      </div>
     </section>
   );
 }

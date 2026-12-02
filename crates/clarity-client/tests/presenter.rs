@@ -634,3 +634,145 @@ async fn friends_only_room_admits_a_proven_friend() {
         "a viewer without an identity was not turned away: {outcome:?}"
     );
 }
+
+/// A presenter whose signaling can never connect: nothing listens on its
+/// port, so no `room:close` it sends can be confirmed.
+fn unreachable_presenter() -> PresenterHandle {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let (updates, update_receiver) = mpsc::unbounded_channel();
+    let (commands, command_receiver) = mpsc::unbounded_channel();
+    let session = PresenterSession::start(
+        PresenterSessionConfig {
+            room_id: "room-1".to_owned(),
+            presenter_secret: SecretString::from("secret".to_owned()),
+            signaling_url: format!("ws://127.0.0.1:{port}/api/v1/ws"),
+            origin: format!("http://127.0.0.1:{port}"),
+            source: None,
+            audio: AudioCapture::Disabled,
+            audio_exclude: None,
+            video_codecs: vec![VideoCodecId::Vp8],
+            frame_rate: 15,
+            capture_ceiling: None,
+            bitrate_kbps: 1_000,
+            adaptive: false,
+            force_relay: false,
+            preview_frames: None,
+            display_name: None,
+            auto_approve: true,
+        },
+        updates,
+        command_receiver,
+    );
+    (commands, update_receiver, tokio::spawn(session.run()))
+}
+
+/// A close the server never confirmed is reported as such, and the closing
+/// room takes no new share. Before, the close timeout reported `RoomClosed`
+/// (the CLI printed "the room was closed") while the room stayed open, and a
+/// share started mid-close went live.
+#[tokio::test(start_paused = true)]
+async fn a_close_the_server_never_confirms_is_reported_as_unconfirmed() {
+    let (commands, mut updates, task) = unreachable_presenter();
+    let _ = commands.send(PresenterCommand::CloseRoom);
+    let _ = commands.send(PresenterCommand::StartShare(synthetic_source()));
+    let end = tokio::time::timeout(std::time::Duration::from_secs(60), task)
+        .await
+        .expect("the session ends after the close timeout")
+        .expect("presenter task")
+        .expect("presenter end");
+    assert_eq!(end, PresenterEnd::CloseUnconfirmed);
+    while let Ok(update) = updates.try_recv() {
+        assert!(
+            !matches!(update, PresenterUpdate::SharingState(SharingState::Live)),
+            "a share started while the room was closing"
+        );
+    }
+}
+
+/// End-to-end Windows capture loss, through the native presenter's normal
+/// commands and the actual web viewer. Requires Edge, Node and built web assets.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "interactive Windows desktop, Edge and web dependencies required"]
+async fn edge_viewer_stays_connected_when_a_shared_window_closes() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).unwrap();
+    let room = create_test_room(&base, public_room()).await;
+    let (commands, mut updates, task) =
+        start_presenter(&room, &server_endpoints(&base).unwrap(), None, true);
+    let mut browser = tokio::process::Command::new("node")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web"))
+        .arg("scripts/windows-capture-recovery.mjs")
+        .env("CLARITY_TEST_INVITE", &room.viewer_url)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut handles = BufReader::new(browser.stdout.take().unwrap()).lines();
+    for index in 0..2 {
+        let handle = tokio::time::timeout(std::time::Duration::from_secs(90), handles.next_line())
+            .await
+            .expect("browser fixture deadline")
+            .unwrap()
+            .expect("browser supplied a window");
+        if index == 1 {
+            assert!(
+                wait_update(&mut updates, 5, |update| matches!(
+                    update,
+                    PresenterUpdate::CaptureLost {
+                        message: "The shared window closed."
+                    }
+                ))
+                .await
+            );
+        }
+        let stream = clarity_client::CaptureStream::open(clarity_client::CaptureRequest {
+            target: Some(clarity_client::CaptureTarget::Window(
+                handle.parse().unwrap(),
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        commands
+            .send(PresenterCommand::StartShare(SourceConfig::Screen(stream)))
+            .unwrap();
+        assert!(
+            wait_update(&mut updates, 10, |update| match update {
+                PresenterUpdate::SharingState(SharingState::Live) => true,
+                PresenterUpdate::ShareFailed { message } =>
+                    panic!("capture activation failed: {message}"),
+                _ => false,
+            })
+            .await,
+            "capture activated"
+        );
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(60), browser.wait())
+            .await
+            .expect("Edge finishes checking replacement frames")
+            .unwrap()
+            .success()
+    );
+    commands.send(PresenterCommand::CloseRoom).unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), PresenterEnd::RoomClosed);
+}
+
+/// Leaving while a close is pending stops waiting for it (the CLI's second
+/// Ctrl+C), still reported as unconfirmed rather than as a plain leave.
+#[tokio::test]
+async fn leaving_during_a_pending_close_stops_waiting_for_it() {
+    let (commands, _updates, task) = unreachable_presenter();
+    let _ = commands.send(PresenterCommand::CloseRoom);
+    let _ = commands.send(PresenterCommand::Leave);
+    let end = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the session ends at once")
+        .expect("presenter task")
+        .expect("presenter end");
+    assert_eq!(end, PresenterEnd::CloseUnconfirmed);
+}

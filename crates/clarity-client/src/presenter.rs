@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -7,11 +7,12 @@ use clarity_media::{
     EncoderSettings, FrameSink, SenderStats, SourceConfig, VideoCodecId,
 };
 use clarity_protocol::{
-    CHAT_MAX_QUEUED_MESSAGES, ChatMessage, ClientMessage, ErrorCode, PROTOCOL_VERSION,
-    PeerSnapshot, RoomSnapshot, ServerMessage, SharingState,
+    CHAT_MAX_QUEUED_MESSAGES, ChatMessage, ClientMessage, ErrorCode, IceConfiguration,
+    PROTOCOL_VERSION, PeerSnapshot, RoomSnapshot, ServerMessage, SharingState,
 };
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::signaling::{
     SignalingClient, SignalingConfig, SignalingEvent, SignalingState, ice_refresh_delay,
@@ -26,6 +27,9 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 /// before finishing anyway. Covers a close issued while the connection is
 /// down: the queued `room:close` gets one reconnect cycle to be delivered.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the audio watchdog polls the audio graph.
+const AUDIO_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct PresenterSessionConfig {
     pub room_id: String,
@@ -44,7 +48,9 @@ pub struct PresenterSessionConfig {
     /// join it, applications that stop (or match an excluded name) leave it.
     /// This is what keeps an excluded voice app inaudible even when its call
     /// starts long after sharing did. Only meaningful with
-    /// [`AudioCapture::Streams`].
+    /// [`AudioCapture::Streams`] (an empty target list included); with any
+    /// other capture there is no mix to reconcile, so the exclusion is ignored
+    /// with a warning.
     pub audio_exclude: Option<Vec<String>>,
     /// Ranked codec preference for the offer, best first; empty means the
     /// media engine's default order. Codecs without an installed encoder are
@@ -76,6 +82,9 @@ pub struct PresenterSessionConfig {
 
 /// What a host asks the running session to do. All room and sharing
 /// transitions flow through here; the session owns the ordering.
+///
+/// Once [`PresenterCommand::CloseRoom`] is sent, share and admission commands
+/// are ignored: the room is ending.
 #[derive(Debug)]
 pub enum PresenterCommand {
     /// Send a chat message to the room as the presenter.
@@ -83,17 +92,21 @@ pub enum PresenterCommand {
     /// Begin sharing this capture. Connections are untouched; the capture
     /// head is swapped in and the room goes `Live`.
     StartShare(SourceConfig),
-    /// Swap the shared capture mid-stream without renegotiating viewers.
+    /// Swap the shared capture mid-stream without renegotiating viewers. A
+    /// paused share stays paused; with nothing shared yet, this starts
+    /// sharing like [`PresenterCommand::StartShare`].
     SwitchSource(SourceConfig),
     PauseShare,
     ResumeShare,
     /// Return the room to idle: the capture ends and its grant is released,
     /// but the room, its connections, and chat stay up.
     StopShare,
-    /// End the room for everyone.
+    /// End the room for everyone. The session ends when the server confirms
+    /// it, or after a timeout as [`PresenterEnd::CloseUnconfirmed`].
     CloseRoom,
     /// Disconnect without closing the room; the server keeps the presenter
-    /// resumable within its grace window.
+    /// resumable within its grace window. While a close is pending, this stops
+    /// waiting for its confirmation instead.
     Leave,
     ApproveViewer(String),
     RejectViewer(String),
@@ -108,6 +121,8 @@ pub enum PresenterCommand {
 #[derive(Debug)]
 pub enum PresenterUpdate {
     Signaling(SignalingState),
+    /// Actual audio sources and level while the room is live.
+    Audio(clarity_media::OutgoingAudio),
     /// The room's sharing state as this session drives it.
     SharingState(SharingState),
     /// Server-clock seconds until the room expires, from the latest snapshot.
@@ -116,7 +131,9 @@ pub enum PresenterUpdate {
     },
     /// A viewer asked to join. With `auto_approve` off, the request waits for
     /// [`PresenterCommand::ApproveViewer`] or
-    /// [`PresenterCommand::RejectViewer`].
+    /// [`PresenterCommand::RejectViewer`]. A request whose approval the server
+    /// refused (the room was full) surfaces again the next time the room
+    /// lists it.
     JoinRequested {
         peer_id: String,
         display_name: Option<String>,
@@ -127,6 +144,8 @@ pub enum PresenterUpdate {
         peer_id: String,
         display_name: Option<String>,
     },
+    /// A viewer is gone: its connection was removed, or its join request was
+    /// withdrawn before an answer (the viewer left, or the request expired).
     ViewerLeft {
         peer_id: String,
     },
@@ -145,6 +164,10 @@ pub enum PresenterUpdate {
         sender: String,
         text: String,
     },
+    /// The lost capture has been parked; the existing room and peers are idle.
+    CaptureLost {
+        message: &'static str,
+    },
     /// A share command failed; the broadcast stays in its previous state.
     ShareFailed {
         message: String,
@@ -156,6 +179,11 @@ pub enum PresenterEnd {
     /// The room was closed — by [`PresenterCommand::CloseRoom`] or by the
     /// server on the presenter's behalf.
     RoomClosed,
+    /// [`PresenterCommand::CloseRoom`] was sent but never confirmed: the
+    /// timeout passed, or a [`PresenterCommand::Leave`] cut the wait short. If
+    /// the request never reached the server (signaling was down throughout),
+    /// the room stays open until it expires.
+    CloseUnconfirmed,
     RoomExpired,
     /// [`PresenterCommand::Leave`] disconnected the session; the room stays
     /// open and resumable.
@@ -174,6 +202,489 @@ pub enum PresenterError {
     SignalingEnded,
 }
 
+/// One viewer as the presenter tracks it, from join request to departure.
+///
+/// ```text
+/// (unknown)            --listed pending-->              Pending { NotSent }  announced once
+/// Pending { NotSent }  --approve (auto or command)-->   Pending { Sent { request_id } }
+/// Pending { Sent }     --error answering request_id-->  Pending { NotSent }  announced again
+///                                                       and, with auto-approve, re-approved
+///                                                       when the room next lists it
+/// Pending              --reject-->                      (unknown)
+/// Pending              --left | listed nowhere-->       (unknown)            reported as ViewerLeft
+///                                                       (left, or the request expired)
+/// (unknown) | Pending  --listed approved-->             Active { Healthy }   connection created
+/// Active { Healthy }   --Failed | restart request-->    Active { Restarting { deadline } }
+///                                                       ICE restart now
+/// Active { Restarting } --Connected-->                  Active { Healthy }
+/// Active { Restarting } --deadline, Connected-->        Active { Healthy }   recovered in place
+/// Active { Restarting } --deadline, not Connected-->    Active { Healthy }   rebuilt from a fresh
+///                                                       encoder and transport
+/// Active               --resume without viewer transport--> Active { Healthy, New } rebuilt immediately
+/// Active               --left | kicked | not listed approved--> (unknown)    connection removed
+/// ```
+///
+/// Invariants: a viewer has a broadcast connection exactly while `Active`. At
+/// most one restart per viewer is in flight, and its deadline lives in the
+/// state itself, so a deadline can never outlive the episode that armed it.
+/// Whether a restart recovered is judged by the connection's current state at
+/// the deadline, not by whether a `Connected` event happened to arrive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Viewer {
+    Pending {
+        /// Surfaced as [`PresenterUpdate::JoinRequested`] already.
+        announced: bool,
+        approval: Approval,
+    },
+    Active {
+        recovery: Recovery,
+        /// The connection's latest reported state.
+        connection: ConnectionState,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Approval {
+    NotSent,
+    /// A `viewer:approve` is in flight; an error answering `request_id`
+    /// means the server refused it.
+    Sent {
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Healthy,
+    /// An ICE restart is in flight; at `deadline` the connection is judged.
+    Restarting {
+        deadline: Instant,
+    },
+}
+
+impl Viewer {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Pending {
+                approval: Approval::NotSent,
+                ..
+            } => "pending",
+            Self::Pending {
+                approval: Approval::Sent { .. },
+                ..
+            } => "approving",
+            Self::Active {
+                recovery: Recovery::Healthy,
+                ..
+            } => "active",
+            Self::Active {
+                recovery: Recovery::Restarting { .. },
+                ..
+            } => "restarting",
+        }
+    }
+}
+
+/// What noting a pending viewer calls for.
+#[derive(Debug, PartialEq, Eq)]
+struct Noted {
+    /// Surface the request as [`PresenterUpdate::JoinRequested`].
+    announce: bool,
+    /// Send `viewer:approve` under this request id.
+    approve: Option<String>,
+}
+
+/// Every viewer the presenter knows of, by peer id: the transitions of
+/// [`Viewer`], free of I/O. The session performs what they return.
+#[derive(Debug, Default)]
+struct Viewers(HashMap<String, Viewer>);
+
+impl Viewers {
+    fn is_active(&self, peer_id: &str) -> bool {
+        matches!(self.0.get(peer_id), Some(Viewer::Active { .. }))
+    }
+
+    /// A pending viewer was listed (in a snapshot or `viewer:pending`).
+    fn on_pending(&mut self, peer_id: &str, auto_approve: bool) -> Noted {
+        let viewer = self.0.entry(peer_id.to_owned()).or_insert(Viewer::Pending {
+            announced: false,
+            approval: Approval::NotSent,
+        });
+        let Viewer::Pending {
+            announced,
+            approval,
+        } = viewer
+        else {
+            return Noted {
+                announce: false,
+                approve: None,
+            };
+        };
+        let announce = !std::mem::replace(announced, true);
+        let approve = (auto_approve && *approval == Approval::NotSent).then(|| {
+            let request_id = new_request_id();
+            *approval = Approval::Sent {
+                request_id: request_id.clone(),
+            };
+            request_id
+        });
+        if approve.is_some() {
+            trace_viewer(peer_id, "pending", "approving");
+        }
+        Noted { announce, approve }
+    }
+
+    /// The host approves a viewer. Returns the request id to send the
+    /// approval under; `None` for a viewer that is already active.
+    fn approve(&mut self, peer_id: &str) -> Option<String> {
+        let viewer = self.0.entry(peer_id.to_owned()).or_insert(Viewer::Pending {
+            announced: false,
+            approval: Approval::NotSent,
+        });
+        let Viewer::Pending { approval, .. } = viewer else {
+            return None;
+        };
+        let request_id = new_request_id();
+        *approval = Approval::Sent {
+            request_id: request_id.clone(),
+        };
+        trace_viewer(peer_id, "pending", "approving");
+        Some(request_id)
+    }
+
+    /// The host turned a viewer away: a pending one is forgotten, an active
+    /// one is left to the server's verdict.
+    fn reject(&mut self, peer_id: &str) {
+        if matches!(self.0.get(peer_id), Some(Viewer::Pending { .. })) {
+            self.0.remove(peer_id);
+            trace_viewer(peer_id, "pending", "unknown");
+        }
+    }
+
+    /// The server refused the request `request_id`. When that was an
+    /// approval, the viewer is pending again, to be announced (and with
+    /// auto-approve, approved) the next time the room lists it; returns its
+    /// peer id.
+    fn on_refused(&mut self, request_id: &str) -> Option<String> {
+        let (peer_id, viewer) = self.0.iter_mut().find(|(_, viewer)| {
+            matches!(
+                viewer,
+                Viewer::Pending { approval: Approval::Sent { request_id: sent }, .. }
+                    if sent == request_id
+            )
+        })?;
+        *viewer = Viewer::Pending {
+            announced: false,
+            approval: Approval::NotSent,
+        };
+        trace_viewer(peer_id, "approving", "pending");
+        Some(peer_id.clone())
+    }
+
+    /// The room lists `peer_id` as approved. Returns whether it is newly
+    /// active and so needs a connection.
+    fn admit(&mut self, peer_id: &str) -> bool {
+        if self.is_active(peer_id) {
+            return false;
+        }
+        let from = self.0.get(peer_id).map_or("unknown", Viewer::label);
+        self.0.insert(
+            peer_id.to_owned(),
+            Viewer::Active {
+                recovery: Recovery::Healthy,
+                connection: ConnectionState::New,
+            },
+        );
+        trace_viewer(peer_id, from, "active");
+        true
+    }
+
+    fn remove(&mut self, peer_id: &str) -> Option<Viewer> {
+        let removed = self.0.remove(peer_id);
+        if let Some(viewer) = &removed {
+            trace_viewer(peer_id, viewer.label(), "unknown");
+        }
+        removed
+    }
+
+    /// Forgets pending viewers a snapshot no longer lists anywhere: they
+    /// left, were turned away, or their request expired. Returns them.
+    fn forget_unlisted(&mut self, listed: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut forgotten = Vec::new();
+        self.0.retain(|peer_id, viewer| {
+            let keep = matches!(viewer, Viewer::Active { .. }) || listed(peer_id);
+            if !keep {
+                trace_viewer(peer_id, viewer.label(), "unknown");
+                forgotten.push(peer_id.clone());
+            }
+            keep
+        });
+        forgotten
+    }
+
+    /// Active viewers a snapshot no longer lists as approved.
+    fn departed(&self, approved: &HashSet<&str>) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(peer_id, viewer)| {
+                matches!(viewer, Viewer::Active { .. }) && !approved.contains(peer_id.as_str())
+            })
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect()
+    }
+
+    /// A viewer's connection changed state. Returns whether to restart ICE
+    /// now: a healthy connection that failed starts recovering.
+    fn on_connection(&mut self, peer_id: &str, state: ConnectionState, now: Instant) -> bool {
+        let Some(Viewer::Active {
+            recovery,
+            connection,
+        }) = self.0.get_mut(peer_id)
+        else {
+            return false;
+        };
+        *connection = state;
+        match state {
+            ConnectionState::Connected => {
+                if matches!(recovery, Recovery::Restarting { .. }) {
+                    *recovery = Recovery::Healthy;
+                    trace_viewer(peer_id, "restarting", "active");
+                }
+                false
+            }
+            ConnectionState::Failed => self.restart(peer_id, now),
+            _ => false,
+        }
+    }
+
+    /// Starts recovering an active viewer: an ICE restart now, judged at a
+    /// deadline. Returns whether to restart now; a restart already in flight
+    /// is left to run rather than stacked.
+    fn restart(&mut self, peer_id: &str, now: Instant) -> bool {
+        let Some(Viewer::Active { recovery, .. }) = self.0.get_mut(peer_id) else {
+            return false;
+        };
+        if matches!(recovery, Recovery::Restarting { .. }) {
+            return false;
+        }
+        *recovery = Recovery::Restarting {
+            deadline: now + RECOVERY_TIMEOUT,
+        };
+        trace_viewer(peer_id, "active", "restarting");
+        true
+    }
+
+    /// Restarts every active viewer, restarts in flight included, each with a
+    /// fresh deadline: their offers went out under a peer id signaling no
+    /// longer routes. Returns the viewers to restart now.
+    fn restart_all(&mut self, now: Instant) -> Vec<String> {
+        let mut restarted = Vec::new();
+        for (peer_id, viewer) in &mut self.0 {
+            if let Viewer::Active { recovery, .. } = viewer {
+                *recovery = Recovery::Restarting {
+                    deadline: now + RECOVERY_TIMEOUT,
+                };
+                restarted.push(peer_id.clone());
+            }
+        }
+        restarted
+    }
+
+    /// The earliest recovery deadline, if any restart is in flight.
+    fn next_deadline(&self) -> Option<Instant> {
+        self.0
+            .values()
+            .filter_map(|viewer| match viewer {
+                Viewer::Active {
+                    recovery: Recovery::Restarting { deadline },
+                    ..
+                } => Some(*deadline),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Judges every restart whose deadline has passed. A connection that is
+    /// back to `Connected` recovered; any other is returned to be rebuilt.
+    fn take_overdue(&mut self, now: Instant) -> Vec<String> {
+        let mut rebuild = Vec::new();
+        for (peer_id, viewer) in &mut self.0 {
+            let Viewer::Active {
+                recovery,
+                connection,
+            } = viewer
+            else {
+                continue;
+            };
+            let Recovery::Restarting { deadline } = *recovery else {
+                continue;
+            };
+            if deadline > now {
+                continue;
+            }
+            *recovery = Recovery::Healthy;
+            if *connection == ConnectionState::Connected {
+                trace_viewer(peer_id, "restarting", "active");
+            } else {
+                *connection = ConnectionState::New;
+                trace_viewer(peer_id, "restarting", "rebuilt");
+                rebuild.push(peer_id.clone());
+            }
+        }
+        rebuild
+    }
+
+    fn replace_transport(&mut self, peer_id: &str) -> bool {
+        let Some(Viewer::Active {
+            recovery,
+            connection,
+        }) = self.0.get_mut(peer_id)
+        else {
+            return false;
+        };
+        *recovery = Recovery::Healthy;
+        *connection = ConnectionState::New;
+        true
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+fn trace_viewer(peer_id: &str, from: &str, to: &str) {
+    tracing::debug!(viewer = %peer_id, from, to, "viewer state");
+}
+
+/// The broadcast's lifecycle within the session.
+///
+/// ```text
+/// Starting --first auth:succeeded--> Running --room ends | broadcast fails--> Ended
+/// ```
+///
+/// `Starting` holds everything the broadcast needs when it starts: the
+/// capture to open with (`Some` exactly while the room is not idle), the
+/// self-preview sink, a snapshot that outran `auth:succeeded`, and chat sent
+/// before any viewer could receive it. Share commands apply to it as they do
+/// to a running broadcast, so pausing before authentication holds.
+/// Loss of the installed Windows capture parks only its head and announces idle.
+/// Running retains its broadcast and peers. A retired head's loss is ignored.
+enum Media {
+    Starting {
+        source: Option<SourceConfig>,
+        preview: Option<FrameSink>,
+        snapshot: Option<RoomSnapshot>,
+        chat: Vec<String>,
+    },
+    Running {
+        broadcast: Broadcast,
+        events: mpsc::UnboundedReceiver<BroadcastEvent>,
+    },
+    Ended,
+}
+
+/// Whether the room is ending on this presenter's request.
+///
+/// ```text
+/// Open    --CloseRoom-->        Closing { deadline }   room:close sent (queued while signaling is down)
+/// Closing --room:closed-->      ends as RoomClosed
+/// Closing --deadline | Leave--> ends as CloseUnconfirmed
+/// ```
+///
+/// While closing, share and admission commands are ignored and nobody is
+/// auto-approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Open,
+    Closing { deadline: Instant },
+}
+
+/// What sound the broadcast carries, and whether a watchdog keeps it current.
+///
+/// `Fixed` is the configured capture, never revisited: no audio, the system
+/// mix, or a pinned set of streams. `Watched` is a per-stream mix that starts
+/// from `initial` and is reconciled every [`AUDIO_WATCH_INTERVAL`] against
+/// `excluded`: applications that start playing join it, excluded ones never
+/// do. Each poll runs off-thread, one at a time, so a wedged `pw-dump` cannot
+/// pile up tasks or stall signaling.
+///
+/// Invariant: only a per-stream mix is watched. Without one, the media engine
+/// only stores the targets a poll produces, and nothing that starts playing
+/// later would ever be heard.
+enum AudioPlan {
+    Fixed(AudioCapture),
+    Watched {
+        initial: Vec<String>,
+        excluded: Vec<String>,
+        tick: tokio::time::Interval,
+        probe: Option<tokio::task::JoinHandle<crate::audio_apps::DefaultAudioDecision>>,
+        labels: HashMap<String, String>,
+        inspection_error: Option<String>,
+    },
+}
+
+/// What the audio watchdog asks of the session.
+enum AudioWatch {
+    /// Time to poll the audio graph.
+    Due,
+    /// A poll finished; `Some` is the mix the exclusion policy wants now.
+    Polled(Option<crate::audio_apps::DefaultAudioDecision>),
+}
+
+impl AudioPlan {
+    fn new(audio: AudioCapture, exclude: Option<Vec<String>>) -> Self {
+        match (audio, exclude) {
+            (AudioCapture::Streams { targets }, Some(excluded)) => {
+                let mut tick = tokio::time::interval(AUDIO_WATCH_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                Self::Watched {
+                    initial: targets,
+                    excluded,
+                    tick,
+                    probe: None,
+                    labels: HashMap::new(),
+                    inspection_error: None,
+                }
+            }
+            (audio, Some(_)) => {
+                tracing::warn!(
+                    ?audio,
+                    "an audio exclusion needs a per-stream mix to reconcile; ignoring it"
+                );
+                Self::Fixed(audio)
+            }
+            (audio, None) => Self::Fixed(audio),
+        }
+    }
+
+    /// The capture the broadcast starts with.
+    fn capture(&self) -> AudioCapture {
+        match self {
+            Self::Fixed(audio) => audio.clone(),
+            Self::Watched { initial, .. } => AudioCapture::Streams {
+                targets: initial.clone(),
+            },
+        }
+    }
+
+    /// The watchdog's next event: a finished poll, or else the next tick.
+    /// Never resolves for a fixed plan.
+    async fn next(&mut self) -> AudioWatch {
+        match self {
+            Self::Fixed(_) => std::future::pending().await,
+            Self::Watched {
+                probe: Some(probe), ..
+            } => AudioWatch::Polled(probe.await.ok()),
+            Self::Watched {
+                tick, probe: None, ..
+            } => {
+                tick.tick().await;
+                AudioWatch::Due
+            }
+        }
+    }
+}
+
 /// Hosts a room as its presenter: authenticates, admits viewers, and streams
 /// one broadcast to every approved viewer until the room ends.
 ///
@@ -185,23 +696,14 @@ pub enum PresenterError {
 ///
 /// Admission mirrors the web presenter: the set of active viewer connections
 /// always follows the server's room snapshot, so approvals, departures, kicks,
-/// and capacity changes converge from one authority.
+/// and capacity changes converge from one authority. Each viewer's lifecycle
+/// is a [`Viewer`]; the broadcast's is a [`Media`]; closing is a [`Room`].
 pub struct PresenterSession {
     signaling: SignalingClient,
     signaling_events: mpsc::UnboundedReceiver<SignalingEvent>,
     updates: mpsc::UnboundedSender<PresenterUpdate>,
     commands: mpsc::UnboundedReceiver<PresenterCommand>,
-    /// Consumed when the broadcast starts on first authentication.
-    source: Option<SourceConfig>,
-    /// The presenter's self-preview sink, handed to the broadcast at start.
-    preview_frames: Option<FrameSink>,
-    audio: AudioCapture,
-    audio_exclude: Option<Vec<String>>,
-    /// Fires every 500 ms while the watchdog is configured.
-    audio_watch: Option<tokio::time::Interval>,
-    /// An in-flight watchdog poll of the audio graph; ticks are skipped
-    /// while one is pending so a wedged `pw-dump` cannot pile up tasks.
-    audio_probe: Option<tokio::task::JoinHandle<Option<Vec<String>>>>,
+    audio: AudioPlan,
     video_codecs: Vec<VideoCodecId>,
     frame_rate: u32,
     capture_ceiling: Option<(u32, u32)>,
@@ -210,31 +712,13 @@ pub struct PresenterSession {
     force_relay: bool,
     display_name: String,
     auto_approve: bool,
+    /// The room's sharing state as this session drives it. The broadcast's
+    /// pause valves follow it; [`Self::apply_sharing`] changes both together.
     sharing: SharingState,
-    broadcast: Option<Broadcast>,
-    broadcast_events: Option<mpsc::UnboundedReceiver<BroadcastEvent>>,
+    media: Media,
     self_peer_id: Option<String>,
-    /// The room actor registers the session before the auth reply is written,
-    /// so a `room:snapshot` can arrive on the wire ahead of `auth:succeeded`
-    /// while reflecting newer room state. It is held here and re-applied once
-    /// the broadcast exists, or its viewers would never get connections.
-    pending_snapshot: Option<RoomSnapshot>,
-    /// Chat sent before the broadcast exists, flushed once it starts.
-    pending_chat: Vec<String>,
-    active_viewers: HashSet<String>,
-    approvals_sent: HashSet<String>,
-    /// Pending viewers already surfaced as `JoinRequested`, so a snapshot on
-    /// resume does not repeat requests the host has seen.
-    announced_requests: HashSet<String>,
-    /// Viewers with an ICE restart in flight. A viewer leaves the set when it
-    /// reconnects; one still present when its recovery deadline fires is
-    /// rebuilt. Guards against stacking restarts on repeated failure events.
-    recovering: HashSet<String>,
-    recovery_deadlines: mpsc::UnboundedSender<String>,
-    recovery_fired: mpsc::UnboundedReceiver<String>,
-    /// Armed by `CloseRoom`; firing before `room:closed` arrives finishes the
-    /// session anyway.
-    close_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    viewers: Viewers,
+    room: Room,
     /// Fires shortly before the current ICE configuration's TURN credentials
     /// expire; an `ice:refresh` keeps restarts and rebuilds relay-capable.
     ice_refresh: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -252,7 +736,6 @@ impl PresenterSession {
             room_id: config.room_id.clone(),
             presenter_secret: config.presenter_secret.expose_secret().to_owned(),
         };
-        let (recovery_deadlines, recovery_fired) = mpsc::unbounded_channel();
         let (signaling, signaling_events) = SignalingClient::connect(SignalingConfig {
             url: config.signaling_url,
             origin: config.origin,
@@ -270,16 +753,7 @@ impl PresenterSession {
             signaling_events,
             updates,
             commands,
-            source: config.source,
-            preview_frames: config.preview_frames,
-            audio: config.audio,
-            audio_watch: config.audio_exclude.as_ref().map(|_| {
-                let mut interval = tokio::time::interval(Duration::from_millis(500));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                interval
-            }),
-            audio_exclude: config.audio_exclude,
-            audio_probe: None,
+            audio: AudioPlan::new(config.audio, config.audio_exclude),
             video_codecs: config.video_codecs,
             frame_rate: config.frame_rate,
             capture_ceiling: config.capture_ceiling,
@@ -291,33 +765,40 @@ impl PresenterSession {
                 .unwrap_or_else(|| "Presenter".to_owned()),
             auto_approve: config.auto_approve,
             sharing,
-            broadcast: None,
-            broadcast_events: None,
+            media: Media::Starting {
+                source: config.source,
+                preview: config.preview_frames,
+                snapshot: None,
+                chat: Vec::new(),
+            },
             self_peer_id: None,
-            pending_snapshot: None,
-            pending_chat: Vec::new(),
-            active_viewers: HashSet::new(),
-            approvals_sent: HashSet::new(),
-            announced_requests: HashSet::new(),
-            recovering: HashSet::new(),
-            recovery_deadlines,
-            recovery_fired,
-            close_deadline: None,
+            viewers: Viewers::default(),
+            room: Room::Open,
             ice_refresh: None,
         }
     }
 
     pub async fn run(mut self) -> Result<PresenterEnd, PresenterError> {
+        let mut meter_tick = tokio::time::interval(Duration::from_millis(200));
+        meter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let broadcast_event = async {
-                match &mut self.broadcast_events {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending().await,
+                match &mut self.media {
+                    Media::Running { events, .. } => events.recv().await,
+                    Media::Starting { .. } | Media::Ended => std::future::pending().await,
                 }
             };
-            let close_timeout = async {
-                match &mut self.close_deadline {
-                    Some(sleep) => sleep.as_mut().await,
+            let room = self.room;
+            let close_timeout = async move {
+                match room {
+                    Room::Closing { deadline } => tokio::time::sleep_until(deadline).await,
+                    Room::Open => std::future::pending().await,
+                }
+            };
+            let next_recovery = self.viewers.next_deadline();
+            let recovery_due = async move {
+                match next_recovery {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
             };
@@ -327,44 +808,15 @@ impl PresenterSession {
                     None => std::future::pending().await,
                 }
             };
-            let audio_watch_due = async {
-                match &mut self.audio_watch {
-                    Some(interval) => {
-                        interval.tick().await;
-                    }
-                    None => std::future::pending().await,
-                }
-            };
-            let audio_probe_done = async {
-                match &mut self.audio_probe {
-                    Some(handle) => handle.await,
-                    None => std::future::pending().await,
-                }
-            };
+            let audio_watch = self.audio.next();
             tokio::select! {
-                () = audio_watch_due => {
-                    // Poll off-thread: pw-dump is a subprocess, and a wedged
-                    // audio graph must not stall signaling or chat.
-                    if self.audio_probe.is_none()
-                        && self.broadcast.is_some()
-                        && let Some(excluded) = self.audio_exclude.clone()
-                    {
-                        self.audio_probe = Some(tokio::task::spawn_blocking(move || {
-                            crate::audio_apps::excluded_mix_targets(&excluded)
-                        }));
-                    }
-                }
-                targets = audio_probe_done => {
-                    self.audio_probe = None;
-                    if let (Ok(Some(targets)), Some(broadcast)) = (targets, &self.broadcast) {
-                        broadcast.set_audio_streams(&targets);
-                    }
-                }
+                watch = audio_watch => self.handle_audio_watch(watch),
+                _ = meter_tick.tick(), if self.sharing == SharingState::Live => self.report_audio(),
                 command = self.commands.recv() => {
                     // A dropped command handle leaves the room open; closing
                     // is always an explicit CloseRoom.
                     let Some(command) = command else {
-                        return Ok(self.finish(PresenterEnd::Left));
+                        return Ok(self.leave());
                     };
                     if let Some(end) = self.handle_command(command) {
                         return Ok(end);
@@ -372,7 +824,7 @@ impl PresenterSession {
                 }
                 () = close_timeout => {
                     tracing::warn!("the room close was not confirmed in time; finishing anyway");
-                    return Ok(self.finish(PresenterEnd::RoomClosed));
+                    return Ok(self.finish(PresenterEnd::CloseUnconfirmed));
                 }
                 () = ice_refresh_due => {
                     self.signaling.send(ClientMessage::IceRefresh {
@@ -383,11 +835,7 @@ impl PresenterSession {
                     // and re-arms the timer from its expiry.
                     self.ice_refresh = Some(Box::pin(tokio::time::sleep(ice_refresh_retry())));
                 }
-                peer = self.recovery_fired.recv() => {
-                    if let Some(peer) = peer {
-                        self.rebuild_if_unrecovered(peer);
-                    }
-                }
+                () = recovery_due => self.settle_recoveries(),
                 event = broadcast_event => {
                     if let Some(event) = event {
                         self.handle_broadcast(event)?;
@@ -412,78 +860,145 @@ impl PresenterSession {
         }
     }
 
+    fn report_audio(&self) {
+        use clarity_media::OutgoingAudio;
+        let Some(broadcast) = self.broadcast() else {
+            return;
+        };
+        let mut reading = broadcast.outgoing_audio();
+        if let OutgoingAudio::Applications { sources, .. } = &mut reading
+            && let AudioPlan::Watched {
+                labels,
+                inspection_error,
+                ..
+            } = &self.audio
+        {
+            for id in sources.iter_mut() {
+                if let Some(label) = labels.get(id) {
+                    id.clone_from(label);
+                }
+            }
+            sources.sort();
+            sources.dedup();
+            if sources.is_empty()
+                && let Some(reason) = inspection_error
+            {
+                reading = OutgoingAudio::Unavailable(reason.clone());
+            }
+        }
+        let _ = self.updates.send(PresenterUpdate::Audio(reading));
+    }
+
+    fn handle_audio_watch(&mut self, watch: AudioWatch) {
+        let AudioPlan::Watched {
+            excluded,
+            probe,
+            labels,
+            inspection_error,
+            ..
+        } = &mut self.audio
+        else {
+            return;
+        };
+        match watch {
+            // Poll off-thread: pw-dump is a subprocess, and a wedged audio
+            // graph must not stall signaling or chat.
+            AudioWatch::Due => {
+                if matches!(self.media, Media::Running { .. }) {
+                    let excluded = excluded.clone();
+                    *probe = Some(tokio::task::spawn_blocking(move || {
+                        crate::audio_apps::default_audio_exclusion(&excluded)
+                    }));
+                }
+            }
+            AudioWatch::Polled(decision) => {
+                use crate::audio_apps::{DefaultAudioDecision, NoAudioReason};
+                *probe = None;
+                let apps = match decision {
+                    Some(DefaultAudioDecision::Share(apps)) => apps,
+                    Some(DefaultAudioDecision::NoAudio(NoAudioReason::GraphUnreadable(reason))) => {
+                        *inspection_error = Some(reason);
+                        return;
+                    }
+                    Some(DefaultAudioDecision::NoAudio(_)) => Vec::new(),
+                    None => return,
+                };
+                *inspection_error = None;
+                *labels = apps
+                    .iter()
+                    .map(|app| (app.serial.to_string(), app.display_name()))
+                    .collect();
+                let targets = apps
+                    .iter()
+                    .map(|app| app.serial.to_string())
+                    .collect::<Vec<_>>();
+                if let Some(broadcast) = self.broadcast() {
+                    broadcast.set_audio_streams(&targets);
+                }
+            }
+        }
+    }
+
     fn handle_command(&mut self, command: PresenterCommand) -> Option<PresenterEnd> {
+        if let Room::Closing { .. } = self.room {
+            match command {
+                PresenterCommand::Leave => return Some(self.leave()),
+                PresenterCommand::Chat(_)
+                | PresenterCommand::RestartIce(_)
+                | PresenterCommand::SetDisplayName(_) => {}
+                ignored => {
+                    tracing::debug!(command = ?ignored, "ignoring a command while the room closes");
+                    return None;
+                }
+            }
+        }
         match command {
             PresenterCommand::Chat(text) => {
                 if let Some(envelope) = chat_envelope(&self.display_name, &text) {
-                    match &self.broadcast {
-                        Some(broadcast) => broadcast.send_chat(&envelope),
-                        None => queue_chat(&mut self.pending_chat, envelope),
+                    match &mut self.media {
+                        Media::Running { broadcast, .. } => broadcast.send_chat(&envelope),
+                        Media::Starting { chat, .. } => queue_chat(chat, envelope),
+                        Media::Ended => {}
                     }
                 } else {
                     tracing::warn!("dropping an oversized outbound chat message");
                 }
             }
-            PresenterCommand::StartShare(source) | PresenterCommand::SwitchSource(source) => {
-                self.share(source);
-            }
+            PresenterCommand::StartShare(source) => self.share(source),
+            PresenterCommand::SwitchSource(source) => self.switch_source(source),
             PresenterCommand::PauseShare => {
-                if self.sharing == SharingState::Live
-                    && let Some(broadcast) = &self.broadcast
-                {
-                    broadcast.pause();
-                    self.set_sharing(SharingState::Paused);
+                if self.sharing == SharingState::Live {
+                    self.apply_sharing(SharingState::Paused);
                 }
             }
             PresenterCommand::ResumeShare => {
-                if self.sharing == SharingState::Paused
-                    && let Some(broadcast) = &self.broadcast
-                {
-                    broadcast.resume();
-                    self.set_sharing(SharingState::Live);
+                if self.sharing == SharingState::Paused {
+                    self.apply_sharing(SharingState::Live);
                 }
             }
-            PresenterCommand::StopShare => match &self.broadcast {
-                Some(broadcast) => match broadcast.idle() {
-                    Ok(()) => {
-                        // A share stopped while paused must not leave the
-                        // pause valves dropping the idle placeholder.
-                        broadcast.resume();
-                        self.set_sharing(SharingState::Idle);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "the share could not be stopped");
-                        let _ = self.updates.send(PresenterUpdate::ShareFailed {
-                            message: error.to_string(),
-                        });
-                    }
-                },
-                None => {
-                    self.source = None;
-                    self.set_sharing(SharingState::Idle);
-                }
-            },
+            PresenterCommand::StopShare => self.stop_share(),
             PresenterCommand::CloseRoom => {
                 self.signaling.send(ClientMessage::RoomClose {
                     protocol_version: PROTOCOL_VERSION,
                     request_id: new_request_id(),
                 });
-                if self.close_deadline.is_none() {
-                    self.close_deadline = Some(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT)));
+                tracing::debug!(from = "open", to = "closing", "room state");
+                self.room = Room::Closing {
+                    deadline: Instant::now() + CLOSE_TIMEOUT,
+                };
+            }
+            PresenterCommand::Leave => return Some(self.leave()),
+            PresenterCommand::ApproveViewer(peer_id) => {
+                if let Some(request_id) = self.viewers.approve(&peer_id) {
+                    self.signaling.send(ClientMessage::ViewerApprove {
+                        protocol_version: PROTOCOL_VERSION,
+                        request_id,
+                        peer_id,
+                    });
                 }
             }
-            PresenterCommand::Leave => return Some(self.finish(PresenterEnd::Left)),
-            PresenterCommand::ApproveViewer(peer_id) => {
-                self.approvals_sent.insert(peer_id.clone());
-                self.signaling.send(ClientMessage::ViewerApprove {
-                    protocol_version: PROTOCOL_VERSION,
-                    request_id: new_request_id(),
-                    peer_id,
-                });
-            }
             PresenterCommand::RejectViewer(peer_id) => {
-                self.approvals_sent.remove(&peer_id);
-                self.announced_requests.remove(&peer_id);
+                self.viewers.reject(&peer_id);
                 self.signaling.send(ClientMessage::ViewerReject {
                     protocol_version: PROTOCOL_VERSION,
                     request_id: new_request_id(),
@@ -497,7 +1012,7 @@ impl PresenterSession {
                     peer_id,
                 });
             }
-            PresenterCommand::RestartIce(peer_id) => self.begin_recovery(peer_id),
+            PresenterCommand::RestartIce(peer_id) => self.restart_ice(&peer_id),
             PresenterCommand::SetDisplayName(name) => {
                 // The presenter's name lives only in the chat envelope; the
                 // server tracks display names for viewers alone.
@@ -508,30 +1023,69 @@ impl PresenterSession {
     }
 
     /// Starts or switches the shared capture; replacing the capture head
-    /// covers both, without touching viewer connections.
+    /// covers both, without touching viewer connections. The room goes live.
     fn share(&mut self, source: SourceConfig) {
-        match &self.broadcast {
-            Some(broadcast) => match broadcast.replace_source(source) {
-                Ok(()) => {
-                    // Going live always streams: a pause carried over from an
-                    // earlier share (Pause -> Stop -> Start) would otherwise
-                    // leave every viewer valve dropping while the room
-                    // announces Live, with no ResumeShare able to clear it.
-                    broadcast.resume();
-                    self.set_sharing(SharingState::Live);
-                }
+        match &mut self.media {
+            Media::Running { broadcast, .. } => match broadcast.replace_source(source) {
+                Ok(()) => self.apply_sharing(SharingState::Live),
+                Err(error) => self.share_failed(&error),
+            },
+            // Not authenticated yet: hold the capture for the broadcast start.
+            Media::Starting { source: held, .. } => {
+                *held = Some(source);
+                self.apply_sharing(SharingState::Live);
+            }
+            Media::Ended => {}
+        }
+    }
+
+    /// Swaps the shared capture, keeping the room live or paused as it was.
+    fn switch_source(&mut self, source: SourceConfig) {
+        if self.sharing == SharingState::Idle {
+            self.share(source);
+            return;
+        }
+        let sharing = self.sharing;
+        match &mut self.media {
+            Media::Running { broadcast, .. } => match broadcast.replace_source(source) {
+                Ok(()) => self.apply_sharing(sharing),
+                Err(error) => self.share_failed(&error),
+            },
+            Media::Starting { source: held, .. } => *held = Some(source),
+            Media::Ended => {}
+        }
+    }
+
+    fn stop_share(&mut self) {
+        match &mut self.media {
+            Media::Running { broadcast, .. } => match broadcast.idle() {
+                Ok(()) => self.apply_sharing(SharingState::Idle),
                 Err(error) => {
-                    tracing::warn!(%error, "the capture could not be shared");
+                    tracing::warn!(%error, "the share could not be stopped");
                     let _ = self.updates.send(PresenterUpdate::ShareFailed {
                         message: error.to_string(),
                     });
                 }
             },
-            // Not authenticated yet: hold the capture for the broadcast start.
-            None => {
-                self.source = Some(source);
-                self.set_sharing(SharingState::Live);
+            Media::Starting { source, .. } => {
+                *source = None;
+                self.apply_sharing(SharingState::Idle);
             }
+            Media::Ended => {}
+        }
+    }
+
+    fn share_failed(&self, error: &BroadcastError) {
+        tracing::warn!(%error, "the capture could not be shared");
+        let _ = self.updates.send(PresenterUpdate::ShareFailed {
+            message: error.to_string(),
+        });
+    }
+
+    fn broadcast(&self) -> Option<&Broadcast> {
+        match &self.media {
+            Media::Running { broadcast, .. } => Some(broadcast),
+            Media::Starting { .. } | Media::Ended => None,
         }
     }
 
@@ -552,12 +1106,12 @@ impl PresenterSession {
                     .is_some_and(|known| known != peer_id);
                 self.self_peer_id = Some(peer_id);
                 self.schedule_ice_refresh(&ice_configuration.expires_at);
-                match &self.broadcast {
+                let buffered = match &self.media {
                     // Re-authentication after a signaling drop: the broadcast
                     // and every viewer connection keep running; only the ICE
                     // configuration is refreshed in case TURN credentials
                     // rotated. Media is never torn down for a signaling blip.
-                    Some(broadcast) => {
+                    Media::Running { broadcast, .. } => {
                         broadcast.set_ice(&ice_configuration);
                         if fresh_identity {
                             // The resume window lapsed and this is a fresh
@@ -565,32 +1119,15 @@ impl PresenterSession {
                             // still hold working media, so each is re-offered
                             // via an ICE restart to converge signaling routes
                             // on the new peer id.
-                            let peers: Vec<String> = self.active_viewers.iter().cloned().collect();
-                            self.recovering.clear();
-                            for peer in peers {
-                                self.begin_recovery(peer);
+                            for peer in self.viewers.restart_all(Instant::now()) {
+                                broadcast.restart_ice(&peer);
                             }
                         }
+                        None
                     }
-                    None => {
-                        let source = self.source.take().unwrap_or(SourceConfig::Idle);
-                        let (broadcast, events) = Broadcast::start(BroadcastConfig {
-                            source,
-                            audio: self.audio.clone(),
-                            video_codecs: self.video_codecs.clone(),
-                            frame_rate: self.frame_rate,
-                            ice: ice_configuration,
-                            force_relay: self.force_relay,
-                            preview_frames: self.preview_frames.take(),
-                            capture_ceiling: self.capture_ceiling,
-                        })?;
-                        for envelope in self.pending_chat.drain(..) {
-                            broadcast.send_chat(&envelope);
-                        }
-                        self.broadcast = Some(broadcast);
-                        self.broadcast_events = Some(events);
-                    }
-                }
+                    Media::Starting { .. } => self.start_broadcast(ice_configuration)?,
+                    Media::Ended => None,
+                };
                 // Converge the server on this session's sharing state, then
                 // report it so a GUI has the initial value.
                 self.announce_sharing();
@@ -600,7 +1137,7 @@ impl PresenterSession {
                 self.apply_snapshot(&snapshot);
                 // A snapshot that outran auth:succeeded is newer than the auth
                 // outcome's; apply it last so its membership wins.
-                if let Some(buffered) = self.pending_snapshot.take() {
+                if let Some(buffered) = buffered {
                     self.apply_snapshot(&buffered);
                 }
             }
@@ -611,8 +1148,17 @@ impl PresenterSession {
                 display_name,
                 ..
             } => {
-                if let Some(broadcast) = &self.broadcast {
+                if let Some(broadcast) = self.broadcast() {
                     broadcast.set_viewer_display_name(&peer_id, display_name.as_deref());
+                }
+            }
+            ServerMessage::ViewerResumed {
+                peer_id,
+                needs_offer: Some(true),
+                ..
+            } => {
+                if self.viewers.replace_transport(&peer_id) {
+                    self.rebuild_viewer(peer_id);
                 }
             }
             ServerMessage::ViewerLeft { peer_id, .. }
@@ -624,7 +1170,7 @@ impl PresenterSession {
                 sdp,
                 ..
             } => {
-                if let Some(broadcast) = &self.broadcast
+                if let Some(broadcast) = self.broadcast()
                     && broadcast.accept_answer(&source_peer_id, &sdp).is_err()
                 {
                     tracing::warn!("a viewer sent an unusable answer; awaiting renegotiation");
@@ -636,7 +1182,7 @@ impl PresenterSession {
                 sdp_m_line_index,
                 ..
             } => {
-                if let Some(broadcast) = &self.broadcast {
+                if let Some(broadcast) = self.broadcast() {
                     broadcast.add_remote_candidate(
                         &source_peer_id,
                         u32::from(sdp_m_line_index.unwrap_or(0)),
@@ -647,11 +1193,11 @@ impl PresenterSession {
             ServerMessage::SignalIceRestart { source_peer_id, .. } => {
                 // A viewer that detected its own connection failing asks for a
                 // restart; drive it through the same escalating recovery.
-                self.begin_recovery(source_peer_id);
+                self.restart_ice(&source_peer_id);
             }
             ServerMessage::IceConfiguration { configuration, .. } => {
                 self.schedule_ice_refresh(&configuration.expires_at);
-                if let Some(broadcast) = &self.broadcast {
+                if let Some(broadcast) = self.broadcast() {
                     broadcast.set_ice(&configuration);
                 }
             }
@@ -665,7 +1211,12 @@ impl PresenterSession {
                 self.finish_broadcast();
                 return Err(PresenterError::AuthenticationFailed(message));
             }
-            ServerMessage::Error { code, message, .. } => match code {
+            ServerMessage::Error {
+                code,
+                message,
+                request_id,
+                ..
+            } => match code {
                 ErrorCode::RoomClosed => {
                     return Ok(Some(self.finish(PresenterEnd::RoomClosed)));
                 }
@@ -673,12 +1224,62 @@ impl PresenterSession {
                     return Ok(Some(self.finish(PresenterEnd::RoomExpired)));
                 }
                 // A rejected message (a kick for a viewer that already left,
-                // a replayed approval, a rate limit) must not end the room.
-                _ => tracing::warn!(?code, %message, "the server rejected a message"),
+                // a replayed approval, a rate limit) must not end the room. A
+                // refused approval (the room is full) leaves the viewer
+                // pending, so it is asked about again when the room next
+                // lists it, typically once a slot frees.
+                _ => match request_id
+                    .as_deref()
+                    .and_then(|request_id| self.viewers.on_refused(request_id))
+                {
+                    Some(peer_id) => tracing::warn!(
+                        viewer = %peer_id,
+                        ?code,
+                        %message,
+                        "the server refused an approval; the request stands"
+                    ),
+                    None => tracing::warn!(?code, %message, "the server rejected a message"),
+                },
             },
             _ => {}
         }
         Ok(None)
+    }
+
+    /// Starts the broadcast on first authentication from everything held in
+    /// [`Media::Starting`]. Returns the snapshot that outran `auth:succeeded`,
+    /// if one did.
+    fn start_broadcast(
+        &mut self,
+        ice: IceConfiguration,
+    ) -> Result<Option<RoomSnapshot>, PresenterError> {
+        let Media::Starting {
+            source,
+            preview,
+            snapshot,
+            chat,
+        } = std::mem::replace(&mut self.media, Media::Ended)
+        else {
+            return Ok(None);
+        };
+        let (broadcast, events) = Broadcast::start(BroadcastConfig {
+            source: source.unwrap_or(SourceConfig::Idle),
+            audio: self.audio.capture(),
+            video_codecs: self.video_codecs.clone(),
+            frame_rate: self.frame_rate,
+            ice,
+            force_relay: self.force_relay,
+            preview_frames: preview,
+            capture_ceiling: self.capture_ceiling,
+        })?;
+        for envelope in chat {
+            broadcast.send_chat(&envelope);
+        }
+        self.media = Media::Running { broadcast, events };
+        // A pause made before authentication holds: no viewer exists yet, and
+        // viewers added while paused start paused.
+        self.sync_pause();
+        Ok(snapshot)
     }
 
     fn handle_broadcast(&mut self, event: BroadcastEvent) -> Result<(), PresenterError> {
@@ -723,12 +1324,10 @@ impl PresenterSession {
                 });
             }
             BroadcastEvent::ViewerConnection { peer_id, state } => {
-                match state {
-                    ConnectionState::Failed => self.begin_recovery(peer_id.clone()),
-                    ConnectionState::Connected => {
-                        self.recovering.remove(&peer_id);
-                    }
-                    _ => {}
+                if self.viewers.on_connection(&peer_id, state, Instant::now())
+                    && let Some(broadcast) = self.broadcast()
+                {
+                    broadcast.restart_ice(&peer_id);
                 }
                 let _ = self
                     .updates
@@ -738,6 +1337,16 @@ impl PresenterSession {
                 let _ = self
                     .updates
                     .send(PresenterUpdate::ViewerStats { peer_id, stats });
+            }
+            BroadcastEvent::CaptureLost { source_id, message } => {
+                if let Media::Running { broadcast, .. } = &mut self.media
+                    && broadcast
+                        .idle_if_source(&source_id)
+                        .map_err(|error| PresenterError::Broadcast(error.to_string()))?
+                {
+                    self.apply_sharing(SharingState::Idle);
+                    let _ = self.updates.send(PresenterUpdate::CaptureLost { message });
+                }
             }
             BroadcastEvent::Ended { reason } => {
                 self.finish_broadcast();
@@ -756,38 +1365,41 @@ impl PresenterSession {
     }
 
     /// Starts recovering one viewer: an ICE restart now, and a deadline after
-    /// which the connection is rebuilt if it has not come back. A restart
-    /// already in flight for the viewer is left to run rather than stacked.
-    fn begin_recovery(&mut self, peer_id: String) {
-        if !self.active_viewers.contains(&peer_id) || !self.recovering.insert(peer_id.clone()) {
-            return;
+    /// which the connection is rebuilt unless it is connected again.
+    fn restart_ice(&mut self, peer_id: &str) {
+        if self.viewers.restart(peer_id, Instant::now())
+            && let Some(broadcast) = self.broadcast()
+        {
+            broadcast.restart_ice(peer_id);
         }
-        if let Some(broadcast) = &self.broadcast {
-            broadcast.restart_ice(&peer_id);
-        }
-        let deadline = self.recovery_deadlines.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(RECOVERY_TIMEOUT).await;
-            let _ = deadline.send(peer_id);
-        });
     }
 
-    /// Fires when a viewer's recovery deadline elapses. Still being in the
-    /// recovering set means the ICE restart never reconnected it, so the
-    /// connection is torn down and rebuilt from a fresh encoder and transport.
-    fn rebuild_if_unrecovered(&mut self, peer_id: String) {
-        if !self.recovering.remove(&peer_id) || !self.active_viewers.contains(&peer_id) {
-            return;
+    /// Fires at the earliest recovery deadline. A connection still not
+    /// connected by its deadline is torn down and rebuilt from a fresh
+    /// encoder and transport.
+    fn settle_recoveries(&mut self) {
+        for peer_id in self.viewers.take_overdue(Instant::now()) {
+            tracing::warn!(viewer = %peer_id, "ICE restart did not recover; rebuilding the connection");
+            self.rebuild_viewer(peer_id);
         }
-        let Some(broadcast) = &self.broadcast else {
+    }
+
+    fn rebuild_viewer(&mut self, peer_id: String) {
+        let settings = self.encoder_settings();
+        let Some(broadcast) = self.broadcast() else {
             return;
         };
-        tracing::warn!(viewer = %peer_id, "ICE restart did not recover; rebuilding the connection");
+        // Removing forgets the name relayed chat is stamped with; keep it,
+        // or the rebuilt viewer's chat reads "Viewer" until the next snapshot.
+        let display_name = broadcast.viewer_display_name(&peer_id);
         broadcast.remove_viewer(&peer_id);
-        if let Err(error) = broadcast.add_viewer(&peer_id, self.encoder_settings()) {
-            tracing::warn!(%error, viewer = %peer_id, "the rebuilt connection could not be created");
-            self.active_viewers.remove(&peer_id);
-            let _ = self.updates.send(PresenterUpdate::ViewerLeft { peer_id });
+        match broadcast.add_viewer(&peer_id, settings) {
+            Ok(()) => broadcast.set_viewer_display_name(&peer_id, display_name.as_deref()),
+            Err(error) => {
+                tracing::warn!(%error, viewer = %peer_id, "the rebuilt connection could not be created");
+                self.viewers.remove(&peer_id);
+                let _ = self.updates.send(PresenterUpdate::ViewerLeft { peer_id });
+            }
         }
     }
 
@@ -799,32 +1411,44 @@ impl PresenterSession {
         let _ = self.updates.send(PresenterUpdate::RoomExpiry {
             expires_in_seconds: snapshot.expires_in_seconds,
         });
+        let approved: HashSet<&str> = snapshot
+            .approved_viewers
+            .iter()
+            .map(|viewer| viewer.peer_id.as_str())
+            .collect();
+        let pending: HashSet<&str> = snapshot
+            .pending_viewers
+            .iter()
+            .map(|viewer| viewer.peer_id.as_str())
+            .collect();
+        let withdrawn = self
+            .viewers
+            .forget_unlisted(|peer_id| pending.contains(peer_id) || approved.contains(peer_id));
+        for peer_id in withdrawn {
+            let _ = self.updates.send(PresenterUpdate::ViewerLeft { peer_id });
+        }
         for viewer in &snapshot.pending_viewers {
             self.note_pending(viewer);
         }
-        if self.broadcast.is_none() {
-            self.pending_snapshot = Some(snapshot.clone());
+        if let Media::Starting {
+            snapshot: buffered, ..
+        } = &mut self.media
+        {
+            *buffered = Some(snapshot.clone());
             return;
         }
-        let approved: HashSet<String> = snapshot
-            .approved_viewers
-            .iter()
-            .map(|viewer| viewer.peer_id.clone())
-            .collect();
         let settings = self.encoder_settings();
+        let Media::Running { broadcast, .. } = &self.media else {
+            return;
+        };
         for viewer in &snapshot.approved_viewers {
             let peer_id = &viewer.peer_id;
             // Relayed chat is stamped with the server-known name, so keep the
             // broadcast's map current even for viewers already connected.
-            if let Some(broadcast) = &self.broadcast {
-                broadcast.set_viewer_display_name(peer_id, viewer.display_name.as_deref());
-            }
-            if !self.active_viewers.insert(peer_id.clone()) {
+            broadcast.set_viewer_display_name(peer_id, viewer.display_name.as_deref());
+            if !self.viewers.admit(peer_id) {
                 continue;
             }
-            let Some(broadcast) = &self.broadcast else {
-                break;
-            };
             match broadcast.add_viewer(peer_id, settings) {
                 Ok(()) => {
                     let _ = self.updates.send(PresenterUpdate::ViewerJoined {
@@ -834,27 +1458,28 @@ impl PresenterSession {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "a viewer connection could not be created");
-                    self.active_viewers.remove(peer_id);
+                    self.viewers.remove(peer_id);
                 }
             }
         }
-        let departed: Vec<String> = self.active_viewers.difference(&approved).cloned().collect();
-        for peer_id in departed {
+        for peer_id in self.viewers.departed(&approved) {
             self.drop_viewer(&peer_id);
         }
     }
 
     /// Reports a join request once, and answers it immediately when
-    /// auto-approval is on.
+    /// auto-approval is on and the room is not closing.
     fn note_pending(&mut self, viewer: &PeerSnapshot) {
-        if self.auto_approve && self.approvals_sent.insert(viewer.peer_id.clone()) {
+        let auto_approve = self.auto_approve && self.room == Room::Open;
+        let noted = self.viewers.on_pending(&viewer.peer_id, auto_approve);
+        if let Some(request_id) = noted.approve {
             self.signaling.send(ClientMessage::ViewerApprove {
                 protocol_version: PROTOCOL_VERSION,
-                request_id: new_request_id(),
+                request_id,
                 peer_id: viewer.peer_id.clone(),
             });
         }
-        if self.announced_requests.insert(viewer.peer_id.clone()) {
+        if noted.announce {
             let _ = self.updates.send(PresenterUpdate::JoinRequested {
                 peer_id: viewer.peer_id.clone(),
                 display_name: viewer.display_name.clone(),
@@ -863,15 +1488,17 @@ impl PresenterSession {
         }
     }
 
+    /// Forgets a viewer that left or was kicked: an active one loses its
+    /// connection, a pending one's request is withdrawn.
     fn drop_viewer(&mut self, peer_id: &str) {
-        self.approvals_sent.remove(peer_id);
-        self.announced_requests.remove(peer_id);
-        self.recovering.remove(peer_id);
-        if !self.active_viewers.remove(peer_id) {
-            return;
-        }
-        if let Some(broadcast) = &self.broadcast {
-            broadcast.remove_viewer(peer_id);
+        match self.viewers.remove(peer_id) {
+            Some(Viewer::Active { .. }) => {
+                if let Some(broadcast) = self.broadcast() {
+                    broadcast.remove_viewer(peer_id);
+                }
+            }
+            Some(Viewer::Pending { .. }) => {}
+            None => return,
         }
         let _ = self.updates.send(PresenterUpdate::ViewerLeft {
             peer_id: peer_id.to_owned(),
@@ -884,10 +1511,30 @@ impl PresenterSession {
         self.ice_refresh = Some(Box::pin(tokio::time::sleep(ice_refresh_delay(expires_at))));
     }
 
-    fn set_sharing(&mut self, state: SharingState) {
-        self.sharing = state;
+    /// Moves the room to `target`: the one place the session's sharing state
+    /// and the broadcast's pause valves change, so they cannot drift apart.
+    fn apply_sharing(&mut self, target: SharingState) {
+        if self.sharing != target {
+            tracing::debug!(from = ?self.sharing, to = ?target, "sharing state");
+        }
+        self.sharing = target;
+        self.sync_pause();
         self.announce_sharing();
-        let _ = self.updates.send(PresenterUpdate::SharingState(state));
+        let _ = self.updates.send(PresenterUpdate::SharingState(target));
+    }
+
+    /// Sets the broadcast's pause valves from the sharing state. Only `Paused`
+    /// drops media: `Live` always streams, and `Idle` must not leave the
+    /// placeholder dropped, or a later share (Pause -> Stop -> Start) would
+    /// leave every viewer silent while the room announces Live.
+    fn sync_pause(&self) {
+        if let Some(broadcast) = self.broadcast() {
+            if self.sharing == SharingState::Paused {
+                broadcast.pause();
+            } else {
+                broadcast.resume();
+            }
+        }
     }
 
     fn announce_sharing(&self) {
@@ -898,6 +1545,16 @@ impl PresenterSession {
         });
     }
 
+    /// Disconnects without closing the room, or, while a close is pending,
+    /// stops waiting for its confirmation.
+    fn leave(&mut self) -> PresenterEnd {
+        let end = match self.room {
+            Room::Open => PresenterEnd::Left,
+            Room::Closing { .. } => PresenterEnd::CloseUnconfirmed,
+        };
+        self.finish(end)
+    }
+
     fn finish(&mut self, end: PresenterEnd) -> PresenterEnd {
         self.finish_broadcast();
         self.signaling.disconnect(false);
@@ -905,12 +1562,13 @@ impl PresenterSession {
     }
 
     fn finish_broadcast(&mut self) {
-        self.broadcast_events = None;
-        if let Some(broadcast) = self.broadcast.take() {
+        if let Media::Running { broadcast, events } =
+            std::mem::replace(&mut self.media, Media::Ended)
+        {
+            drop(events);
             broadcast.close();
         }
-        self.active_viewers.clear();
-        self.recovering.clear();
+        self.viewers.clear();
     }
 }
 
@@ -947,5 +1605,240 @@ mod chat_tests {
         }
         assert_eq!(queue.len(), CHAT_MAX_QUEUED_MESSAGES);
         assert_eq!(queue.first().map(String::as_str), Some("1"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER: &str = "viewer-1";
+
+    fn seconds(value: f64) -> Duration {
+        Duration::from_secs_f64(value)
+    }
+
+    fn recovery(viewers: &Viewers, peer_id: &str) -> Recovery {
+        match viewers.0.get(peer_id) {
+            Some(Viewer::Active { recovery, .. }) => *recovery,
+            other => panic!("{peer_id} is not active: {other:?}"),
+        }
+    }
+
+    /// An active viewer whose connection reached `Connected` at `t0`.
+    fn connected(t0: Instant) -> Viewers {
+        let mut viewers = Viewers::default();
+        assert!(viewers.admit(PEER));
+        assert!(!viewers.on_connection(PEER, ConnectionState::Connected, t0));
+        viewers
+    }
+
+    #[test]
+    fn a_resume_with_lost_media_replaces_the_transport_and_cancels_its_deadline() {
+        let now = Instant::now();
+        let mut viewers = connected(now);
+        assert!(viewers.restart(PEER, now));
+        assert!(viewers.replace_transport(PEER));
+        assert_eq!(
+            viewers.0[PEER],
+            Viewer::Active {
+                recovery: Recovery::Healthy,
+                connection: ConnectionState::New,
+            }
+        );
+        assert!(viewers.take_overdue(now + RECOVERY_TIMEOUT).is_empty());
+        assert!(!viewers.replace_transport("unknown"));
+    }
+
+    #[test]
+    fn a_failed_connection_restarts_and_is_rebuilt_if_still_down_at_its_deadline() {
+        let t0 = Instant::now();
+        let mut viewers = connected(t0);
+        assert!(viewers.on_connection(PEER, ConnectionState::Failed, t0));
+        assert_eq!(viewers.next_deadline(), Some(t0 + RECOVERY_TIMEOUT));
+        assert!(viewers.take_overdue(t0 + seconds(7.9)).is_empty());
+        assert_eq!(viewers.take_overdue(t0 + RECOVERY_TIMEOUT), [PEER]);
+        assert_eq!(
+            viewers.0[PEER],
+            Viewer::Active {
+                recovery: Recovery::Healthy,
+                connection: ConnectionState::New,
+            },
+            "the rebuilt connection starts over"
+        );
+        assert_eq!(viewers.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_restart_that_reconnects_is_not_rebuilt() {
+        let t0 = Instant::now();
+        let mut viewers = connected(t0);
+        assert!(viewers.on_connection(PEER, ConnectionState::Failed, t0));
+        assert!(!viewers.on_connection(PEER, ConnectionState::Connected, t0 + seconds(2.0)));
+        assert_eq!(recovery(&viewers, PEER), Recovery::Healthy);
+        assert!(viewers.take_overdue(t0 + seconds(30.0)).is_empty());
+    }
+
+    /// A restart on a connection that never left `Connected` (a manual
+    /// restart, a viewer's `signal:ice-restart`, or the fresh-identity
+    /// re-offer) recovered if the connection is still connected at the
+    /// deadline, even when no new `Connected` event arrived.
+    #[test]
+    fn a_restart_on_a_connected_link_is_not_rebuilt() {
+        let t0 = Instant::now();
+        let mut viewers = connected(t0);
+        assert!(viewers.restart(PEER, t0));
+        assert!(viewers.take_overdue(t0 + RECOVERY_TIMEOUT).is_empty());
+        assert_eq!(recovery(&viewers, PEER), Recovery::Healthy);
+
+        assert_eq!(viewers.restart_all(t0 + seconds(10.0)), [PEER]);
+        assert!(viewers.take_overdue(t0 + seconds(18.0)).is_empty());
+    }
+
+    /// Failed at t0, Connected at t2, Failed again at t5: the t0 episode's
+    /// deadline (t8) must not judge the t5 restart three seconds in.
+    #[test]
+    fn a_stale_deadline_does_not_cut_a_later_restart_short() {
+        let t0 = Instant::now();
+        let mut viewers = connected(t0);
+        assert!(viewers.on_connection(PEER, ConnectionState::Failed, t0));
+        viewers.on_connection(PEER, ConnectionState::Connected, t0 + seconds(2.0));
+        assert!(viewers.on_connection(PEER, ConnectionState::Failed, t0 + seconds(5.0)));
+
+        assert!(viewers.take_overdue(t0 + seconds(8.0)).is_empty());
+        assert_eq!(
+            recovery(&viewers, PEER),
+            Recovery::Restarting {
+                deadline: t0 + seconds(5.0) + RECOVERY_TIMEOUT
+            }
+        );
+        assert_eq!(viewers.take_overdue(t0 + seconds(13.0)), [PEER]);
+    }
+
+    #[test]
+    fn restarts_in_flight_are_not_stacked_but_a_fresh_identity_rearms_them() {
+        let t0 = Instant::now();
+        let mut viewers = connected(t0);
+        assert!(viewers.restart(PEER, t0));
+        assert!(
+            !viewers.restart(PEER, t0 + seconds(1.0)),
+            "already restarting"
+        );
+        assert!(!viewers.on_connection(PEER, ConnectionState::Failed, t0 + seconds(1.0)));
+        assert_eq!(viewers.next_deadline(), Some(t0 + RECOVERY_TIMEOUT));
+
+        assert_eq!(viewers.restart_all(t0 + seconds(4.0)), [PEER]);
+        assert_eq!(
+            viewers.next_deadline(),
+            Some(t0 + seconds(4.0) + RECOVERY_TIMEOUT)
+        );
+        assert!(
+            !viewers.restart("unknown", t0),
+            "only active viewers restart"
+        );
+    }
+
+    /// The server refuses an auto-approval while the room is full. The viewer
+    /// stays pending, and the next listing (a slot freed) approves it again.
+    /// Before, the refusal was only logged and the viewer waited forever.
+    #[test]
+    fn a_refused_approval_is_retried_when_the_viewer_is_listed_again() {
+        let mut viewers = Viewers::default();
+        let first = viewers.on_pending(PEER, true);
+        assert!(first.announce);
+        let request_id = first.approve.expect("auto-approved");
+        assert_eq!(
+            viewers.on_pending(PEER, true),
+            Noted {
+                announce: false,
+                approve: None
+            },
+            "a listing while the approval is in flight repeats nothing"
+        );
+
+        assert_eq!(viewers.on_refused("unrelated"), None);
+        assert_eq!(viewers.on_refused(&request_id).as_deref(), Some(PEER));
+        let retried = viewers.on_pending(PEER, true);
+        assert!(retried.announce, "the request surfaces again");
+        assert!(retried.approve.is_some_and(|retry| retry != request_id));
+    }
+
+    #[test]
+    fn manual_approval_waits_for_the_host_and_a_refusal_resurfaces_the_request() {
+        let mut viewers = Viewers::default();
+        let noted = viewers.on_pending(PEER, false);
+        assert!(noted.announce);
+        assert_eq!(noted.approve, None);
+        let request_id = viewers.approve(PEER).expect("approval sent");
+        assert_eq!(viewers.on_refused(&request_id).as_deref(), Some(PEER));
+        assert_eq!(
+            viewers.on_pending(PEER, false),
+            Noted {
+                announce: true,
+                approve: None
+            }
+        );
+
+        assert!(viewers.admit(PEER));
+        assert_eq!(viewers.approve(PEER), None, "an active viewer needs none");
+        assert!(!viewers.admit(PEER), "admitted once");
+    }
+
+    #[test]
+    fn snapshots_forget_unlisted_requests_and_list_departed_connections() {
+        let mut viewers = Viewers::default();
+        viewers.on_pending("stays", false);
+        viewers.on_pending("gone", false);
+        viewers.admit("active");
+        viewers.admit("leaving");
+        assert_eq!(
+            viewers.forget_unlisted(|peer_id| peer_id == "stays"),
+            ["gone"],
+            "an expired request is forgotten, and reported so"
+        );
+        assert!(viewers.0.contains_key("stays"));
+        assert!(!viewers.0.contains_key("gone"));
+        assert!(
+            viewers.is_active("leaving"),
+            "connections leave via departed"
+        );
+
+        let approved = HashSet::from(["active"]);
+        assert_eq!(viewers.departed(&approved), ["leaving"]);
+        viewers.reject("stays");
+        assert!(!viewers.0.contains_key("stays"));
+        viewers.reject("active");
+        assert!(
+            viewers.is_active("active"),
+            "the server decides for active viewers"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_per_stream_mix_is_watched() {
+        let excluded = Some(vec!["discord".to_owned()]);
+        let watched = AudioPlan::new(AudioCapture::Streams { targets: vec![] }, excluded.clone());
+        assert!(matches!(watched, AudioPlan::Watched { .. }));
+        assert!(matches!(
+            watched.capture(),
+            AudioCapture::Streams { targets } if targets.is_empty()
+        ));
+        assert!(matches!(
+            AudioPlan::new(AudioCapture::Disabled, excluded.clone()),
+            AudioPlan::Fixed(AudioCapture::Disabled)
+        ));
+        assert!(matches!(
+            AudioPlan::new(AudioCapture::SystemMix, excluded),
+            AudioPlan::Fixed(AudioCapture::SystemMix)
+        ));
+        assert!(matches!(
+            AudioPlan::new(
+                AudioCapture::Streams {
+                    targets: vec!["42".into()]
+                },
+                None
+            ),
+            AudioPlan::Fixed(AudioCapture::Streams { .. })
+        ));
     }
 }

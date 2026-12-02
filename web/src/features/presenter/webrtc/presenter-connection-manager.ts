@@ -27,6 +27,13 @@ import {
   WebRtcStatsCollector,
   type WebRtcMetrics,
 } from '@/lib/webrtc/stats-collector';
+import {
+  RECOVERY_GRACE_MS,
+  recoveryTransition,
+  type PeerRecovery,
+  type PeerRecoveryEvent,
+  type RestartSource,
+} from './peer-recovery-machine';
 
 export interface PresenterPeerStatus {
   peerId: string;
@@ -37,6 +44,7 @@ export interface PresenterPeerStatus {
   metrics?: WebRtcMetrics;
   lastAdaptationReason: string;
   iceRestartCount: number;
+  recovery: PeerRecovery;
 }
 
 interface PresenterConnectionManagerOptions {
@@ -60,7 +68,9 @@ interface PeerEntry {
   profile: EncodingProfile;
   lastAdaptationReason: string;
   iceRestartCount: number;
-  recoveryTimer: number | null;
+  recovery: PeerRecovery;
+  /** The grace-window timer, armed and cleared only by recovery effects. */
+  graceTimer: number | null;
   metrics?: WebRtcMetrics;
 }
 
@@ -134,10 +144,13 @@ export class PresenterConnectionManager {
     await this.#ensurePeer(peerId);
   }
 
-  /**
-   * Records the server-known display name chat from this viewer is stamped
-   * with when relayed; `null` falls back to "Viewer".
-   */
+  /** A resumed viewer no longer has the transport that answered our offer. */
+  public async replaceViewerConnection(peerId: string): Promise<void> {
+    const entry = this.#entries.get(peerId);
+    if (entry) await this.#rebuild(entry);
+    else await this.#ensurePeer(peerId);
+  }
+
   public setViewerDisplayName(peerId: string, displayName: string | null): void {
     this.#displayNames.set(peerId, displayName);
   }
@@ -151,7 +164,7 @@ export class PresenterConnectionManager {
   }
 
   #discardEntry(entry: PeerEntry): void {
-    if (entry.recoveryTimer !== null) window.clearTimeout(entry.recoveryTimer);
+    this.#cancelGrace(entry);
     entry.stats.stop();
     if (entry.chat) {
       entry.chat.onmessage = null;
@@ -176,10 +189,17 @@ export class PresenterConnectionManager {
   public async applyAnswer(peerId: string, sdp: string): Promise<void> {
     const entry = this.#entries.get(peerId);
     if (!entry) return;
+    // No offer is outstanding, so this answers one already answered;
+    // applying it again would fail or desynchronize the ICE credentials.
+    if (entry.connection.signalingState !== 'have-local-offer') return;
     await entry.connection.setRemoteDescription({ type: 'answer', sdp });
     for (const candidate of entry.queuedCandidates.splice(0)) {
       await entry.connection.addIceCandidate(candidate);
     }
+    await this.#recover(entry, {
+      type: 'ANSWERED',
+      connected: entry.connection.connectionState === 'connected',
+    });
   }
 
   public async addRemoteCandidate(peerId: string, candidate: RTCIceCandidateInit): Promise<void> {
@@ -192,13 +212,29 @@ export class PresenterConnectionManager {
     }
   }
 
-  public async restartIce(peerId: string): Promise<void> {
+  /**
+   * Asks for an ICE restart of one viewer's connection. A recovery already
+   * under way for that viewer absorbs the request instead of racing it.
+   */
+  public async restartIce(peerId: string, source: RestartSource = 'manual'): Promise<void> {
     const entry = this.#entries.get(peerId);
     if (!entry || entry.connection.signalingState === 'closed') return;
-    entry.iceRestartCount += 1;
-    entry.connection.restartIce();
-    await this.#negotiate(entry, true);
-    this.#emit(entry);
+    await this.#recover(entry, { type: 'RESTART', source });
+  }
+
+  /**
+   * Signaling is back: restarts that could not be signaled while it was down,
+   * and connections that failed meanwhile, are retried.
+   */
+  public async resumeRecovery(): Promise<void> {
+    await Promise.all(
+      [...this.#entries.values()].map((entry) =>
+        this.#recover(entry, {
+          type: 'SIGNALING_RESTORED',
+          failed: entry.connection.connectionState === 'failed',
+        }),
+      ),
+    );
   }
 
   public async replaceSource(stream: MediaStream): Promise<string[]> {
@@ -343,7 +379,7 @@ export class PresenterConnectionManager {
     this.#source = null;
   }
 
-  async #createPeer(peerId: string): Promise<void> {
+  async #createPeer(peerId: string, recovery: PeerRecovery = { kind: 'healthy' }): Promise<void> {
     if (!this.#iceConfiguration || !this.#approvedViewerIds.has(peerId)) return;
     const connection = new RTCPeerConnection({
       iceServers: toRtcIceServers(this.#iceConfiguration),
@@ -405,7 +441,8 @@ export class PresenterConnectionManager {
       profile: adaptation.profile,
       lastAdaptationReason: 'Initial profile selected.',
       iceRestartCount: 0,
-      recoveryTimer: null,
+      recovery,
+      graceTimer: null,
     };
     this.#entries.set(peerId, entry);
     connection.onicecandidate = ({ candidate }) => {
@@ -423,7 +460,11 @@ export class PresenterConnectionManager {
     };
     connection.onconnectionstatechange = () => {
       this.#emit(entry);
-      if (connection.connectionState === 'failed') void this.#recover(entry);
+      if (connection.connectionState === 'failed') {
+        void this.#recover(entry, { type: 'RESTART', source: 'failure' });
+      } else if (connection.connectionState === 'connected') {
+        void this.#recover(entry, { type: 'CONNECTED' });
+      }
     };
     connection.oniceconnectionstatechange = () => this.#emit(entry);
     try {
@@ -442,11 +483,12 @@ export class PresenterConnectionManager {
       return;
     }
     entry.stats.start();
+    if (entry.recovery.kind === 'rebuilding') this.#armGrace(entry);
     this.#options.diagnostics.record('peer.created', { peerId });
     this.#emit(entry);
   }
 
-  async #ensurePeer(peerId: string): Promise<void> {
+  async #ensurePeer(peerId: string, recovery?: PeerRecovery): Promise<void> {
     if (!this.#approvedViewerIds.has(peerId) || !this.#iceConfiguration) return;
     const existing = this.#creating.get(peerId);
     if (existing) {
@@ -457,7 +499,7 @@ export class PresenterConnectionManager {
       return;
     }
     if (this.#entries.has(peerId)) return;
-    const creation = this.#createPeer(peerId).finally(() => {
+    const creation = this.#createPeer(peerId, recovery).finally(() => {
       if (this.#creating.get(peerId) === creation) this.#creating.delete(peerId);
     });
     this.#creating.set(peerId, creation);
@@ -473,7 +515,9 @@ export class PresenterConnectionManager {
 
   async #negotiate(entry: PeerEntry, iceRestart: boolean): Promise<void> {
     const offer = await entry.connection.createOffer({ iceRestart });
+    if (!this.#entryIsActive(entry)) return;
     await entry.connection.setLocalDescription(offer);
+    if (!this.#entryIsActive(entry)) return;
     this.#options.sendSignal({
       type: 'signal:offer',
       protocolVersion: PROTOCOL_VERSION,
@@ -529,18 +573,75 @@ export class PresenterConnectionManager {
     this.#emit(entry);
   }
 
-  async #recover(entry: PeerEntry): Promise<void> {
-    if (entry.recoveryTimer !== null) return;
-    await this.restartIce(entry.peerId);
-    entry.recoveryTimer = window.setTimeout(() => {
-      entry.recoveryTimer = null;
-      if (entry.connection.connectionState === 'failed') {
-        const peerId = entry.peerId;
-        this.removeViewer(peerId);
-        this.#approvedViewerIds.add(peerId);
-        void this.#ensurePeer(peerId);
+  /** Applies one recovery event to a peer and performs its effects. */
+  async #recover(entry: PeerEntry, event: PeerRecoveryEvent): Promise<void> {
+    if (!this.#entryIsActive(entry)) return;
+    const from = entry.recovery;
+    const { state, effects } = recoveryTransition(from, event);
+    entry.recovery = state;
+    if (state === from) return;
+    this.#emit(entry);
+    for (const effect of effects) {
+      switch (effect) {
+        case 'arm-grace':
+          this.#armGrace(entry);
+          break;
+        case 'cancel-grace':
+          this.#cancelGrace(entry);
+          break;
+        case 'offer-ice-restart':
+          await this.#offerIceRestart(entry);
+          break;
+        case 'rebuild':
+          await this.#rebuild(entry);
+          break;
       }
-    }, 8_000);
+    }
+  }
+
+  async #offerIceRestart(entry: PeerEntry): Promise<void> {
+    entry.iceRestartCount += 1;
+    try {
+      entry.connection.restartIce();
+      await this.#negotiate(entry, true);
+    } catch {
+      // Typically signaling is down; the restart resumes once it is back.
+      await this.#recover(entry, { type: 'OFFER_UNSENT' });
+      return;
+    }
+    if (this.#entryIsActive(entry)) this.#emit(entry);
+  }
+
+  /**
+   * Replaces a connection an ICE restart could not recover with a fresh one
+   * for the same viewer, keeping its approval and server-known name.
+   */
+  async #rebuild(entry: PeerEntry): Promise<void> {
+    const { peerId } = entry;
+    this.#discardEntry(entry);
+    try {
+      await this.#ensurePeer(peerId, { kind: 'rebuilding' });
+    } catch {
+      // The snapshot on the next authentication recreates it.
+      this.#options.diagnostics.record('peer.rebuild-failed', { peerId });
+    }
+  }
+
+  #armGrace(entry: PeerEntry): void {
+    this.#cancelGrace(entry);
+    entry.graceTimer = window.setTimeout(() => {
+      entry.graceTimer = null;
+      void this.#recover(entry, {
+        type: 'GRACE_ELAPSED',
+        failed: entry.connection.connectionState === 'failed',
+      });
+    }, RECOVERY_GRACE_MS);
+  }
+
+  #cancelGrace(entry: PeerEntry): void {
+    if (entry.graceTimer === null) return;
+    window.clearTimeout(entry.graceTimer);
+    entry.graceTimer = null;
   }
 
   #onChatPayload(fromPeerId: string, payload: unknown): void {
@@ -578,6 +679,7 @@ export class PresenterConnectionManager {
       profile: entry.profile,
       lastAdaptationReason: entry.lastAdaptationReason,
       iceRestartCount: entry.iceRestartCount,
+      recovery: entry.recovery,
       metrics: entry.metrics,
     };
   }

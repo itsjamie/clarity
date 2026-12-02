@@ -198,6 +198,9 @@ async fn main() -> anyhow::Result<()> {
             let (audio, audio_exclude) = if no_audio {
                 (AudioCapture::Disabled, None)
             } else if all_audio || synthetic {
+                if all_audio && !synthetic {
+                    info!("sharing all system audio, including calls and notifications");
+                }
                 (AudioCapture::SystemMix, None)
             } else if let Some(request) = audio_app {
                 let application = match request {
@@ -337,17 +340,27 @@ fn default_audio() -> (AudioCapture, Option<Vec<String>>) {
 /// error rather than silently sharing the audio it was meant to remove.
 fn audio_mix_except(excluded: &[String]) -> anyhow::Result<AudioCapture> {
     let kept = clarity_client::audio_apps::applications_except(excluded)?;
+    Ok(except_mix(&kept))
+}
+
+/// The mix an `--audio-except` share starts from: the applications playing
+/// now, less the excluded ones. Always a per-stream mix, an empty one
+/// included, since the watchdog can only add applications that start playing
+/// later to a mix that exists.
+fn except_mix(kept: &[clarity_client::audio_apps::AudioApplication]) -> AudioCapture {
     if kept.is_empty() {
-        warn!("only the excluded applications are playing; sharing without audio");
-        return Ok(AudioCapture::Disabled);
+        warn!(
+            "only the excluded applications are playing; sharing silence until something else plays"
+        );
+    } else {
+        info!(
+            sharing = %kept.iter().map(|app| app.display_name()).collect::<Vec<_>>().join(", "),
+            "sharing these applications' audio"
+        );
     }
-    info!(
-        sharing = %kept.iter().map(|app| app.display_name()).collect::<Vec<_>>().join(", "),
-        "sharing these applications' audio"
-    );
-    Ok(AudioCapture::Streams {
+    AudioCapture::Streams {
         targets: kept.iter().map(|app| app.serial.to_string()).collect(),
-    })
+    }
 }
 
 /// Numbered pick from the applications currently playing audio; a single
@@ -535,9 +548,13 @@ async fn present(
 
     let interrupt_commands = commands.clone();
     tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        info!("ending the room; press Ctrl+C again to stop waiting for the server to confirm");
+        let _ = interrupt_commands.send(PresenterCommand::CloseRoom);
         if tokio::signal::ctrl_c().await.is_ok() {
-            info!("ending the room");
-            let _ = interrupt_commands.send(PresenterCommand::CloseRoom);
+            let _ = interrupt_commands.send(PresenterCommand::Leave);
         }
     });
     let stdin_commands = commands.clone();
@@ -559,6 +576,10 @@ async fn present(
     printer.abort();
     match outcome? {
         PresenterEnd::RoomClosed => info!("the room was closed"),
+        PresenterEnd::CloseUnconfirmed => warn!(
+            "the server did not confirm the close; if the request never reached it, \
+             the room stays open until it expires"
+        ),
         PresenterEnd::RoomExpired => info!("the room expired"),
         PresenterEnd::Left => info!("left the room; it stays open until it expires"),
     }
@@ -610,6 +631,10 @@ fn report_presenter(update: PresenterUpdate) {
             sender,
             text,
         } => info!(viewer = %peer_id, "chat: {sender}: {text}"),
+        PresenterUpdate::Audio(reading) => {
+            tracing::debug!(target: "clarity::audio_meter", ?reading, "outgoing audio")
+        }
+        PresenterUpdate::CaptureLost { message } => warn!("{message} The room remains open."),
         PresenterUpdate::ShareFailed { message } => warn!("sharing failed: {message}"),
         PresenterUpdate::ViewerConnection { peer_id, state } => {
             tracing::debug!(viewer = %peer_id, ?state, "viewer connection state");
@@ -685,6 +710,9 @@ async fn view(
         EndReason::RoomClosed => info!("the presenter ended the room"),
         EndReason::RoomExpired => info!("the room expired"),
         EndReason::Rejected => info!("the presenter declined this join request"),
+        EndReason::RequestExpired => {
+            info!("the join request expired before the presenter answered it")
+        }
         EndReason::Kicked => info!("the presenter removed you from the room"),
         EndReason::Left => info!("left the room"),
     }
@@ -745,5 +773,32 @@ fn report(update: ViewerUpdate) {
                     .map_or_else(|| "?".to_owned(), |v| format!("{v:.0} ms")),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clarity_client::audio_apps::AudioApplication;
+
+    /// `--audio-except X` while only X plays must still open an (empty)
+    /// per-stream mix for the watchdog to grow. Before, it shared no audio at
+    /// all, so applications that started later were never heard, against the
+    /// flag's promise.
+    #[test]
+    fn an_exclusion_with_nothing_else_playing_still_opens_a_watchable_mix() {
+        assert!(matches!(
+            except_mix(&[]),
+            AudioCapture::Streams { targets } if targets.is_empty()
+        ));
+        let music = AudioApplication {
+            serial: 42,
+            label: "Music".into(),
+            binary: None,
+        };
+        assert!(matches!(
+            except_mix(&[music]),
+            AudioCapture::Streams { targets } if targets == ["42"]
+        ));
     }
 }

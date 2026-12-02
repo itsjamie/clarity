@@ -84,4 +84,4 @@ Adaptive mode uses smoothed samples, three unhealthy samples before degradation,
 
 ## Session recovery
 
-WebSocket loss schedules bounded reconnect attempts using the opaque resume token stored in `sessionStorage`. Healthy media remains open during signaling recovery. Presenter and viewer records have configurable grace windows. ICE failure triggers an isolated restart for that peer. Room closure, expiry, capture-ended events, and graceful server shutdown cancel timers, tracks, sockets, actors, and peer connections.
+Each recovery path below is an explicit state machine on every side of the connection; [STATE-MACHINES.md](STATE-MACHINES.md) maps them. WebSocket loss schedules bounded reconnect attempts using the opaque resume token stored in `sessionStorage`. Healthy media remains open during signaling recovery. Presenter and viewer records have configurable grace windows. ICE failure triggers an isolated restart for that peer. Room closure, expiry, capture-ended events, and graceful server shutdown cancel timers, tracks, sockets, actors, and peer connections.

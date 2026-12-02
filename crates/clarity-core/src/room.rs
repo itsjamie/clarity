@@ -186,6 +186,7 @@ pub enum RoomCommand {
     },
     Resume {
         resume_token: SecretString,
+        needs_offer: bool,
         session: SessionHandle,
         reply: oneshot::Sender<CommandResult<AuthOutcome>>,
     },
@@ -235,6 +236,14 @@ pub enum RoomCommand {
     Disconnect {
         session: ConnectionIdentity,
     },
+    /// The transport dropped `connection_id` before authentication finished
+    /// (it timed out, or the success reply could not be sent). The peer id
+    /// may never have reached the transport, so the room finds the peer, if
+    /// it committed one, by connection alone and detaches it as on
+    /// `Disconnect`.
+    Abandon {
+        connection_id: String,
+    },
     Leave {
         session: ConnectionIdentity,
     },
@@ -259,21 +268,210 @@ pub enum RoomCommand {
     Shutdown,
 }
 
+/// A peer's signaling link: whether a live transport connection can carry
+/// messages to it. It is independent of admission, and it is the only place
+/// a connection's outbound queue lives.
+///
+/// ```text
+/// authentication ............................. -> Attached
+/// Attached --Disconnect for its connection,
+///            or a failed send on its queue ..... -> Detached { since: now, resume_until: now + grace }
+/// Attached | Detached --resume, or a fresh
+///            presenter authentication ......... -> Attached (the new connection)
+/// Detached past resume_until ................. the token no longer resumes: the presenter's
+///                                              room closes; a viewer is removed at
+///                                              since + 2 × grace
+/// ```
+///
+/// Invariants: only an attached link can send, and only to its own
+/// connection, so a superseded socket can neither hear nor act for its
+/// replacement. A detached link always carries its deadline, and detaching
+/// again never moves it. A token resumes an attached link at any time, since a
+/// client can notice a dead socket before the server's heartbeat does.
+#[derive(Debug)]
+enum Link {
+    Attached {
+        connection_id: String,
+        outbound: mpsc::Sender<ServerMessage>,
+        close: mpsc::UnboundedSender<()>,
+    },
+    Detached {
+        since: OffsetDateTime,
+        resume_until: OffsetDateTime,
+    },
+}
+
+impl Link {
+    fn attached(session: SessionHandle) -> Self {
+        Self::Attached {
+            connection_id: session.connection_id,
+            outbound: session.outbound,
+            close: session.close,
+        }
+    }
+
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Attached { .. } => "attached",
+            Self::Detached { .. } => "detached",
+        }
+    }
+
+    const fn is_attached(&self) -> bool {
+        matches!(self, Self::Attached { .. })
+    }
+
+    fn is_attached_to(&self, connection: &str) -> bool {
+        matches!(self, Self::Attached { connection_id, .. } if connection_id == connection)
+    }
+
+    /// `Attached -> Detached`. Returns whether the link changed; a detached
+    /// link keeps the deadline it already has.
+    fn detach(&mut self, now: OffsetDateTime, grace: Duration) -> bool {
+        if !self.is_attached() {
+            return false;
+        }
+        *self = Self::Detached {
+            since: now,
+            resume_until: now + grace,
+        };
+        true
+    }
+
+    /// `Attached | Detached -> Attached` on `session`. Returns the superseded
+    /// link; dropping it releases the old connection's queue.
+    fn attach(&mut self, session: SessionHandle) -> Self {
+        std::mem::replace(self, Self::attached(session))
+    }
+
+    /// Whether a resume token may take this link over at `now`.
+    fn resumable(&self, now: OffsetDateTime) -> bool {
+        match self {
+            Self::Attached { .. } => true,
+            Self::Detached { resume_until, .. } => now <= *resume_until,
+        }
+    }
+
+    /// How long the link has been detached; `None` while attached.
+    fn detached_for(&self, now: OffsetDateTime) -> Option<Duration> {
+        match self {
+            Self::Attached { .. } => None,
+            Self::Detached { since, .. } => Some(now - *since),
+        }
+    }
+}
+
+/// Whether a viewer may exchange media with the presenter. It is independent
+/// of the link: an approved viewer whose socket dropped is still approved and
+/// resumes as such, and only the projection onto the wire's [`ViewerState`]
+/// combines the two.
+///
+/// ```text
+/// authentication, public or friends-only room -> Approved
+/// authentication, approval-required room ..... -> Pending { requested_at }
+/// Pending --presenter approves ............... -> Approved
+/// Pending --presenter rejects ................ -> removed (told `ViewerRejected`)
+/// Pending --requested_at + pending TTL ....... -> removed (told `ViewerRejected`, no request id)
+/// Approved --presenter kicks ................. -> removed (told `ViewerKicked`)
+/// ```
+///
+/// Removal is terminal and drops the record, so `Rejected` and `Kicked` are
+/// never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Pending { requested_at: OffsetDateTime },
+    Approved,
+}
+
+/// Why the periodic sweep removes a viewer record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// The join request outlived the pending-viewer TTL unanswered.
+    RequestExpired,
+    /// The link stayed detached for twice its resume grace.
+    LinkExpired,
+}
+
 #[derive(Debug)]
 struct PeerSession {
     peer_id: String,
-    connection_id: String,
-    role: PeerRole,
     display_name: Option<String>,
     friend_code: Option<String>,
-    viewer_state: Option<ViewerState>,
     joined_at: OffsetDateTime,
-    connected: bool,
-    outbound: Option<mpsc::Sender<ServerMessage>>,
-    close: mpsc::UnboundedSender<()>,
     resume_digest: SecretDigest,
-    resume_expires_at: OffsetDateTime,
-    disconnected_at: Option<OffsetDateTime>,
+    /// How long the resume token outlives a detached link.
+    resume_grace: Duration,
+    link: Link,
+}
+
+impl PeerSession {
+    fn detach(&mut self, now: OffsetDateTime) -> bool {
+        let detached = self.link.detach(now, self.resume_grace);
+        if detached {
+            debug!(peer_id = %self.peer_id, from = "attached", to = "detached", "peer link changed");
+        }
+        detached
+    }
+
+    fn attach(&mut self, session: SessionHandle) -> Link {
+        let superseded = self.link.attach(session);
+        debug!(peer_id = %self.peer_id, from = superseded.name(), to = "attached", "peer link changed");
+        superseded
+    }
+}
+
+#[derive(Debug)]
+struct Viewer {
+    peer: PeerSession,
+    admission: Admission,
+}
+
+impl Viewer {
+    const fn is_pending(&self) -> bool {
+        matches!(self.admission, Admission::Pending { .. })
+    }
+
+    const fn is_approved(&self) -> bool {
+        matches!(self.admission, Admission::Approved)
+    }
+
+    /// The wire view of admission and link together.
+    const fn viewer_state(&self) -> ViewerState {
+        match (self.admission, self.peer.link.is_attached()) {
+            (Admission::Pending { .. }, _) => ViewerState::Pending,
+            (Admission::Approved, true) => ViewerState::Approved,
+            (Admission::Approved, false) => ViewerState::Disconnected,
+        }
+    }
+
+    /// Why the sweep removes this viewer at `now`, if it does.
+    fn expiry(&self, now: OffsetDateTime, pending_ttl: Duration) -> Option<Removal> {
+        if let Admission::Pending { requested_at } = self.admission
+            && now - requested_at >= pending_ttl
+        {
+            return Some(Removal::RequestExpired);
+        }
+        // Keep a detached viewer around for one grace window past its resume
+        // expiry, so a late resume gets a precise `SessionExpired` instead of
+        // a generic authentication failure.
+        self.peer
+            .link
+            .detached_for(now)
+            .is_some_and(|detached| detached >= self.peer.resume_grace * 2)
+            .then_some(Removal::LinkExpired)
+    }
+
+    fn snapshot(&self) -> PeerSnapshot {
+        PeerSnapshot {
+            peer_id: self.peer.peer_id.clone(),
+            display_name: self.peer.display_name.clone(),
+            role: PeerRole::Viewer,
+            viewer_state: Some(self.viewer_state()),
+            connected: self.peer.link.is_attached(),
+            joined_at: format_time(self.peer.joined_at),
+            friend_code: self.peer.friend_code.clone(),
+        }
+    }
 }
 
 pub struct RoomState {
@@ -293,7 +491,10 @@ pub struct RoomState {
     presenter_digest: SecretDigest,
     viewer_digest: SecretDigest,
     presenter: Option<PeerSession>,
-    viewers: HashMap<String, PeerSession>,
+    viewers: HashMap<String, Viewer>,
+    /// Peers whose link a failed send detached since the room last told the
+    /// others; see [`RoomState::settle_lost_links`].
+    lost_links: Vec<String>,
     secrets: Arc<SecretDigestService>,
 }
 
@@ -310,7 +511,10 @@ impl std::fmt::Debug for RoomState {
             .field("expires_at", &self.expires_at)
             .field(
                 "presenter_connected",
-                &self.presenter.as_ref().is_some_and(|peer| peer.connected),
+                &self
+                    .presenter
+                    .as_ref()
+                    .is_some_and(|peer| peer.link.is_attached()),
             )
             .field("viewer_count", &self.viewers.len())
             .finish()
@@ -352,6 +556,7 @@ impl RoomState {
             viewer_digest,
             presenter: None,
             viewers: HashMap::new(),
+            lost_links: Vec::new(),
             secrets,
         })
     }
@@ -361,19 +566,14 @@ impl RoomState {
         let mut pending_viewers = self
             .viewers
             .values()
-            .filter(|peer| peer.viewer_state == Some(ViewerState::Pending))
-            .map(PeerSession::snapshot)
+            .filter(|viewer| viewer.is_pending())
+            .map(Viewer::snapshot)
             .collect::<Vec<_>>();
         let mut approved_viewers = self
             .viewers
             .values()
-            .filter(|peer| {
-                matches!(
-                    peer.viewer_state,
-                    Some(ViewerState::Approved | ViewerState::Disconnected)
-                )
-            })
-            .map(PeerSession::snapshot)
+            .filter(|viewer| viewer.is_approved())
+            .map(Viewer::snapshot)
             .collect::<Vec<_>>();
         pending_viewers.sort_by(|left, right| left.joined_at.cmp(&right.joined_at));
         approved_viewers.sort_by(|left, right| left.joined_at.cmp(&right.joined_at));
@@ -385,7 +585,10 @@ impl RoomState {
             maximum_viewers: self.maximum_viewers,
             expires_at: format_time(self.expires_at),
             expires_in_seconds: u64::try_from((self.expires_at - now).whole_seconds()).unwrap_or(0),
-            presenter_connected: self.presenter.as_ref().is_some_and(|peer| peer.connected),
+            presenter_connected: self
+                .presenter
+                .as_ref()
+                .is_some_and(|peer| peer.link.is_attached()),
             pending_viewers,
             approved_viewers,
         }
@@ -397,12 +600,7 @@ impl RoomState {
         let count = self
             .viewers
             .values()
-            .filter(|viewer| {
-                matches!(
-                    viewer.viewer_state,
-                    Some(ViewerState::Approved | ViewerState::Disconnected)
-                )
-            })
+            .filter(|viewer| viewer.is_approved())
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
     }
@@ -447,42 +645,71 @@ impl RoomState {
         if !self.verify_presenter(credential) {
             return Err(DomainError::AuthenticationFailed);
         }
-        if let Some(previous) = self.presenter.as_mut() {
-            previous.connected = false;
-            previous.outbound = None;
-            previous.disconnected_at = Some(now);
-        }
         let resume_token = self.secrets.generate_resume_token();
-        let resume_expires_at = now + self.presenter_resume_grace;
-        let peer_id = self.presenter.as_ref().map_or_else(
-            || self.secrets.generate_peer_id(),
-            |peer| peer.peer_id.clone(),
-        );
-        self.presenter = Some(PeerSession {
-            peer_id: peer_id.clone(),
-            connection_id: session.connection_id.clone(),
-            role: PeerRole::Presenter,
-            display_name: None,
-            friend_code: None,
-            viewer_state: None,
-            joined_at: self.presenter.as_ref().map_or(now, |peer| peer.joined_at),
-            connected: true,
-            outbound: Some(session.outbound),
-            close: session.close,
-            resume_digest: self.secrets.resume_digest(&resume_token),
-            resume_expires_at,
-            disconnected_at: None,
-        });
+        let resume_digest = self.secrets.resume_digest(&resume_token);
+        let connection_id = session.connection_id.clone();
+        // The presenter keeps its peer id across authentications, so viewers'
+        // signal routes stay valid; only the link and the token are new.
+        let (peer_id, superseded) = if let Some(presenter) = self.presenter.as_mut() {
+            presenter.resume_digest = resume_digest;
+            (presenter.peer_id.clone(), Some(presenter.attach(session)))
+        } else {
+            let peer_id = self.secrets.generate_peer_id();
+            self.presenter = Some(PeerSession {
+                peer_id: peer_id.clone(),
+                display_name: None,
+                friend_code: None,
+                joined_at: now,
+                resume_digest,
+                resume_grace: self.presenter_resume_grace,
+                link: Link::attached(session),
+            });
+            (peer_id, None)
+        };
+        if superseded.is_some_and(|link| !link.is_attached()) {
+            // A reload, a new tab or a restarted browser inside the grace
+            // window: viewers were told the presenter left, so tell them it
+            // is back, which also re-enables their ICE recovery.
+            self.broadcast_viewers(
+                ServerMessage::PresenterResumed {
+                    protocol_version: PROTOCOL_VERSION,
+                    server_timestamp: format_time(now),
+                },
+                now,
+            );
+        }
+        self.reset_sharing(now);
         Ok(AuthOutcome {
             room_id: self.room_id.clone(),
             peer_id,
-            connection_id: session.connection_id,
+            connection_id,
             role: PeerRole::Presenter,
             resume_token,
-            resume_expires_at,
+            resume_expires_at: now + self.presenter_resume_grace,
             snapshot: self.snapshot(now),
             resumed: false,
         })
+    }
+
+    /// A fresh presenter authentication is a new connection that has
+    /// captured nothing yet, so whatever an earlier connection was sharing
+    /// ended with it. Viewers hear the change; the presenter reads it from
+    /// its authentication snapshot. Resuming keeps the state.
+    fn reset_sharing(&mut self, now: OffsetDateTime) {
+        if self.sharing_state == SharingState::Idle {
+            return;
+        }
+        debug!(room_id = %self.room_id, from = ?self.sharing_state, to = ?SharingState::Idle, "sharing state reset by a fresh presenter authentication");
+        self.sharing_state = SharingState::Idle;
+        self.broadcast_all_viewers(
+            ServerMessage::RoomSharingStateUpdated {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "presenter-authenticated".to_owned(),
+                server_timestamp: format_time(now),
+                sharing_state: SharingState::Idle,
+            },
+            now,
+        );
     }
 
     fn authenticate_viewer(
@@ -522,7 +749,7 @@ impl RoomState {
             let pending_count = self
                 .viewers
                 .values()
-                .filter(|viewer| viewer.viewer_state == Some(ViewerState::Pending))
+                .filter(|viewer| viewer.is_pending())
                 .count();
             if pending_count >= self.maximum_pending_viewers {
                 return Err(DomainError::PendingViewerLimitReached);
@@ -530,44 +757,44 @@ impl RoomState {
         }
         let peer_id = self.secrets.generate_peer_id();
         let resume_token = self.secrets.generate_resume_token();
-        let resume_expires_at = now + self.viewer_resume_grace;
-        let viewer = PeerSession {
-            peer_id: peer_id.clone(),
-            connection_id: session.connection_id.clone(),
-            role: PeerRole::Viewer,
-            display_name: display_name.and_then(|name| sanitize_display_name(&name)),
-            friend_code,
-            viewer_state: Some(if auto_approved {
-                ViewerState::Approved
+        let connection_id = session.connection_id.clone();
+        let viewer = Viewer {
+            peer: PeerSession {
+                peer_id: peer_id.clone(),
+                display_name: display_name.and_then(|name| sanitize_display_name(&name)),
+                friend_code,
+                joined_at: now,
+                resume_digest: self.secrets.resume_digest(&resume_token),
+                resume_grace: self.viewer_resume_grace,
+                link: Link::attached(session),
+            },
+            admission: if auto_approved {
+                Admission::Approved
             } else {
-                ViewerState::Pending
-            }),
-            joined_at: now,
-            connected: true,
-            outbound: Some(session.outbound),
-            close: session.close,
-            resume_digest: self.secrets.resume_digest(&resume_token),
-            resume_expires_at,
-            disconnected_at: None,
+                Admission::Pending { requested_at: now }
+            },
         };
         let viewer_snapshot = viewer.snapshot();
         self.viewers.insert(peer_id.clone(), viewer);
         if auto_approved {
             self.send_snapshot_to_presenter(now);
         } else {
-            self.send_presenter(ServerMessage::ViewerPending {
-                protocol_version: PROTOCOL_VERSION,
-                server_timestamp: format_time(now),
-                viewer: viewer_snapshot,
-            });
+            self.send_presenter(
+                ServerMessage::ViewerPending {
+                    protocol_version: PROTOCOL_VERSION,
+                    server_timestamp: format_time(now),
+                    viewer: viewer_snapshot,
+                },
+                now,
+            );
         }
         Ok(AuthOutcome {
             room_id: self.room_id.clone(),
             peer_id,
-            connection_id: session.connection_id,
+            connection_id,
             role: PeerRole::Viewer,
             resume_token,
-            resume_expires_at,
+            resume_expires_at: now + self.viewer_resume_grace,
             snapshot: self.snapshot(now),
             resumed: false,
         })
@@ -576,41 +803,40 @@ impl RoomState {
     fn resume(
         &mut self,
         token: &SecretString,
+        needs_offer: bool,
         session: SessionHandle,
         now: OffsetDateTime,
     ) -> CommandResult<AuthOutcome> {
         self.ensure_open(now)?;
         let digest = self.secrets.resume_digest(token);
+        let connection_id = session.connection_id.clone();
         // Match the token first and check the grace window second, so a valid
         // token presented too late yields `SessionExpired` (a signal to fall
         // back to fresh authentication) rather than a generic failure.
-        let presenter_resume = if let Some(presenter) = self.presenter.as_mut()
+        if let Some(presenter) = self.presenter.as_mut()
             && self.secrets.verify(&presenter.resume_digest, &digest)
         {
-            if presenter.resume_expires_at < now {
+            if !presenter.link.resumable(now) {
                 return Err(DomainError::SessionExpired);
             }
-            presenter.connected = true;
-            presenter.outbound = Some(session.outbound.clone());
-            presenter.connection_id.clone_from(&session.connection_id);
-            presenter.close = session.close.clone();
-            presenter.disconnected_at = None;
-            Some((presenter.peer_id.clone(), presenter.resume_expires_at))
-        } else {
-            None
-        };
-        if let Some((peer_id, resume_expires_at)) = presenter_resume {
-            self.broadcast_viewers(ServerMessage::PresenterResumed {
-                protocol_version: PROTOCOL_VERSION,
-                server_timestamp: format_time(now),
-            });
+            let peer_id = presenter.peer_id.clone();
+            let was_attached = presenter.attach(session).is_attached();
+            if !was_attached {
+                self.broadcast_viewers(
+                    ServerMessage::PresenterResumed {
+                        protocol_version: PROTOCOL_VERSION,
+                        server_timestamp: format_time(now),
+                    },
+                    now,
+                );
+            }
             return Ok(AuthOutcome {
                 room_id: self.room_id.clone(),
                 peer_id,
-                connection_id: session.connection_id.clone(),
+                connection_id,
                 role: PeerRole::Presenter,
                 resume_token: token.clone(),
-                resume_expires_at,
+                resume_expires_at: now + self.presenter_resume_grace,
                 snapshot: self.snapshot(now),
                 resumed: true,
             });
@@ -618,36 +844,34 @@ impl RoomState {
         let viewer_id = self
             .viewers
             .iter()
-            .find(|(_, viewer)| self.secrets.verify(&viewer.resume_digest, &digest))
+            .find(|(_, viewer)| self.secrets.verify(&viewer.peer.resume_digest, &digest))
             .map(|(peer_id, _)| peer_id.clone());
         if let Some(viewer_id) = viewer_id
             && let Some(viewer) = self.viewers.get_mut(&viewer_id)
         {
-            if viewer.resume_expires_at < now {
+            if !viewer.peer.link.resumable(now) {
                 return Err(DomainError::SessionExpired);
             }
-            viewer.connected = true;
-            viewer.outbound = Some(session.outbound);
-            viewer.connection_id.clone_from(&session.connection_id);
-            viewer.close = session.close;
-            viewer.disconnected_at = None;
-            if viewer.viewer_state == Some(ViewerState::Disconnected) {
-                viewer.viewer_state = Some(ViewerState::Approved);
+            let was_attached = viewer.peer.attach(session).is_attached();
+            let needs_offer = needs_offer && viewer.is_approved();
+            if !was_attached || needs_offer {
+                self.send_presenter(
+                    ServerMessage::ViewerResumed {
+                        needs_offer: needs_offer.then_some(true),
+                        protocol_version: PROTOCOL_VERSION,
+                        server_timestamp: format_time(now),
+                        peer_id: viewer_id.clone(),
+                    },
+                    now,
+                );
             }
-            let peer_id = viewer.peer_id.clone();
-            let resume_expires_at = viewer.resume_expires_at;
-            self.send_presenter(ServerMessage::ViewerResumed {
-                protocol_version: PROTOCOL_VERSION,
-                server_timestamp: format_time(now),
-                peer_id: peer_id.clone(),
-            });
             return Ok(AuthOutcome {
                 room_id: self.room_id.clone(),
-                peer_id,
-                connection_id: session.connection_id,
+                peer_id: viewer_id,
+                connection_id,
                 role: PeerRole::Viewer,
                 resume_token: token.clone(),
-                resume_expires_at,
+                resume_expires_at: now + self.viewer_resume_grace,
                 snapshot: self.snapshot(now),
                 resumed: true,
             });
@@ -672,8 +896,8 @@ impl RoomState {
             .presenter
             .as_ref()
             .filter(|peer| peer.peer_id == source.peer_id)
-            .or_else(|| self.viewers.get(&source.peer_id))
-            .is_some_and(|peer| peer.connected && peer.connection_id == source.connection_id);
+            .or_else(|| self.viewers.get(&source.peer_id).map(|viewer| &viewer.peer))
+            .is_some_and(|peer| peer.link.is_attached_to(&source.connection_id));
         if active {
             Ok(())
         } else {
@@ -699,18 +923,23 @@ impl RoomState {
             .viewers
             .get_mut(target)
             .ok_or(DomainError::ViewerNotFound)?;
-        if viewer.viewer_state != Some(ViewerState::Pending) {
+        if !viewer.is_pending() {
             return Err(DomainError::AuthorizationDenied);
         }
-        viewer.viewer_state = Some(ViewerState::Approved);
+        // A detached request may be approved too: the record then reads
+        // `Disconnected`, and the viewer learns its admission when it resumes.
+        viewer.admission = Admission::Approved;
+        debug!(peer_id = %target, from = "pending", to = "approved", "viewer admission changed");
         try_send(
-            viewer,
+            &mut viewer.peer,
             ServerMessage::ViewerApproved {
                 protocol_version: PROTOCOL_VERSION,
                 request_id: Some(request_id),
                 server_timestamp: format_time(now),
                 peer_id: target.to_owned(),
             },
+            now,
+            &mut self.lost_links,
         );
         self.send_snapshot_to_presenter(now);
         Ok(())
@@ -728,19 +957,21 @@ impl RoomState {
             .viewers
             .remove(target)
             .ok_or(DomainError::ViewerNotFound)?;
-        if viewer.viewer_state != Some(ViewerState::Pending) {
+        if !viewer.is_pending() {
             self.viewers.insert(target.to_owned(), viewer);
             return Err(DomainError::AuthorizationDenied);
         }
-        viewer.viewer_state = Some(ViewerState::Rejected);
+        debug!(peer_id = %target, from = "pending", to = "removed", "viewer admission changed");
         try_send(
-            &mut viewer,
+            &mut viewer.peer,
             ServerMessage::ViewerRejected {
                 protocol_version: PROTOCOL_VERSION,
                 request_id: Some(request_id),
                 server_timestamp: format_time(now),
                 peer_id: target.to_owned(),
             },
+            now,
+            &mut self.lost_links,
         );
         self.send_snapshot_to_presenter(now);
         Ok(())
@@ -758,22 +989,21 @@ impl RoomState {
             .viewers
             .remove(target)
             .ok_or(DomainError::ViewerNotFound)?;
-        if !matches!(
-            viewer.viewer_state,
-            Some(ViewerState::Approved | ViewerState::Disconnected)
-        ) {
+        if !viewer.is_approved() {
             self.viewers.insert(target.to_owned(), viewer);
             return Err(DomainError::ViewerNotApproved);
         }
-        viewer.viewer_state = Some(ViewerState::Kicked);
+        debug!(peer_id = %target, from = "approved", to = "removed", "viewer admission changed");
         try_send(
-            &mut viewer,
+            &mut viewer.peer,
             ServerMessage::ViewerKicked {
                 protocol_version: PROTOCOL_VERSION,
                 request_id: Some(request_id),
                 server_timestamp: format_time(now),
                 peer_id: target.to_owned(),
             },
+            now,
+            &mut self.lost_links,
         );
         self.send_snapshot_to_presenter(now);
         Ok(())
@@ -791,12 +1021,15 @@ impl RoomState {
             return Err(DomainError::InvalidCapacity);
         }
         self.maximum_viewers = maximum_viewers;
-        self.send_presenter(ServerMessage::RoomCapacityUpdated {
-            protocol_version: PROTOCOL_VERSION,
-            request_id,
-            server_timestamp: format_time(now),
-            maximum_viewers,
-        });
+        self.send_presenter(
+            ServerMessage::RoomCapacityUpdated {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                server_timestamp: format_time(now),
+                maximum_viewers,
+            },
+            now,
+        );
         self.send_snapshot_to_presenter(now);
         Ok(())
     }
@@ -817,8 +1050,8 @@ impl RoomState {
             server_timestamp: format_time(now),
             sharing_state,
         };
-        self.send_presenter(message.clone());
-        self.broadcast_all_viewers(message);
+        self.send_presenter(message.clone(), now);
+        self.broadcast_all_viewers(message, now);
         Ok(())
     }
 
@@ -836,10 +1069,10 @@ impl RoomState {
                 .viewers
                 .get_mut(source)
                 .ok_or(DomainError::AuthorizationDenied)?;
-            viewer.display_name = display_name.clone();
-            let peer_id = viewer.peer_id.clone();
+            viewer.peer.display_name = display_name.clone();
+            let peer_id = viewer.peer.peer_id.clone();
             try_send(
-                viewer,
+                &mut viewer.peer,
                 ServerMessage::ViewerDisplayNameUpdated {
                     protocol_version: PROTOCOL_VERSION,
                     request_id,
@@ -847,6 +1080,8 @@ impl RoomState {
                     peer_id: peer_id.clone(),
                     display_name,
                 },
+                now,
+                &mut self.lost_links,
             );
             peer_id
         };
@@ -913,7 +1148,7 @@ impl RoomState {
                 source_peer_id: source.to_owned(),
             },
         };
-        self.send_to_peer(destination, message)
+        self.send_to_peer(destination, message, now)
     }
 
     fn peer_role(&self, peer_id: &str) -> Option<PeerRole> {
@@ -924,100 +1159,148 @@ impl RoomState {
         {
             Some(PeerRole::Presenter)
         } else {
-            self.viewers.get(peer_id).map(|viewer| viewer.role)
+            self.viewers
+                .contains_key(peer_id)
+                .then_some(PeerRole::Viewer)
         }
     }
 
     fn viewer_is_approved(&self, peer_id: &str) -> bool {
-        self.viewers.get(peer_id).is_some_and(|viewer| {
-            matches!(
-                viewer.viewer_state,
-                Some(ViewerState::Approved | ViewerState::Disconnected)
-            )
-        })
+        self.viewers.get(peer_id).is_some_and(Viewer::is_approved)
     }
 
-    fn send_to_peer(&mut self, peer_id: &str, message: ServerMessage) -> CommandResult {
-        if let Some(presenter) = self
+    fn send_to_peer(
+        &mut self,
+        peer_id: &str,
+        message: ServerMessage,
+        now: OffsetDateTime,
+    ) -> CommandResult {
+        let peer = if let Some(presenter) = self
             .presenter
             .as_mut()
             .filter(|peer| peer.peer_id == peer_id)
         {
-            return if try_send(presenter, message) {
-                Ok(())
-            } else {
-                Err(DomainError::Unavailable)
-            };
-        }
-        let viewer = self
-            .viewers
-            .get_mut(peer_id)
-            .ok_or(DomainError::InvalidDestination)?;
-        if try_send(viewer, message) {
+            presenter
+        } else {
+            &mut self
+                .viewers
+                .get_mut(peer_id)
+                .ok_or(DomainError::InvalidDestination)?
+                .peer
+        };
+        if try_send(peer, message, now, &mut self.lost_links) {
             Ok(())
         } else {
             Err(DomainError::Unavailable)
         }
     }
 
-    fn send_presenter(&mut self, message: ServerMessage) {
+    fn send_presenter(&mut self, message: ServerMessage, now: OffsetDateTime) {
         if let Some(presenter) = self.presenter.as_mut() {
-            try_send(presenter, message);
+            try_send(presenter, message, now, &mut self.lost_links);
         }
     }
 
-    fn broadcast_viewers(&mut self, message: ServerMessage) {
+    /// Sends to approved viewers. A detached viewer cannot receive, so this
+    /// reaches exactly those whose wire state reads `Approved`.
+    fn broadcast_viewers(&mut self, message: ServerMessage, now: OffsetDateTime) {
         for viewer in self.viewers.values_mut() {
-            if viewer.viewer_state == Some(ViewerState::Approved) {
-                try_send(viewer, message.clone());
+            if viewer.is_approved() {
+                try_send(&mut viewer.peer, message.clone(), now, &mut self.lost_links);
             }
         }
     }
 
-    fn broadcast_all_viewers(&mut self, message: ServerMessage) {
+    /// Sends to every attached viewer, pending ones included.
+    fn broadcast_all_viewers(&mut self, message: ServerMessage, now: OffsetDateTime) {
         for viewer in self.viewers.values_mut() {
-            if viewer.connected {
-                try_send(viewer, message.clone());
-            }
+            try_send(&mut viewer.peer, message.clone(), now, &mut self.lost_links);
         }
     }
 
     fn send_snapshot_to_presenter(&mut self, now: OffsetDateTime) {
         let snapshot = self.snapshot(now);
-        self.send_presenter(ServerMessage::RoomSnapshot {
-            protocol_version: PROTOCOL_VERSION,
-            server_timestamp: format_time(now),
-            snapshot,
-        });
-    }
-
-    fn disconnect(&mut self, session: &ConnectionIdentity, now: OffsetDateTime) {
-        if let Some(presenter) = self.presenter.as_mut().filter(|peer| {
-            peer.peer_id == session.peer_id && peer.connection_id == session.connection_id
-        }) {
-            presenter.connected = false;
-            presenter.outbound = None;
-            presenter.disconnected_at = Some(now);
-            presenter.resume_expires_at = now + self.presenter_resume_grace;
-            self.broadcast_viewers(ServerMessage::PresenterDisconnected {
+        self.send_presenter(
+            ServerMessage::RoomSnapshot {
                 protocol_version: PROTOCOL_VERSION,
                 server_timestamp: format_time(now),
-            });
-            return;
-        }
-        if let Some(viewer) = self
-            .viewers
-            .get_mut(&session.peer_id)
-            .filter(|peer| peer.connection_id == session.connection_id)
+                snapshot,
+            },
+            now,
+        );
+    }
+
+    /// The transport closed `session`. Only the peer still attached to that
+    /// exact connection detaches, so a superseded socket closing late cannot
+    /// disturb its replacement.
+    fn disconnect(&mut self, session: &ConnectionIdentity, now: OffsetDateTime) {
+        let detached = if let Some(presenter) = self
+            .presenter
+            .as_mut()
+            .filter(|peer| peer.peer_id == session.peer_id)
         {
-            viewer.connected = false;
-            viewer.outbound = None;
-            viewer.disconnected_at = Some(now);
-            viewer.resume_expires_at = now + self.viewer_resume_grace;
-            if viewer.viewer_state == Some(ViewerState::Approved) {
-                viewer.viewer_state = Some(ViewerState::Disconnected);
-            }
+            presenter.link.is_attached_to(&session.connection_id) && presenter.detach(now)
+        } else if let Some(viewer) = self.viewers.get_mut(&session.peer_id) {
+            viewer.peer.link.is_attached_to(&session.connection_id) && viewer.peer.detach(now)
+        } else {
+            false
+        };
+        if detached {
+            self.announce_detached(&session.peer_id, now);
+        }
+    }
+
+    /// The transport gave up on `connection_id` before its authentication
+    /// completed. If the room had already committed a peer to it, that peer
+    /// detaches as on [`disconnect`](Self::disconnect), so it expires on
+    /// schedule instead of lingering attached to a dead connection.
+    fn abandon(&mut self, connection_id: &str, now: OffsetDateTime) {
+        let peer_id = self
+            .presenter
+            .iter()
+            .chain(self.viewers.values().map(|viewer| &viewer.peer))
+            .find(|peer| peer.link.is_attached_to(connection_id))
+            .map(|peer| peer.peer_id.clone());
+        if let Some(peer_id) = peer_id {
+            self.disconnect(
+                &ConnectionIdentity {
+                    peer_id,
+                    connection_id: connection_id.to_owned(),
+                },
+                now,
+            );
+        }
+    }
+
+    /// Tells the rest of the room that `peer_id`'s link detached: viewers
+    /// learn the presenter is gone; the presenter gets a snapshot showing the
+    /// viewer disconnected.
+    fn announce_detached(&mut self, peer_id: &str, now: OffsetDateTime) {
+        if self
+            .presenter
+            .as_ref()
+            .is_some_and(|presenter| presenter.peer_id == peer_id)
+        {
+            self.broadcast_viewers(
+                ServerMessage::PresenterDisconnected {
+                    protocol_version: PROTOCOL_VERSION,
+                    server_timestamp: format_time(now),
+                },
+                now,
+            );
+        } else if self.viewers.contains_key(peer_id) {
             self.send_snapshot_to_presenter(now);
+        }
+    }
+
+    /// Announces every link a failed send detached, as a `Disconnect` would
+    /// have. The transport's own `Disconnect` that follows finds the link
+    /// already detached and does nothing, so each detach is announced once.
+    /// Announcing can lose further links; each peer detaches at most once, so
+    /// this ends.
+    fn settle_lost_links(&mut self, now: OffsetDateTime) {
+        while let Some(peer_id) = self.lost_links.pop() {
+            self.announce_detached(&peer_id, now);
         }
     }
 
@@ -1033,11 +1316,14 @@ impl RoomState {
         {
             self.close(now, false);
         } else if self.viewers.remove(peer_id).is_some() {
-            self.send_presenter(ServerMessage::ViewerLeft {
-                protocol_version: PROTOCOL_VERSION,
-                server_timestamp: format_time(now),
-                peer_id: peer_id.to_owned(),
-            });
+            self.send_presenter(
+                ServerMessage::ViewerLeft {
+                    protocol_version: PROTOCOL_VERSION,
+                    server_timestamp: format_time(now),
+                    peer_id: peer_id.to_owned(),
+                },
+                now,
+            );
             self.send_snapshot_to_presenter(now);
         }
     }
@@ -1048,27 +1334,52 @@ impl RoomState {
             self.close(now, true);
             return;
         }
-        if self.presenter.as_ref().is_some_and(|presenter| {
-            !presenter.connected
-                && presenter
-                    .disconnected_at
-                    .is_some_and(|at| now - at >= self.presenter_resume_grace)
-        }) {
+        if self
+            .presenter
+            .as_ref()
+            .and_then(|presenter| presenter.link.detached_for(now))
+            .is_some_and(|detached| detached >= self.presenter_resume_grace)
+        {
             self.close(now, false);
             return;
         }
-        self.viewers.retain(|_, viewer| {
-            let pending_expired = viewer.viewer_state == Some(ViewerState::Pending)
-                && now - viewer.joined_at >= self.pending_viewer_ttl;
-            // Keep a disconnected viewer around for one grace window past its
-            // resume expiry, so a late resume gets a precise `SessionExpired`
-            // instead of a generic authentication failure.
-            let disconnected_expired = !viewer.connected
-                && viewer
-                    .disconnected_at
-                    .is_some_and(|at| now - at >= self.viewer_resume_grace * 2);
-            !pending_expired && !disconnected_expired
-        });
+        let expired = self
+            .viewers
+            .iter()
+            .filter_map(|(peer_id, viewer)| {
+                viewer
+                    .expiry(now, self.pending_viewer_ttl)
+                    .map(|reason| (peer_id.clone(), reason))
+            })
+            .collect::<Vec<_>>();
+        if expired.is_empty() {
+            return;
+        }
+        for (peer_id, reason) in expired {
+            let Some(mut viewer) = self.viewers.remove(&peer_id) else {
+                continue;
+            };
+            debug!(peer_id = %peer_id, ?reason, "viewer removed by the sweep");
+            if reason == Removal::RequestExpired {
+                // The request ended without a decision. Say so the way a
+                // rejection does (with no request id, since nobody asked),
+                // instead of leaving the viewer awaiting approval forever.
+                try_send(
+                    &mut viewer.peer,
+                    ServerMessage::ViewerRejected {
+                        protocol_version: PROTOCOL_VERSION,
+                        request_id: None,
+                        server_timestamp: format_time(now),
+                        peer_id,
+                    },
+                    now,
+                    &mut self.lost_links,
+                );
+            }
+        }
+        // The presenter would otherwise keep listing records that are gone,
+        // and approving one would fail with `ViewerNotFound`.
+        self.send_snapshot_to_presenter(now);
     }
 
     fn close(&mut self, now: OffsetDateTime, expired: bool) {
@@ -1089,39 +1400,39 @@ impl RoomState {
             }
         };
         if let Some(presenter) = self.presenter.as_mut() {
-            try_send(presenter, message.clone());
+            try_send(presenter, message.clone(), now, &mut self.lost_links);
         }
         for viewer in self.viewers.values_mut() {
-            try_send(viewer, message.clone());
+            try_send(&mut viewer.peer, message.clone(), now, &mut self.lost_links);
         }
     }
 }
 
-impl PeerSession {
-    fn snapshot(&self) -> PeerSnapshot {
-        PeerSnapshot {
-            peer_id: self.peer_id.clone(),
-            display_name: self.display_name.clone(),
-            role: self.role,
-            viewer_state: self.viewer_state,
-            connected: self.connected,
-            joined_at: format_time(self.joined_at),
-            friend_code: self.friend_code.clone(),
-        }
-    }
-}
-
-fn try_send(peer: &mut PeerSession, message: ServerMessage) -> bool {
-    let Some(outbound) = peer.outbound.as_ref() else {
+/// Queues `message` on the peer's link; a detached link sends nothing. A
+/// send that fails (a full or closed queue) asks the transport to close and
+/// detaches the link with its deadline, as a `Disconnect` would, and records
+/// the peer in `lost` so the room can announce it (see
+/// [`RoomState::settle_lost_links`]).
+fn try_send(
+    peer: &mut PeerSession,
+    message: ServerMessage,
+    now: OffsetDateTime,
+    lost: &mut Vec<String>,
+) -> bool {
+    let Link::Attached {
+        outbound, close, ..
+    } = &peer.link
+    else {
         return false;
     };
     match outbound.try_send(message) {
         Ok(()) => true,
         Err(error) => {
             warn!(peer_id = %peer.peer_id, error = %error, "peer outbound queue unavailable");
-            let _ = peer.close.send(());
-            peer.connected = false;
-            peer.outbound = None;
+            let _ = close.send(());
+            if peer.detach(now) {
+                lost.push(peer.peer_id.clone());
+            }
             false
         }
     }
@@ -1323,7 +1634,9 @@ async fn run_room_actor(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                room.expire_stale(clock.now());
+                let now = clock.now();
+                room.expire_stale(now);
+                room.settle_lost_links(now);
                 if room.lifecycle != RoomLifecycle::Open { break; }
                 emit_room_update(&room, &events, &mut announced).await;
             }
@@ -1337,8 +1650,8 @@ async fn run_room_actor(
                     RoomCommand::AuthenticateViewer { credential, display_name, friend_code, session, reply } => {
                         let _ = reply.send(room.authenticate_viewer(&credential, display_name, friend_code, session, now));
                     }
-                    RoomCommand::Resume { resume_token, session, reply } => {
-                        let _ = reply.send(room.resume(&resume_token, session, now));
+                    RoomCommand::Resume { resume_token, needs_offer, session, reply } => {
+                        let _ = reply.send(room.resume(&resume_token, needs_offer, session, now));
                     }
                     RoomCommand::Approve { source, target_peer_id, request_id, reply } => {
                         let result = room.ensure_connection(&source).and_then(|()| room.approve(&source.peer_id, &target_peer_id, request_id, now));
@@ -1369,6 +1682,7 @@ async fn run_room_actor(
                         let _ = reply.send(result);
                     }
                     RoomCommand::Disconnect { session } => room.disconnect(&session, now),
+                    RoomCommand::Abandon { connection_id } => room.abandon(&connection_id, now),
                     RoomCommand::Leave { session } => room.leave(&session, now),
                     RoomCommand::Close { source, reply } => {
                         let result = room.ensure_connection(&source).and_then(|()| room.ensure_presenter(&source.peer_id)).map(|()| room.close(now, false));
@@ -1383,6 +1697,7 @@ async fn run_room_actor(
                     }
                     RoomCommand::Shutdown => room.close(now, false),
                 }
+                room.settle_lost_links(now);
                 if room.lifecycle != RoomLifecycle::Open { break; }
                 emit_room_update(&room, &events, &mut announced).await;
             }
@@ -1558,6 +1873,339 @@ mod tests {
         assert!(!room.snapshot(now).presenter_connected);
     }
 
+    fn identity(outcome: &AuthOutcome) -> ConnectionIdentity {
+        ConnectionIdentity {
+            peer_id: outcome.peer_id.clone(),
+            connection_id: outcome.connection_id.clone(),
+        }
+    }
+
+    fn drain(receiver: &mut mpsc::Receiver<ServerMessage>) -> Vec<ServerMessage> {
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn a_detached_link_keeps_its_first_deadline_and_resumes_until_it() {
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+        let grace = Duration::seconds(60);
+        let mut link = Link::attached(session().0);
+        assert!(link.resumable(now + Duration::hours(1)));
+        assert_eq!(link.detached_for(now), None);
+
+        assert!(link.detach(now, grace));
+        assert!(!link.detach(now + Duration::seconds(30), grace));
+        assert_eq!(
+            link.detached_for(now + Duration::seconds(5)),
+            Some(Duration::seconds(5))
+        );
+        assert!(link.resumable(now + grace));
+        assert!(!link.resumable(now + grace + Duration::seconds(1)));
+
+        let superseded = link.attach(session().0);
+        assert!(!superseded.is_attached());
+        assert!(link.is_attached());
+    }
+
+    #[test]
+    fn approving_a_detached_request_reads_disconnected_until_it_resumes() {
+        let (mut room, _, presenter_secret, viewer_secret, now) = fixture();
+        let presenter = room
+            .authenticate_presenter(&presenter_secret, session().0, now)
+            .expect("presenter");
+        let viewer = room
+            .authenticate_viewer(&viewer_secret, None, None, session().0, now)
+            .expect("viewer");
+        let state = |room: &RoomState| {
+            let snapshot = room.snapshot(now);
+            let peer = snapshot
+                .pending_viewers
+                .iter()
+                .chain(&snapshot.approved_viewers)
+                .next()
+                .expect("viewer listed")
+                .clone();
+            (peer.viewer_state, peer.connected)
+        };
+        assert_eq!(state(&room), (Some(ViewerState::Pending), true));
+
+        room.disconnect(&identity(&viewer), now);
+        assert_eq!(state(&room), (Some(ViewerState::Pending), false));
+
+        room.approve(&presenter.peer_id, &viewer.peer_id, "approve".into(), now)
+            .expect("approve a detached request");
+        assert_eq!(state(&room), (Some(ViewerState::Disconnected), false));
+
+        room.resume(&viewer.resume_token, false, session().0, now)
+            .expect("resume");
+        assert_eq!(state(&room), (Some(ViewerState::Approved), true));
+    }
+
+    #[test]
+    fn a_pending_viewer_cannot_request_a_media_offer_by_resuming() {
+        let (mut room, _, presenter_secret, viewer_secret, now) = fixture();
+        let (presenter, mut messages) = session();
+        room.authenticate_presenter(&presenter_secret, presenter, now)
+            .unwrap();
+        let viewer = room
+            .authenticate_viewer(&viewer_secret, None, None, session().0, now)
+            .unwrap();
+        room.disconnect(&identity(&viewer), now);
+        while messages.try_recv().is_ok() {}
+        let resumed = room
+            .resume(&viewer.resume_token, true, session().0, now)
+            .unwrap();
+        assert_eq!(resumed.snapshot.pending_viewers[0].peer_id, viewer.peer_id);
+        assert!(matches!(
+            messages.try_recv(),
+            Ok(ServerMessage::ViewerResumed {
+                needs_offer: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_resume_while_still_attached_succeeds_past_the_grace_window() {
+        let (mut room, _, presenter_secret, viewer_secret, now) =
+            fixture_with_policy(RoomAccessPolicy::Public);
+        let (presenter_session, _presenter_messages) = session();
+        let presenter = room
+            .authenticate_presenter(&presenter_secret, presenter_session, now)
+            .expect("presenter");
+        let viewer = room
+            .authenticate_viewer(&viewer_secret, None, None, session().0, now)
+            .expect("viewer");
+
+        // Connected far longer than the grace window, the client notices a
+        // dead socket before the server's heartbeat does and resumes.
+        let later = now + RoomActorConfig::default().viewer_resume_grace * 3;
+        let resumed = room
+            .resume(&viewer.resume_token, false, session().0, later)
+            .expect("resume while attached");
+        assert!(resumed.resumed);
+        assert_eq!(resumed.peer_id, viewer.peer_id);
+        assert_eq!(room.approved_viewer_count(), 1);
+
+        // The superseded connection can neither act nor detach the new one.
+        assert_eq!(
+            room.ensure_connection(&identity(&viewer)),
+            Err(DomainError::AuthorizationDenied)
+        );
+        room.disconnect(&identity(&viewer), later);
+        room.ensure_connection(&identity(&resumed))
+            .expect("replacement connection");
+
+        let presenter_resumed = room
+            .resume(&presenter.resume_token, false, session().0, later)
+            .expect("presenter resume while attached");
+        assert_eq!(presenter_resumed.peer_id, presenter.peer_id);
+    }
+
+    #[test]
+    fn an_authentication_abandoned_after_commit_leaves_no_ghost() {
+        let (mut room, _, presenter_secret, viewer_secret, now) =
+            fixture_with_policy(RoomAccessPolicy::Public);
+        let config = RoomActorConfig::default();
+        let (presenter_session, _presenter_messages) = session();
+        room.authenticate_presenter(&presenter_secret, presenter_session, now)
+            .expect("presenter");
+
+        // The room committed the viewer, but the success reply never reached
+        // the client, so nothing will ever disconnect or resume it.
+        let abandoned = room
+            .authenticate_viewer(&viewer_secret, None, None, session().0, now)
+            .expect("viewer");
+        room.abandon("never-committed", now);
+        assert!(room.snapshot(now).approved_viewers[0].connected);
+        room.abandon(&abandoned.connection_id, now);
+        assert!(!room.snapshot(now).approved_viewers[0].connected);
+
+        // It expires on schedule and frees its seat.
+        room.expire_stale(now + config.viewer_resume_grace * 2);
+        assert_eq!(room.approved_viewer_count(), 0);
+
+        // An abandoned presenter authentication lets the room close on time.
+        let presenter = room
+            .authenticate_presenter(&presenter_secret, session().0, now)
+            .expect("replacement presenter");
+        room.abandon(&presenter.connection_id, now);
+        assert!(!room.snapshot(now).presenter_connected);
+        room.expire_stale(now + config.presenter_resume_grace);
+        assert_eq!(room.lifecycle(), RoomLifecycle::Closed);
+    }
+
+    #[test]
+    fn a_failed_send_detaches_with_a_deadline_and_is_announced() {
+        let (mut room, _, presenter_secret, viewer_secret, now) =
+            fixture_with_policy(RoomAccessPolicy::Public);
+        let (outbound, _receiver) = mpsc::channel(1);
+        let (close, _close_requests) = mpsc::unbounded_channel();
+        let presenter = room
+            .authenticate_presenter(
+                &presenter_secret,
+                SessionHandle {
+                    outbound,
+                    connection_id: "full-queue".to_owned(),
+                    close,
+                },
+                now,
+            )
+            .expect("presenter");
+        let (viewer_session, mut viewer_messages) = session();
+        room.authenticate_viewer(&viewer_secret, None, None, viewer_session, now)
+            .expect("first viewer fills the presenter queue");
+        room.authenticate_viewer(&viewer_secret, None, None, session().0, now)
+            .expect("second viewer overflows it");
+
+        room.settle_lost_links(now);
+        assert!(
+            drain(&mut viewer_messages)
+                .iter()
+                .any(|message| matches!(message, ServerMessage::PresenterDisconnected { .. }))
+        );
+
+        // The transport's own disconnect arrives later and changes nothing;
+        // the grace window runs from the failed send.
+        room.disconnect(&identity(&presenter), now + Duration::seconds(30));
+        assert!(drain(&mut viewer_messages).is_empty());
+        room.expire_stale(now + RoomActorConfig::default().presenter_resume_grace);
+        assert_eq!(room.lifecycle(), RoomLifecycle::Closed);
+    }
+
+    #[test]
+    fn a_fresh_presenter_authentication_over_a_detached_presenter_tells_viewers_it_is_back() {
+        let (mut room, _, presenter_secret, viewer_secret, now) =
+            fixture_with_policy(RoomAccessPolicy::Public);
+        let (presenter_session, _presenter_messages) = session();
+        let presenter = room
+            .authenticate_presenter(&presenter_secret, presenter_session, now)
+            .expect("presenter");
+        let (viewer_session, mut viewer_messages) = session();
+        room.authenticate_viewer(&viewer_secret, None, None, viewer_session, now)
+            .expect("viewer");
+        room.disconnect(&identity(&presenter), now);
+        assert!(
+            drain(&mut viewer_messages)
+                .iter()
+                .any(|message| matches!(message, ServerMessage::PresenterDisconnected { .. }))
+        );
+
+        // A new tab authenticates from scratch inside the grace window.
+        let replacement = room
+            .authenticate_presenter(&presenter_secret, session().0, now + Duration::seconds(5))
+            .expect("fresh presenter authentication");
+        assert_eq!(replacement.peer_id, presenter.peer_id);
+        assert!(room.snapshot(now).presenter_connected);
+        assert!(
+            drain(&mut viewer_messages)
+                .iter()
+                .any(|message| matches!(message, ServerMessage::PresenterResumed { .. }))
+        );
+
+        // Replacing an attached presenter tells viewers nothing: they never
+        // heard it leave.
+        room.authenticate_presenter(&presenter_secret, session().0, now + Duration::seconds(6))
+            .expect("another tab");
+        assert!(drain(&mut viewer_messages).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_presenter_authentication_resets_sharing_but_a_resume_keeps_it() {
+        let (mut room, _, presenter_secret, viewer_secret, now) =
+            fixture_with_policy(RoomAccessPolicy::Public);
+        let (presenter_session, _presenter_messages) = session();
+        let presenter = room
+            .authenticate_presenter(&presenter_secret, presenter_session, now)
+            .expect("presenter");
+        let (viewer_session, mut viewer_messages) = session();
+        room.authenticate_viewer(&viewer_secret, None, None, viewer_session, now)
+            .expect("viewer");
+        room.update_sharing_state(&presenter.peer_id, SharingState::Live, "live".into(), now)
+            .expect("go live");
+
+        let resumed = room
+            .resume(&presenter.resume_token, false, session().0, now)
+            .expect("resume");
+        assert_eq!(resumed.snapshot.sharing_state, SharingState::Live);
+        drain(&mut viewer_messages);
+
+        // A reload or a new tab has captured nothing yet.
+        let fresh = room
+            .authenticate_presenter(&presenter_secret, session().0, now)
+            .expect("fresh presenter authentication");
+        assert_eq!(fresh.snapshot.sharing_state, SharingState::Idle);
+        assert_eq!(room.sharing_state(), SharingState::Idle);
+        assert!(matches!(
+            drain(&mut viewer_messages).as_slice(),
+            [ServerMessage::RoomSharingStateUpdated {
+                sharing_state: SharingState::Idle,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn an_expired_join_request_is_told_and_leaves_the_presenter_list() {
+        let (mut room, _, presenter_secret, viewer_secret, now) = fixture();
+        let (presenter_session, mut presenter_messages) = session();
+        let presenter = room
+            .authenticate_presenter(&presenter_secret, presenter_session, now)
+            .expect("presenter");
+        let (viewer_session, mut viewer_messages) = session();
+        let viewer = room
+            .authenticate_viewer(&viewer_secret, None, None, viewer_session, now)
+            .expect("pending viewer");
+        drain(&mut presenter_messages);
+
+        let ttl = RoomActorConfig::default().pending_viewer_ttl;
+        room.expire_stale(now + ttl - Duration::seconds(1));
+        assert!(drain(&mut viewer_messages).is_empty());
+
+        room.expire_stale(now + ttl);
+        assert!(matches!(
+            drain(&mut viewer_messages).as_slice(),
+            [ServerMessage::ViewerRejected { request_id: None, peer_id, .. }]
+                if *peer_id == viewer.peer_id
+        ));
+        assert!(matches!(
+            drain(&mut presenter_messages).as_slice(),
+            [ServerMessage::RoomSnapshot { snapshot, .. }] if snapshot.pending_viewers.is_empty()
+        ));
+        assert_eq!(
+            room.approve(
+                &presenter.peer_id,
+                &viewer.peer_id,
+                "late".into(),
+                now + ttl
+            ),
+            Err(DomainError::ViewerNotFound)
+        );
+    }
+
+    #[test]
+    fn a_lapsed_viewer_link_leaves_the_presenter_snapshot() {
+        let (mut room, _, presenter_secret, viewer_secret, now) =
+            fixture_with_policy(RoomAccessPolicy::Public);
+        let (presenter_session, mut presenter_messages) = session();
+        room.authenticate_presenter(&presenter_secret, presenter_session, now)
+            .expect("presenter");
+        let viewer = room
+            .authenticate_viewer(&viewer_secret, None, None, session().0, now)
+            .expect("viewer");
+        room.disconnect(&identity(&viewer), now);
+        drain(&mut presenter_messages);
+
+        let lapse = RoomActorConfig::default().viewer_resume_grace * 2;
+        room.expire_stale(now + lapse - Duration::seconds(1));
+        assert!(drain(&mut presenter_messages).is_empty());
+
+        room.expire_stale(now + lapse);
+        assert!(matches!(
+            drain(&mut presenter_messages).as_slice(),
+            [ServerMessage::RoomSnapshot { snapshot, .. }] if snapshot.approved_viewers.is_empty()
+        ));
+    }
+
     #[test]
     fn friends_only_rooms_admit_allowlisted_codes_and_reject_others() {
         let (mut room, _, _, viewer_secret, now) = fixture_with_policy(RoomAccessPolicy::Public);
@@ -1623,7 +2271,7 @@ mod tests {
 
         let late = now + RoomActorConfig::default().viewer_resume_grace + Duration::seconds(1);
         assert_eq!(
-            room.resume(&viewer.resume_token, session().0, late)
+            room.resume(&viewer.resume_token, false, session().0, late)
                 .expect_err("expired token"),
             DomainError::SessionExpired
         );
@@ -1631,6 +2279,7 @@ mod tests {
         assert_eq!(
             room.resume(
                 &SecretString::from("wrong-token".to_owned()),
+                false,
                 session().0,
                 now
             )

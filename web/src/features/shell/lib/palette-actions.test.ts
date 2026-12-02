@@ -40,6 +40,20 @@ describe('paletteItems', () => {
     expect(rooms.map((item) => item.hint)).toEqual(['live', 'idle']);
   });
 
+  it('labels shortcuts for the platform and omits the one the browser keeps', () => {
+    const hints = (apple: boolean) =>
+      Object.fromEntries(
+        paletteItems('', [], false, { apple, appWindow: false }).map((item) => [item.id, item.hint]),
+      );
+    expect(hints(false)).toEqual({
+      'create-room': null,
+      'add-friend': 'Ctrl+Shift+A',
+      'open-settings': 'Ctrl+,',
+      'join-link': null,
+    });
+    expect(hints(true)).toMatchObject({ 'add-friend': '⌘⇧A', 'open-settings': '⌘,' });
+  });
+
   it('filters by a case-insensitive substring on the label', () => {
     const items = paletteItems('mara', [hostingRow('Mara', 'live')], false);
     expect(items.map((item) => item.label)).toEqual(["Join Mara's room"]);

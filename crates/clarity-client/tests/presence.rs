@@ -5,14 +5,18 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use clarity_client::presence::{PresenceConfig, PresenceEvent, PresenceSession};
+use clarity_client::presence::{PresenceConfig, PresenceEvent, PresenceSession, PresenceState};
 use clarity_core::{RoomActorConfig, TurnConfig};
 use clarity_identity::Identity;
+use clarity_protocol::{ErrorCode, PROTOCOL_VERSION, PresenceClientMessage, PresenceServerMessage};
 use clarity_server::{AppConfig, AppState, build_router, config::Environment};
+use futures_util::{SinkExt, StreamExt};
 use secrecy::SecretString;
 use time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 struct TestServer {
@@ -121,4 +125,178 @@ async fn mutually_added_sessions_see_each_other_online() {
 
     session_a.stop();
     session_b.stop();
+}
+
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A client config aimed at an in-process presence endpoint whose answers
+/// the test scripts; the signature is never checked there.
+fn scripted_config(port: u16) -> PresenceConfig {
+    PresenceConfig {
+        url: format!("ws://127.0.0.1:{port}/api/v1/presence"),
+        origin: format!("http://127.0.0.1:{port}"),
+        public_key: vec![0; 32],
+        sign: Arc::new(|_: &[u8]| [0; 64]),
+    }
+}
+
+async fn send_presence(socket: &mut WebSocketStream<TcpStream>, message: &PresenceServerMessage) {
+    socket
+        .send(Message::text(
+            serde_json::to_string(message).expect("serializes"),
+        ))
+        .await
+        .expect("server can send");
+}
+
+async fn read_presence(socket: &mut WebSocketStream<TcpStream>) -> PresenceClientMessage {
+    loop {
+        let frame = tokio::time::timeout(TIMEOUT, socket.next())
+            .await
+            .expect("client sends in time")
+            .expect("socket stays open")
+            .expect("frame is readable");
+        if let Message::Text(text) = frame {
+            return serde_json::from_str(text.as_str()).expect("client speaks the protocol");
+        }
+    }
+}
+
+/// Accepts one connection and runs the handshake up to the hello, answering
+/// it with `answer`. Returns the socket and when the connection arrived.
+async fn scripted_handshake(
+    listener: &TcpListener,
+    answer: PresenceServerMessage,
+) -> (WebSocketStream<TcpStream>, tokio::time::Instant) {
+    let (stream, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+        .await
+        .expect("the client dials in time")
+        .expect("accepts a connection");
+    let accepted_at = tokio::time::Instant::now();
+    let mut socket = tokio_tungstenite::accept_async(stream)
+        .await
+        .expect("upgrades the connection");
+    send_presence(
+        &mut socket,
+        &PresenceServerMessage::Challenge {
+            protocol_version: PROTOCOL_VERSION,
+            server_timestamp: "2026-01-01T00:00:00Z".into(),
+            nonce: "nonce".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        read_presence(&mut socket).await,
+        PresenceClientMessage::Hello { .. }
+    ));
+    send_presence(&mut socket, &answer).await;
+    (socket, accepted_at)
+}
+
+fn ready() -> PresenceServerMessage {
+    PresenceServerMessage::Ready {
+        protocol_version: PROTOCOL_VERSION,
+        server_timestamp: "2026-01-01T00:00:00Z".into(),
+        code: "CODE".into(),
+    }
+}
+
+/// The next state event, skipping everything else.
+async fn next_state(events: &mut UnboundedReceiver<PresenceEvent>) -> PresenceState {
+    loop {
+        let event = tokio::time::timeout(TIMEOUT, events.recv())
+            .await
+            .expect("an event arrives in time")
+            .expect("the event channel stays open");
+        if let PresenceEvent::State(state) = event {
+            return state;
+        }
+    }
+}
+
+/// Every handshake resets the backoff, so each of several drops in a row
+/// reconnects within the shortest delay; and commands sent while waiting
+/// neither cut the wait short nor get lost. Before, the delay kept doubling
+/// across successful handshakes, and any command redialed at once.
+#[tokio::test]
+async fn presence_reconnects_promptly_after_every_drop_without_cutting_the_backoff_short() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let port = listener.local_addr().expect("has an address").port();
+    let (session, mut events) = PresenceSession::connect(scripted_config(port));
+    assert_eq!(next_state(&mut events).await, PresenceState::Connecting);
+
+    let mut subscribed: Vec<String> = Vec::new();
+    let mut lost_at = None;
+    for round in 0..4 {
+        let (mut socket, accepted_at) = scripted_handshake(&listener, ready()).await;
+        if let Some(lost_at) = lost_at {
+            let gap = accepted_at - lost_at;
+            assert!(
+                gap >= std::time::Duration::from_millis(375),
+                "round {round}: redialed {gap:?} after the drop, inside the shortest backoff"
+            );
+            assert!(
+                gap < std::time::Duration::from_millis(1_400),
+                "round {round}: waited {gap:?}; the backoff did not reset after the handshake"
+            );
+        }
+        assert_eq!(next_state(&mut events).await, PresenceState::Connected);
+        assert!(matches!(
+            read_presence(&mut socket).await,
+            PresenceClientMessage::Subscribe { ref codes, .. } if *codes == subscribed
+        ));
+
+        lost_at = Some(tokio::time::Instant::now());
+        drop(socket);
+        assert_eq!(next_state(&mut events).await, PresenceState::Reconnecting);
+        subscribed = vec![format!("code-{round}")];
+        session.subscribe(subscribed.clone());
+        session.announce(None);
+    }
+
+    session.stop();
+    assert_eq!(next_state(&mut events).await, PresenceState::Closed);
+}
+
+/// A server that cannot verify this identity will never verify it: the
+/// client reports `Failed` and stops instead of retrying forever.
+#[tokio::test]
+async fn a_refused_presence_identity_is_final() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let port = listener.local_addr().expect("has an address").port();
+    let (_session, mut events) = PresenceSession::connect(scripted_config(port));
+    assert_eq!(next_state(&mut events).await, PresenceState::Connecting);
+
+    let _socket = scripted_handshake(
+        &listener,
+        PresenceServerMessage::Error {
+            protocol_version: PROTOCOL_VERSION,
+            server_timestamp: "2026-01-01T00:00:00Z".into(),
+            code: ErrorCode::AuthenticationFailed,
+            message: "The presence identity could not be verified.".into(),
+        },
+    )
+    .await;
+    assert_eq!(next_state(&mut events).await, PresenceState::Failed);
+    let closed = tokio::time::timeout(TIMEOUT, events.recv())
+        .await
+        .expect("the event channel closes in time");
+    assert!(closed.is_none(), "nothing follows a final failure");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept())
+            .await
+            .is_err(),
+        "the client redialed after a final failure"
+    );
+}
+
+/// A configuration that cannot even form a request is a failure, not a
+/// deliberate close.
+#[tokio::test]
+async fn an_unusable_presence_endpoint_fails() {
+    let (_session, mut events) = PresenceSession::connect(PresenceConfig {
+        url: "not a url".into(),
+        ..scripted_config(1)
+    });
+    assert_eq!(next_state(&mut events).await, PresenceState::Failed);
 }

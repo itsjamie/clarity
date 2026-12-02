@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -46,6 +46,10 @@ const MEDIA_STREAM_ID: &str = "clarity-share";
 /// A floor that keeps screen content legible under mild congestion. The
 /// estimator can still drop here, but not to the point where text is unreadable.
 const VIDEO_MIN_KBPS: u32 = 600;
+/// How many remote candidates one connection holds before its first answer
+/// applies. A trickle is a handful per ICE generation; the bound only matters
+/// when answers keep failing, and then the oldest candidates go first.
+const MAX_QUEUED_CANDIDATES: usize = 64;
 
 /// The starting video rate for an adaptive viewer. Deliberately high — near the
 /// ceiling — because the Google congestion estimator cannot measure capacity
@@ -127,10 +131,10 @@ pub fn video_codec_inventory() -> Vec<VideoCodecCapability> {
     VideoCodecId::ALL
         .into_iter()
         .map(|id| {
-            let codec = VideoCodec::from_id(id);
+            let codec = VideoCodec::resolve(id);
             VideoCodecCapability {
                 codec: id,
-                hardware: codec.uses_nvenc(),
+                hardware: codec.is_hardware(),
                 available: codec.is_available(),
             }
         })
@@ -145,17 +149,104 @@ pub fn video_codec_inventory() -> Vec<VideoCodecCapability> {
 enum VideoCodec {
     Av1Nvenc,
     H265Nvenc,
-    H264Nvenc,
+    H264(H264Encoder),
     Vp9,
     Vp8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum H264Encoder {
+    Nvenc,
+    #[cfg(windows)]
+    MediaFoundation(&'static str),
+}
+
 impl VideoCodec {
+    fn resolve(id: VideoCodecId) -> Self {
+        #[cfg(windows)]
+        if id == VideoCodecId::H264 {
+            let nvenc = Self::H264(H264Encoder::Nvenc);
+            return if nvenc.is_available() {
+                nvenc
+            } else {
+                Self::media_foundation().unwrap_or(nvenc)
+            };
+        }
+        Self::from_id(id)
+    }
+
+    /// GStreamer exposes one factory per adapter and may also register a software MFT.
+    #[cfg(windows)]
+    fn media_foundation() -> Option<Self> {
+        static SELECTED: std::sync::OnceLock<Option<VideoCodec>> = std::sync::OnceLock::new();
+        *SELECTED.get_or_init(|| {
+            let mut candidates: Vec<_> = gst::Registry::get()
+                .features_by_plugin("mediafoundation")
+                .into_iter()
+                .filter_map(|feature| feature.downcast::<gst::ElementFactory>().ok())
+                .filter(|factory| factory.klass().split('/').any(|class| class == "Hardware"))
+                .map(|factory| factory.name())
+                .filter(|name| name.starts_with("mfh264") && name.ends_with("enc"))
+                .collect();
+            candidates.sort_by_key(|name| (name.as_str() != "mfh264enc", name.clone()));
+            candidates
+                .into_iter()
+                .map(|name| {
+                    let interned = gst::glib::Quark::from_str(name.as_str());
+                    Self::H264(H264Encoder::MediaFoundation(interned.as_str()))
+                })
+                .find(|codec| codec.probe_h264())
+        })
+    }
+
+    /// Some drivers register an encoder even when the adapter cannot open it.
+    /// Exercise the same encoder settings, browser profile and packetizer as a viewer.
+    #[cfg(windows)]
+    fn probe_h264(self) -> bool {
+        let Ok((chain, _)) = self.build_encode(2_000, 96) else {
+            return false;
+        };
+        let Ok(source) = gst::ElementFactory::make("videotestsrc")
+            .property("num-buffers", 4i32)
+            .build()
+        else {
+            return false;
+        };
+        let Ok(sink) = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+        else {
+            return false;
+        };
+        let pipeline = gst::Pipeline::new();
+        let elements: Vec<_> = std::iter::once(source)
+            .chain(chain)
+            .chain([sink.clone()])
+            .collect();
+        if pipeline.add_many(&elements).is_err() || gst::Element::link_many(&elements).is_err() {
+            return false;
+        }
+        let encoded = pipeline.set_state(gst::State::Playing).is_ok()
+            && pipeline
+                .bus()
+                .unwrap()
+                .timed_pop_filtered(
+                    gst::ClockTime::from_seconds(4),
+                    &[gst::MessageType::Error, gst::MessageType::Eos],
+                )
+                .is_some_and(|message| message.type_() == gst::MessageType::Eos)
+            && sink
+                .property::<Option<gst::Sample>>("last-sample")
+                .is_some();
+        let _ = pipeline.set_state(gst::State::Null);
+        encoded
+    }
+
     fn from_id(id: VideoCodecId) -> Self {
         match id {
             VideoCodecId::Av1 => Self::Av1Nvenc,
             VideoCodecId::H265 => Self::H265Nvenc,
-            VideoCodecId::H264 => Self::H264Nvenc,
+            VideoCodecId::H264 => Self::H264(H264Encoder::Nvenc),
             VideoCodecId::Vp9 => Self::Vp9,
             VideoCodecId::Vp8 => Self::Vp8,
         }
@@ -169,10 +260,10 @@ impl VideoCodec {
         let ranked: Vec<Self> = if ranking.is_empty() {
             VideoCodecId::ALL
                 .iter()
-                .map(|id| Self::from_id(*id))
+                .map(|id| Self::resolve(*id))
                 .collect()
         } else {
-            ranking.iter().map(|id| Self::from_id(*id)).collect()
+            ranking.iter().map(|id| Self::resolve(*id)).collect()
         };
         let mut available: Vec<Self> = ranked
             .into_iter()
@@ -185,6 +276,11 @@ impl VideoCodec {
     }
 
     fn is_available(self) -> bool {
+        #[cfg(windows)]
+        if self == Self::H264(H264Encoder::Nvenc) {
+            static NVENC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            return *NVENC.get_or_init(|| self.probe_h264());
+        }
         self.required_elements()
             .iter()
             .all(|name| gst::ElementFactory::find(name).is_some())
@@ -195,7 +291,7 @@ impl VideoCodec {
         match self {
             Self::Av1Nvenc => "AV1",
             Self::H265Nvenc => "H265",
-            Self::H264Nvenc => "H264",
+            Self::H264(_) => "H264",
             Self::Vp9 => "VP9",
             Self::Vp8 => "VP8",
         }
@@ -210,7 +306,9 @@ impl VideoCodec {
         match self {
             Self::Av1Nvenc => &["nvav1enc", "av1parse", "rtpav1pay"],
             Self::H265Nvenc => &["nvh265enc", "h265parse", "rtph265pay"],
-            Self::H264Nvenc => &["nvh264enc", "h264parse", "rtph264pay"],
+            Self::H264(H264Encoder::Nvenc) => &["nvh264enc", "h264parse", "rtph264pay"],
+            #[cfg(windows)]
+            Self::H264(H264Encoder::MediaFoundation(_)) => &["h264parse", "rtph264pay"],
             Self::Vp9 => &["vp9enc", "rtpvp9pay"],
             Self::Vp8 => &["vp8enc", "rtpvp8pay"],
         }
@@ -221,20 +319,20 @@ impl VideoCodec {
     /// wants another format converts locally.
     fn raw_format(self) -> &'static str {
         match self {
-            Self::Av1Nvenc | Self::H265Nvenc | Self::H264Nvenc => "NV12",
+            Self::Av1Nvenc | Self::H265Nvenc | Self::H264(_) => "NV12",
             Self::Vp9 | Self::Vp8 => "I420",
         }
     }
 
-    fn uses_nvenc(self) -> bool {
-        matches!(self, Self::Av1Nvenc | Self::H265Nvenc | Self::H264Nvenc)
+    fn is_hardware(self) -> bool {
+        !matches!(self, Self::Vp8 | Self::Vp9)
     }
 
     /// Applies an average target and a peak (VBR cap), translating to each
     /// encoder's bitrate unit: NVENC's `bitrate`/`max-bitrate` are kbit/sec,
     /// vp8enc's `target-bitrate` is bit/sec (CBR, so the peak is unused).
     fn set_rate(self, encoder: &gst::Element, target_kbps: u32, max_kbps: u32) {
-        if self.uses_nvenc() {
+        if self.is_hardware() {
             encoder.set_property("bitrate", target_kbps);
             set_max_bitrate(encoder, max_kbps.max(target_kbps));
         } else {
@@ -321,9 +419,21 @@ impl VideoCodec {
             encoder.set_property("threads", 4i32);
         };
         let (encoder, middle): (gst::Element, Vec<gst::Element>) = match self {
-            Self::H264Nvenc => {
-                let encoder = make("nvh264enc")?;
-                configure_nvenc(&encoder);
+            Self::H264(backend) => {
+                let encoder = make(match backend {
+                    H264Encoder::Nvenc => "nvh264enc",
+                    #[cfg(windows)]
+                    H264Encoder::MediaFoundation(name) => name,
+                })?;
+                match backend {
+                    H264Encoder::Nvenc => configure_nvenc(&encoder),
+                    #[cfg(windows)]
+                    H264Encoder::MediaFoundation(_) => {
+                        encoder.set_property("low-latency", true);
+                        encoder.set_property_from_str("rc-mode", "pcvbr");
+                        self.set_rate(&encoder, initial_kbps, initial_kbps);
+                    }
+                }
                 // Constrain to the profile every browser and the native decoder
                 // accept; this drives the encoder's output before the parser.
                 let profile = gst::ElementFactory::make("capsfilter")
@@ -422,8 +532,8 @@ pub struct SyntheticSource {
 #[derive(Debug)]
 pub enum SourceConfig {
     Synthetic(SyntheticSource),
-    /// A negotiated screen or window capture; ends when the user stops the
-    /// share from the system UI, which ends the broadcast.
+    /// A negotiated screen or window capture. Windows reports loss of this
+    /// source separately so the presenter can park it and keep the room open.
     Screen(CaptureStream),
     /// The internal placeholder shown while nothing is shared: black frames
     /// at a token rate, encoding to near-zero bitrate. No capture grant
@@ -487,6 +597,35 @@ pub struct EncoderSettings {
     pub adaptive: bool,
 }
 
+/// A snapshot of the installed audio head and its pre-Opus stereo RMS level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutgoingAudio {
+    Off,
+    Unavailable(String),
+    System {
+        dbfs: i16,
+    },
+    TestTone {
+        dbfs: i16,
+    },
+    Applications {
+        sources: Vec<String>,
+        missing: usize,
+        dbfs: i16,
+    },
+}
+
+impl OutgoingAudio {
+    pub fn dbfs(&self) -> Option<i16> {
+        match self {
+            Self::System { dbfs } | Self::TestTone { dbfs } | Self::Applications { dbfs, .. } => {
+                Some(*dbfs)
+            }
+            Self::Off | Self::Unavailable(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BroadcastEvent {
     /// An SDP offer to relay to this viewer, including renegotiations.
@@ -514,6 +653,12 @@ pub enum BroadcastEvent {
     Chat {
         peer_id: String,
         text: String,
+    },
+    /// One capture head ended. Only its owner may park it, after checking the
+    /// element identity: a replacement can already be sending to these peers.
+    CaptureLost {
+        source_id: String,
+        message: &'static str,
     },
     /// The broadcast stopped and will not recover: the source or pipeline
     /// failed. Individual viewer failures do not end the broadcast.
@@ -550,7 +695,9 @@ pub enum BroadcastError {
 /// stops media flow to every viewer while keeping their connections
 /// negotiated. The source can be swapped mid-broadcast
 /// ([`replace_source`](Self::replace_source)) or parked entirely
-/// ([`idle`](Self::idle)) without touching any viewer connection.
+/// ([`idle`](Self::idle)) without touching any viewer connection. Parking
+/// clears a pause; a new source keeps it, so a paused share stays dark until
+/// [`resume`](Self::resume) (see [`Share`]).
 pub struct Broadcast {
     pipeline: gst::Pipeline,
     tee: gst::Element,
@@ -578,23 +725,16 @@ pub struct Broadcast {
     /// compositor stream, so it is swapped together with the source head and
     /// released entirely while idle.
     capture: Mutex<Option<CaptureStream>>,
-    /// The replaceable audio-capture elements, output element last, up to
-    /// (not including) the fixed audio tail. Empty when the broadcast has no
-    /// audio chain.
-    audio_head: Mutex<Vec<gst::Element>>,
     /// First element of the fixed audio tail (`audioconvert`); a replacement
-    /// audio head links into it. `None` when the broadcast has no audio.
+    /// audio head links into it. `None` when the broadcast has no audio. The
+    /// head itself is [`Shared::audio`].
     audio_tail_input: Option<gst::Element>,
     /// What the audio head captures when a source is live, rebuilt on every
     /// source swap.
     audio_config: AudioCapture,
-    /// The reconcilable mixer state while a per-stream head is live; `None`
-    /// while idle, for monitor capture, or without audio.
-    audio_mix: Mutex<Option<AudioMixState>>,
-    /// The most recently requested stream targets, applied to the head on
-    /// every rebuild so a swap back from idle resumes the current mix, not
-    /// the one from start.
-    audio_targets: Mutex<Vec<String>>,
+    /// What the shared source is doing, which decides every valve; see
+    /// [`Share`]. Lock order: taken before `Shared::viewers`.
+    share: Mutex<Share>,
 }
 
 /// Which audio head accompanies the current video source. The idle
@@ -630,24 +770,129 @@ struct Shared {
     /// defines the shared normalize format.
     codecs: Vec<VideoCodec>,
     force_relay: bool,
-    paused: AtomicBool,
     ended: AtomicBool,
-    /// Names of elements inside removable audio legs. A pipeline error from
-    /// one of these (an application stream vanishing mid-share) downgrades
-    /// that leg instead of ending the broadcast; the next reconcile removes
-    /// it.
-    audio_leg_names: Mutex<std::collections::HashSet<String>>,
-    /// Branch elements of viewers whose teardown is in flight. A collapsing
-    /// connection keeps posting errors between its removal from `viewers`
-    /// and the branch leaving the pipeline; tracking the elements here keeps
-    /// those stragglers attributable so they cannot end the share.
+    /// The replaceable audio head and the stream targets it mixes; see
+    /// [`AudioHead`]. One lock for both, so a source swap and a reconcile can
+    /// never interleave, and the bus watch attributes audio errors against
+    /// the same state.
+    audio: Mutex<AudioState>,
+    level: Arc<Mutex<Option<(Instant, i16)>>>,
+    /// Elements that have left, or are leaving, the pipeline: the branches
+    /// of viewers whose teardown is in flight, and whatever a failed install,
+    /// a codec swap, or an audio head swap discarded. A collapsing connection
+    /// keeps posting errors between its removal from `viewers` and the branch
+    /// leaving the pipeline, and a discarded element's error can still sit in
+    /// the bus queue; tracking them here keeps those stragglers attributable
+    /// so they cannot end the share.
     dismantling: Mutex<Vec<gst::Element>>,
-    /// Offer/answer pacing per viewer; see [`OfferPacing`]. Its own lock,
-    /// never held across a call into GStreamer.
-    offer_pacing: Mutex<HashMap<String, OfferPacing>>,
 }
 
-/// Keeps at most one offer per viewer awaiting its answer.
+/// One connection's lifetime under a viewer id.
+///
+/// The caller-chosen id cannot tell connections apart: a rebuild removes a
+/// viewer and adds the same id back while the retired `webrtcbin` lives on
+/// for up to five seconds in `settle_ice_gathering`, still firing callbacks.
+/// Every closure wired to a connection captures that connection's
+/// incarnation, so a late candidate, connection state, offer, answer, chat
+/// message, or stats reply from a retired connection is recognisably stale
+/// and dropped instead of landing on its successor.
+///
+/// ```text
+/// Live --removed (remove_viewer, bus containment, failed build)--> Retired
+/// ```
+///
+/// `Retired` is terminal. Invariants: a retired incarnation emits no event
+/// and creates no offer; its offer pacing, candidate queue, and stats
+/// baseline belong to it alone and never carry over to a rebuilt
+/// connection. Nothing here touches GStreamer or the viewer map, so signal
+/// handlers consult it without taking the viewers lock.
+struct Incarnation {
+    peer_id: String,
+    retired: AtomicBool,
+    pacing: Mutex<OfferPacing>,
+    candidates: Mutex<CandidateQueue>,
+    stats_baseline: Mutex<Option<StatsBaseline>>,
+}
+
+impl Incarnation {
+    fn new(peer_id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            peer_id: peer_id.to_owned(),
+            retired: AtomicBool::new(false),
+            pacing: Mutex::new(OfferPacing::Stable),
+            candidates: Mutex::new(CandidateQueue::default()),
+            stats_baseline: Mutex::new(None),
+        })
+    }
+
+    fn is_live(&self) -> bool {
+        !self.retired.load(Ordering::SeqCst)
+    }
+
+    fn retire(&self) {
+        if !self.retired.swap(true, Ordering::SeqCst) {
+            tracing::debug!(
+                peer = %self.peer_id,
+                from = "live",
+                to = "retired",
+                "viewer connection"
+            );
+        }
+    }
+
+    /// Reports `event` on this connection's behalf; a retired connection's
+    /// events are dropped. `true` when the event was sent.
+    fn emit(&self, events: &mpsc::UnboundedSender<BroadcastEvent>, event: BroadcastEvent) -> bool {
+        self.is_live() && events.send(event).is_ok()
+    }
+
+    /// Whether to create an offer now (see [`OfferPacing::on_request`]);
+    /// never for a retired connection.
+    fn request_offer(&self, ice_restart: bool) -> bool {
+        self.is_live() && self.pace(|pacing| pacing.on_request(ice_restart)) == OfferRequest::Create
+    }
+
+    fn offer_failed(&self) {
+        self.pace(OfferPacing::on_offer_failed);
+    }
+
+    fn answer_arrived(&self, reuses_ice_credentials: bool) -> AnswerVerdict {
+        self.pace(|pacing| pacing.on_answer(reuses_ice_credentials))
+    }
+
+    /// Closes the round an answer settled; `true` when a folded follow-up
+    /// should run now.
+    fn answer_settled(&self) -> bool {
+        self.pace(OfferPacing::on_settled) && self.is_live()
+    }
+
+    fn pace<R>(&self, transition: impl FnOnce(&mut OfferPacing) -> R) -> R {
+        let mut pacing = self.pacing.lock().expect("offer pacing lock");
+        let from = *pacing;
+        let result = transition(&mut pacing);
+        if *pacing != from {
+            tracing::debug!(peer = %self.peer_id, ?from, to = ?*pacing, "offer pacing");
+        }
+        result
+    }
+
+    /// Queues a remote candidate, or hands it back to apply now once an
+    /// answer has applied.
+    fn accept_candidate(&self, mline: u32, candidate: &str) -> Option<(u32, String)> {
+        self.candidates
+            .lock()
+            .expect("candidate lock")
+            .accept(mline, candidate.to_owned())
+    }
+
+    /// Marks the remote description applied and hands back what queued.
+    fn remote_description_applied(&self) -> Vec<(u32, String)> {
+        self.candidates.lock().expect("candidate lock").drain()
+    }
+}
+
+/// Offer/answer pacing for one connection: at most one ordinary offer awaits
+/// its answer.
 ///
 /// Renegotiation is requested from several places — the explicit initial
 /// offer, webrtcbin's `on-negotiation-needed`, the re-offer once the
@@ -657,21 +902,352 @@ struct Shared {
 /// webrtcbin then asks for another offer. Two offers in flight leave the
 /// viewer answering the wrong one and the connection never forms. Requests
 /// made while an offer is outstanding fold into one follow-up round once its
-/// answer is applied; that offer reflects everything requested meanwhile.
-#[derive(Debug, Default)]
-struct OfferPacing {
-    /// An offer has been created and its answer has not been applied yet.
-    outstanding: bool,
-    /// Negotiation was requested while the offer was outstanding.
-    again: bool,
+/// answer settles; that offer reflects everything requested meanwhile.
+///
+/// An ICE restart is never held back — recovery cannot wait on an answer that
+/// may never come — so it supersedes the outstanding offer, whose answer
+/// still arrives first: signaling is ordered and a viewer answers each offer
+/// in turn. Answers name no offer, so one is dropped as superseded only when
+/// both signs agree: a restart is outstanding over a superseded offer, and
+/// the answer reuses the ICE credentials already applied. A browser always
+/// answers a restart with fresh credentials, so its restart answer is never
+/// mistaken, even when it coalesced both offers into one answer; webrtcbin
+/// keeps its credentials, so for a native viewer the order alone decides.
+/// Every other answer is applied and closes the round. Two restarts in flight
+/// are not told apart: the first answer applies against the newest offer, as
+/// it always has.
+///
+/// ```text
+/// Stable   --request-->                           Awaiting{restart?}               create
+/// Awaiting --plain request-->                     Awaiting{again}                  fold
+/// Awaiting --restart request-->                   Awaiting{restart, superseded+1}  create
+/// Awaiting{superseded: 0} --offer failed-->       Stable
+/// Awaiting{superseded: n} --offer failed-->       Awaiting{superseded: n-1}  (the older offer is out again)
+/// Awaiting{restart, superseded > 0}
+///          --answer reusing ICE credentials-->    Awaiting{superseded-1}           drop
+/// Awaiting --answer settles (applied, rejected, unreadable)--> Stable   follow-up if again
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferPacing {
+    /// No offer awaits an answer.
+    Stable,
+    /// The newest offer awaits its answer.
+    Awaiting {
+        /// Negotiation was requested meanwhile; one follow-up round runs
+        /// once this offer settles.
+        again: bool,
+        /// The newest offer restarts ICE.
+        restart: bool,
+        /// Older offers it replaced whose answers may still arrive.
+        superseded: u32,
+    },
 }
 
-/// Registers a mix's leg elements for bus-error containment.
-fn register_leg_names(shared: &Arc<Shared>, mix: &AudioMixState) {
-    let mut names = shared.audio_leg_names.lock().expect("leg name lock");
-    for leg in mix.legs.values() {
-        for element in leg {
-            names.insert(element.name().to_string());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferRequest {
+    Create,
+    Fold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnswerVerdict {
+    Apply,
+    /// The answer is for an offer an ICE restart replaced; applying it would
+    /// pair the restart offer with stale credentials and fail the restart's
+    /// own answer.
+    Superseded,
+}
+
+impl OfferPacing {
+    fn on_request(&mut self, ice_restart: bool) -> OfferRequest {
+        match *self {
+            Self::Stable => {
+                *self = Self::Awaiting {
+                    again: false,
+                    restart: ice_restart,
+                    superseded: 0,
+                };
+                OfferRequest::Create
+            }
+            // The restart offer reflects everything requested so far.
+            Self::Awaiting { superseded, .. } if ice_restart => {
+                *self = Self::Awaiting {
+                    again: false,
+                    restart: true,
+                    superseded: superseded.saturating_add(1),
+                };
+                OfferRequest::Create
+            }
+            Self::Awaiting {
+                restart,
+                superseded,
+                ..
+            } => {
+                *self = Self::Awaiting {
+                    again: true,
+                    restart,
+                    superseded,
+                };
+                OfferRequest::Fold
+            }
+        }
+    }
+
+    /// No offer went out, so nothing will answer it. When it superseded an
+    /// older offer, that one is outstanding again; whether it restarted is not
+    /// tracked, so no answer is dropped against it.
+    fn on_offer_failed(&mut self) {
+        *self = match *self {
+            Self::Awaiting {
+                again, superseded, ..
+            } if superseded > 0 => Self::Awaiting {
+                again,
+                restart: false,
+                superseded: superseded - 1,
+            },
+            _ => Self::Stable,
+        };
+    }
+
+    fn on_answer(&mut self, reuses_ice_credentials: bool) -> AnswerVerdict {
+        match *self {
+            Self::Awaiting {
+                again,
+                restart: true,
+                superseded,
+            } if superseded > 0 && reuses_ice_credentials => {
+                *self = Self::Awaiting {
+                    again,
+                    restart: true,
+                    superseded: superseded - 1,
+                };
+                AnswerVerdict::Superseded
+            }
+            _ => AnswerVerdict::Apply,
+        }
+    }
+
+    fn on_settled(&mut self) -> bool {
+        let again = matches!(*self, Self::Awaiting { again: true, .. });
+        *self = Self::Stable;
+        again
+    }
+}
+
+/// Remote candidates for one connection, held until an answer applies.
+///
+/// ```text
+/// Queuing --answer applied--> Direct   (the queue drains; later candidates go straight in)
+/// ```
+///
+/// Bounded at [`MAX_QUEUED_CANDIDATES`]; past it the oldest go first, since
+/// newer candidates belong to the latest ICE generation.
+#[derive(Debug, PartialEq)]
+enum CandidateQueue {
+    Queuing(VecDeque<(u32, String)>),
+    Direct,
+}
+
+impl Default for CandidateQueue {
+    fn default() -> Self {
+        Self::Queuing(VecDeque::new())
+    }
+}
+
+impl CandidateQueue {
+    fn accept(&mut self, mline: u32, candidate: String) -> Option<(u32, String)> {
+        match self {
+            Self::Direct => Some((mline, candidate)),
+            Self::Queuing(queue) => {
+                if queue.len() >= MAX_QUEUED_CANDIDATES {
+                    queue.pop_front();
+                }
+                queue.push_back((mline, candidate));
+                None
+            }
+        }
+    }
+
+    fn drain(&mut self) -> Vec<(u32, String)> {
+        match std::mem::replace(self, Self::Direct) {
+            Self::Queuing(queue) => queue.into(),
+            Self::Direct => Vec::new(),
+        }
+    }
+}
+
+/// What the shared source is doing, as every viewer's valves see it.
+///
+/// ```text
+/// Idle          --new source-->     Live
+/// Live          --new source-->     Live
+/// Paused        --new source-->     Paused  (the new source stays dark until resumed)
+/// Live          --pause-->          Paused
+/// Paused        --resume-->         Live
+/// Live | Paused --idled-->          Idle    (the placeholder always flows)
+/// Idle          --pause | resume--> Idle    (nothing to pause)
+/// ```
+///
+/// Invariant: a committed valve, video or audio, drops exactly while the
+/// share is `Paused`. The state has its own lock, taken before
+/// `Shared::viewers`, and a valve is only ever committed (a viewer added, a
+/// video branch attached) or refreshed with both held, so a pause can never
+/// miss a valve being installed. A pause survives a source swap, so no frame
+/// of a newly picked window reaches viewers while the presenter is paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Share {
+    Idle,
+    Live,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShareEvent {
+    Pause,
+    Resume,
+    Idled,
+    /// A real capture (screen or synthetic) replaced the source.
+    NewSource,
+}
+
+impl Share {
+    fn of(source: &SourceConfig) -> Self {
+        match source {
+            SourceConfig::Idle => Self::Idle,
+            SourceConfig::Synthetic(_) | SourceConfig::Screen(_) => Self::Live,
+        }
+    }
+
+    fn on(self, event: ShareEvent) -> Self {
+        match (self, event) {
+            (_, ShareEvent::Idled) => Self::Idle,
+            (Self::Paused, ShareEvent::NewSource) => Self::Paused,
+            (_, ShareEvent::NewSource) => Self::Live,
+            (Self::Live, ShareEvent::Pause) => Self::Paused,
+            (Self::Paused, ShareEvent::Resume) => Self::Live,
+            (state, ShareEvent::Pause | ShareEvent::Resume) => state,
+        }
+    }
+
+    /// Whether the valves drop media.
+    fn drops(self) -> bool {
+        self == Self::Paused
+    }
+}
+
+/// The audio path's replaceable head and the per-application targets it
+/// mixes.
+struct AudioState {
+    /// The most recently requested stream targets, applied on every rebuild
+    /// so a swap back from idle resumes the current mix, not the one from
+    /// start.
+    targets: Vec<String>,
+    head: AudioHead,
+}
+
+/// What feeds the fixed audio tail.
+///
+/// ```text
+/// Absent                                          (no audio path; terminal)
+/// Plain | Mix | Degraded --source swap-->         Plain{kind} | Mix | Degraded
+/// Plain | Mix            --capture error-->       Degraded{reason}
+/// Mix                    --set_audio_streams-->   Mix              (legs reconciled)
+/// Mix                    --a leg's error-->       Mix              (that leg falls silent)
+/// ```
+///
+/// A swap builds the head the new source asks for and records what it
+/// actually installed: when that fails it falls back to silence
+/// (`Plain { kind: Silence }`), and to `Degraded` if even silence cannot be
+/// built. Audio downgrades; it never ends the broadcast. Invariants: every
+/// element the head owns is attributable for bus errors (a leg's error drops
+/// that leg, any other head error degrades the head), and every element it
+/// discards moves to `dismantling`.
+enum AudioHead {
+    Absent,
+    /// One source element: the monitor capture, the development tone, or
+    /// silence.
+    Plain {
+        source: gst::Element,
+        kind: PlainAudio,
+    },
+    Mix(AudioMixState),
+    /// Nothing live feeds the tail, so viewers get no audio until the next
+    /// source swap rebuilds the head. `remains` is the failed head, kept for
+    /// that rebuild to dismantle.
+    Degraded {
+        reason: String,
+        remains: Vec<gst::Element>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlainAudio {
+    Monitor,
+    Tone,
+    Silence,
+}
+
+/// Which part of the audio head an error came from.
+#[derive(Debug, PartialEq, Eq)]
+enum AudioFault {
+    /// One application leg of the mix, by its target.
+    Leg(String),
+    /// The head as a whole: the capture source, or the mix's skeleton.
+    Head,
+}
+
+impl AudioHead {
+    /// Every element the head owns, output last.
+    fn elements(&self) -> Vec<gst::Element> {
+        match self {
+            Self::Absent => Vec::new(),
+            Self::Plain { source, .. } => vec![source.clone()],
+            Self::Mix(mix) => {
+                let mut elements = mix.skeleton.clone();
+                elements.extend(mix.legs.values().flatten().cloned());
+                elements.push(mix.mixer.clone());
+                elements
+            }
+            Self::Degraded { remains, .. } => remains.clone(),
+        }
+    }
+
+    fn fault(&self, element: &gst::Element) -> Option<AudioFault> {
+        match self {
+            Self::Absent => None,
+            Self::Plain { source, .. } => (source == element).then_some(AudioFault::Head),
+            Self::Mix(mix) => mix
+                .legs
+                .iter()
+                .find_map(|(target, leg)| {
+                    leg.contains(element)
+                        .then(|| AudioFault::Leg(target.clone()))
+                })
+                .or_else(|| {
+                    (mix.mixer == *element || mix.skeleton.contains(element))
+                        .then_some(AudioFault::Head)
+                }),
+            Self::Degraded { remains, .. } => remains.contains(element).then_some(AudioFault::Head),
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Plain {
+                kind: PlainAudio::Monitor,
+                ..
+            } => "monitor",
+            Self::Plain {
+                kind: PlainAudio::Tone,
+                ..
+            } => "tone",
+            Self::Plain {
+                kind: PlainAudio::Silence,
+                ..
+            } => "silence",
+            Self::Mix(_) => "mix",
+            Self::Degraded { .. } => "degraded",
         }
     }
 }
@@ -684,28 +1260,16 @@ impl Shared {
     }
 }
 
-/// What installing a negotiated video branch produced: every element that
-/// joined the pipeline, plus the head/pad handles when the install created
-/// them (the attach path) rather than reusing existing ones (the swap path).
-struct InstalledVideoBranch {
-    branch_elements: Vec<gst::Element>,
-    valve: Option<gst::Element>,
-    tee_pad: Option<gst::Pad>,
-    sink_pad: Option<gst::Pad>,
-}
-
 struct ViewerEntry {
+    /// Which connection this entry is; see [`Incarnation`].
+    incarnation: Arc<Incarnation>,
     webrtc: gst::Element,
-    /// Present once the answer's codec pick attached the video branch.
-    video_valve: Option<gst::Element>,
     audio_valve: Option<gst::Element>,
+    /// Every element this connection owns: its `webrtcbin`, its audio leg,
+    /// and its video branch from the moment an install starts. The bus watch
+    /// attributes errors by this list, and teardown dismantles it.
     branch: Vec<gst::Element>,
-    /// Present once the video branch is attached.
-    tee_pad: Option<gst::Pad>,
     audio_tee_pad: Option<gst::Pad>,
-    remote_description_set: bool,
-    queued_candidates: Vec<(u32, String)>,
-    stats_baseline: Option<StatsBaseline>,
     /// The video encoder's current target in kbps — the estimator's decision
     /// when adaptive, or the fixed ceiling. Written from the estimator
     /// callback and read by the stats reporter, so it is lock-free.
@@ -716,20 +1280,124 @@ struct ViewerEntry {
     /// is far too stale to classify the application-limited region around
     /// busy/static transitions.
     video_bytes_sent: Arc<AtomicU64>,
-    /// The codec this viewer's branch encodes with: the top-ranked codec
-    /// until the answer arrives, the negotiated codec after.
-    codec: VideoCodec,
-    /// The encode chain (encoder … capsfilter) between the valve and the
-    /// connection; empty until the answer picks the codec, replaced if a
-    /// later answer picks another.
-    encode: Vec<gst::Element>,
-    /// The connection's video sink pad, present once the branch attached.
-    video_sink_pad: Option<gst::Pad>,
-    /// What live rate control drives, shared with the GCC callback so a
-    /// codec swap redirects it to the replacement encoder.
+    video: VideoBranch,
+    /// What live rate control drives: the attached branch's codec and
+    /// encoder, mirrored here for the GCC callback (which never takes the
+    /// viewers lock) and written in the same lock scope as `video`.
     rate_target: RateTarget,
     /// The reliable data channel carrying chat with this viewer.
     chat: Option<gst_webrtc::WebRTCDataChannel>,
+}
+
+impl ViewerEntry {
+    fn set_valves(&self, drops: bool) {
+        if let VideoBranch::Attached(attached) = &self.video {
+            attached.valve.set_property("drop", drops);
+        }
+        if let Some(audio_valve) = &self.audio_valve {
+            audio_valve.set_property("drop", drops);
+        }
+    }
+}
+
+/// The entry `incarnation` was added as, while it is still that connection.
+fn entry_of<'a>(
+    viewers: &'a mut HashMap<String, ViewerEntry>,
+    incarnation: &Arc<Incarnation>,
+) -> Option<&'a mut ViewerEntry> {
+    viewers
+        .get_mut(&incarnation.peer_id)
+        .filter(|entry| Arc::ptr_eq(&entry.incarnation, incarnation))
+}
+
+/// A viewer's video branch: the encode chain the answer's codec pick hangs
+/// between the source tee and the connection's declared video m-line. No
+/// encoder exists before the pick is known.
+///
+/// ```text
+/// Pending | Unavailable --codec picked, install succeeds-->   Attached{codec}
+/// Pending | Unavailable --no codec picked, or install fails--> Unavailable{reason}
+/// Attached{a}           --b picked, swap succeeds-->          Attached{b}
+/// Attached{a}           --b picked, encoder unbuildable-->    Attached{a}    (nothing touched)
+/// Attached{a}           --b picked, swap fails-->             Unavailable{reason}  (branch detached)
+/// ```
+///
+/// Invariants: an install registers its elements in the entry's `branch`
+/// (error attribution) before any of them joins the pipeline, and taps the
+/// tee last, in the lock scope that commits `Attached` and sets the valve
+/// against the [`Share`], so no element the bus cannot attribute ever
+/// carries media and a pause cannot miss the new valve. A failed install
+/// takes one rollback path, [`Broadcast::abandon_video`], which leaves no
+/// element in the pipeline and keeps the connection's video pad, unlinked,
+/// for the next attach to reuse: releasing it would make webrtcbin
+/// renegotiate, and a failure that persists would then loop through offer,
+/// answer, and retry. Only `Attached` reports a codec.
+enum VideoBranch {
+    /// No answer has picked a codec yet.
+    Pending,
+    Attached(AttachedVideo),
+    /// The viewer gets audio and chat only; a later answer may still attach.
+    Unavailable {
+        reason: String,
+        /// The connection's video pad, once an install has requested it.
+        sink_pad: Option<gst::Pad>,
+    },
+}
+
+#[derive(Clone)]
+struct AttachedVideo {
+    codec: VideoCodec,
+    queue: gst::Element,
+    valve: gst::Element,
+    /// The encode chain (encoder … capsfilter) between the valve and the
+    /// connection; replaced in place by a codec swap.
+    encode: Vec<gst::Element>,
+    tee_pad: gst::Pad,
+    /// The connection's video sink pad; it outlives codec swaps.
+    sink_pad: gst::Pad,
+}
+
+impl VideoBranch {
+    /// The connection's video pad an earlier install left for reuse.
+    fn kept_sink_pad(&self) -> Option<gst::Pad> {
+        match self {
+            Self::Unavailable { sink_pad, .. } => sink_pad.clone(),
+            Self::Pending | Self::Attached(_) => None,
+        }
+    }
+
+    /// The codec actually encoding, if any.
+    fn codec(&self) -> Option<VideoCodec> {
+        match self {
+            Self::Attached(attached) => Some(attached.codec),
+            Self::Pending | Self::Unavailable { .. } => None,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Attached(_) => "attached",
+            Self::Unavailable { .. } => "unavailable",
+        }
+    }
+}
+
+/// Whatever part of a video branch an install got as far as creating, for
+/// [`Broadcast::abandon_video`].
+struct VideoParts {
+    elements: Vec<gst::Element>,
+    tee_pad: Option<gst::Pad>,
+    sink_pad: Option<gst::Pad>,
+}
+
+/// Why a video install is being rolled back.
+enum Abandoned {
+    /// The viewer left (or another install won) meanwhile; the branch state
+    /// is not this install's to change.
+    Silently,
+    /// The install failed; the viewer gets no video until a later answer.
+    Failed(String),
 }
 
 /// The encoder live rate control drives, and the codec whose property scheme
@@ -774,11 +1442,16 @@ impl Broadcast {
             ice: Mutex::new(ice_endpoints(&config.ice)),
             codecs,
             force_relay: config.force_relay,
-            paused: AtomicBool::new(false),
             ended: AtomicBool::new(false),
-            audio_leg_names: Mutex::new(std::collections::HashSet::new()),
+            level: Arc::default(),
+            audio: Mutex::new(AudioState {
+                targets: match &config.audio {
+                    AudioCapture::Streams { targets } => targets.clone(),
+                    _ => Vec::new(),
+                },
+                head: AudioHead::Absent,
+            }),
             dismantling: Mutex::new(Vec::new()),
-            offer_pacing: Mutex::new(HashMap::new()),
         });
 
         let pipeline = gst::Pipeline::new();
@@ -790,8 +1463,9 @@ impl Broadcast {
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
         let start_error = |error: gst::glib::BoolError| BroadcastError::Start(error.to_string());
         let audio_mode = AudioHeadMode::of(&config.source);
+        let share = Share::of(&config.source);
         let frame_rate = config.frame_rate.clamp(1, 120) as i32;
-        let (head, capture) = build_source_head(config.source, frame_rate)?;
+        let (head, capture) = build_source_head(config.source, frame_rate, &shared.events)?;
         // The source's frames are normalized once, ahead of the tee: converted
         // out of the capture buffer pool immediately (compositors stop
         // delivering when their small pool is held downstream), scaled to at
@@ -900,28 +1574,24 @@ impl Broadcast {
                 .map_err(|_| BroadcastError::Start("the preview branch could not link".into()))?;
         }
 
-        let audio_chain = match build_audio_chain(&pipeline, &config.audio, audio_mode) {
+        let audio_chain = match build_audio_chain(&pipeline, &shared, &config.audio, audio_mode) {
             Ok(chain) => chain,
             Err(reason) => {
                 tracing::warn!(%reason, "sharing without audio");
+                shared.audio.lock().expect("audio lock").head = AudioHead::Degraded {
+                    reason,
+                    remains: Vec::new(),
+                };
                 None
             }
         };
-        let (audio_tee, audio_head, audio_tail_input, audio_mix) = match audio_chain {
-            Some(chain) => (
-                Some(chain.tee),
-                chain.head,
-                Some(chain.tail_input),
-                chain.mix,
-            ),
-            None => (None, Vec::new(), None, None),
-        };
-        if let Some(mix) = &audio_mix {
-            register_leg_names(&shared, mix);
-        }
-        let audio_targets = match &config.audio {
-            AudioCapture::Streams { targets } => targets.clone(),
-            _ => Vec::new(),
+        let (audio_tee, audio_tail_input) = match audio_chain {
+            Some(chain) => {
+                tracing::debug!(from = "absent", to = chain.head.label(), "audio head");
+                shared.audio.lock().expect("audio lock").head = chain.head;
+                (Some(chain.tee), Some(chain.tail_input))
+            }
+            None => (None, None),
         };
 
         pipeline
@@ -945,24 +1615,44 @@ impl Broadcast {
                 capture_ceiling,
                 frame_rate,
                 capture: Mutex::new(capture),
-                audio_head: Mutex::new(audio_head),
                 audio_tail_input,
                 audio_config: config.audio,
-                audio_mix: Mutex::new(audio_mix),
-                audio_targets: Mutex::new(audio_targets),
+                share: Mutex::new(share),
             },
             receiver,
         ))
+    }
+
+    /// Park a lost source only if it is still installed. A delayed EOS/error
+    /// from a previous pick (even the same HWND) cannot park its replacement.
+    pub fn idle_if_source(&mut self, source_id: &str) -> Result<bool, BroadcastError> {
+        let current = self
+            .source_head
+            .get_mut()
+            .expect("source lock")
+            .first()
+            .is_some_and(|head| head.name().as_str() == source_id);
+        if current {
+            self.idle()?;
+        }
+        Ok(current)
     }
 
     /// Swaps the capture head for a new source while every viewer connection,
     /// chat channel, and preview tap keeps running. The old head is parked
     /// under a blocking probe, dismantled, and its capture grant released;
     /// the caps-notify path renegotiates any resolution change downstream, so
-    /// the per-viewer encoders and `webrtcbin` bins are never touched.
+    /// the per-viewer encoders and `webrtcbin` bins are never touched. A
+    /// real source streams at once unless the share is paused, which it stays
+    /// until [`resume`](Self::resume); the idle placeholder always flows.
     pub fn replace_source(&self, source: SourceConfig) -> Result<(), BroadcastError> {
         let audio_mode = AudioHeadMode::of(&source);
-        let (new_head, new_capture) = build_source_head(source, self.frame_rate)?;
+        let share_event = match Share::of(&source) {
+            Share::Idle => ShareEvent::Idled,
+            Share::Live | Share::Paused => ShareEvent::NewSource,
+        };
+        let (new_head, new_capture) =
+            build_source_head(source, self.frame_rate, &self.shared.events)?;
         let raw_format = self.shared.top_codec().raw_format();
         let start_error = |error: gst::glib::BoolError| BroadcastError::Start(error.to_string());
 
@@ -1037,6 +1727,7 @@ impl Broadcast {
         // picked at start (silence for an idle-opened room) would keep
         // playing for the whole broadcast.
         self.replace_audio_head(audio_mode);
+        self.transition_share(share_event);
         Ok(())
     }
 
@@ -1044,62 +1735,38 @@ impl Broadcast {
     /// swap: park, unlink, dismantle, rebuild, relink. A head that cannot be
     /// built (a missing audio server, a vanished application stream) degrades
     /// to the silent placeholder rather than failing the source swap — the
-    /// video went through, and audio downgrade is this crate's contract.
+    /// video went through, and audio downgrade is this crate's contract. The
+    /// head installed is recorded in [`AudioHead`].
     fn replace_audio_head(&self, mode: AudioHeadMode) {
         let Some(tail_input) = &self.audio_tail_input else {
             return;
         };
-        let mut head = self.audio_head.lock().expect("audio head lock");
-        let old_head = std::mem::take(&mut *head);
-        // The old mix (if any) is dismantled with the head; its legs stop
-        // being containment-tracked.
-        *self.audio_mix.lock().expect("audio mix lock") = None;
-        self.shared
-            .audio_leg_names
-            .lock()
-            .expect("leg name lock")
-            .clear();
-        if let Some(head_src) = old_head
-            .last()
-            .and_then(|element| element.static_pad("src"))
-        {
-            // Same parking dance as the video head: the streaming thread must
-            // be off the tail before anything is unlinked.
-            let (parked, wait_parked) = std::sync::mpsc::channel::<()>();
-            head_src.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_, _| {
-                let _ = parked.send(());
-                gst::PadProbeReturn::Ok
-            });
-            let _ = wait_parked.recv_timeout(Duration::from_secs(1));
-            if let Some(peer) = head_src.peer() {
-                let _ = head_src.unlink(&peer);
-            }
+        let mut audio = self.shared.audio.lock().expect("audio lock");
+        let old = std::mem::replace(&mut audio.head, AudioHead::Absent);
+        let from = old.label();
+        if let AudioHead::Degraded { reason, .. } = &old {
+            tracing::debug!(%reason, "rebuilding a degraded audio head");
         }
-        // Null downstream-first, exactly as in `replace_source`: flushing the
-        // probed pad releases the parked thread so upstream elements can stop.
-        for element in old_head.iter().rev() {
-            let _ = element.set_state(gst::State::Null);
-        }
-        let _ = self.pipeline.remove_many(&old_head);
+        // Same parking dance as the video head: the streaming thread must be
+        // off the tail before anything is unlinked. The old head's elements
+        // stay attributable while they leave.
+        park_and_discard(&self.shared, &self.pipeline, &old.elements());
 
         // A per-stream head rebuilds against the CURRENT targets, so a swap
         // back from idle resumes the reconciled mix, not the one from start.
         let audio_config = match &self.audio_config {
             AudioCapture::Streams { .. } => AudioCapture::Streams {
-                targets: self
-                    .audio_targets
-                    .lock()
-                    .expect("audio target lock")
-                    .clone(),
+                targets: audio.targets.clone(),
             },
             other => other.clone(),
         };
-        let attach = |mode: AudioHeadMode| -> Result<BuiltAudioHead, String> {
-            let built = build_audio_head(&self.pipeline, &audio_config, mode)?;
+        let attach = |mode: AudioHeadMode| -> Result<AudioHead, String> {
+            let head = build_audio_head(&self.pipeline, &self.shared, &audio_config, mode)?;
+            let elements = head.elements();
             let result = (|| {
-                let output = built.elements.last().ok_or("the audio head is empty")?;
+                let output = elements.last().ok_or("the audio head is empty")?;
                 output.link(tail_input).map_err(|error| error.to_string())?;
-                for element in built.elements.iter().rev() {
+                for element in elements.iter().rev() {
                     element
                         .sync_state_with_parent()
                         .map_err(|error| error.to_string())?;
@@ -1107,31 +1774,62 @@ impl Broadcast {
                 Ok(())
             })();
             match result {
-                Ok(()) => Ok(built),
+                Ok(()) => Ok(head),
                 Err(reason) => {
-                    for element in built.elements.iter().rev() {
-                        let _ = element.set_state(gst::State::Null);
-                    }
-                    let _ = self.pipeline.remove_many(&built.elements);
+                    discard_elements(&self.shared, &self.pipeline, &elements);
                     Err(reason)
                 }
             }
         };
-        match attach(mode).or_else(|reason| {
+        let head = attach(mode).unwrap_or_else(|reason| {
             tracing::warn!(%reason, "audio capture unavailable; sending silence");
-            attach(AudioHeadMode::Idle)
-        }) {
-            Ok(built) => {
-                *head = built.elements;
-                if let Some(mix) = &built.mix {
-                    register_leg_names(&self.shared, mix);
+            let remains = attach(AudioHeadMode::Idle)
+                .map(|head| head.elements())
+                .unwrap_or_default();
+            AudioHead::Degraded { reason, remains }
+        });
+        tracing::debug!(from, to = head.label(), "audio head");
+        audio.head = head;
+    }
+
+    /// Installed legs only; requested targets that failed to attach are counted separately.
+    pub fn outgoing_audio(&self) -> OutgoingAudio {
+        let audio = self.shared.audio.lock().expect("audio lock");
+        let dbfs = self
+            .shared
+            .level
+            .lock()
+            .expect("meter lock")
+            .filter(|(at, _)| at.elapsed() < Duration::from_millis(500))
+            .map_or(-96, |(_, level)| level);
+        match &audio.head {
+            AudioHead::Absent
+            | AudioHead::Plain {
+                kind: PlainAudio::Silence,
+                ..
+            } => OutgoingAudio::Off,
+            AudioHead::Degraded { reason, .. } => OutgoingAudio::Unavailable(reason.clone()),
+            AudioHead::Plain {
+                kind: PlainAudio::Monitor,
+                ..
+            } => OutgoingAudio::System { dbfs },
+            AudioHead::Plain {
+                kind: PlainAudio::Tone,
+                ..
+            } => OutgoingAudio::TestTone { dbfs },
+            AudioHead::Mix(mix) => {
+                let mut sources: Vec<_> = mix.legs.keys().cloned().collect();
+                sources.sort();
+                let missing = audio
+                    .targets
+                    .iter()
+                    .filter(|id| !mix.legs.contains_key(*id))
+                    .count();
+                OutgoingAudio::Applications {
+                    sources,
+                    missing,
+                    dbfs,
                 }
-                *self.audio_mix.lock().expect("audio mix lock") = built.mix;
-            }
-            Err(reason) => {
-                // No head at all: the tail runs starved and viewers get
-                // silence. Nothing to dismantle later.
-                tracing::warn!(%reason, "the audio head could not be rebuilt; audio is silent");
             }
         }
     }
@@ -1146,19 +1844,11 @@ impl Broadcast {
     /// it starts playing, and applications that begin playing mid-share
     /// become audible without renegotiation.
     pub fn set_audio_streams(&self, targets: &[String]) {
-        *self.audio_targets.lock().expect("audio target lock") = targets.to_vec();
-        let mut mix = self.audio_mix.lock().expect("audio mix lock");
-        let Some(mix) = mix.as_mut() else {
+        let mut audio = self.shared.audio.lock().expect("audio lock");
+        audio.targets = targets.to_vec();
+        let AudioHead::Mix(mix) = &mut audio.head else {
             return;
         };
-        let head_holds = |head: &mut Vec<gst::Element>, leg: &[gst::Element], keep: bool| {
-            if keep {
-                head.extend(leg.iter().cloned());
-            } else {
-                head.retain(|element| !leg.contains(element));
-            }
-        };
-        let mut head = self.audio_head.lock().expect("audio head lock");
 
         let stale: Vec<String> = mix
             .legs
@@ -1167,36 +1857,7 @@ impl Broadcast {
             .cloned()
             .collect();
         for target in stale {
-            let Some(leg) = mix.legs.remove(&target) else {
-                continue;
-            };
-            {
-                let mut names = self.shared.audio_leg_names.lock().expect("leg name lock");
-                for element in &leg {
-                    names.remove(element.name().as_str());
-                }
-            }
-            // Park the leg's streaming thread at its output, exactly as
-            // `replace_source` parks the capture head, then release the
-            // mixer pad and dismantle downstream-first (flushing the probed
-            // pad frees the parked thread so the source can stop).
-            if let Some(leg_src) = leg.last().and_then(|element| element.static_pad("src")) {
-                let (parked, wait_parked) = std::sync::mpsc::channel::<()>();
-                leg_src.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_, _| {
-                    let _ = parked.send(());
-                    gst::PadProbeReturn::Ok
-                });
-                let _ = wait_parked.recv_timeout(Duration::from_secs(1));
-                if let Some(peer) = leg_src.peer() {
-                    let _ = leg_src.unlink(&peer);
-                    mix.mixer.release_request_pad(&peer);
-                }
-            }
-            for element in leg.iter().rev() {
-                let _ = element.set_state(gst::State::Null);
-            }
-            let _ = self.pipeline.remove_many(&leg);
-            head_holds(&mut head, &leg, false);
+            mix.remove_leg(&target, &self.shared, &self.pipeline);
             tracing::info!(%target, "an audio stream left the shared mix");
         }
 
@@ -1204,15 +1865,8 @@ impl Broadcast {
             if mix.legs.contains_key(target) {
                 continue;
             }
-            match build_stream_leg(&self.pipeline, &mix.mixer, target) {
+            match build_stream_leg(&self.pipeline, &self.shared, &mix.mixer, target) {
                 Ok(leg) => {
-                    {
-                        let mut names = self.shared.audio_leg_names.lock().expect("leg name lock");
-                        for element in &leg {
-                            names.insert(element.name().to_string());
-                        }
-                    }
-                    head_holds(&mut head, &leg, true);
                     mix.legs.insert(target.clone(), leg);
                     tracing::info!(%target, "an audio stream joined the shared mix");
                 }
@@ -1240,12 +1894,17 @@ impl Broadcast {
 
     /// Builds this viewer's encoder and connection and starts negotiation; the
     /// resulting `Offer` event carries the viewer's id. Adding an id that is
-    /// already active does nothing.
+    /// already active does nothing. A connection that cannot be assembled is
+    /// taken back out of the pipeline whole before the error returns.
     pub fn add_viewer(
         &self,
         peer_id: &str,
         encoding: EncoderSettings,
     ) -> Result<(), BroadcastError> {
+        // Held until the entry is visible, so a pause cannot fall between
+        // this viewer's audio valve being set and `transition_share` seeing
+        // it. Lock order: share, then viewers.
+        let share = self.share.lock().expect("share lock");
         let mut viewers = self.shared.viewers.lock().expect("viewer lock");
         if viewers.contains_key(peer_id) {
             return Ok(());
@@ -1277,10 +1936,8 @@ impl Broadcast {
         };
         let target_kbps = Arc::new(AtomicU32::new(initial_kbps));
         let video_bytes_sent = Arc::new(AtomicU64::new(0));
-        // The branch reports the top-ranked codec until the answer's pick
-        // attaches the real encoder.
-        let codec = self.shared.top_codec();
         let rate_target: RateTarget = Arc::new(Mutex::new(None));
+        let incarnation = Incarnation::new(peer_id);
         let webrtc = gst::ElementFactory::make("webrtcbin")
             .property_from_str("bundle-policy", "max-bundle")
             .build()
@@ -1300,218 +1957,259 @@ impl Broadcast {
             }
         }
 
+        // Everything assembled so far, for the rollback below: every element
+        // joins `branch` before the pipeline, and the audio tee pad is the
+        // last thing requested.
         let mut branch = vec![webrtc.clone()];
-        self.pipeline
-            .add(&webrtc)
-            .map_err(|error| BroadcastError::Viewer(error.to_string()))?;
-        // The video m-line is declared as a detached transceiver carrying the
-        // whole codec ranking; no encoder exists yet. A pad linked here would
-        // pin the m-line to its single codec (webrtcbin intersects
-        // codec-preferences with pad caps), so the encode branch attaches
-        // only once the answer picks — see `apply_negotiated_codec`.
-        let video_transceiver = webrtc.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>(
-            "add-transceiver",
-            &[
-                &gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly,
-                &offered_caps(&self.shared.codecs),
-            ],
-        );
-        video_transceiver.set_property("do-nack", true);
-
-        // The audio leg feeds the same connection as a second stream.
-        let audio_leg_input = if self.audio_tee.is_some() {
-            let audio_queue = gst::ElementFactory::make("queue")
-                .property_from_str("leaky", "downstream")
-                .property("max-size-buffers", 8u32)
-                .property("max-size-bytes", 0u32)
-                .property("max-size-time", 0u64)
-                .build()
-                .map_err(|_| BroadcastError::Viewer("`queue` is unavailable".into()))?;
-            // The valve serves pause only. While idle the head itself is
-            // silence with no capture behind it, and the silence must flow:
-            // a valve shut from birth starves the encoder of buffers, caps
-            // never reach `webrtcbin`'s audio pad, and the offer for a
-            // viewer joining an idle room is never created.
-            let audio_valve = build("valve")?;
-            audio_valve.set_property("drop", self.shared.paused.load(Ordering::SeqCst));
-            let audio_encoder = build("opusenc")?;
-            audio_encoder.set_property("bitrate", 128_000_i32);
-            // In-band FEC carries recovery data for the previous packet, but
-            // only sizes that redundancy when told how much loss to expect —
-            // left at 0 it does nothing. Sized for the loss a congested shared
-            // uplink produces (audio competes with video on the same
-            // transport); Opus keeps the overhead modest on clean paths.
-            audio_encoder.set_property("inband-fec", true);
-            audio_encoder.set_property("packet-loss-percentage", 20_i32);
-            let audio_payloader = build("rtpopuspay")?;
-            audio_payloader.set_property("pt", 111u32);
-            let mut audio_rtp_caps = gst::Caps::builder("application/x-rtp")
-                .field("media", "audio")
-                .field("encoding-name", "OPUS")
-                .field("clock-rate", 48_000)
-                // The offer is created as soon as the connection is assembled,
-                // usually before the first buffer reaches this branch, so the
-                // m-line is built from these query-time caps. Without the
-                // channel count the rtpmap comes out as `OPUS/48000`, and
-                // browsers, which implement RFC 7587's `opus/48000/2`
-                // verbatim, reject the whole audio section.
-                .field("encoding-params", "2")
-                .field("payload", 111);
-            if gst::ElementFactory::find("rtphdrexttwcc").is_some() {
-                audio_rtp_caps = audio_rtp_caps
-                    .field("rtcp-fb-transport-cc", true)
-                    .field("extmap-3", TWCC_EXTENSION_URI);
-            }
-            let audio_caps = gst::ElementFactory::make("capsfilter")
-                .property("caps", audio_rtp_caps.build())
-                .build()
-                .map_err(|_| BroadcastError::Viewer("`capsfilter` is unavailable".into()))?;
-            let audio_leg = [
-                audio_queue.clone(),
-                audio_valve.clone(),
-                audio_encoder,
-                audio_payloader,
-                audio_caps.clone(),
-            ];
+        let mut audio_tee_pad: Option<gst::Pad> = None;
+        let assembled = (|| -> Result<
+            (Option<gst::Element>, Option<gst_webrtc::WebRTCDataChannel>),
+            BroadcastError,
+        > {
             self.pipeline
-                .add_many(&audio_leg)
+                .add(&webrtc)
                 .map_err(|error| BroadcastError::Viewer(error.to_string()))?;
-            gst::Element::link_many(&audio_leg)
-                .map_err(|error| BroadcastError::Viewer(error.to_string()))?;
-            // Explicitly m-line 1: an unnumbered request would bind the
-            // detached video transceiver at index 0.
-            let audio_sink = webrtc.request_pad_simple("sink_1").ok_or_else(|| {
-                BroadcastError::Viewer("the connection rejected an audio stream".into())
-            })?;
-            audio_sink.set_property("msid", MEDIA_STREAM_ID);
-            audio_caps
-                .static_pad("src")
-                .expect("capsfilter has a src pad")
-                .link(&audio_sink)
-                .map_err(|_| {
-                    BroadcastError::Viewer(
-                        "the audio encoder could not reach the connection".into(),
-                    )
+            // The video m-line is declared as a detached transceiver carrying
+            // the whole codec ranking; no encoder exists yet. A pad linked
+            // here would pin the m-line to its single codec (webrtcbin
+            // intersects codec-preferences with pad caps), so the encode
+            // branch attaches only once the answer picks — see
+            // `apply_negotiated_codec`.
+            let video_transceiver = webrtc.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>(
+                "add-transceiver",
+                &[
+                    &gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly,
+                    &offered_caps(&self.shared.codecs),
+                ],
+            );
+            video_transceiver.set_property("do-nack", true);
+
+            // The audio leg feeds the same connection as a second stream.
+            let audio_leg_input = if self.audio_tee.is_some() {
+                let audio_queue = gst::ElementFactory::make("queue")
+                    .property_from_str("leaky", "downstream")
+                    .property("max-size-buffers", 8u32)
+                    .property("max-size-bytes", 0u32)
+                    .property("max-size-time", 0u64)
+                    .build()
+                    .map_err(|_| BroadcastError::Viewer("`queue` is unavailable".into()))?;
+                // The valve serves pause only. While idle the head itself is
+                // silence with no capture behind it, and the silence must
+                // flow: a valve shut from birth starves the encoder of
+                // buffers, caps never reach `webrtcbin`'s audio pad, and the
+                // offer for a viewer joining an idle room is never created.
+                let audio_valve = build("valve")?;
+                audio_valve.set_property("drop", share.drops());
+                let audio_encoder = build("opusenc")?;
+                audio_encoder.set_property("bitrate", 128_000_i32);
+                // In-band FEC carries recovery data for the previous packet,
+                // but only sizes that redundancy when told how much loss to
+                // expect — left at 0 it does nothing. Sized for the loss a
+                // congested shared uplink produces (audio competes with video
+                // on the same transport); Opus keeps the overhead modest on
+                // clean paths.
+                audio_encoder.set_property("inband-fec", true);
+                audio_encoder.set_property("packet-loss-percentage", 20_i32);
+                let audio_payloader = build("rtpopuspay")?;
+                audio_payloader.set_property("pt", 111u32);
+                let mut audio_rtp_caps = gst::Caps::builder("application/x-rtp")
+                    .field("media", "audio")
+                    .field("encoding-name", "OPUS")
+                    .field("clock-rate", 48_000)
+                    // The offer is created as soon as the connection is
+                    // assembled, usually before the first buffer reaches this
+                    // branch, so the m-line is built from these query-time
+                    // caps. Without the channel count the rtpmap comes out as
+                    // `OPUS/48000`, and browsers, which implement RFC 7587's
+                    // `opus/48000/2` verbatim, reject the whole audio section.
+                    .field("encoding-params", "2")
+                    .field("payload", 111);
+                if gst::ElementFactory::find("rtphdrexttwcc").is_some() {
+                    audio_rtp_caps = audio_rtp_caps
+                        .field("rtcp-fb-transport-cc", true)
+                        .field("extmap-3", TWCC_EXTENSION_URI);
+                }
+                let audio_caps = gst::ElementFactory::make("capsfilter")
+                    .property("caps", audio_rtp_caps.build())
+                    .build()
+                    .map_err(|_| BroadcastError::Viewer("`capsfilter` is unavailable".into()))?;
+                let audio_leg = [
+                    audio_queue.clone(),
+                    audio_valve.clone(),
+                    audio_encoder,
+                    audio_payloader,
+                    audio_caps.clone(),
+                ];
+                branch.extend(audio_leg.iter().cloned());
+                self.pipeline
+                    .add_many(&audio_leg)
+                    .map_err(|error| BroadcastError::Viewer(error.to_string()))?;
+                gst::Element::link_many(&audio_leg)
+                    .map_err(|error| BroadcastError::Viewer(error.to_string()))?;
+                // Explicitly m-line 1: an unnumbered request would bind the
+                // detached video transceiver at index 0.
+                let audio_sink = webrtc.request_pad_simple("sink_1").ok_or_else(|| {
+                    BroadcastError::Viewer("the connection rejected an audio stream".into())
                 })?;
-            branch.extend(audio_leg);
-            Some((audio_queue, audio_valve))
-        } else {
-            None
-        };
-        let (audio_queue, audio_valve) = match audio_leg_input {
-            Some((queue, valve)) => (Some(queue), Some(valve)),
-            None => (None, None),
-        };
+                audio_sink.set_property("msid", MEDIA_STREAM_ID);
+                audio_caps
+                    .static_pad("src")
+                    .expect("capsfilter has a src pad")
+                    .link(&audio_sink)
+                    .map_err(|_| {
+                        BroadcastError::Viewer(
+                            "the audio encoder could not reach the connection".into(),
+                        )
+                    })?;
+                Some((audio_queue, audio_valve))
+            } else {
+                None
+            };
+            let (audio_queue, audio_valve) = match audio_leg_input {
+                Some((queue, valve)) => (Some(queue), Some(valve)),
+                None => (None, None),
+            };
 
-        // Create the chat data channel before negotiation so it rides the
-        // initial offer rather than forcing a renegotiation. The bin must be at
-        // least READY for `create-data-channel` to succeed.
-        let _ = webrtc.set_state(gst::State::Ready);
-        let chat = create_chat_channel(&webrtc, &self.shared, peer_id);
-        self.wire_viewer_signals(peer_id, &webrtc);
-        if adaptive_bwe {
-            wire_gcc_bwe(
-                &webrtc,
-                Arc::clone(&rate_target),
-                encoding.bitrate_kbps,
-                self.audio_tee.is_some(),
-                Arc::clone(&target_kbps),
-                Arc::clone(&video_bytes_sent),
-            );
-        }
-        if audio_queue.is_some()
-            && let Some(transceiver) = webrtc
-                .emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>(
-                    "get-transceiver",
-                    &[&1i32],
-                )
-        {
-            transceiver.set_property(
-                "direction",
-                gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly,
-            );
-        }
+            // Create the chat data channel before negotiation so it rides the
+            // initial offer rather than forcing a renegotiation. The bin must
+            // be at least READY for `create-data-channel` to succeed.
+            let _ = webrtc.set_state(gst::State::Ready);
+            let chat = create_chat_channel(&webrtc, &self.shared, &incarnation);
+            self.wire_viewer_signals(&incarnation, &webrtc);
+            if adaptive_bwe {
+                wire_gcc_bwe(
+                    &webrtc,
+                    Arc::clone(&rate_target),
+                    encoding.bitrate_kbps,
+                    self.audio_tee.is_some(),
+                    Arc::clone(&target_kbps),
+                    Arc::clone(&video_bytes_sent),
+                );
+            }
+            if audio_queue.is_some()
+                && let Some(transceiver) = webrtc
+                    .emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>(
+                        "get-transceiver",
+                        &[&1i32],
+                    )
+            {
+                transceiver.set_property(
+                    "direction",
+                    gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly,
+                );
+            }
 
-        for element in branch.iter().rev() {
-            element
-                .sync_state_with_parent()
-                .map_err(|error| BroadcastError::Viewer(error.to_string()))?;
-        }
-        let webrtc_handle = webrtc.clone();
-        let audio_tee_pad = match (&self.audio_tee, audio_queue) {
-            (Some(audio_tee), Some(audio_queue)) => {
+            for element in branch.iter().rev() {
+                element
+                    .sync_state_with_parent()
+                    .map_err(|error| BroadcastError::Viewer(error.to_string()))?;
+            }
+            if let (Some(audio_tee), Some(audio_queue)) = (&self.audio_tee, audio_queue) {
                 let pad = audio_tee.request_pad_simple("src_%u").ok_or_else(|| {
                     BroadcastError::Viewer("the audio source could not add another viewer".into())
                 })?;
-                pad.link(
+                let linked = pad.link(
                     &audio_queue
                         .static_pad("sink")
                         .expect("queue has a sink pad"),
-                )
-                .map_err(|_| {
+                );
+                audio_tee_pad = Some(pad);
+                linked.map_err(|_| {
                     BroadcastError::Viewer("the audio source could not reach the encoder".into())
                 })?;
-                Some(pad)
             }
-            _ => None,
+            Ok((audio_valve, chat))
+        })();
+        let (audio_valve, chat) = match assembled {
+            Ok(assembled) => assembled,
+            Err(error) => {
+                // Nothing of this connection may linger: its callbacks fall
+                // silent, its elements stay attributable while they leave,
+                // and a requested audio tee pad (whose link was the failing
+                // step, so nothing flows through it) is released.
+                incarnation.retire();
+                self.shared
+                    .dismantling
+                    .lock()
+                    .expect("dismantling lock")
+                    .extend(branch.iter().cloned());
+                drop(viewers);
+                drop(share);
+                if let (Some(audio_tee), Some(pad)) = (&self.audio_tee, &audio_tee_pad) {
+                    audio_tee.release_request_pad(pad);
+                }
+                take_out(&self.pipeline, &branch);
+                prune_dismantled(&self.shared);
+                return Err(error);
+            }
         };
 
         viewers.insert(
             peer_id.to_owned(),
             ViewerEntry {
-                webrtc,
-                video_valve: None,
+                incarnation: Arc::clone(&incarnation),
+                webrtc: webrtc.clone(),
                 audio_valve,
                 branch,
-                tee_pad: None,
                 audio_tee_pad,
-                remote_description_set: false,
-                queued_candidates: Vec::new(),
-                stats_baseline: None,
                 target_kbps,
                 video_bytes_sent,
-                codec,
-                encode: Vec::new(),
-                video_sink_pad: None,
+                video: VideoBranch::Pending,
                 rate_target,
                 chat,
             },
         );
+        drop(viewers);
+        drop(share);
         // With the video m-line declared as a detached transceiver, webrtcbin
         // never fires on-negotiation-needed (it only checks on pad and
         // description changes), so the initial offer is kicked explicitly
         // once the connection is fully assembled.
-        negotiate(&webrtc_handle, &self.shared, peer_id, false);
+        negotiate(&webrtc, &self.shared, &incarnation, false);
         Ok(())
     }
 
-    /// Gives a viewer the encode branch its answer negotiated. On the first
-    /// answer this attaches the whole video branch (tee pad, queue, valve,
-    /// encoder chain, connection pad) — no encoder exists before the pick is
-    /// known. A later answer picking a different codec (never expected once
-    /// preferences narrow, but legal SDP) swaps the encode chain in place. A
-    /// failure leaves the viewer without video (audio and chat continue)
-    /// rather than failing the session; the client's escalation rebuild
-    /// recovers it.
-    fn apply_negotiated_codec(&self, peer_id: &str, pt: u32, codec: VideoCodec) {
-        let viewers = self.shared.viewers.lock().expect("viewer lock");
-        let Some(entry) = viewers.get(peer_id) else {
-            return;
+    /// Gives a viewer the encode branch its answer negotiated (see
+    /// [`VideoBranch`]). On the first pick this attaches the whole video
+    /// branch (tee pad, queue, valve, encoder chain, connection pad) — no
+    /// encoder exists before the pick is known. A later answer picking a
+    /// different codec (never expected once preferences narrow, but legal
+    /// SDP) swaps the encode chain in place. A failure leaves the viewer
+    /// without video (audio and chat continue) rather than failing the
+    /// session; the client's escalation rebuild recovers it.
+    fn apply_negotiated_codec(
+        &self,
+        incarnation: &Arc<Incarnation>,
+        webrtc: &gst::Element,
+        pt: u32,
+        codec: VideoCodec,
+    ) {
+        let (attached, video_bytes_sent, target_kbps) = {
+            let mut viewers = self.shared.viewers.lock().expect("viewer lock");
+            let Some(entry) = entry_of(&mut viewers, incarnation) else {
+                return;
+            };
+            let attached = match &entry.video {
+                VideoBranch::Attached(attached) if attached.codec == codec => return,
+                VideoBranch::Attached(attached) => Some(attached.clone()),
+                VideoBranch::Pending => None,
+                VideoBranch::Unavailable { reason, .. } => {
+                    tracing::debug!(
+                        peer = %incarnation.peer_id,
+                        %reason,
+                        "retrying a video branch that was unavailable"
+                    );
+                    None
+                }
+            };
+            (
+                attached,
+                Arc::clone(&entry.video_bytes_sent),
+                entry.target_kbps.load(Ordering::Relaxed),
+            )
         };
-        let attached = !entry.encode.is_empty();
-        if attached && entry.codec == codec {
-            return;
-        }
-        let webrtc = entry.webrtc.clone();
-        let valve = entry.video_valve.clone();
-        let old = entry.encode.clone();
-        let sink_pad = entry.video_sink_pad.clone();
-        let video_bytes_sent = Arc::clone(&entry.video_bytes_sent);
-        let target_kbps = entry.target_kbps.load(Ordering::Relaxed);
-        let paused = self.shared.paused.load(Ordering::SeqCst);
-        drop(viewers);
 
-        // Build the encode chain first; nothing is dismantled on failure.
+        // Build the encode chain first; nothing is touched on failure.
         let built = (|| -> Result<(Vec<gst::Element>, gst::Element), String> {
             let (chain, encoder) = codec.build_encode(target_kbps, pt)?;
             let mut elements = Vec::new();
@@ -1526,161 +2224,196 @@ impl Broadcast {
             elements.extend(chain);
             Ok((elements, encoder))
         })();
-        let (elements, encoder) = match built {
+        let (encode, encoder) = match built {
             Ok(built) => built,
             Err(reason) => {
                 tracing::warn!(
-                    peer = peer_id,
+                    peer = %incarnation.peer_id,
                     %reason,
-                    "the negotiated codec's encoder could not be built; this viewer gets no video"
+                    "the negotiated codec's encoder could not be built; this viewer gets no new video"
                 );
+                if attached.is_none() {
+                    self.mark_video_unavailable(incarnation, reason);
+                }
                 return;
             }
         };
 
-        let installed = if attached {
-            self.swap_encode_chain(&valve, &old, &sink_pad, &elements)
-        } else {
-            self.attach_video_branch(&webrtc, paused, &elements, video_bytes_sent)
-        };
-        match installed {
-            Ok(installed) => {
-                // The renegotiation the pad request triggers is usually
-                // created before the first buffer traverses the new branch,
-                // so the video m-line goes out without its ssrc, and with it
-                // goes the msid that groups both tracks into one stream for
-                // browsers. Re-offer once when the caps actually reach the
-                // connection pad; the ssrc and `msid` are known by then.
-                if let Some(pad) = &installed.sink_pad {
-                    let shared = Arc::clone(&self.shared);
-                    let peer = peer_id.to_owned();
-                    let webrtc_hook = webrtc.clone();
-                    let offered = Arc::new(AtomicBool::new(false));
-                    let offered_hook = Arc::clone(&offered);
-                    pad.connect_notify(Some("caps"), move |pad, _| {
-                        if pad.current_caps().is_none() || offered_hook.swap(true, Ordering::SeqCst)
-                        {
-                            return;
-                        }
-                        negotiate(&webrtc_hook, &shared, &peer, false);
-                    });
-                    // The caps can land between linking and connecting the
-                    // handler; offer now if they already did.
-                    if pad.current_caps().is_some() && !offered.swap(true, Ordering::SeqCst) {
-                        negotiate(&webrtc, &self.shared, peer_id, false);
-                    }
-                }
-                let mut viewers = self.shared.viewers.lock().expect("viewer lock");
-                if let Some(entry) = viewers.get_mut(peer_id) {
-                    *entry.rate_target.lock().expect("rate target lock") =
-                        Some((codec, encoder.clone()));
-                    entry.branch.retain(|element| !old.contains(element));
-                    entry
-                        .branch
-                        .extend(installed.branch_elements.iter().cloned());
-                    entry.encode = elements;
-                    entry.codec = codec;
-                    if let Some(valve) = installed.valve {
-                        entry.video_valve = Some(valve);
-                    }
-                    if let Some(pad) = installed.tee_pad {
-                        entry.tee_pad = Some(pad);
-                    }
-                    if let Some(pad) = installed.sink_pad {
-                        entry.video_sink_pad = Some(pad);
-                    }
-                } else {
-                    // The viewer left mid-install (the bus watch can dismantle
-                    // a dying viewer concurrently now): its teardown snapshot
-                    // predates these pads, so take the fresh branch down here,
-                    // unlinking the tee tap under an idle probe exactly as
-                    // `dismantle_viewer` would, and releasing the request pads
-                    // that would otherwise stay linked to a removed branch.
-                    self.shared
-                        .dismantling
-                        .lock()
-                        .expect("dismantling lock")
-                        .extend(installed.branch_elements.iter().cloned());
-                    let pipeline = self.pipeline.clone();
-                    let elements = installed.branch_elements.clone();
-                    let webrtc_pad = installed.sink_pad.clone();
-                    let webrtc = webrtc.clone();
-                    let take_down = move || {
-                        for element in elements.iter().rev() {
-                            let _ = element.set_state(gst::State::Null);
-                        }
-                        let _ = pipeline.remove_many(&elements);
-                        if let Some(pad) = &webrtc_pad {
-                            webrtc.release_request_pad(pad);
-                        }
-                    };
-                    match &installed.tee_pad {
-                        Some(tee_pad) => {
-                            let tee = self.tee.clone();
-                            tee_pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
-                                if let Some(peer) = pad.peer() {
-                                    let _ = pad.unlink(&peer);
-                                }
-                                tee.release_request_pad(pad);
-                                take_down();
-                                gst::PadProbeReturn::Remove
-                            });
-                        }
-                        None => take_down(),
-                    }
-                }
-            }
-            Err(reason) => tracing::warn!(
-                peer = peer_id,
-                %reason,
-                "the negotiated video branch could not be installed; this viewer gets no video"
+        match attached {
+            None => self.attach_video_branch(
+                incarnation,
+                webrtc,
+                (codec, encode, encoder),
+                video_bytes_sent,
             ),
+            Some(attached) => {
+                self.swap_encode_chain(incarnation, attached, (codec, encode, encoder))
+            }
         }
     }
 
-    /// First-answer path: builds the branch head (queue, valve), links the
+    /// First-pick path: builds the branch head (queue, valve), links the
     /// encode chain into the connection's declared video m-line, and taps the
-    /// source tee last so frames only flow into a complete branch.
+    /// source tee last, while committing the branch, so frames only ever
+    /// flow into a complete, attributable branch whose valve matches the
+    /// share.
     fn attach_video_branch(
         &self,
+        incarnation: &Arc<Incarnation>,
         webrtc: &gst::Element,
-        paused: bool,
-        encode: &[gst::Element],
+        (codec, encode, encoder): (VideoCodec, Vec<gst::Element>, gst::Element),
         video_bytes_sent: Arc<AtomicU64>,
-    ) -> Result<InstalledVideoBranch, String> {
+    ) {
         // A shallow leaky queue decouples this viewer from the shared source
         // and drops stale frames instead of building latency when the encoder
         // falls behind. The buffer count is the only limit: the byte and time
         // defaults are smaller than single high-resolution frames and would
         // starve the flow entirely.
-        let queue = gst::ElementFactory::make("queue")
+        let head = gst::ElementFactory::make("queue")
             .property_from_str("leaky", "downstream")
             .property("max-size-buffers", 2u32)
             .property("max-size-bytes", 0u32)
             .property("max-size-time", 0u64)
             .build()
-            .map_err(|_| "`queue` is unavailable".to_owned())?;
-        let valve = gst::ElementFactory::make("valve")
-            .build()
-            .map_err(|_| "`valve` is unavailable".to_owned())?;
-        valve.set_property("drop", paused);
+            .map_err(|_| "`queue` is unavailable".to_owned())
+            .and_then(|queue| {
+                // Shut until the commit sets it against the share.
+                let valve = gst::ElementFactory::make("valve")
+                    .property("drop", true)
+                    .build()
+                    .map_err(|_| "`valve` is unavailable".to_owned())?;
+                Ok((queue, valve))
+            });
+        let (queue, valve) = match head {
+            Ok(head) => head,
+            Err(reason) => {
+                self.abandon_video(
+                    incarnation,
+                    VideoParts {
+                        elements: Vec::new(),
+                        tee_pad: None,
+                        sink_pad: None,
+                    },
+                    Abandoned::Failed(reason),
+                );
+                return;
+            }
+        };
         let mut elements = vec![queue.clone(), valve.clone()];
         elements.extend(encode.iter().cloned());
+        // A pad an earlier failed install requested is reused.
+        let Some(mut sink_pad) = self.register_video_elements(incarnation, &elements) else {
+            return;
+        };
+        if let Err(reason) =
+            self.prepare_video_branch(webrtc, &elements, video_bytes_sent, &mut sink_pad)
+        {
+            self.abandon_video(
+                incarnation,
+                VideoParts {
+                    elements,
+                    tee_pad: None,
+                    sink_pad,
+                },
+                Abandoned::Failed(reason),
+            );
+            return;
+        }
+        let sink_pad = sink_pad.expect("a prepared branch holds its connection pad");
+
+        let committed: Result<(), (Option<gst::Pad>, Abandoned)> = {
+            let share = self.share.lock().expect("share lock");
+            let mut viewers = self.shared.viewers.lock().expect("viewer lock");
+            match entry_of(&mut viewers, incarnation) {
+                // The viewer left mid-install; its teardown owns the rest.
+                None => Err((None, Abandoned::Silently)),
+                Some(entry) if matches!(entry.video, VideoBranch::Attached(_)) => {
+                    Err((None, Abandoned::Silently))
+                }
+                Some(entry) => match self.tee.request_pad_simple("src_%u") {
+                    None => Err((
+                        None,
+                        Abandoned::Failed("the source could not add another viewer".into()),
+                    )),
+                    Some(tee_pad) => {
+                        if tee_pad
+                            .link(&queue.static_pad("sink").expect("queue has a sink pad"))
+                            .is_err()
+                        {
+                            Err((
+                                Some(tee_pad),
+                                Abandoned::Failed("the source could not reach the encoder".into()),
+                            ))
+                        } else {
+                            valve.set_property("drop", share.drops());
+                            *entry.rate_target.lock().expect("rate target lock") =
+                                Some((codec, encoder));
+                            tracing::debug!(
+                                peer = %incarnation.peer_id,
+                                from = entry.video.label(),
+                                to = "attached",
+                                codec = codec.label(),
+                                "video branch"
+                            );
+                            entry.video = VideoBranch::Attached(AttachedVideo {
+                                codec,
+                                queue,
+                                valve,
+                                encode,
+                                tee_pad,
+                                sink_pad: sink_pad.clone(),
+                            });
+                            Ok(())
+                        }
+                    }
+                },
+            }
+        };
+        match committed {
+            Ok(()) => self.reoffer_once_caps_arrive(incarnation, webrtc, &sink_pad),
+            Err((tee_pad, abandoned)) => self.abandon_video(
+                incarnation,
+                VideoParts {
+                    elements,
+                    tee_pad,
+                    sink_pad: Some(sink_pad),
+                },
+                abandoned,
+            ),
+        }
+    }
+
+    /// Adds the attach path's elements to the pipeline and links them into
+    /// the connection's declared video m-line, leaving the tee untapped.
+    /// `sink_pad` holds the connection pad an earlier install kept, or
+    /// receives a new one as soon as it is requested, so a failure after that
+    /// point can keep it.
+    fn prepare_video_branch(
+        &self,
+        webrtc: &gst::Element,
+        elements: &[gst::Element],
+        video_bytes_sent: Arc<AtomicU64>,
+        sink_pad: &mut Option<gst::Pad>,
+    ) -> Result<(), String> {
         self.pipeline
-            .add_many(&elements)
+            .add_many(elements)
             .map_err(|error| error.to_string())?;
-        gst::Element::link_many(&elements).map_err(|error| error.to_string())?;
+        gst::Element::link_many(elements).map_err(|error| error.to_string())?;
+        if let Some(pad) = sink_pad {
+            return Self::link_video_branch(elements, pad);
+        }
         // The declared video m-line's pad; requested by name because the
         // transceiver was added detached at index 0.
-        let sink_pad = webrtc
+        let pad = webrtc
             .request_pad_simple("sink_0")
             .ok_or("the connection rejected the video stream")?;
-        sink_pad.set_property("msid", MEDIA_STREAM_ID);
+        *sink_pad = Some(pad.clone());
+        pad.set_property("msid", MEDIA_STREAM_ID);
         // Count the video RTP bytes entering the connection; the adaptive
         // controller reads its send rate off this counter at the estimator's
-        // cadence. The connection pad outlives codec swaps, so the counter
-        // runs for the branch's whole life.
-        sink_pad.add_probe(
+        // cadence. The connection pad outlives codec swaps (and is kept
+        // across a failed install), so the counter runs for its whole life.
+        pad.add_probe(
             gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
             move |_, info| {
                 let bytes = match &info.data {
@@ -1696,56 +2429,76 @@ impl Broadcast {
                 gst::PadProbeReturn::Ok
             },
         );
+        Self::link_video_branch(elements, &pad)
+    }
+
+    fn link_video_branch(elements: &[gst::Element], pad: &gst::Pad) -> Result<(), String> {
         elements
             .last()
             .expect("the encode chain is never empty")
             .static_pad("src")
             .expect("capsfilter has a src pad")
-            .link(&sink_pad)
+            .link(pad)
             .map_err(|_| "the encoder could not reach the connection".to_owned())?;
         for element in elements.iter().rev() {
             element
                 .sync_state_with_parent()
                 .map_err(|error| error.to_string())?;
         }
-        let tee_pad = self
-            .tee
-            .request_pad_simple("src_%u")
-            .ok_or("the source could not add another viewer")?;
-        tee_pad
-            .link(&queue.static_pad("sink").expect("queue has a sink pad"))
-            .map_err(|_| "the source could not reach the encoder".to_owned())?;
-        Ok(InstalledVideoBranch {
-            branch_elements: elements,
-            valve: Some(valve),
-            tee_pad: Some(tee_pad),
-            sink_pad: Some(sink_pad),
-        })
+        Ok(())
     }
 
-    /// Later-answer path: replaces the encode chain between the existing
-    /// valve and connection pad. The branch's streaming thread is parked
-    /// under a blocking probe at the valve, exactly as `replace_source` parks
-    /// the capture head; unlike there the probed pad outlives the swap, so
-    /// the probe is removed afterwards.
+    /// The renegotiation the pad request triggers is usually created before
+    /// the first buffer traverses the new branch, so the video m-line goes
+    /// out without its ssrc, and with it goes the msid that groups both
+    /// tracks into one stream for browsers. Re-offer once when the caps
+    /// actually reach the connection pad; the ssrc and `msid` are known by
+    /// then.
+    fn reoffer_once_caps_arrive(
+        &self,
+        incarnation: &Arc<Incarnation>,
+        webrtc: &gst::Element,
+        pad: &gst::Pad,
+    ) {
+        let shared = Arc::clone(&self.shared);
+        let hook_incarnation = Arc::clone(incarnation);
+        let webrtc_hook = webrtc.clone();
+        let offered = Arc::new(AtomicBool::new(false));
+        let offered_hook = Arc::clone(&offered);
+        pad.connect_notify(Some("caps"), move |pad, _| {
+            if pad.current_caps().is_none() || offered_hook.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            negotiate(&webrtc_hook, &shared, &hook_incarnation, false);
+        });
+        // The caps can land between linking and connecting the handler;
+        // offer now if they already did.
+        if pad.current_caps().is_some() && !offered.swap(true, Ordering::SeqCst) {
+            negotiate(webrtc, &self.shared, incarnation, false);
+        }
+    }
+
+    /// Later-pick path: replaces the encode chain between the existing valve
+    /// and connection pad. The branch's streaming thread is parked under a
+    /// blocking probe at the valve, exactly as `replace_source` parks the
+    /// capture head; unlike there the probed pad outlives a successful swap,
+    /// so the probe is removed afterwards. The old chain is gone once the swap
+    /// starts, so a failed install detaches the whole branch.
     fn swap_encode_chain(
         &self,
-        valve: &Option<gst::Element>,
-        old: &[gst::Element],
-        sink_pad: &Option<gst::Pad>,
-        elements: &[gst::Element],
-    ) -> Result<InstalledVideoBranch, String> {
-        let valve = valve.as_ref().ok_or("the video branch has no valve")?;
-        let sink_pad = sink_pad
-            .as_ref()
-            .ok_or("the video branch has no connection pad")?;
-        let valve_src = valve.static_pad("src").expect("valve has a src pad");
-        let (parked, wait_parked) = std::sync::mpsc::channel::<()>();
-        let probe = valve_src.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_, _| {
-            let _ = parked.send(());
-            gst::PadProbeReturn::Ok
-        });
-        let _ = wait_parked.recv_timeout(Duration::from_secs(1));
+        incarnation: &Arc<Incarnation>,
+        attached: AttachedVideo,
+        (codec, encode, encoder): (VideoCodec, Vec<gst::Element>, gst::Element),
+    ) {
+        if self.register_video_elements(incarnation, &encode).is_none() {
+            return;
+        }
+        let valve_src = attached
+            .valve
+            .static_pad("src")
+            .expect("valve has a src pad");
+        let probe = park(&valve_src);
+        let old = &attached.encode;
         if let Some(first) = old.first() {
             let _ = valve_src.unlink(&first.static_pad("sink").expect("the chain has a sink pad"));
         }
@@ -1753,54 +2506,237 @@ impl Broadcast {
             let _ = last
                 .static_pad("src")
                 .expect("the chain has a src pad")
-                .unlink(sink_pad);
+                .unlink(&attached.sink_pad);
         }
-        for element in old.iter().rev() {
-            let _ = element.set_state(gst::State::Null);
-        }
-        let _ = self.pipeline.remove_many(old);
+        self.retire_video_elements(incarnation, old);
+        take_out(&self.pipeline, old);
+        prune_dismantled(&self.shared);
 
         let installed = (|| -> Result<(), String> {
             self.pipeline
-                .add_many(elements)
+                .add_many(&encode)
                 .map_err(|error| error.to_string())?;
-            gst::Element::link_many(elements).map_err(|error| error.to_string())?;
-            valve
-                .link(&elements[0])
+            gst::Element::link_many(&encode).map_err(|error| error.to_string())?;
+            attached
+                .valve
+                .link(&encode[0])
                 .map_err(|error| error.to_string())?;
-            elements
+            encode
                 .last()
                 .expect("the encode chain is never empty")
                 .static_pad("src")
                 .expect("capsfilter has a src pad")
-                .link(sink_pad)
+                .link(&attached.sink_pad)
                 .map_err(|_| "the encoder could not reach the connection".to_owned())?;
-            for element in elements.iter().rev() {
+            for element in encode.iter().rev() {
                 element
                     .sync_state_with_parent()
                     .map_err(|error| error.to_string())?;
             }
             Ok(())
         })();
-        if let Some(probe) = probe {
-            valve_src.remove_probe(probe);
-        }
-        if let Err(reason) = installed {
-            // A failed swap must not strand the half-installed chain in the
-            // pipeline; the old chain is already gone, so the viewer ends up
-            // with no video branch, which the caller reports.
-            for element in elements.iter().rev() {
-                let _ = element.set_state(gst::State::Null);
+        match installed {
+            Ok(()) => {
+                if let Some(probe) = probe {
+                    valve_src.remove_probe(probe);
+                }
+                let committed = {
+                    let mut viewers = self.shared.viewers.lock().expect("viewer lock");
+                    match entry_of(&mut viewers, incarnation) {
+                        Some(entry) => match &mut entry.video {
+                            VideoBranch::Attached(current) if current.valve == attached.valve => {
+                                tracing::debug!(
+                                    peer = %incarnation.peer_id,
+                                    from = current.codec.label(),
+                                    to = codec.label(),
+                                    "video branch codec"
+                                );
+                                current.codec = codec;
+                                current.encode = encode.clone();
+                                *entry.rate_target.lock().expect("rate target lock") =
+                                    Some((codec, encoder));
+                                true
+                            }
+                            _ => false,
+                        },
+                        None => false,
+                    }
+                };
+                if !committed {
+                    // The viewer left mid-swap; its teardown took the head.
+                    self.abandon_video(
+                        incarnation,
+                        VideoParts {
+                            elements: encode,
+                            tee_pad: None,
+                            sink_pad: None,
+                        },
+                        Abandoned::Silently,
+                    );
+                }
             }
-            let _ = self.pipeline.remove_many(elements);
-            return Err(reason);
+            Err(reason) => {
+                // Still parked: the head leaves this connection's attribution
+                // before anything can push into the unlinked valve, and the
+                // teardown nulling the valve releases the parked thread with
+                // a quiet flush, so the probe is never removed.
+                let mut elements = vec![attached.queue.clone(), attached.valve.clone()];
+                elements.extend(encode);
+                self.abandon_video(
+                    incarnation,
+                    VideoParts {
+                        elements,
+                        tee_pad: Some(attached.tee_pad),
+                        sink_pad: Some(attached.sink_pad),
+                    },
+                    Abandoned::Failed(reason),
+                );
+            }
         }
-        Ok(InstalledVideoBranch {
-            branch_elements: elements.to_vec(),
-            valve: None,
-            tee_pad: None,
-            sink_pad: None,
-        })
+    }
+
+    /// Registers an install's elements on its connection for error
+    /// attribution, handing back the video pad an earlier failed install
+    /// kept (if any); `None`, with nothing registered, once the connection is
+    /// gone.
+    fn register_video_elements(
+        &self,
+        incarnation: &Arc<Incarnation>,
+        elements: &[gst::Element],
+    ) -> Option<Option<gst::Pad>> {
+        let mut viewers = self.shared.viewers.lock().expect("viewer lock");
+        let entry = entry_of(&mut viewers, incarnation)?;
+        entry.branch.extend(elements.iter().cloned());
+        Some(entry.video.kept_sink_pad())
+    }
+
+    /// Moves elements off a connection's attribution into `dismantling`, in
+    /// one lock scope so an error they post is always attributable to one of
+    /// the two.
+    fn retire_video_elements(&self, incarnation: &Arc<Incarnation>, elements: &[gst::Element]) {
+        let mut viewers = self.shared.viewers.lock().expect("viewer lock");
+        if let Some(entry) = entry_of(&mut viewers, incarnation) {
+            entry.branch.retain(|element| !elements.contains(element));
+        }
+        self.shared
+            .dismantling
+            .lock()
+            .expect("dismantling lock")
+            .extend(elements.iter().cloned());
+    }
+
+    /// Records that this connection gets no video, unless a branch is (or
+    /// has meanwhile been) attached.
+    fn mark_video_unavailable(&self, incarnation: &Arc<Incarnation>, reason: String) {
+        let mut viewers = self.shared.viewers.lock().expect("viewer lock");
+        if let Some(entry) = entry_of(&mut viewers, incarnation)
+            && !matches!(entry.video, VideoBranch::Attached(_))
+        {
+            tracing::debug!(
+                peer = %incarnation.peer_id,
+                from = entry.video.label(),
+                to = "unavailable",
+                %reason,
+                "video branch"
+            );
+            entry.video = VideoBranch::Unavailable {
+                reason,
+                sink_pad: entry.video.kept_sink_pad(),
+            };
+        }
+    }
+
+    /// The one rollback path for a video install (see [`VideoBranch`]):
+    /// takes `parts` off the connection's attribution and out of the
+    /// pipeline, unlinking a linked tee tap first under an idle probe and
+    /// releasing it. The connection's video pad is never released here: a
+    /// failed install keeps it in `Unavailable` for the next attach, and a
+    /// connection that is gone leaves it to its own teardown, as it does the
+    /// tee tap.
+    fn abandon_video(
+        &self,
+        incarnation: &Arc<Incarnation>,
+        parts: VideoParts,
+        abandoned: Abandoned,
+    ) {
+        let VideoParts {
+            elements,
+            tee_pad,
+            sink_pad,
+        } = parts;
+        let owned = {
+            let mut viewers = self.shared.viewers.lock().expect("viewer lock");
+            let owned = match entry_of(&mut viewers, incarnation) {
+                Some(entry) => {
+                    entry.branch.retain(|element| !elements.contains(element));
+                    if let Abandoned::Failed(reason) = &abandoned {
+                        // A swap's failure detaches the attached branch itself;
+                        // an attach's failure leaves any branch that won.
+                        let ours = match &entry.video {
+                            VideoBranch::Attached(current) => elements.contains(&current.valve),
+                            VideoBranch::Pending | VideoBranch::Unavailable { .. } => true,
+                        };
+                        if ours {
+                            tracing::debug!(
+                                peer = %incarnation.peer_id,
+                                from = entry.video.label(),
+                                to = "unavailable",
+                                %reason,
+                                "video branch"
+                            );
+                            entry.video = VideoBranch::Unavailable {
+                                reason: reason.clone(),
+                                sink_pad: sink_pad.or_else(|| entry.video.kept_sink_pad()),
+                            };
+                            *entry.rate_target.lock().expect("rate target lock") = None;
+                        }
+                    }
+                    true
+                }
+                None => false,
+            };
+            self.shared
+                .dismantling
+                .lock()
+                .expect("dismantling lock")
+                .extend(elements.iter().cloned());
+            owned
+        };
+        if let Abandoned::Failed(reason) = &abandoned {
+            tracing::warn!(
+                peer = %incarnation.peer_id,
+                %reason,
+                "the negotiated video branch could not be installed; this viewer gets no video"
+            );
+        }
+        let tee_pad = tee_pad.filter(|_| owned);
+        let shared = Arc::clone(&self.shared);
+        let pipeline = self.pipeline.clone();
+        let take_down = move || {
+            take_out(&pipeline, &elements);
+            prune_dismantled(&shared);
+        };
+        match tee_pad {
+            // Unlinked under an idle probe, exactly as `dismantle_viewer`
+            // does, so the tee's streaming thread never pushes into a
+            // half-removed branch.
+            Some(tee_pad) if tee_pad.is_linked() => {
+                let tee = self.tee.clone();
+                tee_pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+                    if let Some(peer) = pad.peer() {
+                        let _ = pad.unlink(&peer);
+                    }
+                    tee.release_request_pad(pad);
+                    take_down();
+                    gst::PadProbeReturn::Remove
+                });
+            }
+            Some(tee_pad) => {
+                self.tee.release_request_pad(&tee_pad);
+                take_down();
+            }
+            None => take_down(),
+        }
     }
 
     /// Sends a chat message to every viewer over their data channels. Messages
@@ -1830,6 +2766,18 @@ impl Broadcast {
         }
     }
 
+    /// The display name relayed chat from this viewer is stamped with, if one
+    /// is recorded. [`remove_viewer`](Self::remove_viewer) forgets it, so a
+    /// caller rebuilding a connection carries it across the rebuild.
+    pub fn viewer_display_name(&self, peer_id: &str) -> Option<String> {
+        self.shared
+            .display_names
+            .lock()
+            .expect("display name lock")
+            .get(peer_id)
+            .cloned()
+    }
+
     /// Disconnects a viewer and dismantles their encoder branch. The shared
     /// source and all other viewers are untouched. The dismantling itself
     /// happens on a background thread — the bounded ICE-gathering wait it
@@ -1842,67 +2790,105 @@ impl Broadcast {
             &self.tee,
             self.audio_tee.as_ref(),
             peer_id,
+            None,
         );
     }
 
     /// Applies a viewer's SDP answer; their queued candidates are flushed once
-    /// it takes effect.
+    /// it takes effect. An answer to an offer an ICE restart superseded is
+    /// dropped when that can be told (see [`OfferPacing`]); every other
+    /// answer, unreadable ones included, settles the offer round.
     pub fn accept_answer(&self, peer_id: &str, sdp: &str) -> Result<(), BroadcastError> {
-        let message = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes())
-            .map_err(|_| BroadcastError::InvalidSdp)?;
+        let viewer = self.viewer(peer_id);
+        let Ok(message) = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()) else {
+            // Nothing will answer the outstanding offer now, so its round
+            // must not wait forever.
+            if let Some((incarnation, webrtc, _)) = &viewer {
+                answer_settled(webrtc, &self.shared, incarnation);
+            }
+            return Err(BroadcastError::InvalidSdp);
+        };
+        let Some((incarnation, webrtc, current)) = viewer else {
+            return Ok(());
+        };
+        if incarnation.answer_arrived(reuses_ice_credentials(&webrtc, &message))
+            == AnswerVerdict::Superseded
+        {
+            tracing::debug!(
+                peer = peer_id,
+                "dropping the answer to an offer an ICE restart superseded"
+            );
+            return Ok(());
+        }
         let negotiated = negotiated_video_codec(&message, &self.shared.codecs);
         let answer =
             gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, message);
-        let viewers = self.shared.viewers.lock().expect("viewer lock");
-        let Some(entry) = viewers.get(peer_id) else {
-            return Ok(());
-        };
-        let webrtc = entry.webrtc.clone();
-        let current = entry.codec;
-        drop(viewers);
 
         // Honour the answer's codec pick before media starts. The offer
-        // advertised every ranked codec; a pick other than the pre-built
-        // top branch swaps the encode chain on the same connection, and the
-        // transceiver preferences narrow to the pick so ICE-restart re-offers
-        // cannot flip the codec mid-stream.
+        // advertised every ranked codec; the pick decides which encoder the
+        // branch attaches (or swaps to), and the transceiver preferences
+        // narrow to it so ICE-restart re-offers cannot flip the codec
+        // mid-stream.
         match negotiated {
-            None => tracing::warn!(
-                peer = peer_id,
-                "the answer accepted no offered video codec; this viewer gets audio and chat only"
-            ),
+            None => {
+                tracing::warn!(
+                    peer = peer_id,
+                    "the answer accepted no offered video codec; this viewer gets audio and chat only"
+                );
+                self.mark_video_unavailable(
+                    &incarnation,
+                    "the answer accepted no offered video codec".into(),
+                );
+            }
             Some((pt, codec)) => {
                 if codec != current {
                     tracing::info!(peer = peer_id, offered = ?current, picked = ?codec, "the answer picked another codec");
                 }
-                self.apply_negotiated_codec(peer_id, pt, codec);
+                self.apply_negotiated_codec(&incarnation, &webrtc, pt, codec);
                 narrow_codec_preferences(&webrtc, codec, pt);
             }
         }
         let shared = Arc::clone(&self.shared);
-        let peer = peer_id.to_owned();
         let settled_webrtc = webrtc.clone();
         let applied = gst::Promise::with_change_func(move |reply| {
-            if reply.is_err() {
-                tracing::warn!("a viewer answer could not be applied");
-                answer_settled(&settled_webrtc, &shared, &peer);
+            // A retired connection's round no longer matters.
+            if !incarnation.is_live() {
                 return;
             }
-            {
-                let mut viewers = shared.viewers.lock().expect("viewer lock");
-                if let Some(entry) = viewers.get_mut(&peer) {
-                    entry.remote_description_set = true;
-                    for (mline, candidate) in entry.queued_candidates.drain(..) {
-                        entry
-                            .webrtc
-                            .emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
-                    }
+            // webrtcbin reports a rejected description as an `error` field.
+            let rejected = match reply {
+                Ok(Some(structure)) => structure.has_field("error"),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if rejected {
+                tracing::warn!(peer = %incarnation.peer_id, "a viewer answer could not be applied");
+            } else {
+                for (mline, candidate) in incarnation.remote_description_applied() {
+                    settled_webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
                 }
             }
-            answer_settled(&settled_webrtc, &shared, &peer);
+            answer_settled(&settled_webrtc, &shared, &incarnation);
         });
         webrtc.emit_by_name::<()>("set-remote-description", &[&answer, &applied]);
         Ok(())
+    }
+
+    /// The current connection for `peer_id` — its incarnation, its
+    /// `webrtcbin`, and the codec it encodes with (the top-ranked one until a
+    /// branch attaches).
+    fn viewer(&self, peer_id: &str) -> Option<(Arc<Incarnation>, gst::Element, VideoCodec)> {
+        let viewers = self.shared.viewers.lock().expect("viewer lock");
+        viewers.get(peer_id).map(|entry| {
+            (
+                Arc::clone(&entry.incarnation),
+                entry.webrtc.clone(),
+                entry
+                    .video
+                    .codec()
+                    .unwrap_or_else(|| self.shared.top_codec()),
+            )
+        })
     }
 
     /// Accepts a viewer's ICE candidate, in any order relative to the answer.
@@ -1910,31 +2896,22 @@ impl Broadcast {
         if candidate.trim().is_empty() {
             return;
         }
-        let mut viewers = self.shared.viewers.lock().expect("viewer lock");
-        let Some(entry) = viewers.get_mut(peer_id) else {
+        let Some((incarnation, webrtc, _)) = self.viewer(peer_id) else {
             return;
         };
-        if entry.remote_description_set {
-            entry
-                .webrtc
-                .emit_by_name::<()>("add-ice-candidate", &[&sdp_m_line_index, &candidate]);
-        } else {
-            entry
-                .queued_candidates
-                .push((sdp_m_line_index, candidate.to_owned()));
+        if let Some((mline, candidate)) = incarnation.accept_candidate(sdp_m_line_index, candidate)
+        {
+            webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
         }
     }
 
     /// Renegotiates this viewer's transport, producing a fresh `Offer` event
     /// with `ice_restart` set. Media to other viewers is unaffected.
     pub fn restart_ice(&self, peer_id: &str) {
-        let viewers = self.shared.viewers.lock().expect("viewer lock");
-        let Some(entry) = viewers.get(peer_id) else {
+        let Some((incarnation, webrtc, _)) = self.viewer(peer_id) else {
             return;
         };
-        let webrtc = entry.webrtc.clone();
-        drop(viewers);
-        negotiate(&webrtc, &self.shared, peer_id, true);
+        negotiate(&webrtc, &self.shared, &incarnation, true);
     }
 
     /// Overrides this viewer's video bitrate immediately, without
@@ -1952,54 +2929,54 @@ impl Broadcast {
 
     /// Stops media flow to every viewer while keeping their connections
     /// negotiated; [`resume`](Self::resume) restarts flow without any
-    /// renegotiation. Viewers added while paused start paused.
+    /// renegotiation. Viewers added while paused start paused. Only a live
+    /// share pauses: the idle placeholder always flows, so parking clears a
+    /// pause, while a new source keeps it (see [`Share`]).
     pub fn pause(&self) {
-        self.set_paused(true);
+        self.transition_share(ShareEvent::Pause);
     }
 
     pub fn resume(&self) {
-        self.set_paused(false);
+        self.transition_share(ShareEvent::Resume);
     }
 
     pub fn close(mut self) {
         self.shutdown_internal();
     }
 
-    fn set_paused(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::SeqCst);
-        self.refresh_valves();
-    }
-
-    /// Applies the pause and idle switches to every viewer's valves. Video
-    /// flows unless paused (the idle placeholder is itself video); audio is
-    /// also held while idle, so nothing the presenter hears leaves the
-    /// machine when they are not sharing.
-    fn refresh_valves(&self) {
-        let paused = self.shared.paused.load(Ordering::SeqCst);
-        let viewers = self.shared.viewers.lock().expect("viewer lock");
-        for entry in viewers.values() {
-            if let Some(video_valve) = &entry.video_valve {
-                video_valve.set_property("drop", paused);
-            }
-            if let Some(audio_valve) = &entry.audio_valve {
-                audio_valve.set_property("drop", paused);
+    /// Moves the share state and, when that changes what the valves do,
+    /// applies it to every viewer's valves under the same locks a valve is
+    /// committed with.
+    fn transition_share(&self, event: ShareEvent) {
+        let mut share = self.share.lock().expect("share lock");
+        let from = *share;
+        let to = from.on(event);
+        if from == to {
+            return;
+        }
+        *share = to;
+        tracing::debug!(?from, ?to, "share");
+        if from.drops() != to.drops() {
+            let viewers = self.shared.viewers.lock().expect("viewer lock");
+            for entry in viewers.values() {
+                entry.set_valves(to.drops());
             }
         }
     }
 
-    fn wire_viewer_signals(&self, peer_id: &str, webrtc: &gst::Element) {
+    fn wire_viewer_signals(&self, incarnation: &Arc<Incarnation>, webrtc: &gst::Element) {
         {
             let shared = Arc::clone(&self.shared);
-            let peer = peer_id.to_owned();
+            let incarnation = Arc::clone(incarnation);
             let webrtc_clone = webrtc.clone();
             webrtc.connect("on-negotiation-needed", false, move |_| {
-                negotiate(&webrtc_clone, &shared, &peer, false);
+                negotiate(&webrtc_clone, &shared, &incarnation, false);
                 None
             });
         }
         {
-            let shared = Arc::clone(&self.shared);
-            let peer = peer_id.to_owned();
+            let events = self.shared.events.clone();
+            let incarnation = Arc::clone(incarnation);
             webrtc.connect("on-ice-candidate", false, move |values| {
                 let Ok(mline) = values[1].get::<u32>() else {
                     return None;
@@ -2008,18 +2985,21 @@ impl Broadcast {
                     return None;
                 };
                 if !candidate.trim().is_empty() {
-                    let _ = shared.events.send(BroadcastEvent::IceCandidate {
-                        peer_id: peer.clone(),
-                        candidate,
-                        sdp_m_line_index: mline,
-                    });
+                    incarnation.emit(
+                        &events,
+                        BroadcastEvent::IceCandidate {
+                            peer_id: incarnation.peer_id.clone(),
+                            candidate,
+                            sdp_m_line_index: mline,
+                        },
+                    );
                 }
                 None
             });
         }
         {
-            let shared = Arc::clone(&self.shared);
-            let peer = peer_id.to_owned();
+            let events = self.shared.events.clone();
+            let incarnation = Arc::clone(incarnation);
             webrtc.connect_notify(Some("connection-state"), move |element, _| {
                 use gst_webrtc::WebRTCPeerConnectionState as S;
                 let state = match element.property::<S>("connection-state") {
@@ -2031,10 +3011,15 @@ impl Broadcast {
                     S::Closed => ConnectionState::Closed,
                     _ => return,
                 };
-                let _ = shared.events.send(BroadcastEvent::ViewerConnection {
-                    peer_id: peer.clone(),
-                    state,
-                });
+                // A retired connection's collapse must not read as its
+                // successor failing.
+                incarnation.emit(
+                    &events,
+                    BroadcastEvent::ViewerConnection {
+                        peer_id: incarnation.peer_id.clone(),
+                        state,
+                    },
+                );
             });
         }
     }
@@ -2098,17 +3083,21 @@ pub(crate) const CHAT_CHANNEL_LABEL: &str = "chat";
 fn create_chat_channel(
     webrtc: &gst::Element,
     shared: &Arc<Shared>,
-    peer_id: &str,
+    incarnation: &Arc<Incarnation>,
 ) -> Option<gst_webrtc::WebRTCDataChannel> {
     let channel = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>(
         "create-data-channel",
         &[&CHAT_CHANNEL_LABEL, &None::<gst::Structure>],
     )?;
     let shared = Arc::clone(shared);
-    let sender = peer_id.to_owned();
+    let incarnation = Arc::clone(incarnation);
     channel.connect_on_message_string(move |_channel, message| {
-        if let Some(text) = message {
-            relay_chat(&shared, &sender, text);
+        // A retired connection's last messages are not relayed under the id
+        // its successor now holds.
+        if let Some(text) = message
+            && incarnation.is_live()
+        {
+            relay_chat(&shared, &incarnation.peer_id, text);
         }
     });
     Some(channel)
@@ -2172,25 +3161,19 @@ fn chat_send_fits_buffer(buffered_amount: u64, payload_bytes: usize) -> bool {
     })
 }
 
-/// Creates and sends an offer to one viewer, unless one is already awaiting
-/// its answer; then the request is folded into a single follow-up round (see
-/// [`OfferPacing`]). An ICE restart is never held back: recovery cannot wait
-/// on an answer that may never come, and the restart offer supersedes the
-/// outstanding one and reflects the current state.
-fn negotiate(webrtc: &gst::Element, shared: &Arc<Shared>, peer_id: &str, ice_restart: bool) {
-    if shared.ended.load(Ordering::SeqCst) {
+/// Creates and sends an offer to one viewer connection, unless its
+/// [`OfferPacing`] folds the request into a follow-up round. An ICE restart
+/// is never held back: recovery cannot wait on an answer that may never
+/// come, and the restart offer supersedes the outstanding one and reflects
+/// the current state. A retired connection never offers.
+fn negotiate(
+    webrtc: &gst::Element,
+    shared: &Arc<Shared>,
+    incarnation: &Arc<Incarnation>,
+    ice_restart: bool,
+) {
+    if shared.ended.load(Ordering::SeqCst) || !incarnation.request_offer(ice_restart) {
         return;
-    }
-    {
-        let mut pacing = shared.offer_pacing.lock().expect("offer pacing lock");
-        let state = pacing.entry(peer_id.to_owned()).or_default();
-        if ice_restart {
-            state.again = false;
-        } else if state.outstanding {
-            state.again = true;
-            return;
-        }
-        state.outstanding = true;
     }
     let options = ice_restart.then(|| {
         gst::Structure::builder("options")
@@ -2198,54 +3181,76 @@ fn negotiate(webrtc: &gst::Element, shared: &Arc<Shared>, peer_id: &str, ice_res
             .build()
     });
     let events = shared.events.clone();
-    let peer = peer_id.to_owned();
+    let incarnation = Arc::clone(incarnation);
     let webrtc_clone = webrtc.clone();
-    let pacing_shared = Arc::clone(shared);
     let promise = gst::Promise::with_change_func(move |reply| {
+        // A connection retired while its offer was being created must not
+        // install it (starting a gather its teardown then waits on) or send
+        // it under the id its successor holds.
+        if !incarnation.is_live() {
+            return;
+        }
         let offer = match reply {
             Ok(Some(structure)) => structure
                 .get::<gst_webrtc::WebRTCSessionDescription>("offer")
                 .ok(),
             _ => None,
         };
-        let Some(offer) = offer else {
-            tracing::warn!("an offer could not be created for a viewer");
+        let Some((offer, sdp)) =
+            offer.and_then(|offer| offer.sdp().as_text().ok().map(|sdp| (offer, sdp)))
+        else {
+            tracing::warn!(peer = %incarnation.peer_id, "an offer could not be created for a viewer");
             // No offer is out, so nothing will be answered; let the next
             // request through rather than waiting forever.
-            if let Some(state) = pacing_shared
-                .offer_pacing
-                .lock()
-                .expect("offer pacing lock")
-                .get_mut(&peer)
-            {
-                *state = OfferPacing::default();
-            }
+            incarnation.offer_failed();
             return;
         };
         webrtc_clone.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-        if let Ok(sdp) = offer.sdp().as_text() {
-            let _ = events.send(BroadcastEvent::Offer {
-                peer_id: peer.clone(),
+        incarnation.emit(
+            &events,
+            BroadcastEvent::Offer {
+                peer_id: incarnation.peer_id.clone(),
                 sdp,
                 ice_restart,
-            });
-        }
+            },
+        );
     });
     webrtc.emit_by_name::<()>("create-offer", &[&options, &promise]);
 }
 
-/// Closes the viewer's outstanding offer once its answer has been applied
-/// (or rejected), and runs the round that was requested meanwhile, if any.
-fn answer_settled(webrtc: &gst::Element, shared: &Arc<Shared>, peer_id: &str) {
-    let again = {
-        let mut pacing = shared.offer_pacing.lock().expect("offer pacing lock");
-        pacing.get_mut(peer_id).is_some_and(|state| {
-            state.outstanding = false;
-            std::mem::take(&mut state.again)
-        })
-    };
-    if again {
-        negotiate(webrtc, shared, peer_id, false);
+/// Closes the connection's outstanding offer once an answer to it has been
+/// applied, rejected, or found unreadable, and runs the round that was
+/// requested meanwhile, if any.
+fn answer_settled(webrtc: &gst::Element, shared: &Arc<Shared>, incarnation: &Arc<Incarnation>) {
+    if incarnation.answer_settled() {
+        negotiate(webrtc, shared, incarnation, false);
+    }
+}
+
+/// The ICE username fragment a description carries: session-level, or the
+/// first m-line's (under max-bundle every m-line shares one).
+fn ice_ufrag(sdp: &gst_sdp::SDPMessageRef) -> Option<&str> {
+    sdp.attribute_val("ice-ufrag").or_else(|| {
+        sdp.medias()
+            .find_map(|media| media.attribute_val("ice-ufrag"))
+    })
+}
+
+/// Whether `answer` carries the ICE credentials of the remote description
+/// already applied. JSEP has an answer to an ICE restart bring fresh ones,
+/// as browsers do, so an answer with fresh credentials is certainly not for
+/// an offer the restart superseded (see [`OfferPacing`]).
+fn reuses_ice_credentials(webrtc: &gst::Element, answer: &gst_sdp::SDPMessageRef) -> bool {
+    let current = webrtc
+        .property::<Option<gst_webrtc::WebRTCSessionDescription>>("current-remote-description");
+    match (
+        current
+            .as_ref()
+            .and_then(|current| ice_ufrag(current.sdp())),
+        ice_ufrag(answer),
+    ) {
+        (Some(current), Some(answer)) => current == answer,
+        _ => false,
     }
 }
 
@@ -2261,40 +3266,51 @@ fn settle_ice_gathering(webrtc: &gst::Element, deadline: Instant) {
     }
 }
 
-/// Removes a viewer's entry and dismantles its branch on a background
-/// thread, shared by [`Broadcast::remove_viewer`] and the bus watch's error
-/// containment; `true` when the viewer was present. The branch moves into
-/// `dismantling` under the same viewer lock that drops the entry, so an
-/// error the dying connection posts mid-removal is always attributable to
-/// one of the two.
+/// Removes a viewer's entry, retires its [`Incarnation`], and dismantles its
+/// branch on a background thread, shared by [`Broadcast::remove_viewer`] and
+/// the bus watch's error containment; `true` when an entry was removed. With
+/// `only`, the entry is removed only while it is still that connection, so
+/// containment of a failure the bus attributed to a since-rebuilt connection
+/// leaves the rebuilt one alone. The branch moves into `dismantling` under
+/// the same viewer lock that drops the entry, so an error the dying
+/// connection posts mid-removal is always attributable to one of the two.
 fn remove_viewer_branch(
     shared: &Arc<Shared>,
     pipeline: &gst::Pipeline,
     tee: &gst::Element,
     audio_tee: Option<&gst::Element>,
     peer_id: &str,
+    only: Option<&Arc<Incarnation>>,
 ) -> bool {
-    shared
-        .display_names
-        .lock()
-        .expect("display name lock")
-        .remove(peer_id);
-    shared
-        .offer_pacing
-        .lock()
-        .expect("offer pacing lock")
-        .remove(peer_id);
     let entry = {
         let mut viewers = shared.viewers.lock().expect("viewer lock");
-        let Some(entry) = viewers.remove(peer_id) else {
-            return false;
+        let current = viewers.get(peer_id).is_some_and(|entry| {
+            only.is_none_or(|incarnation| Arc::ptr_eq(incarnation, &entry.incarnation))
+        });
+        let entry = if current {
+            viewers.remove(peer_id)
+        } else {
+            None
         };
-        shared
-            .dismantling
-            .lock()
-            .expect("dismantling lock")
-            .extend(entry.branch.iter().cloned());
+        if let Some(entry) = &entry {
+            entry.incarnation.retire();
+            shared
+                .dismantling
+                .lock()
+                .expect("dismantling lock")
+                .extend(entry.branch.iter().cloned());
+        }
         entry
+    };
+    if entry.is_some() || only.is_none() {
+        shared
+            .display_names
+            .lock()
+            .expect("display name lock")
+            .remove(peer_id);
+    }
+    let Some(entry) = entry else {
+        return false;
     };
     let shared = Arc::clone(shared);
     let pipeline = pipeline.clone();
@@ -2342,18 +3358,20 @@ fn dismantle_viewer(
         }
         _ => finish_dismantle(&shared, &pipeline, &branch),
     };
-    match &entry.tee_pad {
-        Some(tee_pad) => {
-            tee_pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
-                if let Some(peer) = pad.peer() {
-                    let _ = pad.unlink(&peer);
-                }
-                tee.release_request_pad(pad);
-                after_video();
-                gst::PadProbeReturn::Remove
-            });
+    match &entry.video {
+        VideoBranch::Attached(attached) => {
+            attached
+                .tee_pad
+                .add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+                    if let Some(peer) = pad.peer() {
+                        let _ = pad.unlink(&peer);
+                    }
+                    tee.release_request_pad(pad);
+                    after_video();
+                    gst::PadProbeReturn::Remove
+                });
         }
-        None => after_video(),
+        VideoBranch::Pending | VideoBranch::Unavailable { .. } => after_video(),
     }
 }
 
@@ -2436,10 +3454,11 @@ fn restore_source_head(
 fn build_source_head(
     source: SourceConfig,
     frame_rate: i32,
+    events: &mpsc::UnboundedSender<BroadcastEvent>,
 ) -> Result<(Vec<gst::Element>, Option<CaptureStream>), BroadcastError> {
     // The compositor paces PipeWire captures; only Windows capture needs it.
     #[cfg(not(windows))]
-    let _ = frame_rate;
+    let _ = (frame_rate, events);
     let start_error = |error: gst::glib::BoolError| BroadcastError::Start(error.to_string());
     match source {
         SourceConfig::Synthetic(synthetic) => {
@@ -2528,6 +3547,24 @@ fn build_source_head(
                     .property_from_str("window-capture-mode", "client"),
             };
             let source = source.build().map_err(start_error)?;
+            // Keep EOS out of the shared tail so existing RTP encoders and
+            // sinks can receive the idle head and the next capture's stream.
+            let target = stream.target;
+            let source_id = source.name().to_string();
+            let events = events.clone();
+            source
+                .static_pad("src")
+                .expect("capture source pad")
+                .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                    if info
+                        .event()
+                        .is_some_and(|event| event.type_() == gst::EventType::Eos)
+                    {
+                        let _ = events.send(capture_lost(&source_id, target));
+                        return gst::PadProbeReturn::Drop;
+                    }
+                    gst::PadProbeReturn::Ok
+                });
             // Unlike a compositor, the element paces itself: it emits frames
             // at its negotiated rate, repeating the last one while the screen
             // is still, and would otherwise settle on its 30 fps default. Ask
@@ -2598,8 +3635,10 @@ fn wire_caps_notify(
 /// climbs until it reaches a registered branch element (the bin itself, or a
 /// branch element outside it matches directly).
 enum ErrorScope {
-    /// A live viewer's connection; the viewer fails alone.
-    Viewer(String),
+    /// A live viewer's connection; that connection fails alone.
+    Viewer(Arc<Incarnation>),
+    /// The audio head; audio downgrades and the share continues.
+    Audio(AudioFault, gst::Element),
     /// A branch already being dismantled; the collapse keeps posting until
     /// teardown finishes, and there is nothing left to do.
     Dismantling,
@@ -2611,17 +3650,22 @@ fn error_scope(shared: &Shared, source: Option<&gst::Object>) -> ErrorScope {
     let mut current = source.cloned();
     while let Some(object) = current {
         if let Some(element) = object.downcast_ref::<gst::Element>() {
-            let owner =
-                shared
-                    .viewers
-                    .lock()
-                    .expect("viewer lock")
-                    .iter()
-                    .find_map(|(peer_id, entry)| {
-                        entry.branch.contains(element).then(|| peer_id.clone())
-                    });
-            if let Some(peer_id) = owner {
-                return ErrorScope::Viewer(peer_id);
+            let owner = shared
+                .viewers
+                .lock()
+                .expect("viewer lock")
+                .values()
+                .find_map(|entry| {
+                    entry
+                        .branch
+                        .contains(element)
+                        .then(|| Arc::clone(&entry.incarnation))
+                });
+            if let Some(incarnation) = owner {
+                return ErrorScope::Viewer(incarnation);
+            }
+            if let Some(fault) = shared.audio.lock().expect("audio lock").head.fault(element) {
+                return ErrorScope::Audio(fault, element.clone());
             }
             if shared
                 .dismantling
@@ -2635,6 +3679,61 @@ fn error_scope(shared: &Shared, source: Option<&gst::Object>) -> ErrorScope {
         current = object.parent();
     }
     ErrorScope::Shared
+}
+
+/// A capture source (or the mix carrying the per-stream legs) failed
+/// mid-share. The head is marked degraded instead of ending the broadcast,
+/// per this crate's audio contract: video and chat continue, and the next
+/// source swap rebuilds the head.
+fn degrade_audio_head(shared: &Shared, element: &gst::Element, reason: &str) {
+    let mut audio = shared.audio.lock().expect("audio lock");
+    let from = audio.head.label();
+    if matches!(audio.head, AudioHead::Degraded { .. })
+        || audio.head.fault(element) != Some(AudioFault::Head)
+    {
+        tracing::debug!(%reason, "a degraded audio head posted another error; ignoring it");
+        return;
+    }
+    let remains = audio.head.elements();
+    audio.head = AudioHead::Degraded {
+        reason: reason.to_owned(),
+        remains,
+    };
+    tracing::warn!(
+        %reason,
+        from,
+        to = "degraded",
+        "the audio capture failed; viewers get no audio until the source changes"
+    );
+}
+
+#[cfg(windows)]
+fn windows_target(source: &gst::Element) -> Option<crate::capture::CaptureTarget> {
+    use crate::capture::CaptureTarget;
+    if source.factory()?.name() != SCREEN_SOURCE {
+        return None;
+    }
+    let window = source.property::<u64>("window-handle");
+    Some(if window != 0 {
+        CaptureTarget::Window(window)
+    } else {
+        CaptureTarget::Display(source.property::<u64>("monitor-handle"))
+    })
+}
+
+#[cfg(windows)]
+fn capture_lost(id: &str, target: crate::capture::CaptureTarget) -> BroadcastEvent {
+    use crate::capture::CaptureTarget;
+    let message = match (target, target.is_live()) {
+        (CaptureTarget::Window(_), false) => "The shared window closed.",
+        (CaptureTarget::Display(_), false) => "The shared display disconnected.",
+        (CaptureTarget::Window(_), true) => "Capture stopped for the shared window.",
+        (CaptureTarget::Display(_), true) => "Capture stopped for the shared display.",
+    };
+    BroadcastEvent::CaptureLost {
+        source_id: id.to_owned(),
+        message,
+    }
 }
 
 fn spawn_bus_thread(
@@ -2661,36 +3760,26 @@ fn spawn_bus_thread(
                     use gst::MessageView;
                     match message.view() {
                         MessageView::Error(error) => {
-                            // An error from inside a removable audio leg (an
-                            // application stream dying mid-share) downgrades
-                            // that leg; the next reconcile removes it. Only
-                            // errors from the pipeline proper end the share.
-                            let from_leg = message.src().is_some_and(|src| {
-                                shared
-                                    .audio_leg_names
-                                    .lock()
-                                    .expect("leg name lock")
-                                    .contains(src.name().as_str())
-                            });
-                            if from_leg {
-                                tracing::warn!(
-                                    error = %error.error(),
-                                    "an audio stream failed; its audio drops from the mix"
-                                );
-                                continue;
-                            }
                             // A failure inside one viewer's connection (its
                             // SCTP association collapsing when the browser
                             // tab closes, a branch element giving up) fails
                             // that viewer alone: the branch is dismantled and
                             // the failure surfaced as the viewer's connection
                             // state, which the session layer's recovery
-                            // already handles. Only errors no viewer owns end
+                            // already handles. A failure in the audio head
+                            // downgrades audio. Only errors nothing owns end
                             // the share for everyone.
+                            #[cfg(windows)]
+                            if let Some(source) = message.src().and_then(|obj| obj.downcast_ref::<gst::Element>())
+                                && let Some(target) = windows_target(source)
+                            {
+                                let _ = shared.events.send(capture_lost(&source.name(), target));
+                                continue;
+                            }
                             match error_scope(&shared, message.src()) {
-                                ErrorScope::Viewer(peer_id) => {
+                                ErrorScope::Viewer(incarnation) => {
                                     tracing::warn!(
-                                        peer = %peer_id,
+                                        peer = %incarnation.peer_id,
                                         error = %error.error(),
                                         "a viewer's connection failed; the share continues without it"
                                     );
@@ -2699,20 +3788,41 @@ fn spawn_bus_thread(
                                         &pipeline,
                                         &tee,
                                         audio_tee.as_ref(),
-                                        &peer_id,
+                                        &incarnation.peer_id,
+                                        Some(&incarnation),
                                     ) {
                                         let _ =
                                             shared.events.send(BroadcastEvent::ViewerConnection {
-                                                peer_id,
+                                                peer_id: incarnation.peer_id.clone(),
                                                 state: ConnectionState::Failed,
                                             });
                                     }
                                     continue;
                                 }
+                                // An application stream dying mid-share drops
+                                // that leg; the next reconcile removes it.
+                                ErrorScope::Audio(AudioFault::Leg(target), element) => {
+                                    let mut audio = shared.audio.lock().expect("audio lock");
+                                    if let AudioHead::Mix(mix) = &mut audio.head
+                                        && mix.legs.get(&target).is_some_and(|leg| leg.contains(&element))
+                                    {
+                                        mix.remove_leg(&target, &shared, &pipeline);
+                                    }
+                                    tracing::warn!(
+                                        %target,
+                                        error = %error.error(),
+                                        "an audio stream failed; its audio drops from the mix"
+                                    );
+                                    continue;
+                                }
+                                ErrorScope::Audio(AudioFault::Head, element) => {
+                                    degrade_audio_head(&shared, &element, &error.error().to_string());
+                                    continue;
+                                }
                                 ErrorScope::Dismantling => {
                                     tracing::debug!(
                                         error = %error.error(),
-                                        "a dismantling viewer branch posted an error; ignoring it"
+                                        "a dismantling branch posted an error; ignoring it"
                                     );
                                     continue;
                                 }
@@ -2740,6 +3850,13 @@ fn spawn_bus_thread(
                 }
                 if last_stats.elapsed() >= STATS_INTERVAL {
                     last_stats = Instant::now();
+                    // Some drivers retry a disconnected display indefinitely.
+                    #[cfg(windows)]
+                    for source in pipeline.children() {
+                        if let Some(target) = windows_target(&source) && !target.is_live() {
+                            let _ = shared.events.send(capture_lost(&source.name(), target));
+                        }
+                    }
                     request_all_stats(&shared);
                 }
             }
@@ -2748,50 +3865,57 @@ fn spawn_bus_thread(
 }
 
 fn request_all_stats(shared: &Arc<Shared>) {
-    let peers: Vec<(String, gst::Element)> = {
+    let peers: Vec<_> = {
         let viewers = shared.viewers.lock().expect("viewer lock");
         viewers
-            .iter()
-            .map(|(peer_id, entry)| (peer_id.clone(), entry.webrtc.clone()))
+            .values()
+            .map(|entry| {
+                (
+                    Arc::clone(&entry.incarnation),
+                    entry.webrtc.clone(),
+                    Arc::clone(&entry.target_kbps),
+                    // Only an attached branch encodes anything; before the
+                    // answer, or without an accepted codec, there is none.
+                    entry.video.codec(),
+                )
+            })
             .collect()
     };
-    for (peer_id, webrtc) in peers {
-        let shared = Arc::clone(shared);
+    for (incarnation, webrtc, target_kbps, codec) in peers {
+        let events = shared.events.clone();
         let promise = gst::Promise::with_change_func(move |reply| {
             let Ok(Some(report)) = reply else {
                 return;
             };
+            // A retired connection's late report must not reset its
+            // successor's baseline or speak for it.
+            if !incarnation.is_live() {
+                return;
+            }
             let parsed = stats::parse_sender_report(report);
-            let (bitrate, target_kbps, codec) = {
-                let mut viewers = shared.viewers.lock().expect("viewer lock");
-                let Some(entry) = viewers.get_mut(&peer_id) else {
-                    return;
-                };
-                let bitrate = parsed.bytes_sent.and_then(|bytes| {
-                    let bitrate = stats::bitrate_kbps(entry.stats_baseline.as_ref(), bytes);
-                    entry.stats_baseline = Some(StatsBaseline {
-                        at: Instant::now(),
-                        bytes_received: bytes,
-                    });
-                    bitrate
+            let bitrate = parsed.bytes_sent.and_then(|bytes| {
+                let mut baseline = incarnation.stats_baseline.lock().expect("stats lock");
+                let bitrate = stats::bitrate_kbps(baseline.as_ref(), bytes);
+                *baseline = Some(StatsBaseline {
+                    at: Instant::now(),
+                    bytes_received: bytes,
                 });
-                (
-                    bitrate,
-                    entry.target_kbps.load(Ordering::Relaxed),
-                    entry.codec.label(),
-                )
-            };
-            let _ = shared.events.send(BroadcastEvent::ViewerStats {
-                peer_id: peer_id.clone(),
-                stats: SenderStats {
-                    bitrate_kbps: bitrate,
-                    packets_lost: parsed.packets_lost,
-                    packets_sent: parsed.packets_sent,
-                    round_trip_ms: parsed.round_trip_ms,
-                    target_kbps,
-                    codec: Some(codec.to_owned()),
-                },
+                bitrate
             });
+            incarnation.emit(
+                &events,
+                BroadcastEvent::ViewerStats {
+                    peer_id: incarnation.peer_id.clone(),
+                    stats: SenderStats {
+                        bitrate_kbps: bitrate,
+                        packets_lost: parsed.packets_lost,
+                        packets_sent: parsed.packets_sent,
+                        round_trip_ms: parsed.round_trip_ms,
+                        target_kbps: target_kbps.load(Ordering::Relaxed),
+                        codec: codec.map(|codec| codec.label().to_owned()),
+                    },
+                },
+            );
         });
         webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
     }
@@ -2977,7 +4101,77 @@ fn dismantle_branch(pipeline: &gst::Pipeline, branch: &[gst::Element]) {
     for element in branch {
         let _ = element.set_state(gst::State::Null);
     }
-    let _ = pipeline.remove_many(branch);
+    remove_each(pipeline, branch);
+}
+
+/// Removes each element that is still the pipeline's child. Unlike
+/// `remove_many`, an element some other path already removed neither stops
+/// the rest nor warns.
+fn remove_each(pipeline: &gst::Pipeline, elements: &[gst::Element]) {
+    for element in elements {
+        if element
+            .parent()
+            .is_some_and(|parent| &parent == pipeline.upcast_ref::<gst::Object>())
+        {
+            let _ = pipeline.remove(element);
+        }
+    }
+}
+
+/// Stops elements downstream-first (output last in `elements`) and removes
+/// them from the pipeline.
+fn take_out(pipeline: &gst::Pipeline, elements: &[gst::Element]) {
+    for element in elements.iter().rev() {
+        let _ = element.set_state(gst::State::Null);
+    }
+    remove_each(pipeline, elements);
+}
+
+/// Takes elements out of the pipeline while keeping them attributable: an
+/// error one of them posted (a source that failed to start, say) can still
+/// sit in the bus queue, and must not read as a shared failure.
+fn discard_elements(shared: &Shared, pipeline: &gst::Pipeline, elements: &[gst::Element]) {
+    if elements.is_empty() {
+        return;
+    }
+    shared
+        .dismantling
+        .lock()
+        .expect("dismantling lock")
+        .extend(elements.iter().cloned());
+    take_out(pipeline, elements);
+    prune_dismantled(shared);
+}
+
+/// Parks the streaming thread pushing through `pad` under a blocking probe,
+/// so nothing can be pushed into a half-swapped downstream. The probe fires
+/// once the thread reaches the pad; a stalled source has nothing in flight,
+/// which the timeout treats as parked. Returns the probe for a caller whose
+/// pad outlives the swap.
+fn park(pad: &gst::Pad) -> Option<gst::PadProbeId> {
+    let (parked, wait_parked) = std::sync::mpsc::channel::<()>();
+    let probe = pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_, _| {
+        let _ = parked.send(());
+        gst::PadProbeReturn::Ok
+    });
+    let _ = wait_parked.recv_timeout(Duration::from_secs(1));
+    probe
+}
+
+/// Parks a head at its output (the last element), unlinks it, and discards
+/// it. Null downstream-first: flushing the probed pad releases the parked
+/// streaming thread so upstream elements can stop.
+fn park_and_discard(shared: &Shared, pipeline: &gst::Pipeline, elements: &[gst::Element]) {
+    if let Some(output) = elements
+        .last()
+        .and_then(|element| element.static_pad("src"))
+    {
+        park(&output);
+        if let Some(peer) = output.peer() {
+            let _ = output.unlink(&peer);
+        }
+    }
+    discard_elements(shared, pipeline, elements);
 }
 
 /// How many dismantled elements stay registered for error attribution after
@@ -2993,6 +4187,10 @@ const DISMANTLED_HISTORY: usize = 512;
 /// pruned oldest-first instead of dropping the branch immediately.
 fn finish_dismantle(shared: &Shared, pipeline: &gst::Pipeline, branch: &[gst::Element]) {
     dismantle_branch(pipeline, branch);
+    prune_dismantled(shared);
+}
+
+fn prune_dismantled(shared: &Shared) {
     let mut dismantling = shared.dismantling.lock().expect("dismantling lock");
     let excess = dismantling.len().saturating_sub(DISMANTLED_HISTORY);
     if excess > 0 {
@@ -3010,14 +4208,27 @@ fn finish_dismantle(shared: &Shared, pipeline: &gst::Pipeline, branch: &[gst::El
 /// source changes.
 struct AudioChain {
     tee: gst::Element,
-    head: Vec<gst::Element>,
+    head: AudioHead,
     tail_input: gst::Element,
-    /// The reconcilable mixer state when the head is the per-stream mix.
-    mix: Option<AudioMixState>,
+}
+
+fn pcm_dbfs(pcm: &[u8]) -> i16 {
+    let samples = pcm.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return -96;
+    }
+    let energy: f64 = samples
+        .iter()
+        .map(|&bytes| f64::from(i16::from_le_bytes(bytes)).powi(2))
+        .sum();
+    (10.0 * (energy / (samples.len() as f64 * 32768.0_f64.powi(2))).log10())
+        .round()
+        .clamp(-96.0, 0.0) as i16
 }
 
 fn build_audio_chain(
     pipeline: &gst::Pipeline,
+    shared: &Shared,
     audio: &AudioCapture,
     mode: AudioHeadMode,
 ) -> Result<Option<AudioChain>, String> {
@@ -3032,53 +4243,63 @@ fn build_audio_chain(
     // Head elements whose last member's src pad carries the captured audio: a
     // single source directly, or the reconcilable mixer skeleton for
     // per-application streams.
-    let built = build_audio_head(pipeline, audio, mode)?;
-    let head = built.elements;
-    let convert = make_audio("audioconvert")?;
-    let resample = make_audio("audioresample")?;
-    let normalize = gst::ElementFactory::make("capsfilter")
-        .property(
-            "caps",
-            gst::Caps::builder("audio/x-raw")
-                .field("rate", 48_000)
-                .field("channels", 2)
-                .build(),
-        )
-        .build()
-        .map_err(|error| error.to_string())?;
-    let tee = gst::ElementFactory::make("tee")
-        .property("allow-not-linked", true)
-        .build()
-        .map_err(|error| error.to_string())?;
-    let tail = [convert, resample, normalize, tee.clone()];
-    pipeline
-        .add_many(&tail)
-        .map_err(|error| error.to_string())?;
-    gst::Element::link_many(&tail).map_err(|error| error.to_string())?;
-    head.last()
-        .ok_or("the audio head is empty")?
-        .link(&tail[0])
-        .map_err(|error| error.to_string())?;
-    Ok(Some(AudioChain {
-        tee,
-        head,
-        tail_input: tail[0].clone(),
-        mix: built.mix,
-    }))
-}
-
-/// What building an audio head produced: every element added (output last),
-/// plus the mixer state when the head is the reconcilable per-stream mix.
-struct BuiltAudioHead {
-    elements: Vec<gst::Element>,
-    mix: Option<AudioMixState>,
-}
-
-impl BuiltAudioHead {
-    fn plain(elements: Vec<gst::Element>) -> Self {
-        Self {
-            elements,
-            mix: None,
+    let head = build_audio_head(pipeline, shared, audio, mode)?;
+    // A chain that cannot be completed leaves nothing behind: the broadcast
+    // then runs without audio rather than with orphaned capture elements.
+    let mut tail: Vec<gst::Element> = Vec::new();
+    let linked = (|| -> Result<gst::Element, String> {
+        let convert = make_audio("audioconvert")?;
+        let resample = make_audio("audioresample")?;
+        let normalize = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("format", "S16LE")
+                    .field("rate", 48_000)
+                    .field("channels", 2)
+                    .build(),
+            )
+            .build()
+            .map_err(|error| error.to_string())?;
+        let tee = gst::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let level = shared.level.clone();
+        normalize
+            .static_pad("src")
+            .expect("normalize src pad")
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer()
+                    && let Ok(map) = buffer.map_readable()
+                {
+                    let dbfs = pcm_dbfs(map.as_slice());
+                    *level.lock().expect("meter lock") = Some((Instant::now(), dbfs));
+                }
+                gst::PadProbeReturn::Ok
+            });
+        tail = vec![convert, resample, normalize, tee.clone()];
+        pipeline
+            .add_many(&tail)
+            .map_err(|error| error.to_string())?;
+        gst::Element::link_many(&tail).map_err(|error| error.to_string())?;
+        head.elements()
+            .last()
+            .ok_or("the audio head is empty")?
+            .link(&tail[0])
+            .map_err(|error| error.to_string())?;
+        Ok(tee)
+    })();
+    match linked {
+        Ok(tee) => Ok(Some(AudioChain {
+            tee,
+            tail_input: tail[0].clone(),
+            head,
+        })),
+        Err(reason) => {
+            discard_elements(shared, pipeline, &head.elements());
+            discard_elements(shared, pipeline, &tail);
+            Err(reason)
         }
     }
 }
@@ -3087,8 +4308,26 @@ impl BuiltAudioHead {
 /// regardless of how many application legs exist, and each tapped stream is
 /// one removable leg keyed by its PipeWire target.
 struct AudioMixState {
+    /// The permanent silent leg (source, caps) into the mixer.
+    skeleton: Vec<gst::Element>,
     mixer: gst::Element,
     legs: std::collections::HashMap<String, Vec<gst::Element>>,
+}
+
+impl AudioMixState {
+    fn remove_leg(&mut self, target: &str, shared: &Shared, pipeline: &gst::Pipeline) {
+        let Some(leg) = self.legs.remove(target) else {
+            return;
+        };
+        if let Some(src) = leg.last().and_then(|element| element.static_pad("src")) {
+            park(&src);
+            if let Some(peer) = src.peer() {
+                let _ = src.unlink(&peer);
+                self.mixer.release_request_pad(&peer);
+            }
+        }
+        discard_elements(shared, pipeline, &leg);
+    }
 }
 
 fn make_audio(name: &'static str) -> Result<gst::Element, String> {
@@ -3114,24 +4353,26 @@ fn mix_caps() -> gst::Caps {
 
 fn build_audio_head(
     pipeline: &gst::Pipeline,
+    shared: &Shared,
     audio: &AudioCapture,
     mode: AudioHeadMode,
-) -> Result<BuiltAudioHead, String> {
+) -> Result<AudioHead, String> {
+    let plain = |source: gst::Element, kind: PlainAudio| -> Result<AudioHead, String> {
+        pipeline.add(&source).map_err(|error| error.to_string())?;
+        Ok(AudioHead::Plain { source, kind })
+    };
     if mode == AudioHeadMode::Idle {
         let source = gst::ElementFactory::make("audiotestsrc")
             .property("is-live", true)
             .property_from_str("wave", "silence")
             .build()
             .map_err(|error| error.to_string())?;
-        pipeline.add(&source).map_err(|error| error.to_string())?;
-        return Ok(BuiltAudioHead::plain(vec![source]));
+        return plain(source, PlainAudio::Silence);
     }
     match audio {
         AudioCapture::Disabled => unreachable!("handled by the caller"),
         AudioCapture::SystemMix if mode == AudioHeadMode::Capture => {
-            let source = system_audio_source()?;
-            pipeline.add(&source).map_err(|error| error.to_string())?;
-            Ok(BuiltAudioHead::plain(vec![source]))
+            plain(system_audio_source()?, PlainAudio::Monitor)
         }
         AudioCapture::SystemMix => {
             // The synthetic source's soft development tone: audible proof the
@@ -3142,10 +4383,11 @@ fn build_audio_head(
                 .property("freq", 440.0_f64)
                 .build()
                 .map_err(|error| error.to_string())?;
-            pipeline.add(&source).map_err(|error| error.to_string())?;
-            Ok(BuiltAudioHead::plain(vec![source]))
+            plain(source, PlainAudio::Tone)
         }
-        AudioCapture::Streams { targets } => build_stream_mix(pipeline, targets),
+        AudioCapture::Streams { targets } => {
+            build_stream_mix(pipeline, shared, targets).map(AudioHead::Mix)
+        }
     }
 }
 
@@ -3156,34 +4398,42 @@ fn build_audio_head(
 /// removes legs while streaming.
 fn build_stream_mix(
     pipeline: &gst::Pipeline,
+    shared: &Shared,
     targets: &[String],
-) -> Result<BuiltAudioHead, String> {
+) -> Result<AudioMixState, String> {
     let mixer = gst::ElementFactory::make("audiomixer")
         .build()
         .map_err(|_| "the audio component `audiomixer` is unavailable".to_owned())?;
-    pipeline.add(&mixer).map_err(|error| error.to_string())?;
-    let silence_source = gst::ElementFactory::make("audiotestsrc")
-        .property("is-live", true)
-        .property_from_str("wave", "silence")
-        .build()
-        .map_err(|error| error.to_string())?;
-    let silence_caps = gst::ElementFactory::make("capsfilter")
-        .property("caps", mix_caps())
-        .build()
-        .map_err(|error| error.to_string())?;
-    let silence = [silence_source, silence_caps];
-    pipeline
-        .add_many(&silence)
-        .map_err(|error| error.to_string())?;
-    gst::Element::link_many(&silence).map_err(|error| error.to_string())?;
-    silence[1].link(&mixer).map_err(|error| error.to_string())?;
+    let mut skeleton: Vec<gst::Element> = Vec::new();
+    let built = (|| -> Result<(), String> {
+        let silence_source = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .property_from_str("wave", "silence")
+            .build()
+            .map_err(|error| error.to_string())?;
+        let silence_caps = gst::ElementFactory::make("capsfilter")
+            .property("caps", mix_caps())
+            .build()
+            .map_err(|error| error.to_string())?;
+        skeleton = vec![silence_source, silence_caps];
+        pipeline.add(&mixer).map_err(|error| error.to_string())?;
+        pipeline
+            .add_many(&skeleton)
+            .map_err(|error| error.to_string())?;
+        gst::Element::link_many(&skeleton).map_err(|error| error.to_string())?;
+        skeleton[1].link(&mixer).map_err(|error| error.to_string())
+    })();
+    if let Err(reason) = built {
+        let mut elements = skeleton;
+        elements.push(mixer);
+        discard_elements(shared, pipeline, &elements);
+        return Err(reason);
+    }
 
-    let mut elements: Vec<gst::Element> = silence.to_vec();
     let mut legs = std::collections::HashMap::new();
     for target in targets {
-        match build_stream_leg(pipeline, &mixer, target) {
+        match build_stream_leg(pipeline, shared, &mixer, target) {
             Ok(leg) => {
-                elements.extend(leg.iter().cloned());
                 legs.insert(target.clone(), leg);
             }
             Err(reason) => {
@@ -3191,19 +4441,20 @@ fn build_stream_mix(
             }
         }
     }
-    // The mixer is the head's output and must stay last.
-    elements.push(mixer.clone());
-    Ok(BuiltAudioHead {
-        elements,
-        mix: Some(AudioMixState { mixer, legs }),
+    Ok(AudioMixState {
+        skeleton,
+        mixer,
+        legs,
     })
 }
 
 /// One application leg, linked into the mixer and playing: the target's
 /// capture source (pipewiresrc on Linux, process-loopback wasapi2src on
-/// Windows), normalized to the mix format.
+/// Windows), normalized to the mix format. A leg that fails is discarded
+/// whole.
 fn build_stream_leg(
     pipeline: &gst::Pipeline,
+    shared: &Shared,
     mixer: &gst::Element,
     target: &str,
 ) -> Result<Vec<gst::Element>, String> {
@@ -3215,9 +4466,9 @@ fn build_stream_leg(
         .build()
         .map_err(|error| error.to_string())?;
     let leg = vec![source, convert, resample, caps];
-    pipeline.add_many(&leg).map_err(|error| error.to_string())?;
-    gst::Element::link_many(&leg).map_err(|error| error.to_string())?;
     let result = (|| {
+        pipeline.add_many(&leg).map_err(|error| error.to_string())?;
+        gst::Element::link_many(&leg).map_err(|error| error.to_string())?;
         leg[leg.len() - 1]
             .link(mixer)
             .map_err(|error| error.to_string())?;
@@ -3229,10 +4480,17 @@ fn build_stream_leg(
         Ok(())
     })();
     if let Err(reason) = result {
-        for element in leg.iter().rev() {
-            let _ = element.set_state(gst::State::Null);
+        if let Some(peer) = leg[leg.len() - 1]
+            .static_pad("src")
+            .and_then(|pad| pad.peer())
+        {
+            let _ = leg[leg.len() - 1]
+                .static_pad("src")
+                .expect("capsfilter has a src pad")
+                .unlink(&peer);
+            mixer.release_request_pad(&peer);
         }
-        let _ = pipeline.remove_many(&leg);
+        discard_elements(shared, pipeline, &leg);
         return Err(reason);
     }
     Ok(leg)
@@ -3315,6 +4573,33 @@ fn fit_within_capture_ceiling(width: i32, height: i32, ceiling: (i64, i64)) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn disconnected_display_reports_which_capture_to_park() {
+        let loss = capture_lost("capture-17", crate::capture::CaptureTarget::Display(0));
+        assert_eq!(
+            loss,
+            BroadcastEvent::CaptureLost {
+                source_id: "capture-17".to_owned(),
+                message: "The shared display disconnected.",
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_foundation_encodes_browser_compatible_h264_on_a_capable_adapter() {
+        if !video_codec_inventory()
+            .iter()
+            .any(|row| row.codec == VideoCodecId::H264 && row.available)
+            || !gst::ElementFactory::find("mfh264enc")
+                .is_some_and(|factory| factory.klass().contains("Hardware"))
+        {
+            return;
+        }
+        assert!(VideoCodec::media_foundation().is_some());
+    }
     use crate::playback::{Playback, PlaybackConfig, PlaybackEvent};
     use clarity_protocol::IceConfiguration;
 
@@ -3410,6 +4695,281 @@ mod tests {
             old_head[1].static_pad("src").and_then(|pad| pad.peer()),
             tail.static_pad("sink")
         );
+    }
+
+    fn awaiting(again: bool, restart: bool, superseded: u32) -> OfferPacing {
+        OfferPacing::Awaiting {
+            again,
+            restart,
+            superseded,
+        }
+    }
+
+    #[test]
+    fn a_request_while_stable_creates_an_offer() {
+        let mut pacing = OfferPacing::Stable;
+        assert_eq!(pacing.on_request(false), OfferRequest::Create);
+        assert_eq!(pacing, awaiting(false, false, 0));
+    }
+
+    #[test]
+    fn requests_while_an_offer_is_outstanding_fold_into_one_follow_up() {
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(false);
+        assert_eq!(pacing.on_request(false), OfferRequest::Fold);
+        assert_eq!(pacing.on_request(false), OfferRequest::Fold);
+        assert_eq!(pacing, awaiting(true, false, 0));
+        assert!(pacing.on_settled(), "one follow-up round runs");
+        assert_eq!(pacing, OfferPacing::Stable);
+        pacing.on_request(false);
+        assert!(!pacing.on_settled(), "nothing was folded into this round");
+    }
+
+    #[test]
+    fn an_ice_restart_is_never_held_back() {
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(false);
+        pacing.on_request(false);
+        assert_eq!(pacing.on_request(true), OfferRequest::Create);
+        // The restart offer reflects everything requested so far.
+        assert_eq!(pacing, awaiting(false, true, 1));
+        assert_eq!(pacing.on_request(true), OfferRequest::Create);
+        assert_eq!(pacing, awaiting(false, true, 2));
+    }
+
+    /// The bug: a restart issued while an offer was outstanding, and the
+    /// superseded offer's answer arriving first, used to settle pacing and
+    /// be applied against the restart offer, so the restart's own answer
+    /// then failed.
+    #[test]
+    fn an_answer_to_an_offer_a_restart_superseded_is_dropped() {
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(false);
+        pacing.on_request(true);
+        assert_eq!(pacing.on_answer(true), AnswerVerdict::Superseded);
+        assert_eq!(
+            pacing,
+            awaiting(false, true, 0),
+            "still awaiting the restart"
+        );
+        // A browser's restart answer carries fresh credentials.
+        assert_eq!(pacing.on_answer(false), AnswerVerdict::Apply);
+        assert!(!pacing.on_settled());
+        assert_eq!(pacing, OfferPacing::Stable);
+    }
+
+    #[test]
+    fn a_native_viewers_restart_answer_applies_once_the_superseded_one_is_dropped() {
+        // webrtcbin answers a restart with its existing credentials, so only
+        // the order tells the two answers apart.
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(false);
+        pacing.on_request(true);
+        assert_eq!(pacing.on_answer(true), AnswerVerdict::Superseded);
+        assert_eq!(pacing.on_answer(true), AnswerVerdict::Apply);
+    }
+
+    #[test]
+    fn an_answer_with_fresh_credentials_is_never_dropped() {
+        // A viewer that coalesced both offers answers only the restart.
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(false);
+        pacing.on_request(true);
+        assert_eq!(pacing.on_answer(false), AnswerVerdict::Apply);
+        assert!(!pacing.on_settled());
+        assert_eq!(pacing, OfferPacing::Stable);
+    }
+
+    #[test]
+    fn without_a_superseded_offer_no_answer_is_dropped() {
+        // A restart from a settled connection has nothing to supersede, so
+        // even an answer reusing its credentials is the restart's own.
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(true);
+        assert_eq!(pacing.on_answer(true), AnswerVerdict::Apply);
+        // Nor does a plain offer ever drop an answer.
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(false);
+        assert_eq!(pacing.on_answer(true), AnswerVerdict::Apply);
+    }
+
+    #[test]
+    fn a_failed_offer_lets_the_next_request_through() {
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(false);
+        pacing.on_request(false);
+        pacing.on_offer_failed();
+        assert_eq!(pacing, OfferPacing::Stable);
+        assert_eq!(pacing.on_request(false), OfferRequest::Create);
+    }
+
+    #[test]
+    fn a_failed_restart_offer_leaves_the_superseded_offer_outstanding() {
+        let mut pacing = OfferPacing::Stable;
+        pacing.on_request(false);
+        pacing.on_request(false);
+        pacing.on_request(true);
+        pacing.on_offer_failed();
+        // The older offer is the local description again; whether it
+        // restarted is not tracked, so its answer is never dropped.
+        assert_eq!(pacing, awaiting(false, false, 0));
+        assert_eq!(pacing.on_answer(true), AnswerVerdict::Apply);
+    }
+
+    #[test]
+    fn every_settled_answer_closes_the_round() {
+        // Applied, rejected, or unreadable: the shell settles each the same
+        // way, so pacing can never wait on an answer that will not come.
+        let mut pacing = awaiting(true, true, 3);
+        assert!(pacing.on_settled());
+        assert_eq!(pacing, OfferPacing::Stable);
+        assert!(!pacing.on_settled(), "a stray settle is harmless");
+    }
+
+    #[test]
+    fn a_retired_connection_creates_no_offer_and_emits_nothing() {
+        let (events, mut received) = mpsc::unbounded_channel();
+        let incarnation = Incarnation::new(LIVE);
+        let candidate = |incarnation: &Incarnation| BroadcastEvent::IceCandidate {
+            peer_id: incarnation.peer_id.clone(),
+            candidate: "candidate:1 1 udp 1 127.0.0.1 9 typ host".into(),
+            sdp_m_line_index: 0,
+        };
+        assert!(incarnation.emit(&events, candidate(&incarnation)));
+        incarnation.retire();
+        assert!(!incarnation.emit(&events, candidate(&incarnation)));
+        assert!(!incarnation.request_offer(false));
+        assert!(!incarnation.request_offer(true), "not even a restart");
+        assert!(received.try_recv().is_ok());
+        assert!(
+            received.try_recv().is_err(),
+            "the retired event was dropped"
+        );
+    }
+
+    /// The bug: pacing was keyed by viewer id, so a retired connection's late
+    /// negotiation re-created the entry its removal had cleared, and the
+    /// rebuilt connection inherited an outstanding offer and never sent its
+    /// own.
+    #[test]
+    fn a_rebuilt_connection_does_not_inherit_its_predecessors_pacing() {
+        let retired = Incarnation::new(LIVE);
+        assert!(retired.request_offer(false));
+        retired.retire();
+        let rebuilt = Incarnation::new(LIVE);
+        // The retired bin's late renegotiation and late answer.
+        assert!(!retired.request_offer(false));
+        assert!(!retired.answer_settled());
+        assert!(rebuilt.request_offer(false), "the rebuilt offer goes out");
+        assert_eq!(
+            *rebuilt.pacing.lock().expect("offer pacing lock"),
+            awaiting(false, false, 0)
+        );
+    }
+
+    #[test]
+    fn candidates_queue_until_an_answer_applies() {
+        let incarnation = Incarnation::new(LIVE);
+        assert_eq!(incarnation.accept_candidate(0, "first"), None);
+        assert_eq!(incarnation.accept_candidate(0, "second"), None);
+        assert_eq!(
+            incarnation.remote_description_applied(),
+            vec![(0, "first".to_owned()), (0, "second".to_owned())]
+        );
+        assert_eq!(
+            incarnation.accept_candidate(0, "third"),
+            Some((0, "third".to_owned())),
+            "after the answer, candidates go straight in"
+        );
+        assert!(incarnation.remote_description_applied().is_empty());
+    }
+
+    #[test]
+    fn the_candidate_queue_is_bounded_and_keeps_the_newest() {
+        let mut queue = CandidateQueue::default();
+        for index in 0..MAX_QUEUED_CANDIDATES + 5 {
+            assert_eq!(queue.accept(0, index.to_string()), None);
+        }
+        let drained = queue.drain();
+        assert_eq!(drained.len(), MAX_QUEUED_CANDIDATES);
+        assert_eq!(drained[0].1, "5", "the oldest went first");
+    }
+
+    #[test]
+    fn pause_applies_only_to_a_live_share() {
+        assert_eq!(Share::Live.on(ShareEvent::Pause), Share::Paused);
+        assert_eq!(Share::Paused.on(ShareEvent::Resume), Share::Live);
+        assert_eq!(Share::Paused.on(ShareEvent::Pause), Share::Paused);
+        assert_eq!(Share::Live.on(ShareEvent::Resume), Share::Live);
+        // The idle placeholder always flows.
+        assert_eq!(Share::Idle.on(ShareEvent::Pause), Share::Idle);
+        assert_eq!(Share::Idle.on(ShareEvent::Resume), Share::Idle);
+        assert!(Share::Paused.drops());
+        assert!(!Share::Live.drops());
+        assert!(!Share::Idle.drops());
+    }
+
+    /// The illegal state this removes: stopping a paused share left the
+    /// valves dropping the idle placeholder, and going live from there kept
+    /// every viewer dark while the room announced a live share.
+    #[test]
+    fn parking_a_paused_share_clears_the_pause() {
+        let stopped = Share::Paused.on(ShareEvent::Idled);
+        assert_eq!(stopped, Share::Idle);
+        assert!(
+            !stopped.drops(),
+            "the placeholder flows after a paused stop"
+        );
+        assert_eq!(Share::Idle.on(ShareEvent::NewSource), Share::Live);
+        assert_eq!(Share::Live.on(ShareEvent::Idled), Share::Idle);
+        assert_eq!(Share::of(&SourceConfig::Idle), Share::Idle);
+    }
+
+    /// Switching windows while paused must not show the new window, not even
+    /// for the instant before the caller re-applies the pause.
+    #[test]
+    fn a_new_source_keeps_a_pause() {
+        let switched = Share::Paused.on(ShareEvent::NewSource);
+        assert_eq!(switched, Share::Paused);
+        assert!(switched.drops(), "the new source stays dark while paused");
+        assert_eq!(Share::Live.on(ShareEvent::NewSource), Share::Live);
+        assert_eq!(switched.on(ShareEvent::Resume), Share::Live);
+    }
+
+    #[test]
+    fn only_an_attached_branch_reports_a_codec() {
+        assert_eq!(VideoBranch::Pending.codec(), None);
+        assert_eq!(
+            VideoBranch::Unavailable {
+                reason: "the answer accepted no offered video codec".into(),
+                sink_pad: None,
+            }
+            .codec(),
+            None
+        );
+    }
+
+    #[test]
+    fn ice_credentials_are_read_from_the_session_or_the_first_m_line() {
+        if crate::playback::ensure_gstreamer().is_err() {
+            return;
+        }
+        let parse = |sdp: &str| {
+            gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).expect("the description parses")
+        };
+        let media_level = parse(
+            "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:media\r\n\
+             m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:other\r\n",
+        );
+        assert_eq!(ice_ufrag(&media_level), Some("media"));
+        let session_level = parse(
+            "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:session\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:media\r\n",
+        );
+        assert_eq!(ice_ufrag(&session_level), Some("session"));
+        let none = parse("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n");
+        assert_eq!(ice_ufrag(&none), None);
     }
 
     const LIVE: &str = "viewer-live";
@@ -3629,5 +5189,363 @@ mod tests {
             crate::teardown::drain_teardowns(Duration::from_secs(30)),
             "media teardown completed before process exit"
         );
+    }
+
+    const SETTINGS: EncoderSettings = EncoderSettings {
+        bitrate_kbps: 500,
+        adaptive: false,
+    };
+
+    /// The current connection for `peer_id`: its incarnation and `webrtcbin`.
+    fn connection(broadcast: &Broadcast, peer_id: &str) -> (Arc<Incarnation>, gst::Element) {
+        let viewers = broadcast.shared.viewers.lock().expect("viewer lock");
+        let entry = viewers.get(peer_id).expect("the viewer exists");
+        (Arc::clone(&entry.incarnation), entry.webrtc.clone())
+    }
+
+    fn attached_video(broadcast: &Broadcast, peer_id: &str) -> Option<AttachedVideo> {
+        let viewers = broadcast.shared.viewers.lock().expect("viewer lock");
+        match &viewers.get(peer_id)?.video {
+            VideoBranch::Attached(attached) => Some(attached.clone()),
+            VideoBranch::Pending | VideoBranch::Unavailable { .. } => None,
+        }
+    }
+
+    fn video_state(broadcast: &Broadcast, peer_id: &str) -> &'static str {
+        let viewers = broadcast.shared.viewers.lock().expect("viewer lock");
+        viewers
+            .get(peer_id)
+            .expect("the viewer exists")
+            .video
+            .label()
+    }
+
+    fn audio_state(broadcast: &Broadcast) -> &'static str {
+        broadcast
+            .shared
+            .audio
+            .lock()
+            .expect("audio lock")
+            .head
+            .label()
+    }
+
+    fn in_pipeline(broadcast: &Broadcast, element: &gst::Element) -> bool {
+        element
+            .parent()
+            .is_some_and(|parent| &parent == broadcast.pipeline.upcast_ref::<gst::Object>())
+    }
+
+    /// Polls `done` until it holds, failing after ten seconds.
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what} did not happen"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn close_and_drain(broadcast: Broadcast) {
+        broadcast.close();
+        assert!(
+            crate::teardown::drain_teardowns(Duration::from_secs(30)),
+            "media teardown completed before process exit"
+        );
+    }
+
+    /// The rebuild race at the media layer, in the order it bit: the viewer
+    /// is removed, its retired `webrtcbin` asks to renegotiate, the same id
+    /// is re-added, and the retired connection's offer then settles. The
+    /// rebuilt connection used to inherit the outstanding offer and never
+    /// send its own.
+    #[tokio::test]
+    async fn a_retired_connections_late_negotiation_leaves_the_rebuilt_offer_alone() {
+        headless();
+        let Ok((broadcast, _events)) = Broadcast::start(synthetic_config()) else {
+            return;
+        };
+        broadcast
+            .add_viewer(LIVE, SETTINGS)
+            .expect("the viewer builds");
+        let (retired, retired_webrtc) = connection(&broadcast, LIVE);
+        broadcast.remove_viewer(LIVE);
+        negotiate(&retired_webrtc, &broadcast.shared, &retired, false);
+        broadcast
+            .add_viewer(LIVE, SETTINGS)
+            .expect("the viewer rebuilds");
+        answer_settled(&retired_webrtc, &broadcast.shared, &retired);
+        let (rebuilt, rebuilt_webrtc) = connection(&broadcast, LIVE);
+        assert!(!Arc::ptr_eq(&retired, &rebuilt));
+        assert!(!retired.is_live());
+
+        eventually("the rebuilt connection's offer", || {
+            rebuilt_webrtc
+                .property::<Option<gst_webrtc::WebRTCSessionDescription>>(
+                    "pending-local-description",
+                )
+                .is_some()
+        })
+        .await;
+        assert_eq!(
+            *rebuilt.pacing.lock().expect("offer pacing lock"),
+            awaiting(false, false, 0),
+            "the rebuilt offer awaits its own answer"
+        );
+        close_and_drain(broadcast);
+    }
+
+    /// The bug: an attach failing after its elements joined the pipeline
+    /// left them there, unattributed (so any error they posted ended the
+    /// broadcast), still holding the connection's video pad that the next
+    /// answer's attach requests.
+    #[tokio::test]
+    async fn a_failed_video_attach_leaves_nothing_behind_and_a_later_answer_attaches() {
+        headless();
+        let Ok((broadcast, _events)) = Broadcast::start(synthetic_config()) else {
+            return;
+        };
+        broadcast
+            .add_viewer(LIVE, SETTINGS)
+            .expect("the viewer builds");
+        let (incarnation, webrtc) = connection(&broadcast, LIVE);
+        let video_bytes_sent = {
+            let viewers = broadcast.shared.viewers.lock().expect("viewer lock");
+            Arc::clone(
+                &viewers
+                    .get(LIVE)
+                    .expect("the viewer exists")
+                    .video_bytes_sent,
+            )
+        };
+        let children = broadcast.pipeline.children().len();
+
+        // An encode chain that joins the pipeline, takes the connection's
+        // video pad, and then cannot reach it: audio caps refuse RTP.
+        let make = |name| {
+            gst::ElementFactory::make(name)
+                .build()
+                .unwrap_or_else(|_| panic!("{name} is available"))
+        };
+        let convert = make("audioconvert");
+        let unlinkable = vec![convert.clone(), make("capsfilter")];
+        broadcast.attach_video_branch(
+            &incarnation,
+            &webrtc,
+            (VideoCodec::Vp8, unlinkable.clone(), convert),
+            video_bytes_sent,
+        );
+        assert_eq!(video_state(&broadcast, LIVE), "unavailable");
+        assert_eq!(
+            broadcast.pipeline.children().len(),
+            children,
+            "the failed attach left no element in the pipeline"
+        );
+        let kept = webrtc
+            .static_pad("sink_0")
+            .expect("the connection's video pad is kept for the next attach");
+        assert!(!kept.is_linked());
+        assert!(matches!(
+            error_scope(&broadcast.shared, Some(unlinkable[0].upcast_ref())),
+            ErrorScope::Dismantling
+        ));
+
+        broadcast.apply_negotiated_codec(&incarnation, &webrtc, 96, VideoCodec::Vp8);
+        let attached = attached_video(&broadcast, LIVE).expect("the retry attaches");
+        assert_eq!(attached.codec, VideoCodec::Vp8);
+        assert_eq!(attached.sink_pad, kept, "the retry reused the kept pad");
+        match error_scope(&broadcast.shared, Some(attached.encode[0].upcast_ref())) {
+            ErrorScope::Viewer(owner) => assert!(Arc::ptr_eq(&owner, &incarnation)),
+            _ => panic!("an attached encoder's error belongs to its viewer"),
+        }
+        close_and_drain(broadcast);
+    }
+
+    /// The bug: a codec swap that failed after removing the old chain left
+    /// the entry describing an encoder that no longer existed, and its head
+    /// stranded in the pipeline.
+    #[tokio::test]
+    async fn a_failed_codec_swap_detaches_the_branch_and_a_later_answer_reattaches() {
+        headless();
+        let Ok((broadcast, _events)) = Broadcast::start(synthetic_config()) else {
+            return;
+        };
+        broadcast
+            .add_viewer(LIVE, SETTINGS)
+            .expect("the viewer builds");
+        let (incarnation, webrtc) = connection(&broadcast, LIVE);
+        broadcast.apply_negotiated_codec(&incarnation, &webrtc, 96, VideoCodec::Vp8);
+        let attached = attached_video(&broadcast, LIVE).expect("the branch attaches");
+
+        // A replacement the valve cannot feed: audio elements refuse video.
+        let make = |name| {
+            gst::ElementFactory::make(name)
+                .build()
+                .unwrap_or_else(|_| panic!("{name} is available"))
+        };
+        let convert = make("audioconvert");
+        let replacement = vec![convert.clone(), make("capsfilter")];
+        broadcast.swap_encode_chain(
+            &incarnation,
+            attached.clone(),
+            (VideoCodec::Vp9, replacement.clone(), convert),
+        );
+        assert_eq!(video_state(&broadcast, LIVE), "unavailable");
+        assert!(
+            broadcast
+                .shared
+                .viewers
+                .lock()
+                .expect("viewer lock")
+                .get(LIVE)
+                .is_some_and(|entry| entry.rate_target.lock().expect("rate lock").is_none()),
+            "rate control no longer drives a removed encoder"
+        );
+        let stranded: Vec<gst::Element> = [attached.queue.clone(), attached.valve.clone()]
+            .into_iter()
+            .chain(attached.encode.iter().cloned())
+            .chain(replacement)
+            .collect();
+        eventually("the branch detaching", || {
+            stranded
+                .iter()
+                .all(|element| !in_pipeline(&broadcast, element))
+                && !attached.tee_pad.is_linked()
+        })
+        .await;
+        assert!(
+            !attached.sink_pad.is_linked(),
+            "the connection's video pad is kept, unlinked"
+        );
+        assert!(matches!(
+            error_scope(&broadcast.shared, Some(attached.valve.upcast_ref())),
+            ErrorScope::Dismantling
+        ));
+
+        broadcast.apply_negotiated_codec(&incarnation, &webrtc, 96, VideoCodec::Vp8);
+        let reattached = attached_video(&broadcast, LIVE).expect("a later answer attaches afresh");
+        assert_eq!(reattached.sink_pad, attached.sink_pad);
+        close_and_drain(broadcast);
+    }
+
+    /// Pause, idle, and valve commits stay consistent: a branch attached
+    /// while paused starts paused, a viewer added while paused starts paused,
+    /// and stopping the share opens every valve for the placeholder.
+    #[tokio::test]
+    async fn valves_follow_the_share_through_pause_attach_and_idle() {
+        headless();
+        let mut config = synthetic_config();
+        config.audio = AudioCapture::SystemMix;
+        let Ok((broadcast, _events)) = Broadcast::start(config) else {
+            return;
+        };
+        broadcast
+            .add_viewer(LIVE, SETTINGS)
+            .expect("the viewer builds");
+        broadcast.pause();
+        broadcast
+            .add_viewer(DEAD, SETTINGS)
+            .expect("the second viewer builds");
+        let (incarnation, webrtc) = connection(&broadcast, LIVE);
+        broadcast.apply_negotiated_codec(&incarnation, &webrtc, 96, VideoCodec::Vp8);
+        let valves = |peer_id: &str| {
+            let viewers = broadcast.shared.viewers.lock().expect("viewer lock");
+            let entry = viewers.get(peer_id).expect("the viewer exists");
+            let audio = entry
+                .audio_valve
+                .as_ref()
+                .map(|valve| valve.property::<bool>("drop"));
+            let video = match &entry.video {
+                VideoBranch::Attached(attached) => Some(attached.valve.property::<bool>("drop")),
+                VideoBranch::Pending | VideoBranch::Unavailable { .. } => None,
+            };
+            (audio, video)
+        };
+        assert_eq!(
+            valves(LIVE),
+            (Some(true), Some(true)),
+            "attached while paused"
+        );
+        assert_eq!(valves(DEAD), (Some(true), None), "added while paused");
+
+        broadcast.idle().expect("the share stops");
+        assert_eq!(valves(LIVE), (Some(false), Some(false)));
+        assert_eq!(valves(DEAD), (Some(false), None));
+        broadcast.pause();
+        assert_eq!(
+            valves(LIVE),
+            (Some(false), Some(false)),
+            "the placeholder cannot be paused"
+        );
+        close_and_drain(broadcast);
+    }
+
+    #[test]
+    fn outgoing_meter_measures_signed_interleaved_pcm_in_dbfs() {
+        assert_eq!(pcm_dbfs(&[]), -96);
+        assert_eq!(pcm_dbfs(&[0; 8]), -96);
+        let stereo = [16384_i16, -16384].map(i16::to_le_bytes);
+        assert_eq!(pcm_dbfs(stereo.as_flattened()), -6);
+        assert_eq!(pcm_dbfs(&i16::MIN.to_le_bytes()), 0);
+    }
+
+    /// The bug: the plain capture head was not attributed like the mix's
+    /// legs, so a monitor capture failing mid-share ended the broadcast
+    /// despite the audio-downgrade contract.
+    #[tokio::test]
+    async fn an_audio_capture_error_downgrades_audio_instead_of_ending_the_broadcast() {
+        headless();
+        let mut config = synthetic_config();
+        config.audio = AudioCapture::SystemMix;
+        let Ok((broadcast, mut events)) = Broadcast::start(config) else {
+            return;
+        };
+        let source = match &broadcast.shared.audio.lock().expect("audio lock").head {
+            AudioHead::Plain {
+                source,
+                kind: PlainAudio::Tone,
+            } => source.clone(),
+            _ => panic!("the synthetic source plays the development tone"),
+        };
+        gst::element_error!(
+            source,
+            gst::ResourceError::Read,
+            ("simulated: the audio device vanished")
+        );
+        eventually("the audio head degrading", || {
+            audio_state(&broadcast) == "degraded"
+        })
+        .await;
+        assert!(matches!(
+            broadcast.outgoing_audio(),
+            OutgoingAudio::Unavailable(_)
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(event) = events.recv().await {
+                if let BroadcastEvent::Ended { reason } = event {
+                    return reason;
+                }
+            }
+            String::new()
+        })
+        .await;
+        assert!(ended.is_err(), "the broadcast ended: {ended:?}");
+
+        broadcast
+            .replace_source(SourceConfig::Synthetic(SyntheticSource {
+                width: 320,
+                height: 240,
+                frame_rate: 15,
+            }))
+            .expect("the source swaps");
+        assert_eq!(
+            audio_state(&broadcast),
+            "tone",
+            "a source change rebuilds it"
+        );
+        assert!(!in_pipeline(&broadcast, &source));
+        close_and_drain(broadcast);
     }
 }
