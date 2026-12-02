@@ -3,21 +3,38 @@
 //! Windows has no system dialog for choosing what to share — the role the
 //! desktop portal plays on Linux — so "Share my screen" and "Change source"
 //! open this list of displays and windows instead. One click shares that
-//! source; the scrim, the close button, or Escape dismiss it.
+//! source; the scrim, the close button, or Escape dismiss it, which cancels
+//! the pick.
 
 use clarity_client::{CaptureSource, CaptureTarget};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Sense, Stroke, UiBuilder, vec2,
 };
 
-use crate::state::AppState;
+use crate::state::{AppState, Overlay};
 use crate::theme::Palette;
 use crate::ui::{mono_text, section_label, strong, text};
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SourcePicker {
+    sources: Vec<CaptureSource>,
+    audio: String,
+}
+
+impl SourcePicker {
+    pub fn open(scope: crate::presenter::AudioScope) -> Self {
+        Self {
+            sources: clarity_client::capture_sources(),
+            audio: scope.picker_description(),
+        }
+    }
+}
+
 pub fn source_picker_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
-    let Some(sources) = state.source_picker.clone() else {
+    let Overlay::SourcePicker(picker) = &state.overlay else {
         return;
     };
+    let sources = &picker.sources;
     let mut close = false;
     let mut refresh = false;
     let mut chosen: Option<CaptureTarget> = None;
@@ -77,6 +94,7 @@ pub fn source_picker_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppSt
                 });
             });
 
+            ui.label(text(&picker.audio, 12.0, pal.text_bright));
             section_label(ui, pal, "Displays", Some(&displays.len().to_string()));
             for source in &displays {
                 if source_row(ui, pal, source).clicked() {
@@ -116,9 +134,9 @@ pub fn source_picker_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppSt
     if let Some(target) = chosen {
         state.share_target(target);
     } else if close {
-        state.source_picker = None;
+        state.close_overlay();
     } else if refresh {
-        state.open_source_picker();
+        state.refresh_source_picker();
     }
 }
 

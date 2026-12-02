@@ -807,6 +807,7 @@ async fn capacity_rejection_message_limits_and_presenter_resumption() {
         ClientMessage::SessionResume {
             protocol_version: PROTOCOL_VERSION,
             request_id: "resume".into(),
+            needs_offer: None,
             room_id: room.room_id,
             resume_token,
         },
@@ -937,6 +938,131 @@ async fn friends_only_rooms_require_a_valid_allowlist() {
 }
 
 #[tokio::test]
+async fn a_resume_before_the_server_notices_the_drop_keeps_the_same_peer() {
+    let server = spawn_server().await;
+    let room = create_public_room(&server, 1).await;
+    let (mut presenter, _, _) = authenticate_presenter(&server, &room).await;
+
+    let invitation = Url::parse(&room.viewer_url).expect("viewer URL");
+    let mut viewer = connect_websocket(&server).await;
+    send_client(
+        &mut viewer,
+        ClientMessage::AuthViewer {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "long-lived-viewer".into(),
+            room_id: room.room_id.clone(),
+            viewer_secret: invitation.fragment().expect("fragment").into(),
+            display_name: Some("Long-lived".into()),
+        },
+    )
+    .await;
+    let ServerMessage::AuthSucceeded {
+        peer_id,
+        resume_token,
+        ..
+    } = next_server(&mut viewer).await
+    else {
+        panic!("viewer auth should succeed");
+    };
+
+    // Connected longer than the 500 ms grace, the client switches networks
+    // and resumes while the server still holds the old socket open. The
+    // resume must keep its peer (and its seat in this one-viewer room)
+    // rather than expire into a fresh join.
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let mut resumed = connect_websocket(&server).await;
+    send_client(
+        &mut resumed,
+        ClientMessage::SessionResume {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "network-switch".into(),
+            needs_offer: Some(true),
+            room_id: room.room_id.clone(),
+            resume_token,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_server(&mut resumed).await,
+        ServerMessage::AuthSucceeded { peer_id: resumed_id, .. } if resumed_id == peer_id
+    ));
+    wait_for(&mut presenter, |message| matches!(message,
+        ServerMessage::ViewerResumed { peer_id: id, needs_offer: Some(true), .. } if id == &peer_id
+    )).await;
+    drop(viewer);
+}
+
+#[tokio::test]
+async fn a_fresh_presenter_authentication_after_a_drop_brings_viewers_back_to_an_idle_room() {
+    let server = spawn_server().await;
+    let room = create_public_room(&server, 3).await;
+    let (mut presenter, presenter_id, _) = authenticate_presenter(&server, &room).await;
+    let (mut viewer, _) = authenticate_viewer(&server, &room, "Viewer").await;
+    send_client(
+        &mut presenter,
+        ClientMessage::RoomUpdateSharingState {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "go-live".into(),
+            sharing_state: SharingState::Live,
+        },
+    )
+    .await;
+    wait_for(&mut viewer, |message| {
+        matches!(
+            message,
+            ServerMessage::RoomSharingStateUpdated {
+                sharing_state: SharingState::Live,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // The presenter reloads: its socket drops, and the new page, which has
+    // captured nothing, authenticates from scratch inside the grace window.
+    presenter.close(None).await.expect("close presenter socket");
+    wait_for(&mut viewer, |message| {
+        matches!(message, ServerMessage::PresenterDisconnected { .. })
+    })
+    .await;
+    let mut reloaded = connect_websocket(&server).await;
+    send_client(
+        &mut reloaded,
+        ClientMessage::AuthPresenter {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "reloaded-presenter".into(),
+            room_id: room.room_id.clone(),
+            presenter_secret: room.presenter_secret.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_server(&mut reloaded).await,
+        ServerMessage::AuthSucceeded { peer_id, snapshot, .. }
+            if peer_id == presenter_id
+                && snapshot.presenter_connected
+                && snapshot.sharing_state == SharingState::Idle
+    ));
+
+    // Viewers hear the presenter is back (which re-enables their ICE
+    // recovery) and that nothing is being shared any more.
+    wait_for(&mut viewer, |message| {
+        matches!(message, ServerMessage::PresenterResumed { .. })
+    })
+    .await;
+    wait_for(&mut viewer, |message| {
+        matches!(
+            message,
+            ServerMessage::RoomSharingStateUpdated {
+                sharing_state: SharingState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn late_resume_reports_session_expired_and_fresh_authentication_still_works() {
     let server = spawn_server().await;
     let room = create_public_room(&server, 4).await;
@@ -969,6 +1095,7 @@ async fn late_resume_reports_session_expired_and_fresh_authentication_still_work
         ClientMessage::SessionResume {
             protocol_version: PROTOCOL_VERSION,
             request_id: "late-resume".into(),
+            needs_offer: None,
             room_id: room.room_id.clone(),
             resume_token,
         },

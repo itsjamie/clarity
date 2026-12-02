@@ -27,6 +27,18 @@ use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+/// Whether this build of Windows implements WASAPI process-tree capture.
+pub fn supports_process_loopback() -> bool {
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the initialized buffer has the size expected by RtlGetVersion.
+    unsafe { RtlGetVersion(&mut version) >= 0 && version.dwBuildNumber >= 20348 }
+}
+
 /// One process's audio session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSession {

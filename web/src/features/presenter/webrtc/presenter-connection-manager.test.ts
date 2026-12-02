@@ -43,6 +43,20 @@ describe('presenter connection manager reconfiguration', () => {
     manager.stopAll();
   });
 
+  it('replaces only the approved viewer that lost its transport', async () => {
+    const manager = createManager();
+    await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
+    await manager.addApprovedViewer('viewer-1');
+    await manager.addApprovedViewer('viewer-2');
+    const [first, second] = FakePeerConnection.instances;
+    await manager.replaceViewerConnection('unknown');
+    await manager.replaceViewerConnection('viewer-1');
+    expect(FakePeerConnection.instances).toHaveLength(3);
+    expect(first!.connectionState).toBe('closed');
+    expect(second!.connectionState).not.toBe('closed');
+    manager.stopAll();
+  });
+
   it('rolls every sender back when one viewer rejects a source replacement', async () => {
     const manager = createManager();
     const previousTrack = videoTrack('previous');
@@ -303,6 +317,138 @@ describe('presenter connection manager reconfiguration', () => {
   });
 });
 
+describe('presenter connection manager recovery', () => {
+  beforeEach(() => {
+    FakePeerConnection.instances.length = 0;
+    FakePeerConnection.failDataChannel = false;
+    FakeSender.setParametersGate = null;
+    vi.stubGlobal('RTCPeerConnection', FakePeerConnection);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('folds a viewer and a manual restart into the restart already in flight', async () => {
+    const { manager, restartOffers } = await connectedViewer();
+    const connection = activeConnection();
+
+    connection.transitionTo('failed');
+    await vi.waitFor(() => expect(restartOffers()).toBe(1));
+    await manager.restartIce('viewer-1', 'viewer');
+    await manager.restartIce('viewer-1', 'manual');
+
+    expect(restartOffers()).toBe(1);
+    expect(connection.restartIce).toHaveBeenCalledTimes(1);
+    expect(manager.statuses[0]?.recovery).toEqual({ kind: 'restarting', attempt: 1 });
+    expect(manager.statuses[0]?.iceRestartCount).toBe(1);
+    manager.stopAll();
+  });
+
+  it('applies only the answer to the outstanding offer', async () => {
+    const { manager } = await connectedViewer();
+    const connection = activeConnection();
+
+    await manager.applyAnswer('viewer-1', 'answer-to-initial-offer');
+    expect(connection.setRemoteDescription).toHaveBeenCalledTimes(1);
+
+    // A second answer arrives with no offer outstanding: it is not applied.
+    await manager.applyAnswer('viewer-1', 'stale-answer');
+    expect(connection.setRemoteDescription).toHaveBeenCalledTimes(1);
+    manager.stopAll();
+  });
+
+  it('ends a restart on a connected link once its answer is applied', async () => {
+    const { manager, restartOffers } = await connectedViewer();
+    const connection = activeConnection();
+    await manager.applyAnswer('viewer-1', 'initial-answer');
+    connection.transitionTo('connected');
+
+    await manager.restartIce('viewer-1', 'manual');
+    expect(restartOffers()).toBe(1);
+    await manager.applyAnswer('viewer-1', 'restart-answer');
+
+    expect(manager.statuses[0]?.recovery).toEqual({ kind: 'healthy' });
+    await manager.restartIce('viewer-1', 'manual');
+    expect(restartOffers()).toBe(2);
+    manager.stopAll();
+  });
+
+  it('resumes a restart that signaling was down for once it reconnects', async () => {
+    const { manager, restartOffers, setSignalingUp } = await connectedViewer();
+    const connection = activeConnection();
+
+    setSignalingUp(false);
+    connection.transitionTo('failed');
+    await vi.waitFor(() => expect(manager.statuses[0]?.recovery.kind).toBe('stalled'));
+    expect(restartOffers()).toBe(0);
+
+    setSignalingUp(true);
+    await manager.resumeRecovery();
+
+    expect(restartOffers()).toBe(1);
+    expect(manager.statuses[0]?.recovery).toEqual({ kind: 'restarting', attempt: 2 });
+    manager.stopAll();
+  });
+
+  it('rebuilds a connection still failed after the grace window, keeping its viewer name', async () => {
+    vi.useFakeTimers();
+    const onChat = vi.fn();
+    const { manager } = await connectedViewer(onChat);
+    const failed = activeConnection();
+
+    failed.transitionTo('failed');
+    await vi.advanceTimersByTimeAsync(8_000);
+
+    expect(FakePeerConnection.instances).toHaveLength(2);
+    expect(failed.connectionState).toBe('closed');
+    expect(manager.statuses).toHaveLength(1);
+    expect(manager.statuses[0]?.recovery).toEqual({ kind: 'rebuilding' });
+
+    const rebuilt = FakePeerConnection.instances[1]!;
+    rebuilt.chatChannel.receive(JSON.stringify({ sender: 'Presenter', text: 'back' }));
+    expect(onChat).toHaveBeenLastCalledWith('viewer-1', { sender: 'June', text: 'back' });
+
+    rebuilt.transitionTo('connected');
+    await vi.waitFor(() => expect(manager.statuses[0]?.recovery).toEqual({ kind: 'healthy' }));
+    manager.stopAll();
+  });
+});
+
+async function connectedViewer(
+  onChat: (peerId: string, message: { sender: string; text: string }) => void = vi.fn(),
+) {
+  let signalingUp = true;
+  const sendSignal = vi.fn<(message: ClientMessage) => void>((message) => {
+    if (!signalingUp) throw new Error('Signaling is not connected.');
+    void message;
+  });
+  const manager = new PresenterConnectionManager({
+    sendSignal,
+    onStatus: vi.fn(),
+    onChat,
+    diagnostics: new DiagnosticsCollector(),
+  });
+  await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
+  manager.setViewerDisplayName('viewer-1', 'June');
+  await manager.addApprovedViewer('viewer-1');
+  return {
+    manager,
+    /** ICE-restart offers that reached signaling. */
+    restartOffers: () =>
+      sendSignal.mock.calls.filter(
+        ([message], index) =>
+          message.type === 'signal:offer' &&
+          message.iceRestart &&
+          sendSignal.mock.results[index]?.type === 'return',
+      ).length,
+    setSignalingUp: (up: boolean) => {
+      signalingUp = up;
+    },
+  };
+}
+
 function createManager(
   onChat: (peerId: string, message: { sender: string; text: string }) => void = vi.fn(),
 ): PresenterConnectionManager {
@@ -429,12 +575,30 @@ class FakePeerConnection {
     (sender as unknown as FakeSender).track = null;
   }
 
+  readonly restartIce = vi.fn();
+  readonly setRemoteDescription = vi.fn((description: RTCSessionDescriptionInit) => {
+    this.remoteDescription = description as RTCSessionDescription;
+    this.signalingState = 'stable';
+    return Promise.resolve();
+  });
+
   public createOffer(): Promise<RTCSessionDescriptionInit> {
     return Promise.resolve({ type: 'offer', sdp: 'v=0' });
   }
 
   public setLocalDescription(): Promise<void> {
+    this.signalingState = 'have-local-offer';
     return Promise.resolve();
+  }
+
+  public addIceCandidate(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  /** Moves the connection to a new state the way the browser reports it. */
+  public transitionTo(state: RTCPeerConnectionState): void {
+    this.connectionState = state;
+    this.onconnectionstatechange?.();
   }
 
   public getStats(): Promise<RTCStatsReport> {

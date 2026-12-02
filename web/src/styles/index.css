@@ -795,6 +795,7 @@ code,
 .centered-state { width: min(580px, calc(100% - 40px)); min-height: calc(100vh - 64px); margin: 0 auto; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; }
 .centered-state h1 { max-width: 16ch; font-size: 2.7rem; }
 .centered-state > p:not(.eyebrow) { max-width: 52ch; margin: 16px 0 26px; color: var(--text-muted); line-height: 1.65; }
+.centered-state__actions { display: flex; flex-wrap: wrap; gap: 10px; }
 
 .sr-only { width: 1px; height: 1px; position: absolute; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 

@@ -1,10 +1,19 @@
-//! The application's view state — which screen is shown, plus the palette and
-//! theatre overlays and the live session views.
+//! The application's view state: the [`Mode`] (first run or the main
+//! screens), the one [`Overlay`] above them, the one live [`Session`], and
+//! the presence connection's view.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use clarity_protocol::{CHAT_MAX_TEXT_CHARACTERS, FriendPresence, HostedRoom, SharingState};
+use clarity_client::presence::PresenceState;
+use clarity_client::presenter::PresenterCommand as PresenterSessionCommand;
+use clarity_client::viewer::ViewerCommand as ViewerSessionCommand;
+use clarity_protocol::{CHAT_MAX_TEXT_CHARACTERS, FriendPresence, HostedRoom};
+
+use crate::host::{HostEffect, HostEvent, PresenterView};
+use crate::presenter::PresenterLink;
+use crate::viewer::ViewerLink;
+use crate::watch::ViewerView;
 
 const MAX_CHAT_ENTRIES: usize = 200;
 
@@ -34,7 +43,7 @@ pub struct PresenceView {
     pub requests: Vec<String>,
     /// This identity's own code, echoed by the server after the handshake.
     pub self_code: Option<String>,
-    pub connected: bool,
+    pub link: PresenceLinkState,
 }
 
 impl PresenceView {
@@ -43,6 +52,71 @@ impl PresenceView {
         self.friends
             .iter()
             .filter_map(|(code, friend)| friend.hosting.as_ref().map(|room| (code, room)))
+    }
+}
+
+/// The presence connection, as the UI describes it.
+///
+/// ```text
+/// Off           --identity exists-->      Running(Connecting) | InvalidServer
+/// Running(_)    --client reports s-->     Running(s)
+/// any           --server address changed--> restarted as from Off
+/// ```
+///
+/// `InvalidServer` is not retried until the address changes; `Running(Failed)`
+/// is the client's own terminal state (the server refused this identity or
+/// protocol), also left until the address changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresenceLinkState {
+    /// Not started: no identity yet, or a screenshot run (no network).
+    #[default]
+    Off,
+    /// The configured server address can't be used for presence.
+    InvalidServer,
+    /// Started; the connection's own state.
+    Running(PresenceState),
+}
+
+/// How a status banner reads: fine, in progress, or needing attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Pending,
+    Bad,
+}
+
+impl PresenceLinkState {
+    pub fn connected(self) -> bool {
+        self == PresenceLinkState::Running(PresenceState::Connected)
+    }
+
+    /// The Settings banner: one sentence per state, never claiming more
+    /// than is known.
+    pub fn banner(self) -> (Tone, &'static str) {
+        match self {
+            PresenceLinkState::Running(PresenceState::Connected) => {
+                (Tone::Good, "Connected to your server.")
+            }
+            PresenceLinkState::Running(PresenceState::Connecting) => {
+                (Tone::Pending, "Connecting to your server…")
+            }
+            PresenceLinkState::Running(PresenceState::Reconnecting) => (
+                Tone::Pending,
+                "Lost the connection to your server. Reconnecting…",
+            ),
+            PresenceLinkState::Running(PresenceState::Failed) => (
+                Tone::Bad,
+                "Your server refused the connection. Check the address, or update Clarity.",
+            ),
+            PresenceLinkState::Running(PresenceState::Closed) => {
+                (Tone::Pending, "Disconnected from your server.")
+            }
+            PresenceLinkState::InvalidServer => (
+                Tone::Bad,
+                "That server address isn't valid. Use an http:// or https:// address.",
+            ),
+            PresenceLinkState::Off => (Tone::Pending, "Not connected yet."),
+        }
     }
 }
 
@@ -132,149 +206,280 @@ impl RoomCountdown {
     }
 }
 
-/// State of the local presenter session, when this app hosts the room.
-/// Written from the presenter connection (`crate::presenter`), read by the Room
-/// screen.
-#[derive(Default)]
-pub struct PresenterView {
-    /// A session exists (opening, idle, or sharing).
-    pub active: bool,
-    /// The room was created on the server.
-    pub open: bool,
-    /// Whether the room is idle, live, or paused. The room outlives sharing:
-    /// stopping a share returns to `Idle` without closing anything.
-    pub sharing: SharingState,
-    /// A short human status line, e.g. "Creating room…" or an error.
-    pub status: String,
-    /// The session ended (cleanly or with an error); `status` carries the
-    /// reason. With `open` false the start itself failed.
-    pub ended: bool,
-    /// The signaling connection dropped and is being re-established.
-    pub reconnecting: bool,
-    pub room_id: Option<String>,
-    pub viewer_url: Option<String>,
-    /// The room's presenter secret, proving hosting announcements to the
-    /// presence channel. Never rendered.
-    pub presenter_secret: Option<secrecy::SecretString>,
-    pub countdown: Option<RoomCountdown>,
-    /// A local preview of the captured screen: the newest frame, uploaded as a
-    /// texture by `crate::presenter`, and its pixel size.
-    pub texture: Option<egui::TextureHandle>,
-    pub frame_size: Option<(u32, u32)>,
-    pub viewers: HashMap<String, ViewerCard>,
-    /// Viewers waiting for approval, oldest first.
-    pub requests: Vec<JoinRequest>,
-    pub messages: Vec<ChatMessage>,
-    /// Total outgoing bitrate over the last minute, for the sparkline.
-    pub bitrate_history: BitrateHistory,
-    /// The configured encoder ceiling in kbps; a viewer whose `target_kbps`
-    /// sits below it has been downshifted by the rate controller.
-    pub target_ceiling_kbps: u32,
+/// The one live session, if any: hosting a room or watching one.
+///
+/// ```text
+/// None                --open-->            Hosting
+/// None                --join-->            Watching
+/// Watching            --open-->            Hosting       the viewer leaves first
+/// Watching            --join other room--> Watching      the viewer leaves first
+/// Watching            --join same room-->  unchanged     the Room is shown
+/// Hosting (ended)     --open | join-->     Hosting | Watching   the ended room is dismissed
+/// Hosting (running)   --open | join-->     refused       `Overlay::Busy` says why
+/// Hosting | Watching  --leave | dismiss--> None
+/// ```
+///
+/// Dropping a link is how its session leaves: a presenter detaches (the room
+/// stays open and resumable on the server) and a viewer leaves the room.
+/// Holding each link with its view in one variant means neither outlives the
+/// other and two sessions can never run at once. [`decide`] is the policy.
+pub enum Session {
+    None,
+    Hosting {
+        link: PresenterLink,
+        view: PresenterView,
+    },
+    Watching {
+        link: ViewerLink,
+        view: ViewerView,
+    },
 }
 
-impl PresenterView {
-    pub fn connected_viewers(&self) -> usize {
-        self.viewers.values().filter(|v| v.connected).count()
-    }
-
-    pub fn is_live(&self) -> bool {
-        self.sharing == SharingState::Live
-    }
+/// The running session, summarized for [`decide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role<'a> {
+    None,
+    /// `running` until the hosted room ends.
+    Hosting {
+        running: bool,
+    },
+    Watching {
+        url: &'a str,
+        ended: bool,
+    },
 }
 
-/// State of a viewing session, when this app is watching a friend's room. The
-/// decoded video lands in `texture`; the rest drives the header and diagnostics.
-#[derive(Default)]
-pub struct ViewerView {
-    pub active: bool,
-    /// The stream connected at least once (phase reached Live).
-    pub live: bool,
-    pub status: String,
-    /// The room's sharing state, as the server reports it. `None` until the
-    /// first snapshot arrives.
-    pub sharing: Option<SharingState>,
-    /// The peer connection dropped and recovery (automatic ICE restart) is
-    /// under way.
-    pub reconnecting: bool,
-    pub presenter_connected: bool,
-    pub room_code: Option<String>,
-    pub countdown: Option<RoomCountdown>,
-    /// The most recent decoded frame, uploaded as a texture by `crate::viewer`.
-    pub texture: Option<egui::TextureHandle>,
-    pub frame_size: Option<(u32, u32)>,
-    /// Video renders on a native Wayland subsurface below the window instead
-    /// of `texture`; the stage stays unpainted so it shows through.
-    pub native_video: bool,
-    /// Where the stage's video box was laid out last frame, in window points.
-    /// The native path cuts its transparent hole and places the subsurface here.
-    pub stage_rect: Option<egui::Rect>,
-    pub bitrate_kbps: Option<u32>,
-    pub round_trip_ms: Option<f64>,
-    pub packets_lost: Option<i64>,
-    /// Cumulative packets received, the denominator half for loss %.
-    pub packets_received: Option<u64>,
-    pub fps: Option<f64>,
-    pub codec: Option<String>,
-    pub messages: Vec<ChatMessage>,
-    /// Incoming bitrate over the last minute, for the sparkline.
-    pub bitrate_history: BitrateHistory,
+/// A request to start a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start<'a> {
+    Open,
+    Join(&'a str),
 }
 
-impl ViewerView {
-    /// The presenter's picture should be on screen: the stream has connected
-    /// and the room says something is being shared.
-    pub fn showing_video(&self) -> bool {
-        self.live && self.sharing.unwrap_or(SharingState::Live) == SharingState::Live
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Start it, replacing whatever session is there.
+    Proceed,
+    /// Already watching this room: just show it.
+    Show,
+    /// A hosted room is still running; starting would abandon it.
+    Refuse,
+}
+
+/// Whether `start` may replace the session `role` describes. A hosted room
+/// that is still running is never replaced: joining or opening another would
+/// silently strand its viewers, so the user is told to close it first.
+pub fn decide(role: Role, start: Start) -> Decision {
+    match (role, start) {
+        (Role::Hosting { running: true }, _) => Decision::Refuse,
+        (Role::Watching { url, ended: false }, Start::Join(target)) if same_room(url, target) => {
+            Decision::Show
+        }
+        _ => Decision::Proceed,
     }
 }
 
-/// A request from the UI to the viewing session, consumed by the app loop.
-pub enum ViewerCommand {
+/// Two viewer URLs name the same room.
+fn same_room(a: &str, b: &str) -> bool {
+    let room = |url: &str| {
+        clarity_client::invite::parse_invitation(url.trim())
+            .ok()
+            .map(|invitation| invitation.room_id)
+    };
+    match (room(a), room(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+impl Session {
+    pub fn role(&self) -> Role<'_> {
+        match self {
+            Session::None => Role::None,
+            Session::Hosting { view, .. } => Role::Hosting {
+                running: view.running(),
+            },
+            Session::Watching { view, .. } => Role::Watching {
+                url: &view.url,
+                ended: view.ended(),
+            },
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Session::None)
+    }
+
+    pub fn hosting(&self) -> Option<&PresenterView> {
+        match self {
+            Session::Hosting { view, .. } => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn watching(&self) -> Option<&ViewerView> {
+        match self {
+            Session::Watching { view, .. } => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn watching_mut(&mut self) -> Option<&mut ViewerView> {
+        match self {
+            Session::Watching { view, .. } => Some(view),
+            _ => None,
+        }
+    }
+
+    /// The session's chat log, for whichever room is shown.
+    pub fn messages(&self) -> &[ChatMessage] {
+        match self {
+            Session::None => &[],
+            Session::Hosting { view, .. } => &view.messages,
+            Session::Watching { view, .. } => &view.messages,
+        }
+    }
+
+    /// Chat typed now reaches the room.
+    pub fn can_chat(&self) -> bool {
+        match self {
+            Session::None => false,
+            Session::Hosting { view, .. } => view.can_chat(),
+            Session::Watching { view, .. } => view.can_chat(),
+        }
+    }
+}
+
+/// A session the app loop must start: it owns the runtime, window and
+/// context the links need.
+pub enum SessionStart {
+    /// Create a room from the create modal's choices and host it, idle.
+    Open,
     /// Join the room at this viewer URL.
     Join(String),
-    Leave,
-    /// Playback volume, `0.0` (muted) to `1.0`.
-    SetVolume(f64),
-    /// Rename this viewer for the room and for chat.
-    SetName(String),
-    /// Ask the presenter for an ICE restart now.
-    RestartIce,
 }
 
-/// A request from the UI to the presenter session, consumed by the app loop
-/// (which owns the runtime and the portal picker).
-pub enum PresenterCommand {
-    /// Create a room and open it idle (the create modal's "Open room").
-    OpenRoom,
-    /// Run the picker and start sharing into the open room.
-    StartShare,
-    /// Run the picker again and swap the capture mid-stream.
-    ChangeSource,
-    PauseShare,
-    ResumeShare,
-    /// Back to idle: capture ends, room and chat stay up.
-    StopShare,
-    /// End the room for everyone.
-    CloseRoom,
-    /// Detach from the room without closing it (it stays resumable), or
-    /// dismiss an ended session.
-    Leave,
-    Approve(String),
-    Deny(String),
-    /// Share the display or window chosen in the app's own source picker
-    /// (Windows has no system picker), for a first share or a source change.
-    #[cfg(windows)]
-    ShareTarget(clarity_client::CaptureTarget),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
     Home,
     Room,
     Friends,
     Settings,
-    Onboarding,
+}
+
+/// Where the app is: the first-run welcome, until an identity exists, then
+/// the main screens.
+///
+/// ```text
+/// FirstRun --identity created--> Main { Home }
+/// FirstRun --creation failed-->  FirstRun { error }
+/// Main     --go-->               Main { screen }
+/// ```
+///
+/// Nothing else is reachable during the first run: navigation, overlays and
+/// shortcuts all require `Main`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mode {
+    FirstRun { error: Option<String> },
+    Main { screen: Screen },
+}
+
+/// What the attempt refused by [`Overlay::Busy`] was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt {
+    Create,
+    Join,
+}
+
+/// The one layer above the screen, if any. Opening one replaces the last, so
+/// overlays never stack.
+///
+/// ```text
+/// None | Palette  --⌘K-->                  Palette
+/// None | Palette  --⌘N / create-->         Create, or Busy(Create) while hosting
+/// None | Palette  --join by link-->        Join, or Busy(Join) while hosting
+/// any             --join a hosted room while hosting--> Busy(Join)
+/// None            --share (Windows)-->     SourcePicker
+/// SourcePicker    --dismissed-->           None, and the pick is cancelled
+/// SourcePicker    --pick ends elsewhere--> None                (Stop, Close, the room ending)
+/// any             --Esc | scrim | ×-->     None
+/// ```
+///
+/// While a modal (anything but `Palette`) is open the global shortcuts are
+/// inert; the palette is a launcher they may replace. Esc closes the overlay
+/// before it touches anything beneath.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    None,
+    Palette {
+        query: String,
+    },
+    /// The create-room modal and its last validation error.
+    Create {
+        error: Option<String>,
+    },
+    /// The join-by-link modal: the typed link and its last parse error.
+    Join {
+        draft: String,
+        error: Option<String>,
+    },
+    /// Starting a session was refused because a hosted room is running.
+    Busy(Attempt),
+    /// The app's own source picker, listing what can be shared (Windows,
+    /// where "Share my screen" has no system dialog to open). Open only while
+    /// the hosted room's share is picking. Opening or refreshing snapshots the
+    /// targets and the audio description for that room's fixed audio policy.
+    #[cfg(windows)]
+    SourcePicker(crate::source_picker::SourcePicker),
+}
+
+impl Overlay {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Overlay::None)
+    }
+
+    /// Global shortcuts act only with nothing modal open.
+    pub fn allows_shortcuts(&self) -> bool {
+        matches!(self, Overlay::None | Overlay::Palette { .. })
+    }
+
+    /// Closes the source picker once no pick is in progress, so a pick can
+    /// never start sharing behind whatever replaced it.
+    pub fn reconcile(&mut self, picking: bool) {
+        #[cfg(windows)]
+        if matches!(self, Overlay::SourcePicker(_)) && !picking {
+            *self = Overlay::None;
+        }
+        #[cfg(not(windows))]
+        let _ = picking;
+    }
+}
+
+/// Global shortcuts (⌘K, ⌘N, ⌘⇧A, ⌘,) act in the main screens with no modal
+/// open.
+pub fn shortcuts_allowed(mode: &Mode, overlay: &Overlay) -> bool {
+    matches!(mode, Mode::Main { .. }) && overlay.allows_shortcuts()
+}
+
+/// What one press of Esc closes: the topmost layer only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeTarget {
+    Overlay,
+    NameEditor,
+    Theatre,
+    Nothing,
+}
+
+pub fn escape_target(overlay: &Overlay, name_edit_open: bool, theatre: bool) -> EscapeTarget {
+    if !overlay.is_none() {
+        EscapeTarget::Overlay
+    } else if name_edit_open {
+        EscapeTarget::NameEditor
+    } else if theatre {
+        EscapeTarget::Theatre
+    } else {
+        EscapeTarget::Nothing
+    }
 }
 
 /// The room's right-panel tab, matching the design's Chat / Diagnostics tabs.
@@ -351,19 +556,8 @@ impl RoomExpiry {
 }
 
 pub struct AppState {
-    pub screen: Screen,
-    pub palette_open: bool,
-    /// The create-room modal, launched from the sidebar, ⌘N, or the palette.
-    pub create_open: bool,
-    /// The join-by-link modal, launched from the sidebar.
-    pub join_open: bool,
-    /// The source picker's list while it is open (Windows, where "Share my
-    /// screen" has no system dialog to open).
-    #[cfg(windows)]
-    pub source_picker: Option<Vec<clarity_client::CaptureSource>>,
-    /// The room link typed into the join modal, and the last parse error.
-    pub join_draft: String,
-    pub join_error: Option<String>,
+    pub mode: Mode,
+    pub overlay: Overlay,
     /// The room's right-panel tab and the stage's fit mode.
     pub room_tab: RoomTab,
     pub stage_fit: StageFit,
@@ -375,14 +569,14 @@ pub struct AppState {
     /// Where the floating chat was last dragged; `None` uses the default spot.
     pub theatre_chat_pos: Option<egui::Pos2>,
     /// Create-room modal form: capture profile (Motion vs Text), who can join,
-    /// and how long the room lives, plus the last create validation error.
+    /// and how long the room lives. Kept across openings.
     pub new_room_motion: bool,
+    #[cfg(windows)]
+    pub share_all_audio: bool,
     pub new_room_access: RoomAccess,
     pub new_room_expiry: RoomExpiry,
-    pub create_error: Option<String>,
-    /// Draft text for the room chat and palette inputs.
+    /// Draft text for the room chat input.
     pub chat_draft: String,
-    pub palette_query: String,
     /// The viewer control bar's volume state. The effective volume
     /// (`muted` → 0) is sent to the session on change.
     pub viewer_volume: f32,
@@ -391,7 +585,7 @@ pub struct AppState {
     pub name_edit_open: bool,
     pub name_edit_draft: String,
     /// Where the last diagnostics export landed (or why it failed), shown
-    /// under the export button.
+    /// under the export button. Cleared when the session changes.
     pub report_note: Option<String>,
 
     /// Device-local identity, contacts, and settings.
@@ -401,6 +595,8 @@ pub struct AppState {
     pub name_draft: String,
     pub device_draft: String,
     /// The Clarity server URL, bound to the first-run and Settings inputs.
+    /// Settings commits it when the field loses focus or the screen changes,
+    /// so the presence link restarts once per edit rather than per keystroke.
     pub server_draft: String,
     /// The Friends "add by code" inputs.
     pub friend_code_draft: String,
@@ -410,27 +606,22 @@ pub struct AppState {
 
     /// Live friend presence, written each frame from the presence connection.
     pub presence_view: PresenceView,
-    /// Local presenter session state, when this app hosts a room.
-    pub presenter_view: PresenterView,
-    /// Pending room/sharing requests from buttons, consumed in order by the
-    /// app loop (which owns the runtime the presenter session needs).
-    pub presenter_commands: Vec<PresenterCommand>,
-    /// Live viewing session state, when this app is watching a friend.
-    pub viewer_view: ViewerView,
-    /// Pending join/leave/volume requests from the viewer UI.
-    pub viewer_commands: Vec<ViewerCommand>,
-    /// Chat typed this frame, delivered to whichever session is active.
-    pub chat_out: Vec<String>,
+    /// The one live session.
+    pub session: Session,
+    /// A session start requested by the UI, performed by the app loop.
+    pub pending_start: Option<SessionStart>,
 }
 
 impl AppState {
     /// Builds the initial state from persisted data. First run — no identity —
     /// opens on onboarding; otherwise home.
     pub fn new(store: clarity_identity::Store) -> Self {
-        let screen = if store.identity.is_some() {
-            Screen::Home
+        let mode = if store.identity.is_some() {
+            Mode::Main {
+                screen: Screen::Home,
+            }
         } else {
-            Screen::Onboarding
+            Mode::FirstRun { error: None }
         };
         let (name_draft, device_draft) = match &store.identity {
             Some(identity) => (
@@ -441,25 +632,19 @@ impl AppState {
         };
         let server_draft = store.settings.signaling_server.clone();
         Self {
-            screen,
-            palette_open: false,
-            create_open: false,
-            join_open: false,
-            #[cfg(windows)]
-            source_picker: None,
-            join_draft: String::new(),
-            join_error: None,
+            mode,
+            overlay: Overlay::None,
             room_tab: RoomTab::Chat,
             stage_fit: StageFit::Fit,
             theatre: false,
             theatre_chat_open: true,
             theatre_chat_pos: None,
             new_room_motion: false,
+            #[cfg(windows)]
+            share_all_audio: false,
             new_room_access: RoomAccess::FriendsOnly,
             new_room_expiry: RoomExpiry::TwoHours,
-            create_error: None,
             chat_draft: String::new(),
-            palette_query: String::new(),
             viewer_volume: 1.0,
             viewer_muted: false,
             name_edit_open: false,
@@ -473,11 +658,8 @@ impl AppState {
             friend_name_draft: String::new(),
             friend_error: None,
             presence_view: PresenceView::default(),
-            presenter_view: PresenterView::default(),
-            presenter_commands: Vec::new(),
-            viewer_view: ViewerView::default(),
-            viewer_commands: Vec::new(),
-            chat_out: Vec::new(),
+            session: Session::None,
+            pending_start: None,
         }
     }
 
@@ -490,14 +672,15 @@ impl AppState {
             .unwrap_or_else(|| "You".to_owned())
     }
 
-    /// Sends a chat message to the active room and echoes it locally. No-op
-    /// when there is no live session.
+    /// Sends a chat message to the session's room and echoes it locally.
+    /// No-op unless the room can receive it, so nothing shows as sent that
+    /// goes nowhere.
     pub fn send_chat(&mut self, text: String) {
         let text = text.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() || text.chars().count() > CHAT_MAX_TEXT_CHARACTERS {
             return;
         }
-        if text.chars().count() > CHAT_MAX_TEXT_CHARACTERS {
+        if !self.session.can_chat() {
             return;
         }
         let message = ChatMessage {
@@ -505,91 +688,166 @@ impl AppState {
             text: text.clone(),
             own: true,
         };
-        if self.presenter_view.active {
-            push_chat_message(&mut self.presenter_view.messages, message);
-        } else if self.viewer_view.active {
-            push_chat_message(&mut self.viewer_view.messages, message);
-        } else {
+        match &mut self.session {
+            Session::Hosting { link, view } => {
+                push_chat_message(&mut view.messages, message);
+                link.chat(text);
+            }
+            Session::Watching { link, view } => {
+                push_chat_message(&mut view.messages, message);
+                link.chat(text);
+            }
+            Session::None => {}
+        }
+    }
+
+    /// Replaces the session, dropping (and so leaving) the old one.
+    pub fn set_session(&mut self, session: Session) {
+        self.session = session;
+        self.report_note = None;
+    }
+
+    /// Leaves the session — detaching from a hosted room (it stays open on
+    /// the server) or leaving a watched one — or dismisses an ended one.
+    pub fn leave_session(&mut self) {
+        self.set_session(Session::None);
+        self.go(Screen::Home);
+    }
+
+    /// Joins the room at `viewer_url` and shows it, unless a hosted room is
+    /// running (then [`Overlay::Busy`] explains).
+    pub fn join_room(&mut self, viewer_url: String) {
+        match decide(self.session.role(), Start::Join(&viewer_url)) {
+            Decision::Refuse => self.set_overlay(Overlay::Busy(Attempt::Join)),
+            Decision::Show => self.go(Screen::Room),
+            Decision::Proceed => {
+                self.pending_start = Some(SessionStart::Join(viewer_url));
+                self.go(Screen::Room);
+            }
+        }
+    }
+
+    /// Opens an idle room and shows it. The app loop creates the session;
+    /// sharing starts later with [`start_share`](Self::start_share).
+    pub fn open_room(&mut self) {
+        if decide(self.session.role(), Start::Open) == Decision::Refuse {
+            self.set_overlay(Overlay::Busy(Attempt::Create));
             return;
         }
-        self.chat_out.push(text);
-    }
-
-    /// Requests joining the room at `viewer_url` and shows the room.
-    pub fn join_room(&mut self, viewer_url: String) {
-        self.viewer_commands.push(ViewerCommand::Join(viewer_url));
+        self.pending_start = Some(SessionStart::Open);
         self.go(Screen::Room);
     }
 
-    /// Requests leaving the current viewing session.
-    pub fn leave_room(&mut self) {
-        self.viewer_commands.push(ViewerCommand::Leave);
+    /// Applies a share control to the hosted room and performs its effect.
+    /// A no-op unless hosting; the machine ignores controls its phase does
+    /// not offer.
+    fn host(&mut self, event: HostEvent) {
+        let Session::Hosting { link, view } = &mut self.session else {
+            return;
+        };
+        let command = match view.on(event) {
+            HostEffect::Pick(ticket) => {
+                let source = crate::presenter::share_source();
+                // Windows has no system picker: the app lists displays and
+                // windows itself, and the choice returns via `share_target`.
+                #[cfg(windows)]
+                if matches!(source, crate::presenter::Source::Screen) {
+                    self.overlay = Overlay::SourcePicker(crate::source_picker::SourcePicker::open(
+                        link.audio_scope,
+                    ));
+                    return;
+                }
+                link.share(source, ticket);
+                return;
+            }
+            HostEffect::StopShare => PresenterSessionCommand::StopShare,
+            HostEffect::PauseShare => PresenterSessionCommand::PauseShare,
+            HostEffect::ResumeShare => PresenterSessionCommand::ResumeShare,
+            HostEffect::CloseRoom => PresenterSessionCommand::CloseRoom,
+            // Picker results arrive through the link, which handles these.
+            HostEffect::None | HostEffect::StartShare | HostEffect::Discard => return,
+        };
+        link.command(command);
     }
 
-    /// Requests opening an idle room and shows it. The app loop creates the
-    /// session; sharing starts later with [`start_share`](Self::start_share).
-    pub fn open_room(&mut self) {
-        self.presenter_commands.push(PresenterCommand::OpenRoom);
-        self.go(Screen::Room);
-    }
-
+    /// "Share my screen": opens the picker; the choice starts sharing.
     pub fn start_share(&mut self) {
-        self.presenter_commands.push(PresenterCommand::StartShare);
+        self.host(HostEvent::Share);
     }
 
+    /// "Change source": opens the picker again; the choice swaps the capture.
     pub fn change_source(&mut self) {
-        self.presenter_commands.push(PresenterCommand::ChangeSource);
-    }
-
-    /// Opens (or refreshes) the source picker with the displays and windows
-    /// that can be shared right now.
-    #[cfg(windows)]
-    pub fn open_source_picker(&mut self) {
-        self.palette_open = false;
-        self.source_picker = Some(clarity_client::capture_sources());
-    }
-
-    /// Closes the picker and shares its choice.
-    #[cfg(windows)]
-    pub fn share_target(&mut self, target: clarity_client::CaptureTarget) {
-        self.source_picker = None;
-        self.presenter_commands
-            .push(PresenterCommand::ShareTarget(target));
+        self.host(HostEvent::Share);
     }
 
     pub fn pause_share(&mut self) {
-        self.presenter_commands.push(PresenterCommand::PauseShare);
+        self.host(HostEvent::Pause);
     }
 
     pub fn resume_share(&mut self) {
-        self.presenter_commands.push(PresenterCommand::ResumeShare);
+        self.host(HostEvent::Resume);
     }
 
-    /// Requests the current share to stop, keeping the room open.
+    /// Stops the share (or abandons a pick), keeping the room open.
     pub fn stop_share(&mut self) {
-        self.presenter_commands.push(PresenterCommand::StopShare);
+        self.host(HostEvent::Stop);
     }
 
-    /// Requests ending the room for everyone.
+    /// Ends the room for everyone.
     pub fn close_room(&mut self) {
-        self.presenter_commands.push(PresenterCommand::CloseRoom);
+        self.host(HostEvent::Close);
     }
 
-    /// Detaches from the hosted room, leaving it open on the server.
-    pub fn leave_presenter(&mut self) {
-        self.presenter_commands.push(PresenterCommand::Leave);
+    /// Re-lists the source picker's displays and windows.
+    #[cfg(windows)]
+    pub fn refresh_source_picker(&mut self) {
+        if let (Overlay::SourcePicker(picker), Session::Hosting { link, .. }) =
+            (&mut self.overlay, &self.session)
+        {
+            *picker = crate::source_picker::SourcePicker::open(link.audio_scope);
+        }
+    }
+
+    /// Closes the picker and shares its choice, if the pick is still current.
+    #[cfg(windows)]
+    pub fn share_target(&mut self, target: clarity_client::CaptureTarget) {
+        self.overlay = Overlay::None;
+        if let Session::Hosting { link, view } = &self.session
+            && let Some(ticket) = view.picking_ticket()
+        {
+            link.share(crate::presenter::Source::Target(target), ticket);
+        }
     }
 
     /// Answers a pending join request and removes it from the queue.
     pub fn answer_request(&mut self, peer_id: String, admit: bool) {
-        self.presenter_view
-            .requests
-            .retain(|request| request.peer_id != peer_id);
-        self.presenter_commands.push(if admit {
-            PresenterCommand::Approve(peer_id)
+        let Session::Hosting { link, view } = &mut self.session else {
+            return;
+        };
+        view.on(HostEvent::RequestGone(peer_id.clone()));
+        link.command(if admit {
+            PresenterSessionCommand::ApproveViewer(peer_id)
         } else {
-            PresenterCommand::Deny(peer_id)
+            PresenterSessionCommand::RejectViewer(peer_id)
         });
+    }
+
+    /// Sends a command to the watched room's session; dropped when not
+    /// watching.
+    pub fn watch_command(&self, command: ViewerSessionCommand) {
+        if let Session::Watching { link, .. } = &self.session {
+            link.command(command);
+        }
+    }
+
+    /// Keeps the overlay consistent with the session: the source picker
+    /// closes once its pick has ended elsewhere.
+    pub fn reconcile_overlay(&mut self) {
+        let picking = self
+            .session
+            .hosting()
+            .is_some_and(|view| view.picking_ticket().is_some());
+        self.overlay.reconcile(picking);
     }
 }
 
@@ -603,44 +861,124 @@ fn default_device_name() -> String {
 }
 
 impl AppState {
+    /// The main screen shown, or `None` during the first run.
+    pub fn screen(&self) -> Option<Screen> {
+        match self.mode {
+            Mode::Main { screen } => Some(screen),
+            Mode::FirstRun { .. } => None,
+        }
+    }
+
+    pub fn on_screen(&self, screen: Screen) -> bool {
+        self.screen() == Some(screen)
+    }
+
     /// Theatre only applies inside the room.
     pub fn theatre_active(&self) -> bool {
-        self.theatre && self.screen == Screen::Room
+        self.theatre && self.on_screen(Screen::Room)
     }
 
     /// The sidebar is present everywhere except theatre mode and the first-run
     /// onboarding screen, which is a full-bleed welcome with no room context.
     pub fn shows_sidebar(&self) -> bool {
-        !self.theatre_active() && self.screen != Screen::Onboarding
+        !self.theatre_active() && matches!(self.mode, Mode::Main { .. })
     }
 
+    /// Shows a main screen, closing any overlay. Ignored during the first
+    /// run.
     pub fn go(&mut self, screen: Screen) {
-        self.screen = screen;
-        self.palette_open = false;
+        if let Mode::Main { screen: current } = &mut self.mode {
+            *current = screen;
+            self.close_overlay();
+            self.commit_server_draft();
+        }
+    }
+
+    /// Leaves the first run for Home, once an identity exists.
+    pub fn finish_first_run(&mut self) {
+        self.mode = Mode::Main {
+            screen: Screen::Home,
+        };
+    }
+
+    /// Writes the Settings server field back, if it changed. The presence
+    /// link notices the new address and reconnects.
+    pub fn commit_server_draft(&mut self) {
+        if !matches!(self.mode, Mode::Main { .. }) {
+            return;
+        }
+        let server = self.server_draft.trim();
+        if !server.is_empty() && server != self.store.settings.signaling_server {
+            self.store.settings.signaling_server = server.to_owned();
+            let _ = self.store.persist_settings();
+        }
+        self.server_draft = self.store.settings.signaling_server.clone();
+    }
+
+    /// Replaces the overlay. Dismissing the source picker this way cancels
+    /// its pick.
+    pub fn set_overlay(&mut self, next: Overlay) {
+        if matches!(self.mode, Mode::FirstRun { .. }) {
+            return;
+        }
+        #[cfg(windows)]
+        if matches!(self.overlay, Overlay::SourcePicker(_))
+            && !matches!(next, Overlay::SourcePicker(_))
+        {
+            self.overlay = Overlay::None;
+            self.host(HostEvent::CancelPick);
+        }
+        self.overlay = next;
+    }
+
+    pub fn close_overlay(&mut self) {
+        if !self.overlay.is_none() {
+            self.set_overlay(Overlay::None);
+        }
     }
 
     /// Opens the command palette with a fresh query.
     pub fn open_palette(&mut self) {
-        self.palette_query.clear();
-        self.palette_open = true;
+        self.set_overlay(Overlay::Palette {
+            query: String::new(),
+        });
     }
 
-    /// Opens the create-room modal over Home (the design's create flow).
+    /// Opens the create-room modal over the current screen, or explains why
+    /// a new room can't be opened yet.
     pub fn open_create(&mut self) {
-        self.screen = Screen::Home;
-        self.palette_open = false;
-        self.join_open = false;
-        self.create_error = None;
-        self.create_open = true;
+        #[cfg(windows)]
+        {
+            self.share_all_audio = false;
+        }
+        let next = match decide(self.session.role(), Start::Open) {
+            Decision::Refuse => Overlay::Busy(Attempt::Create),
+            _ => Overlay::Create { error: None },
+        };
+        self.set_overlay(next);
     }
 
-    /// Opens the join-by-link modal over Home.
+    /// Opens the join-by-link modal over the current screen, or explains why
+    /// another room can't be joined yet.
     pub fn open_join(&mut self) {
-        self.screen = Screen::Home;
-        self.palette_open = false;
-        self.create_open = false;
-        self.join_error = None;
-        self.join_open = true;
+        let next = match decide(self.session.role(), Start::Join("")) {
+            Decision::Refuse => Overlay::Busy(Attempt::Join),
+            _ => Overlay::Join {
+                draft: String::new(),
+                error: None,
+            },
+        };
+        self.set_overlay(next);
+    }
+
+    /// One press of Esc: the topmost layer closes, and only that one.
+    pub fn escape(&mut self) {
+        match escape_target(&self.overlay, self.name_edit_open, self.theatre) {
+            EscapeTarget::Overlay => self.close_overlay(),
+            EscapeTarget::NameEditor => self.name_edit_open = false,
+            EscapeTarget::Theatre => self.theatre = false,
+            EscapeTarget::Nothing => {}
+        }
     }
 
     /// Drives the state to a named scene so a section can be rendered directly,
@@ -649,29 +987,211 @@ impl AppState {
     /// degrades to "close enough" rather than a crash.
     ///
     /// Screens: `home` `room` `friends` `settings` `onboarding`.
-    /// Overlays and variants: `palette` (command palette), `theatre` (room,
-    /// sidebar hidden), `motion` (new-room Motion profile), `picker` (the
-    /// Windows source picker, listing the real displays and windows).
+    /// Overlays and variants: `palette` (command palette), `create`, `join`,
+    /// `busy` (the hosting-refusal modal), `theatre` (room, sidebar hidden),
+    /// `motion` (new-room Motion profile), `picker` (the Windows source
+    /// picker, listing the real displays and windows).
     pub fn apply_scene(&mut self, spec: &str) {
         for token in spec.split(['.', ',', ' ', ':']).filter(|t| !t.is_empty()) {
+            let screen = |screen| Mode::Main { screen };
             match token.to_ascii_lowercase().as_str() {
-                "home" => self.screen = Screen::Home,
-                "room" => self.screen = Screen::Room,
-                "friends" => self.screen = Screen::Friends,
-                "settings" => self.screen = Screen::Settings,
-                "onboarding" => self.screen = Screen::Onboarding,
-                "palette" => self.palette_open = true,
-                "create" => self.create_open = true,
-                "join" => self.join_open = true,
+                "home" => self.mode = screen(Screen::Home),
+                "room" => self.mode = screen(Screen::Room),
+                "friends" => self.mode = screen(Screen::Friends),
+                "settings" => self.mode = screen(Screen::Settings),
+                "onboarding" => self.mode = Mode::FirstRun { error: None },
+                "palette" => {
+                    self.overlay = Overlay::Palette {
+                        query: String::new(),
+                    }
+                }
+                "create" => self.overlay = Overlay::Create { error: None },
+                "join" => {
+                    self.overlay = Overlay::Join {
+                        draft: String::new(),
+                        error: None,
+                    }
+                }
+                "busy" => self.overlay = Overlay::Busy(Attempt::Join),
                 "chat" => self.room_tab = RoomTab::Chat,
                 "diagnostics" => self.room_tab = RoomTab::Diagnostics,
                 "theatre" | "theater" => self.theatre = true,
                 "motion" => self.new_room_motion = true,
                 "text" => self.new_room_motion = false,
                 #[cfg(windows)]
-                "picker" => self.open_source_picker(),
+                "picker" => {
+                    self.overlay = Overlay::SourcePicker(crate::source_picker::SourcePicker::open(
+                        crate::presenter::AudioScope::from_setting(
+                            self.store.settings.include_system_audio,
+                        ),
+                    ));
+                }
                 other => eprintln!("clarity: unknown scene token `{other}` ignored"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOM_A: &str = "https://clarity.example/r/ROOMAAAA#key";
+    const ROOM_B: &str = "https://clarity.example/r/ROOMBBBB#key";
+
+    #[test]
+    fn nothing_running_starts_anything() {
+        assert_eq!(decide(Role::None, Start::Open), Decision::Proceed);
+        assert_eq!(decide(Role::None, Start::Join(ROOM_A)), Decision::Proceed);
+    }
+
+    #[test]
+    fn joining_while_hosting_is_refused() {
+        let hosting = Role::Hosting { running: true };
+        assert_eq!(decide(hosting, Start::Join(ROOM_A)), Decision::Refuse);
+        // The join-by-link modal asks before a link is typed.
+        assert_eq!(decide(hosting, Start::Join("")), Decision::Refuse);
+    }
+
+    #[test]
+    fn opening_while_hosting_is_refused() {
+        assert_eq!(
+            decide(Role::Hosting { running: true }, Start::Open),
+            Decision::Refuse
+        );
+    }
+
+    #[test]
+    fn an_ended_hosted_room_is_replaced() {
+        let ended = Role::Hosting { running: false };
+        assert_eq!(decide(ended, Start::Open), Decision::Proceed);
+        assert_eq!(decide(ended, Start::Join(ROOM_A)), Decision::Proceed);
+    }
+
+    #[test]
+    fn opening_while_watching_replaces_the_viewer() {
+        let watching = Role::Watching {
+            url: ROOM_A,
+            ended: false,
+        };
+        assert_eq!(decide(watching, Start::Open), Decision::Proceed);
+    }
+
+    #[test]
+    fn joining_the_watched_room_again_only_shows_it() {
+        let watching = Role::Watching {
+            url: ROOM_A,
+            ended: false,
+        };
+        assert_eq!(decide(watching, Start::Join(ROOM_A)), Decision::Show);
+        assert_eq!(
+            decide(watching, Start::Join(&format!(" {ROOM_A} "))),
+            Decision::Show
+        );
+        assert_eq!(decide(watching, Start::Join(ROOM_B)), Decision::Proceed);
+        // An ended viewing session rejoins.
+        let ended = Role::Watching {
+            url: ROOM_A,
+            ended: true,
+        };
+        assert_eq!(decide(ended, Start::Join(ROOM_A)), Decision::Proceed);
+    }
+
+    #[test]
+    fn shortcuts_are_inert_under_a_modal_and_during_first_run() {
+        let main = Mode::Main {
+            screen: Screen::Home,
+        };
+        assert!(shortcuts_allowed(&main, &Overlay::None));
+        assert!(shortcuts_allowed(
+            &main,
+            &Overlay::Palette {
+                query: String::new()
+            }
+        ));
+        assert!(!shortcuts_allowed(&main, &Overlay::Create { error: None }));
+        assert!(!shortcuts_allowed(
+            &main,
+            &Overlay::Join {
+                draft: String::new(),
+                error: None
+            }
+        ));
+        assert!(!shortcuts_allowed(&main, &Overlay::Busy(Attempt::Join)));
+        assert!(!shortcuts_allowed(
+            &Mode::FirstRun { error: None },
+            &Overlay::None
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shortcuts_are_inert_under_the_source_picker() {
+        let main = Mode::Main {
+            screen: Screen::Room,
+        };
+        assert!(!shortcuts_allowed(
+            &main,
+            &Overlay::SourcePicker(Default::default())
+        ));
+    }
+
+    #[test]
+    fn one_escape_closes_one_layer() {
+        let palette = Overlay::Palette {
+            query: String::new(),
+        };
+        assert_eq!(escape_target(&palette, true, true), EscapeTarget::Overlay);
+        assert_eq!(
+            escape_target(&Overlay::None, true, true),
+            EscapeTarget::NameEditor
+        );
+        assert_eq!(
+            escape_target(&Overlay::None, false, true),
+            EscapeTarget::Theatre
+        );
+        assert_eq!(
+            escape_target(&Overlay::None, false, false),
+            EscapeTarget::Nothing
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_source_picker_closes_when_its_pick_ends() {
+        let mut overlay = Overlay::SourcePicker(Default::default());
+        overlay.reconcile(true);
+        assert!(matches!(overlay, Overlay::SourcePicker(_)));
+        overlay.reconcile(false);
+        assert_eq!(overlay, Overlay::None);
+    }
+
+    #[test]
+    fn reconcile_leaves_other_overlays_alone() {
+        let mut overlay = Overlay::Create { error: None };
+        overlay.reconcile(false);
+        assert_eq!(overlay, Overlay::Create { error: None });
+    }
+
+    #[test]
+    fn presence_banner_tells_each_state_apart() {
+        use PresenceLinkState::*;
+        let states = [
+            Off,
+            InvalidServer,
+            Running(PresenceState::Connecting),
+            Running(PresenceState::Connected),
+            Running(PresenceState::Reconnecting),
+            Running(PresenceState::Closed),
+            Running(PresenceState::Failed),
+        ];
+        let messages: std::collections::HashSet<&str> =
+            states.iter().map(|state| state.banner().1).collect();
+        assert_eq!(messages.len(), states.len());
+        assert_eq!(Running(PresenceState::Connected).banner().0, Tone::Good);
+        assert_eq!(InvalidServer.banner().0, Tone::Bad);
+        assert_eq!(Running(PresenceState::Failed).banner().0, Tone::Bad);
+        assert!(Running(PresenceState::Connected).connected());
+        assert!(!Running(PresenceState::Reconnecting).connected());
     }
 }

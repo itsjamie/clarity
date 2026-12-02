@@ -238,6 +238,10 @@ pub enum ClientMessage {
         request_id: String,
         room_id: String,
         resume_token: String,
+        /// The resuming viewer needs a fresh WebRTC peer connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        needs_offer: Option<bool>,
     },
     #[serde(rename = "room:close")]
     RoomClose {
@@ -533,6 +537,10 @@ pub enum ServerMessage {
         protocol_version: u16,
         server_timestamp: String,
         peer_id: String,
+        /// The resuming viewer needs a fresh WebRTC peer connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        needs_offer: Option<bool>,
     },
     #[serde(rename = "signal:offer")]
     SignalOffer {

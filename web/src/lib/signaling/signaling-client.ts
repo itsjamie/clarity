@@ -4,6 +4,21 @@ import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { parseServerMessage } from '@/lib/protocol/validate-message';
 import { storageKeys } from '@/lib/storage/session-storage';
 
+/**
+ * The signaling socket's lifecycle.
+ *
+ *   idle ──connect()──▶ connecting ──open──▶ authenticating ──auth:succeeded──▶ connected
+ *   connecting | authenticating | connected ──socket closed or protocol error──▶ reconnecting
+ *   reconnecting ──backoff elapsed──▶ reconnecting (new socket) ──open──▶ authenticating
+ *   authenticating ──resume rejected──▶ reconnecting (fresh authentication next)
+ *   authenticating ──auth:failed (fresh authentication)──▶ failed
+ *   any ──disconnect()──▶ closed
+ *
+ * Terminal: `closed` and `failed`; only `connect()` leaves them. `failed`
+ * always means the server definitively rejected the authentication; every
+ * recoverable problem (a dropped socket, an unparseable frame) is
+ * `reconnecting`. Healthy media is never touched by these transitions.
+ */
 export type SignalingState =
   | 'idle'
   | 'connecting'
@@ -31,6 +46,7 @@ interface SignalingClientOptions {
   onMessage: (message: ServerMessage) => void;
   onStateChange: (state: SignalingState) => void;
   identity?: SignalingIdentityProvider;
+  needsViewerOffer?: () => boolean;
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
   webSocketFactory?: (url: string) => WebSocket;
 }
@@ -108,6 +124,7 @@ export class SignalingClient {
             requestId: crypto.randomUUID(),
             roomId: this.#options.roomId,
             resumeToken: token,
+            ...(this.#options.needsViewerOffer?.() ? { needsOffer: true } : {}),
           }
         : this.#options.authentication;
       socket.send(JSON.stringify(authentication));
@@ -115,7 +132,7 @@ export class SignalingClient {
     socket.addEventListener('message', (event: MessageEvent<unknown>) => {
       if (this.#socket !== socket) return;
       if (typeof event.data !== 'string') {
-        this.#fail();
+        this.#dropProtocolError(socket);
         return;
       }
       try {
@@ -162,7 +179,7 @@ export class SignalingClient {
         }
         this.#options.onMessage(message);
       } catch {
-        this.#fail();
+        this.#dropProtocolError(socket);
       }
     });
     socket.addEventListener('close', () => {
@@ -206,9 +223,18 @@ export class SignalingClient {
     }, delay);
   }
 
-  #fail(): void {
-    this.#setState('failed');
-    this.#socket?.close(1002, 'protocol error');
+  /**
+   * A frame this client cannot parse is a recoverable protocol error: drop the
+   * socket and reconnect (resuming the session), rather than reporting the
+   * terminal `failed` that only an authentication rejection means.
+   */
+  #dropProtocolError(socket: WebSocket): void {
+    if (this.#socket !== socket) return;
+    this.#socket = null;
+    // Browsers only accept 1000 or 3000-4999 from a client; 1002 would throw
+    // and leave the socket open.
+    socket.close(4002, 'protocol error');
+    if (!this.#stopped) this.#scheduleReconnect();
   }
 
   #setState(state: SignalingState): void {

@@ -9,11 +9,13 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clarity_protocol::{
-    FriendPresence, HostedRoom, PROTOCOL_VERSION, PresenceClientMessage, PresenceServerMessage,
+    ErrorCode, FriendPresence, HostedRoom, PROTOCOL_VERSION, PresenceClientMessage,
+    PresenceServerMessage,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -23,16 +25,31 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::signaling::{ensure_crypto_provider, reconnect_delay, server_host};
+use crate::signaling::{Backoff, ensure_crypto_provider, server_host, wait_out};
 
 pub use crate::signaling::Signer;
 
+/// Presence connection health. Each state is reported once, on entry:
+///
+/// ```text
+/// Connecting   --handshake done-->                 Connected     (the backoff resets)
+/// Connecting | Connected --dial failed / socket lost--> Reconnecting
+/// Reconnecting --backoff over, handshake done-->   Connected
+/// Reconnecting --backoff over, redial failed-->    Reconnecting  (not reported again)
+/// Connecting | Reconnecting --identity or protocol version refused--> Failed (terminal)
+/// (unusable URL or origin)                         Failed        (terminal)
+/// any          --stop-->                           Closed        (terminal)
+/// ```
+///
+/// Subscriptions and announcements made while reconnecting update what the
+/// next connection applies; they never cut the backoff short.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceState {
     Connecting,
     Connected,
     Reconnecting,
     Closed,
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +128,9 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 enum Outcome {
     Stopped,
     ConnectionLost,
+    /// The server refused this identity or protocol version; reconnecting
+    /// would only meet the same answer.
+    Rejected(String),
 }
 
 /// State carried across reconnects so a fresh connection re-establishes the
@@ -120,13 +140,38 @@ struct Applied {
     hosting: Option<HostingAnnouncement>,
 }
 
+/// Reports each [`PresenceState`] once, on entry: re-entering the state last
+/// reported (a failed redial while already reconnecting) says nothing new.
+struct Reporter<'a> {
+    events: &'a mpsc::UnboundedSender<PresenceEvent>,
+    last: PresenceState,
+}
+
+impl<'a> Reporter<'a> {
+    fn start(events: &'a mpsc::UnboundedSender<PresenceEvent>) -> Self {
+        emit(events, PresenceState::Connecting);
+        Self {
+            events,
+            last: PresenceState::Connecting,
+        }
+    }
+
+    fn enter(&mut self, state: PresenceState) {
+        if self.last != state {
+            tracing::debug!(from = ?self.last, to = ?state, "presence state");
+            self.last = state;
+            emit(self.events, state);
+        }
+    }
+}
+
 async fn run(
     config: PresenceConfig,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<PresenceEvent>,
 ) {
     let Ok(request) = build_request(&config) else {
-        emit(&events, PresenceState::Closed);
+        emit(&events, PresenceState::Failed);
         return;
     };
     let public_key = BASE64.encode(&config.public_key);
@@ -134,8 +179,8 @@ async fn run(
         codes: Vec::new(),
         hosting: None,
     };
-    let mut attempt: u32 = 0;
-    emit(&events, PresenceState::Connecting);
+    let mut backoff = Backoff::default();
+    let mut report = Reporter::start(&events);
     loop {
         if let Ok((mut socket, _)) = tokio_tungstenite::connect_async(request.clone()).await {
             match session(
@@ -144,35 +189,55 @@ async fn run(
                 &public_key,
                 &mut applied,
                 &mut commands,
-                &events,
+                &mut backoff,
+                &mut report,
             )
             .await
             {
                 Outcome::Stopped => {
                     let _ = socket.close(None).await;
-                    emit(&events, PresenceState::Closed);
+                    report.enter(PresenceState::Closed);
+                    return;
+                }
+                Outcome::Rejected(message) => {
+                    tracing::warn!(%message, "the presence server refused this client; not reconnecting");
+                    let _ = socket.close(None).await;
+                    report.enter(PresenceState::Failed);
                     return;
                 }
                 Outcome::ConnectionLost => {}
             }
         }
-        emit(&events, PresenceState::Reconnecting);
-        let delay = reconnect_delay(attempt, rand::random::<f64>());
-        attempt = attempt.saturating_add(1);
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            command = commands.recv() => match command {
-                None | Some(Command::Stop) => {
-                    emit(&events, PresenceState::Closed);
-                    return;
-                }
-                // Keep the intended state current while offline; it is applied
-                // on the next successful connection.
-                Some(Command::Subscribe(codes)) => applied.codes = codes,
-                Some(Command::Announce(hosting)) => applied.hosting = hosting,
+        report.enter(PresenceState::Reconnecting);
+        let until = backoff.next(Instant::now(), rand::random::<f64>());
+        let waited = wait_out(until, &mut commands, |command| match command {
+            Command::Stop => false,
+            // Keep the intended state current while offline; it is applied
+            // on the next successful connection.
+            Command::Subscribe(codes) => {
+                applied.codes = codes;
+                true
             }
+            Command::Announce(hosting) => {
+                applied.hosting = hosting;
+                true
+            }
+        })
+        .await;
+        if !waited {
+            report.enter(PresenceState::Closed);
+            return;
         }
     }
+}
+
+/// Whether a handshake error refuses this client outright: a signature the
+/// server cannot verify, or a protocol version it does not speak.
+fn refuses_client(code: &ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::AuthenticationFailed | ErrorCode::UnsupportedProtocolVersion
+    )
 }
 
 /// One connection's lifetime: handshake, re-apply intent, then pump.
@@ -182,8 +247,10 @@ async fn session(
     public_key: &str,
     applied: &mut Applied,
     commands: &mut mpsc::UnboundedReceiver<Command>,
-    events: &mpsc::UnboundedSender<PresenceEvent>,
+    backoff: &mut Backoff,
+    report: &mut Reporter<'_>,
 ) -> Outcome {
+    let events = report.events;
     // Challenge → Hello → Ready.
     let Some(PresenceServerMessage::Challenge { nonce, .. }) = recv(socket).await else {
         return Outcome::ConnectionLost;
@@ -206,9 +273,13 @@ async fn session(
         Some(PresenceServerMessage::Ready { code, .. }) => {
             let _ = events.send(PresenceEvent::Ready { code });
         }
+        Some(PresenceServerMessage::Error { code, message, .. }) if refuses_client(&code) => {
+            return Outcome::Rejected(message);
+        }
         _ => return Outcome::ConnectionLost,
     }
-    emit(events, PresenceState::Connected);
+    backoff.reset();
+    report.enter(PresenceState::Connected);
 
     // Re-apply the current intent for this fresh connection.
     if send(socket, &subscribe_message(&applied.codes))

@@ -16,6 +16,7 @@ import {
   liveRooms,
 } from '../lib/friend-rows';
 import { parseInviteLink } from '../lib/invite-link';
+import { shortcutHint } from '../lib/shortcut-hints';
 
 export function ShellSidebar({
   onCreateRoom,
@@ -31,16 +32,17 @@ export function ShellSidebar({
   const rows = friendRows(contacts.contacts, presence.friends);
   const live = liveRooms(rows);
   const invites = openRequests(presence.requests, contacts.contacts, dismissed.codes);
+  const createRoomHint = shortcutHint('create-room');
 
   return (
     <aside className="shell-sidebar">
       <div className="shell-sidebar__actions">
         <button type="button" className="shell-button shell-button--accent" onClick={onCreateRoom}>
-          Create room <kbd>⌘N</kbd>
+          Create room{createRoomHint ? <> <kbd>{createRoomHint}</kbd></> : null}
         </button>
         <JoinByLink />
         <button type="button" className="shell-sidebar__palette" onClick={onOpenPalette}>
-          Search or run · ⌘K
+          Search or run · {shortcutHint('palette')}
         </button>
       </div>
 

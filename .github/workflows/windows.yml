@@ -1,0 +1,112 @@
+name: Windows
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      interactive:
+        description: Run real capture on the interactive Windows release runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+      - name: Install x64 GStreamer runtime and development files
+        shell: pwsh
+        run: |
+          $uri = 'https://gstreamer.freedesktop.org/pkg/windows/1.28.9/msvc/gstreamer-1.0-msvc-x86_64-1.28.9.exe'
+          $installer = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
+          Invoke-WebRequest $uri -OutFile $installer
+          $expected = ((Invoke-RestMethod "$uri.sha256sum").Trim() -split '\s+')[0]
+          if ((Get-FileHash $installer).Hash -ne $expected) { throw 'GStreamer checksum mismatch' }
+          $root = 'C:\clarity-gst'
+          $proc = Start-Process $installer -ArgumentList "/ALLUSERS /VERYSILENT /NORESTART /TYPE=devel /DIR=$root" -PassThru -Wait -WindowStyle Hidden
+          if ($proc.ExitCode) { throw "GStreamer installer exited $($proc.ExitCode)" }
+          "$root\bin" >> $env:GITHUB_PATH
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$root" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$root\lib\pkgconfig" >> $env:GITHUB_ENV
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build web assets embedded by the client integration-test server
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm build
+      - run: cargo check --locked --all-targets -p clarity-client -p clarity-desktop -p clarity-media
+      - name: Desktop-independent Windows tests
+        run: cargo test --locked -p clarity-client -p clarity-media -p clarity-desktop --lib --bins -- --test-threads=1
+      - name: Build and self-sign the test installer
+        run: ./deploy/windows/package.ps1 -SelfSign
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clarity-windows-x64-test
+          path: |
+            target/windows-package/*.msix
+            target/windows-package/*.cer
+          if-no-files-found: error
+
+  install:
+    needs: native
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: clarity-windows-x64-test
+          path: installer
+      - name: Install on a fresh VM and verify the Start entry and bundled client
+        shell: pwsh
+        run: |
+          $cert = Get-Item installer/*.cer
+          $package = Get-Item installer/*.msix
+          Import-Certificate -FilePath $cert.FullName -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          if ((Get-AuthenticodeSignature $package.FullName).Status -ne 'Valid') { throw 'Invalid package signature' }
+          Add-AppxPackage -Path $package.FullName
+          $installed = Get-AppxPackage -Name ClarityShare.Desktop.Development
+          if (!$installed) { throw 'Missing package registration' }
+          $appId = $installed.PackageFamilyName + '!Clarity'
+          if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Missing Start menu entry' }
+          & (Join-Path $installed.InstallLocation 'bin\clarity.exe') --help
+          if ($LASTEXITCODE) { throw 'Packaged CLI failed to launch' }
+
+  capture:
+    if: github.event_name == 'workflow_dispatch' && inputs.interactive && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Windows, X64, clarity-interactive]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Prepare the web viewer for the real capture recovery test
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm build
+      - name: Exercise display and window capture through WebRTC
+        run: |
+          $env:PATH = "$env:GSTREAMER_1_0_ROOT_MSVC_X86_64\bin;$env:PATH"
+          $env:PKG_CONFIG_PATH = "$env:GSTREAMER_1_0_ROOT_MSVC_X86_64\lib\pkgconfig"
+          cargo test --locked -p clarity-media --test windows_capture -- --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p clarity-client --test presenter edge_viewer_stays_connected_when_a_shared_window_closes -- --ignored --nocapture

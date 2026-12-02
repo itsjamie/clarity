@@ -1,0 +1,205 @@
+# State machines
+
+Every flow in Clarity Share that changes over time is modelled as an explicit state machine: sessions, links, admission, capture, recovery and UI overlays. This catalog shows where each machine lives, what its states are, and how the machines in different layers fit together.
+
+The authoritative specification of each machine is the doc comment on its type. It lists the transitions and invariants and is kept next to the code. This file is the map. The rules for adding or changing a machine are in [AGENTS.md](../AGENTS.md#state-machines).
+
+## How the layers fit together
+
+The same concept appears in several layers. A change to one machine usually means checking its counterparts.
+
+| Concept | Server | Native client | Desktop app | Media engine | Web app |
+| --- | --- | --- | --- | --- | --- |
+| Signaling link | `Link`, `Heartbeat` | `signaling::Link` → `SignalingState` | `WatchPhase` banner, `OpenRoom.reconnecting` | — | `SignalingState` |
+| Which session is running | — | — | `Session` | — | routes |
+| Viewer admission | `Admission`, `Removal` | `viewer::Admission`; presenter `Viewer::Pending` | `WatchPhase`; `OpenRoom.requests` | — | `ViewerPhase` (`pending`/`admitted`); presenter `NoticeState` |
+| Viewer media | — | `viewer::Media`, `IceRestartScheduler` | `WatchPhase::Live { recovering }` | `ChatLink`, `Volume` | `ViewerPhase.media` |
+| Presenter capture | `SharingState` (wire) | presenter `Media`, `AudioPlan` | `HostPhase`, `Share` (picker tickets) | `Share`, `AudioHead` | `Capture`, `SharingSync` |
+| Per-viewer connection and recovery | — | presenter `Viewer::Active { recovery }` | — | `Incarnation`, `OfferPacing`, `VideoBranch`, `CandidateQueue` | `PeerRecovery` |
+| Room close | `RoomLifecycle` | presenter `Room` | `HostPhase` (`closing`, `Ended`) | — | `Capture.ended` |
+| Overlays and first run | — | — | `Overlay`, `Mode` | — | `ShellOverlay`, `CreateRoomFormState` |
+| Friends and presence | `Edge`, closed-room tombstones | `PresenceState` | `PresenceLinkState` | — | `PresenceState`, `IdentityState` |
+
+## Server (`clarity-core`, `clarity-server`)
+
+**Peer link: `Link`** (`crates/clarity-core/src/room.rs`)
+- States: `Attached { connection_id, outbound, close }` and `Detached { since, resume_until }`.
+- Transitions:
+  - Detaching happens on a matching `Disconnect`, on a failed send, or on `Abandon`, when authentication fails after the room committed the peer.
+  - A detached link keeps its first deadline.
+  - Resume or a fresh presenter authentication re-attaches it.
+- A resume token always works while the link is attached, and works while detached until `resume_until`.
+- Only an attached link can send, and only to its own connection. That fencing stops a superseded socket from acting for its replacement.
+- Tests: `room.rs` unit tests (`a_resume_while_still_attached_succeeds_past_the_grace_window`, `an_authentication_abandoned_after_commit_leaves_no_ghost`, `a_failed_send_detaches_with_a_deadline_and_is_announced`, …) and `crates/clarity-server/tests/application.rs`.
+
+**Viewer admission: `Admission`, `Removal`** (`room.rs`)
+- States: `Pending { requested_at }` → `Approved`.
+- Removal is terminal and drops the record: rejected, kicked, `RequestExpired` or `LinkExpired`.
+- An expired request is told with `viewer:rejected` and no request id, and the presenter receives a fresh snapshot.
+- The wire `ViewerState` is a projection of admission × link.
+
+**Room lifecycle: `RoomLifecycle`** (`room.rs`)
+- States: `Open` → `Closed` | `Expired`. Both endings are terminal; the actor exits.
+- A fresh presenter authentication resets `SharingState` to idle, because the new connection has captured nothing. A resume keeps it.
+
+**WebSocket heartbeat: `Heartbeat`** (`crates/clarity-server/src/ws.rs`)
+- States: `Idle` → `AwaitingPong { nonce, deadline }` → `Idle`, or the connection times out.
+- An outstanding ping is never replaced, so its deadline always holds.
+
+**Friend-request edge: `Edge`** (`crates/clarity-core/src/presence.rs`)
+- States: `Requested { since }`, `Mutual { since }` and `Lapsed { since }`.
+- A lapsed edge stays while its subscriber keeps asserting it, so an ended friendship is never reissued as a new request.
+- Closed-room tombstones drop a hosting announcement that arrives after its room closed.
+- The actor indexes live session IDs by identity and hosted room. Visibility requires reciprocal subscriptions across the identities’ live devices. Moving a device to another room removes it from the previous room’s index before subsequent updates or closure.
+
+## Native client (`clarity-client`)
+
+**Signaling: `Link`, `Backoff`** (`crates/clarity-client/src/signaling.rs`)
+- States: `Connecting → Authenticating { resuming } → Connected`, then `Backoff { until }` while reconnecting, with `Closed` and `Failed` as terminals.
+- A rejected resume redials with fresh credentials. A rejected fresh authentication is `Failed`.
+- Sends never move the link, so they never cut a backoff short.
+- The public projection is `SignalingState`.
+- Tests: `signaling.rs` unit tests and `tests/signaling.rs`.
+
+**Presence: `PresenceState`** (`presence.rs`)
+- Shares `Backoff` with signaling, and the backoff resets after every handshake.
+- `Failed` is terminal for an unusable endpoint or a refused identity.
+
+**Presenter per-viewer: `Viewer`, `Viewers`** (`presenter.rs`)
+- States: `Pending { announced, approval: NotSent | Sent { request_id } }` → `Active { recovery: Healthy | Restarting { deadline }, connection }`.
+- The recovery deadline lives in the state, so it can't outlive its episode.
+- At the recovery deadline, the presenter checks the connection's current state. A verified, approved viewer can also request an immediate rebuild on resume if its local WebRTC transport is gone. The new transport supersedes the old deadline.
+- A rebuild carries the viewer's chat name across `remove_viewer`/`add_viewer`.
+- A refused approval is matched back by `request_id` and retried.
+
+**Presenter media, room and audio: `Media`, `Room`, `AudioPlan`** (`presenter.rs`)
+- `Media`: `Starting { source, … }` → `Running { broadcast, events }` → `Ended`, with one `apply_sharing()` that owns the pause valves.
+- `Room`: `Open` → `Closing { deadline }`. A close the server never confirms ends as `PresenterEnd::CloseUnconfirmed`.
+- A Windows capture loss carries its source element identity. `Running` parks the matching head, announces `Idle`, and reports the cause. The room, viewer connections, and chat stay open. Duplicate and retired-source reports have no effect.
+- `AudioPlan` is fixed or watches the application audio graph. Each successful poll supplies the target IDs and their display names. An inspection failure preserves the current mix and supplies a reason when the mix is empty.
+
+**Viewer: `Admission`, `Media`, `IceRestartScheduler`** (`viewer.rs`)
+- `Admission`: `Unauthenticated → Pending { peer_id } → Approved { peer_id }`.
+- `Media`: `None | Active { playback, presenter, session_id, established }`. Media is dropped when the peer id changes.
+- `ViewerPhase` is derived from admission and media, never stored.
+- The ICE-restart scheduler (`Idle | Scheduled { at } | Held`) is a port of the web scheduler.
+- `EndReason::RequestExpired` is distinct from a rejection.
+
+## Desktop app (`clarity-desktop`)
+
+**Running session: `Session`** (`crates/clarity-desktop/src/state.rs`)
+- States: `None | Hosting { link, view } | Watching { link, view }`. Each link lives inside its variant, so two sessions can never run at once.
+- Starting a session goes through the pure policy `decide(role, start)`:
+  - A running hosted room refuses both Open and Join, offering "Go to your room".
+  - Joining the room you already watch just shows it.
+  - Anything else leaves the old session first.
+- While a session runs, the sidebar row and the title-bar pill lead back to it from every screen.
+
+**Hosted room: `HostPhase`, `Share`** (`host.rs`)
+- `HostPhase`: `Creating → Open(OpenRoom { share, closing, reconnecting, requests }) | Ended { end, opened }`. `Ended` is terminal.
+- `Share`: `Idle | Picking { prior, ticket } | Starting { prior } | Live | Paused`.
+- A picker result starts sharing only while the share is still `Picking` with that result's ticket. Stop, Pause, Close and Ended invalidate the ticket, so a pick made after Stop never shares.
+- `PresenterView::on(HostEvent) -> HostEffect` is the only transition.
+
+**Watched room: `WatchPhase`** (`watch.rs`)
+- States: `Connecting | AwaitingApproval | Negotiating | Live { recovering } | Ended(WatchEnd)`, alongside signaling, sharing and presenter presence.
+- Stage label, banner, headline and status dot are each one function of that state. Precedence runs: an ending, then approval, then presenter away, then the room's sharing state, then media.
+
+**Overlays and first run: `Overlay`, `Mode`** (`state.rs`)
+- `Overlay`: one at a time, `None | Palette | Create | Join | Busy | SourcePicker`.
+  - Shortcuts are inert under a modal and during first run.
+  - Esc closes one layer.
+  - The Windows picker snapshots displays, windows and eligible audio sources on open and refresh. It derives the audio scope from the running room, including explicit full-mix selection. The picker closes when its pick ends.
+- `Mode`: `FirstRun { error } | Main { screen }`. Onboarding shows its own errors.
+
+**Presence link: `PresenceLinkState`** (`state.rs`)
+- States: `Off | InvalidServer | Running(PresenceState)`. The Settings banner tells every state apart.
+- Changing the server restarts the link once per edit.
+
+## Media engine (`clarity-media`)
+
+**Viewer connection identity: `Incarnation`** (`crates/clarity-media/src/broadcast.rs`)
+- States: `Live → Retired`. Retired is terminal.
+- Every closure on a connection holds its own incarnation: signals, promises and the caps re-offer.
+- A retired incarnation emits nothing and creates no offer. A rebuilt viewer under the same id therefore never inherits its predecessor's events or negotiation state.
+
+**Offer pacing: `OfferPacing`** (`broadcast.rs`)
+- States: `Stable | Awaiting { again, restart, superseded }`.
+- At most one unanswered offer per connection. Requests made in between fold into one follow-up round.
+- It settles on every exit, including unreadable answers and offers that fail to serialize.
+- An answer to an offer superseded by an ICE restart is dropped. Limit: two restarts in flight are not told apart.
+
+**Remote candidates: `CandidateQueue`** (`broadcast.rs`, `playback.rs`)
+- States: `Queuing` (bounded) → `Direct` once a description is applied.
+
+**Share: `Share`** (`broadcast.rs`)
+- States: `Idle | Live | Paused`.
+- A committed valve drops media exactly while `Paused`.
+- Parking clears a pause; a new source keeps it, so a newly picked window never shows while paused.
+- Its lock is taken before the viewers lock, so a pause can't miss a valve being installed.
+
+**Video branch: `VideoBranch`** (`broadcast.rs`)
+- States: `Pending | Attached(AttachedVideo) | Unavailable { reason }`.
+- An install registers its elements for error attribution before it joins the pipeline, and taps the tee last.
+- Every failure rolls back through one path. An install error can't end the broadcast for other viewers.
+- Stats report a codec only while `Attached`.
+
+**Audio head: `AudioHead`** (`broadcast.rs`)
+- States: `Absent | Plain { source, kind } | Mix | Degraded { reason }`, under one lock with the mix targets.
+- A capture error downgrades the audio rather than ending the broadcast.
+- The presenter's outgoing audio display derives from the installed head and its attached application sources. A failed application leg is removed only if the failed element still belongs to it. A degraded head supplies the capture error. The meter samples the shared PCM before encoding and treats samples older than half a second as silence.
+
+**Playback chat and volume: `ChatLink`, `Volume`** (`crates/clarity-media/src/playback.rs`)
+- `ChatLink`: `Pending(queue) → Open → Closed`. Opening and draining happen under one lock, so no message is stranded.
+- `Volume { level, element }`: one lock, so a level set while the sink attaches is not lost.
+
+## Web app (`web/src`)
+
+**Signaling: `SignalingState`** (`lib/signaling/signaling-client.ts`)
+- States: `idle → connecting → authenticating → connected ⇄ reconnecting`, ending in `closed` or `failed`.
+- `failed` means only a definitive authentication rejection. Protocol errors reconnect.
+
+**Viewer: `ViewerPhase`** (`features/viewer/session/viewer-machine.ts`)
+- States: `idle → joining { retrying } → pending → admitted { media, presenter, sharing, reconnecting } → ended { reason }`.
+- `media` comes only from `RTCPeerConnectionState`.
+- `presenter` is seeded from the snapshot on every authentication.
+- `ended` ignores every event and tears down media and signaling.
+- An offer whose SDP session id changed (the presenter rebuilt the peer) replaces the viewer's `RTCPeerConnection` (`viewer-peer-connection.ts`).
+
+**Viewer name editor: `NameEditor`** (`features/viewer/session/name-editor-machine.ts`)
+- States: `closed | editing { draft, error? } | saving { draft, requestId }`. A save settles only on its own reply, or from the next authentication's snapshot.
+
+**Presenter capture: `Capture`, `SharingSync`** (`features/presenter/session/capture-machine.ts`)
+- States: `idle → acquiring { op } → live { stream } → suspending { op, target } → paused | idle`, with `ended` terminal.
+- A suspend always completes locally; only the server sync waits for signaling.
+- Every authentication re-announces the state the capture implies.
+- Header, stage, preview and presence announcement all render from `Capture`.
+
+**Presenter notices, connection and capacity: `NoticeState`, `PresenterConnection`, `CapacityDraft`** (`features/presenter/session/*-machine.ts`)
+- Notices: failures of approve, reject and kick are matched by request id and shown only while that action is unsettled.
+- Connection: `connecting | connected | reconnecting | rejected`. It gates the controls that need the server; Pause and Stop never wait for it.
+- Capacity draft: `pristine | editing | submitting`. Only `pristine` follows the room's limit.
+
+**Presenter per-peer recovery: `PeerRecovery`** (`features/presenter/webrtc/peer-recovery-machine.ts`)
+- States: `healthy | restarting { attempt } | stalled { attempt } | rebuilding`.
+- A failure, the viewer's restart request and the manual button all fold into the one restart in flight.
+- A restart that can't be signaled stalls and resumes on the next authentication.
+
+**Shell overlay and room creation: `ShellOverlay`, `CreateRoomFormState`** (`features/shell/lib/overlay-machine.ts`, `features/room-creation/components/create-room-form-machine.ts`)
+- One overlay at a time: `none | palette | create-room`.
+- The form runs `editing → submitting → created`, and `created` is final, so it closes its dialog.
+
+**Identity and presence: `IdentityState`, `PresenceState`** (`lib/identity/identity-machine.ts`, `lib/presence/presence-client.ts`)
+- Only `ready` carries keys, friends and requests, so no stale data is shown outside it.
+- A failed key rotation keeps the working identity.
+
+Explicit already, and unchanged: `IceRestartScheduler`, `IceRefreshScheduler`, `QualityAdaptationController`, `ChatEntry`.
+
+## Known gaps
+
+These were found and deliberately left alone, because changing them needs a protocol or product decision:
+
+- **Orphaned server sockets stay open.** That covers a superseded presenter tab, and kicked or expired viewers. Closing them safely needs a client-visible "don't reconnect" signal, which is a wire change.
+- **Contacts have no "removed by them" state.** The store records only `pending` and `added_at` (`crates/clarity-identity`). A lapsed friend request therefore comes back as a fresh request after a server restart.
+- **The web presenter handles signaling messages unserialized.** Restarts are folded together, but a plain renegotiation can still overlap one.
+- **`gcc/`, the congestion-control port, keeps its internal flags.** They are part of the ported algorithm.

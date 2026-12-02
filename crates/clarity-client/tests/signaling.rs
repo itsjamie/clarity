@@ -302,3 +302,128 @@ async fn rejected_resume_falls_back_to_fresh_auth_and_replays_intent() {
     client.disconnect(false);
     expect_state(&mut events, SignalingState::Closed).await;
 }
+
+fn viewer_config(port: u16, origin: &str) -> SignalingConfig {
+    SignalingConfig {
+        url: format!("ws://127.0.0.1:{port}/api/v1/ws"),
+        origin: origin.to_owned(),
+        room_id: "room-1".into(),
+        authentication: ClientMessage::AuthViewer {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "auth-1".into(),
+            room_id: "room-1".into(),
+            viewer_secret: "secret".into(),
+            display_name: None,
+        },
+        identity: None,
+    }
+}
+
+/// Traffic produced while the link is down (ICE candidates, a renamed
+/// viewer) must wait out the backoff instead of redialing at once, and the
+/// outage is reported once. Before, every send ended the backoff early, so a
+/// real outage became a burst of reconnect attempts, each reported again as
+/// `Reconnecting`.
+#[tokio::test]
+async fn sends_during_backoff_neither_redial_early_nor_repeat_reconnecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let port = listener.local_addr().expect("has an address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let (client, mut events) = SignalingClient::connect(viewer_config(port, &origin));
+
+    let mut socket = accept_asserting_origin(&listener, &origin).await;
+    expect_state(&mut events, SignalingState::Connecting).await;
+    expect_state(&mut events, SignalingState::Authenticating).await;
+    read_client_message(&mut socket).await;
+    send_server_message(&mut socket, &auth_succeeded("resume-1", "auth-1")).await;
+    expect_state(&mut events, SignalingState::Connected).await;
+    next_event(&mut events).await;
+
+    let lost_at = tokio::time::Instant::now();
+    drop(socket);
+    expect_state(&mut events, SignalingState::Reconnecting).await;
+    for index in 0..20 {
+        client.send(ClientMessage::SignalIceCandidate {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: format!("candidate-{index}"),
+            destination_peer_id: "presenter".into(),
+            candidate: "candidate:1 1 udp 1 127.0.0.1 9 typ host".into(),
+            sdp_mid: None,
+            sdp_m_line_index: Some(0),
+        });
+    }
+    client.send(ClientMessage::ViewerUpdateDisplayName {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: "rename-1".into(),
+        display_name: Some("Renamed".into()),
+    });
+
+    let mut socket = accept_asserting_origin(&listener, &origin).await;
+    assert!(
+        lost_at.elapsed() >= Duration::from_millis(375),
+        "the redial came {:?} after the loss, inside the shortest backoff",
+        lost_at.elapsed()
+    );
+    expect_state(&mut events, SignalingState::Authenticating).await;
+    assert!(matches!(
+        read_client_message(&mut socket).await,
+        ClientMessage::SessionResume { .. }
+    ));
+    send_server_message(&mut socket, &auth_succeeded("resume-2", "resume-req")).await;
+    expect_state(&mut events, SignalingState::Connected).await;
+    next_event(&mut events).await;
+    // The intent survived the outage; the stale candidates did not.
+    assert!(matches!(
+        read_client_message(&mut socket).await,
+        ClientMessage::ViewerUpdateDisplayName { ref request_id, .. } if request_id == "rename-1"
+    ));
+
+    client.disconnect(false);
+    expect_state(&mut events, SignalingState::Closed).await;
+}
+
+/// The server refusing the session's own credentials is final, as in the web
+/// client: the client reports `Failed`, forwards the refusal, and stops.
+/// Before, it redialed into the same refusal forever.
+#[tokio::test]
+async fn a_rejected_fresh_authentication_is_final() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let port = listener.local_addr().expect("has an address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let (_client, mut events) = SignalingClient::connect(viewer_config(port, &origin));
+
+    let mut socket = accept_asserting_origin(&listener, &origin).await;
+    expect_state(&mut events, SignalingState::Connecting).await;
+    expect_state(&mut events, SignalingState::Authenticating).await;
+    read_client_message(&mut socket).await;
+    send_server_message(
+        &mut socket,
+        &ServerMessage::AuthFailed {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "auth-1".into(),
+            server_timestamp: "2026-01-01T00:00:00Z".into(),
+            code: clarity_protocol::ErrorCode::AuthenticationFailed,
+            message: "The invitation is not valid.".into(),
+        },
+    )
+    .await;
+
+    expect_state(&mut events, SignalingState::Failed).await;
+    assert!(matches!(
+        next_event(&mut events).await,
+        SignalingEvent::Message(message) if matches!(*message, ServerMessage::AuthFailed { .. })
+    ));
+    let closed = tokio::time::timeout(TIMEOUT, events.recv())
+        .await
+        .expect("the event channel closes in time");
+    assert!(
+        closed.is_none(),
+        "nothing follows a final failure: {closed:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .is_err(),
+        "the client redialed after a final failure"
+    );
+}

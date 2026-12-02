@@ -20,8 +20,18 @@ import {
 import type { CaptureMode } from '@/lib/webrtc/profiles';
 import { createRoom } from '../api/create-room';
 import { useBrowserCapabilities } from '../hooks/use-browser-capabilities';
+import {
+  createRoomFormTransition,
+  EDITING_CREATE_ROOM_FORM,
+  type CreateRoomFormEvent,
+  type CreateRoomFormState,
+} from './create-room-form-machine';
 
-export function CreateRoomForm() {
+/**
+ * `onCreated` runs once the app has moved to the new room, so a dialog
+ * hosting the form can close.
+ */
+export function CreateRoomForm({ onCreated }: { onCreated?: () => void } = {}) {
   const navigate = useNavigate();
   const capabilities = useBrowserCapabilities();
   // Only confirmed-mutual contacts can be allowlisted, matching the desktop
@@ -34,8 +44,9 @@ export function CreateRoomForm() {
   const [accessPolicy, setAccessPolicy] = useState<RoomAccessPolicy>('public');
   const [captureMode, setCaptureMode] = useState<CaptureMode>(() => loadAppSettings().captureMode);
   const [allowedCodes, setAllowedCodes] = useState<readonly string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [form, setForm] = useState<CreateRoomFormState>(EDITING_CREATE_ROOM_FORM);
+  const dispatch = (event: CreateRoomFormEvent) =>
+    setForm((current) => createRoomFormTransition(current, event));
   const parsedApprovalLimit = Number(approvalViewerLimit);
   const viewerLimitValid = accessPolicy === 'public' || isValidViewerLimit(parsedApprovalLimit);
   const maximumViewers = accessPolicy === 'public' ? PUBLIC_ROOM_VIEWERS : parsedApprovalLimit;
@@ -49,8 +60,9 @@ export function CreateRoomForm() {
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setBusy(true);
-    setError(null);
+    if (form.kind !== 'editing') return;
+    dispatch({ type: 'submit' });
+    let presenterPath: string;
     try {
       const room = await createRoom({
         maximumViewers,
@@ -63,12 +75,17 @@ export function CreateRoomForm() {
         viewerUrl: room.viewerUrl,
       });
       storeRoomCaptureMode(room.roomId, captureMode);
-      await navigate(room.presenterPath);
+      presenterPath = room.presenterPath;
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'The room could not be created.');
-    } finally {
-      setBusy(false);
+      dispatch({
+        type: 'failed',
+        error: caught instanceof Error ? caught.message : 'The room could not be created.',
+      });
+      return;
     }
+    dispatch({ type: 'created' });
+    await navigate(presenterPath);
+    onCreated?.();
   };
 
   return (
@@ -176,14 +193,16 @@ export function CreateRoomForm() {
       </div>
 
       {capabilities.reason ? <p className="inline-notice inline-notice--warning">{capabilities.reason}</p> : null}
-      {error ? <p className="inline-notice inline-notice--danger" role="alert">{error}</p> : null}
+      {form.kind === 'editing' && form.error ? (
+        <p className="inline-notice inline-notice--danger" role="alert">{form.error}</p>
+      ) : null}
 
       <Button
         type="submit"
         variant="primary"
-        disabled={!capabilities.canPresent || busy || !viewerLimitValid || !friendsSelectionValid}
+        disabled={!capabilities.canPresent || form.kind !== 'editing' || !viewerLimitValid || !friendsSelectionValid}
       >
-        {busy ? 'Opening room…' : 'Open room'}
+        {form.kind === 'editing' ? 'Open room' : 'Opening room…'}
       </Button>
     </form>
   );

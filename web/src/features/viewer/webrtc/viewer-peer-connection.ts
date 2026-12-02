@@ -14,7 +14,9 @@ import {
 } from '@/lib/webrtc/stats-collector';
 
 interface ViewerPeerConnectionOptions {
-  sendSignal: (message: ClientMessage) => void;
+  sendSignal: (
+    message: Extract<ClientMessage, { type: 'signal:answer' | 'signal:ice-candidate' }>,
+  ) => void;
   onStream: (stream: MediaStream) => void;
   onMetrics: (metrics: WebRtcMetrics) => void;
   onState: (connection: RTCPeerConnectionState, ice: RTCIceConnectionState) => void;
@@ -24,6 +26,8 @@ interface ViewerPeerConnectionOptions {
 export class ViewerPeerConnection {
   readonly #options: ViewerPeerConnectionOptions;
   #connection: RTCPeerConnection | null = null;
+  /** The SDP origin session id of the offer `#connection` answers. */
+  #remoteSessionId: string | null = null;
   #iceConfiguration: IceConfiguration | null = null;
   #queuedCandidates: RTCIceCandidateInit[] = [];
   #stats: WebRtcStatsCollector | null = null;
@@ -39,7 +43,34 @@ export class ViewerPeerConnection {
     this.#iceConfiguration = configuration;
   }
 
-  public async acceptOffer(presenterPeerId: string, sdp: string): Promise<void> {
+  public get needsOffer(): boolean {
+    return !this.#connection || this.#connection.connectionState === 'closed'
+      || this.#connection.connectionState === 'failed';
+  }
+
+  /** The current connection's state, for diagnostics; `new` before the first offer. */
+  public get connectionState(): RTCPeerConnectionState {
+    return this.#connection?.connectionState ?? 'new';
+  }
+
+  /**
+   * Applies a presenter offer and answers it. An offer either renegotiates
+   * the presenter's existing connection (an ICE restart, or an in-place
+   * change such as audio added when sharing starts) or comes from a
+   * connection the presenter rebuilt after an unrecoverable failure. A
+   * rebuilt one carries a new DTLS fingerprint, ICE credentials, and m-line
+   * order that the old connection cannot accept, so it gets a fresh
+   * connection; an in-place renegotiation must not, or the presenter's live
+   * connection would receive an answer it cannot use. The SDP origin's
+   * session id tells them apart, as in the native viewer: it is stable across
+   * renegotiations of one connection and fresh for a new one.
+   */
+  public async acceptOffer(presenterPeerId: string, sdp: string, iceRestart = false): Promise<void> {
+    const sessionId = sdpSessionId(sdp);
+    const sameConnection =
+      iceRestart || (sessionId !== null && sessionId === this.#remoteSessionId);
+    if (this.#connection && !sameConnection) this.#closeConnection();
+    if (sessionId !== null) this.#remoteSessionId = sessionId;
     const connection = this.#connection ?? this.#createConnection(presenterPeerId);
     await connection.setRemoteDescription({ type: 'offer', sdp });
     for (const candidate of this.#queuedCandidates.splice(0)) {
@@ -76,6 +107,11 @@ export class ViewerPeerConnection {
   }
 
   public close(): void {
+    this.#closeConnection();
+    this.#remoteSessionId = null;
+  }
+
+  #closeConnection(): void {
     this.#stats?.stop();
     this.#stats = null;
     if (this.#chat) {
@@ -83,7 +119,17 @@ export class ViewerPeerConnection {
       this.#chat.onopen = null;
       this.#chat = null;
     }
-    this.#connection?.close();
+    const connection = this.#connection;
+    if (connection) {
+      // A replaced connection must not report its own teardown as the
+      // state of the connection that succeeds it.
+      connection.onicecandidate = null;
+      connection.ontrack = null;
+      connection.ondatachannel = null;
+      connection.onconnectionstatechange = null;
+      connection.oniceconnectionstatechange = null;
+      connection.close();
+    }
     this.#connection = null;
     this.#queuedCandidates = [];
     this.#stream = new MediaStream();
@@ -169,4 +215,13 @@ export class ViewerPeerConnection {
       channel.onopen = flush;
     }
   }
+}
+
+/**
+ * The `<sess-id>` field of the SDP origin (`o=`) line, or `null` when the SDP
+ * has no parseable origin.
+ */
+export function sdpSessionId(sdp: string): string | null {
+  const origin = sdp.split(/\r?\n/u).find((line) => line.startsWith('o='));
+  return origin?.slice(2).trim().split(/\s+/u)[1] ?? null;
 }

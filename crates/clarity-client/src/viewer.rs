@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clarity_media::{
     ConnectionState, FrameSink, IceState, NativeHandle, NativeVideoSurface, Playback,
@@ -11,6 +11,7 @@ use clarity_protocol::{
 };
 use secrecy::ExposeSecret;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::invite::Invitation;
 use crate::presenter::{chat_envelope, queue_chat};
@@ -27,12 +28,40 @@ const ICE_RESTART_DEBOUNCE: Duration = Duration::from_secs(3);
 /// transport does not stack restarts. A manual request bypasses this.
 const ICE_RESTART_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Where the viewer stands. Derived from the viewer's admission and its media
+/// connection rather than stored, so it cannot disagree with either:
+///
+/// ```text
+/// Connecting        not authenticated yet
+/// AwaitingApproval  authenticated; the presenter has not approved this viewer
+/// Negotiating       approved; no media connection yet, or one that has never connected
+/// Live              approved, and the media connection has connected
+/// ```
+///
+/// `Live` holds through ICE restarts and in-place renegotiations, which reuse
+/// the connection, through signaling resumes, and through transient
+/// disconnects, which [`ViewerUpdate::Connection`] reports. A rebuilt
+/// presenter connection returns to `Negotiating`; a fresh authentication
+/// under a new peer id drops the old connection and starts over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerPhase {
     Connecting,
     AwaitingApproval,
     Negotiating,
     Live,
+}
+
+impl ViewerPhase {
+    /// The phase for an admission and the media connection's progress:
+    /// `None` without a connection, `Some(established)` with one.
+    fn of(admission: &Admission, media: Option<bool>) -> Self {
+        match (admission, media) {
+            (Admission::Unauthenticated, _) => Self::Connecting,
+            (Admission::Pending { .. }, _) => Self::AwaitingApproval,
+            (Admission::Approved { .. }, Some(true)) => Self::Live,
+            (Admission::Approved { .. }, _) => Self::Negotiating,
+        }
+    }
 }
 
 /// What a host asks the running session to do.
@@ -44,7 +73,8 @@ pub enum ViewerCommand {
     SetVolume(f64),
     /// Rename this viewer for the room and for chat.
     SetDisplayName(String),
-    /// Ask the presenter for an ICE restart now.
+    /// Ask the presenter for an ICE restart now. Held until the presenter can
+    /// receive it if it is disconnected.
     RestartIce,
     /// Leave the room; only this viewer is removed.
     Leave,
@@ -82,7 +112,10 @@ pub enum ViewerUpdate {
 pub enum EndReason {
     RoomClosed,
     RoomExpired,
+    /// The presenter declined this viewer's join request.
     Rejected,
+    /// The join request expired before the presenter answered it.
+    RequestExpired,
     Kicked,
     /// [`ViewerCommand::Leave`] ended the session.
     Left,
@@ -116,6 +149,218 @@ pub struct ViewerSessionConfig {
     pub native: Option<NativeHandle>,
 }
 
+/// How far the server has admitted this viewer.
+///
+/// ```text
+/// Unauthenticated --auth:succeeded-->        Pending | Approved, as the snapshot lists this peer
+/// Pending         --viewer:approved (self)--> Approved
+/// any             --auth:succeeded-->        Pending | Approved again; under a new peer id the
+///                                            old media connection is dropped first
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Admission {
+    Unauthenticated,
+    Pending { peer_id: String },
+    Approved { peer_id: String },
+}
+
+impl Admission {
+    fn peer_id(&self) -> Option<&str> {
+        match self {
+            Self::Unauthenticated => None,
+            Self::Pending { peer_id } | Self::Approved { peer_id } => Some(peer_id),
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "unauthenticated",
+            Self::Pending { .. } => "pending",
+            Self::Approved { .. } => "approved",
+        }
+    }
+}
+
+/// The media connection to the presenter.
+///
+/// ```text
+/// None   --offer-->                                Active { established: false }  playback created
+/// Active --Connected-->                            Active { established: true }
+/// Active --ICE restart or same-session re-offer--> Active, renegotiated in place
+/// Active --plain offer, new SDP session id-->      Active { established: false }  playback recreated:
+///                                                  the presenter rebuilt its connection
+/// Active --auth:succeeded under a new peer id-->   None   the old connection is orphaned
+/// Active --session ends | playback fails-->        None
+/// ```
+enum Media {
+    None,
+    Active {
+        playback: Playback,
+        events: mpsc::UnboundedReceiver<PlaybackEvent>,
+        /// The presenter peer this connection runs to: answers, candidates,
+        /// and restart requests go here.
+        presenter: String,
+        /// The SDP origin session id of the last accepted offer; it is stable
+        /// across renegotiations of one connection and fresh for a new one.
+        session_id: Option<String>,
+        /// The connection has reached `Connected` at least once.
+        established: bool,
+    },
+}
+
+impl Media {
+    fn established(&self) -> Option<bool> {
+        match self {
+            Self::None => None,
+            Self::Active { established, .. } => Some(*established),
+        }
+    }
+}
+
+/// Whether an offer renegotiates the current connection in place: an ICE
+/// restart, or an in-place change (such as the web presenter adding audio at
+/// idle -> live) that keeps the SDP session id. Anything else comes from a
+/// rebuilt presenter connection, and only that may recreate playback:
+/// answering an in-place renegotiation from a fresh transport would hand the
+/// presenter's live connection an unusable answer.
+fn renegotiates(ice_restart: bool, offered: Option<&str>, current: Option<&str>) -> bool {
+    ice_restart || (offered.is_some() && offered == current)
+}
+
+/// When this viewer next asks the presenter for an ICE restart: the web
+/// client's `IceRestartScheduler`, plus holding a request the presenter cannot
+/// receive.
+///
+/// ```text
+/// Idle      --Failed-->                   Scheduled { at: now + cooldown left }
+/// Idle      --Disconnected-->             Scheduled { at: now + max(debounce, cooldown left) }
+/// Scheduled --Failed-->                   Scheduled { at: the earlier of the two }
+/// Scheduled | Held --Disconnected-->      unchanged
+/// Scheduled | Held --Connected | Closed--> Idle
+/// Scheduled --at, presenter reachable-->  Idle   request sent
+/// Scheduled --at, presenter unreachable--> Held
+/// Held      --presenter reachable-->      Idle   request sent
+/// any       --manual, reachable-->        Idle   request sent, cooldown bypassed
+/// any       --manual, unreachable-->      Held
+/// ```
+///
+/// Every request sent starts the cooldown, so a failure inside it is
+/// deferred to its end rather than dropped. The presenter is reachable while
+/// signaling is connected and the presenter is in the room; a request sent
+/// otherwise would be refused or dropped, and nothing would ask again.
+#[derive(Debug)]
+struct IceRestartScheduler {
+    timer: RestartTimer,
+    last_request: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartTimer {
+    Idle,
+    Scheduled { at: Instant },
+    Held,
+}
+
+impl RestartTimer {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Scheduled { .. } => "scheduled",
+            Self::Held => "held",
+        }
+    }
+}
+
+impl IceRestartScheduler {
+    fn new() -> Self {
+        Self {
+            timer: RestartTimer::Idle,
+            last_request: None,
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self.timer {
+            RestartTimer::Scheduled { at } => Some(at),
+            RestartTimer::Idle | RestartTimer::Held => None,
+        }
+    }
+
+    fn on_connection(&mut self, state: ConnectionState, now: Instant) {
+        match state {
+            ConnectionState::Failed => self.schedule(now, Duration::ZERO, true),
+            ConnectionState::Disconnected => self.schedule(now, ICE_RESTART_DEBOUNCE, false),
+            ConnectionState::Connected | ConnectionState::Closed => self.cancel(),
+            ConnectionState::New | ConnectionState::Connecting => {}
+        }
+    }
+
+    /// Arms the timer `delay` from now, never inside the cooldown. `advance`
+    /// lets it bring an armed timer forward.
+    fn schedule(&mut self, now: Instant, delay: Duration, advance: bool) {
+        let at = now + delay.max(self.cooldown_left(now));
+        match self.timer {
+            RestartTimer::Idle => self.set(RestartTimer::Scheduled { at }),
+            RestartTimer::Scheduled { at: armed } if advance && at < armed => {
+                self.set(RestartTimer::Scheduled { at });
+            }
+            RestartTimer::Scheduled { .. } | RestartTimer::Held => {}
+        }
+    }
+
+    fn cooldown_left(&self, now: Instant) -> Duration {
+        self.last_request.map_or(Duration::ZERO, |at| {
+            ICE_RESTART_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(at))
+        })
+    }
+
+    /// The scheduled time came. Returns whether to send the request now; one
+    /// the presenter cannot receive is held until it can.
+    fn on_due(&mut self, now: Instant, reachable: bool) -> bool {
+        match self.timer {
+            RestartTimer::Scheduled { at } if at <= now => self.fire(now, reachable),
+            _ => false,
+        }
+    }
+
+    /// The presenter became reachable. Returns whether a held request is to
+    /// be sent now.
+    fn on_reachable(&mut self, now: Instant) -> bool {
+        self.timer == RestartTimer::Held && self.fire(now, true)
+    }
+
+    /// A request from the person watching: bypasses the cooldown and
+    /// replaces anything scheduled. Returns whether to send it now.
+    fn request_now(&mut self, now: Instant, reachable: bool) -> bool {
+        self.fire(now, reachable)
+    }
+
+    fn cancel(&mut self) {
+        self.set(RestartTimer::Idle);
+    }
+
+    fn fire(&mut self, now: Instant, reachable: bool) -> bool {
+        if reachable {
+            self.last_request = Some(now);
+            self.set(RestartTimer::Idle);
+        } else {
+            self.set(RestartTimer::Held);
+        }
+        reachable
+    }
+
+    fn set(&mut self, next: RestartTimer) {
+        if self.timer != next {
+            tracing::debug!(
+                from = self.timer.label(),
+                to = next.label(),
+                "ice restart request"
+            );
+        }
+        self.timer = next;
+    }
+}
+
 /// Joins a room as a viewer and renders the presenter's stream until the room
 /// ends, the presenter removes the viewer, playback fails, or
 /// [`ViewerCommand::Leave`] arrives.
@@ -124,7 +369,9 @@ pub struct ViewerSessionConfig {
 /// `AwaitingApproval`; every presenter offer (initial, source change, ICE
 /// restart) renegotiates the same playback; signaling drops are ridden out
 /// with resume while media keeps flowing, and a resume rejected after the
-/// grace window falls back to a fresh join, awaiting a fresh offer.
+/// grace window falls back to a fresh join under a new peer id, which drops
+/// the orphaned playback and awaits a fresh offer. The viewer's state is an
+/// [`Admission`] and a [`Media`]; [`ViewerPhase`] is derived from the two.
 pub struct ViewerSession {
     signaling: SignalingClient,
     signaling_events: mpsc::UnboundedReceiver<SignalingEvent>,
@@ -134,25 +381,20 @@ pub struct ViewerSession {
     force_relay: bool,
     frames: Option<FrameSink>,
     native: Option<NativeHandle>,
-    phase: ViewerPhase,
-    self_peer_id: Option<String>,
-    presenter_peer_id: Option<String>,
-    /// The SDP origin session id of the last accepted offer; a non-restart
-    /// offer with a different one comes from a rebuilt presenter connection.
-    offer_session_id: Option<String>,
+    admission: Admission,
+    media: Media,
+    /// The phase last reported, so each change is reported exactly once.
+    reported_phase: ViewerPhase,
     ice: Option<IceConfiguration>,
-    playback: Option<Playback>,
-    playback_events: Option<mpsc::UnboundedReceiver<PlaybackEvent>>,
     /// Volume to apply to the current and any recreated playback.
     volume: Option<f64>,
     /// Chat sent before playback exists, flushed once it starts.
     pending_chat: Vec<String>,
-    connection: ConnectionState,
-    /// A debounced restart check is already scheduled.
-    restart_check_pending: bool,
-    restart_checks: mpsc::UnboundedSender<()>,
-    restart_check_fired: mpsc::UnboundedReceiver<()>,
-    last_restart_request: Option<Instant>,
+    restart: IceRestartScheduler,
+    /// Signaling is authenticated, so a restart request can leave.
+    signaling_connected: bool,
+    /// The presenter is in the room, so a restart request can arrive.
+    presenter_connected: bool,
     /// Fires shortly before the current ICE configuration's TURN credentials
     /// expire; an `ice:refresh` keeps restarts and rebuilds relay-capable.
     ice_refresh: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
@@ -171,7 +413,6 @@ impl ViewerSession {
             viewer_secret: config.invitation.secret.expose_secret().to_owned(),
             display_name: config.display_name.clone(),
         };
-        let (restart_checks, restart_check_fired) = mpsc::unbounded_channel();
         let (signaling, signaling_events) = SignalingClient::connect(SignalingConfig {
             url: config.invitation.signaling_url.clone(),
             origin: config.invitation.origin.clone(),
@@ -188,20 +429,15 @@ impl ViewerSession {
             force_relay: config.force_relay,
             frames: config.frames,
             native: config.native,
-            phase: ViewerPhase::Connecting,
-            self_peer_id: None,
-            presenter_peer_id: None,
-            offer_session_id: None,
+            admission: Admission::Unauthenticated,
+            media: Media::None,
+            reported_phase: ViewerPhase::Connecting,
             ice: None,
-            playback: None,
-            playback_events: None,
             volume: None,
             pending_chat: Vec::new(),
-            connection: ConnectionState::New,
-            restart_check_pending: false,
-            restart_checks,
-            restart_check_fired,
-            last_restart_request: None,
+            restart: IceRestartScheduler::new(),
+            signaling_connected: false,
+            presenter_connected: true,
             ice_refresh: None,
         }
     }
@@ -209,14 +445,21 @@ impl ViewerSession {
     pub async fn run(mut self) -> Result<EndReason, ViewerError> {
         loop {
             let playback_event = async {
-                match &mut self.playback_events {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending().await,
+                match &mut self.media {
+                    Media::Active { events, .. } => events.recv().await,
+                    Media::None => std::future::pending().await,
                 }
             };
             let ice_refresh_due = async {
                 match &mut self.ice_refresh {
                     Some(sleep) => sleep.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let restart_at = self.restart.deadline();
+            let restart_due = async move {
+                match restart_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
             };
@@ -238,15 +481,9 @@ impl ViewerSession {
                     // and re-arms the timer from its expiry.
                     self.ice_refresh = Some(Box::pin(tokio::time::sleep(ice_refresh_retry())));
                 }
-                _ = self.restart_check_fired.recv() => {
-                    // The debounce elapsed; ask for a restart only if the
-                    // connection never came back on its own.
-                    self.restart_check_pending = false;
-                    if matches!(
-                        self.connection,
-                        ConnectionState::Disconnected | ConnectionState::Failed
-                    ) {
-                        self.request_ice_restart(false);
+                () = restart_due => {
+                    if self.restart.on_due(Instant::now(), self.presenter_reachable()) {
+                        self.send_ice_restart();
                     }
                 }
                 event = playback_event => {
@@ -262,6 +499,8 @@ impl ViewerSession {
                     };
                     match event {
                         SignalingEvent::State(state) => {
+                            self.signaling_connected = state == SignalingState::Connected;
+                            self.release_restart();
                             let _ = self.updates.send(ViewerUpdate::Signaling(state));
                         }
                         SignalingEvent::Message(message) => {
@@ -283,9 +522,9 @@ impl ViewerSession {
                     .clone()
                     .unwrap_or_else(|| "Viewer".to_owned());
                 if let Some(envelope) = chat_envelope(&sender, &text) {
-                    match &self.playback {
-                        Some(playback) => playback.send_chat(&envelope),
-                        None => queue_chat(&mut self.pending_chat, envelope),
+                    match &self.media {
+                        Media::Active { playback, .. } => playback.send_chat(&envelope),
+                        Media::None => queue_chat(&mut self.pending_chat, envelope),
                     }
                 } else {
                     tracing::warn!("dropping an oversized outbound chat message");
@@ -293,7 +532,7 @@ impl ViewerSession {
             }
             ViewerCommand::SetVolume(level) => {
                 self.volume = Some(level);
-                if let Some(playback) = &self.playback {
+                if let Media::Active { playback, .. } = &self.media {
                     playback.set_volume(level);
                 }
             }
@@ -305,7 +544,15 @@ impl ViewerSession {
                     display_name: Some(name),
                 });
             }
-            ViewerCommand::RestartIce => self.request_ice_restart(true),
+            ViewerCommand::RestartIce => {
+                if matches!(self.media, Media::Active { .. })
+                    && self
+                        .restart
+                        .request_now(Instant::now(), self.presenter_reachable())
+                {
+                    self.send_ice_restart();
+                }
+            }
             ViewerCommand::Leave => return Some(self.finish(EndReason::Left, true)),
         }
         None
@@ -319,17 +566,27 @@ impl ViewerSession {
                 ice_configuration,
                 ..
             } => {
-                self.self_peer_id = Some(peer_id.clone());
+                if self
+                    .admission
+                    .peer_id()
+                    .is_some_and(|known| known != peer_id)
+                {
+                    // A fresh authentication replaced an expired resume: the
+                    // old media connection is orphaned, so drop it and await
+                    // a fresh offer, as the web viewer does.
+                    tracing::info!("rejoined under a new peer id; dropping the orphaned stream");
+                    self.drop_media();
+                }
                 self.ice_refresh = Some(Box::pin(tokio::time::sleep(ice_refresh_delay(
                     &ice_configuration.expires_at,
                 ))));
                 self.ice = Some(ice_configuration);
                 let approved = find_self(&snapshot, &peer_id)
                     .is_some_and(|viewer| viewer.viewer_state == Some(ViewerState::Approved));
-                self.set_phase(if approved {
-                    ViewerPhase::Negotiating
+                self.set_admission(if approved {
+                    Admission::Approved { peer_id }
                 } else {
-                    ViewerPhase::AwaitingApproval
+                    Admission::Pending { peer_id }
                 });
                 self.report_snapshot(&snapshot);
             }
@@ -338,17 +595,22 @@ impl ViewerSession {
                 let _ = self.updates.send(ViewerUpdate::SharingState(sharing_state));
             }
             ServerMessage::ViewerApproved { peer_id, .. } => {
-                if Some(&peer_id) == self.self_peer_id.as_ref() {
-                    self.set_phase(ViewerPhase::Negotiating);
+                if self.admission.peer_id() == Some(peer_id.as_str()) {
+                    self.set_admission(Admission::Approved { peer_id });
                 }
             }
-            ServerMessage::ViewerRejected { peer_id, .. } => {
-                if Some(&peer_id) == self.self_peer_id.as_ref() {
-                    return Ok(Some(self.finish(EndReason::Rejected, false)));
+            ServerMessage::ViewerRejected {
+                peer_id,
+                request_id,
+                ..
+            } => {
+                if self.admission.peer_id() == Some(peer_id.as_str()) {
+                    let reason = rejection_reason(request_id.as_deref());
+                    return Ok(Some(self.finish(reason, false)));
                 }
             }
             ServerMessage::ViewerKicked { peer_id, .. } => {
-                if Some(&peer_id) == self.self_peer_id.as_ref() {
+                if self.admission.peer_id() == Some(peer_id.as_str()) {
                     return Ok(Some(self.finish(EndReason::Kicked, false)));
                 }
             }
@@ -358,34 +620,27 @@ impl ViewerSession {
                 ice_restart,
                 ..
             } => {
-                self.presenter_peer_id = Some(source_peer_id);
-                self.set_phase(ViewerPhase::Negotiating);
-                // A re-offer either renegotiates the presenter's existing
-                // connection (an ICE restart, or an in-place track change such
-                // as the web presenter adding audio at idle -> live) or comes
-                // from a rebuilt one after an unrecoverable failure. Only the
-                // rebuild may recreate playback: answering an in-place
-                // renegotiation from a fresh transport would hand the
-                // presenter's live connection an unusable answer. The SDP
-                // origin's session id tells them apart; it is stable across
-                // renegotiations of one connection and fresh for a new one.
                 let session_id = sdp_session_id(&sdp).map(str::to_owned);
-                let same_connection =
-                    ice_restart || (session_id.is_some() && session_id == self.offer_session_id);
-                if !same_connection && self.playback.is_some() {
-                    self.finish_playback();
+                let in_place = match &self.media {
+                    Media::Active {
+                        session_id: current,
+                        ..
+                    } => renegotiates(ice_restart, session_id.as_deref(), current.as_deref()),
+                    Media::None => false,
+                };
+                if !in_place {
+                    self.drop_media();
                 }
-                if session_id.is_some() {
-                    self.offer_session_id = session_id;
-                }
-                self.ensure_playback()?.accept_offer(&sdp)?;
+                self.ensure_media(source_peer_id, session_id)?
+                    .accept_offer(&sdp)?;
+                self.update_phase();
             }
             ServerMessage::SignalIceCandidate {
                 candidate,
                 sdp_m_line_index,
                 ..
             } => {
-                if let Some(playback) = &self.playback {
+                if let Media::Active { playback, .. } = &self.media {
                     playback
                         .add_remote_candidate(u32::from(sdp_m_line_index.unwrap_or(0)), &candidate);
                 }
@@ -397,9 +652,12 @@ impl ViewerSession {
                 self.ice = Some(configuration);
             }
             ServerMessage::PresenterDisconnected { .. } => {
+                self.presenter_connected = false;
                 let _ = self.updates.send(ViewerUpdate::PresenterConnected(false));
             }
             ServerMessage::PresenterResumed { .. } => {
+                self.presenter_connected = true;
+                self.release_restart();
                 let _ = self.updates.send(ViewerUpdate::PresenterConnected(true));
             }
             ServerMessage::RoomClosed { .. } => {
@@ -409,7 +667,7 @@ impl ViewerSession {
                 return Ok(Some(self.finish(EndReason::RoomExpired, false)));
             }
             ServerMessage::AuthFailed { message, .. } => {
-                self.finish_playback();
+                self.drop_media();
                 return Err(ViewerError::AuthenticationFailed(message));
             }
             ServerMessage::Error { code, message, .. } => match code {
@@ -431,7 +689,7 @@ impl ViewerSession {
     fn handle_playback(&mut self, event: PlaybackEvent) -> Result<Option<EndReason>, ViewerError> {
         match event {
             PlaybackEvent::Answer { sdp } => {
-                if let Some(destination) = self.presenter_peer_id.clone() {
+                if let Some(destination) = self.presenter() {
                     self.signaling.send(ClientMessage::SignalAnswer {
                         protocol_version: PROTOCOL_VERSION,
                         request_id: new_request_id(),
@@ -444,7 +702,7 @@ impl ViewerSession {
                 candidate,
                 sdp_m_line_index,
             } => {
-                if let Some(destination) = self.presenter_peer_id.clone() {
+                if let Some(destination) = self.presenter() {
                     self.signaling.send(ClientMessage::SignalIceCandidate {
                         protocol_version: PROTOCOL_VERSION,
                         request_id: new_request_id(),
@@ -456,18 +714,17 @@ impl ViewerSession {
                 }
             }
             PlaybackEvent::ConnectionState(state) => {
-                self.connection = state;
-                match state {
-                    ConnectionState::Connected => self.set_phase(ViewerPhase::Live),
-                    // Ask the presenter to restart if this side sees the
-                    // connection fail — the presenter may not observe the same
-                    // failure, so the request covers an asymmetric break.
-                    ConnectionState::Failed => self.request_ice_restart(false),
-                    // A disconnect often heals on its own; give it the
-                    // debounce window before asking for a restart.
-                    ConnectionState::Disconnected => self.schedule_restart_check(),
-                    _ => {}
+                if state == ConnectionState::Connected
+                    && let Media::Active { established, .. } = &mut self.media
+                {
+                    *established = true;
                 }
+                // A failure this side sees asks the presenter to restart (the
+                // presenter may not observe the same failure, so the request
+                // covers an asymmetric break); a disconnect, which often heals
+                // on its own, asks only after the debounce.
+                self.restart.on_connection(state, Instant::now());
+                self.update_phase();
                 let _ = self.updates.send(ViewerUpdate::Connection(state));
             }
             PlaybackEvent::IceState(state) => {
@@ -488,7 +745,7 @@ impl ViewerSession {
                 }
             },
             PlaybackEvent::Ended { reason } => {
-                self.finish_playback();
+                self.drop_media();
                 self.signaling.disconnect(true);
                 return Err(ViewerError::Playback(reason));
             }
@@ -496,64 +753,87 @@ impl ViewerSession {
         Ok(None)
     }
 
-    /// Schedules a debounced connectivity check; when it fires, a connection
-    /// still down asks the presenter for an ICE restart.
-    fn schedule_restart_check(&mut self) {
-        if self.restart_check_pending {
-            return;
+    fn presenter(&self) -> Option<String> {
+        match &self.media {
+            Media::Active { presenter, .. } => Some(presenter.clone()),
+            Media::None => None,
         }
-        self.restart_check_pending = true;
-        let checks = self.restart_checks.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(ICE_RESTART_DEBOUNCE).await;
-            let _ = checks.send(());
-        });
     }
 
-    fn request_ice_restart(&mut self, manual: bool) {
-        if !manual
-            && self
-                .last_restart_request
-                .is_some_and(|at| at.elapsed() < ICE_RESTART_MIN_INTERVAL)
-        {
-            return;
+    /// A restart request reaches the presenter only while signaling is up and
+    /// the presenter is in the room.
+    fn presenter_reachable(&self) -> bool {
+        self.signaling_connected && self.presenter_connected
+    }
+
+    /// Sends a held restart request once the presenter can receive it.
+    fn release_restart(&mut self) {
+        if self.presenter_reachable() && self.restart.on_reachable(Instant::now()) {
+            self.send_ice_restart();
         }
-        let Some(destination) = self.presenter_peer_id.clone() else {
-            return;
+    }
+
+    fn send_ice_restart(&self) {
+        if let Some(destination) = self.presenter() {
+            self.signaling.send(ClientMessage::SignalIceRestart {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: new_request_id(),
+                destination_peer_id: destination,
+            });
+        }
+    }
+
+    /// The playback for an offer from `presenter`, created when there is
+    /// none; an existing one is renegotiated in place.
+    fn ensure_media(
+        &mut self,
+        presenter: String,
+        session_id: Option<String>,
+    ) -> Result<&Playback, ViewerError> {
+        match &mut self.media {
+            Media::Active {
+                presenter: current,
+                session_id: current_session,
+                ..
+            } => {
+                *current = presenter;
+                if session_id.is_some() {
+                    *current_session = session_id;
+                }
+            }
+            Media::None => {
+                let ice = self.ice.clone().ok_or_else(|| {
+                    ViewerError::Playback("an offer arrived before the ICE configuration".into())
+                })?;
+                let (playback, events) = Playback::start(PlaybackConfig {
+                    ice,
+                    force_relay: self.force_relay,
+                    frames: self.frames.clone(),
+                    native: self.native,
+                    audio_samples: None,
+                })?;
+                if let Some(surface) = playback.native_surface() {
+                    let _ = self.updates.send(ViewerUpdate::NativeSurface(surface));
+                }
+                if let Some(level) = self.volume {
+                    playback.set_volume(level);
+                }
+                for envelope in self.pending_chat.drain(..) {
+                    playback.send_chat(&envelope);
+                }
+                self.media = Media::Active {
+                    playback,
+                    events,
+                    presenter,
+                    session_id,
+                    established: false,
+                };
+            }
+        }
+        let Media::Active { playback, .. } = &self.media else {
+            unreachable!("media was just ensured");
         };
-        self.last_restart_request = Some(Instant::now());
-        self.signaling.send(ClientMessage::SignalIceRestart {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: new_request_id(),
-            destination_peer_id: destination,
-        });
-    }
-
-    fn ensure_playback(&mut self) -> Result<&Playback, ViewerError> {
-        if self.playback.is_none() {
-            let ice = self.ice.clone().ok_or_else(|| {
-                ViewerError::Playback("an offer arrived before the ICE configuration".into())
-            })?;
-            let (playback, events) = Playback::start(PlaybackConfig {
-                ice,
-                force_relay: self.force_relay,
-                frames: self.frames.clone(),
-                native: self.native,
-                audio_samples: None,
-            })?;
-            if let Some(surface) = playback.native_surface() {
-                let _ = self.updates.send(ViewerUpdate::NativeSurface(surface));
-            }
-            if let Some(level) = self.volume {
-                playback.set_volume(level);
-            }
-            for envelope in self.pending_chat.drain(..) {
-                playback.send_chat(&envelope);
-            }
-            self.playback = Some(playback);
-            self.playback_events = Some(events);
-        }
-        Ok(self.playback.as_ref().expect("playback just ensured"))
+        Ok(playback)
     }
 
     fn report_snapshot(&mut self, snapshot: &RoomSnapshot) {
@@ -563,30 +843,62 @@ impl ViewerSession {
         let _ = self.updates.send(ViewerUpdate::RoomExpiry {
             expires_in_seconds: snapshot.expires_in_seconds,
         });
+        self.presenter_connected = snapshot.presenter_connected;
+        self.release_restart();
         let _ = self.updates.send(ViewerUpdate::PresenterConnected(
             snapshot.presenter_connected,
         ));
     }
 
-    fn set_phase(&mut self, phase: ViewerPhase) {
-        if self.phase != phase {
-            self.phase = phase;
+    fn set_admission(&mut self, admission: Admission) {
+        if self.admission != admission {
+            tracing::debug!(
+                from = self.admission.label(),
+                to = admission.label(),
+                "viewer admission"
+            );
+            self.admission = admission;
+        }
+        self.update_phase();
+    }
+
+    /// Reports the phase derived from the current admission and media, when
+    /// it changed.
+    fn update_phase(&mut self) {
+        let phase = ViewerPhase::of(&self.admission, self.media.established());
+        if self.reported_phase != phase {
+            tracing::debug!(from = ?self.reported_phase, to = ?phase, "viewer phase");
+            self.reported_phase = phase;
             let _ = self.updates.send(ViewerUpdate::Phase(phase));
         }
     }
 
     fn finish(&mut self, reason: EndReason, announce_leave: bool) -> EndReason {
-        self.finish_playback();
+        self.drop_media();
         self.signaling.disconnect(announce_leave);
         reason
     }
 
-    fn finish_playback(&mut self) {
-        self.playback_events = None;
-        if let Some(playback) = self.playback.take() {
+    /// Closes the playback, if any; a pending restart request goes with it.
+    fn drop_media(&mut self) {
+        if let Media::Active {
+            playback, events, ..
+        } = std::mem::replace(&mut self.media, Media::None)
+        {
+            drop(events);
             playback.close();
         }
-        self.connection = ConnectionState::New;
+        self.restart.cancel();
+    }
+}
+
+/// Why a `viewer:rejected` for this viewer ended the session. A presenter's
+/// rejection always carries the request id of its `viewer:reject`; the server
+/// expiring an unanswered request sends none.
+fn rejection_reason(request_id: Option<&str>) -> EndReason {
+    match request_id {
+        Some(_) => EndReason::Rejected,
+        None => EndReason::RequestExpired,
     }
 }
 
@@ -607,4 +919,170 @@ fn find_self<'a>(
         .iter()
         .chain(snapshot.approved_viewers.iter())
         .find(|viewer| viewer.peer_id == peer_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seconds(value: f64) -> Duration {
+        Duration::from_secs_f64(value)
+    }
+
+    #[test]
+    fn the_phase_follows_admission_and_the_media_connection() {
+        let pending = Admission::Pending {
+            peer_id: "self".into(),
+        };
+        let approved = Admission::Approved {
+            peer_id: "self".into(),
+        };
+        assert_eq!(
+            ViewerPhase::of(&Admission::Unauthenticated, None),
+            ViewerPhase::Connecting
+        );
+        assert_eq!(
+            ViewerPhase::of(&pending, None),
+            ViewerPhase::AwaitingApproval
+        );
+        assert_eq!(ViewerPhase::of(&approved, None), ViewerPhase::Negotiating);
+        assert_eq!(
+            ViewerPhase::of(&approved, Some(false)),
+            ViewerPhase::Negotiating
+        );
+        assert_eq!(ViewerPhase::of(&approved, Some(true)), ViewerPhase::Live);
+    }
+
+    /// An ICE restart or same-session re-offer keeps the established
+    /// connection, so the phase stays `Live` while video plays. Before, every
+    /// offer set `Negotiating`, and nothing set `Live` again unless the
+    /// connection happened to leave and re-enter `Connected`.
+    #[test]
+    fn only_a_rebuilt_presenter_connection_replaces_playback() {
+        assert!(renegotiates(true, Some("2"), Some("1")), "an ICE restart");
+        assert!(renegotiates(false, Some("1"), Some("1")), "same session");
+        assert!(!renegotiates(false, Some("2"), Some("1")), "a rebuild");
+        assert!(!renegotiates(false, None, None), "no origin to compare");
+        assert!(!renegotiates(false, Some("1"), None));
+    }
+
+    #[test]
+    fn a_failure_asks_at_once_and_a_disconnect_after_the_debounce() {
+        let t0 = Instant::now();
+        let mut scheduler = IceRestartScheduler::new();
+        scheduler.on_connection(ConnectionState::Disconnected, t0);
+        assert_eq!(scheduler.deadline(), Some(t0 + ICE_RESTART_DEBOUNCE));
+        assert!(!scheduler.on_due(t0 + seconds(2.9), true), "not due yet");
+        assert!(scheduler.on_due(t0 + ICE_RESTART_DEBOUNCE, true));
+        assert_eq!(scheduler.deadline(), None);
+
+        let mut scheduler = IceRestartScheduler::new();
+        scheduler.on_connection(ConnectionState::Failed, t0);
+        assert_eq!(scheduler.deadline(), Some(t0));
+    }
+
+    #[test]
+    fn a_failure_brings_a_pending_disconnect_check_forward() {
+        let t0 = Instant::now();
+        let mut scheduler = IceRestartScheduler::new();
+        scheduler.on_connection(ConnectionState::Disconnected, t0);
+        scheduler.on_connection(ConnectionState::Failed, t0 + seconds(1.0));
+        assert_eq!(scheduler.deadline(), Some(t0 + seconds(1.0)));
+        scheduler.on_connection(ConnectionState::Disconnected, t0 + seconds(1.5));
+        assert_eq!(
+            scheduler.deadline(),
+            Some(t0 + seconds(1.0)),
+            "a later disconnect does not push it back"
+        );
+    }
+
+    /// A one-sided break that fails again inside the cooldown is asked about
+    /// when the cooldown ends. Before, the request was dropped and never
+    /// repeated.
+    #[test]
+    fn a_failure_during_the_cooldown_is_deferred_not_dropped() {
+        let t0 = Instant::now();
+        let mut scheduler = IceRestartScheduler::new();
+        scheduler.on_connection(ConnectionState::Failed, t0);
+        assert!(scheduler.on_due(t0, true));
+
+        scheduler.on_connection(ConnectionState::Failed, t0 + seconds(2.0));
+        assert_eq!(scheduler.deadline(), Some(t0 + ICE_RESTART_MIN_INTERVAL));
+        assert!(scheduler.on_due(t0 + ICE_RESTART_MIN_INTERVAL, true));
+
+        scheduler.on_connection(ConnectionState::Disconnected, t0 + seconds(6.0));
+        assert_eq!(
+            scheduler.deadline(),
+            Some(t0 + ICE_RESTART_MIN_INTERVAL + ICE_RESTART_MIN_INTERVAL),
+            "the cooldown outlasts the debounce here"
+        );
+    }
+
+    /// A debounce armed by a disconnect that healed must not fire into a
+    /// later episode. Before, the spawned timer outlived the reconnect.
+    #[test]
+    fn reconnecting_cancels_a_scheduled_request() {
+        let t0 = Instant::now();
+        let mut scheduler = IceRestartScheduler::new();
+        scheduler.on_connection(ConnectionState::Disconnected, t0);
+        scheduler.on_connection(ConnectionState::Connected, t0 + seconds(1.0));
+        assert_eq!(scheduler.deadline(), None);
+        assert!(!scheduler.on_due(t0 + ICE_RESTART_DEBOUNCE, true));
+
+        scheduler.on_connection(ConnectionState::Disconnected, t0 + seconds(2.0));
+        assert_eq!(
+            scheduler.deadline(),
+            Some(t0 + seconds(2.0) + ICE_RESTART_DEBOUNCE),
+            "a new episode gets the full debounce"
+        );
+        scheduler.on_connection(ConnectionState::Closed, t0 + seconds(3.0));
+        assert_eq!(scheduler.deadline(), None);
+    }
+
+    /// A request due while the presenter cannot receive it waits for the
+    /// presenter instead of being refused and forgotten.
+    #[test]
+    fn a_request_the_presenter_cannot_receive_is_held_until_it_can() {
+        let t0 = Instant::now();
+        let mut scheduler = IceRestartScheduler::new();
+        scheduler.on_connection(ConnectionState::Failed, t0);
+        assert!(!scheduler.on_due(t0, false));
+        assert_eq!(scheduler.timer, RestartTimer::Held);
+        scheduler.on_connection(ConnectionState::Failed, t0 + seconds(1.0));
+        assert_eq!(scheduler.timer, RestartTimer::Held, "still held");
+        assert!(scheduler.on_reachable(t0 + seconds(9.0)));
+        assert_eq!(scheduler.timer, RestartTimer::Idle);
+        assert!(!scheduler.on_reachable(t0 + seconds(9.5)), "sent once");
+
+        scheduler.on_connection(ConnectionState::Failed, t0 + seconds(20.0));
+        assert!(!scheduler.on_due(t0 + seconds(20.0), false));
+        scheduler.on_connection(ConnectionState::Connected, t0 + seconds(21.0));
+        assert!(
+            !scheduler.on_reachable(t0 + seconds(22.0)),
+            "a recovered connection needs no restart"
+        );
+    }
+
+    #[test]
+    fn an_unanswered_request_that_expires_is_not_reported_as_declined() {
+        assert_eq!(rejection_reason(Some("reject-1")), EndReason::Rejected);
+        assert_eq!(rejection_reason(None), EndReason::RequestExpired);
+    }
+
+    #[test]
+    fn a_manual_request_bypasses_the_cooldown() {
+        let t0 = Instant::now();
+        let mut scheduler = IceRestartScheduler::new();
+        scheduler.on_connection(ConnectionState::Failed, t0);
+        assert!(scheduler.on_due(t0, true));
+        assert!(scheduler.request_now(t0 + seconds(1.0), true));
+        scheduler.on_connection(ConnectionState::Disconnected, t0 + seconds(1.0));
+        assert!(
+            scheduler.request_now(t0 + seconds(1.5), true),
+            "and replaces the scheduled check"
+        );
+        assert_eq!(scheduler.deadline(), None);
+        assert!(!scheduler.request_now(t0 + seconds(2.0), false));
+        assert_eq!(scheduler.timer, RestartTimer::Held);
+    }
 }
