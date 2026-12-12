@@ -5276,7 +5276,6 @@ mod tests {
         broadcast
             .add_viewer(LIVE, SETTINGS)
             .expect("the viewer rebuilds");
-        answer_settled(&retired_webrtc, &broadcast.shared, &retired);
         let (rebuilt, rebuilt_webrtc) = connection(&broadcast, LIVE);
         assert!(!Arc::ptr_eq(&retired, &rebuilt));
         assert!(!retired.is_live());
@@ -5289,9 +5288,14 @@ mod tests {
                 .is_some()
         })
         .await;
+        // GStreamer may already have fired on-negotiation-needed during
+        // startup. Fold a request explicitly so both schedules have a
+        // follow-up that the retired answer must leave intact.
+        assert!(!rebuilt.request_offer(false));
+        answer_settled(&retired_webrtc, &broadcast.shared, &retired);
         assert_eq!(
             *rebuilt.pacing.lock().expect("offer pacing lock"),
-            awaiting(false, false, 0),
+            awaiting(true, false, 0),
             "the rebuilt offer awaits its own answer"
         );
         close_and_drain(broadcast);
