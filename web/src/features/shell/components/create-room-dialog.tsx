@@ -2,7 +2,14 @@ import { useEffect } from 'react';
 
 import { CreateRoomForm } from '@/features/room-creation/components/create-room-form';
 
-export function CreateRoomDialog({ onClose }: { onClose: () => void }) {
+export function CreateRoomDialog({
+  onClose,
+  onCreated,
+}: {
+  onClose: () => void;
+  /** The room was created and the app has moved to it. */
+  onCreated: () => void;
+}) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
@@ -26,7 +33,7 @@ export function CreateRoomDialog({ onClose }: { onClose: () => void }) {
             ×
           </button>
         </div>
-        <CreateRoomForm />
+        <CreateRoomForm onCreated={onCreated} />
       </div>
     </div>
   );

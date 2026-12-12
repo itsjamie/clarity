@@ -5,17 +5,14 @@
 
 import type { ExternalStateStore } from '@/hooks/use-session-state';
 import { friendCodeForPublicKey } from './friend-code';
+import {
+  identityTransition,
+  initialIdentityState,
+  type IdentityEvent,
+  type IdentityState,
+} from './identity-machine';
 
-export type IdentityStatus = 'loading' | 'unsupported' | 'absent' | 'ready';
-
-export interface IdentityState {
-  status: IdentityStatus;
-  friendCode: string | null;
-  publicKeyBase64: string | null;
-  displayName: string;
-  deviceLabel: string;
-  createdAt: number | null;
-}
+export type { IdentityState, IdentityStatus } from './identity-machine';
 
 export interface StoredIdentityKeys {
   privateKey: CryptoKey;
@@ -52,14 +49,10 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
     this.#keys = options.keys ?? new IndexedDbKeyStorage();
     this.#storage = options.storage ?? window.localStorage;
     this.#subtle = options.subtle ?? globalThis.crypto?.subtle;
-    this.#state = {
-      status: 'loading',
-      friendCode: null,
-      publicKeyBase64: null,
+    this.#state = initialIdentityState({
       displayName: this.#storage.getItem(identityKeys.displayName) ?? '',
       deviceLabel: this.#storage.getItem(identityKeys.deviceLabel) ?? 'This browser',
-      createdAt: null,
-    };
+    });
   }
 
   public getSnapshot = (): IdentityState => this.#state;
@@ -75,10 +68,13 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
     return this.#loading;
   }
 
-  /** Generates a fresh identity for this browser, replacing any existing one. */
+  /**
+   * Generates a fresh identity for this browser, replacing any existing one.
+   * On failure an existing identity stays loaded and the promise rejects.
+   */
   public async create(displayName: string, deviceLabel?: string): Promise<void> {
     if (!this.#subtle) {
-      this.#patch({ status: 'unsupported' });
+      this.#apply({ type: 'key-generation-failed' });
       throw new Error('This browser cannot create an identity key.');
     }
     let pair: CryptoKeyPair;
@@ -88,7 +84,7 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
         'verify',
       ]);
     } catch {
-      this.#patch({ status: 'unsupported' });
+      this.#apply({ type: 'key-generation-failed' });
       throw new Error('This browser cannot create an Ed25519 identity key.');
     }
     const publicKeyRaw = await this.#subtle.exportKey('raw', pair.publicKey);
@@ -99,7 +95,10 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
     await this.#adopt(pair.privateKey, publicKeyRaw, createdAt);
   }
 
-  /** Generates a new key pair, invalidating the old friend code. Names stay. */
+  /**
+   * Generates a new key pair, invalidating the old friend code. Names stay.
+   * A failed rotation keeps the current identity and rejects.
+   */
   public async rotate(): Promise<void> {
     await this.create(this.#state.displayName, this.#state.deviceLabel);
   }
@@ -120,29 +119,29 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
   public setDisplayName(displayName: string): void {
     const trimmed = displayName.trim();
     this.#storage.setItem(identityKeys.displayName, trimmed);
-    this.#patch({ displayName: trimmed });
+    this.#apply({ type: 'renamed', displayName: trimmed });
   }
 
   public setDeviceLabel(deviceLabel: string): void {
     const trimmed = deviceLabel.trim();
     this.#storage.setItem(identityKeys.deviceLabel, trimmed);
-    this.#patch({ deviceLabel: trimmed });
+    this.#apply({ type: 'renamed', deviceLabel: trimmed });
   }
 
   async #load(): Promise<void> {
     if (!this.#subtle) {
-      this.#patch({ status: 'unsupported' });
+      this.#apply({ type: 'missing', supported: false });
       return;
     }
     try {
       const stored = await this.#keys.load();
       if (!stored) {
-        this.#patch({ status: (await this.#supportsEd25519()) ? 'absent' : 'unsupported' });
+        this.#apply({ type: 'missing', supported: await this.#supportsEd25519() });
         return;
       }
       await this.#adopt(stored.privateKey, stored.publicKeyRaw, stored.createdAt);
     } catch {
-      this.#patch({ status: (await this.#supportsEd25519()) ? 'absent' : 'unsupported' });
+      this.#apply({ type: 'missing', supported: await this.#supportsEd25519() });
     }
   }
 
@@ -161,17 +160,20 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
     createdAt: number,
   ): Promise<void> {
     const publicKey = new Uint8Array(publicKeyRaw);
+    const friendCode = await friendCodeForPublicKey(publicKey, this.#subtle);
     this.#privateKey = privateKey;
-    this.#patch({
-      status: 'ready',
-      friendCode: await friendCodeForPublicKey(publicKey, this.#subtle),
+    this.#apply({
+      type: 'adopted',
+      friendCode,
       publicKeyBase64: bytesToBase64(publicKey),
       createdAt,
     });
   }
 
-  #patch(patch: Partial<IdentityState>): void {
-    this.#state = { ...this.#state, ...patch };
+  #apply(event: IdentityEvent): void {
+    const next = identityTransition(this.#state, event);
+    if (next === this.#state) return;
+    this.#state = next;
     this.#listeners.forEach((listener) => listener());
   }
 }

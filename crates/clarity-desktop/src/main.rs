@@ -8,6 +8,7 @@
 
 mod capture;
 mod chrome;
+mod host;
 mod presence;
 mod presenter;
 mod room;
@@ -18,15 +19,16 @@ mod state;
 mod theme;
 mod ui;
 mod viewer;
+mod watch;
 
 use std::sync::Arc;
 
-use clarity_client::presenter::PresenterCommand as PresenterSessionCommand;
 use clarity_client::signaling::SessionIdentity;
-use clarity_client::viewer::ViewerCommand as ViewerSessionCommand;
 use clarity_protocol::RoomAccessPolicy;
 use eframe::egui;
-use state::{AppState, RoomAccess, Screen};
+use state::{
+    AppState, Mode, Overlay, PresenceLinkState, RoomAccess, Screen, Session, SessionStart,
+};
 use theme::Palette;
 
 fn main() -> eframe::Result<()> {
@@ -56,14 +58,8 @@ fn main() -> eframe::Result<()> {
             theme::install_fonts(&cc.egui_ctx);
             configure_style(&cc.egui_ctx, &Palette::clarity());
             let mut state = AppState::new(store);
-            if let Some(scene) = std::env::var_os("CLARITY_SCENE") {
-                state.apply_scene(&scene.to_string_lossy());
-            }
             if std::env::var_os("CLARITY_SEED_DEMO").is_some() {
                 seed_demo_presence(&mut state);
-            }
-            if std::env::var_os("CLARITY_SEED_PRESENT").is_some() {
-                seed_demo_presenter(&mut state);
             }
             // Dev/screenshot aid: auto-join a room by URL on launch.
             if let Some(url) = std::env::var_os("CLARITY_VIEW_URL") {
@@ -76,7 +72,18 @@ fn main() -> eframe::Result<()> {
             {
                 state.open_room();
             }
-            Ok(Box::new(ClarityApp::new(state)))
+            let mut app = ClarityApp::new(state);
+            if let Some(scene) = std::env::var_os("CLARITY_SEED_PRESENT") {
+                app.seed_demo_presenter(&cc.egui_ctx, &scene.to_string_lossy());
+            }
+            if let Some(scene) = std::env::var_os("CLARITY_SEED_WATCH") {
+                seed_demo_viewer(&mut app.state, &scene.to_string_lossy());
+            }
+            // Last, so a scene can place overlays and tabs over seeded state.
+            if let Some(scene) = std::env::var_os("CLARITY_SCENE") {
+                app.state.apply_scene(&scene.to_string_lossy());
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -85,16 +92,14 @@ struct ClarityApp {
     pal: Palette,
     state: AppState,
     capture: capture::Capture,
-    /// One runtime shared by the presence and presenter connections, created on
+    /// One runtime shared by the presence and session connections, created on
     /// first async need.
     runtime: Option<tokio::runtime::Runtime>,
     presence: Option<presence::PresenceLink>,
-    presenter: Option<presenter::PresenterLink>,
-    viewer: Option<viewer::ViewerLink>,
-    /// The room id last announced to presence. The server keeps the announced
-    /// room's viewer count and sharing state current on its own, so one
-    /// announcement per room is enough.
-    announced_room: Option<String>,
+    /// The server address the presence state was last derived from, so a
+    /// changed address restarts the link and an unusable one is not retried
+    /// every frame.
+    presence_server: Option<String>,
 }
 
 impl ClarityApp {
@@ -105,9 +110,7 @@ impl ClarityApp {
             capture: capture::Capture::from_env(),
             runtime: None,
             presence: None,
-            presenter: None,
-            viewer: None,
-            announced_room: None,
+            presence_server: None,
         }
     }
 
@@ -130,17 +133,29 @@ impl ClarityApp {
         std::env::var_os("CLARITY_SHOT").is_some()
     }
 
-    /// Starts the presence connection once an identity exists, and keeps its
-    /// subscription and the presence view current.
+    /// Starts the presence connection once an identity exists — and again
+    /// whenever the server address changes — and keeps its subscription and
+    /// the presence view current.
     fn drive_presence(&mut self, ctx: &egui::Context) {
         if self.offline_mode() {
             return;
         }
-        if self.presence.is_none()
-            && self.state.store.identity.is_some()
-            && let Some(handle) = self.runtime()
-        {
-            self.presence = presence::PresenceLink::start(&handle, ctx, &self.state.store);
+        let server = &self.state.store.settings.signaling_server;
+        if self.state.store.identity.is_some() && self.presence_server.as_ref() != Some(server) {
+            // First start, or a new address: friends seen on the old server
+            // say nothing about the new one.
+            self.presence_server = Some(server.clone());
+            self.presence = None;
+            self.state.presence_view = state::PresenceView::default();
+            if let Some(handle) = self.runtime() {
+                self.presence = presence::PresenceLink::start(&handle, ctx, &self.state.store);
+                self.state.presence_view.link = match self.presence {
+                    Some(_) => PresenceLinkState::Running(
+                        clarity_client::presence::PresenceState::Connecting,
+                    ),
+                    None => PresenceLinkState::InvalidServer,
+                };
+            }
         }
         if let Some(link) = &mut self.presence {
             link.pump(&mut self.state.presence_view);
@@ -183,77 +198,47 @@ impl ClarityApp {
         }
     }
 
-    /// Handles room and sharing requests, forwards chat, and pumps the
-    /// presenter session, announcing the hosted room to friends through
-    /// presence.
-    fn drive_presenter(&mut self, ctx: &egui::Context) {
-        if self.offline_mode() {
-            return;
-        }
-        for command in std::mem::take(&mut self.state.presenter_commands) {
-            match command {
-                state::PresenterCommand::OpenRoom => self.open_room(ctx),
-                state::PresenterCommand::StartShare | state::PresenterCommand::ChangeSource => {
-                    let source = share_source();
-                    // Windows has no system picker: the app lists displays
-                    // and windows itself, and the choice returns as
-                    // `ShareTarget`.
-                    #[cfg(windows)]
-                    if self.presenter.is_some() && matches!(source, presenter::Source::Screen) {
-                        self.state.open_source_picker();
-                        continue;
-                    }
-                    if let Some(link) = &self.presenter {
-                        link.share(source);
-                    }
-                }
-                #[cfg(windows)]
-                state::PresenterCommand::ShareTarget(target) => {
-                    if let Some(link) = &self.presenter {
-                        link.share(presenter::Source::Target(target));
-                    }
-                }
-                state::PresenterCommand::PauseShare => {
-                    self.presenter_command(PresenterSessionCommand::PauseShare);
-                }
-                state::PresenterCommand::ResumeShare => {
-                    self.presenter_command(PresenterSessionCommand::ResumeShare);
-                }
-                state::PresenterCommand::StopShare => {
-                    self.presenter_command(PresenterSessionCommand::StopShare);
-                }
-                state::PresenterCommand::CloseRoom => {
-                    self.state.presenter_view.status = "Closing the room…".to_owned();
-                    self.presenter_command(PresenterSessionCommand::CloseRoom);
-                }
-                state::PresenterCommand::Leave => self.detach_presenter(),
-                state::PresenterCommand::Approve(peer_id) => {
-                    self.presenter_command(PresenterSessionCommand::ApproveViewer(peer_id));
-                }
-                state::PresenterCommand::Deny(peer_id) => {
-                    self.presenter_command(PresenterSessionCommand::RejectViewer(peer_id));
-                }
+    /// Starts the session the UI asked for, pumps the live one, keeps the
+    /// overlay consistent with it, and announces a hosted room to friends.
+    fn drive_session(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let offline = self.offline_mode();
+        match self.state.pending_start.take() {
+            // Screenshot mode must not open network connections, except to
+            // join a room explicitly named for a live capture.
+            Some(SessionStart::Open) if !offline => self.open_room(ctx),
+            Some(SessionStart::Join(url))
+                if !offline || std::env::var_os("CLARITY_VIEW_URL").is_some() =>
+            {
+                self.join_room(ctx, frame, &url);
             }
+            _ => {}
         }
-        if let Some(link) = &self.presenter {
-            for text in self.state.chat_out.drain(..) {
-                link.chat(text);
-            }
+        match &mut self.state.session {
+            Session::Hosting { link, view } => link.pump(ctx, view),
+            Session::Watching { link, view } => link.pump(ctx, view),
+            Session::None => {}
         }
-        if let Some(link) = &mut self.presenter {
-            link.pump(ctx, &mut self.state.presenter_view);
+        if !offline {
+            self.state.reconcile_overlay();
+            self.announce_hosting();
         }
-        self.state.presenter_view.active = self.presenter.is_some();
-        self.announce_hosting();
     }
 
     /// Creates the room named by the create modal's choices and hosts it,
     /// starting idle (unless a dev aid asks for an immediate synthetic share).
+    /// A viewing session leaves first.
     fn open_room(&mut self, ctx: &egui::Context) {
+        if state::decide(self.state.session.role(), state::Start::Open) == state::Decision::Refuse {
+            return;
+        }
         let Some(handle) = self.runtime() else {
             return;
         };
         let mut config = presenter::PresenterConfig::from_settings(&self.state.store.settings);
+        #[cfg(windows)]
+        if self.state.share_all_audio {
+            config.audio_scope = presenter::AudioScope::All;
+        }
         config.expires_in_seconds = self.state.new_room_expiry.seconds();
         config.display_name = self
             .state
@@ -285,99 +270,21 @@ impl ClarityApp {
         if std::env::var_os("CLARITY_PRESENT_SYNTHETIC").is_some() {
             config.initial_source = Some(presenter::Source::Synthetic);
         }
-        self.state.presenter_view = state::PresenterView {
-            active: true,
-            status: "Creating room…".to_owned(),
-            target_ceiling_kbps: presenter::bitrate_for(config.profile),
-            ..Default::default()
-        };
-        self.announced_room = None;
-        self.presenter = Some(presenter::PresenterLink::start(&handle, ctx, config));
+        self.state.set_session(Session::None);
+        let view = host::PresenterView::creating(presenter::bitrate_for(config.profile));
+        let link = presenter::PresenterLink::start(&handle, ctx, config);
+        self.state.set_session(Session::Hosting { link, view });
     }
 
-    fn presenter_command(&self, command: PresenterSessionCommand) {
-        if let Some(link) = &self.presenter {
-            link.command(command);
-        }
-    }
-
-    /// Detaches from the hosted room. Dropping the link drops the session's
-    /// command channel, which the session treats as Leave: the room stays open
-    /// and resumable on the server.
-    fn detach_presenter(&mut self) {
-        self.presenter = None;
-        self.state.presenter_view = state::PresenterView::default();
-        if self.announced_room.take().is_some()
-            && let Some(presence) = &self.presence
+    /// Joins the room at `url`, leaving any room being watched first.
+    fn join_room(&mut self, ctx: &egui::Context, frame: &eframe::Frame, url: &str) {
+        if state::decide(self.state.session.role(), state::Start::Join(url))
+            != state::Decision::Proceed
         {
-            presence.announce(None);
-        }
-        self.state.go(state::Screen::Home);
-    }
-
-    /// Handles join/leave requests and pumps the viewing session, uploading the
-    /// latest decoded frame to a texture (or, behind `CLARITY_NATIVE_VIDEO=1`,
-    /// rendering on a native subsurface below the window).
-    fn drive_viewer(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        // The viewer runs during a screenshot only when explicitly asked to join
-        // a URL, so a live capture can show real video.
-        if self.offline_mode() && std::env::var_os("CLARITY_VIEW_URL").is_none() {
             return;
         }
-        for command in std::mem::take(&mut self.state.viewer_commands) {
-            match command {
-                state::ViewerCommand::Join(url) => self.join_room(ctx, frame, &url),
-                state::ViewerCommand::Leave => {
-                    // Dropping the link drops the command channel; the session
-                    // announces the leave and only this viewer is removed.
-                    self.viewer = None;
-                    self.state.viewer_view = state::ViewerView::default();
-                    self.state.go(state::Screen::Home);
-                }
-                state::ViewerCommand::SetVolume(level) => {
-                    if let Some(link) = &self.viewer {
-                        link.command(ViewerSessionCommand::SetVolume(level));
-                    }
-                }
-                state::ViewerCommand::SetName(name) => {
-                    if let Some(link) = &self.viewer {
-                        link.command(ViewerSessionCommand::SetDisplayName(name));
-                    }
-                }
-                state::ViewerCommand::RestartIce => {
-                    if let Some(link) = &self.viewer {
-                        link.command(ViewerSessionCommand::RestartIce);
-                    }
-                }
-            }
-        }
-        if self.presenter.is_none() {
-            if let Some(link) = &self.viewer {
-                for text in self.state.chat_out.drain(..) {
-                    link.chat(text);
-                }
-            } else {
-                self.state.chat_out.clear();
-            }
-        }
-        if let Some(link) = &mut self.viewer {
-            link.pump(ctx, &mut self.state.viewer_view);
-        }
-        self.state.viewer_view.active = self.viewer.is_some();
-    }
-
-    fn join_room(&mut self, ctx: &egui::Context, frame: &eframe::Frame, url: &str) {
         let Some(handle) = self.runtime() else {
             return;
-        };
-        self.state.viewer_view = state::ViewerView {
-            active: true,
-            status: "Connecting…".to_owned(),
-            presenter_connected: true,
-            room_code: clarity_client::invite::parse_invitation(url)
-                .ok()
-                .map(|invitation| invitation.room_id),
-            ..Default::default()
         };
         let config = viewer::ViewerConfig {
             display_name: self
@@ -389,47 +296,55 @@ impl ClarityApp {
             identity: session_identity(&self.state.store),
             force_relay: self.state.store.settings.always_relay,
         };
+        self.state.set_session(Session::None);
+        let view = watch::ViewerView::joining(url);
         let link = viewer::ViewerLink::start(&handle, ctx, url, config, native_handle(frame));
-        self.viewer = Some(link);
+        self.state.set_session(Session::Watching { link, view });
     }
 
     /// Announces the hosted room to presence once it opens (and withdraws it
-    /// when it ends), so mutually-added friends see it live. The server tracks
-    /// the announced room's viewer count and sharing state itself afterwards.
+    /// when it ends or the session goes), so mutually-added friends see it
+    /// live. The server tracks the announced room's viewer count and sharing
+    /// state itself afterwards.
     fn announce_hosting(&mut self) {
-        let view = &self.state.presenter_view;
-        let Some(presence) = &self.presence else {
+        let Some(presence) = &mut self.presence else {
             return;
         };
-        let hosting = (view.active && view.open && !view.ended)
-            .then(|| {
-                view.room_id
-                    .clone()
-                    .zip(view.viewer_url.clone())
-                    .zip(view.presenter_secret.clone())
-            })
-            .flatten();
-        match hosting {
-            Some(((room_id, viewer_url), presenter_secret)) => {
-                if self.announced_room.as_ref() != Some(&room_id) {
-                    presence.announce(Some(clarity_client::presence::HostingAnnouncement {
-                        room: clarity_protocol::HostedRoom {
-                            room_id: room_id.clone(),
-                            viewer_url,
-                            viewer_count: view.connected_viewers() as u32,
-                            sharing_state: view.sharing,
-                        },
-                        presenter_secret,
-                    }));
-                    self.announced_room = Some(room_id);
-                }
-            }
-            None => {
-                if self.announced_room.take().is_some() {
-                    presence.announce(None);
-                }
-            }
+        let hosting = self
+            .state
+            .session
+            .hosting()
+            .and_then(|view| view.open().map(|open| (view, open)));
+        let wanted = hosting.map(|(_, open)| open.room_id.as_str());
+        if presence.announced() == wanted {
+            return;
         }
+        presence.announce(hosting.map(|(view, open)| {
+            clarity_client::presence::HostingAnnouncement {
+                room: clarity_protocol::HostedRoom {
+                    room_id: open.room_id.clone(),
+                    viewer_url: open.viewer_url.clone(),
+                    viewer_count: view.connected_viewers() as u32,
+                    sharing_state: open.share.sharing(),
+                },
+                presenter_secret: open.presenter_secret.clone(),
+            }
+        }));
+    }
+
+    /// Injects a presenter session for demo screenshots of the Room
+    /// (`CLARITY_SEED_PRESENT`), without a running server. The value picks
+    /// the phase: `idle`, `picking`, `closing`, `ended`, `failed`, or
+    /// anything else for a live share.
+    fn seed_demo_presenter(&mut self, ctx: &egui::Context, scene: &str) {
+        let Some(handle) = self.runtime() else {
+            return;
+        };
+        let profile = self.state.store.settings.capture_profile;
+        let link = presenter::PresenterLink::detached(&handle, ctx, profile);
+        let view = demo_presenter_view(scene);
+        self.state.set_session(Session::Hosting { link, view });
+        self.state.go(Screen::Room);
     }
 }
 
@@ -442,16 +357,18 @@ impl eframe::App for ClarityApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drive_presence(&ctx);
-        self.drive_presenter(&ctx);
-        self.drive_viewer(&ctx, frame);
+        self.drive_session(&ctx, frame);
         handle_shortcuts(&ctx, &mut self.state);
 
         // While native video plays, the viewer stage is a transparent hole the
         // subsurface below shows through; everything opaque must paint around
         // it. The rect is last frame's layout, which only lags during a resize.
-        let hole = (self.state.screen == Screen::Room && self.state.viewer_view.native_video)
-            .then_some(self.state.viewer_view.stage_rect)
-            .flatten();
+        let hole = self
+            .state
+            .session
+            .watching()
+            .filter(|view| view.native_video && self.state.on_screen(Screen::Room))
+            .and_then(|view| view.stage_rect);
 
         // Rounded window body painted behind the panels.
         let painter = ctx.layer_painter(egui::LayerId::background());
@@ -493,43 +410,33 @@ impl eframe::App for ClarityApp {
         };
         egui::CentralPanel::default()
             .frame(central_frame)
-            .show(ui, |ui| match self.state.screen {
-                Screen::Home => screens::home(ui, &self.pal, &mut self.state),
-                Screen::Room => room::view(ui, &self.pal, &mut self.state),
-                Screen::Friends => screens::friends(ui, &self.pal, &mut self.state),
-                Screen::Settings => screens::settings(ui, &self.pal, &mut self.state),
-                Screen::Onboarding => screens::onboarding(ui, &self.pal, &mut self.state),
+            .show(ui, |ui| match self.state.mode {
+                Mode::FirstRun { .. } => screens::onboarding(ui, &self.pal, &mut self.state),
+                Mode::Main { screen } => match screen {
+                    Screen::Home => screens::home(ui, &self.pal, &mut self.state),
+                    Screen::Room => room::view(ui, &self.pal, &mut self.state),
+                    Screen::Friends => screens::friends(ui, &self.pal, &mut self.state),
+                    Screen::Settings => screens::settings(ui, &self.pal, &mut self.state),
+                },
             });
 
-        if let Some(link) = &self.viewer {
+        if let Session::Watching { link, .. } = &self.state.session {
             link.sync_stage(hole);
         }
 
-        if self.state.create_open {
-            screens::create_room_modal(&ctx, &self.pal, &mut self.state);
-        }
-        if self.state.join_open {
-            screens::join_room_modal(&ctx, &self.pal, &mut self.state);
-        }
-        if self.state.palette_open {
-            screens::command_palette(&ctx, &self.pal, &mut self.state);
-        }
-        #[cfg(windows)]
-        if self.state.source_picker.is_some() {
-            source_picker::source_picker_modal(&ctx, &self.pal, &mut self.state);
+        match &self.state.overlay {
+            Overlay::None => {}
+            Overlay::Palette { .. } => screens::command_palette(&ctx, &self.pal, &mut self.state),
+            Overlay::Create { .. } => screens::create_room_modal(&ctx, &self.pal, &mut self.state),
+            Overlay::Join { .. } => screens::join_room_modal(&ctx, &self.pal, &mut self.state),
+            Overlay::Busy(_) => screens::busy_modal(&ctx, &self.pal, &mut self.state),
+            #[cfg(windows)]
+            Overlay::SourcePicker(_) => {
+                source_picker::source_picker_modal(&ctx, &self.pal, &mut self.state);
+            }
         }
 
         self.capture.tick(&ctx);
-    }
-}
-
-/// The capture the presenter shares: the portal picker normally, a synthetic
-/// pattern behind `CLARITY_PRESENT_SYNTHETIC` (dev/screenshot aid).
-fn share_source() -> presenter::Source {
-    if std::env::var_os("CLARITY_PRESENT_SYNTHETIC").is_some() {
-        presenter::Source::Synthetic
-    } else {
-        presenter::Source::Screen
     }
 }
 
@@ -571,47 +478,29 @@ fn seed_demo(store: &mut clarity_identity::Store) {
     let _ = store.persist_contacts();
 }
 
-/// Injects a live presenter session for demo screenshots of the Room while
-/// sharing (`CLARITY_SEED_PRESENT=1`), without a running server.
-fn seed_demo_presenter(state: &mut AppState) {
-    let mut viewers = std::collections::HashMap::new();
-    viewers.insert(
-        "v1".to_owned(),
-        state::ViewerCard {
-            name: "June Tan".to_owned(),
-            connected: true,
-            bitrate_kbps: Some(2_100),
-            round_trip_ms: Some(12.0),
-            packets_lost: Some(0),
-            packets_sent: Some(184_000),
-            target_kbps: 6_000,
-            codec: Some("AV1".to_owned()),
-        },
-    );
-    viewers.insert(
-        "v2".to_owned(),
-        state::ViewerCard {
-            name: "Ade Okafor".to_owned(),
-            connected: true,
-            bitrate_kbps: Some(1_450),
-            round_trip_ms: Some(96.0),
-            packets_lost: Some(1_400),
-            packets_sent: Some(100_000),
-            target_kbps: 2_500,
-            codec: Some("VP8".to_owned()),
-        },
-    );
-    // A minute of samples so the diagnostics sparkline has a shape.
-    let mut bitrate_history = state::BitrateHistory::default();
-    let now = std::time::Instant::now();
-    for i in 0..60u32 {
-        let age = std::time::Duration::from_secs((60 - i).into());
-        if let Some(at) = now.checked_sub(age) {
-            let wave = ((i as f32 / 6.0).sin() * 800.0) as i32;
-            bitrate_history.record_at(at, (3_400 + wave).max(0) as u32);
-        }
+/// A demo presenter view for screenshots, in the phase `scene` names (see
+/// [`ClarityApp::seed_demo_presenter`]).
+fn demo_presenter_view(scene: &str) -> host::PresenterView {
+    use clarity_protocol::SharingState;
+    use host::{HostEnd, HostEvent};
+
+    let mut view = host::PresenterView::creating(6_000);
+    if scene == "failed" {
+        view.on(HostEvent::Ended(HostEnd::Failed(
+            "Could not create the room: connection refused".to_owned(),
+        )));
+        return view;
     }
-    let messages = vec![
+    view.on(HostEvent::Opened {
+        room_id: "YCIUG6X8".to_owned(),
+        viewer_url: "https://clarity.example/r/YCIUG6X8#secret".to_owned(),
+        presenter_secret: secrecy::SecretString::from("demo".to_owned()),
+    });
+    view.countdown = Some(state::RoomCountdown {
+        seconds: 3 * 60 * 60 + 12 * 60,
+        at: std::time::Instant::now(),
+    });
+    view.messages = vec![
         state::ChatMessage {
             from: "June Tan".to_owned(),
             text: "the left column is dropping frames on scroll".to_owned(),
@@ -628,35 +517,128 @@ fn seed_demo_presenter(state: &mut AppState) {
             own: false,
         },
     ];
-    state.presenter_view = state::PresenterView {
-        active: true,
-        open: true,
-        sharing: clarity_protocol::SharingState::Live,
-        status: "Sharing your screen".to_owned(),
-        room_id: Some("YCIUG6X8".to_owned()),
-        viewer_url: Some("https://clarity.example/r/YCIUG6X8#secret".to_owned()),
-        countdown: Some(state::RoomCountdown {
-            seconds: 3 * 60 * 60 + 12 * 60,
-            at: std::time::Instant::now(),
-        }),
-        viewers,
-        requests: vec![state::JoinRequest {
-            peer_id: "p1".to_owned(),
-            name: Some("Priya".to_owned()),
-            friend_code: Some("clr-9QF2-X1LM".to_owned()),
-        }],
-        messages,
-        bitrate_history,
-        target_ceiling_kbps: 6_000,
-        ..Default::default()
-    };
-    state.go(state::Screen::Room);
+    if scene == "idle" || scene == "picking" {
+        if scene == "picking" {
+            view.on(HostEvent::Share);
+        }
+        return view;
+    }
+    view.viewers.insert(
+        "v1".to_owned(),
+        state::ViewerCard {
+            name: "June Tan".to_owned(),
+            connected: true,
+            bitrate_kbps: Some(2_100),
+            round_trip_ms: Some(12.0),
+            packets_lost: Some(0),
+            packets_sent: Some(184_000),
+            target_kbps: 6_000,
+            codec: Some("AV1".to_owned()),
+        },
+    );
+    view.viewers.insert(
+        "v2".to_owned(),
+        state::ViewerCard {
+            name: "Ade Okafor".to_owned(),
+            connected: true,
+            bitrate_kbps: Some(1_450),
+            round_trip_ms: Some(96.0),
+            packets_lost: Some(1_400),
+            packets_sent: Some(100_000),
+            target_kbps: 2_500,
+            codec: Some("VP8".to_owned()),
+        },
+    );
+    // A minute of samples so the diagnostics sparkline has a shape.
+    let now = std::time::Instant::now();
+    for i in 0..60u32 {
+        let age = std::time::Duration::from_secs((60 - i).into());
+        if let Some(at) = now.checked_sub(age) {
+            let wave = ((i as f32 / 6.0).sin() * 800.0) as i32;
+            view.bitrate_history
+                .record_at(at, (3_400 + wave).max(0) as u32);
+        }
+    }
+    view.on(HostEvent::JoinRequested(state::JoinRequest {
+        peer_id: "p1".to_owned(),
+        name: Some("Priya".to_owned()),
+        friend_code: Some("clr-9QF2-X1LM".to_owned()),
+    }));
+    view.on(HostEvent::Sharing(SharingState::Live));
+    match scene {
+        "closing" => {
+            view.on(HostEvent::Close);
+        }
+        "ended" => {
+            view.on(HostEvent::Ended(HostEnd::CloseUnconfirmed));
+        }
+        _ => {}
+    }
+    view
+}
+
+/// Injects a viewing session for demo screenshots of the watching Room
+/// (`CLARITY_SEED_WATCH`), without a running server. The value picks the
+/// phase: `connecting`, `awaiting`, `idle` (admitted to an idle room),
+/// `away` (the presenter disconnected), `signaling` (this viewer's link
+/// dropped), `recovering`, `rejected`, or `ended`.
+fn seed_demo_viewer(state: &mut AppState, scene: &str) {
+    use clarity_client::viewer::{EndReason, ViewerPhase};
+    use clarity_protocol::SharingState;
+    use watch::{WatchEnd, WatchEvent};
+
+    let mut view = watch::ViewerView::joining("https://clarity.example/r/DEMOROOM#secret");
+    let sharing = |view: &mut watch::ViewerView, sharing| view.on(WatchEvent::Sharing(sharing));
+    match scene {
+        "connecting" => {}
+        "awaiting" => {
+            view.on(WatchEvent::Phase(ViewerPhase::AwaitingApproval));
+            sharing(&mut view, SharingState::Idle);
+        }
+        "idle" => {
+            view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
+            sharing(&mut view, SharingState::Idle);
+        }
+        "away" => {
+            view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
+            sharing(&mut view, SharingState::Live);
+            view.on(WatchEvent::PresenterConnected(false));
+        }
+        "signaling" => {
+            view.on(WatchEvent::Phase(ViewerPhase::Live));
+            sharing(&mut view, SharingState::Live);
+            view.on(WatchEvent::Signaling(
+                clarity_client::signaling::SignalingState::Reconnecting,
+            ));
+        }
+        "recovering" => {
+            view.on(WatchEvent::Phase(ViewerPhase::Live));
+            sharing(&mut view, SharingState::Live);
+            view.on(WatchEvent::Connection(
+                clarity_client::ConnectionState::Failed,
+            ));
+        }
+        "rejected" => {
+            sharing(&mut view, SharingState::Idle);
+            view.on(WatchEvent::Ended(WatchEnd::Room(EndReason::Rejected)));
+        }
+        _ => {
+            sharing(&mut view, SharingState::Idle);
+            view.on(WatchEvent::Ended(WatchEnd::Room(EndReason::RoomClosed)));
+        }
+    }
+    state.set_session(Session::Watching {
+        link: viewer::ViewerLink::detached(),
+        view,
+    });
+    state.go(Screen::Room);
 }
 
 /// Injects a live friend into the presence view for demo screenshots, so the
 /// populated "Live now"/room UI is exercised without a running server.
 fn seed_demo_presence(state: &mut AppState) {
-    state.presence_view.connected = true;
+    state.presence_view.link =
+        PresenceLinkState::Running(clarity_client::presence::PresenceState::Connected);
     let Some(code) = state
         .store
         .contacts
@@ -707,37 +689,35 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
     // Read focus first: `memory()` takes the same context lock that `input_mut()`
     // holds, so reading it inside the closure would deadlock.
     let typing = ctx.memory(|m| m.focused().is_some());
+    // Global shortcuts are inert during the first run and under a modal.
+    let global = state::shortcuts_allowed(&state.mode, &state.overlay);
     ctx.input_mut(|i| {
-        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::K) {
+        if global && i.consume_key(egui::Modifiers::COMMAND, egui::Key::K) {
             state.open_palette();
         }
         // ⌘N opens the create-room modal, unless typing in a field.
-        if !typing && i.consume_key(egui::Modifiers::COMMAND, egui::Key::N) {
+        if global && !typing && i.consume_key(egui::Modifiers::COMMAND, egui::Key::N) {
             state.open_create();
         }
         // The palette's advertised shortcuts: ⌘⇧A → Friends, ⌘, → Settings.
-        if i.consume_key(
-            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-            egui::Key::A,
-        ) {
+        if global
+            && i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::A,
+            )
+        {
             state.go(Screen::Friends);
         }
-        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma) {
+        if global && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma) {
             state.go(Screen::Settings);
         }
+        // Esc closes the topmost layer only: an overlay before theatre.
         if i.key_pressed(egui::Key::Escape) {
-            state.palette_open = false;
-            state.create_open = false;
-            state.join_open = false;
-            state.theatre = false;
-            state.name_edit_open = false;
-            #[cfg(windows)]
-            {
-                state.source_picker = None;
-            }
+            state.escape();
         }
         // `T` toggles theatre in the room, when not typing in a field.
-        if state.screen == Screen::Room
+        if state.on_screen(Screen::Room)
+            && state.overlay.is_none()
             && !typing
             && i.consume_key(egui::Modifiers::NONE, egui::Key::T)
         {

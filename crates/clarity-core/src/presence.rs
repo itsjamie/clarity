@@ -24,6 +24,7 @@ use clarity_protocol::{
 use rand::RngCore;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
+use tracing::debug;
 
 use crate::Clock;
 use crate::clock::format_time;
@@ -38,6 +39,90 @@ pub type SessionId = u64;
 /// their pending contact on the same clock, so the two sides agree to within
 /// the sweep interval. Mutual interest — an accepted request — never expires.
 pub const REQUEST_TTL: time::Duration = time::Duration::minutes(10);
+
+/// How long a closed room's id is remembered, so that a hosting announcement
+/// which lost the race to the room's close is still dropped. The race spans
+/// one hop between two actors; this leaves a wide margin.
+const CLOSED_ROOM_RETENTION: time::Duration = time::Duration::minutes(5);
+
+/// One directed edge of standing interest: what `requester` listing `target`
+/// as a contact currently means. Each subscribe reconciles it with the
+/// reverse edge, so the two edges of a pair always agree on being mutual.
+///
+/// ```text
+/// (none) ---- requester lists target, target does not ---> Requested { since: now }
+/// (none) ---- requester lists target, target lists back -> Mutual (both edges)
+/// Requested - target lists back -------------------------> Mutual (both edges)
+/// Requested - REQUEST_TTL passes (the sweep) ------------> Lapsed
+/// Mutual ---- target drops the requester ----------------> Lapsed (target's edge is gone)
+/// Lapsed ---- target lists back -------------------------> Mutual (both edges)
+/// any ------- requester drops target --------------------> (none)
+/// ```
+///
+/// Only a `Requested` edge younger than [`REQUEST_TTL`] is a friend request,
+/// and its reverse edge is always absent. A `Lapsed` edge stays for as long as
+/// the requester keeps listing the target and never becomes a request again,
+/// so an aged-out invite or an ended friendship cannot resurface when the
+/// requester reconnects. Only dropping and re-adding the contact asks anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Requested { since: OffsetDateTime },
+    Mutual { since: OffsetDateTime },
+    Lapsed { since: OffsetDateTime },
+}
+
+impl Edge {
+    /// The requester lists the target (again). `previous` is the edge it
+    /// already had, if any; `reciprocated` is whether the target lists it
+    /// back. Re-listing keeps the edge, and a request keeps its clock.
+    fn listed(previous: Option<Self>, reciprocated: bool, now: OffsetDateTime) -> Self {
+        match (previous, reciprocated) {
+            (Some(mutual @ Self::Mutual { .. }), true) => mutual,
+            (_, true) => Self::Mutual { since: now },
+            (None, false) => Self::Requested { since: now },
+            (Some(Self::Mutual { .. }), false) => Self::Lapsed { since: now },
+            (Some(edge), false) => edge,
+        }
+    }
+
+    /// The target listed the requester back: the pair is friends.
+    fn reciprocated(self, now: OffsetDateTime) -> Self {
+        match self {
+            Self::Mutual { .. } => self,
+            Self::Requested { .. } | Self::Lapsed { .. } => Self::Mutual { since: now },
+        }
+    }
+
+    /// The target dropped the requester: a friendship lapses. It does not
+    /// fall back to a request.
+    fn unreciprocated(self, now: OffsetDateTime) -> Self {
+        match self {
+            Self::Mutual { .. } => Self::Lapsed { since: now },
+            Self::Requested { .. } | Self::Lapsed { .. } => self,
+        }
+    }
+
+    /// The sweep: an unanswered request lapses once [`REQUEST_TTL`] passes.
+    fn aged(self, now: OffsetDateTime) -> Self {
+        match self {
+            Self::Requested { since } if now - since >= REQUEST_TTL => Self::Lapsed { since: now },
+            edge => edge,
+        }
+    }
+
+    /// Whether the edge shows the target a pending friend request at `now`.
+    fn is_request(self, now: OffsetDateTime) -> bool {
+        matches!(self, Self::Requested { since } if now - since < REQUEST_TTL)
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Requested { .. } => "requested",
+            Self::Mutual { .. } => "mutual",
+            Self::Lapsed { .. } => "lapsed",
+        }
+    }
+}
 
 /// The outbound half of one presence connection.
 pub type PresenceHandle = mpsc::Sender<PresenceServerMessage>;
@@ -123,32 +208,56 @@ struct Session {
     hosting: Option<HostedRoom>,
 }
 
-/// The presence graph: every live session, indexed only by session id. Codes,
+/// The presence graph indexes sessions by identity and hosted room. Codes,
 /// online-ness, and hosting are derived from the sessions on demand — a code is
 /// online exactly while it has a session, which keeps multi-device correct
 /// without extra bookkeeping. `last_seen` remembers when an identity's final
 /// session dropped; it is in-memory only and lost on restart.
 ///
 /// `standing` records standing interest: requester code → the codes it
-/// subscribes to, each with the time the interest was first asserted. Unlike
-/// a session's subscriptions it survives disconnects, so a friend request (a
-/// one-sided entry) can still be shown when the target connects after the
-/// requester left. Each subscribe replaces the identity's whole entry with
-/// the union of its live sessions' sets, so a contact removed while offline
-/// is withdrawn on the next connect — a session-diff would let an entry from
-/// a dead session linger forever. One-sided entries age out after
-/// [`REQUEST_TTL`]; mutual ones persist, which also means dropping an old
-/// friend never resurfaces their long-expired interest as a fresh invite.
-/// Like `last_seen` it is lost on restart, but every client resubscribes its
-/// full contact set on connect, so it self-heals.
+/// subscribes to, each as an [`Edge`]. Unlike a session's subscriptions it
+/// survives disconnects, so a friend request can still be shown when the
+/// target connects after the requester left. Each subscribe replaces the
+/// identity's whole entry with the union of its live sessions' sets, so a
+/// contact removed while offline is withdrawn on the next connect — a
+/// session-diff would let an entry from a dead session linger forever. A
+/// request lapses after [`REQUEST_TTL`]; a friendship persists, and when one
+/// side ends it the other side's edge lapses, so dropping a friend never
+/// resurfaces their interest as a fresh invite, even after a reconnect. Like
+/// `last_seen` it is lost on restart: every client resubscribes its full
+/// contact set on connect, which restores friendships and requests, but a
+/// lapsed edge comes back as a fresh request (telling the two apart would
+/// need state the client keeps).
+///
+/// `closed_rooms` remembers rooms the room actors reported closed, so an
+/// announcement that arrives after its room's close is dropped.
 #[derive(Default)]
 pub struct PresenceState {
     sessions: HashMap<SessionId, Session>,
+    by_code: HashMap<String, HashSet<SessionId>>,
+    by_room: HashMap<String, HashSet<SessionId>>,
     last_seen: HashMap<String, OffsetDateTime>,
-    standing: HashMap<String, HashMap<String, OffsetDateTime>>,
+    standing: HashMap<String, HashMap<String, Edge>>,
+    closed_rooms: HashMap<String, OffsetDateTime>,
+}
+
+fn remove_index_entry(index: &mut HashMap<String, HashSet<SessionId>>, key: &str, id: SessionId) {
+    if let Some(ids) = index.get_mut(key) {
+        ids.remove(&id);
+        if ids.is_empty() {
+            index.remove(key);
+        }
+    }
 }
 
 impl PresenceState {
+    fn sessions_for(&self, code: &str) -> impl Iterator<Item = &Session> {
+        self.by_code
+            .get(code)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.sessions[id])
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -157,6 +266,13 @@ impl PresenceState {
     /// subscriptions, so it reveals nothing and is revealed to no one until it
     /// subscribes; registration alone therefore notifies nobody.
     pub fn connect(&mut self, id: SessionId, code: String, outbound: PresenceHandle) {
+        if let Some(previous) = self.sessions.get(&id) {
+            remove_index_entry(&mut self.by_code, &previous.code, id);
+            if let Some(room) = &previous.hosting {
+                remove_index_entry(&mut self.by_room, &room.room_id, id);
+            }
+        }
+        self.by_code.entry(code.clone()).or_default().insert(id);
         self.last_seen.remove(&code);
         self.sessions.insert(
             id,
@@ -198,9 +314,7 @@ impl PresenceState {
         // standing set to what the live devices hold, until the sibling
         // reconnects and re-registers its own contacts.
         let union: HashSet<String> = self
-            .sessions
-            .values()
-            .filter(|session| session.code == code)
+            .sessions_for(&code)
             .flat_map(|session| session.subscriptions.iter().cloned())
             .collect();
         let mut old_standing = self.standing.remove(&code).unwrap_or_default();
@@ -214,17 +328,32 @@ impl PresenceState {
             .filter(|target| !union.contains(*target))
             .cloned()
             .collect();
+        // A dropped contact who still lists this identity keeps a lapsed
+        // edge, not a request: unfriending must not invite them back.
+        for target in removed.iter().filter(|target| **target != code) {
+            self.change_edge(target, &code, |edge| edge.unreciprocated(now));
+        }
         if !union.is_empty() {
-            // A re-asserted target keeps its original timestamp, so a client
-            // reconnecting cannot keep an unanswered invite alive past the
-            // TTL; only a genuinely new add starts the clock.
-            let fresh: HashMap<String, OffsetDateTime> = union
-                .into_iter()
-                .map(|target| {
-                    let asserted = old_standing.remove(&target).unwrap_or(now);
-                    (target, asserted)
-                })
-                .collect();
+            // A re-listed target keeps its edge, so a client reconnecting can
+            // neither keep an unanswered invite alive past the TTL nor turn a
+            // lapsed one back into a request; only a genuinely new add asks.
+            let mut fresh: HashMap<String, Edge> = HashMap::with_capacity(union.len());
+            for target in union {
+                let reciprocated = target != code
+                    && self
+                        .standing
+                        .get(&target)
+                        .is_some_and(|edges| edges.contains_key(&code));
+                let previous = old_standing.remove(&target);
+                let edge = Edge::listed(previous, reciprocated, now);
+                if previous.map(Edge::name) != Some(edge.name()) {
+                    debug!(requester = %code, %target, from = previous.map_or("none", Edge::name), to = edge.name(), "friend edge changed");
+                }
+                if reciprocated {
+                    self.change_edge(&target, &code, |edge| edge.reciprocated(now));
+                }
+                fresh.insert(target, edge);
+            }
             self.standing.insert(code.clone(), fresh);
         }
 
@@ -255,12 +384,40 @@ impl PresenceState {
         }
     }
 
+    /// Rewrites the standing edge `requester → target`, if there is one.
+    fn change_edge(&mut self, requester: &str, target: &str, change: impl FnOnce(Edge) -> Edge) {
+        let Some(edge) = self
+            .standing
+            .get_mut(requester)
+            .and_then(|edges| edges.get_mut(target))
+        else {
+            return;
+        };
+        let next = change(*edge);
+        if next.name() != edge.name() {
+            debug!(%requester, %target, from = edge.name(), to = next.name(), "friend edge changed");
+        }
+        *edge = next;
+    }
+
     /// Updates what this identity is sharing and tells its visible friends.
     pub fn announce(&mut self, id: SessionId, hosting: Option<HostedRoom>, now: OffsetDateTime) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
-        session.hosting = hosting;
+        // The verified announce and the room's close reach this actor along
+        // different paths in no fixed order; a close that got here first
+        // wins, so friends are never shown a room that has already ended.
+        if let Some(previous) = &session.hosting {
+            remove_index_entry(&mut self.by_room, &previous.room_id, id);
+        }
+        session.hosting = hosting.filter(|room| !self.closed_rooms.contains_key(&room.room_id));
+        if let Some(room) = &session.hosting {
+            self.by_room
+                .entry(room.room_id.clone())
+                .or_default()
+                .insert(id);
+        }
         let code = session.code.clone();
         self.notify_watchers(&code, now);
     }
@@ -272,6 +429,10 @@ impl PresenceState {
             return;
         };
         let code = session.code;
+        remove_index_entry(&mut self.by_code, &code, id);
+        if let Some(room) = &session.hosting {
+            remove_index_entry(&mut self.by_room, &room.room_id, id);
+        }
         if !self.online(&code) {
             self.last_seen.insert(code.clone(), now);
         }
@@ -295,16 +456,12 @@ impl PresenceState {
         now: OffsetDateTime,
     ) {
         let mut hosts = HashSet::new();
-        for session in self.sessions.values_mut() {
-            if let Some(hosting) = session
-                .hosting
-                .as_mut()
-                .filter(|hosting| hosting.room_id == room_id)
-            {
-                hosting.viewer_count = viewer_count;
-                hosting.sharing_state = sharing_state;
-                hosts.insert(session.code.clone());
-            }
+        for id in self.by_room.get(room_id).into_iter().flatten() {
+            let session = self.sessions.get_mut(id).expect("indexed host session");
+            let hosting = session.hosting.as_mut().expect("indexed hosted room");
+            hosting.viewer_count = viewer_count;
+            hosting.sharing_state = sharing_state;
+            hosts.insert(session.code.clone());
         }
         for code in hosts {
             self.notify_watchers(&code, now);
@@ -312,18 +469,16 @@ impl PresenceState {
     }
 
     /// Clears the hosting state of every session hosting `room_id` (the room
-    /// closed or expired) and tells the hosts' visible friends.
+    /// closed or expired) and tells the hosts' visible friends. The room is
+    /// remembered as closed for [`CLOSED_ROOM_RETENTION`], so an announcement
+    /// for it that arrives late is dropped.
     pub fn room_closed(&mut self, room_id: &str, now: OffsetDateTime) {
+        self.closed_rooms.insert(room_id.to_owned(), now);
         let mut hosts = HashSet::new();
-        for session in self.sessions.values_mut() {
-            if session
-                .hosting
-                .as_ref()
-                .is_some_and(|hosting| hosting.room_id == room_id)
-            {
-                session.hosting = None;
-                hosts.insert(session.code.clone());
-            }
+        for id in self.by_room.remove(room_id).into_iter().flatten() {
+            let session = self.sessions.get_mut(&id).expect("indexed host session");
+            session.hosting = None;
+            hosts.insert(session.code.clone());
         }
         for code in hosts {
             self.notify_watchers(&code, now);
@@ -339,9 +494,10 @@ impl PresenceState {
 
     /// Codes that can currently see `code` — those mutually subscribed with it.
     fn watchers_of(&self, code: &str) -> HashSet<String> {
-        self.codes()
-            .into_iter()
-            .filter(|peer| peer != code && self.mutual(code, peer))
+        self.sessions_for(code)
+            .flat_map(|session| &session.subscriptions)
+            .filter(|peer| peer.as_str() != code && self.code_subscribes(peer, code))
+            .cloned()
             .collect()
     }
 
@@ -363,20 +519,17 @@ impl PresenceState {
     }
 
     fn code_subscribes(&self, code: &str, target: &str) -> bool {
-        self.sessions
-            .values()
-            .any(|session| session.code == code && session.subscriptions.contains(target))
+        self.sessions_for(code)
+            .any(|session| session.subscriptions.contains(target))
     }
 
     fn online(&self, code: &str) -> bool {
-        self.sessions.values().any(|session| session.code == code)
+        self.by_code.contains_key(code)
     }
 
     fn hosting_of(&self, code: &str) -> Option<HostedRoom> {
-        self.sessions
-            .values()
-            .find(|session| session.code == code && session.hosting.is_some())
-            .and_then(|session| session.hosting.clone())
+        self.sessions_for(code)
+            .find_map(|session| session.hosting.clone())
     }
 
     fn presence_of(&self, code: &str, now: OffsetDateTime) -> FriendPresence {
@@ -397,24 +550,19 @@ impl PresenceState {
         }
     }
 
-    /// The codes wanting `code` without reciprocation and within
-    /// [`REQUEST_TTL`] — its pending friend requests. Judged on `standing`
-    /// (not live sessions), so a request stands while the requester is
-    /// offline and clears the moment `code` subscribes back, online or not.
-    /// The scan over all standing entries is proportional to the identities
-    /// with contacts, which the subscription cap keeps bounded. Sorted, so
-    /// pushes are deterministic.
+    /// The codes whose edge to `code` is a live request — its pending friend
+    /// requests. Judged on `standing` (not live sessions), so a request stands
+    /// while the requester is offline and clears the moment `code` subscribes
+    /// back, online or not. The scan over all standing entries is
+    /// proportional to the identities with contacts, which the subscription
+    /// cap keeps bounded. Sorted, so pushes are deterministic.
     fn requests_of(&self, code: &str, now: OffsetDateTime) -> Vec<String> {
-        let reciprocated = self.standing.get(code);
         let mut codes: Vec<String> = self
             .standing
             .iter()
             .filter(|(requester, targets)| {
                 requester.as_str() != code
-                    && targets
-                        .get(code)
-                        .is_some_and(|asserted| now - *asserted < REQUEST_TTL)
-                    && !reciprocated.is_some_and(|wanted| wanted.contains_key(requester.as_str()))
+                    && targets.get(code).is_some_and(|edge| edge.is_request(now))
             })
             .map(|(requester, _)| requester.clone())
             .collect();
@@ -422,44 +570,35 @@ impl PresenceState {
         codes
     }
 
-    /// Drops one-sided standing entries older than [`REQUEST_TTL`] and pushes
-    /// the emptied request sets to affected targets that are online, so an
-    /// invite whose sender never returned still disappears on time. Mutual
-    /// entries are a friendship, not a request, and are left alone. Driven by
-    /// the registry's periodic sweep; `requests_of` filters by age anyway, so
-    /// the sweep only affects when the withdrawal becomes visible and when
-    /// the memory is reclaimed.
+    /// Lapses requests older than [`REQUEST_TTL`] and pushes the emptied
+    /// request sets to affected targets that are online, so an invite whose
+    /// sender never returned still disappears on time. A lapsed edge is kept
+    /// while its requester still lists the target, so a later reconnect does
+    /// not reissue the invite; friendships are left alone. Driven by the
+    /// registry's periodic sweep; `requests_of` filters by age anyway, so the
+    /// sweep only affects when the withdrawal becomes visible.
     pub fn expire_requests(&mut self, now: OffsetDateTime) {
-        let expired: Vec<(String, String)> = self
-            .standing
-            .iter()
-            .flat_map(|(requester, targets)| {
-                targets
-                    .iter()
-                    .filter(|(target, asserted)| {
-                        let mutual = self
-                            .standing
-                            .get(*target)
-                            .is_some_and(|wanted| wanted.contains_key(requester.as_str()));
-                        !mutual && now - **asserted >= REQUEST_TTL
-                    })
-                    .map(|(target, _)| (requester.clone(), target.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
         let mut affected: HashSet<String> = HashSet::new();
-        for (requester, target) in expired {
-            if let Some(targets) = self.standing.get_mut(&requester) {
-                targets.remove(&target);
-                if targets.is_empty() {
-                    self.standing.remove(&requester);
+        for (requester, targets) in &mut self.standing {
+            for (target, edge) in targets.iter_mut() {
+                let next = edge.aged(now);
+                if next != *edge {
+                    debug!(%requester, %target, from = edge.name(), to = next.name(), "friend edge changed");
+                    *edge = next;
+                    affected.insert(target.clone());
                 }
             }
-            affected.insert(target);
         }
         for target in affected {
             self.send_to_code(&target, requests(self.requests_of(&target, now), now));
         }
+    }
+
+    /// Forgets closed rooms older than [`CLOSED_ROOM_RETENTION`]. Room ids are
+    /// never reused, so a forgotten one cannot be announced validly again.
+    pub fn forget_closed_rooms(&mut self, now: OffsetDateTime) {
+        self.closed_rooms
+            .retain(|_, closed_at| now - *closed_at < CLOSED_ROOM_RETENTION);
     }
 
     /// Seconds since the identity's last session dropped; `None` while online
@@ -473,15 +612,8 @@ impl PresenceState {
             .map(|at| u64::try_from((now - *at).whole_seconds()).unwrap_or(0))
     }
 
-    fn codes(&self) -> HashSet<String> {
-        self.sessions
-            .values()
-            .map(|session| session.code.clone())
-            .collect()
-    }
-
     fn send_to_code(&self, code: &str, message: PresenceServerMessage) {
-        for session in self.sessions.values().filter(|s| s.code == code) {
+        for session in self.sessions_for(code) {
             let _ = session.outbound.try_send(message.clone());
         }
     }
@@ -537,7 +669,8 @@ enum PresenceCommand {
     Disconnect {
         id: SessionId,
     },
-    /// The periodic request sweep; see [`PresenceState::expire_requests`].
+    /// The periodic sweep; see [`PresenceState::expire_requests`] and
+    /// [`PresenceState::forget_closed_rooms`].
     Expire,
     Shutdown,
 }
@@ -661,7 +794,10 @@ async fn run_presence_actor(mut commands: mpsc::Receiver<PresenceCommand>, clock
             } => state.room_updated(&room_id, viewer_count, sharing_state, now),
             PresenceCommand::RoomClosed { room_id } => state.room_closed(&room_id, now),
             PresenceCommand::Disconnect { id } => state.disconnect(id, now),
-            PresenceCommand::Expire => state.expire_requests(now),
+            PresenceCommand::Expire => {
+                state.expire_requests(now);
+                state.forget_closed_rooms(now);
+            }
             PresenceCommand::Shutdown => break,
         }
     }
@@ -933,6 +1069,142 @@ mod tests {
         assert_eq!(last_requests(&mut a_rx), Some(Vec::new()));
     }
 
+    #[test]
+    fn edge_transitions_follow_the_documented_machine() {
+        let now = at();
+        let later = past_ttl();
+        let requested = Edge::listed(None, false, now);
+        assert_eq!(requested, Edge::Requested { since: now });
+        assert!(requested.is_request(now));
+        // Re-listing keeps the request and its clock.
+        assert_eq!(Edge::listed(Some(requested), false, later), requested);
+        assert!(!requested.is_request(later));
+
+        let lapsed = requested.aged(later);
+        assert_eq!(lapsed, Edge::Lapsed { since: later });
+        assert_eq!(Edge::listed(Some(lapsed), false, later), lapsed);
+        assert!(!lapsed.is_request(later));
+        assert_eq!(lapsed.unreciprocated(later), lapsed);
+
+        let mutual = lapsed.reciprocated(later);
+        assert_eq!(mutual, Edge::Mutual { since: later });
+        assert_eq!(mutual.aged(later + REQUEST_TTL), mutual);
+        assert_eq!(Edge::listed(Some(mutual), true, now), mutual);
+        assert_eq!(Edge::listed(None, true, now), Edge::Mutual { since: now });
+        assert_eq!(mutual.unreciprocated(now), Edge::Lapsed { since: now });
+        assert_eq!(
+            Edge::listed(Some(mutual), false, now),
+            Edge::Lapsed { since: now }
+        );
+    }
+
+    /// The resurrected-invite regression: B unfriends A, the sweep runs, and
+    /// A — still listing B — reconnects. The old store deleted A's aged edge,
+    /// so the reconnect looked like a new add and sent B a fresh request from
+    /// the friend B had just removed.
+    #[test]
+    fn an_ended_friendship_is_not_reissued_as_a_request_after_the_sweep() {
+        let mut state = PresenceState::new();
+        let (a_tx, _a_rx) = session();
+        let (b_tx, mut b_rx) = session();
+        state.connect(1, A.to_owned(), a_tx);
+        state.connect(2, B.to_owned(), b_tx);
+        state.subscribe(1, vec![B.to_owned()], at());
+        state.subscribe(2, vec![A.to_owned()], at());
+
+        state.subscribe(2, Vec::new(), past_ttl());
+        state.expire_requests(past_ttl());
+        state.disconnect(1, past_ttl());
+        assert_eq!(last_requests(&mut b_rx), Some(Vec::new()));
+
+        let (a_tx, _a_rx) = session();
+        state.connect(3, A.to_owned(), a_tx);
+        state.subscribe(3, vec![B.to_owned()], past_ttl());
+        state.subscribe(2, Vec::new(), past_ttl());
+        assert_eq!(last_requests(&mut b_rx), Some(Vec::new()));
+    }
+
+    /// Unfriending a new friend (whose interest is younger than the TTL) does
+    /// not turn their side of the friendship into an invite either.
+    #[test]
+    fn unfriending_a_recent_friend_invites_nobody() {
+        let mut state = PresenceState::new();
+        let (a_tx, _a_rx) = session();
+        let (b_tx, mut b_rx) = session();
+        state.connect(1, A.to_owned(), a_tx);
+        state.connect(2, B.to_owned(), b_tx);
+        state.subscribe(1, vec![B.to_owned()], at());
+        state.subscribe(2, vec![A.to_owned()], at());
+
+        state.subscribe(2, Vec::new(), at() + time::Duration::minutes(1));
+        assert_eq!(last_requests(&mut b_rx), Some(Vec::new()));
+
+        // B changes its mind: A still lists B, so they are friends again at
+        // once, with no request on either side.
+        state.subscribe(2, vec![A.to_owned()], at() + time::Duration::minutes(2));
+        assert_eq!(last_requests(&mut b_rx), Some(Vec::new()));
+        assert!(matches!(state.standing[A][B], Edge::Mutual { .. }));
+        assert!(matches!(state.standing[B][A], Edge::Mutual { .. }));
+    }
+
+    /// A lapsed edge is dropped when its requester drops the contact, so
+    /// adding it again later is a genuine new request.
+    #[test]
+    fn dropping_and_re_adding_a_lapsed_contact_asks_again() {
+        let mut state = PresenceState::new();
+        let (a_tx, _a_rx) = session();
+        let (b_tx, mut b_rx) = session();
+        state.connect(1, A.to_owned(), a_tx);
+        state.connect(2, B.to_owned(), b_tx);
+        state.subscribe(1, vec![B.to_owned()], at());
+        state.subscribe(2, Vec::new(), at());
+        state.expire_requests(past_ttl());
+        assert_eq!(last_requests(&mut b_rx), Some(Vec::new()));
+
+        state.subscribe(1, Vec::new(), past_ttl());
+        state.subscribe(1, vec![B.to_owned()], past_ttl());
+        assert_eq!(last_requests(&mut b_rx), Some(vec![A.to_owned()]));
+    }
+
+    /// The verified announce and the room's close travel different paths to
+    /// the presence actor. A close that wins the race must still keep the
+    /// dead room from being shown to friends.
+    #[test]
+    fn an_announce_that_arrives_after_its_room_closed_is_dropped() {
+        let mut state = PresenceState::new();
+        let (a_tx, _a_rx) = session();
+        let (b_tx, mut b_rx) = session();
+        state.connect(1, A.to_owned(), a_tx);
+        state.connect(2, B.to_owned(), b_tx);
+        state.subscribe(1, vec![B.to_owned()], at());
+        state.subscribe(2, vec![A.to_owned()], at());
+        let _ = view(&mut b_rx);
+
+        let room = HostedRoom {
+            room_id: "room1".to_owned(),
+            viewer_url: "https://host/r/room1#secret".to_owned(),
+            viewer_count: 0,
+            sharing_state: SharingState::Idle,
+        };
+        state.room_closed("room1", at());
+        state.announce(1, Some(room.clone()), at());
+        assert!(view(&mut b_rx).get(A).is_some_and(|p| p.hosting.is_none()));
+
+        // Another room is announced normally, and the tombstone is forgotten
+        // after its retention.
+        let other = HostedRoom {
+            room_id: "room2".to_owned(),
+            ..room
+        };
+        state.announce(1, Some(other.clone()), at());
+        assert_eq!(
+            view(&mut b_rx).get(A).and_then(|p| p.hosting.clone()),
+            Some(other)
+        );
+        state.forget_closed_rooms(at() + CLOSED_ROOM_RETENTION);
+        assert!(state.closed_rooms.is_empty());
+    }
+
     /// The phantom-invite regression: interest registered by a session that
     /// then disconnects must be withdrawable by a later session of the same
     /// identity. A session-diff can never see the dead session's entries, so
@@ -975,6 +1247,33 @@ mod tests {
         state.connect(3, A.to_owned(), a_tx);
         state.subscribe(3, Vec::new(), at());
         assert_eq!(last_requests(&mut b_rx), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_late_room_close_only_clears_devices_still_hosting_that_room() {
+        let mut state = PresenceState::new();
+        let (first, _first_rx) = session();
+        let (second, _second_rx) = session();
+        state.connect(1, A.to_owned(), first);
+        state.connect(2, A.to_owned(), second);
+        let room = |name: &str| HostedRoom {
+            room_id: name.to_owned(),
+            viewer_url: format!("https://host/r/{name}"),
+            viewer_count: 0,
+            sharing_state: SharingState::Live,
+        };
+        state.announce(1, Some(room("old")), at());
+        state.announce(2, Some(room("old")), at());
+        state.announce(1, Some(room("new")), at());
+        state.room_updated("old", 3, SharingState::Paused, at());
+        state.room_closed("old", at());
+        assert_eq!(state.hosting_of(A), Some(room("new")));
+        state.disconnect(2, at());
+        assert!(state.online(A));
+        state.disconnect(1, at());
+        state.room_updated("new", 1, SharingState::Live, at());
+        assert!(state.by_room.is_empty());
+        assert!(!state.online(A));
     }
 
     #[test]

@@ -72,7 +72,7 @@ export function announceHosting(hosting: HostingAnnouncement | null): void {
 
 function connectWhenReady(): void {
   const identity = identityStore.getSnapshot();
-  if (identity.status !== 'ready' || !identity.publicKeyBase64) return;
+  if (identity.status !== 'ready') return;
   if (clientKey === identity.publicKeyBase64) return;
   client?.disconnect();
   clientKey = identity.publicKeyBase64;

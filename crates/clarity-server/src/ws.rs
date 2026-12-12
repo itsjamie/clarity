@@ -97,14 +97,20 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
         let _ = socket_writer.send(Message::Close(None)).await;
     });
 
+    // Chosen before authentication, so every exit below can name this
+    // connection to the room even when it never learned its peer id.
+    let connection_id = Uuid::new_v4().to_string();
+    let mut auth_room = None;
     let authentication = tokio::time::timeout(
         state.config.websocket_auth_timeout,
         authenticate(
             &mut socket_reader,
             &outbound_tx,
+            &connection_id,
             close_tx,
             &state,
             client_ip,
+            &mut auth_room,
         ),
     )
     .await;
@@ -115,6 +121,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
             debug!(code = ?error.code(), "signaling authentication rejected");
             let (code, message) = authentication_failure(&error);
             send_auth_failed(&outbound_tx, "authentication-failed", code, message);
+            abandon(&state, auth_room, connection_id).await;
             finish_writer(outbound_tx, writer).await;
             return;
         }
@@ -125,6 +132,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                 ErrorCode::AuthenticationRequired,
                 "Authentication was not completed in time.",
             );
+            abandon(&state, auth_room, connection_id).await;
             finish_writer(outbound_tx, writer).await;
             return;
         }
@@ -134,7 +142,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     let mut message_limiter = SessionRateLimiter::per_minute(state.config.signal_rate_limit);
     let mut heartbeat = tokio::time::interval(state.config.websocket_heartbeat_interval);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pending_heartbeat: Option<(String, Instant)> = None;
+    let mut liveness = Heartbeat::Idle;
     let mut close_channel_open = true;
 
     loop {
@@ -148,19 +156,21 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                 close_channel_open = false;
             }
             _ = heartbeat.tick() => {
-                if pending_heartbeat.as_ref().is_some_and(|(_, deadline)| Instant::now() >= *deadline) {
-                    warn!(room_id = %session.room_id, peer_id = %session.peer_id, "signaling heartbeat timed out");
-                    break;
-                }
-                let nonce = Uuid::new_v4().to_string();
-                let deadline = Instant::now() + state.config.websocket_heartbeat_timeout;
-                pending_heartbeat = Some((nonce.clone(), deadline));
-                if !try_send(&outbound_tx, ServerMessage::HeartbeatPing {
-                    protocol_version: PROTOCOL_VERSION,
-                    server_timestamp: now_string(),
-                    nonce,
-                }) {
-                    break;
+                match liveness.on_tick(Instant::now(), state.config.websocket_heartbeat_timeout) {
+                    HeartbeatTick::Ping(nonce) => {
+                        if !try_send(&outbound_tx, ServerMessage::HeartbeatPing {
+                            protocol_version: PROTOCOL_VERSION,
+                            server_timestamp: now_string(),
+                            nonce,
+                        }) {
+                            break;
+                        }
+                    }
+                    HeartbeatTick::Waiting => {}
+                    HeartbeatTick::TimedOut => {
+                        warn!(room_id = %session.room_id, peer_id = %session.peer_id, "signaling heartbeat timed out");
+                        break;
+                    }
                 }
             }
             incoming = socket_reader.next() => {
@@ -191,9 +201,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                     continue;
                 }
                 if let ClientMessage::HeartbeatPong { nonce, .. } = &message {
-                    if pending_heartbeat.as_ref().is_some_and(|(expected, _)| expected == nonce) {
-                        pending_heartbeat = None;
-                    }
+                    liveness.on_pong(nonce);
                     continue;
                 }
                 match handle_authenticated_message(&state, &session, &outbound_tx, message).await {
@@ -220,6 +228,68 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     finish_writer(outbound_tx, writer).await;
 }
 
+/// The server's liveness probe on one authenticated socket.
+///
+/// ```text
+/// Idle ---------- tick ---------------------> AwaitingPong { nonce, deadline }  (sends a ping)
+/// AwaitingPong -- pong carrying its nonce --> Idle
+/// AwaitingPong -- tick before the deadline -> AwaitingPong, unchanged
+/// AwaitingPong -- tick at the deadline -----> timed out: the socket closes
+/// ```
+///
+/// An outstanding ping is never replaced, so its deadline holds even when the
+/// configured timeout is longer than the ping interval; a stale pong changes
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Heartbeat {
+    Idle,
+    AwaitingPong { nonce: String, deadline: Instant },
+}
+
+/// What a heartbeat tick asks of the socket loop.
+#[derive(Debug, PartialEq, Eq)]
+enum HeartbeatTick {
+    Ping(String),
+    Waiting,
+    TimedOut,
+}
+
+impl Heartbeat {
+    fn on_tick(&mut self, now: Instant, timeout: std::time::Duration) -> HeartbeatTick {
+        match self {
+            Self::Idle => {
+                let nonce = Uuid::new_v4().to_string();
+                *self = Self::AwaitingPong {
+                    nonce: nonce.clone(),
+                    deadline: now + timeout,
+                };
+                HeartbeatTick::Ping(nonce)
+            }
+            Self::AwaitingPong { deadline, .. } if now >= *deadline => HeartbeatTick::TimedOut,
+            Self::AwaitingPong { .. } => HeartbeatTick::Waiting,
+        }
+    }
+
+    fn on_pong(&mut self, nonce: &str) {
+        if matches!(self, Self::AwaitingPong { nonce: expected, .. } if expected == nonce) {
+            *self = Self::Idle;
+        }
+    }
+}
+
+/// Tells the room an authentication attempt on `connection_id` ended
+/// without a session. Once an authentication command reached `room_id`, the
+/// room may have committed a peer to this connection whose reply timed out or
+/// could not be sent; `Abandon` detaches it so it expires on schedule.
+async fn abandon(state: &AppState, room_id: Option<String>, connection_id: String) {
+    if let Some(room_id) = room_id {
+        let _ = state
+            .registry
+            .dispatch(&room_id, RoomCommand::Abandon { connection_id })
+            .await;
+    }
+}
+
 fn authentication_failure(error: &DomainError) -> (ErrorCode, &'static str) {
     match error {
         DomainError::RoomFull => (
@@ -240,12 +310,17 @@ fn authentication_failure(error: &DomainError) -> (ErrorCode, &'static str) {
     }
 }
 
+/// Runs the authentication exchange. `auth_room` is set to the room before
+/// any command that could commit a peer is sent to it, so the caller can
+/// abandon the connection there if this future fails or is dropped.
 async fn authenticate(
     reader: &mut futures_util::stream::SplitStream<WebSocket>,
     outbound: &mpsc::Sender<ServerMessage>,
+    connection_id: &str,
     close: mpsc::UnboundedSender<()>,
     state: &AppState,
     client_ip: IpAddr,
+    auth_room: &mut Option<String>,
 ) -> Result<AuthenticatedSession, DomainError> {
     let message = match parse_incoming(
         reader.next().await,
@@ -286,7 +361,7 @@ async fn authenticate(
     }
     let session_handle = SessionHandle {
         outbound: outbound.clone(),
-        connection_id: Uuid::new_v4().to_string(),
+        connection_id: connection_id.to_owned(),
         close,
     };
     let (room_id, request_id, outcome) = match message {
@@ -296,6 +371,7 @@ async fn authenticate(
             presenter_secret,
             ..
         } => {
+            *auth_room = Some(room_id.clone());
             let outcome = auth_command(state, &room_id, |reply| {
                 RoomCommand::AuthenticatePresenter {
                     credential: SecretString::from(presenter_secret),
@@ -313,6 +389,7 @@ async fn authenticate(
             display_name,
             ..
         } => {
+            *auth_room = Some(room_id.clone());
             let outcome = authenticate_viewer(
                 reader,
                 outbound,
@@ -330,10 +407,13 @@ async fn authenticate(
             request_id,
             room_id,
             resume_token,
+            needs_offer,
             ..
         } => {
+            *auth_room = Some(room_id.clone());
             let outcome = auth_command(state, &room_id, |reply| RoomCommand::Resume {
                 resume_token: SecretString::from(resume_token),
+                needs_offer: needs_offer.unwrap_or(false),
                 session: session_handle,
                 reply,
             })
@@ -840,6 +920,57 @@ mod tests {
         assert!(matches!(
             parse_incoming(Some(Ok(Message::Text("123456".into()))), 5),
             Err(ReadError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn a_dead_connection_times_out_even_when_the_timeout_exceeds_the_interval() {
+        // A 15 s interval with a 40 s timeout: before, every tick replaced the
+        // outstanding ping and pushed its deadline out, so it never expired.
+        let interval = std::time::Duration::from_secs(15);
+        let timeout = std::time::Duration::from_secs(40);
+        let start = Instant::now();
+        let mut liveness = Heartbeat::Idle;
+        let HeartbeatTick::Ping(nonce) = liveness.on_tick(start, timeout) else {
+            panic!("an idle heartbeat pings");
+        };
+        assert_eq!(
+            liveness.on_tick(start + interval, timeout),
+            HeartbeatTick::Waiting
+        );
+        assert_eq!(
+            liveness.on_tick(start + interval * 2, timeout),
+            HeartbeatTick::Waiting
+        );
+        assert_eq!(
+            liveness,
+            Heartbeat::AwaitingPong {
+                nonce,
+                deadline: start + timeout
+            }
+        );
+        assert_eq!(
+            liveness.on_tick(start + interval * 3, timeout),
+            HeartbeatTick::TimedOut
+        );
+    }
+
+    #[test]
+    fn only_the_outstanding_pong_returns_the_heartbeat_to_idle() {
+        let timeout = std::time::Duration::from_secs(10);
+        let start = Instant::now();
+        let mut liveness = Heartbeat::Idle;
+        let HeartbeatTick::Ping(nonce) = liveness.on_tick(start, timeout) else {
+            panic!("an idle heartbeat pings");
+        };
+        liveness.on_pong("stale-nonce");
+        assert!(matches!(liveness, Heartbeat::AwaitingPong { .. }));
+        liveness.on_pong(&nonce);
+        assert_eq!(liveness, Heartbeat::Idle);
+        // Answered in time, the next tick pings afresh rather than timing out.
+        assert!(matches!(
+            liveness.on_tick(start + timeout * 2, timeout),
+            HeartbeatTick::Ping(next) if next != nonce
         ));
     }
 

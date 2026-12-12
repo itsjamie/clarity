@@ -1,6 +1,6 @@
 import type { IceConfiguration } from '@/generated/protocol';
 
-import { ViewerPeerConnection } from './viewer-peer-connection';
+import { sdpSessionId, ViewerPeerConnection } from './viewer-peer-connection';
 
 const iceConfiguration: IceConfiguration = {
   expiresAt: '2099-01-01T00:00:00Z',
@@ -86,6 +86,106 @@ describe('viewer peer connection track adoption', () => {
     expect(onStream).toHaveBeenCalledTimes(callsAtClose);
   });
 });
+
+describe('viewer peer connection offers', () => {
+  beforeEach(() => {
+    FakePeerConnection.instances.length = 0;
+    vi.stubGlobal('MediaStream', FakeMediaStream);
+    vi.stubGlobal('RTCPeerConnection', FakePeerConnection);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('requests a resume offer only for a missing or terminal transport', async () => {
+    const { viewer } = viewerWithSignals();
+    expect(viewer.needsOffer).toBe(true);
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 2));
+    const connection = FakePeerConnection.instances[0]!;
+    for (const state of ['new', 'connecting', 'connected', 'disconnected'] as const) {
+      connection.connectionState = state;
+      expect(viewer.needsOffer).toBe(false);
+    }
+    connection.connectionState = 'failed';
+    expect(viewer.needsOffer).toBe(true);
+    viewer.close();
+    expect(viewer.needsOffer).toBe(true);
+  });
+
+  it('reads the session id from the SDP origin line', () => {
+    expect(sdpSessionId(offerSdp('4611731400430051336', 2))).toBe('4611731400430051336');
+    expect(sdpSessionId('v=0\r\ns=-\r\n')).toBeNull();
+  });
+
+  it('renegotiates a plain offer from the same SDP session on the existing connection', async () => {
+    const { viewer, sendSignal } = viewerWithSignals();
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 2));
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 3));
+
+    expect(FakePeerConnection.instances).toHaveLength(1);
+    expect(FakePeerConnection.instances[0]!.remoteDescription?.sdp).toBe(offerSdp('111', 3));
+    expect(answers(sendSignal)).toBe(2);
+    viewer.close();
+  });
+
+  it('renegotiates an ICE restart offer on the existing connection', async () => {
+    const { viewer } = viewerWithSignals();
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 2));
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 3), true);
+
+    expect(FakePeerConnection.instances).toHaveLength(1);
+    viewer.close();
+  });
+
+  it('answers an offer from a rebuilt presenter connection on a fresh connection', async () => {
+    const { viewer, sendSignal, onState } = viewerWithSignals();
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 2));
+    const stale = FakePeerConnection.instances[0]!;
+
+    await viewer.acceptOffer('presenter-1', offerSdp('222', 2));
+
+    expect(FakePeerConnection.instances).toHaveLength(2);
+    expect(stale.connectionState).toBe('closed');
+    const fresh = FakePeerConnection.instances[1]!;
+    expect(fresh.remoteDescription?.sdp).toBe(offerSdp('222', 2));
+    expect(answers(sendSignal)).toBe(2);
+    // The replaced connection's late events no longer reach the session.
+    expect(stale.onconnectionstatechange).toBeNull();
+    fresh.connectionState = 'connected';
+    fresh.onconnectionstatechange?.();
+    expect(onState).toHaveBeenLastCalledWith('connected', 'new');
+    viewer.close();
+  });
+});
+
+function viewerWithSignals(): {
+  viewer: ViewerPeerConnection;
+  sendSignal: ReturnType<typeof vi.fn>;
+  onState: ReturnType<typeof vi.fn>;
+} {
+  const sendSignal = vi.fn();
+  const onState = vi.fn();
+  const viewer = new ViewerPeerConnection({
+    sendSignal,
+    onStream: vi.fn(),
+    onMetrics: vi.fn(),
+    onState,
+    onChat: vi.fn(),
+  });
+  viewer.configure(iceConfiguration);
+  return { viewer, sendSignal, onState };
+}
+
+function answers(sendSignal: ReturnType<typeof vi.fn>): number {
+  return sendSignal.mock.calls.filter(
+    ([message]) => (message as { type: string }).type === 'signal:answer',
+  ).length;
+}
+
+function offerSdp(sessionId: string, version: number): string {
+  return `v=0\r\no=- ${sessionId} ${version} IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n`;
+}
 
 async function connectedViewer(): Promise<{
   viewer: ViewerPeerConnection;

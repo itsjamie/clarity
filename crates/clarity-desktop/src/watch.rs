@@ -1,0 +1,430 @@
+//! The viewing session's lifecycle as one machine: [`WatchPhase`], plus the
+//! room facts the stage label depends on, changed only by
+//! [`ViewerView::on`]. `crate::viewer` feeds it the session's updates; the
+//! Room screen reads it through the label and banner helpers here, so the
+//! precedence between phase, sharing and presence is decided in one place.
+
+use clarity_client::ConnectionState;
+use clarity_client::signaling::SignalingState;
+use clarity_client::viewer::{EndReason, ViewerPhase};
+use clarity_protocol::SharingState;
+
+use crate::state::{BitrateHistory, ChatMessage, RoomCountdown};
+
+/// Where this viewer stands in the room.
+///
+/// ```text
+/// Connecting --phase-->            AwaitingApproval | Negotiating | Live
+/// AwaitingApproval --phase-->      Negotiating | Live                 (approved)
+/// Negotiating --phase Live-->      Live { recovering: false }
+/// Live --connection lost-->        Live { recovering: true }          the session restarts ICE
+/// Live --connection back-->        Live { recovering: false }
+/// Live --phase Negotiating-->      Negotiating                        the presenter rebuilt the connection
+/// any --ended-->                   Ended                              terminal; ignores every event
+/// ```
+///
+/// The client derives the non-terminal phases itself; this mirrors them and
+/// adds the ending. Leaving drops the whole session rather than passing
+/// through here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchPhase {
+    Connecting,
+    AwaitingApproval,
+    Negotiating,
+    Live { recovering: bool },
+    Ended(WatchEnd),
+}
+
+/// How a viewing session ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchEnd {
+    Room(EndReason),
+    /// The link was invalid, or the session failed; the message says why.
+    Failed(String),
+}
+
+impl WatchEnd {
+    pub fn headline(&self) -> &'static str {
+        match self {
+            WatchEnd::Room(EndReason::RoomClosed | EndReason::RoomExpired) => "The room has ended",
+            WatchEnd::Room(EndReason::Rejected | EndReason::RequestExpired) => "You weren't let in",
+            WatchEnd::Room(EndReason::Kicked) => "You were removed",
+            WatchEnd::Room(EndReason::Left) => "You left the room",
+            WatchEnd::Failed(_) => "Couldn't watch this room",
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            WatchEnd::Room(EndReason::RoomClosed) => "The presenter closed the room.",
+            WatchEnd::Room(EndReason::RoomExpired) => "The room expired.",
+            WatchEnd::Room(EndReason::Rejected) => "The presenter didn't let you in.",
+            WatchEnd::Room(EndReason::RequestExpired) => {
+                "Your request to join expired before the presenter answered."
+            }
+            WatchEnd::Room(EndReason::Kicked) => "You were removed from the room.",
+            WatchEnd::Room(EndReason::Left) => "You left the room.",
+            WatchEnd::Failed(message) => message,
+        }
+    }
+}
+
+/// What reaches the machine from the session.
+pub enum WatchEvent {
+    Phase(ViewerPhase),
+    Connection(ConnectionState),
+    Signaling(SignalingState),
+    Sharing(SharingState),
+    PresenterConnected(bool),
+    Ended(WatchEnd),
+}
+
+/// A calm notice floated over the stage while something recovers. At most one
+/// shows, in this order of precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchBanner {
+    /// This viewer's signaling dropped and is reconnecting.
+    Signaling,
+    /// The media connection dropped; the session is restarting ICE. Offers
+    /// "Reconnect now".
+    Recovering,
+    /// The presenter's own connection dropped; the room waits for them.
+    PresenterAway,
+}
+
+impl WatchBanner {
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchBanner::Signaling => "Reconnecting to the room…",
+            WatchBanner::Recovering => "Reconnecting…",
+            WatchBanner::PresenterAway => "Presenter disconnected · waiting for them",
+        }
+    }
+}
+
+/// State of a viewing session, when this app is watching a friend's room. The
+/// decoded video lands in `texture`; the rest drives the header, stage and
+/// diagnostics.
+pub struct ViewerView {
+    pub phase: WatchPhase,
+    /// This viewer's signaling link, which can drop and resume in any phase.
+    pub signaling: SignalingState,
+    /// The room's sharing state, as the server reports it. `None` until the
+    /// first snapshot arrives.
+    pub sharing: Option<SharingState>,
+    /// Whether the presenter's own signaling is connected, per the server.
+    pub presenter_connected: bool,
+    /// The joined viewer URL, to recognize a second join of the same room.
+    /// Its fragment is the room key: never rendered or reported.
+    pub url: String,
+    pub room_code: Option<String>,
+    pub countdown: Option<RoomCountdown>,
+    /// The most recent decoded frame, uploaded as a texture by `crate::viewer`.
+    pub texture: Option<egui::TextureHandle>,
+    pub frame_size: Option<(u32, u32)>,
+    /// Video renders on a native Wayland subsurface below the window instead
+    /// of `texture`; the stage stays unpainted so it shows through.
+    pub native_video: bool,
+    /// Where the stage's video box was laid out last frame, in window points.
+    /// The native path cuts its transparent hole and places the subsurface here.
+    pub stage_rect: Option<egui::Rect>,
+    pub bitrate_kbps: Option<u32>,
+    pub round_trip_ms: Option<f64>,
+    pub packets_lost: Option<i64>,
+    /// Cumulative packets received, the denominator half for loss %.
+    pub packets_received: Option<u64>,
+    pub fps: Option<f64>,
+    pub codec: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    /// Incoming bitrate over the last minute, for the sparkline.
+    pub bitrate_history: BitrateHistory,
+}
+
+impl ViewerView {
+    /// A session joining the room at `url`.
+    pub fn joining(url: &str) -> Self {
+        Self {
+            phase: WatchPhase::Connecting,
+            signaling: SignalingState::Connecting,
+            sharing: None,
+            presenter_connected: true,
+            url: url.to_owned(),
+            room_code: clarity_client::invite::parse_invitation(url)
+                .ok()
+                .map(|invitation| invitation.room_id),
+            countdown: None,
+            texture: None,
+            frame_size: None,
+            native_video: false,
+            stage_rect: None,
+            bitrate_kbps: None,
+            round_trip_ms: None,
+            packets_lost: None,
+            packets_received: None,
+            fps: None,
+            codec: None,
+            messages: Vec::new(),
+            bitrate_history: BitrateHistory::default(),
+        }
+    }
+
+    /// The single transition function.
+    pub fn on(&mut self, event: WatchEvent) {
+        if self.ended() {
+            return;
+        }
+        match event {
+            WatchEvent::Phase(phase) => {
+                self.phase = match phase {
+                    ViewerPhase::Connecting => WatchPhase::Connecting,
+                    ViewerPhase::AwaitingApproval => WatchPhase::AwaitingApproval,
+                    ViewerPhase::Negotiating => WatchPhase::Negotiating,
+                    ViewerPhase::Live => WatchPhase::Live { recovering: false },
+                };
+            }
+            WatchEvent::Connection(state) => {
+                if let WatchPhase::Live { recovering } = &mut self.phase {
+                    match state {
+                        ConnectionState::Disconnected | ConnectionState::Failed => {
+                            *recovering = true;
+                        }
+                        ConnectionState::Connected => *recovering = false,
+                        _ => {}
+                    }
+                }
+            }
+            WatchEvent::Signaling(state) => self.signaling = state,
+            WatchEvent::Sharing(sharing) => self.sharing = Some(sharing),
+            WatchEvent::PresenterConnected(connected) => self.presenter_connected = connected,
+            WatchEvent::Ended(end) => self.phase = WatchPhase::Ended(end),
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        matches!(self.phase, WatchPhase::Ended(_))
+    }
+
+    /// The media connection is up (it may be recovering).
+    pub fn is_live(&self) -> bool {
+        matches!(self.phase, WatchPhase::Live { .. })
+    }
+
+    /// Chat is queued until media connects and delivered after; only an
+    /// ended session drops it.
+    pub fn can_chat(&self) -> bool {
+        !self.ended()
+    }
+
+    /// The presenter's picture should be on screen: the stream is live and
+    /// the room says something is being shared.
+    pub fn showing_video(&self) -> bool {
+        self.is_live() && self.sharing.unwrap_or(SharingState::Live) == SharingState::Live
+    }
+
+    /// The top bar's title.
+    pub fn headline(&self) -> &'static str {
+        match &self.phase {
+            WatchPhase::Connecting | WatchPhase::Negotiating => "Joining",
+            WatchPhase::AwaitingApproval => "Waiting to be let in",
+            WatchPhase::Live { .. } => "Watching",
+            WatchPhase::Ended(_) => "Not watching",
+        }
+    }
+
+    /// The top bar's short status, beside the title.
+    pub fn status(&self) -> &str {
+        match &self.phase {
+            WatchPhase::Ended(end) => end.headline(),
+            _ if self.signaling == SignalingState::Reconnecting => "reconnecting…",
+            WatchPhase::Connecting => "connecting…",
+            WatchPhase::AwaitingApproval => "waiting for the presenter",
+            WatchPhase::Negotiating => "connecting to the stream…",
+            WatchPhase::Live { recovering: true } => "reconnecting…",
+            WatchPhase::Live { recovering: false } => "live",
+        }
+    }
+
+    /// What replaces the picture when there is none. An ending or a pending
+    /// approval outranks the room's sharing state, which outranks the media
+    /// connection's progress.
+    pub fn stage_label(&self) -> &str {
+        match (&self.phase, self.sharing, self.presenter_connected) {
+            (WatchPhase::Ended(end), _, _) => end.detail(),
+            (WatchPhase::Connecting, _, _) if self.signaling == SignalingState::Reconnecting => {
+                "Reconnecting to the room…"
+            }
+            (WatchPhase::Connecting, _, _) => "Connecting…",
+            (WatchPhase::AwaitingApproval, _, _) => "Waiting to be let in…",
+            (_, _, false) => "the presenter is away · the room stays open",
+            (_, Some(SharingState::Idle), _) => "nothing is being shared right now",
+            (_, Some(SharingState::Paused), _) => "share paused",
+            (WatchPhase::Negotiating, _, _) => "Connecting to the stream…",
+            (WatchPhase::Live { .. }, _, _) => "waiting for video…",
+        }
+    }
+
+    /// The recovery notice to float over the stage, if any. An absent
+    /// presenter only needs one over live video; without video the stage
+    /// label already says so.
+    pub fn banner(&self) -> Option<WatchBanner> {
+        match self.phase {
+            WatchPhase::Ended(_) => None,
+            _ if self.signaling == SignalingState::Reconnecting => Some(WatchBanner::Signaling),
+            WatchPhase::Live { recovering: true } => Some(WatchBanner::Recovering),
+            _ if !self.presenter_connected && self.showing_video() => {
+                Some(WatchBanner::PresenterAway)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> ViewerView {
+        ViewerView::joining("https://clarity.example/r/ROOM1234#k")
+    }
+
+    fn live() -> ViewerView {
+        let mut view = view();
+        view.on(WatchEvent::Phase(ViewerPhase::Live));
+        view.on(WatchEvent::Sharing(SharingState::Live));
+        view
+    }
+
+    #[test]
+    fn phases_follow_the_client() {
+        let mut view = view();
+        assert_eq!(view.phase, WatchPhase::Connecting);
+        view.on(WatchEvent::Phase(ViewerPhase::AwaitingApproval));
+        assert_eq!(view.phase, WatchPhase::AwaitingApproval);
+        view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
+        assert_eq!(view.phase, WatchPhase::Negotiating);
+        view.on(WatchEvent::Phase(ViewerPhase::Live));
+        assert_eq!(view.phase, WatchPhase::Live { recovering: false });
+        // A rebuilt presenter connection negotiates again.
+        view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
+        assert_eq!(view.phase, WatchPhase::Negotiating);
+    }
+
+    #[test]
+    fn a_dropped_connection_recovers_in_place() {
+        let mut view = live();
+        view.on(WatchEvent::Connection(ConnectionState::Disconnected));
+        assert_eq!(view.phase, WatchPhase::Live { recovering: true });
+        assert_eq!(view.banner(), Some(WatchBanner::Recovering));
+        view.on(WatchEvent::Connection(ConnectionState::Connected));
+        assert_eq!(view.phase, WatchPhase::Live { recovering: false });
+        assert_eq!(view.banner(), None);
+    }
+
+    #[test]
+    fn a_connection_drop_before_live_is_not_recovery() {
+        let mut view = view();
+        view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
+        view.on(WatchEvent::Connection(ConnectionState::Failed));
+        assert_eq!(view.phase, WatchPhase::Negotiating);
+    }
+
+    #[test]
+    fn waiting_for_approval_outranks_an_idle_room() {
+        let mut view = view();
+        view.on(WatchEvent::Phase(ViewerPhase::AwaitingApproval));
+        view.on(WatchEvent::Sharing(SharingState::Idle));
+        assert_eq!(view.stage_label(), "Waiting to be let in…");
+        view.on(WatchEvent::Sharing(SharingState::Paused));
+        assert_eq!(view.stage_label(), "Waiting to be let in…");
+        assert_eq!(view.headline(), "Waiting to be let in");
+    }
+
+    #[test]
+    fn an_ending_outranks_an_idle_room() {
+        for reason in [
+            EndReason::Rejected,
+            EndReason::RoomClosed,
+            EndReason::Kicked,
+            EndReason::RequestExpired,
+        ] {
+            let mut view = view();
+            view.on(WatchEvent::Sharing(SharingState::Idle));
+            view.on(WatchEvent::Ended(WatchEnd::Room(reason)));
+            assert_eq!(
+                view.stage_label(),
+                WatchEnd::Room(reason).detail(),
+                "{reason:?}"
+            );
+            assert_eq!(view.headline(), "Not watching");
+            assert!(!view.can_chat());
+            assert_eq!(view.banner(), None);
+        }
+    }
+
+    #[test]
+    fn an_ended_session_ignores_later_updates() {
+        let mut view = live();
+        view.on(WatchEvent::Ended(WatchEnd::Room(EndReason::RoomExpired)));
+        view.on(WatchEvent::Phase(ViewerPhase::Live));
+        view.on(WatchEvent::Signaling(SignalingState::Reconnecting));
+        assert_eq!(
+            view.phase,
+            WatchPhase::Ended(WatchEnd::Room(EndReason::RoomExpired))
+        );
+        assert!(!view.showing_video());
+    }
+
+    #[test]
+    fn sharing_state_labels_an_admitted_stage() {
+        let mut view = view();
+        view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
+        view.on(WatchEvent::Sharing(SharingState::Idle));
+        assert_eq!(view.stage_label(), "nothing is being shared right now");
+        view.on(WatchEvent::Sharing(SharingState::Paused));
+        assert_eq!(view.stage_label(), "share paused");
+        view.on(WatchEvent::Sharing(SharingState::Live));
+        assert_eq!(view.stage_label(), "Connecting to the stream…");
+        view.on(WatchEvent::Phase(ViewerPhase::Live));
+        assert!(view.showing_video());
+    }
+
+    #[test]
+    fn signaling_loss_is_visible() {
+        let mut view = live();
+        view.on(WatchEvent::Signaling(SignalingState::Reconnecting));
+        assert_eq!(view.banner(), Some(WatchBanner::Signaling));
+        assert_eq!(view.status(), "reconnecting…");
+        view.on(WatchEvent::Signaling(SignalingState::Connected));
+        assert_eq!(view.banner(), None);
+
+        let mut joining = ViewerView::joining("x");
+        joining.on(WatchEvent::Signaling(SignalingState::Reconnecting));
+        assert_eq!(joining.stage_label(), "Reconnecting to the room…");
+    }
+
+    #[test]
+    fn an_absent_presenter_is_shown_calmly() {
+        let mut view = live();
+        view.on(WatchEvent::PresenterConnected(false));
+        assert_eq!(view.banner(), Some(WatchBanner::PresenterAway));
+        assert_eq!(
+            view.stage_label(),
+            "the presenter is away · the room stays open"
+        );
+        // Recovery of this viewer's own link takes precedence.
+        view.on(WatchEvent::Connection(ConnectionState::Disconnected));
+        assert_eq!(view.banner(), Some(WatchBanner::Recovering));
+        view.on(WatchEvent::PresenterConnected(true));
+        view.on(WatchEvent::Connection(ConnectionState::Connected));
+        assert_eq!(view.banner(), None);
+    }
+
+    #[test]
+    fn an_absent_presenter_does_not_mask_approval() {
+        let mut view = view();
+        view.on(WatchEvent::Phase(ViewerPhase::AwaitingApproval));
+        view.on(WatchEvent::PresenterConnected(false));
+        assert_eq!(view.stage_label(), "Waiting to be let in…");
+        assert_eq!(view.banner(), None);
+    }
+}

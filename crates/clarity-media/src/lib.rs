@@ -42,7 +42,10 @@ mod stats;
 mod teardown;
 
 #[cfg(windows)]
-pub use audio_sessions::{AudioSession, ProcessInfo, audio_sessions, running_processes};
+pub use audio_sessions::{
+    AudioSession, ProcessInfo, audio_sessions, running_processes, supports_process_loopback,
+};
+pub use broadcast::OutgoingAudio;
 pub use broadcast::{
     AudioCapture, Broadcast, BroadcastConfig, BroadcastError, BroadcastEvent, EncoderSettings,
     SourceConfig, SyntheticSource, VideoCodecCapability, VideoCodecId, video_codec_inventory,

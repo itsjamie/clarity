@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Clarity capture test</title>
+<style>
+body { margin: 2rem; background: white; color: #142033; font: 16px Consolas, monospace; }
+header { position: fixed; top: 0; left: 0; right: 0; padding: 1rem 2rem; background: white; border-bottom: 2px solid #142033; }
+main { margin-top: 5rem; line-height: 1.6; }
+</style>
+<header>Clarity window A · 12 px / 16 px / 20 px · <span id="clock"></span></header><main></main>
+<script>
+const main = document.querySelector('main');
+for (let i = 0; i < 600; i++) {
+  const row = document.createElement('div');
+  row.style.fontSize = [12, 16, 20][i % 3] + 'px';
+  row.textContent = String(i).padStart(3, '0') + '    Order I1l0O    0123456789    {} [] ()    Sphinx of black quartz, judge my vow.';
+  main.append(row);
+}
+function scrollSample(time) {
+  document.getElementById('clock').textContent = (time / 1000).toFixed(1);
+  window.scrollTo(0, (time * 0.055) % (document.documentElement.scrollHeight - innerHeight));
+  requestAnimationFrame(scrollSample);
+}
+requestAnimationFrame(scrollSample);
+</script></html>

@@ -4,6 +4,9 @@
 //! interactive desktop session with at least one display.
 #![cfg(windows)]
 
+use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,7 +37,7 @@ async fn the_primary_display_streams_with_system_audio() {
         .find(|source| matches!(source.target, CaptureTarget::Display(_)))
         .expect("the desktop has a display");
 
-    let frame = stream_one_frame(&display).await;
+    let frame = stream_one_frame(&display, None).await;
 
     // A display larger than the ceiling is scaled to fit it exactly along
     // one axis, aspect preserved.
@@ -53,18 +56,15 @@ async fn the_primary_display_streams_with_system_audio() {
     );
 }
 
-/// A single window streams through the window-handle path. Skipped when no
-/// shareable, unminimized window is open.
+/// A dedicated window streams real frames and closing it invalidates the pick.
 #[tokio::test]
 async fn a_window_streams_through_window_capture() {
-    let Some(window) = capture_sources().into_iter().find(|source| {
-        matches!(source.target, CaptureTarget::Window(_)) && !source.detail.ends_with("minimized")
-    }) else {
-        eprintln!("no unminimized window to share; skipping");
-        return;
-    };
-
-    let frame = stream_one_frame(&window).await;
+    let mut fixture = WindowFixture::open();
+    let window = capture_sources()
+        .into_iter()
+        .find(|source| source.target == fixture.1)
+        .expect("the test window is listed in the picker");
+    let frame = stream_one_frame(&window, Some(&mut fixture)).await;
 
     assert!(
         frame.width >= 2 && frame.height >= 2,
@@ -77,7 +77,10 @@ async fn a_window_streams_through_window_capture() {
 
 /// Captures `source` with system audio, connects one in-process viewer, and
 /// returns the first decoded frame once both video and audio have arrived.
-async fn stream_one_frame(source: &CaptureSource) -> VideoFrame {
+async fn stream_one_frame(
+    source: &CaptureSource,
+    fixture: Option<&mut WindowFixture>,
+) -> VideoFrame {
     unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
 
     let capture = CaptureStream::open(CaptureRequest {
@@ -88,7 +91,7 @@ async fn stream_one_frame(source: &CaptureSource) -> VideoFrame {
     .await
     .expect("the source opens for capture");
 
-    let (broadcast, mut broadcast_events) = Broadcast::start(BroadcastConfig {
+    let (mut broadcast, mut broadcast_events) = Broadcast::start(BroadcastConfig {
         source: SourceConfig::Screen(capture),
         audio: AudioCapture::SystemMix,
         video_codecs: vec![VideoCodecId::Vp8],
@@ -169,6 +172,42 @@ async fn stream_one_frame(source: &CaptureSource) -> VideoFrame {
         .expect("frame lock")
         .clone()
         .expect("a frame arrived");
+    if let Some(fixture) = fixture {
+        fixture.close();
+        let request = CaptureRequest {
+            target: Some(source.target),
+            ..Default::default()
+        };
+        assert!(
+            CaptureStream::open(request).await.is_err(),
+            "a closed window cannot be shared again"
+        );
+        let lost = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match broadcast_events.recv().await.expect("event channel open") {
+                    BroadcastEvent::CaptureLost { source_id, .. } => break source_id,
+                    BroadcastEvent::Ended { reason } => {
+                        panic!("capture loss ended the room: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the presenter is told that the window closed");
+        assert!(broadcast.idle_if_source(&lost).expect("park lost source"));
+        let next = WindowFixture::open();
+        let capture = CaptureStream::open(CaptureRequest {
+            target: Some(next.1),
+            ..Default::default()
+        })
+        .await
+        .expect("open replacement window");
+        broadcast
+            .replace_source(SourceConfig::Screen(capture))
+            .expect("replace lost capture");
+        assert!(!broadcast.idle_if_source(&lost).expect("stale loss ignored"));
+    }
     drop(playback);
     drop(broadcast);
     assert!(
@@ -176,4 +215,47 @@ async fn stream_one_frame(source: &CaptureSource) -> VideoFrame {
         "media teardown completed before process exit"
     );
     frame
+}
+
+/// A separate process owns and pumps this HWND so tests never close a user's window.
+struct WindowFixture(Child, CaptureTarget);
+
+impl WindowFixture {
+    fn open() -> Self {
+        let child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                Add-Type -AssemblyName System.Windows.Forms
+                $form = New-Object Windows.Forms.Form
+                $form.Text = 'Clarity capture fixture'
+                $label = New-Object Windows.Forms.Label
+                $label.Dock = 'Fill'
+                $form.Controls.Add($label)
+                $timer = New-Object Windows.Forms.Timer
+                $timer.Interval = 100
+                $timer.Add_Tick({ $label.Text = [DateTime]::UtcNow.ToString('HH:mm:ss.fff') })
+                $timer.Start()
+                $form.Add_Shown({ [Console]::WriteLine($form.Handle.ToInt64()); [Console]::Out.Flush() })
+                [Windows.Forms.Application]::Run($form)
+            "#])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW hides the shell, not the fixture.
+            .stdout(Stdio::piped()).spawn().expect("start test window");
+        let mut fixture = Self(child, CaptureTarget::Window(0));
+        let mut handle = String::new();
+        BufReader::new(fixture.0.stdout.take().unwrap())
+            .read_line(&mut handle)
+            .unwrap();
+        fixture.1 = CaptureTarget::Window(handle.trim().parse().expect("test window handle"));
+        fixture
+    }
+
+    fn close(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for WindowFixture {
+    fn drop(&mut self) {
+        self.close();
+    }
 }

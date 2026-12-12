@@ -18,6 +18,7 @@ export function FriendsRoute() {
   const presence = useSessionState(presenceStore);
   const dismissed = useSessionState(dismissedRequestsStore);
   const now = useNow(30_000);
+  const [rotateError, setRotateError] = useState<string | null>(null);
   const waiting = contacts.contacts.filter((contact) => !contact.confirmed);
   const invites = openRequests(presence.requests, contacts.contacts, dismissed.codes);
 
@@ -46,8 +47,9 @@ export function FriendsRoute() {
           <div className="friends-code">{identity.friendCode ?? '…'}</div>
           <div className="friends-code__actions">
             <CopyCodeButton code={identity.friendCode} />
-            <RotateButton />
+            <RotateButton onResult={setRotateError} />
           </div>
+          {rotateError ? <p className="shell-error" role="alert">{rotateError}</p> : null}
           <p className="shell-panel__note">
             Your code is your key pair's public half, so Rotate makes a new key
             pair and the old code stops working. Friends you've added stay on
@@ -140,7 +142,8 @@ function CopyCodeButton({ code }: { code: string | null }) {
   );
 }
 
-function RotateButton() {
+/** Rotates the key pair; reports `null` on success, or why the old code stays. */
+function RotateButton({ onResult }: { onResult: (error: string | null) => void }) {
   const [busy, setBusy] = useState(false);
   return (
     <button
@@ -150,7 +153,19 @@ function RotateButton() {
       onClick={() => {
         if (!window.confirm('Rotate your friend code? This replaces your key pair and the old code stops working.')) return;
         setBusy(true);
-        void identityStore.rotate().finally(() => setBusy(false));
+        onResult(null);
+        void identityStore
+          .rotate()
+          .then(
+            () => onResult(null),
+            (error: unknown) =>
+              onResult(
+                `Your code was not rotated, and the current one still works. ${
+                  error instanceof Error ? error.message : ''
+                }`.trim(),
+              ),
+          )
+          .finally(() => setBusy(false));
       }}
     >
       Rotate

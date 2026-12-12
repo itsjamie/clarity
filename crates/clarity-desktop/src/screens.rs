@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, Sense, Stroke, vec2,
 };
 
-use crate::state::{AppState, Screen};
+use crate::state::{AppState, Attempt, Mode, Overlay, PresenceLinkState, Screen, Session, Tone};
 use crate::theme::Palette;
 use crate::ui::{
     accent_button, avatar, card, checkbox_row, chevron_down, field_label, heading, mono_text,
@@ -70,7 +70,7 @@ fn home_body(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 }
 
 fn no_rooms_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    let connected = state.presence_view.connected;
+    let link = state.presence_view.link;
     let mut create = false;
     card(
         ui,
@@ -81,10 +81,11 @@ fn no_rooms_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             ui.vertical_centered(|ui| {
             ui.label(strong("Nothing live yet", 16.0, pal.text));
             ui.add_space(8.0);
-            let sub = if connected {
+            // Until presence is up, say why friends' rooms can't appear.
+            let sub = if link.connected() {
                 "Create a room to share your screen, or wait for a friend to share — theirs appears here."
             } else {
-                "Connecting to your server…"
+                link.banner().1
             };
             ui.label(text(sub, 12.5, pal.text_dim));
             ui.add_space(18.0);
@@ -220,14 +221,13 @@ fn idle_room_card(
     );
 }
 
-/// The create-room modal — the design's create flow, floating over Home. Opened
-/// from the sidebar, ⌘N, or the palette; picks the capture profile and opens a
-/// room. Dismissed by the scrim, the close button, or Escape.
-pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
+/// The dimmed full-window scrim behind a modal; clicking it closes the
+/// overlay.
+fn scrim(ctx: &egui::Context, id: &str, state: &mut AppState) {
     // The full window (viewport minus any notches), so the scrim dims
     // everything behind the modal.
     let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::new("create-scrim"))
+    egui::Area::new(egui::Id::new(id))
         .fixed_pos(screen.left_top())
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
@@ -238,9 +238,23 @@ pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppStat
                 Color32::from_black_alpha(150),
             );
             if scrim.clicked() {
-                state.create_open = false;
+                state.close_overlay();
             }
         });
+}
+
+/// The create-room modal — the design's create flow, floating over the
+/// current screen. Opened from the sidebar, ⌘N, or the palette; picks the
+/// capture profile and opens a room. Dismissed by the scrim, the close
+/// button, or Escape.
+pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
+    let Overlay::Create { error } = &state.overlay else {
+        return;
+    };
+    let error = error.clone();
+    // Opening a room leaves the one being watched; say so before it happens.
+    let watching = state.session.watching().is_some_and(|view| !view.ended());
+    scrim(ctx, "create-scrim", state);
 
     egui::Window::new("create-room")
         .title_bar(false)
@@ -261,7 +275,7 @@ pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppStat
                 ui.label(mono_text("CREATE A ROOM", 10.0, pal.text_dim));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if modal_close(ui, pal).clicked() {
-                        state.create_open = false;
+                        state.close_overlay();
                     }
                 });
             });
@@ -307,6 +321,11 @@ pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppStat
                 );
             });
 
+            #[cfg(windows)]
+            ui.checkbox(
+                &mut state.share_all_audio,
+                "Share all system audio, including calls, in this room",
+            );
             field_label(ui, pal, "Room expires in");
             let expiry_labels: Vec<&str> = crate::state::RoomExpiry::ALL
                 .iter()
@@ -320,8 +339,14 @@ pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppStat
                 state.new_room_expiry = crate::state::RoomExpiry::ALL[i];
             }
 
-            if let Some(error) = &state.create_error {
+            if let Some(error) = &error {
                 ui.label(text(error, 11.5, pal.red));
+            } else if watching {
+                ui.label(text(
+                    "Opening a room leaves the room you're watching.",
+                    11.5,
+                    pal.text_dim,
+                ));
             }
 
             ui.add_space(2.0);
@@ -341,10 +366,12 @@ fn try_open_room(state: &mut AppState) {
     if state.new_room_access == crate::state::RoomAccess::FriendsOnly
         && state.store.contacts.active().next().is_none()
     {
-        state.create_error = Some(
-            "No confirmed friends to allow yet. Add a friend first, or pick another access rule."
-                .to_owned(),
-        );
+        state.set_overlay(Overlay::Create {
+            error: Some(
+                "No confirmed friends to allow yet. Add a friend first, or pick another access rule."
+                    .to_owned(),
+            ),
+        });
         return;
     }
     // Apply the chosen profile so the capture matches the modal.
@@ -354,8 +381,6 @@ fn try_open_room(state: &mut AppState) {
         clarity_identity::CaptureProfile::Text
     };
     let _ = state.store.persist_settings();
-    state.create_error = None;
-    state.create_open = false;
     state.open_room();
 }
 
@@ -364,22 +389,15 @@ fn try_open_room(state: &mut AppState) {
 /// into a failing session. Opened from the sidebar; dismissed by the scrim, the
 /// close button, or Escape.
 pub fn join_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
-    let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::new("join-scrim"))
-        .fixed_pos(screen.left_top())
-        .order(egui::Order::Middle)
-        .show(ctx, |ui| {
-            let scrim = ui.allocate_rect(screen, Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                CornerRadius::same(12),
-                Color32::from_black_alpha(150),
-            );
-            if scrim.clicked() {
-                state.join_open = false;
-            }
-        });
+    if !matches!(state.overlay, Overlay::Join { .. }) {
+        return;
+    }
+    // Joining leaves the room being watched; say so before it happens.
+    let watching = state.session.watching().is_some_and(|view| !view.ended());
+    scrim(ctx, "join-scrim", state);
 
+    let mut close = false;
+    let mut submit = false;
     egui::Window::new("join-room")
         .title_bar(false)
         .order(egui::Order::Foreground)
@@ -394,13 +412,14 @@ pub fn join_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState)
                 .inner_margin(Margin::same(22)),
         )
         .show(ctx, |ui| {
+            let Overlay::Join { draft, error } = &mut state.overlay else {
+                return;
+            };
             ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
             ui.horizontal(|ui| {
                 ui.label(mono_text("JOIN A ROOM", 10.0, pal.text_dim));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if modal_close(ui, pal).clicked() {
-                        state.join_open = false;
-                    }
+                    close = modal_close(ui, pal).clicked();
                 });
             });
 
@@ -408,7 +427,7 @@ pub fn join_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState)
             let entered = crate::ui::text_field(
                 ui,
                 pal,
-                &mut state.join_draft,
+                draft,
                 "https://clarity.example/r/…#key",
                 44.0,
                 13.0,
@@ -417,8 +436,14 @@ pub fn join_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState)
             .lost_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-            if let Some(error) = &state.join_error {
-                ui.label(text(error, 11.5, pal.red));
+            if let Some(error) = error {
+                ui.label(text(error.as_str(), 11.5, pal.red));
+            } else if watching {
+                ui.label(text(
+                    "Joining leaves the room you're watching.",
+                    11.5,
+                    pal.text_dim,
+                ));
             } else {
                 ui.label(text(
                     "Paste the link a friend shared. It opens their live room.",
@@ -430,29 +455,93 @@ pub fn join_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState)
             let clicked = accent_button(ui, pal, "Join room", 44.0)
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked();
-            if clicked || entered {
-                try_join(state);
-            }
+            submit = clicked || entered;
         });
+    if close {
+        state.close_overlay();
+    } else if submit {
+        try_join(state);
+    }
 }
 
 /// Validates the join draft and either joins the room or records an error.
 fn try_join(state: &mut AppState) {
-    let link = state.join_draft.trim().to_owned();
+    let Overlay::Join { draft, error } = &mut state.overlay else {
+        return;
+    };
+    let link = draft.trim().to_owned();
     if link.is_empty() {
-        state.join_error = Some("Paste a room link to join.".to_owned());
+        *error = Some("Paste a room link to join.".to_owned());
         return;
     }
     match clarity_client::invite::parse_invitation(&link) {
-        Ok(_) => {
-            state.join_open = false;
-            state.join_error = None;
-            state.join_draft.clear();
-            state.join_room(link);
-        }
+        Ok(_) => state.join_room(link),
         Err(_) => {
-            state.join_error = Some("That doesn't look like a Clarity room link.".to_owned());
+            *error = Some("That doesn't look like a Clarity room link.".to_owned());
         }
+    }
+}
+
+/// Explains why a new room can't be opened or joined while one is hosted,
+/// and offers the way back to it. Nothing is closed or left from here: the
+/// user closes their room deliberately, from the room.
+pub fn busy_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
+    let Overlay::Busy(attempt) = state.overlay else {
+        return;
+    };
+    scrim(ctx, "busy-scrim", state);
+    let body = match attempt {
+        Attempt::Join => {
+            "Close your room before joining another, so your viewers aren't left without a presenter."
+        }
+        Attempt::Create => {
+            "You can host one room at a time. Close your room before opening a new one."
+        }
+    };
+    let mut back = false;
+    let mut dismiss = false;
+    egui::Window::new("busy")
+        .title_bar(false)
+        .order(egui::Order::Foreground)
+        .resizable(false)
+        .fixed_size(vec2(420.0, 0.0))
+        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 120.0))
+        .frame(
+            Frame::NONE
+                .fill(pal.card)
+                .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(22)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+            ui.horizontal(|ui| {
+                ui.label(mono_text("ALREADY HOSTING", 10.0, pal.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dismiss = modal_close(ui, pal).clicked();
+                });
+            });
+            ui.label(strong("You're hosting a room", 16.0, pal.text_bright));
+            ui.label(text(body, 12.5, pal.text_muted));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let go = accent_button(ui, pal, "Go to your room", 38.0)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                // Focus the safe action, so Enter returns to the room.
+                if !ui.memory(|m| m.focused().is_some()) {
+                    go.request_focus();
+                }
+                back = go.clicked();
+                dismiss |= crate::ui::neutral_button(ui, pal, "Not now", 38.0)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            });
+        });
+    if back {
+        state.go(Screen::Room);
+    } else if dismiss {
+        state.close_overlay();
     }
 }
 
@@ -696,7 +785,21 @@ fn palette_match(query: &str, label: &str) -> bool {
 /// mutate `state` afterwards.
 fn palette_entries(state: &AppState) -> [(&'static str, Vec<PaletteEntry>); 3] {
     let modifier = crate::theme::mod_key();
-    let actions = vec![
+    // A running session is one keystroke away from anywhere.
+    let back = match &state.session {
+        Session::None => None,
+        Session::Hosting { .. } => Some("Go to your room"),
+        Session::Watching { .. } => Some("Go to the room you're watching"),
+    };
+    let mut actions: Vec<PaletteEntry> = back
+        .map(|label| PaletteEntry {
+            label: label.to_owned(),
+            hint: String::new(),
+            action: PaletteAction::Go(Screen::Room),
+        })
+        .into_iter()
+        .collect();
+    actions.extend([
         PaletteEntry {
             label: "Create a room".to_owned(),
             hint: format!("{modifier} N"),
@@ -717,7 +820,7 @@ fn palette_entries(state: &AppState) -> [(&'static str, Vec<PaletteEntry>); 3] {
             hint: format!("{modifier} ,"),
             action: PaletteAction::Go(Screen::Settings),
         },
-    ];
+    ]);
     let rooms: Vec<PaletteEntry> = state
         .presence_view
         .live()
@@ -771,21 +874,10 @@ fn palette_entries(state: &AppState) -> [(&'static str, Vec<PaletteEntry>); 3] {
 }
 
 pub fn command_palette(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
-    let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::new("palette-scrim"))
-        .fixed_pos(screen.left_top())
-        .order(egui::Order::Middle)
-        .show(ctx, |ui| {
-            let scrim = ui.allocate_rect(screen, Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                CornerRadius::same(12),
-                Color32::from_black_alpha(150),
-            );
-            if scrim.clicked() {
-                state.palette_open = false;
-            }
-        });
+    if !matches!(state.overlay, Overlay::Palette { .. }) {
+        return;
+    }
+    scrim(ctx, "palette-scrim", state);
 
     let groups = palette_entries(state);
     let mut chosen: Option<PaletteAction> = None;
@@ -803,17 +895,21 @@ pub fn command_palette(ctx: &egui::Context, pal: &Palette, state: &mut AppState)
                 .inner_margin(Margin::same(10)),
         )
         .show(ctx, |ui| {
-            let edit = egui::TextEdit::singleline(&mut state.palette_query)
+            let Overlay::Palette { query } = &mut state.overlay else {
+                return;
+            };
+            let edit = egui::TextEdit::singleline(query)
                 .hint_text("Jump to a friend, room, or setting…")
                 .desired_width(f32::INFINITY)
                 .margin(Margin::symmetric(12, 10))
                 .font(egui::FontId::new(14.0, egui::FontFamily::Proportional));
             ui.add(edit).request_focus();
+            let query = query.clone();
             let mut any = false;
             for (title, entries) in &groups {
                 let visible: Vec<&PaletteEntry> = entries
                     .iter()
-                    .filter(|entry| palette_match(&state.palette_query, &entry.label))
+                    .filter(|entry| palette_match(&query, &entry.label))
                     .collect();
                 if visible.is_empty() {
                     continue;
@@ -1279,22 +1375,23 @@ fn network_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     settings_card(ui, pal, "Network", |ui| {
         field_label(ui, pal, "Signaling server");
         ui.add_space(7.0);
+        // Committed when the field loses focus (Enter included) or the
+        // screen changes; the presence link then reconnects to it once.
         if crate::ui::text_field(
             ui,
             pal,
-            &mut state.store.settings.signaling_server,
+            &mut state.server_draft,
             "https://clarity.example",
             40.0,
             12.5,
             true,
         )
-        .changed()
+        .lost_focus()
         {
-            state.server_draft = state.store.settings.signaling_server.clone();
-            let _ = state.store.persist_settings();
+            state.commit_server_draft();
         }
         ui.add_space(14.0);
-        connection_banner(ui, pal, state.presence_view.connected);
+        connection_banner(ui, pal, state.presence_view.link);
         ui.add_space(14.0);
         let relay = state.store.settings.always_relay;
         if checkbox_row(
@@ -1480,17 +1577,16 @@ fn labeled_edit(ui: &mut egui::Ui, pal: &Palette, label: &str, buffer: &mut Stri
     crate::ui::text_field(ui, pal, buffer, "", 40.0, 13.0, false).changed()
 }
 
-/// A status banner reflecting the live presence connection to the server: green
-/// when connected, a neutral amber note otherwise. Honest about real state
-/// rather than asserting a fixed "reachable".
-fn connection_banner(ui: &mut egui::Ui, pal: &Palette, connected: bool) {
-    let (dot, msg) = if connected {
-        (pal.green, "Connected to your server.")
-    } else {
-        (
-            pal.amber,
-            "Not connected yet. Clarity connects when you go online.",
-        )
+/// A status banner reflecting the live presence connection to the server:
+/// green when connected, amber while connecting or reconnecting, red when the
+/// address is unusable or the server refused. Honest about real state rather
+/// than asserting a fixed "reachable".
+fn connection_banner(ui: &mut egui::Ui, pal: &Palette, link: PresenceLinkState) {
+    let (tone, msg) = link.banner();
+    let dot = match tone {
+        Tone::Good => pal.green,
+        Tone::Pending => pal.amber,
+        Tone::Bad => pal.red,
     };
     Frame::NONE
         .fill(dot.gamma_multiply(0.14))
@@ -1565,8 +1661,12 @@ pub fn onboarding(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             let clicked =
                 accent_button_wide(ui, pal, ui.available_width(), "Create my identity", 48.0)
                     .clicked();
-            if (clicked || submit) && !state.name_draft.trim().is_empty() {
+            if clicked || submit {
                 create_identity(state);
+            }
+            if let Mode::FirstRun { error: Some(error) } = &state.mode {
+                ui.add_space(10.0);
+                ui.label(text(error.as_str(), 11.5, pal.red));
             }
             ui.add_space(28.0);
             let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1592,9 +1692,19 @@ pub fn onboarding(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     );
 }
 
-/// Creates and persists the identity from the onboarding draft, then goes home.
+/// Creates and persists the identity from the onboarding draft, then goes
+/// home. A failure stays on the first run and says why.
 fn create_identity(state: &mut AppState) {
+    let fail = |state: &mut AppState, message: String| {
+        state.mode = Mode::FirstRun {
+            error: Some(message),
+        };
+    };
     let name = state.name_draft.trim().to_owned();
+    if name.is_empty() {
+        fail(state, "Enter a display name to continue.".to_owned());
+        return;
+    }
     let device = if state.device_draft.trim().is_empty() {
         "This device".to_owned()
     } else {
@@ -1610,9 +1720,9 @@ fn create_identity(state: &mut AppState) {
         Ok(identity) => {
             state.store.identity = Some(identity);
             let _ = state.store.persist_identity();
-            state.go(Screen::Home);
+            state.finish_first_run();
         }
-        Err(error) => state.friend_error = Some(error.to_string()),
+        Err(error) => fail(state, error.to_string()),
     }
 }
 

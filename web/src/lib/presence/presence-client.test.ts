@@ -1,4 +1,4 @@
-import type { FriendPresence, PresenceServerMessage } from '@/generated/protocol';
+import type { FriendPresence, HostedRoom, PresenceServerMessage } from '@/generated/protocol';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import { PresenceClient, type PresenceIdentity } from './presence-client';
 
@@ -90,6 +90,83 @@ describe('presence client', () => {
     }
   });
 
+  it('drops friend presence once the connection is lost, so no stale room stays joinable', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const client = new PresenceClient({
+        url: 'ws://example.test/api/v1/presence',
+        identity: fakeIdentity(),
+        webSocketFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket as unknown as WebSocket;
+        },
+      });
+      client.connect();
+      const socket = sockets[0]!;
+      socket.open();
+      socket.receive(ready('clr-SELF-CODE'));
+      socket.receive(snapshot([{ ...friend('clr-JOYG-7DSO', true), hosting: hostedRoom() }]));
+      socket.receive(requests(['clr-RQGM-C6QE']));
+      expect(client.getSnapshot().friends).toHaveLength(1);
+
+      socket.finishClose();
+
+      expect(client.getSnapshot()).toEqual({
+        status: 'reconnecting',
+        selfCode: 'clr-SELF-CODE',
+        friends: [],
+        requests: [],
+      });
+      // A snapshot can only belong to a ready session.
+      await vi.advanceTimersByTimeAsync(20_000);
+      sockets[1]!.open();
+      sockets[1]!.receive(snapshot([friend('clr-JOYG-7DSO', true)]));
+      expect(client.getSnapshot().friends).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries on a fresh connection when the challenge cannot be signed', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      let failures = 1;
+      const client = new PresenceClient({
+        url: 'ws://example.test/api/v1/presence',
+        identity: {
+          publicKeyBase64: 'cHVibGlj',
+          sign: () =>
+            failures-- > 0
+              ? Promise.reject(new Error('The key is unavailable.'))
+              : Promise.resolve(new Uint8Array(64)),
+        },
+        webSocketFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket as unknown as WebSocket;
+        },
+      });
+      client.connect();
+      sockets[0]!.open();
+      sockets[0]!.receive(challenge('nonce-1'));
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(client.getSnapshot().status).toBe('reconnecting');
+      expect(sockets[0]!.readyState).toBe(WebSocket.CLOSING);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      sockets[1]!.open();
+      sockets[1]!.receive(challenge('nonce-2'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect((JSON.parse(sockets[1]!.sent[0]!) as { type: string }).type).toBe('presence:hello');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('stops retrying when the identity is rejected', () => {
     const sockets: FakeWebSocket[] = [];
     const client = new PresenceClient({
@@ -174,6 +251,15 @@ function friend(
   lastSeenSecondsAgo: number | null = null,
 ): FriendPresence {
   return { code, online, hosting: null, lastSeenSecondsAgo };
+}
+
+function hostedRoom(): HostedRoom {
+  return {
+    roomId: 'room',
+    viewerUrl: 'https://example.test/r/room?access=public#secret',
+    viewerCount: 1,
+    sharingState: 'live',
+  };
 }
 
 async function flush(): Promise<void> {

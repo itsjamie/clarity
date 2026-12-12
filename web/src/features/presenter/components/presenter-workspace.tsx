@@ -30,6 +30,9 @@ import { initialProfile } from '@/lib/webrtc/profiles';
 import { formatRemaining } from '@/utils/format';
 import { useBitrateHistory } from '@/hooks/use-bitrate-history';
 import { BITRATE_HISTORY_WINDOW_MS, bitratePeak } from '@/lib/metrics/bitrate-history';
+import { capacityDraftValue } from '../session/capacity-draft-machine';
+import { impliedSharingState, type Capture } from '../session/capture-machine';
+import type { RequestFailureReason } from '../session/notice-machine';
 import { PresenterSession } from '../session/presenter-session';
 import { PresenterSidebar } from './presenter-sidebar';
 import { PresenterStage } from './presenter-stage';
@@ -58,7 +61,6 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   const navigate = useNavigate();
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [confirmClose, setConfirmClose] = useState(false);
-  const [capacityDraft, setCapacityDraft] = useState('');
   const [panelTab, setPanelTab] = useState<PanelTab>('chat');
   const { theatre, toggleTheatre } = useTheatreMode();
   const [theatreChatOpen, setTheatreChatOpen] = useState(true);
@@ -74,17 +76,24 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   }, [identityDisplayName, session]);
 
   useEffect(() => {
-    if (state.snapshot) setCapacityDraft(String(state.snapshot.maximumViewers));
-  }, [state.snapshot]);
+    if (copyState !== 'copied') return;
+    const timer = window.setTimeout(() => setCopyState('idle'), 2_000);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
 
+  const { capture } = state;
+  const ended = capture.kind === 'ended';
+  const connected = state.connection.kind === 'connected';
   const approvedViewers = state.snapshot?.approvedViewers ?? [];
   const pendingViewers = state.snapshot?.pendingViewers ?? [];
   const approvedViewerCount = approvedViewers.length;
-  const sharingState = state.snapshot?.sharingState ?? 'idle';
+  const busyViewerIds = new Set(Object.values(state.notices.pending).map((action) => action.peerId));
+  // Friends see what this device is doing, not what the server last heard.
+  const sharingState = impliedSharingState(capture);
   useEffect(() => {
     ensurePresenceStarted();
     if (!state.snapshot) return;
-    if (state.ended) {
+    if (ended) {
       announceHosting(null);
       return;
     }
@@ -103,7 +112,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
     props.roomId,
     props.viewerUrl,
     sharingState,
-    state.ended,
+    ended,
     state.snapshot,
   ]);
   useEffect(() => () => announceHosting(null), []);
@@ -122,6 +131,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
     (sample) => sample.sampledAt >= now - BITRATE_HISTORY_WINDOW_MS,
   );
   const maximumViewers = state.snapshot?.maximumViewers ?? PUBLIC_ROOM_VIEWERS;
+  const capacityDraft = capacityDraftValue(state.capacityDraft, state.snapshot?.maximumViewers ?? null);
   const parsedCapacity = Number(capacityDraft);
   const requestedProfile = initialProfile(state.captureMode);
   const directCount = statuses.filter((status) => status.metrics?.candidatePath === 'direct').length;
@@ -152,7 +162,6 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
     try {
       await navigator.clipboard.writeText(state.viewerUrl);
       setCopyState('copied');
-      window.setTimeout(() => setCopyState('idle'), 2_000);
     } catch {
       setCopyState('failed');
     }
@@ -173,7 +182,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
     void navigate('/');
   };
 
-  if (state.ended) {
+  if (ended) {
     return (
       <div className="app-shell presenter-console-shell">
         <section className="centered-state">
@@ -189,36 +198,12 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   return (
     <div className="room-shell presenter-room presenter-console-shell">
       <RoomHeader
-        live={state.captureActive}
-        paused={state.sharingPaused}
+        live={capture.kind === 'live'}
+        paused={capture.kind === 'paused'}
         title="Your room"
         meta={meta}
       >
-        {state.captureActive ? (
-          <>
-            <Button variant="secondary" onClick={() => void session.pauseSharing()}>Pause</Button>
-            <Button variant="secondary" onClick={() => void session.stopSharing()}>Stop sharing</Button>
-          </>
-        ) : state.sharingPaused ? (
-          <>
-            <Button
-              variant="primary"
-              onClick={() => void session.startSharing()}
-              disabled={state.signaling !== 'connected'}
-            >
-              Resume sharing
-            </Button>
-            <Button variant="secondary" onClick={() => void session.stopSharing()}>Stop sharing</Button>
-          </>
-        ) : (
-          <Button
-            variant="primary"
-            onClick={() => void session.startSharing()}
-            disabled={state.signaling !== 'connected'}
-          >
-            Share my screen
-          </Button>
-        )}
+        <SharingControls capture={capture} connected={connected} session={session} />
         <Button
           variant="quiet"
           onClick={() => {
@@ -236,7 +221,13 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
         >
           Theatre <kbd>T</kbd>
         </button>
-        <Button variant="quiet" onClick={leaveRoom}>Leave</Button>
+        <Button
+          variant="quiet"
+          onClick={leaveRoom}
+          title="Leave without closing the room. It stays open briefly so you can return."
+        >
+          Leave
+        </Button>
         <Button variant="danger" onClick={() => setConfirmClose(true)}>Close room</Button>
       </RoomHeader>
 
@@ -264,6 +255,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
             codecModes={codecModes}
             onSetPreferences={(preferences) => void session.setPreferences(preferences)}
             onChangeSource={() => void session.changeSource()}
+            onDismissNotice={() => session.dismissNotice()}
           />
           {pendingViewers.length > 0 ? (
             <div className="room-prompts" role="region" aria-label="Join requests">
@@ -280,11 +272,19 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
                     <Button
                       variant="primary"
                       onClick={() => session.approveViewer(viewer.peerId)}
-                      disabled={approvedViewerCount >= maximumViewers}
+                      disabled={
+                        !connected ||
+                        busyViewerIds.has(viewer.peerId) ||
+                        approvedViewerCount >= maximumViewers
+                      }
                     >
                       Approve
                     </Button>
-                    <Button variant="quiet" onClick={() => session.rejectViewer(viewer.peerId)}>
+                    <Button
+                      variant="quiet"
+                      onClick={() => session.rejectViewer(viewer.peerId)}
+                      disabled={!connected || busyViewerIds.has(viewer.peerId)}
+                    >
                       Deny
                     </Button>
                   </div>
@@ -322,6 +322,12 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
                 copyState={copyState}
                 capacityDraft={capacityDraft}
                 capacityValid={isValidViewerLimit(parsedCapacity)}
+                capacitySubmitting={state.capacityDraft.kind === 'submitting'}
+                capacityError={
+                  state.capacityDraft.kind === 'editing' && state.capacityDraft.error
+                    ? capacityErrorCopy(state.capacityDraft.error)
+                    : null
+                }
                 maximumViewers={maximumViewers}
                 aggregateBitrate={aggregateBitrate}
                 peakBitrate={Math.max(aggregateBitrate, bitratePeak(sidebarHistory))}
@@ -330,10 +336,12 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
                 directCount={directCount}
                 relayCount={relayCount}
                 expiresIn={expiresIn ?? 'Loading'}
-                live={state.captureActive}
-                ended={state.ended}
+                live={capture.kind === 'live'}
+                ended={ended}
+                connected={connected}
+                busyViewerIds={busyViewerIds}
                 onCopyInvite={() => void copyInvite()}
-                onCapacityDraftChange={setCapacityDraft}
+                onCapacityDraftChange={(value) => session.editCapacity(value)}
                 onUpdateCapacity={() => {
                   if (isValidViewerLimit(parsedCapacity) && parsedCapacity !== maximumViewers) {
                     session.updateCapacity(parsedCapacity);
@@ -365,4 +373,76 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
       </div>
     </div>
   );
+}
+
+/**
+ * The header's sharing buttons, one set per capture state. Pause and Stop act
+ * locally and never wait for signaling; Share and Resume need the room.
+ */
+function SharingControls({
+  capture,
+  connected,
+  session,
+}: {
+  capture: Capture;
+  connected: boolean;
+  session: PresenterSession;
+}) {
+  const stop = (
+    <Button variant="secondary" onClick={() => void session.stopSharing()}>Stop sharing</Button>
+  );
+  switch (capture.kind) {
+    case 'live':
+      return (
+        <>
+          <Button variant="secondary" onClick={() => void session.pauseSharing()}>Pause</Button>
+          {stop}
+        </>
+      );
+    case 'suspending':
+      return (
+        <>
+          <Button variant="secondary" disabled>
+            {capture.target === 'paused' ? 'Pausing' : 'Pause'}
+          </Button>
+          <Button variant="secondary" disabled>
+            {capture.target === 'idle' ? 'Stopping' : 'Stop sharing'}
+          </Button>
+        </>
+      );
+    case 'paused':
+      return (
+        <>
+          <Button variant="primary" onClick={() => void session.startSharing()} disabled={!connected}>
+            Resume sharing
+          </Button>
+          {stop}
+        </>
+      );
+    case 'acquiring':
+      return (
+        <Button variant="primary" disabled>
+          {capture.from === 'paused' ? 'Resuming' : 'Starting'}
+        </Button>
+      );
+    case 'idle':
+      return (
+        <Button variant="primary" onClick={() => void session.startSharing()} disabled={!connected}>
+          Share my screen
+        </Button>
+      );
+    case 'ended':
+      return null;
+  }
+}
+
+function capacityErrorCopy(reason: RequestFailureReason): string {
+  switch (reason) {
+    case 'not-connected':
+      return 'Not connected to the room. Apply again once it reconnects.';
+    case 'invalid_capacity':
+      return 'That limit is not allowed for this room.';
+    default:
+      return 'The limit was not updated. Try again.';
+  }
 }

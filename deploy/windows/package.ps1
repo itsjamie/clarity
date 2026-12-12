@@ -1,0 +1,97 @@
+[CmdletBinding(DefaultParameterSetName='Signed')]
+param(
+    [Parameter(Mandatory, ParameterSetName='Signed')]
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$SigningThumbprint,
+    [Parameter(Mandatory, ParameterSetName='Unsigned')][switch]$Unsigned,
+    [Parameter(Mandatory, ParameterSetName='Development')][switch]$SelfSign,
+    [uint16]$Revision = 0,
+    [string]$TimestampUrl = 'http://timestamp.digicert.com'
+)
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path "$PSScriptRoot\..\..").Path
+$gst = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64
+if (!(Test-Path "$gst\bin\gst-launch-1.0.exe")) { throw 'Set GSTREAMER_1_0_ROOT_MSVC_X86_64 to the MSVC x64 development installation.' }
+$env:PATH = "$gst\bin;$env:PATH"
+$env:PKG_CONFIG_PATH = "$gst\lib\pkgconfig"
+$sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
+    Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+if (!$sdk) { throw 'Install the Windows 10 or 11 SDK packaging tools.' }
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+    Sort-Object { [version]$_.Parent.Parent.Name } -Descending | Select-Object -First 1
+if (!$crt) { throw 'Install the x64 Visual C++ redistributable files in Visual Studio Build Tools.' }
+if ($SelfSign) {
+    $subject = 'CN=Clarity Share Local Development'
+    $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+        Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } |
+        Sort-Object NotAfter -Descending | Select-Object -First 1
+    if (!$cert) {
+        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -HashAlgorithm SHA256
+    }
+    $SigningThumbprint = $cert.Thumbprint
+} elseif (!$Unsigned) {
+    $cert = Get-Item "Cert:\CurrentUser\My\$SigningThumbprint"
+    if (!$cert.HasPrivateKey) { throw 'The selected signing certificate needs a private key.' }
+}
+Push-Location $repo
+try {
+    cargo build --release --locked -p clarity-desktop -p clarity-client
+    if ($LASTEXITCODE) { throw 'Release build failed.' }
+    $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+    $version = ($metadata.packages | Where-Object name -eq clarity-desktop).version
+    $target = $metadata.target_directory
+    $out = (New-Item -Force -ItemType Directory "$target\windows-package").FullName
+    $stage = (New-Item -ItemType Directory "$out\stage-$([guid]::NewGuid())").FullName
+    foreach ($dir in 'bin','lib\gstreamer-1.0','libexec\gstreamer-1.0','share','Assets') {
+        New-Item -ItemType Directory "$stage\$dir" | Out-Null
+    }
+    Copy-Item "$target\release\clarity.exe","$target\release\clarity-gui.exe","$gst\bin\*.dll","$($crt.FullName)\*.dll" "$stage\bin"
+    Copy-Item "$gst\lib\gstreamer-1.0\*.dll" "$stage\lib\gstreamer-1.0"
+    Copy-Item "$gst\libexec\gstreamer-1.0\gst-plugin-scanner.exe" "$stage\libexec\gstreamer-1.0"
+    Copy-Item "$repo\LICENSE" $stage
+    Copy-Item "$gst\etc" $stage -Recurse
+    Copy-Item "$gst\share\licenses","$gst\share\fontconfig" "$stage\share" -Recurse
+    Copy-Item "$repo\crates\clarity-desktop\assets\clarity-logo.svg" "$stage\Assets\source.svg"
+    Push-Location "$stage\Assets"
+    try {
+        foreach ($asset in (@{Store=50; Tile=150; Icon=44}).GetEnumerator()) {
+            $size = $asset.Value
+            & gst-launch-1.0.exe -q filesrc location=source.svg '!' rsvgdec '!' videoscale '!' "video/x-raw,width=$size,height=$size" '!' videoconvert '!' pngenc '!' filesink "location=$($asset.Key).png"
+            if ($LASTEXITCODE) { throw 'Could not render installer artwork.' }
+        }
+    } finally { Pop-Location }
+    Remove-Item -LiteralPath "$stage\Assets\source.svg"
+    [xml]$manifest = Get-Content "$PSScriptRoot\AppxManifest.xml" -Raw
+    $manifest.Package.Identity.Version = "$version.$Revision"
+    if ($Revision) { $version = "$version.$Revision" }
+    $suffix = '-unsigned'
+    if (!$Unsigned) { $manifest.Package.Identity.Publisher = $cert.Subject; $suffix = '' }
+    if ($SelfSign) { $suffix = '-development'; $manifest.Package.Identity.Name = 'ClarityShare.Desktop.Development' }
+    $manifest.Save("$stage\AppxManifest.xml")
+    $package = "$out\ClarityShare-$version-x64$suffix.msix"
+    & $sdk.FullName pack /o /d $stage /p $package
+    if ($LASTEXITCODE) { throw 'MSIX packing failed.' }
+    if (!$Unsigned) {
+        $sign = Join-Path $sdk.DirectoryName signtool.exe
+        $timestamp = @()
+        if (!$SelfSign) { $timestamp = @('/tr', $TimestampUrl, '/td', 'SHA256') }
+        & $sign sign /sha1 $SigningThumbprint /fd SHA256 @timestamp $package
+        if ($LASTEXITCODE) { throw 'MSIX signing failed.' }
+        if ($SelfSign) {
+            if ((Get-AuthenticodeSignature $package).SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+                throw 'The package signer does not match the development certificate.'
+            }
+            Export-Certificate -Cert $cert -FilePath ([IO.Path]::ChangeExtension($package,'cer')) | Out-Null
+        } else {
+            & $sign verify /pa $package
+            if ($LASTEXITCODE) { throw 'MSIX signature verification failed.' }
+        }
+    }
+    Write-Output $package
+} finally {
+    Pop-Location
+    if ($stage -and (Split-Path (Resolve-Path $stage).Path -Parent) -eq $out) {
+        Remove-Item -LiteralPath $stage -Recurse -Force
+    }
+}

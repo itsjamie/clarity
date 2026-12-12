@@ -66,6 +66,27 @@ describe('identity store', () => {
     expect(store.getSnapshot().status).toBe('unsupported');
   });
 
+  it('keeps the current identity ready when a rotation fails', async () => {
+    let failGeneration = false;
+    const flaky = {
+      generateKey: (...args: Parameters<SubtleCrypto['generateKey']>) =>
+        failGeneration ? Promise.reject(new Error('unavailable')) : subtle.generateKey(...args),
+      exportKey: subtle.exportKey.bind(subtle),
+      sign: subtle.sign.bind(subtle),
+      digest: subtle.digest.bind(subtle),
+    } as unknown as SubtleCrypto;
+    const store = new IdentityStore({ keys: memoryKeys(), storage: memoryStorage(), subtle: flaky });
+    await store.create('Jamie');
+    const before = store.getSnapshot();
+
+    failGeneration = true;
+    await expect(store.rotate()).rejects.toThrow('Ed25519');
+
+    expect(store.getSnapshot()).toBe(before);
+    expect(store.getSnapshot().status).toBe('ready');
+    expect(await store.sign(new TextEncoder().encode('still signs'))).toHaveLength(64);
+  });
+
   it('persists edited names', () => {
     const storage = memoryStorage();
     const store = new IdentityStore({ keys: memoryKeys(), storage, subtle });

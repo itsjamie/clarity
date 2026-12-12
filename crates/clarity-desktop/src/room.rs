@@ -18,35 +18,32 @@ use eframe::egui::{
 
 use clarity_protocol::SharingState;
 
-use crate::state::{AppState, RoomTab, Screen, StageFit};
+use crate::host::{HostPhase, Share};
+use crate::state::{AppState, RoomTab, Screen, Session, StageFit};
 use crate::theme::{Palette, medium, mono};
 use crate::ui::{
     accent_button, heading, mono_text, neutral_button, paint_hatch, status_dot, strong, text,
 };
+use crate::watch::{WatchBanner, WatchPhase};
 
 const PANEL_W: f32 = 272.0;
 
 pub fn view(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     // The countdown in the header ticks once a minute, but a cheap once-a-second
     // repaint keeps it (and status text) honest even when no frames flow.
-    if state.presenter_view.active || state.viewer_view.active {
+    if !state.session.is_none() {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(1));
     }
     // The Room reflects the real session. Hosting shows the presenter's own
     // room; watching shows the viewer stage; neither shows an honest prompt.
-    if state.presenter_view.active {
-        presenter_room(ui, pal, state);
-    } else if state.viewer_view.active {
-        viewer_room(ui, pal, state);
-    } else {
-        empty_room(ui, pal, state);
+    match state.session {
+        Session::Hosting { .. } => presenter_room(ui, pal, state),
+        Session::Watching { .. } => viewer_room(ui, pal, state),
+        Session::None => empty_room(ui, pal, state),
     }
     // Theatre's floating chat, over whichever stage is shown.
-    if state.theatre_active()
-        && state.theatre_chat_open
-        && (state.presenter_view.active || state.viewer_view.active)
-    {
+    if state.theatre_active() && state.theatre_chat_open && !state.session.is_none() {
         let ctx = ui.ctx().clone();
         theatre_chat(&ctx, pal, state);
     }
@@ -130,7 +127,11 @@ fn viewer_room(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 
     // With native video the stage must stay transparent, so the panel cannot
     // fill itself; `viewer_stage` paints around the video box instead.
-    let stage_frame = if state.viewer_view.native_video {
+    let native = state
+        .session
+        .watching()
+        .is_some_and(|view| view.native_video);
+    let stage_frame = if native {
         Frame::NONE
     } else {
         Frame::NONE.fill(pal.stage)
@@ -149,10 +150,10 @@ fn room_panel(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         edge.y_range(),
         Stroke::new(1.0_f32, pal.border_soft),
     );
-    let peers = if state.presenter_view.active {
-        state.presenter_view.viewers.len()
-    } else {
-        usize::from(state.viewer_view.live)
+    let peers = match &state.session {
+        Session::Hosting { view, .. } => view.viewers.len(),
+        Session::Watching { view, .. } => usize::from(view.is_live()),
+        Session::None => 0,
     };
 
     egui::Panel::top("room-tabs")
@@ -220,25 +221,10 @@ fn chat_body(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 sep.top(),
                 Stroke::new(1.0_f32, pal.border_soft),
             );
-            let edit = egui::TextEdit::singleline(&mut state.chat_draft)
-                .hint_text("Message the room")
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(12, 10))
-                .background_color(pal.input)
-                .font(FontId::new(13.0, FontFamily::Proportional));
-            let response = ui.add(edit);
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let text = std::mem::take(&mut state.chat_draft);
-                state.send_chat(text);
-                response.request_focus();
-            }
+            chat_input(ui, pal, state, Margin::symmetric(12, 10), 13.0);
         });
 
-    let messages: Vec<crate::state::ChatMessage> = if state.presenter_view.active {
-        state.presenter_view.messages.clone()
-    } else {
-        state.viewer_view.messages.clone()
-    };
+    let messages: Vec<crate::state::ChatMessage> = state.session.messages().to_vec();
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(pal.panel))
         .show(ui, |ui| {
@@ -261,6 +247,33 @@ fn chat_body(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         });
 }
 
+/// The room chat input, shared by the panel and the theatre window. Disabled
+/// whenever the room can't receive chat, so nothing shows as sent that goes
+/// nowhere.
+fn chat_input(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, margin: Margin, size: f32) {
+    let open = state.session.can_chat();
+    let hint = match &state.session {
+        _ if open => "Message the room",
+        Session::Hosting { view, .. } if matches!(view.phase, HostPhase::Creating) => {
+            "Chat opens with the room"
+        }
+        Session::Hosting { view, .. } if view.open().is_some() => "The room is closing",
+        _ => "Chat is closed",
+    };
+    let edit = egui::TextEdit::singleline(&mut state.chat_draft)
+        .hint_text(hint)
+        .desired_width(f32::INFINITY)
+        .margin(margin)
+        .background_color(pal.input)
+        .font(FontId::new(size, FontFamily::Proportional));
+    let response = ui.add_enabled(open, edit);
+    if open && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        let text = std::mem::take(&mut state.chat_draft);
+        state.send_chat(text);
+        response.request_focus();
+    }
+}
+
 /// The diagnostics tab: the presenter sees per-viewer transport stats; the
 /// viewer sees its own incoming stream. All from real session data.
 fn diagnostics_body(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
@@ -271,10 +284,10 @@ fn diagnostics_body(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
-                        if state.presenter_view.active {
-                            presenter_diagnostics(ui, pal, state);
-                        } else {
-                            viewer_diagnostics(ui, pal, state);
+                        match state.session {
+                            Session::Hosting { .. } => presenter_diagnostics(ui, pal, state),
+                            Session::Watching { .. } => viewer_diagnostics(ui, pal, state),
+                            Session::None => {}
                         }
                         export_section(ui, pal, state);
                     });
@@ -283,8 +296,10 @@ fn diagnostics_body(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 }
 
 fn presenter_diagnostics(ui: &mut egui::Ui, pal: &Palette, state: &AppState) {
-    let viewers: Vec<crate::state::ViewerCard> =
-        state.presenter_view.viewers.values().cloned().collect();
+    let Some(view) = state.session.hosting() else {
+        return;
+    };
+    let viewers: Vec<crate::state::ViewerCard> = view.viewers.values().cloned().collect();
     let watching = viewers.iter().filter(|v| v.connected).count();
     let outgoing: u32 = viewers.iter().filter_map(|v| v.bitrate_kbps).sum();
     ui.spacing_mut().item_spacing.x = 10.0;
@@ -298,28 +313,31 @@ fn presenter_diagnostics(ui: &mut egui::Ui, pal: &Palette, state: &AppState) {
         );
     });
     ui.add_space(10.0);
-    bitrate_sparkline(ui, pal, &state.presenter_view.bitrate_history);
+    bitrate_sparkline(ui, pal, &view.bitrate_history);
     ui.add_space(16.0);
     ui.label(mono_text("PER VIEWER", 9.5, pal.text_dim));
     ui.add_space(8.0);
     if viewers.is_empty() {
-        ui.label(text(
-            "No one is watching yet. Copy the link and send it to a friend.",
-            12.0,
-            pal.text_dim,
-        ));
+        let empty = if view.open().is_some() {
+            "No one is watching yet. Copy the link and send it to a friend."
+        } else {
+            "No one is watching."
+        };
+        ui.label(text(empty, 12.0, pal.text_dim));
         return;
     }
     ui.spacing_mut().item_spacing.y = 8.0;
     let relay = state.store.settings.always_relay;
-    let ceiling = state.presenter_view.target_ceiling_kbps;
+    let ceiling = view.target_ceiling_kbps;
     for viewer in &viewers {
         viewer_row(ui, pal, viewer, relay, ceiling);
     }
 }
 
 fn viewer_diagnostics(ui: &mut egui::Ui, pal: &Palette, state: &AppState) {
-    let view = &state.viewer_view;
+    let Some(view) = state.session.watching() else {
+        return;
+    };
     let incoming = view
         .bitrate_kbps
         .map(|k| format!("{:.1} Mb/s", k as f32 / 1000.0))
@@ -504,12 +522,12 @@ fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
             .map(|(_, kbps)| *kbps)
             .collect::<Vec<u32>>()
     };
-    let report = if state.presenter_view.active {
-        let view = &state.presenter_view;
+    let report = if let Some(view) = state.session.hosting() {
+        let open = view.open();
         serde_json::json!({
             "role": "presenter",
-            "room": view.room_id.as_deref().map(short_code),
-            "sharing": sharing_label(view.sharing),
+            "room": open.map(|open| short_code(&open.room_id)),
+            "sharing": view.sharing().map(sharing_label),
             "expiresInSeconds": view.countdown.as_ref().map(|c| c.remaining_seconds()),
             "forceRelay": state.store.settings.always_relay,
             "viewers": view.viewers.values().map(|viewer| serde_json::json!({
@@ -524,13 +542,12 @@ fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
             })).collect::<Vec<_>>(),
             "outgoingKbpsHistory": history(&view.bitrate_history),
         })
-    } else {
-        let view = &state.viewer_view;
+    } else if let Some(view) = state.session.watching() {
         serde_json::json!({
             "role": "viewer",
             "room": view.room_code.as_deref().map(short_code),
             "sharing": view.sharing.map(sharing_label),
-            "connected": view.live,
+            "connected": view.is_live(),
             "forceRelay": state.store.settings.always_relay,
             "stream": {
                 "resolution": view.frame_size.map(|(w, h)| format!("{w}x{h}")),
@@ -543,6 +560,8 @@ fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
             },
             "incomingKbpsHistory": history(&view.bitrate_history),
         })
+    } else {
+        return Err("there is no session to report on".to_owned());
     };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -630,24 +649,36 @@ fn viewer_topbar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         sep.bottom(),
         Stroke::new(1.0_f32, pal.border_soft),
     );
-    let live = state.viewer_view.live;
-    let meta = header_meta(
-        state.viewer_view.room_code.as_deref(),
-        state.store.settings.always_relay,
-        None,
-        state.viewer_view.countdown.as_ref(),
-    );
+    let Some(view) = state.session.watching() else {
+        return;
+    };
+    let ended = view.ended();
+    let dot = watch_dot(pal, &view.phase);
+    let headline = view.headline();
+    let status = view.status().to_owned();
+    let meta = (!ended).then(|| {
+        header_meta(
+            view.room_code.as_deref(),
+            state.store.settings.always_relay,
+            None,
+            view.countdown.as_ref(),
+        )
+    });
     ui.horizontal_centered(|ui| {
-        status_dot(ui, 6.0, if live { pal.green } else { pal.amber });
+        status_dot(ui, 6.0, dot);
         ui.add_space(7.0);
-        ui.label(strong("Watching", 13.0, pal.text_bright));
+        ui.label(strong(headline, 13.0, pal.text_bright));
         ui.add_space(12.0);
-        ui.label(mono_text(meta, 10.5, pal.text_dim));
-        ui.add_space(12.0);
-        ui.label(mono_text(&state.viewer_view.status, 10.5, pal.text_faint));
+        if let Some(meta) = meta {
+            ui.label(mono_text(meta, 10.5, pal.text_dim));
+            ui.add_space(12.0);
+        }
+        ui.label(mono_text(status, 10.5, pal.text_faint));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ghost_button(ui, pal, "Leave", true).clicked() {
-                state.leave_room();
+            // An ended session has nothing left to leave, only to dismiss.
+            let label = if ended { "Back to home" } else { "Leave" };
+            if ghost_button(ui, pal, label, !ended).clicked() {
+                state.leave_session();
             }
             if theatre_button(ui, pal, state.theatre).clicked() {
                 state.theatre = !state.theatre;
@@ -660,16 +691,35 @@ fn viewer_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     let area = ui.max_rect();
     let stage = Rect::from_min_max(area.min + vec2(18.0, 18.0), area.max - vec2(18.0, 18.0));
     let painter = ui.painter().clone();
-
-    // What replaces the picture when there is none: the room-level sharing
-    // state, or the connection phase while it is unknown.
-    let idle_label = match state.viewer_view.sharing {
-        Some(SharingState::Idle) => Some("nothing is being shared right now"),
-        Some(SharingState::Paused) => Some("share paused"),
-        _ => None,
+    let Some(view) = state.session.watching_mut() else {
+        return;
     };
 
-    if state.viewer_view.native_video {
+    // An ended session says why, offers the way out, and nothing else: its
+    // controls would only send commands to a session that is gone.
+    if let WatchPhase::Ended(end) = &view.phase {
+        let (headline, detail) = (end.headline(), end.detail().to_owned());
+        view.stage_rect = None;
+        painter.rect_filled(area, CornerRadius::ZERO, pal.stage);
+        paint_hatch(&painter, stage, pal.stage, pal.window, 14.0);
+        painter.rect_stroke(
+            stage,
+            CornerRadius::same(10),
+            Stroke::new(1.0_f32, pal.border),
+            egui::StrokeKind::Inside,
+        );
+        if ended_stage(ui, pal, stage, headline, pal.text, &detail) {
+            state.leave_session();
+        }
+        return;
+    }
+
+    // What replaces the picture when there is none.
+    let label = view.stage_label().to_owned();
+    let showing = view.showing_video();
+    let frame_size = view.frame_size;
+
+    if view.native_video {
         // Video arrives on a Wayland subsurface below the window, so only the
         // video's own rect may stay unpainted — a full-stage hole would show
         // the desktop through the letterbox bands. The hole is the aspect-fit
@@ -679,14 +729,12 @@ fn viewer_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         // No hole unless the stream is live and something is shared: an ended,
         // idle, or paused room must not leave a transparent cutout showing the
         // desktop.
-        let hole = state
-            .viewer_view
-            .showing_video()
-            .then_some(state.viewer_view.frame_size)
+        let hole = showing
+            .then_some(frame_size)
             .flatten()
             .filter(|(w, h)| *w > 0 && *h > 0)
             .map(|(w, h)| fit(stage, w as f32 / h as f32));
-        state.viewer_view.stage_rect = hole;
+        view.stage_rect = hole;
         match hole {
             Some(hole) => {
                 crate::ui::fill_around(&painter, area, hole, pal.stage);
@@ -703,7 +751,7 @@ fn viewer_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 painter.text(
                     stage.center(),
                     Align2::CENTER_CENTER,
-                    idle_label.unwrap_or(state.viewer_view.status.as_str()),
+                    &label,
                     FontId::new(13.0, mono()),
                     pal.text_dim,
                 );
@@ -712,12 +760,12 @@ fn viewer_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         if hole.is_some() {
             viewer_stats_pill(&painter, pal, state, stage);
         }
-        reconnect_banner(ui, pal, state, stage);
+        viewer_banner(ui, pal, state, stage);
         viewer_controls(ui, pal, state, stage);
         return;
     }
     // The texture path punches no hole; the shell reads None as "no punch".
-    state.viewer_view.stage_rect = None;
+    view.stage_rect = None;
 
     painter.rect(
         stage,
@@ -727,14 +775,11 @@ fn viewer_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         egui::StrokeKind::Inside,
     );
 
-    let has_video = state.viewer_view.showing_video()
-        && matches!(
-            (&state.viewer_view.texture, state.viewer_view.frame_size),
-            (Some(_), Some((w, h))) if w > 0 && h > 0
-        );
-    if has_video {
-        let texture = state.viewer_view.texture.clone().expect("checked above");
-        let (w, h) = state.viewer_view.frame_size.expect("checked above");
+    let video = match (&view.texture, frame_size) {
+        (Some(texture), Some((w, h))) if showing && w > 0 && h > 0 => Some((texture.clone(), w, h)),
+        _ => None,
+    };
+    if let Some((texture, w, h)) = video {
         paint_video(&painter, stage, &texture, w, h, state.stage_fit);
         viewer_stats_pill(&painter, pal, state, stage);
     } else {
@@ -742,29 +787,72 @@ fn viewer_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         painter.text(
             stage.center(),
             Align2::CENTER_CENTER,
-            idle_label.unwrap_or(state.viewer_view.status.as_str()),
+            &label,
             FontId::new(13.0, mono()),
             pal.text_dim,
         );
     }
-    reconnect_banner(ui, pal, state, stage);
+    viewer_banner(ui, pal, state, stage);
     viewer_controls(ui, pal, state, stage);
 }
 
-/// A floating "Reconnecting…" banner near the top of the stage while the peer
-/// connection recovers, with a manual retry. The session already restarts ICE
-/// automatically; the button just refuses to make the user wait for the next
-/// automatic attempt.
-fn reconnect_banner(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, stage: Rect) {
-    if !state.viewer_view.reconnecting || !state.viewer_view.live {
+/// The ended stage's message, for either role: a headline, one line of
+/// detail, and "Back to home". Returns true when that button is clicked.
+fn ended_stage(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    stage: Rect,
+    headline: &str,
+    headline_color: Color32,
+    detail: &str,
+) -> bool {
+    let painter = ui.painter();
+    painter.text(
+        stage.center() - vec2(0.0, 34.0),
+        Align2::CENTER_CENTER,
+        headline,
+        FontId::new(15.0, medium()),
+        headline_color,
+    );
+    painter.text(
+        stage.center() - vec2(0.0, 8.0),
+        Align2::CENTER_CENTER,
+        detail,
+        FontId::new(11.0, mono()),
+        pal.text_dim,
+    );
+    let column = Rect::from_center_size(stage.center() + vec2(0.0, 46.0), vec2(220.0, 40.0));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(column)
+            .layout(Layout::top_down(Align::Center)),
+        |ui| neutral_button(ui, pal, "Back to home", 34.0).clicked(),
+    )
+    .inner
+}
+
+/// A floating notice near the top of the stage while something recovers:
+/// this viewer's signaling, its media connection (with a manual retry — the
+/// session already restarts ICE automatically; the button just refuses to
+/// make the user wait for the next attempt), or the presenter's own link.
+fn viewer_banner(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, stage: Rect) {
+    let Some(banner) = state.session.watching().and_then(|view| view.banner()) else {
         return;
-    }
-    let banner = Rect::from_center_size(
+    };
+    let label = banner.label();
+    let retry = banner == WatchBanner::Recovering;
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::new(11.5, mono()), pal.text)
+        .size()
+        .x;
+    let width = text_w + 14.0 * 2.0 + 14.0 + if retry { 128.0 } else { 0.0 };
+    let rect = Rect::from_center_size(
         pos2(stage.center().x, stage.top() + 52.0),
-        vec2(320.0, 52.0),
+        vec2(width.max(240.0), 52.0),
     );
     ui.painter().rect(
-        banner,
+        rect,
         CornerRadius::same(12),
         pal.raised.gamma_multiply(0.97),
         Stroke::new(1.0_f32, pal.amber.gamma_multiply(0.5)),
@@ -772,19 +860,19 @@ fn reconnect_banner(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, stag
     );
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(banner.shrink2(vec2(14.0, 0.0)))
+            .max_rect(rect.shrink2(vec2(14.0, 0.0)))
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             status_dot(ui, 6.0, pal.amber);
             ui.add_space(8.0);
-            ui.label(mono_text("Reconnecting…", 11.5, pal.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if bar_button(ui, pal, "Reconnect now").clicked() {
-                    state
-                        .viewer_commands
-                        .push(crate::state::ViewerCommand::RestartIce);
-                }
-            });
+            ui.label(mono_text(label, 11.5, pal.text));
+            if retry {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if bar_button(ui, pal, "Reconnect now").clicked() {
+                        state.watch_command(clarity_client::viewer::ViewerCommand::RestartIce);
+                    }
+                });
+            }
         },
     );
 }
@@ -792,7 +880,9 @@ fn reconnect_banner(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, stag
 /// The diagnostics pill overlaid on live video: resolution, fps, codec, rate,
 /// and round-trip time when known.
 fn viewer_stats_pill(painter: &egui::Painter, pal: &Palette, state: &AppState, video: Rect) {
-    let view = &state.viewer_view;
+    let Some(view) = state.session.watching() else {
+        return;
+    };
     let mut parts: Vec<String> = Vec::new();
     if let Some((w, h)) = view.frame_size {
         parts.push(format!("{w}×{h}"));
@@ -895,13 +985,39 @@ fn control_bar(ui: &mut egui::Ui, pal: &Palette, video: Rect, content: impl FnOn
     );
 }
 
-/// The design's room-code pill at the left of the control bar: a green dot,
-/// the code, and the transport.
-fn room_code_pill(ui: &mut egui::Ui, pal: &Palette, code: Option<&str>, relay: bool) {
+/// The status dot for a hosted room. The header and the control bar's pill
+/// both use it, so the two can never disagree.
+fn host_dot(pal: &Palette, phase: &HostPhase) -> Color32 {
+    match phase {
+        HostPhase::Ended { opened: false, .. } => pal.red,
+        HostPhase::Ended { .. } => pal.text_faint,
+        HostPhase::Creating => pal.amber,
+        HostPhase::Open(open) if open.closing => pal.amber,
+        HostPhase::Open(open) => match open.share.sharing() {
+            SharingState::Live => pal.green,
+            SharingState::Paused => pal.amber,
+            SharingState::Idle => pal.text_faint,
+        },
+    }
+}
+
+/// The status dot for a watched room, shared by the header and the pill:
+/// green only while the stream is live and healthy.
+fn watch_dot(pal: &Palette, phase: &WatchPhase) -> Color32 {
+    match phase {
+        WatchPhase::Live { recovering: false } => pal.green,
+        WatchPhase::Ended(_) => pal.text_faint,
+        _ => pal.amber,
+    }
+}
+
+/// The design's room-code pill at the left of the control bar: the session's
+/// status dot, the code, and the transport.
+fn room_code_pill(ui: &mut egui::Ui, pal: &Palette, dot: Color32, code: Option<&str>, relay: bool) {
     let Some(code) = code else {
         return;
     };
-    status_dot(ui, 6.0, pal.green);
+    status_dot(ui, 6.0, dot);
     ui.add_space(2.0);
     ui.label(mono_text(short_code(code), 11.5, pal.text_muted));
     ui.label(mono_text(
@@ -914,11 +1030,19 @@ fn room_code_pill(ui: &mut egui::Ui, pal: &Palette, code: Option<&str>, relay: b
 /// The viewer's control bar: fit modes, volume, rename, tabs, fullscreen, and
 /// Leave. Mirrors the design's stage bar.
 fn viewer_controls(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, video: Rect) {
+    let Some((code, dot)) = state
+        .session
+        .watching()
+        .map(|view| (view.room_code.clone(), watch_dot(pal, &view.phase)))
+    else {
+        return;
+    };
     control_bar(ui, pal, video, |ui| {
         room_code_pill(
             ui,
             pal,
-            state.viewer_view.room_code.clone().as_deref(),
+            dot,
+            code.as_deref(),
             state.store.settings.always_relay,
         );
         v_rule(ui, pal);
@@ -949,13 +1073,11 @@ fn viewer_controls(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, video
             } else {
                 f64::from(state.viewer_volume)
             };
-            state
-                .viewer_commands
-                .push(crate::state::ViewerCommand::SetVolume(level));
+            state.watch_command(clarity_client::viewer::ViewerCommand::SetVolume(level));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ghost_button(ui, pal, "Leave", true).clicked() {
-                state.leave_room();
+                state.leave_session();
             }
             if fullscreen_button(ui, pal).clicked() {
                 let fullscreen = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -995,8 +1117,7 @@ fn name_editor(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 let name = state.name_edit_draft.trim().to_owned();
                 if !name.is_empty() {
                     state
-                        .viewer_commands
-                        .push(crate::state::ViewerCommand::SetName(name));
+                        .watch_command(clarity_client::viewer::ViewerCommand::SetDisplayName(name));
                 }
             }
             state.name_edit_open = false;
@@ -1114,9 +1235,66 @@ fn presenter_room(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         )
         .show(ui, |ui| presenter_topbar(ui, pal, state));
 
+    if let Some(view) = state.session.hosting()
+        && view.sharing() == Some(SharingState::Live)
+    {
+        egui::Panel::bottom("presenter-audio")
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(pal.panel)
+                    .inner_margin(Margin::symmetric(18, 6)),
+            )
+            .show(ui, |ui| outgoing_audio(ui, view.audio.as_ref()));
+    }
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(pal.stage))
         .show(ui, |ui| presenter_stage(ui, pal, state));
+}
+
+fn outgoing_audio(ui: &mut egui::Ui, reading: Option<&clarity_client::OutgoingAudio>) {
+    use clarity_client::OutgoingAudio;
+    let label = match reading {
+        None => "Checking audio…".to_owned(),
+        Some(OutgoingAudio::Off) => "Audio off".to_owned(),
+        Some(OutgoingAudio::Unavailable(reason)) => format!("Audio unavailable · {reason}"),
+        Some(OutgoingAudio::System { .. }) => "All system audio, including calls".to_owned(),
+        Some(OutgoingAudio::TestTone { .. }) => "Test tone".to_owned(),
+        Some(OutgoingAudio::Applications {
+            sources, missing, ..
+        }) => {
+            let mut label = if sources.is_empty() && *missing == 0 {
+                "No eligible apps playing".to_owned()
+            } else if sources.is_empty() {
+                "No apps captured".to_owned()
+            } else {
+                sources.join(", ")
+            };
+            if *missing > 0 {
+                label.push_str(&format!(" · {missing} unavailable"));
+            }
+            label
+        }
+    };
+    ui.horizontal(|ui| {
+        ui.label("Outgoing audio");
+        if let Some(db) = reading.and_then(OutgoingAudio::dbfs) {
+            let amount = (f32::from(db) + 60.0).clamp(0.0, 60.0) / 60.0;
+            let text = if db <= -60 {
+                "Quiet".to_owned()
+            } else {
+                format!("{db} dBFS")
+            };
+            ui.add(
+                egui::ProgressBar::new(amount)
+                    .desired_width(94.0)
+                    .text(text),
+            )
+            .on_hover_text("RMS of the shared mix before encoding");
+        }
+        ui.add(egui::Label::new(&label).truncate())
+            .on_hover_text(label);
+    });
 }
 
 fn presenter_topbar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
@@ -1126,49 +1304,55 @@ fn presenter_topbar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         sep.bottom(),
         Stroke::new(1.0_f32, pal.border_soft),
     );
-    let view = &state.presenter_view;
-    let failed = view.ended;
-    let sharing = view.sharing;
-    let open = view.open && !view.ended;
-    let url = view.viewer_url.clone();
-    let meta = header_meta(
-        view.room_id.as_deref(),
-        state.store.settings.always_relay,
-        Some(view.connected_viewers() + 1),
-        view.countdown.as_ref(),
-    );
-    let dot = if failed {
-        pal.red
-    } else {
-        match sharing {
-            SharingState::Live => pal.green,
-            SharingState::Paused => pal.amber,
-            SharingState::Idle => pal.text_faint,
-        }
+    let Some(view) = state.session.hosting() else {
+        return;
     };
+    let status = view.status();
+    let open = view.open();
+    let meta = open.map(|open| {
+        header_meta(
+            Some(&open.room_id),
+            state.store.settings.always_relay,
+            Some(view.connected_viewers() + 1),
+            view.countdown.as_ref(),
+        )
+    });
+    let is_open = open.is_some();
+    let closing = open.is_some_and(|open| open.closing);
+    // The link is only worth sharing while the room can still be joined.
+    let url = open
+        .filter(|open| !open.closing)
+        .map(|open| open.viewer_url.clone());
+    let idle_action = view.idle_action();
+    let can_share = open.is_some_and(|open| !open.closing && open.share == Share::Idle);
+    let ended = matches!(view.phase, HostPhase::Ended { .. });
+    let dot = host_dot(pal, &view.phase);
     ui.horizontal_centered(|ui| {
         status_dot(ui, 6.0, dot);
         ui.add_space(7.0);
         ui.label(strong("Your room", 13.0, pal.text_bright));
         ui.add_space(12.0);
-        if open {
+        if let Some(meta) = meta {
             ui.label(mono_text(meta, 10.5, pal.text_dim));
             ui.add_space(12.0);
         }
-        ui.label(mono_text(
-            &state.presenter_view.status,
-            10.5,
-            pal.text_faint,
-        ));
+        ui.label(mono_text(status, 10.5, pal.text_faint));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ghost_button(ui, pal, "Leave", false).clicked() {
-                state.leave_presenter();
+            // An ended room is dismissed from the stage's "Back to home".
+            if !ended && ghost_button(ui, pal, "Leave", false).clicked() {
+                state.leave_session();
             }
             if theatre_button(ui, pal, state.theatre).clicked() {
                 state.theatre = !state.theatre;
             }
-            if open && ghost_button(ui, pal, "Close room", true).clicked() {
-                state.close_room();
+            if is_open {
+                let label = if closing { "Closing…" } else { "Close room" };
+                let close = ui
+                    .add_enabled_ui(!closing, |ui| ghost_button(ui, pal, label, true).clicked())
+                    .inner;
+                if close {
+                    state.close_room();
+                }
             }
             ui.add_space(8.0);
             if let Some(url) = url {
@@ -1177,10 +1361,7 @@ fn presenter_topbar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 }
                 ui.add_space(8.0);
             }
-            if open
-                && sharing == SharingState::Idle
-                && bar_button(ui, pal, "Share my screen").clicked()
-            {
+            if can_share && bar_button(ui, pal, idle_action).clicked() {
                 state.start_share();
             }
         });
@@ -1191,21 +1372,23 @@ fn presenter_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     let area = ui.max_rect();
     let video = Rect::from_min_max(area.min + vec2(18.0, 18.0), area.max - vec2(18.0, 18.0));
     let painter = ui.painter().clone();
-
-    let ended = state.presenter_view.ended;
-    let open = state.presenter_view.open;
-    let sharing = state.presenter_view.sharing;
-    let reconnecting = state.presenter_view.reconnecting;
+    let Some(view) = state.session.hosting() else {
+        return;
+    };
+    let open = view.open();
+    let share = open.map(|open| open.share);
+    let closing = open.is_some_and(|open| open.closing);
+    let reconnecting = open.is_some_and(|open| open.reconnecting);
+    let sharing = share.map(Share::sharing);
+    let frame_size = view.frame_size;
+    let notice = view.notice.clone();
+    let idle_action = view.idle_action();
 
     // Once frames arrive, the live stage shows the presenter's own capture — a
     // preview of exactly what viewers see — over a dark backdrop. Every other
     // state is the design's hatched placeholder with a centered mono label.
-    let previewing = !ended
-        && sharing == SharingState::Live
-        && match (
-            &state.presenter_view.texture,
-            state.presenter_view.frame_size,
-        ) {
+    let previewing = sharing == Some(SharingState::Live)
+        && match (&view.texture, frame_size) {
             (Some(texture), Some((w, h))) if w > 0 && h > 0 => {
                 painter.rect_filled(video, CornerRadius::same(10), pal.stage.gamma_multiply(0.6));
                 paint_video(&painter, video, texture, w, h, state.stage_fit);
@@ -1223,85 +1406,58 @@ fn presenter_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         egui::StrokeKind::Inside,
     );
 
-    if ended {
-        let headline = if open {
-            "The room has ended"
-        } else {
-            "Couldn't open the room"
-        };
-        painter.text(
-            video.center() - vec2(0.0, 34.0),
-            Align2::CENTER_CENTER,
-            headline,
-            FontId::new(15.0, medium()),
-            if open { pal.text } else { pal.red },
-        );
-        painter.text(
-            video.center() - vec2(0.0, 8.0),
-            Align2::CENTER_CENTER,
-            &state.presenter_view.status,
-            FontId::new(11.0, mono()),
-            pal.text_dim,
-        );
-        let column = Rect::from_center_size(video.center() + vec2(0.0, 46.0), vec2(220.0, 40.0));
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(column)
-                .layout(Layout::top_down(Align::Center)),
-            |ui| {
-                if neutral_button(ui, pal, "Back to home", 34.0).clicked() {
-                    state.leave_presenter();
-                }
-            },
-        );
-        return;
-    }
-
-    if !open {
-        painter.text(
-            video.center() - vec2(0.0, 10.0),
-            Align2::CENTER_CENTER,
-            "Setting up your room…",
-            FontId::new(15.0, medium()),
-            pal.text,
-        );
-        painter.text(
-            video.center() + vec2(0.0, 16.0),
-            Align2::CENTER_CENTER,
-            &state.presenter_view.status,
-            FontId::new(11.0, mono()),
-            pal.text_dim,
-        );
-        return;
-    }
-
-    match sharing {
-        SharingState::Idle => {
-            share_affordance(ui, pal, state, video);
+    let share = match &view.phase {
+        HostPhase::Ended { end, opened } => {
+            let headline = end.headline(*opened);
+            let detail = end.detail().to_owned();
+            let color = if *opened { pal.text } else { pal.red };
+            if ended_stage(ui, pal, video, headline, color, &detail) {
+                state.leave_session();
+            }
+            return;
         }
-        SharingState::Paused => {
+        HostPhase::Creating => {
             painter.text(
-                video.center(),
+                video.center() - vec2(0.0, 10.0),
                 Align2::CENTER_CENTER,
-                "share paused",
-                FontId::new(13.0, mono()),
+                "Setting up your room…",
+                FontId::new(15.0, medium()),
+                pal.text,
+            );
+            painter.text(
+                video.center() + vec2(0.0, 16.0),
+                Align2::CENTER_CENTER,
+                view.status(),
+                FontId::new(11.0, mono()),
                 pal.text_dim,
             );
+            return;
         }
-        SharingState::Live if !previewing => {
-            painter.text(
-                video.center(),
-                Align2::CENTER_CENTER,
-                "waiting for the first frame…",
-                FontId::new(12.0, mono()),
-                pal.text_dim,
-            );
-        }
-        SharingState::Live => {}
+        HostPhase::Open(open) => open.share,
+    };
+
+    let center = |label: &str, size: f32| {
+        painter.text(
+            video.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(size, mono()),
+            pal.text_dim,
+        );
+    };
+    match (share, share.sharing()) {
+        _ if closing && !previewing => center("closing the room…", 13.0),
+        (Share::Idle, _) => share_affordance(ui, pal, state, video, idle_action),
+        (Share::Picking { .. }, SharingState::Idle) => center("choose what to share…", 13.0),
+        (Share::Starting { .. }, SharingState::Idle) => center("starting your share…", 13.0),
+        (_, SharingState::Paused) => center("share paused", 13.0),
+        (_, SharingState::Live) if !previewing => center("waiting for the first frame…", 12.0),
+        _ => {}
     }
 
-    // Status pills, top-left: state, then the capture resolution when live.
-    let (label, color) = match sharing {
+    // Status pills, top-left: state, a pick in progress, the capture
+    // resolution when live, then recovery and closing.
+    let (label, color) = match share.sharing() {
         SharingState::Live => ("LIVE", pal.green),
         SharingState::Paused => ("PAUSED", pal.amber),
         SharingState::Idle => ("IDLE", pal.text_dim),
@@ -1309,34 +1465,49 @@ fn presenter_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     let y = video.top() + 14.0;
     let mut x = video.left() + 14.0;
     x += stage_pill(&painter, pal, pos2(x, y), label, Some(color), color);
-    if previewing && let Some((w, h)) = state.presenter_view.frame_size {
-        x += stage_pill(
-            &painter,
-            pal,
-            pos2(x + 7.0, y),
-            &format!("{w}×{h}"),
-            None,
-            pal.text,
-        ) + 7.0;
+    let mut pill = |text: &str, dot: Option<Color32>, fg: Color32| {
+        x += stage_pill(&painter, pal, pos2(x + 7.0, y), text, dot, fg) + 7.0;
+    };
+    match share {
+        Share::Picking { .. } => pill("CHOOSING A SOURCE", Some(pal.accent), pal.accent_text),
+        Share::Starting { .. } => pill("STARTING", Some(pal.accent), pal.accent_text),
+        _ => {}
+    }
+    if previewing && let Some((w, h)) = frame_size {
+        pill(&format!("{w}×{h}"), None, pal.text);
     }
     if reconnecting {
+        pill("RECONNECTING", Some(pal.amber), pal.amber);
+    }
+    if closing {
+        pill("CLOSING", Some(pal.amber), pal.amber);
+    }
+    if let Some(notice) = notice {
         stage_pill(
             &painter,
             pal,
-            pos2(x + 7.0, y),
-            "RECONNECTING",
+            pos2(video.left() + 14.0, y + 28.0),
+            &notice,
             Some(pal.amber),
-            pal.amber,
+            pal.text,
         );
     }
 
     presenter_controls(ui, pal, state, video);
-    join_requests(ui, pal, state, video);
+    if !closing {
+        join_requests(ui, pal, state, video);
+    }
 }
 
 /// The idle stage's centered "+ share your screen" affordance — the design's
 /// dashed tile, scaled up as the room's main empty-state action.
-fn share_affordance(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, video: Rect) {
+fn share_affordance(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    state: &mut AppState,
+    video: Rect,
+    action: &str,
+) {
     let tile = Rect::from_center_size(video.center(), vec2(280.0, 120.0));
     let resp = ui.interact(tile, ui.id().with("share-affordance"), Sense::click());
     let (border, color) = if resp.hovered() {
@@ -1354,7 +1525,7 @@ fn share_affordance(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, vide
     ui.painter().text(
         tile.center() - vec2(0.0, 12.0),
         Align2::CENTER_CENTER,
-        "+ share your screen",
+        action,
         FontId::new(13.0, mono()),
         color,
     );
@@ -1374,25 +1545,46 @@ fn share_affordance(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, vide
 }
 
 /// The presenter's control bar: source and pause controls on the left, the
-/// destructive Close room pinned right.
+/// destructive Close room pinned right. While a pick is in progress the
+/// source button waits for it, and Stop or Pause abandon it; once the room is
+/// closing, only the panel tabs still act.
 fn presenter_controls(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, video: Rect) {
-    let sharing = state.presenter_view.sharing;
+    let Some(view) = state.session.hosting() else {
+        return;
+    };
+    let dot = host_dot(pal, &view.phase);
+    let Some(open) = view.open() else {
+        return;
+    };
+    let share = open.share;
+    let closing = open.closing;
+    let code = open.room_id.clone();
+    let idle_action = view.idle_action();
     control_bar(ui, pal, video, |ui| {
-        room_code_pill(
-            ui,
-            pal,
-            state.presenter_view.room_id.clone().as_deref(),
-            state.store.settings.always_relay,
-        );
+        room_code_pill(ui, pal, dot, Some(&code), state.store.settings.always_relay);
         v_rule(ui, pal);
-        match sharing {
-            SharingState::Idle => {
-                if bar_button(ui, pal, "Share my screen").clicked() {
+        ui.add_enabled_ui(!closing, |ui| match (share, share.sharing()) {
+            (Share::Idle, _) => {
+                if bar_button(ui, pal, idle_action).clicked() {
                     state.start_share();
                 }
             }
-            SharingState::Live => {
-                if bar_button(ui, pal, "Change source").clicked() {
+            // A first pick: nothing is shared yet, so Stop is just Cancel.
+            (_, SharingState::Idle) => {
+                if ghost_button(ui, pal, "Cancel", false).clicked() {
+                    state.stop_share();
+                }
+            }
+            (_, SharingState::Live) => {
+                let label = match share {
+                    Share::Picking { .. } => "Choosing…",
+                    Share::Starting { .. } => "Starting…",
+                    _ => "Change source",
+                };
+                let change = ui
+                    .add_enabled_ui(!share.busy(), |ui| bar_button(ui, pal, label).clicked())
+                    .inner;
+                if change {
                     state.change_source();
                 }
                 if bar_button(ui, pal, "Pause").clicked() {
@@ -1402,7 +1594,7 @@ fn presenter_controls(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, vi
                     state.stop_share();
                 }
             }
-            SharingState::Paused => {
+            (_, SharingState::Paused) => {
                 if bar_button(ui, pal, "Resume").clicked() {
                     state.resume_share();
                 }
@@ -1410,9 +1602,13 @@ fn presenter_controls(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, vi
                     state.stop_share();
                 }
             }
-        }
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ghost_button(ui, pal, "Close room", true).clicked() {
+            let label = if closing { "Closing…" } else { "Close room" };
+            let close = ui
+                .add_enabled_ui(!closing, |ui| ghost_button(ui, pal, label, true).clicked())
+                .inner;
+            if close {
                 state.close_room();
             }
             v_rule(ui, pal);
@@ -1453,7 +1649,12 @@ fn chat_button(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 /// Pending join requests, floated over the stage's top-right corner. Each is a
 /// real decision: nothing is admitted until the presenter answers.
 fn join_requests(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, video: Rect) {
-    let requests = state.presenter_view.requests.clone();
+    let requests = state
+        .session
+        .hosting()
+        .and_then(|view| view.open())
+        .map(|open| open.requests.clone())
+        .unwrap_or_default();
     if requests.is_empty() {
         return;
     }
@@ -1705,11 +1906,7 @@ fn theatre_chat(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
         content.top() + 46.0,
         (content.bottom() - 160.0).max(content.top() + 46.0),
     );
-    let messages: Vec<crate::state::ChatMessage> = if state.presenter_view.active {
-        state.presenter_view.messages.clone()
-    } else {
-        state.viewer_view.messages.clone()
-    };
+    let messages: Vec<crate::state::ChatMessage> = state.session.messages().to_vec();
     let mut close = false;
     egui::Area::new(egui::Id::new("theatre-chat"))
         .order(egui::Order::Foreground)
@@ -1819,20 +2016,7 @@ fn theatre_chat(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
                             bottom: 12,
                         })
                         .show(ui, |ui| {
-                            let edit = egui::TextEdit::singleline(&mut state.chat_draft)
-                                .hint_text("Message the room")
-                                .desired_width(f32::INFINITY)
-                                .margin(Margin::symmetric(11, 9))
-                                .background_color(pal.input)
-                                .font(FontId::new(12.5, FontFamily::Proportional));
-                            let response = ui.add(edit);
-                            if response.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                let text = std::mem::take(&mut state.chat_draft);
-                                state.send_chat(text);
-                                response.request_focus();
-                            }
+                            chat_input(ui, pal, state, Margin::symmetric(11, 9), 12.5);
                         });
                 });
         });

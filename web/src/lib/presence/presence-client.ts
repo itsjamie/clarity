@@ -29,17 +29,38 @@ export interface PresenceIdentity {
   sign(message: Uint8Array): Promise<Uint8Array>;
 }
 
-export interface PresenceState {
-  status: PresenceStatus;
-  /** The friend code the server derived from our public key. */
-  selfCode: string | null;
-  friends: readonly FriendPresence[];
-  /**
-   * Codes that added this identity and are waiting for it to add them back —
-   * incoming friend requests, as the server last reported them.
-   */
-  requests: readonly string[];
-}
+/**
+ * The presence session. Friend data is only known while `ready`; every other
+ * status carries none, so a dropped connection never shows a stale LIVE room
+ * or Join button.
+ *
+ *   idle ──connect()──▶ connecting ──open──▶ authenticating ──presence:ready──▶ ready
+ *   connecting | authenticating | ready ──socket closed, or signing failed──▶ reconnecting
+ *   reconnecting ──backoff elapsed──▶ reconnecting (new socket) ──open──▶ authenticating
+ *   authenticating | ready ──identity or protocol version rejected──▶ failed
+ *   any ──disconnect()──▶ closed
+ *
+ * Terminal: `failed` and `closed`; only `connect()` leaves them.
+ */
+export type PresenceState =
+  | {
+      status: 'ready';
+      /** The friend code the server derived from our public key. */
+      selfCode: string;
+      friends: readonly FriendPresence[];
+      /**
+       * Codes that added this identity and are waiting for it to add them
+       * back — incoming friend requests, as the server last reported them.
+       */
+      requests: readonly string[];
+    }
+  | {
+      status: Exclude<PresenceStatus, 'ready'>;
+      /** The code from the last `ready`, if any. */
+      selfCode: string | null;
+      friends: readonly [];
+      requests: readonly [];
+    };
 
 /**
  * A hosting announcement: the room to show friends plus the presenter secret
@@ -95,7 +116,7 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
     }
     this.#socket?.close(1000, 'presence ended');
     this.#socket = null;
-    this.#patch({ status: 'closed' });
+    this.#setStatus('closed');
   }
 
   /**
@@ -121,7 +142,7 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
   }
 
   #open(reconnecting: boolean): void {
-    this.#patch({ status: reconnecting ? 'reconnecting' : 'connecting' });
+    this.#setStatus(reconnecting ? 'reconnecting' : 'connecting');
     const socket = this.#webSocketFactory(this.#options.url);
     this.#socket = socket;
     socket.addEventListener('open', () => {
@@ -129,7 +150,7 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
         socket.close(1000, 'superseded');
         return;
       }
-      this.#patch({ status: 'authenticating' });
+      this.#setStatus('authenticating');
     });
     socket.addEventListener('message', (event: MessageEvent<unknown>) => {
       if (this.#socket !== socket) return;
@@ -156,9 +177,19 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
     switch (message.type) {
       case 'presence:challenge': {
         const payload = identityChallengePayload('presence', this.#options.url, message.nonce);
-        const signature = await this.#options.identity.sign(
-          new TextEncoder().encode(payload),
-        );
+        let signature: Uint8Array;
+        try {
+          signature = await this.#options.identity.sign(new TextEncoder().encode(payload));
+        } catch {
+          // The key could not sign (a transient WebCrypto failure, or the
+          // identity is being replaced). Retry on a fresh connection with
+          // backoff instead of sitting in `authenticating` forever.
+          if (this.#socket !== socket) return;
+          this.#socket = null;
+          socket.close(1000, 'identity signing failed');
+          if (!this.#stopped) this.#scheduleReconnect();
+          return;
+        }
         if (this.#socket !== socket || socket.readyState !== WebSocket.OPEN) return;
         this.#sendOn(socket, {
           type: 'presence:hello',
@@ -170,7 +201,8 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
       }
       case 'presence:ready':
         this.#attempt = 0;
-        this.#patch({ status: 'ready', selfCode: message.code });
+        // Friend data starts empty; the subscription below brings a snapshot.
+        this.#setState({ status: 'ready', selfCode: message.code, friends: [], requests: [] });
         this.#sendOn(socket, {
           type: 'presence:subscribe',
           protocolVersion: PROTOCOL_VERSION,
@@ -181,18 +213,19 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
         }
         break;
       case 'presence:snapshot':
-        this.#patch({ friends: sortFriends(message.friends) });
+        this.#updateReady((state) => ({ ...state, friends: sortFriends(message.friends) }));
         break;
       case 'presence:requests':
-        this.#patch({ requests: [...message.codes] });
+        this.#updateReady((state) => ({ ...state, requests: [...message.codes] }));
         break;
       case 'presence:update':
-        this.#patch({
+        this.#updateReady((state) => ({
+          ...state,
           friends: sortFriends([
-            ...this.#state.friends.filter((friend) => friend.code !== message.friend.code),
+            ...state.friends.filter((friend) => friend.code !== message.friend.code),
             message.friend,
           ]),
-        });
+        }));
         break;
       case 'error':
         if (
@@ -202,7 +235,7 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
           this.#stopped = true;
           this.#socket = null;
           socket.close();
-          this.#patch({ status: 'failed' });
+          this.#setStatus('failed');
         }
         break;
     }
@@ -220,7 +253,7 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
   }
 
   #scheduleReconnect(): void {
-    this.#patch({ status: 'reconnecting' });
+    this.#setStatus('reconnecting');
     const delay = reconnectDelay(this.#attempt, secureJitter());
     this.#attempt += 1;
     this.#reconnectTimer = window.setTimeout(() => {
@@ -229,8 +262,22 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
     }, delay);
   }
 
-  #patch(patch: Partial<PresenceState>): void {
-    this.#state = { ...this.#state, ...patch };
+  /** Every status but `ready`: friend data is dropped with the session that reported it. */
+  #setStatus(status: Exclude<PresenceStatus, 'ready'>): void {
+    if (this.#state.status === status) return;
+    this.#setState({ status, selfCode: this.#state.selfCode, friends: [], requests: [] });
+  }
+
+  /** Applies friend data, which only a `ready` session carries. */
+  #updateReady(
+    update: (state: Extract<PresenceState, { status: 'ready' }>) => PresenceState,
+  ): void {
+    if (this.#state.status !== 'ready') return;
+    this.#setState(update(this.#state));
+  }
+
+  #setState(state: PresenceState): void {
+    this.#state = state;
     this.#listeners.forEach((listener) => listener());
   }
 }

@@ -1,9 +1,10 @@
 import type { FriendRow } from './friend-rows';
+import { detectShortcutPlatform, shortcutHint, type ShortcutPlatform } from './shortcut-hints';
 
 export interface PaletteItem {
   id: string;
   label: string;
-  /** Right-aligned mono hint: a shortcut ('⌘N') or a room state ('live'). */
+  /** Right-aligned mono hint: a shortcut ('Ctrl+,', '⌘,') or a room state ('live'). */
   hint: string | null;
 }
 
@@ -18,9 +19,10 @@ export function paletteItems(
   query: string,
   rooms: readonly FriendRow[],
   inRoom: boolean,
+  platform: ShortcutPlatform = detectShortcutPlatform(),
 ): PaletteItem[] {
   const items: PaletteItem[] = [
-    { id: 'create-room', label: 'Create room', hint: '⌘N' },
+    { id: 'create-room', label: 'Create room', hint: shortcutHint('create-room', platform) },
   ];
   for (const row of rooms) {
     if (!row.hosting) continue;
@@ -32,8 +34,8 @@ export function paletteItems(
     });
   }
   items.push(
-    { id: 'add-friend', label: 'Add a friend', hint: '⌘⇧A' },
-    { id: 'open-settings', label: 'Open settings', hint: '⌘,' },
+    { id: 'add-friend', label: 'Add a friend', hint: shortcutHint('add-friend', platform) },
+    { id: 'open-settings', label: 'Open settings', hint: shortcutHint('settings', platform) },
     { id: 'join-link', label: 'Join by link', hint: null },
   );
   if (inRoom) {

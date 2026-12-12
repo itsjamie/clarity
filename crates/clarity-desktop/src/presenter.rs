@@ -4,9 +4,10 @@
 //!
 //! [`PresenterLink`] owns one async task that runs the whole lifecycle. Events
 //! are forwarded through a plain channel (with a repaint) and drained into
-//! [`PresenterView`] by the render loop. Session commands flow the other way
-//! through [`command`](PresenterLink::command). Dropping the link detaches
-//! from the room without closing it; only an explicit
+//! [`PresenterView`] by the render loop, through the machine in `crate::host`.
+//! Session commands flow the other way through
+//! [`command`](PresenterLink::command). Dropping the link detaches from the
+//! room without closing it; only an explicit
 //! [`PresenterCommand::CloseRoom`](SessionCommand::CloseRoom) ends the room
 //! for everyone.
 
@@ -29,9 +30,18 @@ use secrecy::SecretString;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use url::Url;
 
-use crate::state::{
-    ChatMessage, JoinRequest, PresenterView, RoomCountdown, ViewerCard, push_chat_message,
-};
+use crate::host::{HostEffect, HostEnd, HostEvent, PresenterView};
+use crate::state::{ChatMessage, JoinRequest, RoomCountdown, ViewerCard, push_chat_message};
+
+/// The capture the presenter shares: the portal picker normally, a synthetic
+/// pattern behind `CLARITY_PRESENT_SYNTHETIC` (dev/screenshot aid).
+pub fn share_source() -> Source {
+    if std::env::var_os("CLARITY_PRESENT_SYNTHETIC").is_some() {
+        Source::Synthetic
+    } else {
+        Source::Screen
+    }
+}
 
 /// What the presenter shares.
 #[derive(Clone, Copy)]
@@ -54,7 +64,7 @@ pub struct PresenterConfig {
     /// The largest frame (width, height) fed to the encoders, from the
     /// Settings "Max capture" choice.
     pub max_capture: (u32, u32),
-    pub include_system_audio: bool,
+    pub audio_scope: AudioScope,
     pub force_relay: bool,
     /// Ranked codec preference from Settings, parsed to engine ids; empty
     /// means the engine's default order.
@@ -80,7 +90,7 @@ impl PresenterConfig {
             server: settings.signaling_server.clone(),
             profile: settings.capture_profile,
             max_capture: settings.max_capture_dimensions(),
-            include_system_audio: settings.include_system_audio,
+            audio_scope: AudioScope::from_setting(settings.include_system_audio),
             force_relay: settings.always_relay,
             video_codecs: settings
                 .codec_ranking
@@ -97,15 +107,15 @@ impl PresenterConfig {
     }
 }
 
-/// Events from the presenter task to the UI.
+/// Events from the presenter task (and its picker tasks) to the UI.
 enum Event {
-    Status(String),
     Opened {
         room_id: String,
         viewer_url: String,
         presenter_secret: SecretString,
     },
     Sharing(SharingState),
+    Audio(clarity_client::OutgoingAudio),
     Expiry(u64),
     Reconnecting(bool),
     JoinRequested(JoinRequest),
@@ -126,17 +136,26 @@ enum Event {
         text: String,
     },
     ShareFailed(String),
-    Ended(String),
+    CaptureLost(&'static str),
+    /// A picker finished; the source is shared only if its ticket is still
+    /// current.
+    Picked {
+        ticket: u64,
+        result: Result<SourceConfig, String>,
+    },
+    Ended(HostEnd),
 }
 
 pub struct PresenterLink {
     incoming: Receiver<Event>,
     commands: UnboundedSender<SessionCommand>,
-    /// For the picker tasks `share` spawns, and their failure events.
+    /// For the picker tasks `share` spawns.
     runtime: tokio::runtime::Handle,
     forward: Sender<Event>,
     repaint: egui::Context,
     profile: CaptureProfile,
+    #[cfg(windows)]
+    pub audio_scope: AudioScope,
     /// The self-preview sink the broadcast writes captured frames into.
     frames: FrameSink,
     /// The reused preview texture; kept so frames update in place.
@@ -157,6 +176,8 @@ impl PresenterLink {
         let (commands, commands_rx) = unbounded_channel();
         let frames: FrameSink = Arc::new(Mutex::new(None));
         let profile = config.profile;
+        #[cfg(windows)]
+        let audio_scope = config.audio_scope;
         let emit = {
             let forward = forward.clone();
             let repaint = ctx.clone();
@@ -173,7 +194,33 @@ impl PresenterLink {
             forward,
             repaint: ctx.clone(),
             profile,
+            #[cfg(windows)]
+            audio_scope,
             frames,
+            texture: None,
+            last_size: None,
+        }
+    }
+
+    /// A link to no session, for demo screenshots: commands go nowhere and
+    /// no events arrive.
+    pub fn detached(
+        runtime: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        profile: CaptureProfile,
+    ) -> Self {
+        let (forward, incoming) = channel();
+        let (commands, _) = unbounded_channel();
+        Self {
+            incoming,
+            commands,
+            runtime: runtime.clone(),
+            forward,
+            repaint: ctx.clone(),
+            profile,
+            #[cfg(windows)]
+            audio_scope: AudioScope::Off,
+            frames: Arc::new(Mutex::new(None)),
             texture: None,
             last_size: None,
         }
@@ -189,26 +236,18 @@ impl PresenterLink {
         self.command(SessionCommand::Chat(text));
     }
 
-    /// Opens the capture picker and shares the chosen source into the room —
-    /// both the first share and a mid-stream source change, since the session
-    /// swaps the capture head either way. A cancelled or failed picker leaves
-    /// the broadcast in its previous state and reports why.
-    pub fn share(&self, source: Source) {
-        let commands = self.commands.clone();
+    /// Opens the capture picker for the pick `ticket` names — both the first
+    /// share and a mid-stream source change, since the session swaps the
+    /// capture head either way. The result comes back through
+    /// [`pump`](Self::pump), which shares it only if that pick is still
+    /// current; a stale or failed pick leaves the broadcast as it was.
+    pub fn share(&self, source: Source, ticket: u64) {
         let forward = self.forward.clone();
         let repaint = self.repaint.clone();
         let profile = self.profile;
         self.runtime.spawn(async move {
-            let _ = forward.send(Event::Status("Choose what to share…".to_owned()));
-            repaint.request_repaint();
-            match open_source(source, profile).await {
-                Ok(source) => {
-                    let _ = commands.send(SessionCommand::StartShare(source));
-                }
-                Err(reason) => {
-                    let _ = forward.send(Event::ShareFailed(reason));
-                }
-            }
+            let result = open_source(source, profile).await;
+            let _ = forward.send(Event::Picked { ticket, result });
             repaint.request_repaint();
         });
     }
@@ -218,46 +257,55 @@ impl PresenterLink {
     pub fn pump(&mut self, ctx: &egui::Context, view: &mut PresenterView) {
         while let Ok(event) = self.incoming.try_recv() {
             match event {
-                Event::Status(status) => view.status = status,
                 Event::Opened {
                     room_id,
                     viewer_url,
                     presenter_secret,
                 } => {
-                    view.open = true;
-                    view.status = "Room open".to_owned();
-                    view.room_id = Some(room_id);
-                    view.viewer_url = Some(viewer_url);
-                    view.presenter_secret = Some(presenter_secret);
-                }
-                Event::Sharing(sharing) => {
-                    view.sharing = sharing;
-                    view.status = match sharing {
-                        SharingState::Idle => "Room open — not sharing".to_owned(),
-                        SharingState::Live => "Sharing your screen".to_owned(),
-                        SharingState::Paused => "Sharing paused".to_owned(),
-                    };
-                }
-                Event::Expiry(seconds) => {
-                    view.countdown = Some(RoomCountdown {
-                        seconds,
-                        at: std::time::Instant::now(),
+                    view.on(HostEvent::Opened {
+                        room_id,
+                        viewer_url,
+                        presenter_secret,
                     });
                 }
-                Event::Reconnecting(reconnecting) => view.reconnecting = reconnecting,
-                Event::JoinRequested(request) => {
-                    if !view.requests.iter().any(|r| r.peer_id == request.peer_id) {
-                        view.requests.push(request);
+                Event::Audio(reading) => {
+                    #[cfg(windows)]
+                    let reading = if self.audio_scope == AudioScope::Unsupported {
+                        clarity_client::OutgoingAudio::Unavailable(
+                            "This Windows build cannot isolate application audio.".into(),
+                        )
+                    } else {
+                        reading
+                    };
+                    if view.sharing() == Some(SharingState::Live) {
+                        view.audio = Some(reading);
                     }
                 }
+                Event::Sharing(sharing) => {
+                    view.on(HostEvent::Sharing(sharing));
+                }
+                Event::Expiry(seconds) => {
+                    if view.open().is_some() {
+                        view.countdown = Some(RoomCountdown {
+                            seconds,
+                            at: std::time::Instant::now(),
+                        });
+                    }
+                }
+                Event::Reconnecting(reconnecting) => {
+                    view.on(HostEvent::Reconnecting(reconnecting));
+                }
+                Event::JoinRequested(request) => {
+                    view.on(HostEvent::JoinRequested(request));
+                }
                 Event::ViewerJoined { peer_id, name } => {
-                    view.requests.retain(|r| r.peer_id != peer_id);
+                    view.on(HostEvent::RequestGone(peer_id.clone()));
                     let card = view.viewers.entry(peer_id).or_default();
                     card.name = name.unwrap_or_else(|| "Guest".to_owned());
                     card.connected = true;
                 }
                 Event::ViewerLeft { peer_id } => {
-                    view.requests.retain(|r| r.peer_id != peer_id);
+                    view.on(HostEvent::RequestGone(peer_id.clone()));
                     view.viewers.remove(&peer_id);
                 }
                 Event::ViewerConnection { peer_id, connected } => {
@@ -291,11 +339,31 @@ impl PresenterLink {
                         own: false,
                     },
                 ),
-                Event::ShareFailed(message) => view.status = message,
-                Event::Ended(reason) => {
-                    view.sharing = SharingState::Idle;
-                    view.ended = true;
-                    view.status = reason;
+                Event::CaptureLost(message) => {
+                    view.on(HostEvent::CaptureLost(message));
+                }
+                Event::ShareFailed(message) => {
+                    view.on(HostEvent::ShareFailed(message));
+                }
+                Event::Picked { ticket, result } => {
+                    let (outcome, source) = match result {
+                        Ok(source) => (Ok(()), Some(source)),
+                        Err(reason) => (Err(reason), None),
+                    };
+                    let effect = view.on(HostEvent::Picked {
+                        ticket,
+                        result: outcome,
+                    });
+                    if effect == HostEffect::StartShare
+                        && let Some(source) = source
+                    {
+                        self.command(SessionCommand::StartShare(source));
+                    }
+                    // Otherwise a stale pick's source drops here, releasing
+                    // the capture without ever sharing it.
+                }
+                Event::Ended(end) => {
+                    view.on(HostEvent::Ended(end));
                 }
             }
         }
@@ -325,7 +393,7 @@ impl PresenterLink {
         // Preview frames arrive off the pipeline without touching egui, so keep
         // the render loop running while sharing; otherwise the self-preview only
         // refreshes on the occasional viewer-stats event and looks choppy.
-        if view.is_live() && !view.ended {
+        if view.sharing() == Some(SharingState::Live) {
             ctx.request_repaint();
         }
     }
@@ -338,13 +406,12 @@ async fn run(
     emit: impl Fn(Event),
 ) {
     let Ok(server) = Url::parse(&config.server) else {
-        emit(Event::Ended(
+        emit(Event::Ended(HostEnd::Failed(
             "The signaling server URL is not valid.".to_owned(),
-        ));
+        )));
         return;
     };
 
-    emit(Event::Status("Creating room…".to_owned()));
     let room = match create_room(
         &server,
         RoomOptions {
@@ -358,14 +425,16 @@ async fn run(
     {
         Ok(room) => room,
         Err(error) => {
-            emit(Event::Ended(format!("Could not create the room: {error}")));
+            emit(Event::Ended(HostEnd::Failed(format!(
+                "Could not create the room: {error}"
+            ))));
             return;
         }
     };
     let Ok(endpoints) = server_endpoints(&server) else {
-        emit(Event::Ended(
+        emit(Event::Ended(HostEnd::Failed(
             "The signaling server URL is not valid.".to_owned(),
-        ));
+        )));
         return;
     };
     let presenter_secret = SecretString::from(room.presenter_secret);
@@ -388,7 +457,7 @@ async fn run(
         None => None,
     };
 
-    let (audio, audio_exclude) = system_audio(config.include_system_audio);
+    let (audio, audio_exclude) = config.audio_scope.capture();
     let (updates, mut updates_rx) = tokio::sync::mpsc::unbounded_channel::<PresenterUpdate>();
     let session = PresenterSession::start(
         PresenterSessionConfig {
@@ -417,14 +486,15 @@ async fn run(
     while let Some(update) = updates_rx.recv().await {
         forward_update(update, &emit);
     }
-    let reason = match session.await {
-        Ok(Ok(PresenterEnd::RoomClosed)) => "The room was closed.".to_owned(),
-        Ok(Ok(PresenterEnd::RoomExpired)) => "The room expired.".to_owned(),
-        Ok(Ok(PresenterEnd::Left)) => "You left the room.".to_owned(),
-        Ok(Err(error)) => format!("The room ended: {error}"),
-        Err(_) => "The room task ended unexpectedly.".to_owned(),
+    let end = match session.await {
+        Ok(Ok(PresenterEnd::RoomClosed)) => HostEnd::Closed,
+        Ok(Ok(PresenterEnd::CloseUnconfirmed)) => HostEnd::CloseUnconfirmed,
+        Ok(Ok(PresenterEnd::RoomExpired)) => HostEnd::Expired,
+        Ok(Ok(PresenterEnd::Left)) => HostEnd::Left,
+        Ok(Err(error)) => HostEnd::Failed(format!("The room ended: {error}")),
+        Err(_) => HostEnd::Failed("The room task ended unexpectedly.".to_owned()),
     };
-    emit(Event::Ended(reason));
+    emit(Event::Ended(end));
 }
 
 fn forward_update(update: PresenterUpdate, emit: &impl Fn(Event)) {
@@ -432,6 +502,7 @@ fn forward_update(update: PresenterUpdate, emit: &impl Fn(Event)) {
         PresenterUpdate::Signaling(state) => {
             emit(Event::Reconnecting(state == SignalingState::Reconnecting));
         }
+        PresenterUpdate::Audio(reading) => emit(Event::Audio(reading)),
         PresenterUpdate::SharingState(state) => emit(Event::Sharing(state)),
         PresenterUpdate::RoomExpiry { expires_in_seconds } => {
             emit(Event::Expiry(expires_in_seconds));
@@ -471,28 +542,85 @@ fn forward_update(update: PresenterUpdate, emit: &impl Fn(Event)) {
             },
         )),
         PresenterUpdate::Chat { sender, text, .. } => emit(Event::Chat { sender, text }),
+        PresenterUpdate::CaptureLost { message } => emit(Event::CaptureLost(message)),
         PresenterUpdate::ShareFailed { message } => {
             emit(Event::ShareFailed(format!("Sharing failed: {message}")));
         }
     }
 }
 
-/// The audio that accompanies a share, and the exclusion list the session's
-/// watchdog keeps out of it.
-///
-/// System audio is the watched per-application mix, never the raw output
-/// monitor: the watchdog fills it within half a second and keeps the default
-/// voice-chat exclusion out of it for the whole share, however late a call
-/// starts. On Linux each application is a PipeWire stream; on Windows a
-/// process captured with process loopback.
-fn system_audio(include: bool) -> (AudioCapture, Option<Vec<String>>) {
-    if include {
-        (
-            AudioCapture::Streams { targets: vec![] },
-            Some(clarity_client::audio_apps::default_excluded()),
-        )
-    } else {
-        (AudioCapture::Disabled, None)
+/// Audio policy fixed when a room opens. The picker describes this same policy.
+/// Filtered follows eligible applications as they start or stop. Off and
+/// Unsupported both send video only. All explicitly includes the output mix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioScope {
+    Off,
+    Filtered,
+    #[cfg(windows)]
+    Unsupported,
+    #[cfg(windows)]
+    All,
+}
+
+impl AudioScope {
+    pub fn from_setting(include: bool) -> Self {
+        if !include {
+            return Self::Off;
+        }
+        #[cfg(windows)]
+        if !clarity_client::supports_process_loopback() {
+            return Self::Unsupported;
+        }
+        Self::Filtered
+    }
+
+    fn capture(self) -> (AudioCapture, Option<Vec<String>>) {
+        match self {
+            Self::Off => (AudioCapture::Disabled, None),
+            #[cfg(windows)]
+            Self::Unsupported => (AudioCapture::Disabled, None),
+            #[cfg(windows)]
+            Self::All => (AudioCapture::SystemMix, None),
+            Self::Filtered => (
+                AudioCapture::Streams { targets: vec![] },
+                Some(clarity_client::audio_apps::default_excluded()),
+            ),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn picker_description(self) -> String {
+        use clarity_client::audio_apps::{
+            DefaultAudioDecision, NoAudioReason, default_audio_exclusion, default_excluded,
+        };
+        match self {
+            Self::Off => "Video only. Audio is off for this room.".into(),
+            Self::Unsupported => {
+                "Video only. This Windows build cannot isolate application audio.".into()
+            }
+            Self::All => "All system audio, including calls and notifications.".into(),
+            Self::Filtered => {
+                let excluded = default_excluded();
+                let current = match default_audio_exclusion(&excluded) {
+                    DefaultAudioDecision::Share(apps) => {
+                        let mut names: Vec<_> = apps.iter().map(|app| app.display_name()).collect();
+                        names.sort();
+                        names.dedup();
+                        format!("Current audio sources: {}.", names.join(", "))
+                    }
+                    DefaultAudioDecision::NoAudio(NoAudioReason::GraphUnreadable(_)) => {
+                        "Current audio sources unavailable.".into()
+                    }
+                    DefaultAudioDecision::NoAudio(_) => {
+                        "No eligible application is playing audio.".into()
+                    }
+                };
+                format!(
+                    "{current} New audio sources join automatically. Excluded: {}.",
+                    excluded.join(", ")
+                )
+            }
+        }
     }
 }
 
@@ -544,5 +672,33 @@ pub fn bitrate_for(profile: CaptureProfile) -> u32 {
     match profile {
         CaptureProfile::Text => 12_000,
         CaptureProfile::Motion => 18_000,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod audio_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_full_mix_includes_call_audio() {
+        for scope in [AudioScope::Off, AudioScope::Unsupported] {
+            assert!(matches!(scope.capture(), (AudioCapture::Disabled, None)));
+            assert!(scope.picker_description().contains("Video only"));
+        }
+        let (capture, excluded) = AudioScope::Filtered.capture();
+        assert!(matches!(capture, AudioCapture::Streams { targets } if targets.is_empty()));
+        assert_eq!(
+            excluded,
+            Some(clarity_client::audio_apps::default_excluded())
+        );
+        assert!(matches!(
+            AudioScope::All.capture(),
+            (AudioCapture::SystemMix, None)
+        ));
+        assert!(
+            AudioScope::All
+                .picker_description()
+                .contains("including calls")
+        );
     }
 }

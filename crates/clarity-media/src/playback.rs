@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -147,8 +148,7 @@ struct Shared {
     frames_decoded: AtomicU64,
     fps_baseline: Mutex<Option<FpsBaseline>>,
     codec: Mutex<Option<String>>,
-    volume_element: Mutex<Option<gst::Element>>,
-    desired_volume: Mutex<f64>,
+    volume: Mutex<Volume>,
     stats_baseline: Mutex<Option<StatsBaseline>>,
     /// Decoded frames are written here when set; otherwise video opens a window.
     frames: Option<FrameSink>,
@@ -157,12 +157,8 @@ struct Shared {
     /// The native Wayland overlay, when one was requested and could be built.
     /// Video renders through its sink in preference to `frames`.
     native: Option<Arc<NativeVideoSurface>>,
-    /// The presenter-created chat channel, once it arrives via `on-data-channel`.
-    chat_channel: Mutex<Option<gst_webrtc::WebRTCDataChannel>>,
-    /// Chat sent before the channel is open, flushed on open. Mirrors the web
-    /// viewer's queue-until-open behaviour so nothing typed during
-    /// negotiation is lost.
-    queued_chat: Mutex<Vec<String>>,
+    /// The chat link to the presenter; see [`ChatLink`].
+    chat: Mutex<ChatLink<gst_webrtc::WebRTCDataChannel>>,
     ended: AtomicBool,
 }
 
@@ -170,6 +166,95 @@ struct Shared {
 struct CandidateQueue {
     remote_description_set: bool,
     pending: Vec<(u32, String)>,
+}
+
+/// The viewer's chat link to the presenter's data channel.
+///
+/// ```text
+/// Pending(queue) --send-->              Pending(queue + text)   (bounded; the oldest goes first)
+/// Pending(queue) --a channel opens-->   Open(channel)           (the queue flushes, in order)
+/// Open           --send-->              Open                     (sent at once)
+/// Open(channel)  --that channel closes--> Closed
+/// Closed         --send-->              Closed                   (dropped)
+/// Open | Closed  --a channel opens-->   Open(channel)            (a renegotiated channel takes over)
+/// ```
+///
+/// Mirrors the web viewer's queue-until-open behaviour so nothing typed
+/// during negotiation is lost. Every transition happens under one lock, so a
+/// message sent while the channel opens is either flushed with the queue or
+/// sent on the open channel, never stranded in a queue nothing drains.
+#[derive(Debug, PartialEq)]
+enum ChatLink<C> {
+    Pending(VecDeque<String>),
+    Open(C),
+    Closed,
+}
+
+impl<C> Default for ChatLink<C> {
+    fn default() -> Self {
+        Self::Pending(VecDeque::new())
+    }
+}
+
+impl<C: Clone + PartialEq> ChatLink<C> {
+    /// Queues `text`, or returns the open channel to send it on now.
+    fn send(&mut self, text: &str) -> Option<C> {
+        match self {
+            Self::Pending(queue) => {
+                if queue.len() >= CHAT_MAX_QUEUED_MESSAGES {
+                    queue.pop_front();
+                }
+                queue.push_back(text.to_owned());
+                None
+            }
+            Self::Open(channel) => Some(channel.clone()),
+            Self::Closed => None,
+        }
+    }
+
+    /// `channel` opened; returns what queued for it, oldest first.
+    fn opened(&mut self, channel: C) -> Vec<String> {
+        match std::mem::replace(self, Self::Open(channel)) {
+            Self::Pending(queue) => queue.into(),
+            Self::Open(_) | Self::Closed => Vec::new(),
+        }
+    }
+
+    /// `channel` closed; only the open channel's closing ends the link.
+    fn closed(&mut self, channel: &C) {
+        if matches!(self, Self::Open(open) if open == channel) {
+            *self = Self::Closed;
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Pending(_) => "pending",
+            Self::Open(_) => "open",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// The playback level and the element applying it, under one lock so a
+/// level set while the audio sink attaches is never lost.
+struct Volume {
+    level: f64,
+    element: Option<gst::Element>,
+}
+
+impl Volume {
+    fn set(&mut self, level: f64) {
+        self.level = level;
+        if let Some(element) = &self.element {
+            element.set_property("volume", level);
+        }
+    }
+
+    fn attach(&mut self, element: gst::Element) {
+        element.set_property("volume", self.level);
+        self.element = Some(element);
+    }
 }
 
 /// The frame counter reading a previous stats report was derived from.
@@ -207,14 +292,15 @@ impl Playback {
             frames_decoded: AtomicU64::new(0),
             fps_baseline: Mutex::new(None),
             codec: Mutex::new(None),
-            volume_element: Mutex::new(None),
-            desired_volume: Mutex::new(1.0),
+            volume: Mutex::new(Volume {
+                level: 1.0,
+                element: None,
+            }),
             stats_baseline: Mutex::new(None),
             frames: config.frames.clone(),
             audio_samples: config.audio_samples.clone(),
             native,
-            chat_channel: Mutex::new(None),
-            queued_chat: Mutex::new(Vec::new()),
+            chat: Mutex::new(ChatLink::default()),
             ended: AtomicBool::new(false),
         });
 
@@ -324,24 +410,22 @@ impl Playback {
 
     /// Sends a chat message to the presenter. Messages sent before the data
     /// channel is open are queued and flushed on open, so nothing typed
-    /// during negotiation is lost.
+    /// during negotiation is lost; once the channel has closed they are
+    /// dropped (see [`ChatLink`]).
     pub fn send_chat(&self, text: &str) {
         if ChatMessage::from_json(text).is_none() {
             tracing::warn!("dropping an invalid outbound chat payload");
             return;
         }
-        let channel = self.shared.chat_channel.lock().expect("chat lock").clone();
-        match channel {
-            Some(channel) if channel.ready_state() == gst_webrtc::WebRTCDataChannelState::Open => {
-                crate::broadcast::send_chat_string(Some(&channel), text);
+        let channel = {
+            let mut chat = self.shared.chat.lock().expect("chat lock");
+            if matches!(*chat, ChatLink::Closed) {
+                tracing::debug!("dropping a chat message: the presenter's channel closed");
             }
-            _ => {
-                let mut queued = self.shared.queued_chat.lock().expect("chat lock");
-                if queued.len() >= CHAT_MAX_QUEUED_MESSAGES {
-                    queued.remove(0);
-                }
-                queued.push(text.to_owned());
-            }
+            chat.send(text)
+        };
+        if let Some(channel) = channel {
+            crate::broadcast::send_chat_string(Some(&channel), text);
         }
     }
 
@@ -367,32 +451,23 @@ impl Playback {
                     });
                 }
             });
-            let flush_shared = Arc::clone(&shared);
-            channel.connect_on_open(move |channel| {
-                let queued: Vec<String> = flush_shared
-                    .queued_chat
-                    .lock()
-                    .expect("chat lock")
-                    .drain(..)
-                    .collect();
-                for text in queued {
-                    crate::broadcast::send_chat_string(Some(channel), &text);
+            let open_shared = Arc::clone(&shared);
+            channel.connect_on_open(move |channel| chat_opened(&open_shared, channel));
+            let close_shared = Arc::clone(&shared);
+            channel.connect_on_close(move |channel| {
+                let mut chat = close_shared.chat.lock().expect("chat lock");
+                let from = chat.label();
+                chat.closed(channel);
+                if chat.label() != from {
+                    tracing::debug!(from, to = chat.label(), "chat link");
                 }
             });
-            *shared.chat_channel.lock().expect("chat lock") = Some(channel.clone());
             // The channel may already be open by the time it is announced;
             // flush anything queued rather than waiting for an open that
-            // already happened.
+            // already happened. A second flush for the same open finds the
+            // queue already drained.
             if channel.ready_state() == gst_webrtc::WebRTCDataChannelState::Open {
-                let queued: Vec<String> = shared
-                    .queued_chat
-                    .lock()
-                    .expect("chat lock")
-                    .drain(..)
-                    .collect();
-                for text in queued {
-                    crate::broadcast::send_chat_string(Some(&channel), &text);
-                }
+                chat_opened(&shared, &channel);
             }
             None
         });
@@ -419,17 +494,11 @@ impl Playback {
     /// Sets playback volume in `0.0..=1.0`. Takes effect immediately, or as
     /// soon as the stream provides audio.
     pub fn set_volume(&self, level: f64) {
-        let level = level.clamp(0.0, 1.0);
-        *self.shared.desired_volume.lock().expect("volume lock") = level;
-        if let Some(volume) = self
-            .shared
-            .volume_element
+        self.shared
+            .volume
             .lock()
             .expect("volume lock")
-            .as_ref()
-        {
-            volume.set_property("volume", level);
-        }
+            .set(level.clamp(0.0, 1.0));
     }
 
     pub fn close(mut self) {
@@ -584,6 +653,24 @@ impl Drop for Playback {
     }
 }
 
+/// Moves the chat link onto `channel` and flushes what queued for it, in
+/// order. Sends happen outside the lock: nothing is held while calling into
+/// the data channel.
+fn chat_opened(shared: &Shared, channel: &gst_webrtc::WebRTCDataChannel) {
+    let queued = {
+        let mut chat = shared.chat.lock().expect("chat lock");
+        let from = chat.label();
+        let queued = chat.opened(channel.clone());
+        if from != "open" {
+            tracing::debug!(from, to = "open", queued = queued.len(), "chat link");
+        }
+        queued
+    };
+    for text in queued {
+        crate::broadcast::send_chat_string(Some(channel), &text);
+    }
+}
+
 /// Feeds one incoming RTP stream through `decodebin` into a rendering chain.
 fn attach_stream(
     pipeline: &gst::Pipeline,
@@ -701,12 +788,11 @@ fn attach_sink(
             .into_iter()
             .map(build_element)
             .collect::<Result<Vec<_>, _>>()?;
-            let volume = chain[3].clone();
-            volume.set_property(
-                "volume",
-                *shared.desired_volume.lock().expect("volume lock"),
-            );
-            *shared.volume_element.lock().expect("volume lock") = Some(volume);
+            shared
+                .volume
+                .lock()
+                .expect("volume lock")
+                .attach(chain[3].clone());
             chain
         }
     } else {
@@ -766,8 +852,11 @@ fn audio_sample_appsink(sink: AudioSampleSink) -> Result<gst::Element, String> {
             if samples.len() < CAP_SAMPLES {
                 samples.extend(
                     map.as_slice()
-                        .chunks_exact(4)
-                        .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(f32::from_le_bytes),
                 );
             }
         }
@@ -1170,5 +1259,88 @@ mod tests {
         let preferences = preferences_from_offer(&offer, &audio_only);
         assert!(preferences[0].is_none());
         assert!(preferences[1].is_some());
+    }
+
+    #[test]
+    fn chat_sent_before_the_channel_opens_flushes_in_order_on_open() {
+        let mut link = ChatLink::<u32>::default();
+        assert_eq!(link.send("first"), None);
+        assert_eq!(link.send("second"), None);
+        assert_eq!(link.opened(7), ["first", "second"]);
+        assert_eq!(link, ChatLink::Open(7));
+        assert_eq!(link.send("third"), Some(7), "sent at once once open");
+        assert!(link.opened(7).is_empty(), "a second open flushes nothing");
+    }
+
+    /// The race this closes: a message sent while the channel opened could
+    /// see it not yet open, miss the flush, and be queued after it, where
+    /// nothing would ever drain it. With one state every send lands on one
+    /// side of the transition.
+    #[test]
+    fn a_message_sent_around_the_open_is_never_stranded() {
+        let mut queued_first = ChatLink::<u32>::default();
+        assert_eq!(queued_first.send("racing"), None);
+        assert_eq!(queued_first.opened(1), ["racing"]);
+
+        let mut opened_first = ChatLink::<u32>::default();
+        assert!(opened_first.opened(1).is_empty());
+        assert_eq!(opened_first.send("racing"), Some(1));
+    }
+
+    #[test]
+    fn the_chat_queue_is_bounded_and_keeps_the_newest() {
+        let mut link = ChatLink::<u32>::default();
+        for index in 0..CHAT_MAX_QUEUED_MESSAGES + 3 {
+            link.send(&index.to_string());
+        }
+        let flushed = link.opened(1);
+        assert_eq!(flushed.len(), CHAT_MAX_QUEUED_MESSAGES);
+        assert_eq!(flushed[0], "3", "the oldest went first");
+    }
+
+    #[test]
+    fn a_closed_chat_link_drops_messages_until_a_channel_opens() {
+        let mut link = ChatLink::<u32>::default();
+        link.opened(1);
+        link.closed(&2);
+        assert_eq!(
+            link,
+            ChatLink::Open(1),
+            "another channel closing changes nothing"
+        );
+        link.closed(&1);
+        assert_eq!(link, ChatLink::Closed);
+        assert_eq!(link.send("late"), None);
+        assert_eq!(
+            link,
+            ChatLink::Closed,
+            "nothing queues behind a closed link"
+        );
+        assert!(link.opened(3).is_empty());
+        assert_eq!(link.send("again"), Some(3));
+    }
+
+    /// The race this closes: a level set while the audio sink attached could
+    /// be read before it was stored and the element stored after, losing it.
+    #[test]
+    fn a_volume_set_before_or_after_the_sink_attaches_applies() {
+        if ensure_gstreamer().is_err() {
+            return;
+        }
+        let element = || {
+            gst::ElementFactory::make("volume")
+                .build()
+                .expect("volume is available")
+        };
+        let mut volume = Volume {
+            level: 1.0,
+            element: None,
+        };
+        volume.set(0.25);
+        let early = element();
+        volume.attach(early.clone());
+        assert_eq!(early.property::<f64>("volume"), 0.25);
+        volume.set(0.5);
+        assert_eq!(early.property::<f64>("volume"), 0.5);
     }
 }

@@ -15,6 +15,7 @@ pub mod rooms;
 pub mod signaling;
 pub mod viewer;
 
+pub use clarity_media::OutgoingAudio;
 /// Media types that appear in this crate's public session APIs, re-exported so
 /// callers need not depend on `clarity-media` directly.
 pub use clarity_media::{
@@ -24,4 +25,4 @@ pub use clarity_media::{
 };
 /// Windows has no system capture picker; the GUI lists these itself.
 #[cfg(windows)]
-pub use clarity_media::{CaptureSource, CaptureTarget, capture_sources};
+pub use clarity_media::{CaptureSource, CaptureTarget, capture_sources, supports_process_loopback};

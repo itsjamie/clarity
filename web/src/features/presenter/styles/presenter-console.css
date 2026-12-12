@@ -323,6 +323,32 @@
   padding: 0 14px 14px;
 }
 
+.presenter-stage__notice {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.presenter-stage__notice-dismiss {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.presenter-sidebar__capacity-error {
+  margin: 6px 0 0;
+  color: oklch(0.86 0.09 25);
+  font-size: 0.65rem;
+}
+
 .presenter-sidebar {
   align-self: start;
 }

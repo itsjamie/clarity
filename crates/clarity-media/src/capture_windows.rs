@@ -110,7 +110,7 @@ impl CaptureStream {
 }
 
 impl CaptureTarget {
-    fn is_live(self) -> bool {
+    pub(crate) fn is_live(self) -> bool {
         match self {
             Self::Display(handle) => monitor_info(from_bits(handle)).is_some(),
             // SAFETY: IsWindow accepts any value and reports whether it names

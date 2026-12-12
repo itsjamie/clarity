@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import type { RoomSnapshot } from '@/generated/protocol';
 import type { BitrateSample } from '@/lib/metrics/bitrate-history';
 import type { PresenterPeerStatus } from '../webrtc/presenter-connection-manager';
+import { isRecovering, type PeerRecovery } from '../webrtc/peer-recovery-machine';
 import { formatBitrate, formatPercent, formatResolution } from '@/utils/format';
 import { BitrateHistoryGraph } from './bitrate-history-graph';
 
@@ -13,6 +14,8 @@ interface PresenterSidebarProps {
   copyState: 'idle' | 'copied' | 'failed';
   capacityDraft: string;
   capacityValid: boolean;
+  capacitySubmitting: boolean;
+  capacityError: string | null;
   maximumViewers: number;
   aggregateBitrate: number;
   peakBitrate: number;
@@ -23,6 +26,10 @@ interface PresenterSidebarProps {
   expiresIn: string;
   live: boolean;
   ended: boolean;
+  /** Whether the room connection is up; controls that need the server wait for it. */
+  connected: boolean;
+  /** Viewers with an approve, reject or remove request awaiting the server. */
+  busyViewerIds: ReadonlySet<string>;
   onCopyInvite: () => void;
   onCapacityDraftChange: (value: string) => void;
   onUpdateCapacity: () => void;
@@ -38,6 +45,8 @@ export function PresenterSidebar({
   copyState,
   capacityDraft,
   capacityValid,
+  capacitySubmitting,
+  capacityError,
   maximumViewers,
   aggregateBitrate,
   peakBitrate,
@@ -48,6 +57,8 @@ export function PresenterSidebar({
   expiresIn,
   live,
   ended,
+  connected,
+  busyViewerIds,
   onCopyInvite,
   onCapacityDraftChange,
   onUpdateCapacity,
@@ -102,13 +113,23 @@ export function PresenterSidebar({
             <Button
               type="submit"
               variant="quiet"
-              disabled={!snapshot || ended || !capacityValid || Number(capacityDraft) === maximumViewers}
+              disabled={
+                !snapshot ||
+                ended ||
+                !connected ||
+                capacitySubmitting ||
+                !capacityValid ||
+                Number(capacityDraft) === maximumViewers
+              }
             >
-              Apply
+              {capacitySubmitting ? 'Applying' : 'Apply'}
             </Button>
           </form>
           <span>{approvedViewers.length} of {maximumViewers} slots used</span>
         </div>
+        {capacityError ? (
+          <p className="presenter-sidebar__capacity-error" role="alert">{capacityError}</p>
+        ) : null}
       </section>
 
       <section className="presenter-sidebar__section presenter-sidebar__health" aria-labelledby="connection-health-title">
@@ -147,11 +168,21 @@ export function PresenterSidebar({
                   <Button
                     variant="primary"
                     onClick={() => onApproveViewer(viewer.peerId)}
-                    disabled={approvedViewers.length >= maximumViewers}
+                    disabled={
+                      !connected ||
+                      busyViewerIds.has(viewer.peerId) ||
+                      approvedViewers.length >= maximumViewers
+                    }
                   >
                     Approve
                   </Button>
-                  <Button variant="quiet" onClick={() => onRejectViewer(viewer.peerId)}>Reject</Button>
+                  <Button
+                    variant="quiet"
+                    onClick={() => onRejectViewer(viewer.peerId)}
+                    disabled={!connected || busyViewerIds.has(viewer.peerId)}
+                  >
+                    Reject
+                  </Button>
                 </div>
               </li>
             ))}
@@ -187,6 +218,7 @@ export function PresenterSidebar({
                       aria-label="Remove viewer"
                       title="Remove viewer"
                       onClick={() => onRemoveViewer(viewer.peerId)}
+                      disabled={!connected || busyViewerIds.has(viewer.peerId)}
                     >
                       ×
                     </button>
@@ -203,9 +235,17 @@ export function PresenterSidebar({
                       <Metric label="Packet loss" value={formatPercent(status?.metrics?.packetLossRatio)} />
                       <Metric label="Codec" value={status?.metrics?.codec ?? 'Negotiating'} />
                       <Metric label="Profile" value={status?.profile.label ?? 'Waiting'} />
+                      <Metric label="ICE restarts" value={String(status?.iceRestartCount ?? 0)} />
                     </dl>
                     <p>{status?.lastAdaptationReason ?? 'Quality control starts with the media connection.'}</p>
-                    <Button variant="quiet" onClick={() => onRestartViewerIce(viewer.peerId)} disabled={!status}>
+                    {status && isRecovering(status.recovery) ? (
+                      <p>{recoveryDescription(status.recovery)}</p>
+                    ) : null}
+                    <Button
+                      variant="quiet"
+                      onClick={() => onRestartViewerIce(viewer.peerId)}
+                      disabled={!status || !connected || isRecovering(status.recovery)}
+                    >
                       Restart ICE
                     </Button>
                   </details>
@@ -251,12 +291,13 @@ function Metric({ label, value }: { label: string; value: string }) {
 }
 
 function viewerHealth(status: PresenterPeerStatus | undefined): {
-  label: 'Good' | 'Limited' | 'Connecting' | 'Failed';
+  label: 'Good' | 'Limited' | 'Connecting' | 'Interrupted' | 'Recovering' | 'Failed';
   tone: 'good' | 'limited' | 'connecting' | 'failed';
 } {
-  if (status?.connectionState === 'failed' || status?.connectionState === 'disconnected') {
-    return { label: 'Failed', tone: 'failed' };
-  }
+  if (status && isRecovering(status.recovery)) return { label: 'Recovering', tone: 'limited' };
+  if (status?.connectionState === 'failed') return { label: 'Failed', tone: 'failed' };
+  // A disconnected link often returns by itself, and recovery starts if it fails.
+  if (status?.connectionState === 'disconnected') return { label: 'Interrupted', tone: 'limited' };
   if (
     status?.metrics?.qualityLimitationReason === 'bandwidth' ||
     status?.metrics?.qualityLimitationReason === 'cpu' ||
@@ -267,6 +308,19 @@ function viewerHealth(status: PresenterPeerStatus | undefined): {
   }
   if (status?.connectionState === 'connected') return { label: 'Good', tone: 'good' };
   return { label: 'Connecting', tone: 'connecting' };
+}
+
+function recoveryDescription(recovery: PeerRecovery): string {
+  switch (recovery.kind) {
+    case 'restarting':
+      return `Restarting ICE (attempt ${recovery.attempt}).`;
+    case 'stalled':
+      return 'The ICE restart resumes when the room reconnects.';
+    case 'rebuilding':
+      return 'Rebuilding the media connection.';
+    case 'healthy':
+      return 'Connection healthy.';
+  }
 }
 
 function policyLabel(accessPolicy: RoomSnapshot['accessPolicy'] | undefined): string {

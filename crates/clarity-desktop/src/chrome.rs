@@ -5,9 +5,13 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Sense, Stroke, Vec2, vec2,
 };
 
-use crate::state::{AppState, Screen};
+use clarity_protocol::SharingState;
+
+use crate::host::{HostPhase, Share};
+use crate::state::{AppState, Mode, Screen, Session};
 use crate::theme::Palette;
 use crate::ui::{avatar, mono_text, section_label, status_dot, strong, text};
+use crate::watch::WatchPhase;
 
 const SIDEBAR_W: f32 = 212.0;
 
@@ -40,8 +44,15 @@ pub fn title_bar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 ui.label(mono_text(window_title(state), 11.0, pal.text_dim));
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if search_button(ui, pal).clicked() {
-                        state.palette_open = true;
+                    // The first run has nothing to search or run yet.
+                    if matches!(state.mode, Mode::Main { .. }) {
+                        if search_button(ui, pal).clicked() {
+                            state.open_palette();
+                        }
+                        ui.add_space(8.0);
+                    }
+                    if capture_indicator(ui, pal, state).is_some_and(|r| r.clicked()) {
+                        state.go(Screen::Room);
                     }
                 });
             });
@@ -49,17 +60,162 @@ pub fn title_bar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 }
 
 fn window_title(state: &AppState) -> String {
-    let suffix = match state.screen {
-        Screen::Home => "Home",
-        // In the Room, reflect the real session rather than a fixed name.
-        Screen::Room if state.presenter_view.active => "Your room",
-        Screen::Room if state.viewer_view.active => "Watching",
-        Screen::Room => "Room",
-        Screen::Friends => "Add friend",
-        Screen::Settings => "Settings",
-        Screen::Onboarding => "Welcome",
+    let suffix = match state.mode {
+        Mode::FirstRun { .. } => "Welcome",
+        Mode::Main { screen } => match (screen, &state.session) {
+            (Screen::Home, _) => "Home",
+            // In the Room, reflect the real session rather than a fixed name.
+            (Screen::Room, Session::Hosting { .. }) => "Your room",
+            (Screen::Room, Session::Watching { view, .. }) => view.headline(),
+            (Screen::Room, Session::None) => "Room",
+            (Screen::Friends, _) => "Add friend",
+            (Screen::Settings, _) => "Settings",
+        },
     };
     format!("Clarity — {suffix}")
+}
+
+/// Whether the user's screen is being captured right now, as the title bar
+/// shows it: `Live`, `Paused`, or `None` when nothing is captured.
+fn capture_state(state: &AppState) -> Option<SharingState> {
+    state
+        .session
+        .hosting()
+        .and_then(|view| view.sharing())
+        .filter(|sharing| *sharing != SharingState::Idle)
+}
+
+/// The title bar's live-capture pill, on every screen while the user's
+/// screen is shared or paused; clicking it returns to the room.
+fn capture_indicator(ui: &mut egui::Ui, pal: &Palette, state: &AppState) -> Option<egui::Response> {
+    let sharing = capture_state(state)?;
+    let (label, color) = match sharing {
+        SharingState::Paused => ("Share paused", pal.amber),
+        _ => ("Sharing your screen", pal.green),
+    };
+    let font = egui::FontId::new(10.5, crate::theme::mono());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), color);
+    let size = vec2(galley.size().x + 30.0, 23.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if resp.hovered() {
+        color.gamma_multiply(0.22)
+    } else {
+        color.gamma_multiply(0.14)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(255),
+        fill,
+        Stroke::new(1.0_f32, color.gamma_multiply(0.45)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .circle_filled(rect.left_center() + vec2(12.0, 0.0), 3.0, color);
+    ui.painter().galley(
+        rect.left_center() + vec2(20.0, -galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    Some(
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Back to your room"),
+    )
+}
+
+/// The sidebar's entry for the running session: what it is and how it
+/// stands, one click (or Enter) from the Room. `None` with no session.
+fn session_entry(state: &AppState) -> Option<(&'static str, String, SessionTone)> {
+    match &state.session {
+        Session::None => None,
+        Session::Hosting { view, .. } => {
+            let here = view.connected_viewers() + 1;
+            let (sub, tone) = match &view.phase {
+                HostPhase::Creating => ("setting up…".to_owned(), SessionTone::Pending),
+                HostPhase::Ended { .. } => (view.status().to_lowercase(), SessionTone::Off),
+                HostPhase::Open(open) if open.closing => {
+                    ("closing…".to_owned(), SessionTone::Pending)
+                }
+                HostPhase::Open(open) => match open.share {
+                    Share::Picking { .. } => {
+                        ("choosing a source…".to_owned(), SessionTone::Pending)
+                    }
+                    Share::Starting { .. } => ("starting…".to_owned(), SessionTone::Pending),
+                    Share::Live => (format!("sharing · {here} here"), SessionTone::Live),
+                    Share::Paused => (format!("paused · {here} here"), SessionTone::Pending),
+                    Share::Idle => ("open · not sharing".to_owned(), SessionTone::Idle),
+                },
+            };
+            Some(("Your room", sub, tone))
+        }
+        Session::Watching { view, .. } => {
+            let tone = match view.phase {
+                WatchPhase::Live { recovering: false } => SessionTone::Live,
+                WatchPhase::Ended(_) => SessionTone::Off,
+                _ => SessionTone::Pending,
+            };
+            Some((view.headline(), view.status().to_lowercase(), tone))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SessionTone {
+    Live,
+    Idle,
+    Pending,
+    Off,
+}
+
+/// The session entry as a full-width row: a status dot, the session's name,
+/// and a one-line state. Highlighted while the Room is shown.
+fn session_row(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    title: &str,
+    sub: &str,
+    tone: SessionTone,
+    current: bool,
+) -> egui::Response {
+    let dot = match tone {
+        SessionTone::Live => pal.green,
+        SessionTone::Idle => pal.text_dim,
+        SessionTone::Pending => pal.amber,
+        SessionTone::Off => pal.text_faint,
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    let (fill, border) = if current {
+        (pal.accent_wash, pal.accent_dim.gamma_multiply(2.4))
+    } else if resp.hovered() {
+        (Color32::from_white_alpha(10), pal.border_strong)
+    } else {
+        (Color32::TRANSPARENT, pal.border)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .circle_filled(rect.left_center() + vec2(14.0, 0.0), 3.5, dot);
+    ui.painter().text(
+        rect.left_top() + vec2(26.0, 8.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        egui::FontId::new(12.5, crate::theme::medium()),
+        pal.text_bright,
+    );
+    ui.painter().text(
+        rect.left_top() + vec2(26.0, 25.0),
+        egui::Align2::LEFT_TOP,
+        sub,
+        egui::FontId::new(9.5, crate::theme::mono()),
+        dot,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn traffic_light(ui: &mut egui::Ui, color: Color32, closes: bool) {
@@ -155,6 +311,15 @@ pub fn sidebar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                     bottom: 10,
                 }))
                 .show(ui, |ui| {
+                    // The running session, first: the way back to the Room
+                    // from anywhere else.
+                    if let Some((title, sub, tone)) = session_entry(state) {
+                        let current = state.on_screen(Screen::Room);
+                        if session_row(ui, pal, title, &sub, tone, current).clicked() {
+                            state.go(Screen::Room);
+                        }
+                        ui.add_space(10.0);
+                    }
                     if start_room_button(ui, pal).clicked() {
                         state.open_create();
                     }
