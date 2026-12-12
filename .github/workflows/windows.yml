@@ -82,7 +82,15 @@ jobs:
           if (!$installed) { throw 'Missing package registration' }
           $appId = $installed.PackageFamilyName + '!Clarity'
           if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Missing Start menu entry' }
-          & (Join-Path $installed.InstallLocation 'bin\clarity.exe') --help
+          # Only the GUI is registered for activation. WindowsApps can deny
+          # direct execution of the bundled CLI, so test the same signed payload.
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
+              Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$sdk) { throw 'Missing Windows SDK packaging tools' }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'clarity-unpacked'
+          & $sdk.FullName unpack /p $package.FullName /d $unpacked
+          if ($LASTEXITCODE) { throw 'Could not unpack the signed MSIX' }
+          & (Join-Path $unpacked 'bin\clarity.exe') --help
           if ($LASTEXITCODE) { throw 'Packaged CLI failed to launch' }
 
   capture:
