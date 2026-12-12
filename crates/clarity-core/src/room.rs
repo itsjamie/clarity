@@ -372,6 +372,8 @@ impl Link {
 /// Pending --presenter approves ............... -> Approved
 /// Pending --presenter rejects ................ -> removed (told `ViewerRejected`)
 /// Pending --requested_at + pending TTL ....... -> removed (told `ViewerRejected`, no request id)
+/// Approved --resume requesting new transport--> ApprovedAwaitingOffer
+/// ApprovedAwaitingOffer --notification queued or superseded--> Approved
 /// Approved --presenter kicks ................. -> removed (told `ViewerKicked`)
 /// ```
 ///
@@ -381,6 +383,7 @@ impl Link {
 enum Admission {
     Pending { requested_at: OffsetDateTime },
     Approved,
+    ApprovedAwaitingOffer,
 }
 
 /// Why the periodic sweep removes a viewer record.
@@ -432,15 +435,45 @@ impl Viewer {
     }
 
     const fn is_approved(&self) -> bool {
-        matches!(self.admission, Admission::Approved)
+        !self.is_pending()
     }
 
     /// The wire view of admission and link together.
     const fn viewer_state(&self) -> ViewerState {
         match (self.admission, self.peer.link.is_attached()) {
             (Admission::Pending { .. }, _) => ViewerState::Pending,
-            (Admission::Approved, true) => ViewerState::Approved,
-            (Admission::Approved, false) => ViewerState::Disconnected,
+            (Admission::Approved | Admission::ApprovedAwaitingOffer, true) => ViewerState::Approved,
+            (Admission::Approved | Admission::ApprovedAwaitingOffer, false) => {
+                ViewerState::Disconnected
+            }
+        }
+    }
+
+    /// Each new socket supersedes the previous socket's transport request.
+    fn resume_offer(&mut self, requested: bool) {
+        if self.is_approved() {
+            self.admission = if requested {
+                Admission::ApprovedAwaitingOffer
+            } else {
+                Admission::Approved
+            };
+        }
+    }
+
+    fn notify_resume(
+        &mut self,
+        presenter: &mut PeerSession,
+        now: OffsetDateTime,
+        lost: &mut Vec<String>,
+    ) {
+        let message = ServerMessage::ViewerResumed {
+            needs_offer: (self.admission == Admission::ApprovedAwaitingOffer).then_some(true),
+            protocol_version: PROTOCOL_VERSION,
+            server_timestamp: format_time(now),
+            peer_id: self.peer.peer_id.clone(),
+        };
+        if try_send(presenter, message, now, lost) {
+            self.resume_offer(false);
         }
     }
 
@@ -678,6 +711,7 @@ impl RoomState {
                 now,
             );
         }
+        self.deliver_pending_offers(now);
         self.reset_sharing(now);
         Ok(AuthOutcome {
             room_id: self.room_id.clone(),
@@ -800,6 +834,19 @@ impl RoomState {
         })
     }
 
+    fn deliver_pending_offers(&mut self, now: OffsetDateTime) {
+        let Some(presenter) = &mut self.presenter else {
+            return;
+        };
+        for viewer in self.viewers.values_mut() {
+            if viewer.admission == Admission::ApprovedAwaitingOffer
+                && viewer.peer.link.is_attached()
+            {
+                viewer.notify_resume(presenter, now, &mut self.lost_links);
+            }
+        }
+    }
+
     fn resume(
         &mut self,
         token: &SecretString,
@@ -821,6 +868,7 @@ impl RoomState {
             }
             let peer_id = presenter.peer_id.clone();
             let was_attached = presenter.attach(session).is_attached();
+            self.deliver_pending_offers(now);
             if !was_attached {
                 self.broadcast_viewers(
                     ServerMessage::PresenterResumed {
@@ -853,17 +901,11 @@ impl RoomState {
                 return Err(DomainError::SessionExpired);
             }
             let was_attached = viewer.peer.attach(session).is_attached();
-            let needs_offer = needs_offer && viewer.is_approved();
-            if !was_attached || needs_offer {
-                self.send_presenter(
-                    ServerMessage::ViewerResumed {
-                        needs_offer: needs_offer.then_some(true),
-                        protocol_version: PROTOCOL_VERSION,
-                        server_timestamp: format_time(now),
-                        peer_id: viewer_id.clone(),
-                    },
-                    now,
-                );
+            viewer.resume_offer(needs_offer);
+            if (!was_attached || viewer.admission == Admission::ApprovedAwaitingOffer)
+                && let Some(presenter) = &mut self.presenter
+            {
+                viewer.notify_resume(presenter, now, &mut self.lost_links);
             }
             return Ok(AuthOutcome {
                 room_id: self.room_id.clone(),
@@ -1938,6 +1980,65 @@ mod tests {
         room.resume(&viewer.resume_token, false, session().0, now)
             .expect("resume");
         assert_eq!(state(&room), (Some(ViewerState::Approved), true));
+    }
+
+    #[test]
+    fn viewer_offer_waits_for_presenter_and_is_delivered_once() {
+        let (mut room, _, presenter_secret, viewer_secret, now) =
+            fixture_with_policy(RoomAccessPolicy::Public);
+        let (socket, _messages) = session();
+        let presenter = room
+            .authenticate_presenter(&presenter_secret, socket, now)
+            .unwrap();
+        let (socket, _viewer_messages) = session();
+        let viewer = room
+            .authenticate_viewer(&viewer_secret, None, None, socket, now)
+            .unwrap();
+        room.disconnect(&identity(&presenter), now);
+        let (socket, _resumed_messages) = session();
+        room.resume(&viewer.resume_token, true, socket, now)
+            .unwrap();
+        let (socket, mut messages) = session();
+        room.resume(&presenter.resume_token, false, socket, now)
+            .unwrap();
+        let ServerMessage::ViewerResumed {
+            peer_id,
+            needs_offer,
+            ..
+        } = messages.try_recv().unwrap()
+        else {
+            panic!("expected a deferred viewer resume");
+        };
+        assert_eq!(peer_id, viewer.peer_id);
+        assert_eq!(needs_offer, Some(true));
+        let (socket, mut next) = session();
+        room.resume(&presenter.resume_token, false, socket, now)
+            .unwrap();
+        assert!(next.try_recv().is_err());
+    }
+
+    #[test]
+    fn newer_viewer_resume_supersedes_an_undelivered_offer_request() {
+        let (mut room, _, presenter_secret, viewer_secret, now) =
+            fixture_with_policy(RoomAccessPolicy::Public);
+        let (socket, _messages) = session();
+        let presenter = room
+            .authenticate_presenter(&presenter_secret, socket, now)
+            .unwrap();
+        let (socket, _viewer_messages) = session();
+        let viewer = room
+            .authenticate_viewer(&viewer_secret, None, None, socket, now)
+            .unwrap();
+        room.disconnect(&identity(&presenter), now);
+        room.resume(&viewer.resume_token, true, session().0, now)
+            .unwrap();
+        let (socket, _resumed_messages) = session();
+        room.resume(&viewer.resume_token, false, socket, now)
+            .unwrap();
+        let (socket, mut messages) = session();
+        room.authenticate_presenter(&presenter_secret, socket, now)
+            .unwrap();
+        assert!(messages.try_recv().is_err());
     }
 
     #[test]

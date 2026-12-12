@@ -224,6 +224,11 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
       if (failures.length > 0) {
         throw new Error(`Could not start sharing for ${failures.length} viewer connection(s).`);
       }
+      // The browser can end capture while configure or setSource is pending.
+      // Roll back the senders before allowing another acquisition.
+      if (result.stream.getVideoTracks()[0]?.readyState !== 'live') {
+        throw new Error('Screen sharing ended before it could start.');
+      }
       // Live locally now; the sync tells the server, or queues it while
       // signaling is down.
       this.#dispatchCapture({

@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use crate::invite::Invitation;
 use crate::presenter::{chat_envelope, queue_chat};
 use crate::signaling::{
-    SessionIdentity, SignalingClient, SignalingConfig, SignalingEvent, SignalingState,
+    ResumeOffer, SessionIdentity, SignalingClient, SignalingConfig, SignalingEvent, SignalingState,
     ice_refresh_delay, ice_refresh_retry, new_request_id,
 };
 
@@ -181,7 +181,8 @@ impl Admission {
     }
 }
 
-/// The media connection to the presenter.
+/// The media connection to the presenter. Signaling requests a new offer
+/// on resume only while media is None, including before first approval.
 ///
 /// ```text
 /// None   --offer-->                                Active { established: false }  playback created
@@ -420,6 +421,7 @@ impl ViewerSession {
             authentication,
             identity: config.identity,
         });
+        signaling.set_resume_offer(ResumeOffer::Request);
         Self {
             signaling,
             signaling_events,
@@ -821,6 +823,7 @@ impl ViewerSession {
                 for envelope in self.pending_chat.drain(..) {
                     playback.send_chat(&envelope);
                 }
+                self.signaling.set_resume_offer(ResumeOffer::Skip);
                 self.media = Media::Active {
                     playback,
                     events,
@@ -885,6 +888,7 @@ impl ViewerSession {
             playback, events, ..
         } = std::mem::replace(&mut self.media, Media::None)
         {
+            self.signaling.set_resume_offer(ResumeOffer::Request);
             drop(events);
             playback.close();
         }

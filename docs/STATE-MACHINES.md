@@ -34,6 +34,7 @@ The same concept appears in several layers. A change to one machine usually mean
 
 **Viewer admission: `Admission`, `Removal`** (`room.rs`)
 - States: `Pending { requested_at }` → `Approved`.
+- An approved viewer requesting a fresh transport enters `ApprovedAwaitingOffer`. It remains approved on the wire. Successful notification returns it to `Approved`. Presenter attachment retries outstanding requests for connected viewers, and a newer viewer resume supersedes the old request.
 - Removal is terminal and drops the record: rejected, kicked, `RequestExpired` or `LinkExpired`.
 - An expired request is told with `viewer:rejected` and no request id, and the presenter receives a fresh snapshot.
 - The wire `ViewerState` is a projection of admission × link.
@@ -81,6 +82,7 @@ The same concept appears in several layers. A change to one machine usually mean
 **Viewer: `Admission`, `Media`, `IceRestartScheduler`** (`viewer.rs`)
 - `Admission`: `Unauthenticated → Pending { peer_id } → Approved { peer_id }`.
 - `Media`: `None | Active { playback, presenter, session_id, established }`. Media is dropped when the peer id changes.
+- On resume, `Media::None` requests a fresh offer even if approval happened while detached. Active playback keeps its transport.
 - `ViewerPhase` is derived from admission and media, never stored.
 - The ICE-restart scheduler (`Idle | Scheduled { at } | Held`) is a port of the web scheduler.
 - `EndReason::RequestExpired` is distinct from a rejection.
@@ -171,6 +173,7 @@ The same concept appears in several layers. A change to one machine usually mean
 
 **Presenter capture: `Capture`, `SharingSync`** (`features/presenter/session/capture-machine.ts`)
 - States: `idle → acquiring { op } → live { stream } → suspending { op, target } → paused | idle`, with `ended` terminal.
+- Acquisition checks video after sender replacement. An ended track follows `FAILED`, releasing senders and restoring idle or paused.
 - A suspend always completes locally; only the server sync waits for signaling.
 - Every authentication re-announces the state the capture implies.
 - Header, stage, preview and presence announcement all render from `Capture`.

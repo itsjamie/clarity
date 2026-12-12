@@ -7,7 +7,7 @@ import type { CaptureSettings } from '../media/screen-capture-manager';
  *
  *   idle       --START(op)-->              acquiring(op, from idle)
  *   paused     --START(op)-->              acquiring(op, from paused)
- *   acquiring  --PICKED(op)-->             live
+ *   acquiring  --PICKED(op) with live video--> live (ended video follows FAILED)
  *   acquiring  --FAILED(op)-->             from (idle or paused)
  *   live       --CHANGE_SOURCE(op)-->      live (source change op in flight)
  *   live       --SOURCE_CHANGED(op)-->     live (new stream)

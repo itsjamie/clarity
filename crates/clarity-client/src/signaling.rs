@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use clarity_protocol::{ClientMessage, ErrorCode, PROTOCOL_VERSION, ServerMessage};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -101,7 +101,16 @@ enum Command {
 /// message will not arrive again until after the session resumes. Neither
 /// kind cuts a reconnect backoff short.
 pub struct SignalingClient {
+    resume_offer: watch::Sender<ResumeOffer>,
     commands: mpsc::UnboundedSender<Command>,
+}
+
+/// Projection of viewer media for the next handshake. Only a viewer
+/// without playback requests an offer. The server gates it on approval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeOffer {
+    Request,
+    Skip,
 }
 
 impl SignalingClient {
@@ -109,8 +118,19 @@ impl SignalingClient {
         ensure_crypto_provider();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let (commands, command_receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(config, command_receiver, events));
-        (Self { commands }, event_receiver)
+        let (resume_offer, offer) = watch::channel(ResumeOffer::Skip);
+        tokio::spawn(run(config, command_receiver, events, offer));
+        (
+            Self {
+                commands,
+                resume_offer,
+            },
+            event_receiver,
+        )
+    }
+
+    pub(crate) fn set_resume_offer(&self, offer: ResumeOffer) {
+        self.resume_offer.send_replace(offer);
     }
 
     pub fn send(&self, message: ClientMessage) {
@@ -355,14 +375,14 @@ impl Machine {
 
     /// A socket opened: returns the authentication to send on it, a resume
     /// while a token is held. Always a newly entered state.
-    fn opened(&mut self, config: &SignalingConfig) -> ClientMessage {
+    fn opened(&mut self, config: &SignalingConfig, offer: ResumeOffer) -> ClientMessage {
         let authentication = match &self.resume_token {
             Some(token) => ClientMessage::SessionResume {
                 protocol_version: PROTOCOL_VERSION,
                 request_id: new_request_id(),
                 room_id: config.room_id.clone(),
                 resume_token: token.clone(),
-                needs_offer: None,
+                needs_offer: (offer == ResumeOffer::Request).then_some(true),
             },
             None => config.authentication.clone(),
         };
@@ -459,6 +479,7 @@ async fn run(
     config: SignalingConfig,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<SignalingEvent>,
+    offer: watch::Receiver<ResumeOffer>,
 ) {
     let Ok(request) = build_request(&config) else {
         emit_state(&events, SignalingState::Failed);
@@ -484,7 +505,7 @@ async fn run(
         }
         let outcome = match tokio_tungstenite::connect_async(request.clone()).await {
             Ok((mut socket, _)) => {
-                let authentication = machine.opened(&config);
+                let authentication = machine.opened(&config, *offer.borrow());
                 emit_state(&events, machine.state());
                 let outcome = if send_message(&mut socket, &authentication).await.is_ok() {
                     drive(&mut socket, &mut commands, &events, &config, &mut machine).await
@@ -776,10 +797,25 @@ mod tests {
     /// A machine that authenticated once and then lost its socket.
     fn backing_off() -> Machine {
         let mut machine = Machine::new();
-        machine.opened(&config());
+        machine.opened(&config(), ResumeOffer::Skip);
         machine.on_server(&auth_succeeded("resume-1"));
         assert!(machine.lost(Instant::now(), 0.5));
         machine
+    }
+
+    #[test]
+    fn viewer_resume_requests_an_offer_only_without_playback() {
+        for (offer, expected) in [
+            (ResumeOffer::Request, Some(true)),
+            (ResumeOffer::Skip, None),
+        ] {
+            let mut machine = backing_off();
+            let ClientMessage::SessionResume { needs_offer, .. } = machine.opened(&config(), offer)
+            else {
+                panic!("expected resume");
+            };
+            assert_eq!(needs_offer, expected);
+        }
     }
 
     #[test]
@@ -827,7 +863,7 @@ mod tests {
         let mut machine = backing_off();
         machine.lost(Instant::now(), 0.5);
         machine.send(intent("queued"));
-        let resume = machine.opened(&config());
+        let resume = machine.opened(&config(), ResumeOffer::Skip);
         assert!(matches!(
             resume,
             ClientMessage::SessionResume { ref resume_token, .. } if resume_token == "resume-1"
@@ -858,11 +894,14 @@ mod tests {
     #[test]
     fn a_rejected_resume_falls_back_but_a_rejected_fresh_authentication_is_final() {
         let mut machine = backing_off();
-        machine.opened(&config());
+        machine.opened(&config(), ResumeOffer::Skip);
         assert_eq!(machine.on_server(&auth_failed()), AuthStep::ResumeRejected);
         assert_eq!(machine.state(), SignalingState::Authenticating);
         assert!(
-            matches!(machine.opened(&config()), ClientMessage::AuthViewer { .. }),
+            matches!(
+                machine.opened(&config(), ResumeOffer::Skip),
+                ClientMessage::AuthViewer { .. }
+            ),
             "the redial carries the original credentials"
         );
 
@@ -885,11 +924,11 @@ mod tests {
             message: "expired".into(),
         };
         let mut machine = backing_off();
-        machine.opened(&config());
+        machine.opened(&config(), ResumeOffer::Skip);
         assert_eq!(machine.on_server(&expired), AuthStep::ResumeRejected);
 
         let mut fresh = Machine::new();
-        fresh.opened(&config());
+        fresh.opened(&config(), ResumeOffer::Skip);
         assert_eq!(fresh.on_server(&expired), AuthStep::Unchanged);
     }
 

@@ -140,6 +140,22 @@ describe('presenter session', () => {
     expect(state().sharing).toEqual({ confirmed: 'live', desired: null });
   });
 
+  it('releases a track that ends during sender replacement without announcing live', async () => {
+    const socket = await openRoom(room({ approved: ['viewer-1'] }));
+    const sender = FakePeerConnection.instances[0]!.videoSender;
+    sender.replaceTrack.mockImplementationOnce((track) => {
+      sender.track = track;
+      track?.stop();
+      return Promise.resolve();
+    });
+
+    await current().startSharing();
+
+    expect(state().capture.kind).toBe('idle');
+    expect(sender.track).toBeNull();
+    expect(sharingUpdates(socket)).not.toContain('live');
+  });
+
   it('never shows paused over live video when the echo arrives mid-pause', async () => {
     const socket = await openRoom(room({ approved: ['viewer-1'] }));
     await startLive(socket);
