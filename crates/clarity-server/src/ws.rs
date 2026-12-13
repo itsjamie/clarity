@@ -570,6 +570,17 @@ async fn handle_authenticated_message(
 ) -> Result<SessionControl, (Option<String>, DomainError)> {
     let request_id = message.request_id().map(str::to_owned);
     let close_after = matches!(&message, ClientMessage::PeerLeave { .. });
+    let route = |destination_peer_id, request_id, signal| {
+        action(state, &session.room_id, move |reply| {
+            RoomCommand::RouteSignal {
+                source: session.identity(),
+                destination_peer_id,
+                request_id,
+                signal,
+                reply,
+            }
+        })
+    };
     let action = match message {
         ClientMessage::ViewerApprove {
             request_id,
@@ -685,13 +696,11 @@ async fn handle_authenticated_message(
             if sdp.len() > state.config.sdp_max_bytes {
                 return Err((Some(request_id), DomainError::MessageTooLarge));
             }
-            action(state, &session.room_id, |reply| RoomCommand::RouteSignal {
-                source: session.identity(),
+            route(
                 destination_peer_id,
                 request_id,
-                signal: RoutedSignal::Offer { sdp, ice_restart },
-                reply,
-            })
+                RoutedSignal::Offer { sdp, ice_restart },
+            )
             .await
         }
         ClientMessage::SignalAnswer {
@@ -703,13 +712,11 @@ async fn handle_authenticated_message(
             if sdp.len() > state.config.sdp_max_bytes {
                 return Err((Some(request_id), DomainError::MessageTooLarge));
             }
-            action(state, &session.room_id, |reply| RoomCommand::RouteSignal {
-                source: session.identity(),
+            route(
                 destination_peer_id,
                 request_id,
-                signal: RoutedSignal::Answer { sdp },
-                reply,
-            })
+                RoutedSignal::Answer { sdp },
+            )
             .await
         }
         ClientMessage::SignalIceCandidate {
@@ -723,33 +730,22 @@ async fn handle_authenticated_message(
             if candidate.len() > state.config.ice_candidate_max_bytes {
                 return Err((Some(request_id), DomainError::MessageTooLarge));
             }
-            action(state, &session.room_id, |reply| RoomCommand::RouteSignal {
-                source: session.identity(),
+            route(
                 destination_peer_id,
                 request_id,
-                signal: RoutedSignal::IceCandidate {
+                RoutedSignal::IceCandidate {
                     candidate,
                     sdp_mid,
                     sdp_m_line_index,
                 },
-                reply,
-            })
+            )
             .await
         }
         ClientMessage::SignalIceRestart {
             request_id,
             destination_peer_id,
             ..
-        } => {
-            action(state, &session.room_id, |reply| RoomCommand::RouteSignal {
-                source: session.identity(),
-                destination_peer_id,
-                request_id,
-                signal: RoutedSignal::IceRestart,
-                reply,
-            })
-            .await
-        }
+        } => route(destination_peer_id, request_id, RoutedSignal::IceRestart).await,
         ClientMessage::IceRefresh { request_id, .. } => {
             action(state, &session.room_id, |reply| {
                 RoomCommand::ValidateConnection {

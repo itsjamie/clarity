@@ -250,23 +250,9 @@ export function ViewerExperience({
     {
       id: 'presenter',
       name: 'Presenter',
-      path: state.metrics?.candidatePath ?? 'unknown',
-      rttMs: state.metrics?.roundTripTimeMs ?? null,
-      audio: state.metrics?.audio,
-      lossRatio: state.metrics?.packetLossRatio ?? null,
-      codec: state.metrics?.codec ?? null,
+      metrics: state.metrics,
     },
   ];
-
-  const downloadDiagnostics = () => {
-    const blob = new Blob([session.diagnosticsJson()], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `clarity-diagnostics-${roomId}.json`;
-    anchor.click();
-    URL.revokeObjectURL(url);
-  };
 
   const stage = (
     <div className="viewer-stage" ref={stageRef} onDoubleClick={() => void toggleFullscreen()}>
@@ -559,7 +545,8 @@ export function ViewerExperience({
                   outgoingBitrate={null}
                   history={bitrateHistory}
                   peers={peerRows}
-                  onExport={downloadDiagnostics}
+                  roomId={roomId}
+                  report={() => session.diagnosticsJson()}
                 />
               )}
             </RoomPanel>

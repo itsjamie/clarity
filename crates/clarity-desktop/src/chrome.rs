@@ -399,27 +399,8 @@ fn identity_footer(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 }
 
 fn live_now(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    // Friends hosting a room right now, with their local contact names.
-    let live: Vec<(String, String, u32, clarity_protocol::SharingState)> = state
-        .presence_view
-        .live()
-        .map(|(code, room)| {
-            let name = state
-                .store
-                .contacts
-                .name_of(code)
-                .unwrap_or(code)
-                .to_owned();
-            (
-                name,
-                room.viewer_url.clone(),
-                room.viewer_count,
-                room.sharing_state,
-            )
-        })
-        .collect();
-
-    let badge = (!live.is_empty()).then(|| live.len().to_string());
+    let count = state.presence_view.live().count();
+    let badge = (count != 0).then(|| count.to_string());
     Frame::NONE
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
@@ -427,7 +408,7 @@ fn live_now(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         });
     ui.add_space(4.0);
 
-    if live.is_empty() {
+    if count == 0 {
         Frame::NONE
             .inner_margin(Margin::symmetric(9, 6))
             .show(ui, |ui| {
@@ -440,13 +421,14 @@ fn live_now(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         return;
     }
 
-    for (name, url, viewers, sharing) in live {
+    let mut join = None;
+    for (name, room) in state.hosted_rooms() {
         // "Here" counts everyone in the room including the presenter, the
         // same convention as the web sidebar and room panel headers
         // (`viewer_count` itself excludes the presenter).
-        let here = viewers.saturating_add(1);
+        let here = room.viewer_count.saturating_add(1);
         // The design distinguishes a live share from a room sitting open idle.
-        let (dot, label) = match sharing {
+        let (dot, label) = match room.sharing_state {
             clarity_protocol::SharingState::Live => (pal.green, format!("sharing · {here} here")),
             clarity_protocol::SharingState::Paused => (pal.amber, format!("paused · {here} here")),
             clarity_protocol::SharingState::Idle => {
@@ -463,14 +445,14 @@ fn live_now(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                     avatar(
                         ui,
                         26.0,
-                        &crate::ui::initials(&name),
+                        &crate::ui::initials(name),
                         pal.accent.gamma_multiply(0.55),
                         pal.accent_text,
                     );
                     ui.add_space(9.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                        ui.label(strong(&name, 12.5, pal.text_bright));
+                        ui.label(strong(name, 12.5, pal.text_bright));
                         ui.horizontal(|ui| {
                             status_dot(ui, 5.0, dot);
                             ui.add_space(3.0);
@@ -483,11 +465,14 @@ fn live_now(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    state.join_room(url);
+                    join = Some(room.viewer_url.clone());
                 }
             },
         );
         ui.add_space(6.0);
+    }
+    if let Some(url) = join {
+        state.join_room(url);
     }
 }
 

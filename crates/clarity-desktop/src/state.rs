@@ -621,6 +621,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// One projection for Home, the sidebar and the command palette. Borrow
+    /// contact names and invite links until the user actually joins.
+    pub fn hosted_rooms(&self) -> impl Iterator<Item = (&str, &HostedRoom)> {
+        self.presence_view
+            .live()
+            .map(|(code, room)| (self.store.contacts.name_of(code).unwrap_or(code), room))
+    }
+
     /// Builds the initial state from persisted data. First run — no identity —
     /// opens on onboarding; otherwise home.
     pub fn new(store: clarity_identity::Store) -> Self {

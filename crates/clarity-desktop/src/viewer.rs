@@ -8,8 +8,8 @@
 //! commands (volume, rename, manual ICE restart) go the other way through
 //! [`command`](ViewerLink::command). Dropping the link leaves the room.
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
 
 use clarity_client::invite::parse_invitation;
 use clarity_client::signaling::{SessionIdentity, SignalingState};
@@ -69,9 +69,6 @@ pub struct ViewerLink {
     incoming: Receiver<Event>,
     commands: UnboundedSender<SessionCommand>,
     frames: FrameSink,
-    /// The reused video texture; kept so frames update in place.
-    texture: Option<egui::TextureHandle>,
-    last_size: Option<(u32, u32)>,
     /// The native overlay surface, once playback reports one. Video then
     /// renders below the window and the texture path stays idle.
     surface: Option<Arc<NativeVideoSurface>>,
@@ -90,7 +87,7 @@ impl ViewerLink {
     ) -> Self {
         let (forward, incoming) = channel();
         let (commands, commands_rx) = unbounded_channel();
-        let frames: FrameSink = Arc::new(Mutex::new(None));
+        let frames: FrameSink = FrameSink::default();
         let repaint = ctx.clone();
         let emit = move |event: Event| {
             let _ = forward.send(event);
@@ -143,8 +140,6 @@ impl ViewerLink {
             incoming,
             commands,
             frames,
-            texture: None,
-            last_size: None,
             surface: None,
         }
     }
@@ -157,9 +152,7 @@ impl ViewerLink {
         Self {
             incoming,
             commands,
-            frames: Arc::new(Mutex::new(None)),
-            texture: None,
-            last_size: None,
+            frames: FrameSink::default(),
             surface: None,
         }
     }
@@ -241,24 +234,13 @@ impl ViewerLink {
             }
         }
 
-        let frame = self.frames.lock().expect("frame lock").take();
-        if let Some(frame) = frame {
-            let size = [frame.width as usize, frame.height as usize];
-            let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame.data);
-            let dims = (frame.width, frame.height);
-            match &mut self.texture {
-                Some(texture) if self.last_size == Some(dims) => {
-                    texture.set(image, egui::TextureOptions::LINEAR);
-                }
-                _ => {
-                    self.texture =
-                        Some(ctx.load_texture("viewer-video", image, egui::TextureOptions::LINEAR));
-                }
-            }
-            self.last_size = Some(dims);
-            view.frame_size = Some(dims);
-            view.texture = self.texture.clone();
-        }
+        crate::ui::upload_frame(
+            ctx,
+            "viewer-video",
+            &self.frames,
+            &mut view.texture,
+            &mut view.frame_size,
+        );
 
         // Frames arrive off the pipeline without touching egui, so keep the
         // render loop running while video plays; otherwise the view only

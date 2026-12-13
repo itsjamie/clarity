@@ -354,3 +354,24 @@ pub fn paint_hatch(painter: &egui::Painter, rect: Rect, a: Color32, b: Color32, 
         x += step;
     }
 }
+
+/// Upload only the latest frame. The view owns the texture, whose actual
+/// dimensions determine when it can be updated in place.
+pub fn upload_frame(
+    ctx: &egui::Context,
+    label: &'static str,
+    frames: &clarity_client::FrameSink,
+    texture: &mut Option<egui::TextureHandle>,
+    frame_size: &mut Option<(u32, u32)>,
+) {
+    let frame = frames.lock().expect("frame lock").take();
+    let Some(frame) = frame else { return };
+    let size = [frame.width as usize, frame.height as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame.data);
+    let options = egui::TextureOptions::LINEAR;
+    match texture {
+        Some(handle) if handle.size() == size => handle.set(image, options),
+        _ => *texture = Some(ctx.load_texture(label, image, options)),
+    }
+    *frame_size = Some((frame.width, frame.height));
+}

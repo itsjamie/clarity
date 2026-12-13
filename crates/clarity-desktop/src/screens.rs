@@ -31,42 +31,30 @@ pub fn home(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 /// is no inline create form; a room is created from the modal (`open_create`),
 /// launched from the sidebar, ⌘N, or the palette.
 fn home_body(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    let rooms: Vec<(String, String, u32, clarity_protocol::SharingState)> = state
-        .presence_view
-        .live()
-        .map(|(code, room)| {
-            let name = state
-                .store
-                .contacts
-                .name_of(code)
-                .unwrap_or(code)
-                .to_owned();
-            (
-                name,
-                room.viewer_url.clone(),
-                room.viewer_count,
-                room.sharing_state,
-            )
-        })
-        .collect();
-
+    let mut join = None;
     let w = ui.available_width().min(940.0);
     ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
-        if rooms.is_empty() {
+        if state.presence_view.live().next().is_none() {
             no_rooms_card(ui, pal, state);
         } else {
-            for (index, (name, url, here, sharing)) in rooms.iter().enumerate() {
+            for (index, (name, room)) in state.hosted_rooms().enumerate() {
                 if index > 0 {
                     ui.add_space(14.0);
                 }
-                if *sharing == clarity_protocol::SharingState::Idle {
-                    idle_room_card(ui, pal, state, name, url, *here);
+                let clicked = if room.sharing_state == clarity_protocol::SharingState::Idle {
+                    idle_room_card(ui, pal, name, room.viewer_count)
                 } else {
-                    live_room_card(ui, pal, state, name, url, *here, *sharing);
+                    live_room_card(ui, pal, name, room.viewer_count, room.sharing_state)
+                };
+                if clicked {
+                    join = Some(room.viewer_url.clone());
                 }
             }
         }
     });
+    if let Some(url) = join {
+        state.join_room(url);
+    }
 }
 
 fn no_rooms_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
@@ -103,12 +91,11 @@ fn no_rooms_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 fn live_room_card(
     ui: &mut egui::Ui,
     pal: &Palette,
-    state: &mut AppState,
     name: &str,
-    url: &str,
     here: u32,
     sharing: clarity_protocol::SharingState,
-) {
+) -> bool {
+    let mut join = false;
     let live = sharing == clarity_protocol::SharingState::Live;
     Frame::NONE
         .fill(pal.card)
@@ -170,25 +157,20 @@ fn live_room_card(
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if accent_button(ui, pal, "Join", 36.0).clicked() {
-                                state.join_room(url.to_owned());
+                                join = true;
                             }
                         });
                     });
                 });
         });
+    join
 }
 
 /// The design's compact row for a friend's open-but-idle room: no preview,
 /// a plain "Open, nobody sharing yet" line, and still joinable (the room —
 /// and its chat — outlives sharing).
-fn idle_room_card(
-    ui: &mut egui::Ui,
-    pal: &Palette,
-    state: &mut AppState,
-    name: &str,
-    url: &str,
-    here: u32,
-) {
+fn idle_room_card(ui: &mut egui::Ui, pal: &Palette, name: &str, here: u32) -> bool {
+    let mut join = false;
     card(
         ui,
         pal.card_alt,
@@ -213,12 +195,13 @@ fn idle_room_card(
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        state.join_room(url.to_owned());
+                        join = true;
                     }
                 });
             });
         },
     );
+    join
 }
 
 /// The dimmed full-window scrim behind a modal; clicking it closes the
@@ -822,20 +805,16 @@ fn palette_entries(state: &AppState) -> [(&'static str, Vec<PaletteEntry>); 3] {
         },
     ]);
     let rooms: Vec<PaletteEntry> = state
-        .presence_view
-        .live()
-        .map(|(code, room)| {
-            let name = state.store.contacts.name_of(code).unwrap_or(code);
-            PaletteEntry {
-                label: format!("Join {name}'s room"),
-                hint: match room.sharing_state {
-                    clarity_protocol::SharingState::Live => "live",
-                    clarity_protocol::SharingState::Paused => "paused",
-                    clarity_protocol::SharingState::Idle => "idle",
-                }
-                .to_owned(),
-                action: PaletteAction::Join(room.viewer_url.clone()),
+        .hosted_rooms()
+        .map(|(name, room)| PaletteEntry {
+            label: format!("Join {name}'s room"),
+            hint: match room.sharing_state {
+                clarity_protocol::SharingState::Live => "live",
+                clarity_protocol::SharingState::Paused => "paused",
+                clarity_protocol::SharingState::Idle => "idle",
             }
+            .to_owned(),
+            action: PaletteAction::Join(room.viewer_url.clone()),
         })
         .collect();
     let friends: Vec<PaletteEntry> = state

@@ -155,11 +155,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
     return {
       id: viewer.peerId,
       name: viewer.displayName || 'Unnamed viewer',
-      path: status?.metrics?.candidatePath ?? 'unknown',
-      rttMs: status?.metrics?.roundTripTimeMs ?? null,
-      audio: status?.metrics?.audio,
-      lossRatio: status?.metrics?.packetLossRatio ?? null,
-      codec: status?.metrics?.codec ?? null,
+      metrics: status?.metrics,
       note: status?.lastAdaptationReason ?? null,
     };
   });
@@ -173,16 +169,6 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
     } catch {
       dispatchCopy({ kind: 'blocked', request });
     }
-  };
-
-  const downloadDiagnostics = () => {
-    const blob = new Blob([session.diagnosticsJson()], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `clarity-diagnostics-${props.roomId}.json`;
-    anchor.click();
-    URL.revokeObjectURL(url);
   };
 
   const leaveRoom = () => {
@@ -347,7 +333,8 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
                 outgoingBitrate={aggregateBitrate}
                 history={bitrateHistory}
                 peers={peerRows}
-                onExport={downloadDiagnostics}
+                roomId={props.roomId}
+                report={() => session.diagnosticsJson()}
               />
             ) : (
               <PresenterSidebar

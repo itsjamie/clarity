@@ -12,7 +12,6 @@
 //! for everyone.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 
 use clarity_client::presenter::{
     PresenterCommand as SessionCommand, PresenterEnd, PresenterSession, PresenterSessionConfig,
@@ -170,9 +169,6 @@ pub struct PresenterLink {
     pub source_label: String,
     /// The self-preview sink the broadcast writes captured frames into.
     frames: FrameSink,
-    /// The reused preview texture; kept so frames update in place.
-    texture: Option<egui::TextureHandle>,
-    last_size: Option<(u32, u32)>,
 }
 
 impl PresenterLink {
@@ -202,42 +198,24 @@ impl PresenterLink {
         ctx: &egui::Context,
         config: PresenterConfig,
     ) -> Self {
-        let (forward, incoming) = channel();
-        let (commands, commands_rx) = unbounded_channel();
-        let frames: FrameSink = Arc::new(Mutex::new(None));
-        let profile = config.profile;
+        let (link, commands_rx) = Self::channels(runtime, ctx, config.profile);
         #[cfg(windows)]
-        let audio_scope = config.audio_scope;
-        let emit = {
-            let forward = forward.clone();
-            let repaint = ctx.clone();
-            move |event: Event| {
+        let link = Self {
+            audio_scope: config.audio_scope,
+            ..link
+        };
+        let forward = link.forward.clone();
+        let repaint = ctx.clone();
+        runtime.spawn(run(
+            config,
+            commands_rx,
+            link.frames.clone(),
+            move |event| {
                 let _ = forward.send(event);
                 repaint.request_repaint();
-            }
-        };
-        runtime.spawn(run(config, commands_rx, frames.clone(), emit));
-        Self {
-            incoming,
-            commands,
-            runtime: runtime.clone(),
-            forward,
-            repaint: ctx.clone(),
-            profile,
-            #[cfg(windows)]
-            audio_scope,
-            #[cfg(windows)]
-            notify_first_frame: true,
-            #[cfg(windows)]
-            feedback: None,
-            #[cfg(windows)]
-            source_label: String::new(),
-            #[cfg(windows)]
-            copy_on_live: false,
-            frames,
-            texture: None,
-            last_size: None,
-        }
+            },
+        ));
+        link
     }
 
     /// A link to no session, for demo screenshots: commands go nowhere and
@@ -247,29 +225,38 @@ impl PresenterLink {
         ctx: &egui::Context,
         profile: CaptureProfile,
     ) -> Self {
+        Self::channels(runtime, ctx, profile).0
+    }
+
+    fn channels(
+        runtime: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        profile: CaptureProfile,
+    ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<SessionCommand>) {
         let (forward, incoming) = channel();
-        let (commands, _) = unbounded_channel();
-        Self {
-            incoming,
-            commands,
-            runtime: runtime.clone(),
-            forward,
-            repaint: ctx.clone(),
-            profile,
-            #[cfg(windows)]
-            audio_scope: AudioScope::Off,
-            #[cfg(windows)]
-            notify_first_frame: true,
-            #[cfg(windows)]
-            feedback: None,
-            #[cfg(windows)]
-            source_label: String::new(),
-            #[cfg(windows)]
-            copy_on_live: false,
-            frames: Arc::new(Mutex::new(None)),
-            texture: None,
-            last_size: None,
-        }
+        let (commands, receiver) = unbounded_channel();
+        (
+            Self {
+                incoming,
+                commands,
+                runtime: runtime.clone(),
+                forward,
+                repaint: ctx.clone(),
+                profile,
+                #[cfg(windows)]
+                audio_scope: AudioScope::Off,
+                #[cfg(windows)]
+                notify_first_frame: true,
+                #[cfg(windows)]
+                feedback: None,
+                #[cfg(windows)]
+                source_label: String::new(),
+                #[cfg(windows)]
+                copy_on_live: false,
+                frames: FrameSink::default(),
+            },
+            receiver,
+        )
     }
 
     /// Sends a command to the running session. Silently dropped once the
@@ -471,27 +458,13 @@ impl PresenterLink {
             }
         }
 
-        let frame = self.frames.lock().expect("frame lock").take();
-        if let Some(frame) = frame {
-            let size = [frame.width as usize, frame.height as usize];
-            let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame.data);
-            let dims = (frame.width, frame.height);
-            match &mut self.texture {
-                Some(texture) if self.last_size == Some(dims) => {
-                    texture.set(image, egui::TextureOptions::LINEAR);
-                }
-                _ => {
-                    self.texture = Some(ctx.load_texture(
-                        "presenter-preview",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
-            }
-            self.last_size = Some(dims);
-            view.frame_size = Some(dims);
-            view.texture = self.texture.clone();
-        }
+        crate::ui::upload_frame(
+            ctx,
+            "presenter-preview",
+            &self.frames,
+            &mut view.texture,
+            &mut view.frame_size,
+        );
 
         // Preview frames arrive off the pipeline without touching egui, so keep
         // the render loop running while sharing; otherwise the self-preview only

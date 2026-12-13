@@ -38,11 +38,15 @@ interface CounterState {
   timestamp: number;
 }
 
+/** Idle permits manual samples. Start enables polling until stop invalidates
+ * outstanding reads and clears the bitrate baseline. Only the latest request
+ * may publish. Polling can restart and has no terminal state. */
 export class WebRtcStatsCollector {
   readonly #connection: RTCPeerConnection;
   readonly #direction: 'outbound' | 'inbound';
   readonly #onMetrics: (metrics: WebRtcMetrics) => void;
   #timer: number | null = null;
+  #request = 0;
   #previous: CounterState | null = null;
 
   public constructor(
@@ -64,12 +68,15 @@ export class WebRtcStatsCollector {
   public stop(): void {
     if (this.#timer !== null) window.clearInterval(this.#timer);
     this.#timer = null;
+    this.#request++;
     this.#previous = null;
   }
 
   public async sample(): Promise<WebRtcMetrics | null> {
     if (this.#connection.connectionState === 'closed') return null;
-    const stats = await this.#connection.getStats();
+    const request = ++this.#request;
+    const stats = await this.#connection.getStats().catch(() => null);
+    if (!stats || request !== this.#request) return null;
     const reports: BrowserRtcReport[] = [];
     stats.forEach((report: unknown) => {
       if (isReport(report)) reports.push(report);

@@ -6,7 +6,7 @@ import type {
   SharingState,
 } from '@/generated/protocol';
 import { PROTOCOL_VERSION, signalingUrl } from '@/config/environment';
-import { ChatLog } from '@/lib/chat/chat-log';
+import { ChatLog, sharingStateSystemLine } from '@/lib/chat/chat-log';
 import { DiagnosticsCollector, mediaSummary } from '@/lib/diagnostics/diagnostics-collector';
 import {
   SignalingClient,
@@ -763,15 +763,4 @@ function viewerActionMessage(action: ViewerAction, requestId: string): ClientMes
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'The operation could not be completed.';
-}
-
-function sharingStateSystemLine(sharingState: SharingState): string {
-  switch (sharingState) {
-    case 'live':
-      return 'Sharing started';
-    case 'paused':
-      return 'Sharing paused';
-    case 'idle':
-      return 'Sharing stopped';
-  }
 }

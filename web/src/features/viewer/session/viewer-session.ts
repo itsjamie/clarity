@@ -2,11 +2,10 @@ import type {
   ClientMessage,
   RoomSnapshot,
   ServerMessage,
-  SharingState,
 } from '@/generated/protocol';
 import { PROTOCOL_VERSION, signalingUrl } from '@/config/environment';
 import type { ExternalStateStore } from '@/hooks/use-session-state';
-import { ChatLog } from '@/lib/chat/chat-log';
+import { ChatLog, sharingStateSystemLine } from '@/lib/chat/chat-log';
 import { DiagnosticsCollector, mediaSummary } from '@/lib/diagnostics/diagnostics-collector';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { identityStore } from '@/lib/presence/presence-service';
@@ -497,15 +496,4 @@ function identityReady(): boolean {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function sharingStateSystemLine(sharingState: SharingState): string {
-  switch (sharingState) {
-    case 'live':
-      return 'Sharing started';
-    case 'paused':
-      return 'Sharing paused';
-    case 'idle':
-      return 'Sharing stopped';
-  }
 }

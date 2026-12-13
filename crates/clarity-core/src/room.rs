@@ -1261,6 +1261,13 @@ impl RoomState {
     }
 
     fn send_snapshot_to_presenter(&mut self, now: OffsetDateTime) {
+        if !self
+            .presenter
+            .as_ref()
+            .is_some_and(|peer| peer.link.is_attached())
+        {
+            return;
+        }
         let snapshot = self.snapshot(now);
         self.send_presenter(
             ServerMessage::RoomSnapshot {

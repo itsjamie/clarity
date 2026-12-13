@@ -175,6 +175,7 @@ export class PresenterConnectionManager {
       entry.chat = null;
     }
     entry.connection.onicecandidate = null;
+    entry.connection.oniceconnectionstatechange = null;
     entry.connection.onconnectionstatechange = null;
     entry.connection.close();
     entry.queuedCandidates.length = 0;
@@ -460,7 +461,7 @@ export class PresenterConnectionManager {
     };
     this.#entries.set(peerId, entry);
     connection.onicecandidate = ({ candidate }) => {
-      if (!candidate) return;
+      if (!candidate || !this.#entryIsActive(entry)) return;
       const value = candidate.toJSON();
       this.#options.sendSignal({
         type: 'signal:ice-candidate',
@@ -488,8 +489,7 @@ export class PresenterConnectionManager {
       if (!this.#entryIsActive(entry)) return;
     } catch (error) {
       if (this.#entries.get(peerId) === entry) {
-        entry.connection.close();
-        this.#entries.delete(peerId);
+        this.#discardEntry(entry);
         throw error;
       }
       // Removal while an awaited browser operation was in flight is an
@@ -560,7 +560,7 @@ export class PresenterConnectionManager {
         if (!this.#entryIsActive(entry) || entry.audioRate !== previous) return;
         if (!applied && previous.kind === 'reduced') {
           entry.metrics = metrics;
-          this.#emit(entry, metrics);
+          this.#emit(entry);
           return;
         }
         if (applied) entry.audioRate = next;
@@ -578,6 +578,7 @@ export class PresenterConnectionManager {
         decision.profile,
         entry.mode,
       );
+      if (!this.#entryIsActive(entry) || entry.profile !== decision.profile) return;
       this.#options.diagnostics.record('quality.changed', {
         peerId,
         profile: decision.profile.id,
@@ -585,14 +586,14 @@ export class PresenterConnectionManager {
         unsupportedParameters: result.unsupported,
       });
     }
-    this.#emit(entry, metrics);
+    this.#emit(entry);
   }
 
   async #applyStrategy(entry: PeerEntry, strategy: QualityStrategy): Promise<void> {
     if (strategy === 'fixed' && entry.audioSender) {
       entry.audioRate = { kind: 'full' };
       await applyAudioPriority(entry.audioSender, audioLimit(entry.audioRate));
-      if (!this.#entryIsActive(entry)) return;
+      if (!this.#entryIsActive(entry) || this.#qualityStrategy !== strategy) return;
     }
     entry.adaptation.setStrategy(strategy);
     entry.profile = strategy === 'fixed'
@@ -606,6 +607,7 @@ export class PresenterConnectionManager {
       entry.profile,
       entry.mode,
     );
+    if (!this.#entryIsActive(entry) || this.#qualityStrategy !== strategy) return;
     this.#options.diagnostics.record('quality.strategy-changed', {
       peerId: entry.peerId,
       profile: entry.profile.id,
@@ -651,7 +653,7 @@ export class PresenterConnectionManager {
       await this.#recover(entry, { type: 'OFFER_UNSENT' });
       return;
     }
-    if (this.#entryIsActive(entry)) this.#emit(entry);
+    this.#emit(entry);
   }
 
   /**
@@ -717,8 +719,8 @@ export class PresenterConnectionManager {
     this.#options.onChat(fromPeerId, stamped);
   }
 
-  #emit(entry: PeerEntry, metrics?: WebRtcMetrics): void {
-    if (metrics) entry.metrics = metrics;
+  #emit(entry: PeerEntry): void {
+    if (!this.#entryIsActive(entry)) return;
     this.#options.onStatus(this.#status(entry));
   }
 

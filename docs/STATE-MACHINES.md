@@ -215,6 +215,18 @@ The same concept appears in several layers. A change to one machine usually mean
 
 Explicit already, and unchanged: `IceRestartScheduler`, `IceRefreshScheduler`, `QualityAdaptationController`, `ChatEntry`.
 
+**Browser invite copying: `InviteCopy`** (features/presenter/session/invite-copy-machine.ts)
+
+- Idle starts copying. Success shows a timed confirmation, and a blocked clipboard offers manual copying until dismissed. Both controls share one request. Retries replace the request, so an old result or timer cannot change the new one.
+
+**Browser WebRTC stats collection** (`lib/webrtc/stats-collector.ts`)
+
+- Idle allows manual samples. Start enables periodic sampling. Stop clears the bitrate baseline and invalidates pending reads. Only the latest request can publish metrics. Polling can restart.
+
+## Audio adaptation across clients
+
+Native `AudioRate` in `broadcast.rs` and browser `AudioRate` in `audio-rate-machine.ts` start full (128 kbps). An estimate below 712 kbps starts timing only at the video floor (600 kbps native, low profile in browsers). Six continuous seconds permit 64 kbps. Leaving the floor or losing evidence of congestion cancels timing. Reduced audio holds through small fluctuations and restores at 728 kbps before raising video. The native stats tick rechecks a stationary estimate. Fixed quality keeps full audio. Each peer owns its controller and retiring the peer discards it. There is no terminal state.
+
 ## Known gaps
 
 These were found and deliberately left alone, because changing them needs a protocol or product decision:
@@ -223,11 +235,3 @@ These were found and deliberately left alone, because changing them needs a prot
 - **Contacts have no "removed by them" state.** The store records only `pending` and `added_at` (`crates/clarity-identity`). A lapsed friend request therefore comes back as a fresh request after a server restart.
 - **The web presenter handles signaling messages unserialized.** Restarts are folded together, but a plain renegotiation can still overlap one.
 - **`gcc/`, the congestion-control port, keeps its internal flags.** They are part of the ported algorithm.
-
-### Per-viewer audio rate
-
-Native `AudioRate` in `broadcast.rs` and browser `AudioRate` in `audio-rate-machine.ts` start full (128 kbps). An estimate below 712 kbps starts timing only at the video floor (600 kbps native, low profile in browsers). Six continuous seconds permit 64 kbps. Leaving the floor or losing evidence of congestion cancels timing. Reduced audio holds through small fluctuations and restores at 728 kbps before raising video. The native stats tick rechecks a stationary estimate. Fixed quality keeps full audio. Each peer owns its controller and retiring the peer discards it. There is no terminal state.
-
-**Browser invite copying: `InviteCopy`** (features/presenter/session/invite-copy-machine.ts)
-
-- Idle starts copying. Success shows a timed confirmation, and a blocked clipboard offers manual copying until dismissed. Both controls share one request. Retries replace the request, so an old result or timer cannot change the new one.
