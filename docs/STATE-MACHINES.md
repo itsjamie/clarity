@@ -97,6 +97,19 @@ The same concept appears in several layers. A change to one machine usually mean
   - Anything else leaves the old session first.
 - While a session runs, the sidebar row and the title-bar pill lead back to it from every screen.
 
+**Windows Quick Share shortcut** (`quick_share.rs`)
+- Enabling registers the shortcut and moves `Off` to `Listening` or `Unavailable`. Disabling releases it. A newly created Quick Share room copies its invite on the first live sharing event. Capture failure or dropping the presenter cancels the pending copy.
+
+**Background sharing and Settings** (quick_share.rs, tray.rs, screens.rs)
+- Changing a binding releases the old listener and its queued presses. Each press carries the foreground window at that instant. Missing targets return to Settings before a room opens.
+- Tray commands carry the room ID and sharing state shown when the menu opened. The current hosted room handles matching commands through its existing transitions.
+- CodecScan starts idle. Expanding Advanced video starts a worker, whose private channel settles into Ready or Failed. Refresh replaces the scan.
+
+**Stage interactions** (host.rs, room.rs, watch.rs)
+- StageFit selects Fit, Fill or Native with a normalized focal point. Click selects Native, another click or F returns to Fit. Shift-click sends a point without changing zoom.
+- Pointer accepts points while enabled, replaces a visible marker after a short cooldown, and hides it after two seconds. Disabling drops the marker. Receipt accepts the first decoded-frame report once per hosted room.
+- The optional StageSignal envelope travels on the peer data channel. Viewers can submit coordinates or acknowledge a frame. Only a presenter stamps and broadcasts a marker.
+
 **Hosted room: `HostPhase`, `Share`** (`host.rs`)
 - `HostPhase`: `Creating → Open(OpenRoom { share, closing, reconnecting, requests }) | Ended { end, opened }`. `Ended` is terminal.
 - `Share`: `Idle | Picking { prior, ticket } | Starting { prior } | Live | Paused`.
@@ -168,6 +181,10 @@ The same concept appears in several layers. A change to one machine usually mean
 - `ended` ignores every event and tears down media and signaling.
 - An offer whose SDP session id changed (the presenter rebuilt the peer) replaces the viewer's `RTCPeerConnection` (`viewer-peer-connection.ts`).
 
+**Viewer pointers and frame receipts** (pointer-machine.ts, viewer-session.ts)
+- Disabled ignores points. Enabled accepts a point from a live stream. Only the current visible marker can expire. Source changes and disabling clear it.
+- The viewer reports its first rendered frame for the current stream. A presenter moves from waiting to received to dismissed once per session.
+
 **Viewer name editor: `NameEditor`** (`features/viewer/session/name-editor-machine.ts`)
 - States: `closed | editing { draft, error? } | saving { draft, requestId }`. A save settles only on its own reply, or from the next authentication's snapshot.
 
@@ -197,6 +214,18 @@ The same concept appears in several layers. A change to one machine usually mean
 - A failed key rotation keeps the working identity.
 
 Explicit already, and unchanged: `IceRestartScheduler`, `IceRefreshScheduler`, `QualityAdaptationController`, `ChatEntry`.
+
+**Browser invite copying: `InviteCopy`** (features/presenter/session/invite-copy-machine.ts)
+
+- Idle starts copying. Success shows a timed confirmation, and a blocked clipboard offers manual copying until dismissed. Both controls share one request. Retries replace the request, so an old result or timer cannot change the new one.
+
+**Browser WebRTC stats collection** (`lib/webrtc/stats-collector.ts`)
+
+- Idle allows manual samples. Start enables periodic sampling. Stop clears the bitrate baseline and invalidates pending reads. Only the latest request can publish metrics. Polling can restart.
+
+## Audio adaptation across clients
+
+Native `AudioRate` in `broadcast.rs` and browser `AudioRate` in `audio-rate-machine.ts` start full (128 kbps). An estimate below 712 kbps starts timing only at the video floor (600 kbps native, low profile in browsers). Six continuous seconds permit 64 kbps. Leaving the floor or losing evidence of congestion cancels timing. Reduced audio holds through small fluctuations and restores at 728 kbps before raising video. The native stats tick rechecks a stationary estimate. Fixed quality keeps full audio. Each peer owns its controller and retiring the peer discards it. There is no terminal state.
 
 ## Known gaps
 

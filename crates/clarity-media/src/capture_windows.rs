@@ -110,6 +110,25 @@ impl CaptureStream {
 }
 
 impl CaptureTarget {
+    /// Monitor interface path survives display reordering. Never persist a handle or display index.
+    pub fn display_id(self) -> Option<String> {
+        use windows_sys::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+        let Self::Display(handle) = self else {
+            return None;
+        };
+        let info = monitor_info(from_bits(handle))?;
+        // SAFETY: info contains a terminated device name and device is a sized output buffer.
+        unsafe {
+            let mut device: DISPLAY_DEVICEW = std::mem::zeroed();
+            device.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(info.szDevice.as_ptr(), 0, &mut device, 1) == 0 {
+                return None;
+            }
+            let len = device.DeviceID.iter().position(|&c| c == 0)?;
+            (len > 0).then(|| String::from_utf16_lossy(&device.DeviceID[..len]))
+        }
+    }
+
     pub(crate) fn is_live(self) -> bool {
         match self {
             Self::Display(handle) => monitor_info(from_bits(handle)).is_some(),

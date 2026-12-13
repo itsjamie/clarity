@@ -6,8 +6,8 @@ import type {
   SharingState,
 } from '@/generated/protocol';
 import { PROTOCOL_VERSION, signalingUrl } from '@/config/environment';
-import { ChatLog } from '@/lib/chat/chat-log';
-import { DiagnosticsCollector } from '@/lib/diagnostics/diagnostics-collector';
+import { ChatLog, sharingStateSystemLine } from '@/lib/chat/chat-log';
+import { DiagnosticsCollector, mediaSummary } from '@/lib/diagnostics/diagnostics-collector';
 import {
   SignalingClient,
   type SignalingState,
@@ -15,7 +15,7 @@ import {
 import { loadAppSettings } from '@/lib/settings/app-settings';
 import { clearPresenterCredentials } from '@/lib/storage/session-storage';
 import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
-import type { CodecMode } from '@/lib/webrtc/codec-capability-service';
+import { CodecCapabilityService, type CodecMode } from '@/lib/webrtc/codec-capability-service';
 import type { CaptureMode, QualityStrategy } from '@/lib/webrtc/profiles';
 import type { ExternalStateStore } from '@/hooks/use-session-state';
 import { ScreenCaptureManager } from '../media/screen-capture-manager';
@@ -52,7 +52,11 @@ import {
 } from './notice-machine';
 import { withPendingViewer, withResumedViewer } from './presenter-snapshot';
 
+import { transitionPointer, type PointerState } from './pointer-machine';
+
 export interface PresenterSessionState {
+  pointer: PointerState;
+  receipt: {kind: 'waiting'} | {kind: 'received'; name: string} | {kind: 'dismissed'};
   signaling: SignalingState;
   /** The room connection as the controls see it; see `connection-machine`. */
   connection: PresenterConnection;
@@ -105,6 +109,8 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     const defaults = loadAppSettings();
     this.#roomId = roomId;
     this.#state = {
+      pointer: { kind: 'enabled' },
+      receipt: { kind: 'waiting' },
       signaling: 'idle',
       connection: { kind: 'connecting' },
       snapshot: null,
@@ -112,8 +118,9 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
       captureMode: initialPreferences.captureMode ?? defaults.captureMode,
       captureResolution:
         initialPreferences.captureResolution ?? defaults.captureResolution,
-      qualityStrategy: 'adaptive',
-      codecMode: 'auto',
+      qualityStrategy: defaults.qualityStrategy,
+      codecMode: new CodecCapabilityService().supportedModes().includes(defaults.codecMode)
+        ? defaults.codecMode : 'auto',
       audioRequested: initialPreferences.audioRequested ?? defaults.captureAudio,
       viewerUrl,
       peerStatuses: {},
@@ -146,6 +153,27 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         this.#patch({
           peerStatuses: { ...this.#state.peerStatuses, [status.peerId]: status },
         });
+      },
+      onStage: (name, signal) => {
+        if (this.#state.capture.kind !== 'live') return;
+        if (signal.kind === 'firstFrame' && this.#state.receipt.kind === 'waiting') {
+          const receipt = { kind: 'received', name } as const;
+          this.#patch({ receipt });
+          setTimeout(() => {
+            if (this.#state.receipt === receipt) this.#patch({ receipt: {kind: 'dismissed'} });
+          }, 4000);
+        }
+        if (signal.kind !== 'point') return;
+        const marker = { kind: 'marker', name, x: signal.x, y: signal.y } as const;
+        const pointer = transitionPointer(this.#state.pointer, { kind: 'point', marker, now: performance.now() });
+        if (pointer.kind !== 'visible' || pointer.marker !== marker) return;
+        this.#patch({ pointer });
+        this.#connections.sendMarker(marker);
+        setTimeout(() => {
+          if (this.#state.pointer === pointer) {
+            this.#patch({ pointer: transitionPointer(pointer, { kind: 'expire', marker }) });
+          }
+        }, 2000);
       },
       onChat: (_peerId, message) => this.chat.addMessage(message.sender, message.text),
       diagnostics: this.#diagnostics,
@@ -341,6 +369,10 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     }
   }
 
+  public togglePointers(): void {
+    this.#patch({ pointer: transitionPointer(this.#state.pointer, { kind: 'toggle' }) });
+  }
+
   public sendChat(text: string): void {
     const trimmed = text.trim();
     if (!trimmed || this.#state.capture.kind === 'ended') return;
@@ -447,6 +479,11 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         capture: capture.kind,
         sharing: this.#state.sharing,
         captureSettings: capture.kind === 'live' ? capture.settings : null,
+        peers: Object.values(this.#state.peerStatuses).map((peer) => ({
+          connection: peer.connectionState,
+          profile: peer.profile.id,
+          media: mediaSummary(peer.metrics),
+        })),
         roomExpiresAt: this.#state.snapshot?.expiresAt,
         peerCount: Object.keys(this.#state.peerStatuses).length,
       }),
@@ -660,7 +697,11 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     const next = transition({ capture, sharing }, event);
     const accepted = next.state.capture !== capture;
     if (accepted || next.state.sharing !== sharing) {
-      this.#patch({ capture: next.state.capture, sharing: next.state.sharing });
+      const capture = next.state.capture;
+      const pointer = capture.kind === 'live' && this.#state.capture.kind === 'live' &&
+        capture.stream === this.#state.capture.stream ? this.#state.pointer :
+        transitionPointer(this.#state.pointer, { kind: 'clear' });
+      this.#patch({ capture, pointer, sharing: next.state.sharing });
     }
     if (next.send) this.#sendSharingState(next.send);
     return accepted;
@@ -722,15 +763,4 @@ function viewerActionMessage(action: ViewerAction, requestId: string): ClientMes
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'The operation could not be completed.';
-}
-
-function sharingStateSystemLine(sharingState: SharingState): string {
-  switch (sharingState) {
-    case 'live':
-      return 'Sharing started';
-    case 'paused':
-      return 'Sharing paused';
-    case 'idle':
-      return 'Sharing stopped';
-  }
 }

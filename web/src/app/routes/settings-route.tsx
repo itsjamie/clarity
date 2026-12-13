@@ -9,20 +9,17 @@ import {
   saveAppSettings,
   type AppSettings,
 } from '@/lib/settings/app-settings';
-import {
-  defaultServerUrl,
-  loadServerUrl,
-  saveServerUrl,
-} from '@/lib/settings/server-url';
-import type { CaptureMode } from '@/lib/webrtc/profiles';
+import { defaultServerUrl } from '@/lib/settings/server-url';
+import { CodecCapabilityService, type CodecMode } from '@/lib/webrtc/codec-capability-service';
+import type { CaptureMode, QualityStrategy } from '@/lib/webrtc/profiles';
 import type { CaptureResolution } from '@/lib/media/capture-resolution';
 
 export function SettingsRoute() {
   const identity = useSessionState(identityStore);
   const presence = useSessionState(presenceStore);
-  const [serverUrl, setServerUrl] = useState(loadServerUrl);
   const [settings, setSettings] = useState<AppSettings>(loadAppSettings);
   const update = (patch: Partial<AppSettings>) => setSettings(saveAppSettings(patch));
+  const codecs = new CodecCapabilityService().supportedModes();
   const connection = connectionSummary(presence.status, identity.status);
 
   return (
@@ -82,6 +79,25 @@ export function SettingsRoute() {
                 <option value="4k">3840 × 2160</option>
               </select>
             </label>
+            <label className="shell-field">
+              <span>Preferred codec</span>
+              <select
+                value={codecs.includes(settings.codecMode) ? settings.codecMode : 'auto'}
+                onChange={(event) => update({ codecMode: event.target.value as CodecMode })}
+              >
+                {codecs.map((mode) => <option key={mode} value={mode}>{mode === 'auto' ? 'Auto codec' : mode}</option>)}
+              </select>
+            </label>
+            <label className="shell-field">
+              <span>Quality control</span>
+              <select
+                value={settings.qualityStrategy}
+                onChange={(event) => update({ qualityStrategy: event.target.value as QualityStrategy })}
+              >
+                <option value="adaptive">Adaptive quality</option>
+                <option value="fixed">Locked to high</option>
+              </select>
+            </label>
           </div>
           <label className="settings-check">
             <input
@@ -97,8 +113,7 @@ export function SettingsRoute() {
             </span>
           </label>
           <p className="shell-panel__note">
-            New rooms start from these defaults; each room can still change them
-            while sharing.
+            New rooms use these defaults. Each viewer negotiates a supported codec when they connect.
           </p>
         </section>
 
@@ -109,11 +124,8 @@ export function SettingsRoute() {
             <input
               type="text"
               className="shell-field__mono"
-              value={serverUrl}
-              onChange={(event) => {
-                setServerUrl(event.target.value);
-                saveServerUrl(event.target.value);
-              }}
+              value={defaultServerUrl()}
+              readOnly
             />
           </label>
           <div className={`settings-connection settings-connection--${connection.tone}`} role="status">
@@ -135,8 +147,7 @@ export function SettingsRoute() {
             </span>
           </label>
           <p className="shell-panel__note">
-            The web app always talks to the server that serves it
-            ({defaultServerUrl()}). To use another deployment, open Clarity there.
+            To use another server, open Clarity at that server’s address.
           </p>
         </section>
       </div>

@@ -387,6 +387,46 @@ fn viewer_diagnostics(ui: &mut egui::Ui, pal: &Palette, state: &AppState) {
                     if loss_hot { pal.amber } else { pal.text },
                 );
             });
+            let audio = view.audio;
+            if audio != Default::default() {
+                let missing = || "—".to_owned();
+                ui.add_space(10.);
+                ui.columns(2, |cols| {
+                    stat_pair(
+                        &mut cols[0],
+                        pal,
+                        "audio lost",
+                        &audio
+                            .packets_lost
+                            .map_or_else(missing, |v| format!("{v} packets")),
+                    );
+                    stat_pair(
+                        &mut cols[1],
+                        pal,
+                        "audio jitter",
+                        &audio
+                            .jitter_ms
+                            .map_or_else(missing, |v| format!("{v:.1} ms")),
+                    );
+                });
+                ui.add_space(10.);
+                ui.columns(2, |cols| {
+                    stat_pair(
+                        &mut cols[0],
+                        pal,
+                        "concealed",
+                        &audio
+                            .concealed_samples
+                            .map_or_else(missing, |v| format!("{v} samples")),
+                    );
+                    stat_pair(
+                        &mut cols[1],
+                        pal,
+                        "gaps >200 ms",
+                        &audio.gaps.map_or_else(missing, |v| v.to_string()),
+                    );
+                });
+            }
         });
 }
 
@@ -535,6 +575,7 @@ fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
                 "connected": viewer.connected,
                 "bitrateKbps": viewer.bitrate_kbps,
                 "targetKbps": viewer.target_kbps,
+                "audioTargetKbps": viewer.audio_target_kbps,
                 "roundTripMs": viewer.round_trip_ms,
                 "packetsLost": viewer.packets_lost,
                 "packetsSent": viewer.packets_sent,
@@ -556,6 +597,11 @@ fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
                 "bitrateKbps": view.bitrate_kbps,
                 "roundTripMs": view.round_trip_ms,
                 "packetsLost": view.packets_lost,
+                "audioPacketsLost": view.audio.packets_lost,
+                "audioJitterMs": view.audio.jitter_ms,
+                "audioConcealedSamples": view.audio.concealed_samples,
+                "audioDecodeGaps": view.audio.gaps,
+                "audioDecodedBuffers": view.audio.decoded_buffers,
                 "packetsReceived": view.packets_received,
             },
             "incomingKbpsHistory": history(&view.bitrate_history),
@@ -780,7 +826,43 @@ fn viewer_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         _ => None,
     };
     if let Some((texture, w, h)) = video {
+        let bounds = video_bounds(stage, w, h, state.stage_fit);
+        let mut hit = stage.intersect(bounds);
+        hit.max.y = hit.max.y.min(stage.bottom() - 72.);
+        let click = ui
+            .interact(hit, ui.id().with("inspect"), egui::Sense::click())
+            .on_hover_text("Click for 1:1 · F to fit · Shift-click to point");
+        if !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::F))
+        {
+            state.stage_fit = StageFit::Fit;
+        }
+        if click.clicked()
+            && let Some(pos) = click.interact_pointer_pos()
+        {
+            let x = ((pos.x - bounds.left()) / bounds.width() * 65535.) as u16;
+            let y = ((pos.y - bounds.top()) / bounds.height() * 65535.) as u16;
+            if ui.input(|i| i.modifiers.shift) {
+                if let Session::Watching { link, .. } = &state.session {
+                    link.command(clarity_client::viewer::ViewerCommand::Point(x, y));
+                }
+            } else {
+                state.stage_fit = if matches!(state.stage_fit, StageFit::Native(..)) {
+                    StageFit::Fit
+                } else {
+                    StageFit::Native(x, y)
+                };
+            }
+        }
         paint_video(&painter, stage, &texture, w, h, state.stage_fit);
+        if let Some(view) = state.session.watching() {
+            paint_pointer(
+                &painter,
+                stage,
+                video_bounds(stage, w, h, state.stage_fit),
+                &view.pointer,
+            );
+        }
         viewer_stats_pill(&painter, pal, state, stage);
     } else {
         paint_hatch(&painter, stage, pal.stage, pal.window, 14.0);
@@ -934,29 +1016,68 @@ fn paint_video(
     h: u32,
     mode: StageFit,
 ) {
-    let aspect = w as f32 / h as f32;
     let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.with_clip_rect(video).image(
+        texture.id(),
+        video_bounds(video, w, h, mode),
+        full,
+        Color32::WHITE,
+    );
+}
+
+fn video_bounds(stage: Rect, w: u32, h: u32, mode: StageFit) -> Rect {
+    let size = vec2(w as f32, h as f32);
     match mode {
-        StageFit::Fit => {
-            painter.image(texture.id(), fit(video, aspect), full, Color32::WHITE);
-        }
-        StageFit::Fill => {
-            let bounds_aspect = video.width() / video.height().max(1.0);
-            let uv = if aspect > bounds_aspect {
-                let m = (1.0 - bounds_aspect / aspect) / 2.0;
-                Rect::from_min_max(pos2(m, 0.0), pos2(1.0 - m, 1.0))
-            } else {
-                let m = (1.0 - aspect / bounds_aspect) / 2.0;
-                Rect::from_min_max(pos2(0.0, m), pos2(1.0, 1.0 - m))
+        StageFit::Fit => fit(stage, size.x / size.y),
+        StageFit::Fill => Rect::from_center_size(
+            stage.center(),
+            size * (stage.width() / size.x).max(stage.height() / size.y),
+        ),
+        StageFit::Native(x, y) => {
+            let offset = |extent: f32, available: f32, point: u16| {
+                if extent <= available {
+                    (available - extent) / 2.
+                } else {
+                    (available / 2. - extent * f32::from(point) / 65535.)
+                        .clamp(available - extent, 0.)
+                }
             };
-            painter.image(texture.id(), video, uv, Color32::WHITE);
+            Rect::from_min_size(
+                stage.min
+                    + vec2(
+                        offset(size.x, stage.width(), x),
+                        offset(size.y, stage.height(), y),
+                    ),
+                size,
+            )
         }
-        StageFit::Native => {
-            let dest = Rect::from_center_size(video.center(), vec2(w as f32, h as f32));
-            let mut clipped = painter.clone();
-            clipped.set_clip_rect(video);
-            clipped.image(texture.id(), dest, full, Color32::WHITE);
-        }
+    }
+}
+
+fn paint_pointer(
+    painter: &egui::Painter,
+    stage: Rect,
+    bounds: Rect,
+    pointer: &crate::host::Pointer,
+) {
+    let painter = painter.with_clip_rect(stage);
+    if let crate::host::Pointer::Visible { at, name, x, y } = pointer
+        && at.elapsed().as_secs_f32() < 2.0
+    {
+        let pos = bounds.min
+            + vec2(
+                bounds.width() * f32::from(*x) / 65535.,
+                bounds.height() * f32::from(*y) / 65535.,
+            );
+        painter.circle_filled(pos, 8., Color32::from_rgb(255, 77, 96));
+        painter.circle_stroke(pos, 8., Stroke::new(2., Color32::WHITE));
+        painter.text(
+            pos + vec2(12., 0.),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::FontId::proportional(15.),
+            Color32::WHITE,
+        );
     }
 }
 
@@ -1049,9 +1170,16 @@ fn viewer_controls(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, video
         for (label, mode) in [
             ("Fit", StageFit::Fit),
             ("Fill", StageFit::Fill),
-            ("1:1", StageFit::Native),
+            ("1:1", StageFit::Native(32768, 32768)),
         ] {
-            if seg_button(ui, pal, label, state.stage_fit == mode).clicked() {
+            if seg_button(
+                ui,
+                pal,
+                label,
+                std::mem::discriminant(&state.stage_fit) == std::mem::discriminant(&mode),
+            )
+            .clicked()
+            {
                 state.stage_fit = mode;
             }
         }
@@ -1392,6 +1520,12 @@ fn presenter_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             (Some(texture), Some((w, h))) if w > 0 && h > 0 => {
                 painter.rect_filled(video, CornerRadius::same(10), pal.stage.gamma_multiply(0.6));
                 paint_video(&painter, video, texture, w, h, state.stage_fit);
+                paint_pointer(
+                    &painter,
+                    video,
+                    video_bounds(video, w, h, state.stage_fit),
+                    &view.pointer,
+                );
                 true
             }
             _ => false,
@@ -1587,6 +1721,16 @@ fn presenter_controls(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, vi
                 if change {
                     state.change_source();
                 }
+                if let Session::Hosting { view, .. } = &mut state.session {
+                    let label = if matches!(view.pointer, crate::host::Pointer::Off) {
+                        "Pointers off"
+                    } else {
+                        "Pointers on"
+                    };
+                    if bar_button(ui, pal, label).clicked() {
+                        view.pointer.toggle();
+                    }
+                }
                 if bar_button(ui, pal, "Pause").clicked() {
                     state.pause_share();
                 }
@@ -1755,6 +1899,9 @@ fn viewer_row(
                 );
                 stat_pair(&mut cols[2], pal, "codec", &codec);
             });
+            if let Some(rate)=viewer.audio_target_kbps {
+                ui.label(format!("Audio target {rate} kbps"));
+            }
             // The adaptive-quality note: the controller has pulled this viewer
             // below the encoder ceiling to ride out congestion.
             if ceiling_kbps > 0 && viewer.target_kbps > 0 && viewer.target_kbps < ceiling_kbps {
@@ -2109,4 +2256,19 @@ mod tests {
         // A negative cumulative counter (RTCP quirk) clamps to zero.
         assert_eq!(loss_percent(Some(-5), Some(1000)).0, "0.0%");
     }
+}
+
+#[test]
+fn native_inspection_centers_the_selected_pixel_and_clamps_edges() {
+    let stage = Rect::from_min_size(pos2(0., 0.), vec2(800., 600.));
+    let bounds = video_bounds(stage, 1600, 1200, StageFit::Native(32768, 32768));
+    assert!((bounds.center() - stage.center()).length() < 0.1);
+    assert_eq!(
+        video_bounds(stage, 1600, 1200, StageFit::Native(0, 0)).min,
+        stage.min
+    );
+    assert_eq!(
+        video_bounds(stage, 1600, 1200, StageFit::Native(65535, 65535)).max,
+        stage.max
+    );
 }

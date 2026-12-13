@@ -599,6 +599,16 @@ pub enum ServerMessage {
     },
 }
 
+/// Optional peer-to-peer controls on the chat channel. Coordinates are fractions
+/// of the source frame scaled to 0..=65535. Only presenters stamp a name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StageSignal {
+    FirstFrame,
+    Point { x: u16, y: u16 },
+    Marker { x: u16, y: u16, name: String },
+}
+
 /// The JSON payload of the peer-to-peer `chat` data channel. Chat travels
 /// directly between peers over WebRTC with the presenter relaying between
 /// viewers; the server never sees it.

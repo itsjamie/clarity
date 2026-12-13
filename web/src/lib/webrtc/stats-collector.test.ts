@@ -1,4 +1,4 @@
-import { calculateBitrate } from './stats-collector';
+import { calculateBitrate, WebRtcStatsCollector } from './stats-collector';
 
 describe('WebRTC counter deltas', () => {
   it('calculates bitrate from byte and timestamp deltas', () => {
@@ -9,5 +9,35 @@ describe('WebRTC counter deltas', () => {
     expect(calculateBitrate(null, 3_000, 3_000)).toBeUndefined();
     expect(calculateBitrate({ bytes: 3_000, timestamp: 1_000 }, 1_000, 3_000)).toBeUndefined();
     expect(calculateBitrate({ bytes: 1_000, timestamp: 3_000 }, 2_000, 3_000)).toBeUndefined();
+  });
+});
+
+describe('WebRTC stats polling', () => {
+  const reports = (timestamp: number) => [
+    { id: 'v', type: 'inbound-rtp', kind: 'video', bytesReceived: timestamp * 100, timestamp },
+  ];
+
+  it('discards a pending read on stop, including its bitrate baseline', async () => {
+    const getStats = vi.fn().mockResolvedValueOnce(reports(1)).mockResolvedValue(reports(2));
+    const connection = { getStats } as unknown as RTCPeerConnection;
+    const publish = vi.fn();
+    const collector = new WebRtcStatsCollector(connection, 'inbound', publish);
+    const pending = collector.sample();
+    collector.stop();
+    expect(await pending).toBeNull();
+    expect(publish).not.toHaveBeenCalled();
+    expect((await collector.sample())?.bitrate).toBeUndefined();
+  });
+
+  it('ignores superseded samples and recovers after a failed read', async () => {
+    const getStats = vi.fn().mockRejectedValueOnce(new Error('closed')).mockResolvedValue(reports(1));
+    const publish = vi.fn();
+    const collector = new WebRtcStatsCollector({ getStats } as unknown as RTCPeerConnection, 'inbound', publish);
+    expect(await collector.sample()).toBeNull();
+    const older = collector.sample();
+    const newer = collector.sample();
+    expect(await older).toBeNull();
+    expect(await newer).not.toBeNull();
+    expect(publish).toHaveBeenCalledTimes(1);
   });
 });

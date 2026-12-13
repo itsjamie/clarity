@@ -909,6 +909,7 @@ dependencies = [
 name = "clarity-desktop"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "clarity-client",
  "clarity-core",
  "clarity-identity",
@@ -922,6 +923,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

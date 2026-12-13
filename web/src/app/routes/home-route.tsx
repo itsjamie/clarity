@@ -1,5 +1,6 @@
-import { useOutletContext } from 'react-router-dom';
+import { Link, useOutletContext } from 'react-router-dom';
 
+import logo from '@/assets/clarity-logo.svg';
 import { useSessionState } from '@/hooks/use-session-state';
 import {
   contactsStore,
@@ -21,17 +22,26 @@ export function HomeRoute() {
 
   return (
     <div className="shell-page shell-home">
+      <header className="shell-home__heading">
+        <h1>Live rooms</h1>
+        <span className="presence-label" data-status={presence.status}>
+          {presence.status === 'ready' ? 'Connected' :
+           presence.status === 'reconnecting' ? 'Reconnecting' :
+           presence.status === 'failed' || presence.status === 'closed' ? 'Offline' : 'Connecting'}
+        </span>
+      </header>
       {rooms.length === 0 ? (
         <div className="shell-empty">
-          <h1>Nothing live yet</h1>
-          <p>
-            When a friend opens a room it shows up here. Start your own, or add
-            friends by trading codes so you can see each other's rooms.
-          </p>
+          <div className="shell-empty__beacon" aria-hidden="true"><img src={logo} alt="" /></div>
+          <h2>{presence.status === 'ready' ? 'Nothing live yet' : 'Friend rooms unavailable'}</h2>
+          <p>{presence.status === 'ready'
+            ? 'Share your screen in a room, or add friends to see when they go live.'
+            : 'Your friends’ rooms will appear here when Clarity connects. You can still try an invite link.'}</p>
           <div className="shell-empty__actions">
             <button type="button" className="shell-button shell-button--accent" onClick={openCreateRoom}>
               Create room
             </button>
+            <Link to="/friends" className="shell-button shell-button--ghost">Add a friend</Link>
           </div>
         </div>
       ) : (

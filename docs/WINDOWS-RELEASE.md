@@ -30,6 +30,16 @@ node scripts/windows-package-smoke.mjs <unpacked-directory> ..\target\release\cl
 
 Append `--media-foundation` to repeat the test using a temporary plugin directory that omits NVENC. A passing run confirms that real Edge viewers decoded hardware Media Foundation H.264. The smoke test removes the temporary directory on exit.
 
+Append `--audio` to sample the synthetic presenter's 440 Hz tone in muted, headless Edge viewers. The JSON report includes quiet and noisy windows, peak amplitude, packet loss, jitter and concealed samples.
+
+For extended background audio tests, run the following from the workspace root with the GStreamer development environment configured.
+
+```powershell
+cargo test --locked -p clarity-media --lib broadcast::audio_quality -- --include-ignored --test-threads=1 --nocapture
+```
+
+The suite measures decoded PCM against a monotonic clock, stresses concurrent encoders and injects loss, delay, reordered packets and a bandwidth cap into audio RTP. The encoder load case requires NVENC. The Windows mix case uses two muted test processes and inserts tones into their normalized buffers immediately before mixing. It checks live buffer timing and mixer changes. Testing actual audible capture requires a separate playback fixture.
+
 ## Capture and display changes
 
 The **Windows** workflow builds the native targets, runs desktop-independent tests and checks the signed test package on a fresh VM. Before a release, dispatch it from main with **interactive** enabled. The `clarity-interactive` x64 Windows runner needs a logged-in desktop, a display, a default audio output, Edge, Rust and the GStreamer development runtime. Real capture tests open their own window, receive frames and audio over WebRTC, close the window and verify that the presenter can park it and select a replacement.

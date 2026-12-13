@@ -11,12 +11,16 @@ mod chrome;
 mod host;
 mod presence;
 mod presenter;
+#[cfg(windows)]
+mod quick_share;
 mod room;
 mod screens;
 #[cfg(windows)]
 mod source_picker;
 mod state;
 mod theme;
+#[cfg(windows)]
+mod tray;
 mod ui;
 mod viewer;
 mod watch;
@@ -205,7 +209,7 @@ impl ClarityApp {
         match self.state.pending_start.take() {
             // Screenshot mode must not open network connections, except to
             // join a room explicitly named for a live capture.
-            Some(SessionStart::Open) if !offline => self.open_room(ctx),
+            Some(SessionStart::Open) if !offline => self.open_room(ctx, None),
             Some(SessionStart::Join(url))
                 if !offline || std::env::var_os("CLARITY_VIEW_URL").is_some() =>
             {
@@ -214,7 +218,13 @@ impl ClarityApp {
             _ => {}
         }
         match &mut self.state.session {
-            Session::Hosting { link, view } => link.pump(ctx, view),
+            Session::Hosting { link, view } => {
+                #[cfg(windows)]
+                {
+                    link.notify_first_frame = self.state.store.settings.notify_first_frame;
+                }
+                link.pump(ctx, view);
+            }
             Session::Watching { link, view } => link.pump(ctx, view),
             Session::None => {}
         }
@@ -224,10 +234,9 @@ impl ClarityApp {
         }
     }
 
-    /// Creates the room named by the create modal's choices and hosts it,
-    /// starting idle (unless a dev aid asks for an immediate synthetic share).
-    /// A viewing session leaves first.
-    fn open_room(&mut self, ctx: &egui::Context) {
+    /// Manual rooms use the create dialog. Quick Share starts its chosen source
+    /// immediately with the link access advertised in Settings.
+    fn open_room(&mut self, ctx: &egui::Context, initial: Option<presenter::Source>) {
         if state::decide(self.state.session.role(), state::Start::Open) == state::Decision::Refuse {
             return;
         }
@@ -236,7 +245,7 @@ impl ClarityApp {
         };
         let mut config = presenter::PresenterConfig::from_settings(&self.state.store.settings);
         #[cfg(windows)]
-        if self.state.share_all_audio {
+        if initial.is_none() && self.state.share_all_audio {
             config.audio_scope = presenter::AudioScope::All;
         }
         config.expires_in_seconds = self.state.new_room_expiry.seconds();
@@ -246,7 +255,12 @@ impl ClarityApp {
             .identity
             .as_ref()
             .map(|identity| identity.display_name().to_owned());
-        match self.state.new_room_access {
+        let access = if initial.is_some() {
+            RoomAccess::AnyoneWithLink
+        } else {
+            self.state.new_room_access
+        };
+        match access {
             RoomAccess::AnyoneWithLink => {
                 config.access_policy = RoomAccessPolicy::Public;
                 config.auto_approve = true;
@@ -267,12 +281,19 @@ impl ClarityApp {
                     .collect();
             }
         }
+        config.initial_source = initial;
         if std::env::var_os("CLARITY_PRESENT_SYNTHETIC").is_some() {
             config.initial_source = Some(presenter::Source::Synthetic);
         }
         self.state.set_session(Session::None);
         let view = host::PresenterView::creating(presenter::bitrate_for(config.profile));
         let link = presenter::PresenterLink::start(&handle, ctx, config);
+        #[cfg(windows)]
+        let link = {
+            let mut link = link;
+            link.copy_on_live = initial.is_some();
+            link
+        };
         self.state.set_session(Session::Hosting { link, view });
     }
 
@@ -354,10 +375,61 @@ impl eframe::App for ClarityApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.drive_presence(ctx);
+        self.drive_session(ctx, frame);
+        #[cfg(windows)]
+        {
+            tray::pump(&mut self.state, ctx);
+            let enabled = self.state.store.settings.quick_share
+                && !self.offline_mode()
+                && matches!(self.state.mode, Mode::Main { .. });
+            if let Some(foreground) =
+                self.state
+                    .quick_hotkey
+                    .poll(enabled, &self.state.store.settings, ctx)
+                && matches!(self.state.overlay, Overlay::None)
+            {
+                match &mut self.state.session {
+                    Session::Hosting { view, link } if view.running() => {
+                        if !link.copy_on_live
+                            && let Some(open) = view.open()
+                            && !open.closing
+                        {
+                            link.copy(&open.viewer_url, view.sharing());
+                            ctx.request_repaint();
+                        }
+                    }
+                    Session::Watching { view, .. } if !view.ended() => {}
+                    _ => {
+                        self.state.go(Screen::Room);
+                        match quick_share::resolve(
+                            &self.state.store.settings.quick_source,
+                            foreground,
+                        ) {
+                            Some((target, label)) => {
+                                self.open_room(ctx, Some(presenter::Source::Target(target)));
+                                if let Session::Hosting { link, .. } = &mut self.state.session {
+                                    link.source_label = label;
+                                }
+                            }
+                            None => {
+                                self.state.go(Screen::Settings);
+                                self.state.quick_error = Some(
+                                    "Source unavailable. Choose a Quick Share source before sharing.".into()
+                                );
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drive_presence(&ctx);
-        self.drive_session(&ctx, frame);
         handle_shortcuts(&ctx, &mut self.state);
 
         // While native video plays, the viewer stage is a transparent hole the
@@ -532,6 +604,7 @@ fn demo_presenter_view(scene: &str) -> host::PresenterView {
             round_trip_ms: Some(12.0),
             packets_lost: Some(0),
             packets_sent: Some(184_000),
+            audio_target_kbps: Some(128),
             target_kbps: 6_000,
             codec: Some("AV1".to_owned()),
         },
@@ -545,6 +618,7 @@ fn demo_presenter_view(scene: &str) -> host::PresenterView {
             round_trip_ms: Some(96.0),
             packets_lost: Some(1_400),
             packets_sent: Some(100_000),
+            audio_target_kbps: Some(128),
             target_kbps: 2_500,
             codec: Some("VP8".to_owned()),
         },

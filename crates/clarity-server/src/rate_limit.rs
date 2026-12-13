@@ -47,21 +47,16 @@ impl RateLimitService {
         let Ok(mut entries) = self.entries[shard].lock() else {
             return false;
         };
-        let now = Instant::now();
-        let cutoff = now.checked_sub(self.window).unwrap_or(now);
-        let bucket = entries.entry(bucket_key).or_default();
-        while bucket.front().is_some_and(|timestamp| *timestamp <= cutoff) {
-            bucket.pop_front();
-        }
-        if bucket.len() >= limit as usize {
-            return false;
-        }
-        bucket.push_back(now);
-        true
+        admit(
+            entries.entry(bucket_key).or_default(),
+            limit,
+            Instant::now(),
+            self.window,
+        )
     }
 }
 
-fn sweep(entries: &mut HashMap<String, VecDeque<Instant>>, now: Instant, window: Duration) {
+fn sweep(entries: &mut Buckets, now: Instant, window: Duration) {
     entries.retain(|_, values| {
         values
             .back()
@@ -87,26 +82,40 @@ impl SessionRateLimiter {
     }
 
     pub fn check(&mut self) -> bool {
-        let now = Instant::now();
-        let cutoff = now.checked_sub(self.window).unwrap_or(now);
-        while self
-            .events
-            .front()
-            .is_some_and(|timestamp| *timestamp <= cutoff)
-        {
-            self.events.pop_front();
-        }
-        if self.events.len() >= self.limit as usize {
-            return false;
-        }
-        self.events.push_back(now);
-        true
+        admit(&mut self.events, self.limit, Instant::now(), self.window)
     }
+}
+
+// Use elapsed time so an instant near the clock origin cannot underflow
+// when the process starts within one window of boot.
+fn admit(events: &mut VecDeque<Instant>, limit: u32, now: Instant, window: Duration) -> bool {
+    while events
+        .front()
+        .is_some_and(|at| now.duration_since(*at) >= window)
+    {
+        events.pop_front();
+    }
+    if events.len() >= limit as usize {
+        return false;
+    }
+    events.push_back(now);
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_requests_do_not_extend_the_window() {
+        let start = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut events = VecDeque::new();
+        assert!(admit(&mut events, 1, start, window));
+        assert!(!admit(&mut events, 1, start + window / 2, window));
+        assert!(admit(&mut events, 1, start + window, window));
+        assert!(!admit(&mut events, 0, start + window * 2, window));
+    }
 
     #[test]
     fn sweep_expires_idle_buckets_and_preserves_recent_requests() {

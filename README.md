@@ -115,6 +115,10 @@ To build the native desktop client (`clarity-gui`) and CLI from source on Window
 
    The GStreamer `bin` folder must also be on `PATH` when `clarity-gui.exe` runs outside this shell.
 
+In **Settings → Quick Share**, enable the shortcut (default **Ctrl+Alt+Shift+S**). Choose a key combination and the primary display, a specific display, or the active window. Press the shortcut with Clarity running, then paste the copied invite into your conversation. Anyone with the link can watch a new Quick Share room. During an existing room the shortcut copies its current invite and preserves access settings. Use the Windows tray icon to copy, pause, resume or stop sharing. Stopping keeps the room open. Close the room in Clarity to end it for everyone.
+
+Click the shared video in the Windows or web viewer to inspect a detail at 1:1. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can disable this notification in Quick Share settings. Expand **Advanced video** to check or refresh encoder availability.
+
 How Windows differs from Linux:
 
 - **Picking a source.** Windows has no system screen-share picker, so "Share my screen" opens Clarity's own list of displays and windows. Capture uses Windows Graphics Capture (`d3d11screencapturesrc`). The CLI shares the primary display.
@@ -206,6 +210,17 @@ cd web
 pnpm exec playwright install chromium
 pnpm playwright
 ```
+
+To include both native-to-browser and browser-to-native calls, install the GStreamer dependencies above. From the repository root, run the following after installing Playwright Chromium.
+
+```bash
+cargo build --locked -p clarity-client --bin clarity --example browser_viewer
+pnpm --dir web exec cross-env CLARITY_NATIVE_TESTS=1 playwright test tests/native.spec.ts
+```
+
+Both directions use loopback signaling, synthetic video and a test tone. The browser measures decoded audio through a silent Web Audio graph. The native viewer checks decoded audio buffers and changing frame pixels in memory. The tests use the default Cargo debug output directory.
+
+The shared palette and control dimensions live in `crates/clarity-desktop/src/theme.rs`. After changing them, run `pnpm --dir web generate:theme` and include the updated `web/src/styles/theme-values.css`. CI checks for drift.
 
 The forced-relay acceptance test requires a reachable coturn instance; follow the [WebRTC diagnostics guide](docs/WEBRTC-DIAGNOSTICS.md#forced-relay-acceptance-test).
 

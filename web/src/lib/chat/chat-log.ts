@@ -1,3 +1,4 @@
+import type { SharingState } from '@/generated/protocol';
 import type { ExternalStateStore } from '@/hooks/use-session-state';
 
 export type ChatEntry =
@@ -48,5 +49,16 @@ export class ChatLog implements ExternalStateStore<ChatLogState> {
     if (entries.length > MAXIMUM_ENTRIES) entries.splice(0, entries.length - MAXIMUM_ENTRIES);
     this.#state = { entries };
     this.#listeners.forEach((listener) => listener());
+  }
+}
+
+export function sharingStateSystemLine(sharingState: SharingState): string {
+  switch (sharingState) {
+    case 'live':
+      return 'Sharing started';
+    case 'paused':
+      return 'Sharing paused';
+    case 'idle':
+      return 'Sharing stopped';
   }
 }

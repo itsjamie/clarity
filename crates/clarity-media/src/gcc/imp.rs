@@ -935,6 +935,42 @@ impl Default for State {
     }
 }
 
+// The aux sender sees bundled RTP. Read only the header prefix, without
+// coalescing video payload memory. Preserve FIFO within each media kind.
+fn is_opus(buffer: &gst::BufferRef) -> bool {
+    let mut header = [0; 2];
+    buffer.size() >= 12
+        && buffer.copy_to_slice(0, &mut header).is_ok()
+        && header[0] >> 6 == 2
+        && header[1] & 0x7f == crate::broadcast::OPUS_PT
+}
+
+fn enqueue(buffers: &mut VecDeque<gst::Buffer>, buffer: gst::Buffer) {
+    if !buffers.is_empty() && is_opus(&buffer) {
+        let queued_audio = buffers.iter().rev().take_while(|b| is_opus(b)).count();
+        buffers.insert(buffers.len() - queued_audio, buffer);
+    } else {
+        buffers.push_front(buffer);
+    }
+}
+
+#[test]
+fn opus_precedes_queued_video_without_reordering_either_stream() {
+    gst::init().unwrap();
+    let mut queue = VecDeque::new();
+    for (pt, seq) in [(96, 1), (111, 2), (96, 3), (111 | 128, 4)] {
+        let mut packet = vec![0; 12];
+        packet[..3].copy_from_slice(&[128, pt, seq]);
+        enqueue(&mut queue, gst::Buffer::from_mut_slice(packet));
+    }
+    let order: Vec<_> = queue
+        .iter()
+        .rev()
+        .map(|b| b.map_readable().unwrap()[2])
+        .collect();
+    assert_eq!(order, [2, 4, 1, 3]);
+}
+
 impl State {
     // 4. sending engine implementing a "leaky bucket"
     fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator) -> BufferList {
@@ -1570,7 +1606,7 @@ impl ObjectSubclass for BandwidthEstimator {
                     || Err(gst::FlowError::Error),
                     |this| {
                         let mut state = this.state.lock().unwrap();
-                        state.buffers.push_front(buffer);
+                        enqueue(&mut state.buffers, buffer);
 
                         state.flow_return
                     },

@@ -45,6 +45,12 @@ pub struct Settings {
     pub max_capture: String,
     pub include_system_audio: bool,
     pub always_relay: bool,
+    /// Windows Quick Share preferences.
+    pub quick_share: bool,
+    pub quick_key: char,
+    pub quick_modifiers: String,
+    pub quick_source: String,
+    pub notify_first_frame: bool,
     /// Video codec preference for sharing, best first, as stable lowercase
     /// ids (`av1`, `h265`, `h264`, `vp9`, `vp8`). Every ranked codec the
     /// machine can encode is offered; the viewer's answer picks the first it
@@ -81,6 +87,11 @@ impl Default for Settings {
             max_capture: "2560 × 1440".to_owned(),
             include_system_audio: true,
             always_relay: false,
+            quick_share: false,
+            quick_key: 'S',
+            quick_modifiers: "Ctrl+Alt+Shift".into(),
+            quick_source: "primary".into(),
+            notify_first_frame: true,
             codec_ranking: Vec::new(),
             dismissed_requests: Vec::new(),
         }

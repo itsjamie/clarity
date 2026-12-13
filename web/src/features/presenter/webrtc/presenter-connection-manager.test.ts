@@ -43,6 +43,31 @@ describe('presenter connection manager reconfiguration', () => {
     manager.stopAll();
   });
 
+  it('ignores queued ICE events from a replaced viewer connection', async () => {
+    const onStatus = vi.fn();
+    const sendSignal = vi.fn();
+    const manager = new PresenterConnectionManager({
+      sendSignal,
+      onStatus,
+      onChat: vi.fn(),
+      diagnostics: new DiagnosticsCollector(),
+    });
+    await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
+    await manager.addApprovedViewer('viewer-1');
+    const old = activeConnection();
+    const notify = old.oniceconnectionstatechange;
+    const candidate = old.onicecandidate;
+    await manager.replaceViewerConnection('viewer-1');
+    expect(old.oniceconnectionstatechange).toBeNull();
+    onStatus.mockClear();
+    sendSignal.mockClear();
+    notify?.();
+    candidate?.({ candidate: { toJSON: () => ({ candidate: 'obsolete' }) } } as RTCPeerConnectionIceEvent);
+    expect(onStatus).not.toHaveBeenCalled();
+    expect(sendSignal).not.toHaveBeenCalled();
+    manager.stopAll();
+  });
+
   it('replaces only the approved viewer that lost its transport', async () => {
     const manager = createManager();
     await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');

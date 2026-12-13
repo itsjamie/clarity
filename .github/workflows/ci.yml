@@ -74,6 +74,11 @@ jobs:
         working-directory: web
         run: pnpm install --frozen-lockfile
 
+      - name: Verify shared desktop and web theme
+        run: |
+          pnpm --dir web generate:theme
+          git diff --exit-code -- web/src/styles/theme-values.css
+
       - name: Generate standalone validators
         working-directory: web
         run: pnpm generate:validators
@@ -105,7 +110,12 @@ jobs:
         working-directory: web
         run: pnpm exec playwright install --with-deps chromium
 
+      - name: Build native peers for browser interoperability
+        run: cargo build --locked -p clarity-client --bin clarity --example browser_viewer
+
       - name: Browser tests
+        env:
+          CLARITY_NATIVE_TESTS: '1'
         working-directory: web
         run: pnpm playwright
 

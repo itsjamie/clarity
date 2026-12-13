@@ -11,7 +11,11 @@ const invite = process.env.CLARITY_TEST_INVITE;
 if (!invite) throw new Error('Set CLARITY_TEST_INVITE to the public-access test room invitation.');
 const output = resolve(process.env.CLARITY_TEST_OUTPUT ?? 'test-results/windows-viewers');
 await mkdir(output, { recursive: true });
-const browser = await chromium.launch({ channel: 'msedge' });
+const checkAudio = process.argv.includes('--audio');
+const browser = await chromium.launch({
+  channel: 'msedge', headless: true,
+  args: checkAudio ? ['--mute-audio', '--autoplay-policy=no-user-gesture-required'] : [],
+});
 const pages = [];
 function cpuSeconds() {
   const pid = process.env.CLARITY_TEST_PRESENTER_PID;
@@ -31,6 +35,55 @@ async function addViewer() {
   await page.goto(invite);
   await page.waitForFunction(() => [...document.querySelectorAll('video')].some(video => video.videoWidth > 0), { }, { timeout: 45000 });
   return page;
+}
+// Only for the packaged presenter's 440 Hz synthetic tone. The silent audio
+// context samples decoded PCM without routing it to a physical output.
+async function sampleAudio(page) {
+  return page.evaluate(async () => {
+    const track = document.querySelector('video').srcObject.getAudioTracks()[0];
+    if (!track) throw new Error('Missing WebRTC audio track');
+    const context = new AudioContext({ sampleRate: 48000, sinkId: { type: 'none' } });
+    try {
+      const source = context.createMediaStreamSource(new MediaStream([track]));
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 4096;
+      const silent = context.createGain();
+      silent.gain.value = 0;
+      source.connect(analyser).connect(silent).connect(context.destination);
+      await context.resume();
+      const samples = new Float32Array(analyser.fftSize);
+      const result = { windows: 0, weak: 0, noisy: 0, peak: 0, worstDifference: 0 };
+      await new Promise(resolve => setTimeout(resolve, 350));
+      for (let i = 0; i < 100; i++) {
+        await new Promise(resolve => setTimeout(resolve, 80));
+        analyser.getFloatTimeDomainData(samples);
+        let energy = 0;
+        let difference = 0;
+        for (let j = 0; j < samples.length; j++) {
+          const value = samples[j];
+          if (!Number.isFinite(value)) throw new Error('Non-finite audio');
+          result.peak = Math.max(result.peak, Math.abs(value));
+          energy += value * value;
+          if (j) difference += (value - samples[j - 1]) ** 2;
+        }
+        const noise = Math.sqrt(difference / samples.length);
+        result.windows++;
+        if (Math.sqrt(energy / samples.length) < 0.012) result.weak++;
+        if (noise > 0.012) result.noisy++;
+        result.worstDifference = Math.max(result.worstDifference, noise);
+      }
+      for (const peer of window.testPeers) {
+        for (const row of (await peer.getStats()).values()) {
+          if (row.type !== 'inbound-rtp' || row.kind !== 'audio') continue;
+          return { ...result, packetsReceived: row.packetsReceived, packetsLost: row.packetsLost,
+            concealedSamples: row.concealedSamples, jitter: row.jitter };
+        }
+      }
+      throw new Error('Missing inbound audio statistics');
+    } finally {
+      await context.close();
+    }
+  });
 }
 function sample(page) {
   return page.evaluate(async () => {
@@ -55,7 +108,11 @@ try {
     console.log('Sampling ' + count + ' viewer(s) for 10 seconds.');
     const startCpu = cpuSeconds();
     const start = performance.now();
-    await delay(10000);
+    const [audio] = await Promise.all([
+      checkAudio ? Promise.all(pages.map(sampleAudio)) : undefined,
+      delay(10000),
+    ]);
+    if (audio) console.log('Audio samples', JSON.stringify(audio));
     const endCpu = cpuSeconds();
     const elapsed = (performance.now() - start) / 1000;
     const after = await Promise.all(pages.map(sample));
@@ -69,7 +126,10 @@ try {
     });
     await pages[0].locator('video').first().screenshot({ path: join(output, count + '-viewers.png') });
     const presenterCpuPercent = startCpu === undefined ? undefined : (endCpu - startCpu) / elapsed / availableParallelism() * 100;
-    results.push({ count, viewers, presenterCpuPercent });
+    results.push({ count, viewers, presenterCpuPercent, audio });
     await writeFile(join(output, 'results.json'), JSON.stringify(results, null, 2));
+    if (audio?.some(row => row.noisy || row.weak > 1 || row.peak > 0.2)) {
+      throw new Error('Decoded synthetic audio is noisy, missing or spiking.');
+    }
   }
 } finally { await browser.close(); }

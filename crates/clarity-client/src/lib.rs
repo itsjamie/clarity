@@ -19,9 +19,9 @@ pub use clarity_media::OutgoingAudio;
 /// Media types that appear in this crate's public session APIs, re-exported so
 /// callers need not depend on `clarity-media` directly.
 pub use clarity_media::{
-    AudioCapture, CaptureError, CaptureRequest, CaptureStream, ConnectionState, FrameSink,
-    NativeHandle, NativeVideoSurface, SenderStats, SourceConfig, StreamStats, SyntheticSource,
-    VideoCodecCapability, VideoCodecId, VideoFrame, video_codec_inventory,
+    AudioCapture, AudioStats, CaptureError, CaptureRequest, CaptureStream, ConnectionState,
+    FrameSink, NativeHandle, NativeVideoSurface, SenderStats, SourceConfig, StreamStats,
+    SyntheticSource, VideoCodecCapability, VideoCodecId, VideoFrame, video_codec_inventory,
 };
 /// Windows has no system capture picker; the GUI lists these itself.
 #[cfg(windows)]

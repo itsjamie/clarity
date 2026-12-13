@@ -1,21 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 
 import clarityLogoUrl from '@/assets/clarity-logo.svg';
 import { useSessionState } from '@/hooks/use-session-state';
 import { identityStore } from '@/lib/presence/presence-service';
-import {
-  defaultServerUrl,
-  loadServerUrl,
-  saveServerUrl,
-} from '@/lib/settings/server-url';
 import '@/styles/shell.css';
 
 export function OnboardingRoute() {
   const navigate = useNavigate();
   const identity = useSessionState(identityStore);
   const [displayName, setDisplayName] = useState('');
-  const [serverUrl, setServerUrl] = useState(loadServerUrl);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,7 +26,6 @@ export function OnboardingRoute() {
     setBusy(true);
     setError(null);
     try {
-      saveServerUrl(serverUrl || defaultServerUrl());
       await identityStore.create(displayName.trim() || 'Anonymous');
       await navigate('/', { replace: true });
     } catch (caught) {
@@ -66,16 +59,6 @@ export function OnboardingRoute() {
           />
         </label>
 
-        <label className="shell-field">
-          <span>Server</span>
-          <input
-            type="text"
-            className="shell-field__mono"
-            value={serverUrl}
-            onChange={(event) => setServerUrl(event.target.value)}
-          />
-        </label>
-
         {identity.status === 'unsupported' ? (
           <p className="shell-error" role="alert">
             This browser cannot create an Ed25519 identity key. You can still
@@ -91,6 +74,10 @@ export function OnboardingRoute() {
         >
           {busy ? 'Creating identity…' : 'Create my identity'}
         </button>
+
+        <Link className="shell-button shell-button--ghost shell-button--wide" to="/welcome">
+          Open a room as a guest
+        </Link>
 
         <div className="onboarding__notes">
           <OnboardingNote index="01">No account, no email, no password.</OnboardingNote>

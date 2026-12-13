@@ -33,10 +33,85 @@ const IDLE_FRAME_RATE: i32 = 4;
 const SCREEN_SOURCE: &str = "pipewiresrc";
 #[cfg(windows)]
 const SCREEN_SOURCE: &str = "d3d11screencapturesrc";
-/// The fixed Opus bitrate reserved for audio on each viewer's transport; the
+/// The full Opus bitrate reserved for audio on each viewer's transport; the
 /// congestion estimate covers the whole transport, so this is subtracted
 /// before the remainder is given to the video encoder.
 const AUDIO_BITRATE_BPS: u32 = 128_000;
+const FALLBACK_AUDIO_BPS: u32 = 64_000;
+pub(crate) const OPUS_PT: u8 = 111;
+
+/// Each viewer starts Full. A shortfall at minimum video starts Timing.
+/// Six continuous seconds allow Reduced. Headroom restores Full before
+/// video rises. No terminal state; retiring the viewer drops its controller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AudioRate {
+    Full,
+    Timing(Instant),
+    Reduced,
+}
+impl AudioRate {
+    fn next(self, now: Instant, video: u32, estimate: u32) -> Self {
+        let available = estimate.saturating_sub(VIDEO_MIN_KBPS * 1000);
+        if video > VIDEO_MIN_KBPS || available >= AUDIO_BITRATE_BPS {
+            return Self::Full;
+        }
+        if self == Self::Reduced {
+            return self;
+        }
+        // Ignore small fluctuations just below the normal reserve.
+        if available >= 112_000 {
+            return Self::Full;
+        }
+        match self {
+            Self::Timing(start) if now.duration_since(start).as_secs() >= 6 => Self::Reduced,
+            Self::Full => Self::Timing(now),
+            _ => self,
+        }
+    }
+    fn bps(self) -> u32 {
+        if self == Self::Reduced {
+            FALLBACK_AUDIO_BPS
+        } else {
+            AUDIO_BITRATE_BPS
+        }
+    }
+}
+
+struct AudioBudget {
+    encoder: gst::Element,
+    state: Mutex<(AudioRate, u32)>,
+}
+impl AudioBudget {
+    fn update(&self, now: Instant, video: u32, sample: Option<u32>) -> u32 {
+        let mut state = self.state.lock().expect("audio budget");
+        if let Some(estimate) = sample {
+            state.1 = estimate;
+        }
+        let next = state.0.next(now, video, state.1);
+        if next.bps() != state.0.bps() {
+            self.encoder.set_property("bitrate", next.bps() as i32);
+        }
+        state.0 = next;
+        next.bps() / 1000
+    }
+}
+
+#[test]
+fn audio_is_the_last_cut_and_first_restored() {
+    use AudioRate::*;
+    let t = Instant::now();
+    let later = |s| t + std::time::Duration::from_secs(s);
+    assert_eq!(Full.next(t, 601, 664000), Full);
+    assert_eq!(Full.next(t, 600, 720000), Full);
+    let wait = Full.next(t, 600, 664000);
+    assert_eq!(wait, Timing(t));
+    assert_eq!(wait.next(later(5), 600, 664000), wait);
+    assert_eq!(wait.next(later(5), 600, 728000), Full);
+    assert_eq!(wait.next(later(6), 600, 664000), Reduced);
+    assert_eq!(Reduced.next(later(7), 600, 720000), Reduced);
+    assert_eq!(Reduced.next(later(8), 600, 728000), Full);
+    assert_eq!(Reduced.next(later(8), 601, 664000), Full);
+}
 /// The MediaStream id signalled for both tracks (the `msid` on each
 /// `webrtcbin` sink pad). Left unset, the audio falls back to the RTP cname
 /// and the video signals nothing until its ssrc is known, so a browser
@@ -628,6 +703,10 @@ impl OutgoingAudio {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BroadcastEvent {
+    Stage {
+        peer_id: String,
+        signal: clarity_protocol::StageSignal,
+    },
     /// An SDP offer to relay to this viewer, including renegotiations.
     Offer {
         peer_id: String,
@@ -1265,6 +1344,7 @@ struct ViewerEntry {
     incarnation: Arc<Incarnation>,
     webrtc: gst::Element,
     audio_valve: Option<gst::Element>,
+    audio_budget: Option<Arc<AudioBudget>>,
     /// Every element this connection owns: its `webrtcbin`, its audio leg,
     /// and its video branch from the moment an install starts. The bus watch
     /// attributes errors by this list, and teardown dismantles it.
@@ -1296,6 +1376,10 @@ impl ViewerEntry {
         }
         if let Some(audio_valve) = &self.audio_valve {
             audio_valve.set_property("drop", drops);
+            if let Some(budget) = &self.audio_budget {
+                // A pause cannot count toward sustained congestion.
+                budget.update(Instant::now(), VIDEO_MIN_KBPS, Some(u32::MAX));
+            }
         }
     }
 }
@@ -1961,6 +2045,7 @@ impl Broadcast {
         // joins `branch` before the pipeline, and the audio tee pad is the
         // last thing requested.
         let mut branch = vec![webrtc.clone()];
+        let mut audio_budget = None;
         let mut audio_tee_pad: Option<gst::Pad> = None;
         let assembled = (|| -> Result<
             (Option<gst::Element>, Option<gst_webrtc::WebRTCDataChannel>),
@@ -2001,7 +2086,11 @@ impl Broadcast {
                 let audio_valve = build("valve")?;
                 audio_valve.set_property("drop", share.drops());
                 let audio_encoder = build("opusenc")?;
-                audio_encoder.set_property("bitrate", 128_000_i32);
+                audio_encoder.set_property("bitrate", AUDIO_BITRATE_BPS as i32);
+                audio_budget = Some(Arc::new(AudioBudget {
+                    encoder: audio_encoder.clone(),
+                    state: Mutex::new((AudioRate::Full,u32::MAX)),
+                }));
                 // In-band FEC carries recovery data for the previous packet,
                 // but only sizes that redundancy when told how much loss to
                 // expect — left at 0 it does nothing. Sized for the loss a
@@ -2011,7 +2100,7 @@ impl Broadcast {
                 audio_encoder.set_property("inband-fec", true);
                 audio_encoder.set_property("packet-loss-percentage", 20_i32);
                 let audio_payloader = build("rtpopuspay")?;
-                audio_payloader.set_property("pt", 111u32);
+                audio_payloader.set_property("pt", u32::from(OPUS_PT));
                 let mut audio_rtp_caps = gst::Caps::builder("application/x-rtp")
                     .field("media", "audio")
                     .field("encoding-name", "OPUS")
@@ -2023,7 +2112,7 @@ impl Broadcast {
                     // `OPUS/48000`, and browsers, which implement RFC 7587's
                     // `opus/48000/2` verbatim, reject the whole audio section.
                     .field("encoding-params", "2")
-                    .field("payload", 111);
+                    .field("payload", i32::from(OPUS_PT));
                 if gst::ElementFactory::find("rtphdrexttwcc").is_some() {
                     audio_rtp_caps = audio_rtp_caps
                         .field("rtcp-fb-transport-cc", true)
@@ -2081,7 +2170,7 @@ impl Broadcast {
                     &webrtc,
                     Arc::clone(&rate_target),
                     encoding.bitrate_kbps,
-                    self.audio_tee.is_some(),
+                    audio_budget.clone(),
                     Arc::clone(&target_kbps),
                     Arc::clone(&video_bytes_sent),
                 );
@@ -2150,6 +2239,7 @@ impl Broadcast {
                 incarnation: Arc::clone(&incarnation),
                 webrtc: webrtc.clone(),
                 audio_valve,
+                audio_budget,
                 branch,
                 audio_tee_pad,
                 target_kbps,
@@ -2739,6 +2829,16 @@ impl Broadcast {
         }
     }
 
+    pub fn send_marker(&self, signal: &clarity_protocol::StageSignal) {
+        if let clarity_protocol::StageSignal::Marker { .. } = signal
+            && let Ok(text) = serde_json::to_string(signal)
+        {
+            for entry in self.shared.viewers.lock().expect("viewer lock").values() {
+                send_chat_string(entry.chat.as_ref(), &text);
+            }
+        }
+    }
+
     /// Sends a chat message to every viewer over their data channels. Messages
     /// to a viewer whose channel is not yet open are dropped.
     pub fn send_chat(&self, text: &str) {
@@ -2920,6 +3020,9 @@ impl Broadcast {
     pub fn set_bitrate(&self, peer_id: &str, bitrate_kbps: u32) {
         let viewers = self.shared.viewers.lock().expect("viewer lock");
         if let Some(entry) = viewers.get(peer_id) {
+            if let Some(budget) = &entry.audio_budget {
+                budget.update(Instant::now(), bitrate_kbps, Some(u32::MAX));
+            }
             entry.target_kbps.store(bitrate_kbps, Ordering::Relaxed);
             if let Some((codec, encoder)) = &*entry.rate_target.lock().expect("rate target lock") {
                 codec.set_rate(encoder, bitrate_kbps, bitrate_kbps);
@@ -3111,6 +3214,17 @@ fn create_chat_channel(
 /// viewer cannot speak as the presenter or another viewer. A payload that is
 /// not a `ChatMessage` envelope is dropped, matching the web hub.
 fn relay_chat(shared: &Arc<Shared>, from: &str, text: &str) {
+    use clarity_protocol::StageSignal;
+    if text.len() <= 256
+        && let Ok(signal @ (StageSignal::FirstFrame | StageSignal::Point { .. })) =
+            serde_json::from_str::<StageSignal>(text)
+    {
+        let _ = shared.events.send(BroadcastEvent::Stage {
+            peer_id: from.into(),
+            signal,
+        });
+        return;
+    }
     let Some(message) = ChatMessage::from_json(text) else {
         tracing::warn!(viewer = %from, "dropping a chat payload that is not a ChatMessage envelope");
         return;
@@ -3874,6 +3988,7 @@ fn request_all_stats(shared: &Arc<Shared>) {
                     Arc::clone(&entry.incarnation),
                     entry.webrtc.clone(),
                     Arc::clone(&entry.target_kbps),
+                    entry.audio_budget.clone(),
                     // Only an attached branch encodes anything; before the
                     // answer, or without an accepted codec, there is none.
                     entry.video.codec(),
@@ -3881,7 +3996,10 @@ fn request_all_stats(shared: &Arc<Shared>) {
             })
             .collect()
     };
-    for (incarnation, webrtc, target_kbps, codec) in peers {
+    for (incarnation, webrtc, target_kbps, audio, codec) in peers {
+        // GCC may stop notifying once it reaches the floor.
+        let audio_target_kbps = audio
+            .map(|budget| budget.update(Instant::now(), target_kbps.load(Ordering::Relaxed), None));
         let events = shared.events.clone();
         let promise = gst::Promise::with_change_func(move |reply| {
             let Ok(Some(report)) = reply else {
@@ -3911,6 +4029,7 @@ fn request_all_stats(shared: &Arc<Shared>) {
                         packets_lost: parsed.packets_lost,
                         packets_sent: parsed.packets_sent,
                         round_trip_ms: parsed.round_trip_ms,
+                        audio_target_kbps,
                         target_kbps: target_kbps.load(Ordering::Relaxed),
                         codec: codec.map(|codec| codec.label().to_owned()),
                     },
@@ -3990,8 +4109,8 @@ fn narrow_codec_preferences(webrtc: &gst::Element, codec: VideoCodec, pt: u32) {
 }
 
 /// Attaches a GCC bandwidth estimator to this viewer's connection through
-/// webrtcbin's aux-sender hook. The transport-wide estimate has the fixed
-/// audio budget subtracted so congestion throttles video and never audio,
+/// webrtcbin's aux-sender hook. The transport-wide estimate has the full
+/// audio reserve subtracted even during emergency audio reduction,
 /// then drives the encoder one of two ways. The vendored `claritygccbwe`
 /// detects the application-limited region itself and holds its estimate
 /// through idle periods, so its estimate is applied directly with VBR peak
@@ -4003,12 +4122,16 @@ fn wire_gcc_bwe(
     webrtc: &gst::Element,
     rate_target: RateTarget,
     ceiling_kbps: u32,
-    has_audio: bool,
+    audio: Option<Arc<AudioBudget>>,
     target_kbps: Arc<AtomicU32>,
     video_bytes_sent: Arc<AtomicU64>,
 ) {
-    let audio_bps = if has_audio { AUDIO_BITRATE_BPS } else { 0 };
-    let min_bps = audio_bps + VIDEO_MIN_KBPS * 1000;
+    let audio_bps = if audio.is_some() {
+        AUDIO_BITRATE_BPS
+    } else {
+        0
+    };
+    let min_bps = audio_bps.min(FALLBACK_AUDIO_BPS) + VIDEO_MIN_KBPS * 1000;
     let max_bps = audio_bps + ceiling_kbps.saturating_mul(1000);
     let start_bps = audio_bps + start_video_kbps(ceiling_kbps) * 1000;
     webrtc.connect("request-aux-sender", false, move |_| {
@@ -4042,6 +4165,7 @@ fn wire_gcc_bwe(
             ceiling_kbps,
             start_video_kbps(ceiling_kbps),
         ));
+        let audio = audio.clone();
         let sampler = std::sync::Mutex::new(SendRateSampler::new());
         bwe.connect_notify(Some("estimated-bitrate"), move |bwe, _| {
             let estimate = bwe.property::<u32>("estimated-bitrate");
@@ -4049,7 +4173,7 @@ fn wire_gcc_bwe(
                 .saturating_sub(audio_bps)
                 .max(VIDEO_MIN_KBPS * 1000)
                 / 1000;
-            let command = if vendored {
+            let mut command = if vendored {
                 // The element holds its estimate through application-limited
                 // periods and re-measures on exit, so the estimate is current
                 // by construction; second-guessing it here would read its
@@ -4071,6 +4195,13 @@ fn wire_gcc_bwe(
                     .expect("rate lock")
                     .on_estimate(estimate_kbps, actual_kbps)
             };
+            if let Some(audio) = &audio {
+                // Give up VBR peak headroom before spending the audio reserve.
+                if estimate_kbps == VIDEO_MIN_KBPS {
+                    command.max_kbps = command.target_kbps;
+                }
+                audio.update(Instant::now(), command.target_kbps, Some(estimate));
+            }
             // Indirect so the answer-driven codec pick (and any later swap)
             // redirects rate control to the encoder actually in use; before
             // the pick there is nothing to drive.
@@ -4543,6 +4674,9 @@ fn application_source(target_object: &str) -> Result<gst::Element, String> {
         .build()
         .map_err(|_| "the audio component `wasapi2src` is unavailable".to_owned())
 }
+
+#[cfg(test)]
+mod audio_quality;
 
 /// The default capture ceiling, matching the web client's default.
 const DEFAULT_CAPTURE_CEILING: (i64, i64) = (2_560, 1_440);

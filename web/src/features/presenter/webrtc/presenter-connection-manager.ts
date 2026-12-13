@@ -1,4 +1,6 @@
-import type { ChatMessage, ClientMessage, IceConfiguration } from '@/generated/protocol';
+import { applyAudioPriority } from '@/lib/webrtc/audio-priority';
+import { audioLimit, audioRateTransition, type AudioRate } from '@/lib/webrtc/audio-rate-machine';
+import type { StageSignal, ChatMessage, ClientMessage, IceConfiguration } from '@/generated/protocol';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import {
   CHAT_CHANNEL_LABEL,
@@ -50,11 +52,13 @@ export interface PresenterPeerStatus {
 interface PresenterConnectionManagerOptions {
   sendSignal: (message: ClientMessage) => void;
   onStatus: (status: PresenterPeerStatus) => void;
+  onStage?: (name: string, signal: StageSignal) => void;
   onChat: (peerId: string, message: ChatMessage) => void;
   diagnostics: DiagnosticsCollector;
 }
 
 interface PeerEntry {
+  audioRate: AudioRate;
   peerId: string;
   connection: RTCPeerConnection;
   videoSender: RTCRtpSender;
@@ -171,6 +175,7 @@ export class PresenterConnectionManager {
       entry.chat = null;
     }
     entry.connection.onicecandidate = null;
+    entry.connection.oniceconnectionstatechange = null;
     entry.connection.onconnectionstatechange = null;
     entry.connection.close();
     entry.queuedCandidates.length = 0;
@@ -180,7 +185,14 @@ export class PresenterConnectionManager {
 
   /** Sends a chat envelope to every viewer whose channel is open. */
   public sendChat(message: ChatMessage): void {
-    const payload = encodeChatMessage(message);
+    this.#broadcast(encodeChatMessage(message));
+  }
+
+  public sendMarker(marker: Extract<StageSignal, {kind: 'marker'}>): void {
+    this.#broadcast(JSON.stringify(marker));
+  }
+
+  #broadcast(payload: string): void {
     for (const entry of this.#entries.values()) {
       trySendChatPayload(entry.chat, payload);
     }
@@ -262,6 +274,8 @@ export class PresenterConnectionManager {
           await this.#negotiate(entry, false);
           entry.negotiatedWithTrack = true;
         }
+        entry.audioRate = { kind: 'full' };
+        if (entry.audioSender && audioTrack) await applyAudioPriority(entry.audioSender, audioLimit(entry.audioRate));
         if (entry.mode === this.#mode) {
           entry.adaptation.reset();
         } else {
@@ -426,6 +440,7 @@ export class PresenterConnectionManager {
     }
     const adaptation = new QualityAdaptationController(this.#mode, this.#qualityStrategy);
     const entry: PeerEntry = {
+      audioRate: { kind: 'full' },
       peerId,
       connection,
       videoSender: transceiver.sender,
@@ -435,7 +450,7 @@ export class PresenterConnectionManager {
       mode: this.#mode,
       queuedCandidates: [],
       stats: new WebRtcStatsCollector(connection, 'outbound', (metrics) =>
-        void this.#onMetrics(peerId, metrics),
+        void this.#onMetrics(entry, metrics),
       ),
       adaptation,
       profile: adaptation.profile,
@@ -446,7 +461,7 @@ export class PresenterConnectionManager {
     };
     this.#entries.set(peerId, entry);
     connection.onicecandidate = ({ candidate }) => {
-      if (!candidate) return;
+      if (!candidate || !this.#entryIsActive(entry)) return;
       const value = candidate.toJSON();
       this.#options.sendSignal({
         type: 'signal:ice-candidate',
@@ -474,14 +489,15 @@ export class PresenterConnectionManager {
       if (!this.#entryIsActive(entry)) return;
     } catch (error) {
       if (this.#entries.get(peerId) === entry) {
-        entry.connection.close();
-        this.#entries.delete(peerId);
+        this.#discardEntry(entry);
         throw error;
       }
       // Removal while an awaited browser operation was in flight is an
       // intentional cancellation, not a failed peer creation.
       return;
     }
+    if (entry.audioSender) await applyAudioPriority(entry.audioSender, audioLimit(entry.audioRate));
+    if (!this.#entryIsActive(entry)) return;
     entry.stats.start();
     if (entry.recovery.kind === 'rebuilding') this.#armGrace(entry);
     this.#options.diagnostics.record('peer.created', { peerId });
@@ -528,9 +544,30 @@ export class PresenterConnectionManager {
     });
   }
 
-  async #onMetrics(peerId: string, metrics: WebRtcMetrics): Promise<void> {
-    const entry = this.#entries.get(peerId);
-    if (!entry) return;
+  async #onMetrics(entry: PeerEntry, metrics: WebRtcMetrics): Promise<void> {
+    if (!this.#entryIsActive(entry)) return;
+    const { peerId, audioSender } = entry;
+    if (audioSender?.track) {
+      const previous = entry.audioRate;
+      const next = audioRateTransition(
+        previous,
+        this.#qualityStrategy === 'adaptive' && entry.profile.level === 'low',
+        metrics.availableOutgoingBitrate,
+        performance.now(),
+      );
+      if (audioLimit(previous) !== audioLimit(next)) {
+        const applied = await applyAudioPriority(audioSender, audioLimit(next));
+        if (!this.#entryIsActive(entry) || entry.audioRate !== previous) return;
+        if (!applied && previous.kind === 'reduced') {
+          entry.metrics = metrics;
+          this.#emit(entry);
+          return;
+        }
+        if (applied) entry.audioRate = next;
+      } else {
+        entry.audioRate = next;
+      }
+    }
     const decision: AdaptationDecision = entry.adaptation.evaluate(metrics, performance.now());
     entry.metrics = metrics;
     entry.profile = decision.profile;
@@ -541,6 +578,7 @@ export class PresenterConnectionManager {
         decision.profile,
         entry.mode,
       );
+      if (!this.#entryIsActive(entry) || entry.profile !== decision.profile) return;
       this.#options.diagnostics.record('quality.changed', {
         peerId,
         profile: decision.profile.id,
@@ -548,10 +586,15 @@ export class PresenterConnectionManager {
         unsupportedParameters: result.unsupported,
       });
     }
-    this.#emit(entry, metrics);
+    this.#emit(entry);
   }
 
   async #applyStrategy(entry: PeerEntry, strategy: QualityStrategy): Promise<void> {
+    if (strategy === 'fixed' && entry.audioSender) {
+      entry.audioRate = { kind: 'full' };
+      await applyAudioPriority(entry.audioSender, audioLimit(entry.audioRate));
+      if (!this.#entryIsActive(entry) || this.#qualityStrategy !== strategy) return;
+    }
     entry.adaptation.setStrategy(strategy);
     entry.profile = strategy === 'fixed'
       ? entry.adaptation.setFixedProfile(0)
@@ -564,6 +607,7 @@ export class PresenterConnectionManager {
       entry.profile,
       entry.mode,
     );
+    if (!this.#entryIsActive(entry) || this.#qualityStrategy !== strategy) return;
     this.#options.diagnostics.record('quality.strategy-changed', {
       peerId: entry.peerId,
       profile: entry.profile.id,
@@ -609,7 +653,7 @@ export class PresenterConnectionManager {
       await this.#recover(entry, { type: 'OFFER_UNSENT' });
       return;
     }
-    if (this.#entryIsActive(entry)) this.#emit(entry);
+    this.#emit(entry);
   }
 
   /**
@@ -647,6 +691,16 @@ export class PresenterConnectionManager {
   #onChatPayload(fromPeerId: string, payload: unknown): void {
     const message = decodeChatMessage(payload);
     if (!message) {
+      if (typeof payload === 'string' && payload.length <= 256) {
+        try {
+          const signal = JSON.parse(payload) as StageSignal;
+          if (signal?.kind === 'firstFrame' || (signal?.kind === 'point' &&
+            [signal.x, signal.y].every(value => Number.isInteger(value) && value >= 0 && value <= 65535))) {
+            this.#options.onStage?.(this.#displayNames.get(fromPeerId) ?? 'Viewer', signal);
+            return;
+          }
+        } catch { /* Unknown payload. */ }
+      }
       this.#options.diagnostics.record('chat.dropped', { peerId: fromPeerId });
       return;
     }
@@ -665,8 +719,8 @@ export class PresenterConnectionManager {
     this.#options.onChat(fromPeerId, stamped);
   }
 
-  #emit(entry: PeerEntry, metrics?: WebRtcMetrics): void {
-    if (metrics) entry.metrics = metrics;
+  #emit(entry: PeerEntry): void {
+    if (!this.#entryIsActive(entry)) return;
     this.#options.onStatus(this.#status(entry));
   }
 

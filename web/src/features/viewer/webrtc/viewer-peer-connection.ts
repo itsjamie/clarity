@@ -1,4 +1,4 @@
-import type { ChatMessage, ClientMessage, IceConfiguration } from '@/generated/protocol';
+import type { StageSignal, ChatMessage, ClientMessage, IceConfiguration } from '@/generated/protocol';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import {
   CHAT_CHANNEL_LABEL,
@@ -20,6 +20,7 @@ interface ViewerPeerConnectionOptions {
   onStream: (stream: MediaStream) => void;
   onMetrics: (metrics: WebRtcMetrics) => void;
   onState: (connection: RTCPeerConnectionState, ice: RTCIceConnectionState) => void;
+  onMarker?: (marker: Extract<StageSignal, {kind: 'marker'}>) => void;
   onChat: (message: ChatMessage) => void;
 }
 
@@ -97,7 +98,15 @@ export class ViewerPeerConnection {
 
   /** Sends a chat envelope; queued until the presenter's channel opens. */
   public sendChat(message: ChatMessage): void {
-    const payload = encodeChatMessage(message);
+    this.#send(encodeChatMessage(message));
+  }
+
+  public signal(signal: Exclude<StageSignal, { kind: 'marker' }>): void {
+    if (signal.kind === 'point' && this.#chat?.readyState !== 'open') return;
+    this.#send(JSON.stringify(signal));
+  }
+
+  #send(payload: string): void {
     if (this.#chat?.readyState === 'open') {
       trySendChatPayload(this.#chat, payload);
     } else {
@@ -203,7 +212,17 @@ export class ViewerPeerConnection {
   #adoptChatChannel(channel: RTCDataChannel): void {
     this.#chat = channel;
     channel.onmessage = (event: MessageEvent<unknown>) => {
+      if (this.#chat !== channel) return;
       const message = decodeChatMessage(event.data);
+      if (!message && typeof event.data === 'string' && event.data.length < 1024) {
+        try {
+          const marker = JSON.parse(event.data) as StageSignal;
+          if (marker?.kind === 'marker' && typeof marker.name === 'string' && marker.name.length <= 96 &&
+              [marker.x, marker.y].every(value => Number.isInteger(value) && value >= 0 && value <= 65535)) {
+            this.#options.onMarker?.(marker);
+          }
+        } catch { /* Ignore unsupported data-channel payloads. */ }
+      }
       if (message) this.#options.onChat(message);
     };
     const flush = () => {

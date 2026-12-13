@@ -52,6 +52,7 @@ fn export_protocol() -> Result<()> {
         PeerSnapshot::decl(),
         RoomSnapshot::decl(),
         ChatMessage::decl(),
+        clarity_protocol::StageSignal::decl(),
         HostedRoom::decl(),
         FriendPresence::decl(),
         ClientMessage::decl(),

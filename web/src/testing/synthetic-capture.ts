@@ -4,6 +4,7 @@ interface SyntheticCaptureOptions {
   width: number;
   height: number;
   framesPerSecond: number;
+  audio?: boolean;
 }
 
 export function createSyntheticCapture(options: SyntheticCaptureOptions): MediaStream {
@@ -49,8 +50,22 @@ export function createSyntheticCapture(options: SyntheticCaptureOptions): MediaS
   const interval = window.setInterval(draw, 1_000 / options.framesPerSecond);
   const stream = canvas.captureStream(options.framesPerSecond);
   const track = stream.getVideoTracks()[0];
+  // Route the test tone only to WebRTC, never the local sound device.
+  const audio = options.audio && sessionStorage.getItem('clarity:test:synthetic-tone') === 'enabled'
+    ? new AudioContext() : null;
+  if (audio) {
+    const oscillator = audio.createOscillator();
+    const gain = audio.createGain();
+    gain.gain.value = 0.05;
+    const destination = audio.createMediaStreamDestination();
+    oscillator.connect(gain).connect(destination);
+    oscillator.start();
+    void audio.resume();
+    for (const tone of destination.stream.getAudioTracks()) stream.addTrack(tone);
+  }
   const monitor = window.setInterval(() => {
     if (!track || track.readyState === 'ended') {
+      void audio?.close();
       window.clearInterval(interval);
       window.clearInterval(monitor);
     }

@@ -43,12 +43,13 @@ try {
     $target = $metadata.target_directory
     $out = (New-Item -Force -ItemType Directory "$target\windows-package").FullName
     $stage = (New-Item -ItemType Directory "$out\stage-$([guid]::NewGuid())").FullName
-    foreach ($dir in 'bin','lib\gstreamer-1.0','libexec\gstreamer-1.0','share','Assets') {
+    foreach ($dir in 'bin','lib\gstreamer-1.0','share','Assets') {
         New-Item -ItemType Directory "$stage\$dir" | Out-Null
     }
     Copy-Item "$target\release\clarity.exe","$target\release\clarity-gui.exe","$gst\bin\*.dll","$($crt.FullName)\*.dll" "$stage\bin"
-    Copy-Item "$gst\lib\gstreamer-1.0\*.dll" "$stage\lib\gstreamer-1.0"
-    Copy-Item "$gst\libexec\gstreamer-1.0\gst-plugin-scanner.exe" "$stage\libexec\gstreamer-1.0"
+    # The Python plugin loader requires an external Python runtime. Clarity uses native plugins.
+    Copy-Item "$gst\lib\gstreamer-1.0\*.dll" "$stage\lib\gstreamer-1.0" -Exclude gstpython.dll
+    Copy-Item "$gst\libexec\gstreamer-1.0\gst-plugin-scanner.exe" "$stage\bin"
     Copy-Item "$repo\LICENSE" $stage
     Copy-Item "$gst\etc" $stage -Recurse
     Copy-Item "$gst\share\licenses","$gst\share\fontconfig" "$stage\share" -Recurse

@@ -12,7 +12,6 @@
 //! for everyone.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 
 use clarity_client::presenter::{
     PresenterCommand as SessionCommand, PresenterEnd, PresenterSession, PresenterSessionConfig,
@@ -109,6 +108,10 @@ impl PresenterConfig {
 
 /// Events from the presenter task (and its picker tasks) to the UI.
 enum Event {
+    Stage {
+        peer_id: String,
+        signal: clarity_protocol::StageSignal,
+    },
     Opened {
         room_id: String,
         viewer_url: String,
@@ -156,14 +159,37 @@ pub struct PresenterLink {
     profile: CaptureProfile,
     #[cfg(windows)]
     pub audio_scope: AudioScope,
+    #[cfg(windows)]
+    pub copy_on_live: bool,
+    #[cfg(windows)]
+    pub notify_first_frame: bool,
+    #[cfg(windows)]
+    pub feedback: Option<String>,
+    #[cfg(windows)]
+    pub source_label: String,
     /// The self-preview sink the broadcast writes captured frames into.
     frames: FrameSink,
-    /// The reused preview texture; kept so frames update in place.
-    texture: Option<egui::TextureHandle>,
-    last_size: Option<(u32, u32)>,
 }
 
 impl PresenterLink {
+    #[cfg(windows)]
+    pub fn copy(&mut self, url: &str, sharing: Option<SharingState>) {
+        let prefix = match sharing {
+            Some(SharingState::Live) if !self.source_label.is_empty() => {
+                format!("Sharing {}", self.source_label)
+            }
+            Some(SharingState::Live) => "Sharing".into(),
+            Some(SharingState::Paused) => "Paused".into(),
+            _ => "Room open".into(),
+        };
+        let status = if crate::quick_share::copy_invite(url).is_ok() {
+            "Link copied"
+        } else {
+            "Copy invite again"
+        };
+        self.feedback = Some(format!("{prefix} · {status}"));
+    }
+
     /// Starts the presenter lifecycle on the given runtime. Always returns a
     /// link; failures (bad server, room refused) arrive as an `Ended` status
     /// through [`pump`](Self::pump).
@@ -172,34 +198,24 @@ impl PresenterLink {
         ctx: &egui::Context,
         config: PresenterConfig,
     ) -> Self {
-        let (forward, incoming) = channel();
-        let (commands, commands_rx) = unbounded_channel();
-        let frames: FrameSink = Arc::new(Mutex::new(None));
-        let profile = config.profile;
+        let (link, commands_rx) = Self::channels(runtime, ctx, config.profile);
         #[cfg(windows)]
-        let audio_scope = config.audio_scope;
-        let emit = {
-            let forward = forward.clone();
-            let repaint = ctx.clone();
-            move |event: Event| {
+        let link = Self {
+            audio_scope: config.audio_scope,
+            ..link
+        };
+        let forward = link.forward.clone();
+        let repaint = ctx.clone();
+        runtime.spawn(run(
+            config,
+            commands_rx,
+            link.frames.clone(),
+            move |event| {
                 let _ = forward.send(event);
                 repaint.request_repaint();
-            }
-        };
-        runtime.spawn(run(config, commands_rx, frames.clone(), emit));
-        Self {
-            incoming,
-            commands,
-            runtime: runtime.clone(),
-            forward,
-            repaint: ctx.clone(),
-            profile,
-            #[cfg(windows)]
-            audio_scope,
-            frames,
-            texture: None,
-            last_size: None,
-        }
+            },
+        ));
+        link
     }
 
     /// A link to no session, for demo screenshots: commands go nowhere and
@@ -209,21 +225,38 @@ impl PresenterLink {
         ctx: &egui::Context,
         profile: CaptureProfile,
     ) -> Self {
+        Self::channels(runtime, ctx, profile).0
+    }
+
+    fn channels(
+        runtime: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        profile: CaptureProfile,
+    ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<SessionCommand>) {
         let (forward, incoming) = channel();
-        let (commands, _) = unbounded_channel();
-        Self {
-            incoming,
-            commands,
-            runtime: runtime.clone(),
-            forward,
-            repaint: ctx.clone(),
-            profile,
-            #[cfg(windows)]
-            audio_scope: AudioScope::Off,
-            frames: Arc::new(Mutex::new(None)),
-            texture: None,
-            last_size: None,
-        }
+        let (commands, receiver) = unbounded_channel();
+        (
+            Self {
+                incoming,
+                commands,
+                runtime: runtime.clone(),
+                forward,
+                repaint: ctx.clone(),
+                profile,
+                #[cfg(windows)]
+                audio_scope: AudioScope::Off,
+                #[cfg(windows)]
+                notify_first_frame: true,
+                #[cfg(windows)]
+                feedback: None,
+                #[cfg(windows)]
+                source_label: String::new(),
+                #[cfg(windows)]
+                copy_on_live: false,
+                frames: FrameSink::default(),
+            },
+            receiver,
+        )
     }
 
     /// Sends a command to the running session. Silently dropped once the
@@ -282,7 +315,16 @@ impl PresenterLink {
                     }
                 }
                 Event::Sharing(sharing) => {
+                    view.pointer.clear();
                     view.on(HostEvent::Sharing(sharing));
+                    #[cfg(windows)]
+                    if sharing == SharingState::Live
+                        && std::mem::take(&mut self.copy_on_live)
+                        && let Some(open) = view.open()
+                        && !open.closing
+                    {
+                        self.copy(&open.viewer_url, Some(sharing));
+                    }
                 }
                 Event::Expiry(seconds) => {
                     if view.open().is_some() {
@@ -331,6 +373,47 @@ impl PresenterLink {
                         .sum();
                     view.bitrate_history.record(total);
                 }
+                Event::Stage { peer_id, signal } => {
+                    use clarity_protocol::StageSignal;
+                    if view.sharing() != Some(SharingState::Live) {
+                        continue;
+                    }
+                    let Some(viewer) = view.viewers.get(&peer_id) else {
+                        continue;
+                    };
+                    let name = viewer.name.clone();
+                    match signal {
+                        StageSignal::Point { x, y }
+                            if view.pointer.point(
+                                std::time::Instant::now(),
+                                name.clone(),
+                                x,
+                                y,
+                            ) =>
+                        {
+                            self.command(SessionCommand::Marker(StageSignal::Marker {
+                                name,
+                                x,
+                                y,
+                            }));
+                            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+                        }
+                        StageSignal::FirstFrame if view.receipt.confirm() => {
+                            #[cfg(windows)]
+                            {
+                                self.feedback = self.feedback.take().or_else(|| {
+                                    self.notify_first_frame
+                                        .then(|| format!("{name} received your video"))
+                                });
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                view.notice = Some(format!("{name} received your video"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 Event::Chat { sender, text } => push_chat_message(
                     &mut view.messages,
                     ChatMessage {
@@ -343,6 +426,13 @@ impl PresenterLink {
                     view.on(HostEvent::CaptureLost(message));
                 }
                 Event::ShareFailed(message) => {
+                    #[cfg(windows)]
+                    {
+                        if std::mem::take(&mut self.copy_on_live) {
+                            self.feedback =
+                                Some("Quick Share failed. Open Clarity to choose a source.".into());
+                        }
+                    }
                     view.on(HostEvent::ShareFailed(message));
                 }
                 Event::Picked { ticket, result } => {
@@ -368,27 +458,13 @@ impl PresenterLink {
             }
         }
 
-        let frame = self.frames.lock().expect("frame lock").take();
-        if let Some(frame) = frame {
-            let size = [frame.width as usize, frame.height as usize];
-            let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame.data);
-            let dims = (frame.width, frame.height);
-            match &mut self.texture {
-                Some(texture) if self.last_size == Some(dims) => {
-                    texture.set(image, egui::TextureOptions::LINEAR);
-                }
-                _ => {
-                    self.texture = Some(ctx.load_texture(
-                        "presenter-preview",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
-            }
-            self.last_size = Some(dims);
-            view.frame_size = Some(dims);
-            view.texture = self.texture.clone();
-        }
+        crate::ui::upload_frame(
+            ctx,
+            "presenter-preview",
+            &self.frames,
+            &mut view.texture,
+            &mut view.frame_size,
+        );
 
         // Preview frames arrive off the pipeline without touching egui, so keep
         // the render loop running while sharing; otherwise the self-preview only
@@ -536,11 +612,13 @@ fn forward_update(update: PresenterUpdate, emit: &impl Fn(Event)) {
                 round_trip_ms: stats.round_trip_ms,
                 packets_lost: stats.packets_lost,
                 packets_sent: stats.packets_sent,
+                audio_target_kbps: stats.audio_target_kbps,
                 target_kbps: stats.target_kbps,
                 codec: stats.codec,
                 ..ViewerCard::default()
             },
         )),
+        PresenterUpdate::Stage { peer_id, signal } => emit(Event::Stage { peer_id, signal }),
         PresenterUpdate::Chat { sender, text, .. } => emit(Event::Chat { sender, text }),
         PresenterUpdate::CaptureLost { message } => emit(Event::CaptureLost(message)),
         PresenterUpdate::ShareFailed { message } => {

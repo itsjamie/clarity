@@ -2,11 +2,14 @@ import { useEffect, useRef } from 'react';
 
 import type { Capture } from '../session/capture-machine';
 
+import type { PointerState } from '../session/pointer-machine';
+
 interface LocalStreamPreviewProps {
+  pointer: PointerState;
   capture: Capture;
 }
 
-export function LocalStreamPreview({ capture }: LocalStreamPreviewProps) {
+export function LocalStreamPreview({ capture, pointer }: LocalStreamPreviewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const stream = capture.kind === 'live' ? capture.stream : null;
 
@@ -20,11 +23,34 @@ export function LocalStreamPreview({ capture }: LocalStreamPreviewProps) {
     };
   }, [stream]);
 
+  const markerRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const video = videoRef.current;
+    const element = markerRef.current;
+    if (!video || !element || pointer.kind !== 'visible') return;
+    const { x, y } = pointer.marker;
+    const place = () => {
+      const scale = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
+      element.style.left = video.offsetLeft + video.clientWidth / 2 + (x / 65535 - 0.5) * scale * video.videoWidth + 'px';
+      element.style.top = video.offsetTop + video.clientHeight / 2 + (y / 65535 - 0.5) * scale * video.videoHeight + 'px';
+    };
+    const observer = new ResizeObserver(place);
+    observer.observe(video);
+    video.addEventListener('resize', place);
+    return () => {
+      observer.disconnect();
+      video.removeEventListener('resize', place);
+    };
+  }, [pointer, stream]);
+
   const placeholder = placeholderCopy(capture);
   return (
     <div
       className={`presenter-stage__preview${capture.kind === 'live' ? ' presenter-stage__preview--live' : ''}${capture.kind === 'paused' ? ' presenter-stage__preview--paused' : ''}`}
     >
+      {stream && pointer.kind === 'visible' && (
+        <span ref={markerRef} className="viewer-pointer">{pointer.marker.name}</span>
+      )}
       {stream ? (
         <video
           ref={videoRef}

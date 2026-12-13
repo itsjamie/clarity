@@ -58,5 +58,5 @@ pub use playback::{
     AudioSampleSink, ConnectionState, FrameSink, IceState, Playback, PlaybackConfig, PlaybackError,
     PlaybackEvent, VideoFrame,
 };
-pub use stats::{SenderStats, StreamStats};
+pub use stats::{AudioStats, SenderStats, StreamStats};
 pub use teardown::drain_teardowns;

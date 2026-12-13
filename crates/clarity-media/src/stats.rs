@@ -7,6 +7,7 @@ use gstreamer as gst;
 /// that measurement yet, not that the stream is unhealthy.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamStats {
+    pub audio: AudioStats,
     pub bitrate_kbps: Option<u32>,
     pub packets_lost: Option<i64>,
     /// Cumulative packets received, so loss can be shown as a fraction of
@@ -40,11 +41,23 @@ pub struct SenderStats {
     /// The encoder rate currently targeted for this viewer — the adaptation
     /// controller's decision when adaptive, the configured ceiling otherwise.
     pub target_kbps: u32,
+    pub audio_target_kbps: Option<u32>,
     /// The video codec encoding this viewer's stream ("AV1", "H264", "VP8").
     pub codec: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioStats {
+    pub packets_lost: Option<i64>,
+    pub jitter_ms: Option<f64>,
+    pub concealed_samples: Option<u64>,
+    pub decoded_buffers: Option<u64>,
+    /// Decoded buffer gaps over 200 ms, including intentional pauses.
+    pub gaps: Option<u64>,
+}
+
 pub(crate) struct ParsedReport {
+    pub audio: AudioStats,
     pub bytes_received: Option<u64>,
     pub packets_lost: Option<i64>,
     pub packets_received: Option<u64>,
@@ -96,6 +109,7 @@ pub(crate) fn parse_sender_report(report: &gst::StructureRef) -> ParsedSenderRep
 /// Field types in the report vary across GStreamer versions, so every numeric
 /// read tolerates signed, unsigned, and floating representations.
 pub(crate) fn parse_report(report: &gst::StructureRef) -> ParsedReport {
+    let mut audio = AudioStats::default();
     let mut bytes_received = None;
     let mut packets_lost = None;
     let mut packets_received = None;
@@ -106,6 +120,10 @@ pub(crate) fn parse_report(report: &gst::StructureRef) -> ParsedReport {
         };
         let field = field.as_str();
         if field.starts_with("rtp-inbound-stream-stats") {
+            if entry.get::<String>("kind").as_deref() == Ok("audio") {
+                audio.packets_lost = get_i64(&entry, "packets-lost");
+                audio.jitter_ms = get_f64(&entry, "jitter").map(|s| s * 1000.);
+            }
             if let Some(bytes) = get_u64(&entry, "bytes-received") {
                 bytes_received = Some(bytes_received.unwrap_or(0) + bytes);
             }
@@ -122,6 +140,7 @@ pub(crate) fn parse_report(report: &gst::StructureRef) -> ParsedReport {
         }
     }
     ParsedReport {
+        audio,
         bytes_received,
         packets_lost,
         packets_received,
@@ -139,7 +158,7 @@ pub(crate) fn bitrate_kbps(previous: Option<&StatsBaseline>, bytes_received: u64
     Some(((delta_bytes as f64 * 8.0) / elapsed / 1000.0).round() as u32)
 }
 
-fn get_u64(structure: &gst::Structure, name: &str) -> Option<u64> {
+pub(crate) fn get_u64(structure: &gst::Structure, name: &str) -> Option<u64> {
     structure
         .get::<u64>(name)
         .ok()

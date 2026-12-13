@@ -87,6 +87,7 @@ pub struct PresenterSessionConfig {
 /// are ignored: the room is ending.
 #[derive(Debug)]
 pub enum PresenterCommand {
+    Marker(clarity_protocol::StageSignal),
     /// Send a chat message to the room as the presenter.
     Chat(String),
     /// Begin sharing this capture. Connections are untouched; the capture
@@ -120,6 +121,10 @@ pub enum PresenterCommand {
 /// Progress reports for whatever front end hosts the session.
 #[derive(Debug)]
 pub enum PresenterUpdate {
+    Stage {
+        peer_id: String,
+        signal: clarity_protocol::StageSignal,
+    },
     Signaling(SignalingState),
     /// Actual audio sources and level while the room is live.
     Audio(clarity_media::OutgoingAudio),
@@ -953,6 +958,13 @@ impl PresenterSession {
             }
         }
         match command {
+            PresenterCommand::Marker(signal) => {
+                if self.sharing == SharingState::Live
+                    && let Media::Running { broadcast, .. } = &self.media
+                {
+                    broadcast.send_marker(&signal);
+                }
+            }
             PresenterCommand::Chat(text) => {
                 if let Some(envelope) = chat_envelope(&self.display_name, &text) {
                     match &mut self.media {
@@ -1284,6 +1296,13 @@ impl PresenterSession {
 
     fn handle_broadcast(&mut self, event: BroadcastEvent) -> Result<(), PresenterError> {
         match event {
+            BroadcastEvent::Stage { peer_id, signal } => {
+                if self.sharing == SharingState::Live {
+                    let _ = self
+                        .updates
+                        .send(PresenterUpdate::Stage { peer_id, signal });
+                }
+            }
             BroadcastEvent::Chat { peer_id, text } => match ChatMessage::from_json(&text) {
                 Some(chat) => {
                     let _ = self.updates.send(PresenterUpdate::Chat {
