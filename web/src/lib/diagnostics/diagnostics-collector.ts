@@ -1,3 +1,31 @@
+import type { WebRtcMetrics } from '@/lib/webrtc/stats-collector';
+
+/** Export aggregate measurements only. Never include raw peer reports,
+ * device labels, addresses, ICE candidates or room credentials. */
+export function mediaSummary(metrics: WebRtcMetrics | null | undefined) {
+  if (!metrics) return null;
+  const audio = metrics.audio;
+  return {
+    path: metrics.candidatePath,
+    codec: metrics.codec,
+    bitrateKbps: metrics.bitrate === undefined ? undefined : Math.round(metrics.bitrate / 1000),
+    width: metrics.frameWidth,
+    height: metrics.frameHeight,
+    fps: metrics.framesPerSecond,
+    packetsLost: metrics.packetsLost,
+    jitterMs: metrics.jitterMs,
+    rttMs: metrics.roundTripTimeMs,
+    audio: audio && {
+      packetsLost: audio.packetsLost,
+      jitterMs: audio.jitterMs,
+      concealedSamples: audio.concealedSamples,
+      concealmentEvents: audio.concealmentEvents,
+      interruptions: audio.interruptions,
+      interruptionMs: audio.interruptionMs,
+    },
+  };
+}
+
 export interface DiagnosticEvent {
   at: string;
   type: string;

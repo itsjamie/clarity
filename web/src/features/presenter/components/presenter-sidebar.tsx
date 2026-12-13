@@ -11,7 +11,7 @@ import { BitrateHistoryGraph } from './bitrate-history-graph';
 interface PresenterSidebarProps {
   snapshot: RoomSnapshot | null;
   viewerUrl: string;
-  copyState: 'idle' | 'copied' | 'failed';
+  copyState: 'idle' | 'copied';
   capacityDraft: string;
   capacityValid: boolean;
   capacitySubmitting: boolean;
@@ -70,7 +70,8 @@ export function PresenterSidebar({
   const approvedViewers = snapshot?.approvedViewers ?? [];
   const pendingViewers = snapshot?.pendingViewers ?? [];
   const requiresApproval = snapshot?.accessPolicy === 'approvalRequired';
-  const connectionDescription = describeConnections(statuses.length, directCount, relayCount);
+  const active = statuses.filter((peer) => peer.connectionState === 'connected');
+  const connectionDescription = describeConnections(active.length, directCount, relayCount);
 
   const submitCapacity = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -88,9 +89,9 @@ export function PresenterSidebar({
         </div>
 
         <div className="presenter-sidebar__invite-row">
-          <code title={viewerUrl}>{safeInviteLabel(viewerUrl)}</code>
+          <code title={safeInviteLabel(viewerUrl)}>{safeInviteLabel(viewerUrl)}</code>
           <Button variant="primary" onClick={onCopyInvite} disabled={!viewerUrl || ended}>
-            {copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy link'}
+            {copyState === 'copied' ? 'Copied' : 'Copy link'}
           </Button>
         </div>
 
@@ -144,12 +145,13 @@ export function PresenterSidebar({
         </div>
 
         <p className="presenter-sidebar__bitrate">
-          <strong>{formatBitrate(aggregateBitrate)}</strong>
+          <strong>{active.length > 0 && !active.some((peer) => peer.metrics?.bitrate !== undefined)
+            ? 'Measuring…' : formatBitrate(aggregateBitrate)}</strong>
           <span>upload</span>
         </p>
         <BitrateHistoryGraph currentBitrate={aggregateBitrate} samples={bitrateHistory} />
         <div className="presenter-sidebar__health-meta">
-          <span>{statuses.length} active {statuses.length === 1 ? 'sender' : 'senders'}</span>
+          <span>{active.length} active {active.length === 1 ? 'sender' : 'senders'}</span>
           <span>Peak {formatBitrate(peakBitrate)}</span>
         </div>
       </section>
@@ -339,7 +341,7 @@ function describeConnections(statusCount: number, directCount: number, relayCoun
     return `${relayCount} relayed · ${directCount} direct`;
   }
   if (statusCount > 0 && directCount > 0) return 'Direct peer-to-peer, no server relay';
-  return 'Waiting for an active peer connection';
+  return statusCount > 0 ? 'Connected · Checking network path' : 'Waiting for an active peer connection';
 }
 
 function safeInviteLabel(viewerUrl: string): string {

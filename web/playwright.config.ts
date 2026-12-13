@@ -31,7 +31,7 @@ export default defineConfig({
         APP_ENV: 'development',
         APP_BIND_ADDRESS: `127.0.0.1:${testServerPort}`,
         PUBLIC_BASE_URL: testServerOrigin,
-        ALLOWED_ORIGINS: testWebOrigin,
+        ALLOWED_ORIGINS: [testWebOrigin, testServerOrigin].join(','),
         AUTH_RATE_LIMIT: '100',
       },
     },

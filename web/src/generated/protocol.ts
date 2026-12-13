@@ -47,6 +47,8 @@ expiresInSeconds: number, presenterConnected: boolean, pendingViewers: Array<Pee
 
 export type ChatMessage = { sender: string, text: string, };
 
+export type StageSignal = { "kind": "firstFrame" } | { "kind": "point", x: number, y: number, } | { "kind": "marker", x: number, y: number, name: string, };
+
 export type HostedRoom = { roomId: string, viewerUrl: string, viewerCount: number, sharingState: SharingState, };
 
 export type FriendPresence = { 

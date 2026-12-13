@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -97,7 +98,17 @@ export function ViewerExperience({
       }
     };
     void attemptPlayback();
-  }, [state.stream]);
+    const stream = state.stream;
+    const confirm = () => {
+      if (video.srcObject === stream && video.videoWidth > 0) session.receivedFrame(stream);
+    };
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const ticket = video.requestVideoFrameCallback(confirm);
+      return () => video.cancelVideoFrameCallback(ticket);
+    }
+    video.addEventListener('loadeddata', confirm, { once: true });
+    return () => video.removeEventListener('loadeddata', confirm);
+  }, [session, state.stream]);
   useEffect(() => {
     if (!videoRef.current) return;
     videoRef.current.muted = muted;
@@ -142,6 +153,48 @@ export function ViewerExperience({
     setMuted(next);
     saveAppSettings({ viewerMuted: next });
   };
+  const focusPoint = useRef<{ x: number; y: number } | null>(null);
+  const markerRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    const video = videoRef.current;
+    if (!viewport || !video) return;
+    const focus = focusPoint.current;
+    if (displayMode === 'pixel' && focus) {
+      viewport.scrollLeft = focus.x * video.clientWidth - viewport.clientWidth / 2;
+      viewport.scrollTop = focus.y * video.clientHeight - viewport.clientHeight / 2;
+      focusPoint.current = null;
+    }
+    const marker = state.marker;
+    const element = markerRef.current;
+    if (!marker || !element) return;
+    const place = () => {
+      const box = contentBox(video, displayMode);
+      element.style.left = (video.offsetLeft + box.left + box.width * marker.x / 65535) + 'px';
+      element.style.top = (video.offsetTop + box.top + box.height * marker.y / 65535) + 'px';
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(video);
+    return () => observer.disconnect();
+  }, [displayMode, zoom, state.marker, sourceSize]);
+
+  // Match the native room shortcut even when the viewport has lost focus.
+  useEffect(() => {
+    if (state.phase.kind !== 'admitted') return;
+    const fit = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.key.toLowerCase() !== 'f' ||
+          event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      if (event.target instanceof HTMLElement &&
+          (event.target.isContentEditable || event.target.closest('input, textarea, select, dialog, [role="dialog"]'))) return;
+      event.preventDefault();
+      setDisplayMode('fit');
+      setZoom(1);
+    };
+    window.addEventListener('keydown', fit);
+    return () => window.removeEventListener('keydown', fit);
+  }, [state.phase.kind]);
+
   const panWithKeyboard = (event: KeyboardEvent<HTMLDivElement>) => {
     if (displayMode !== 'pixel' || !viewportRef.current) return;
     const distance = event.shiftKey ? 160 : 48;
@@ -179,13 +232,11 @@ export function ViewerExperience({
   const joining = phase.kind === 'joining' || (phase.kind === 'idle' && autoJoin);
   const recovering = media === 'recovering';
   const mediaLive = media === 'connected' && admitted?.presenter === 'online';
-  const pathLabel = state.metrics?.candidatePath === 'relay'
-    ? 'relay'
-    : state.metrics?.candidatePath === 'direct'
-      ? 'direct'
-      : media === 'connected'
-        ? 'connected'
-        : 'connecting';
+  const path = state.metrics?.candidatePath;
+  const pathLabel = admitted?.presenter === 'offline' ? 'presenter offline'
+    : recovering ? 'reconnecting'
+    : media !== 'connected' ? 'connecting'
+    : path === 'relay' || path === 'direct' ? path : 'connected';
   const peerCount = (state.room?.approvedViewerCount ?? 0) + 1;
   const meta = roomMetaLine(
     roomId.slice(0, 8).toUpperCase(),
@@ -201,6 +252,7 @@ export function ViewerExperience({
       name: 'Presenter',
       path: state.metrics?.candidatePath ?? 'unknown',
       rttMs: state.metrics?.roundTripTimeMs ?? null,
+      audio: state.metrics?.audio,
       lossRatio: state.metrics?.packetLossRatio ?? null,
       codec: state.metrics?.codec ?? null,
     },
@@ -221,12 +273,30 @@ export function ViewerExperience({
       <div
         className={`video-viewport video-viewport--${displayMode}`}
         ref={viewportRef}
-        tabIndex={displayMode === 'pixel' ? 0 : -1}
+        tabIndex={0}
         onKeyDown={panWithKeyboard}
         aria-label={displayMode === 'pixel' ? 'Shared screen viewport. Use arrow keys to pan.' : 'Shared screen viewport'}
       >
         <video
           ref={videoRef}
+          title="Click for 1:1 · F to fit · Shift-click to point"
+          onResize={event => setSourceSize({ width: event.currentTarget.videoWidth, height: event.currentTarget.videoHeight })}
+          onClick={event => {
+            const video = event.currentTarget;
+            if (!video.videoWidth || sharing !== 'live' || event.detail > 1) return;
+            const rect = video.getBoundingClientRect();
+            const box = contentBox(video, displayMode);
+            const x = (event.clientX - rect.left - box.left) / box.width;
+            const y = (event.clientY - rect.top - box.top) / box.height;
+            if (x < 0 || y < 0 || x > 1 || y > 1) return;
+            viewportRef.current?.focus({ preventScroll: true });
+            if (event.shiftKey) session.point(x, y);
+            else if (displayMode !== 'pixel') {
+              focusPoint.current = { x, y };
+              setZoom(1);
+              setDisplayMode('pixel');
+            } else setDisplayMode('fit');
+          }}
           className={`shared-video shared-video--${displayMode}`}
           style={videoStyle}
           autoPlay
@@ -236,6 +306,9 @@ export function ViewerExperience({
             setSourceSize({ width: event.currentTarget.videoWidth, height: event.currentTarget.videoHeight })
           }
         />
+        {state.marker && sharing === 'live' && (
+          <span className="viewer-pointer" ref={markerRef}>{state.marker.name}</span>
+        )}
         {sharing === 'paused' ? (
           <SharingPausedSlate />
         ) : sharing === 'idle' && (media === 'connected' || media === 'recovering') ? (
@@ -449,7 +522,7 @@ export function ViewerExperience({
     return (
       <div className="app-shell viewer-shell viewer-shell--immersive room-shell">
         <RoomHeader
-          live={sharing === 'live'}
+          live={mediaLive && sharing === 'live'}
           paused={sharing === 'paused'}
           title="Shared room"
           meta={meta}
@@ -627,4 +700,12 @@ function FullscreenIcon({ active }: { active: boolean }) {
       <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
+}
+
+function contentBox(video: HTMLVideoElement, mode: DisplayMode) {
+  const { clientWidth, clientHeight, videoWidth, videoHeight } = video;
+  const scale = (mode === 'fill' ? Math.max : Math.min)(clientWidth / videoWidth, clientHeight / videoHeight);
+  const width = videoWidth * scale;
+  const height = videoHeight * scale;
+  return { width, height, left: (clientWidth - width) / 2, top: (clientHeight - height) / 2 };
 }

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 
 import { CreateRoomForm } from '@/features/room-creation/components/create-room-form';
 
@@ -10,23 +10,22 @@ export function CreateRoomDialog({
   /** The room was created and the app has moved to it. */
   onCreated: () => void;
 }) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
 
   return (
-    <div className="shell-overlay" onClick={onClose}>
-      <div
-        className="shell-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Create a room"
-        onClick={(event) => event.stopPropagation()}
-      >
+    <dialog
+      ref={ref}
+      className="shell-overlay shell-overlay--create"
+      aria-label="Create a room"
+      onCancel={onClose}
+      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+    >
+      <div className="shell-dialog">
         <div className="shell-dialog__header">
           <span className="shell-dialog__eyebrow">Create a room</span>
           <button type="button" className="shell-dialog__close" aria-label="Close" onClick={onClose}>
@@ -35,6 +34,6 @@ export function CreateRoomDialog({
         </div>
         <CreateRoomForm onCreated={onCreated} />
       </div>
-    </div>
+    </dialog>
   );
 }

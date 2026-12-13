@@ -7,7 +7,10 @@ use egui::{
     RichText, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2,
 };
 
-use crate::theme::{Palette, bold, medium, mono};
+use crate::theme::{
+    BUTTON_PADDING, BUTTON_TEXT, CARD_RADIUS, CONTROL_RADIUS, NEUTRAL_TEXT, Palette, bold, medium,
+    mono,
+};
 
 /// Proportional text (Space Grotesk regular) at a size and color.
 pub fn text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
@@ -83,7 +86,7 @@ pub fn card<R>(
     Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(11))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(inner)
         .show(ui, add)
         .inner
@@ -98,7 +101,7 @@ pub fn accent_button(ui: &mut Ui, pal: &Palette, label: &str, min_height: f32) -
         pal.accent,
         pal.accent,
         min_height,
-        13.0,
+        BUTTON_TEXT,
     )
 }
 
@@ -111,7 +114,7 @@ pub fn neutral_button(ui: &mut Ui, pal: &Palette, label: &str, min_height: f32) 
         pal.raised,
         pal.border_strong,
         min_height,
-        12.5,
+        NEUTRAL_TEXT,
     )
 }
 
@@ -138,7 +141,7 @@ fn filled_button(
     min_height: f32,
     size: f32,
 ) -> Response {
-    let padding = vec2(14.0, 0.0);
+    let padding = vec2(BUTTON_PADDING, 0.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), FontId::new(size, medium()), fg);
@@ -155,7 +158,7 @@ fn filled_button(
     let p = ui.painter();
     p.rect(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(CONTROL_RADIUS),
         bg,
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
@@ -226,9 +229,9 @@ pub fn text_field(
         v.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.border_strong);
         v.widgets.active.bg_stroke = Stroke::new(1.0, pal.accent.gamma_multiply(0.7));
-        v.widgets.inactive.corner_radius = CornerRadius::same(8);
-        v.widgets.hovered.corner_radius = CornerRadius::same(8);
-        v.widgets.active.corner_radius = CornerRadius::same(8);
+        v.widgets.inactive.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+        v.widgets.hovered.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+        v.widgets.active.corner_radius = CornerRadius::same(CONTROL_RADIUS);
         let vertical = ((height - font_size) / 2.0).round().clamp(4.0, 24.0) as i8;
         let edit = egui::TextEdit::singleline(buffer)
             .hint_text(hint)

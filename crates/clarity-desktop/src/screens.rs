@@ -1290,7 +1290,24 @@ pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             ui.spacing_mut().item_spacing = vec2(0.0, 16.0);
             identity_card(ui, pal, state);
             capture_card(ui, pal, state);
-            codec_card(ui, pal, state);
+            #[cfg(windows)]
+            settings_card(ui, pal, "Quick Share", |ui| {
+                if checkbox_row(
+                    ui,
+                    pal,
+                    state.store.settings.quick_share,
+                    "Enable Quick Share",
+                    "Start sharing and copy an invite. Anyone with the link can watch. Paste it into any chat.",
+                ) {
+                    state.store.settings.quick_share = !state.store.settings.quick_share;
+                    let _ = state.store.persist_settings();
+                }
+                crate::quick_share::settings(ui, state);
+                if let crate::quick_share::Hotkey::Unavailable(_, error) = &state.quick_hotkey {
+                    ui.label(text(error, 12.0, pal.text_dim));
+                }
+            });
+            ui.collapsing("Advanced video", |ui| codec_card(ui, pal, state));
             network_card(ui, pal, state);
         });
     });
@@ -1419,13 +1436,57 @@ fn commit_identity_names(state: &mut AppState) {
 }
 
 /// A settings section: an uppercase mono label over its content, in a card.
+/// Idle starts on expansion. A worker owns one reply channel per scan.
+/// Completion caches Ready or Failed until Refresh drops the old receiver.
+pub enum CodecScan {
+    Idle,
+    Scanning(std::sync::mpsc::Receiver<Vec<clarity_client::VideoCodecCapability>>),
+    Ready(Vec<clarity_client::VideoCodecCapability>),
+    Failed,
+}
+
+impl CodecScan {
+    fn poll(&mut self, ctx: &egui::Context) {
+        match self {
+            Self::Idle => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ctx.clone();
+                *self = Self::Scanning(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(clarity_client::video_codec_inventory());
+                    ctx.request_repaint();
+                });
+            }
+            Self::Scanning(rx) => match rx.try_recv() {
+                Ok(rows) => *self = Self::Ready(rows),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => *self = Self::Failed,
+                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+            },
+            _ => {}
+        }
+    }
+}
+
 /// The ranked codec list: every codec the engine knows, in the user's order,
 /// each labelled hardware or software so the ranking is an informed choice.
 /// Reordering persists the full explicit ranking.
 fn codec_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    use clarity_client::{VideoCodecId, video_codec_inventory};
+    use clarity_client::VideoCodecId;
     settings_card(ui, pal, "Codec preference", |ui| {
-        let inventory = video_codec_inventory();
+        if !matches!(state.codecs, CodecScan::Scanning(_))
+            && ui.button("Refresh encoders").clicked()
+        {
+            state.codecs = CodecScan::Idle;
+        }
+        state.codecs.poll(ui.ctx());
+        let CodecScan::Ready(inventory) = &state.codecs else {
+            ui.label(if matches!(state.codecs, CodecScan::Failed) {
+                "Encoder scan failed"
+            } else {
+                "Checking available encoders…"
+            });
+            return;
+        };
         // Effective order: the persisted ranking's known ids, then anything
         // it does not mention in the engine's default order — a codec added
         // by a newer build appears rather than vanishing.
@@ -1827,4 +1888,22 @@ mod tests {
         assert!(!palette_match("settings", "Create a room"));
         assert!(!palette_match("zzz", "Join Mara's room"));
     }
+}
+
+#[test]
+fn scan_results_are_cached_and_disconnected_workers_report_failure() {
+    let ctx = egui::Context::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut scan = CodecScan::Scanning(rx);
+    scan.poll(&ctx);
+    assert!(matches!(scan, CodecScan::Scanning(_)));
+    tx.send(Vec::new()).unwrap();
+    scan.poll(&ctx);
+    scan.poll(&ctx);
+    assert!(matches!(scan, CodecScan::Ready(_)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(tx);
+    scan = CodecScan::Scanning(rx);
+    scan.poll(&ctx);
+    assert!(matches!(scan, CodecScan::Failed));
 }

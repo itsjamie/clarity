@@ -2,7 +2,8 @@
 // `clarity:settings` in localStorage; the settings page (and anything else)
 // reads and writes through this module so the key layout stays a contract.
 
-import type { CaptureMode } from '@/lib/webrtc/profiles';
+import type { CodecMode } from '@/lib/webrtc/codec-capability-service';
+import type { CaptureMode, QualityStrategy } from '@/lib/webrtc/profiles';
 import {
   DEFAULT_CAPTURE_RESOLUTION,
   type CaptureResolution,
@@ -16,6 +17,8 @@ export interface AppSettings {
   forceRelay: boolean;
   /** Capture profile new presenter sessions start with. */
   captureMode: CaptureMode;
+  codecMode: CodecMode;
+  qualityStrategy: QualityStrategy;
   /** Resolution ceiling new presenter sessions request from the browser. */
   captureResolution: CaptureResolution;
   /** Whether new presenter sessions ask for system audio with the capture. */
@@ -31,6 +34,8 @@ export const APP_SETTINGS_STORAGE_KEY = 'clarity:settings';
 const DEFAULT_SETTINGS: AppSettings = {
   forceRelay: false,
   captureMode: 'text',
+  codecMode: 'auto',
+  qualityStrategy: 'adaptive',
   captureResolution: DEFAULT_CAPTURE_RESOLUTION,
   captureAudio: true,
   viewerMuted: false,
@@ -72,6 +77,10 @@ export function loadAppSettings(
       forceRelay: typeof candidate.forceRelay === 'boolean'
         ? candidate.forceRelay
         : DEFAULT_SETTINGS.forceRelay,
+      codecMode: candidate.codecMode === 'AV1' || candidate.codecMode === 'VP9' ||
+        candidate.codecMode === 'VP8' || candidate.codecMode === 'H264'
+        ? candidate.codecMode : DEFAULT_SETTINGS.codecMode,
+      qualityStrategy: candidate.qualityStrategy === 'fixed' ? 'fixed' : DEFAULT_SETTINGS.qualityStrategy,
       captureMode: isCaptureMode(candidate.captureMode)
         ? candidate.captureMode
         : DEFAULT_SETTINGS.captureMode,

@@ -14,6 +14,7 @@ type CodecCapability = SenderCapabilities['codecs'][number];
 
 export class CodecCapabilityService {
   public supportedModes(): CodecMode[] {
+    if (typeof RTCRtpSender === 'undefined') return ['auto'];
     const capabilities = RTCRtpSender.getCapabilities?.('video');
     if (!capabilities) return ['auto'];
     const mimeTypes = new Set(capabilities.codecs.map((codec) => codec.mimeType.toLowerCase()));

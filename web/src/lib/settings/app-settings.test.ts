@@ -18,6 +18,8 @@ describe('app settings', () => {
       forceRelay: false,
       captureMode: 'text',
       captureResolution: '1440p',
+      codecMode: 'auto',
+      qualityStrategy: 'adaptive',
       captureAudio: true,
       viewerMuted: false,
       viewerVolume: 70,
@@ -33,6 +35,8 @@ describe('app settings', () => {
       forceRelay: true,
       captureMode: 'motion',
       captureResolution: '4k',
+      codecMode: 'auto',
+      qualityStrategy: 'adaptive',
       captureAudio: true,
       viewerMuted: true,
       viewerVolume: 35,
@@ -49,10 +53,20 @@ describe('app settings', () => {
       forceRelay: true,
       captureMode: 'text',
       captureResolution: '1440p',
+      codecMode: 'auto',
+      qualityStrategy: 'adaptive',
       captureAudio: true,
       viewerMuted: false,
       viewerVolume: 70,
     });
+  });
+
+  it('keeps capture preferences between sessions and validates old storage', () => {
+    const storage = new FakeStorage();
+    saveAppSettings({ codecMode: 'VP8', qualityStrategy: 'fixed' }, storage);
+    expect(loadAppSettings(storage)).toMatchObject({ codecMode: 'VP8', qualityStrategy: 'fixed' });
+    storage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ codecMode: 'invalid', qualityStrategy: 1 }));
+    expect(loadAppSettings(storage)).toMatchObject({ codecMode: 'auto', qualityStrategy: 'adaptive' });
   });
 
   it('survives corrupted JSON', () => {
@@ -62,6 +76,8 @@ describe('app settings', () => {
       forceRelay: false,
       captureMode: 'text',
       captureResolution: '1440p',
+      codecMode: 'auto',
+      qualityStrategy: 'adaptive',
       captureAudio: true,
       viewerMuted: false,
       viewerVolume: 70,

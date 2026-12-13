@@ -106,6 +106,7 @@ impl WatchBanner {
 /// decoded video lands in `texture`; the rest drives the header, stage and
 /// diagnostics.
 pub struct ViewerView {
+    pub pointer: crate::host::Pointer,
     pub phase: WatchPhase,
     /// This viewer's signaling link, which can drop and resume in any phase.
     pub signaling: SignalingState,
@@ -130,6 +131,7 @@ pub struct ViewerView {
     pub stage_rect: Option<egui::Rect>,
     pub bitrate_kbps: Option<u32>,
     pub round_trip_ms: Option<f64>,
+    pub audio: clarity_client::AudioStats,
     pub packets_lost: Option<i64>,
     /// Cumulative packets received, the denominator half for loss %.
     pub packets_received: Option<u64>,
@@ -154,11 +156,13 @@ impl ViewerView {
                 .map(|invitation| invitation.room_id),
             countdown: None,
             texture: None,
+            pointer: crate::host::Pointer::Enabled,
             frame_size: None,
             native_video: false,
             stage_rect: None,
             bitrate_kbps: None,
             round_trip_ms: None,
+            audio: Default::default(),
             packets_lost: None,
             packets_received: None,
             fps: None,

@@ -1,8 +1,8 @@
-// Usage: node scripts/windows-package-smoke.mjs <unpacked MSIX directory> <clarity-server.exe>
+// Usage: node scripts/windows-package-smoke.mjs <unpacked MSIX directory> <clarity-server.exe> [--audio]
 import { spawn } from 'node:child_process';
 import { resolve, join } from 'node:path';
 import { createServer } from 'node:net';
-import { copyFile, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
@@ -29,7 +29,10 @@ try {
   if (!ready) throw new Error('Local Clarity server failed to serve the web app.');
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(GST|PKG_CONFIG|PATH$)/i.test(name)));
   env.PATH = join(process.env.SystemRoot, 'System32');
+  env.CLARITY_CONFIG_DIR = scratch;
   env.GST_REGISTRY = join(scratch, 'registry.bin');
+  env.GST_DEBUG = 'GST_PLUGIN_LOADING:3';
+  env.GST_DEBUG_FILE = join(scratch, 'plugin-loading-%p.log');
   if (process.argv.includes('--media-foundation')) {
     const bundled = join(resolve(directory), 'lib', 'gstreamer-1.0');
     const plugins = join(scratch, 'plugins');
@@ -44,7 +47,7 @@ try {
     env.PATH = join(resolve(directory), 'bin') + ';' + env.PATH;
   }
   presenter = spawn(join(resolve(directory), 'bin', 'clarity.exe'), [
-    'present', '--server', url, '--synthetic', '--no-audio', '--width', '2560', '--height', '1440',
+    'present', '--server', url, '--synthetic', ...(process.argv.includes('--audio') ? [] : ['--no-audio']), '--width', '2560', '--height', '1440',
     '--codec', 'h264', '--viewers', '4',
   ], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   const invitation = await new Promise((accept, reject) => {
@@ -61,6 +64,13 @@ try {
   process.env.CLARITY_TEST_INVITE = invitation;
   process.env.CLARITY_TEST_PRESENTER_PID = String(presenter.pid);
   await import('./windows-viewers.mjs');
+  // A missing scanner DLL can still yield a working presenter via in-process fallback.
+  for (const file of await readdir(scratch)) {
+    if (!file.startsWith('plugin-loading-')) continue;
+    const trace = await readFile(join(scratch, file), 'utf8');
+    const failure = trace.split(/\r?\n/).find(line => /Unexpected child process exit state|Failed to load plugin/i.test(line));
+    if (failure) throw new Error('The packaged GStreamer plugin scan failed: ' + failure);
+  }
 } finally {
   const stopped = [presenter, server].filter(child => child?.pid && child.exitCode === null && child.signalCode === null)
     .map(child => { const closed = once(child, 'close'); child.kill(); return closed; });

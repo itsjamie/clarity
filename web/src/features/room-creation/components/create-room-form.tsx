@@ -96,7 +96,7 @@ export function CreateRoomForm({ onCreated }: { onCreated?: () => void } = {}) {
           <ChoiceOption
             active={accessPolicy === 'public'}
             title="Anyone with the link"
-            detail="The secure invite link admits viewers immediately."
+            detail="Viewers join immediately."
             onClick={() => setAccessPolicy('public')}
           />
           <ChoiceOption
@@ -108,7 +108,7 @@ export function CreateRoomForm({ onCreated }: { onCreated?: () => void } = {}) {
           <ChoiceOption
             active={accessPolicy === 'friendsOnly'}
             title="Friends only"
-            detail="Only identity-proven friend codes you pick."
+            detail="Only the friends you select can join."
             onClick={() => setAccessPolicy('friendsOnly')}
           />
         </div>
@@ -119,8 +119,7 @@ export function CreateRoomForm({ onCreated }: { onCreated?: () => void } = {}) {
           <legend>Which friends</legend>
           {contacts.length === 0 ? (
             <p className="inline-notice inline-notice--warning">
-              Add friends first: a friends-only room needs at least one confirmed friend on its
-              allowlist.
+              Add a friend and wait for them to accept before opening a friends-only room.
             </p>
           ) : (
             <ul className="create-room__friend-list">

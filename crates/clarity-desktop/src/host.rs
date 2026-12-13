@@ -201,6 +201,8 @@ pub enum HostEffect {
 /// Written only through [`on`](Self::on) (plus the per-viewer cards and chat,
 /// which carry no lifecycle), read by the Room screen.
 pub struct PresenterView {
+    pub pointer: Pointer,
+    pub receipt: Receipt,
     pub phase: HostPhase,
     /// The last share error, shown beside the status until the next share.
     /// Kept apart from the phase: an error never changes where the room is.
@@ -225,6 +227,8 @@ impl PresenterView {
     /// A room being created.
     pub fn creating(target_ceiling_kbps: u32) -> Self {
         Self {
+            pointer: Pointer::Enabled,
+            receipt: Receipt::Waiting,
             phase: HostPhase::Creating,
             notice: None,
             countdown: None,
@@ -859,4 +863,76 @@ mod tests {
             "Couldn't open the room"
         );
     }
+}
+
+/// A room accepts one decoded-frame receipt, then remains Confirmed until dropped.
+#[derive(PartialEq, Eq)]
+pub enum Receipt {
+    Waiting,
+    Confirmed,
+}
+impl Receipt {
+    pub fn confirm(&mut self) -> bool {
+        std::mem::replace(self, Self::Confirmed) == Self::Waiting
+    }
+}
+
+/// Off rejects points. Enabled accepts one marker at a time. A newer point replaces
+/// the previous one after a short cooldown. Expiry is derived from its own timestamp.
+pub enum Pointer {
+    Off,
+    Enabled,
+    Visible {
+        at: std::time::Instant,
+        name: String,
+        x: u16,
+        y: u16,
+    },
+}
+impl Pointer {
+    pub fn clear(&mut self) {
+        if matches!(self, Self::Visible { .. }) {
+            *self = Self::Enabled;
+        }
+    }
+    pub fn toggle(&mut self) {
+        *self = if matches!(self, Self::Off) {
+            Self::Enabled
+        } else {
+            Self::Off
+        };
+    }
+    pub fn point(&mut self, now: std::time::Instant, name: String, x: u16, y: u16) -> bool {
+        match self {
+            Self::Off => return false,
+            Self::Visible { at, .. } if now.duration_since(*at).as_millis() < 250 => return false,
+            _ => {}
+        }
+        *self = Self::Visible {
+            at: now,
+            name,
+            x,
+            y,
+        };
+        true
+    }
+}
+
+#[test]
+fn disabled_points_are_dropped_and_receipts_are_once_per_room() {
+    let mut pointer = Pointer::Enabled;
+    let now = std::time::Instant::now();
+    assert!(pointer.point(now, "Sam".into(), 1, 2));
+    assert!(!pointer.point(now, "Kim".into(), 1, 2));
+    assert!(pointer.point(now + std::time::Duration::from_secs(1), "Kim".into(), 1, 2));
+    pointer.clear();
+    assert!(matches!(pointer, Pointer::Enabled));
+    pointer.toggle();
+    pointer.clear();
+    assert!(!pointer.point(now, "Kim".into(), 1, 2));
+    pointer.toggle();
+    assert!(matches!(pointer, Pointer::Enabled));
+    let mut receipt = Receipt::Waiting;
+    assert!(receipt.confirm());
+    assert!(!receipt.confirm());
 }

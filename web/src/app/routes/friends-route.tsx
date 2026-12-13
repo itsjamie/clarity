@@ -10,7 +10,7 @@ import {
 } from '@/lib/presence/presence-service';
 import { INVITE_TTL_MS } from '@/lib/identity/contacts-store';
 import { openRequests } from '@/lib/identity/dismissed-requests';
-import { initials } from '@/features/shell/lib/friend-rows';
+import { formatLastSeen, friendRows, initials } from '@/features/shell/lib/friend-rows';
 
 export function FriendsRoute() {
   const identity = useSessionState(identityStore);
@@ -19,6 +19,7 @@ export function FriendsRoute() {
   const dismissed = useSessionState(dismissedRequestsStore);
   const now = useNow(30_000);
   const [rotateError, setRotateError] = useState<string | null>(null);
+  const friends = friendRows(contacts.contacts, presence.friends).filter((row) => row.confirmed);
   const waiting = contacts.contacts.filter((contact) => !contact.confirmed);
   const invites = openRequests(presence.requests, contacts.contacts, dismissed.codes);
 
@@ -59,6 +60,25 @@ export function FriendsRoute() {
 
         <AddFriendPanel ownCode={identity.friendCode} />
       </div>
+
+      {friends.length > 0 && (
+        <section className="friends-waiting" aria-label="Your friends">
+          <div className="shell-panel__eyebrow">Friends · {friends.length}</div>
+          <div className="friends-waiting__list">
+            {friends.map((row) => (
+              <div className="friends-waiting__row" key={row.code}>
+                <span className="friend-row__avatar" aria-hidden="true">{initials(row.name)}</span>
+                <span className="friends-waiting__copy">
+                  <strong>{row.name}</strong>
+                  <span>{presence.status !== 'ready' ? 'Status unavailable' :
+                    row.online ? 'Online' : row.lastSeenSecondsAgo === null ? 'Offline' : 'Last seen ' + formatLastSeen(row) + ' ago'}</span>
+                </span>
+                {row.hosting && <a className="shell-button shell-button--join" href={row.hosting.viewerUrl}>Join</a>}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {invites.length > 0 ? (
         <div className="friends-waiting">

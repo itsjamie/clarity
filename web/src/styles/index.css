@@ -1,3 +1,5 @@
+@import './theme-values.css';
+
 :root {
   color-scheme: dark;
   /* Palette and type follow the desktop design mock (oklch, hue 260 neutrals,
@@ -5,29 +7,29 @@
   font-family: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
-  --surface-0: oklch(0.1 0.004 260);
-  --surface-1: oklch(0.125 0.005 260);
-  --surface-2: oklch(0.155 0.006 260);
-  --surface-3: oklch(0.19 0.01 260);
-  --text-strong: oklch(0.96 0.004 260);
-  --text: oklch(0.8 0.009 260);
-  --text-muted: oklch(0.62 0.012 260);
-  --line: oklch(1 0 0 / 0.09);
-  --line-strong: oklch(1 0 0 / 0.16);
-  --accent: oklch(0.64 0.19 288);
+  --surface-0: var(--clarity-page);
+  --surface-1: var(--clarity-panel);
+  --surface-2: var(--clarity-input);
+  --surface-3: var(--clarity-raised);
+  --text-strong: var(--clarity-text-bright);
+  --text: var(--clarity-text);
+  --text-muted: var(--clarity-text-muted);
+  --line: var(--clarity-border);
+  --line-strong: var(--clarity-border-strong);
+  --accent: var(--clarity-accent);
   --accent-hover: oklch(0.7 0.17 288);
-  --accent-soft: oklch(0.64 0.19 288 / 0.16);
-  --accent-ink: oklch(0.17 0.03 288);
-  --success: oklch(0.72 0.14 155);
+  --accent-soft: var(--clarity-accent-dim);
+  --accent-ink: var(--clarity-on-accent);
+  --success: var(--clarity-green);
   --success-soft: oklch(0.25 0.045 155);
-  --warning: oklch(0.79 0.13 80);
+  --warning: var(--clarity-amber);
   --warning-soft: oklch(0.27 0.04 80);
-  --danger: oklch(0.68 0.17 25);
+  --danger: var(--clarity-red);
   --danger-soft: oklch(0.26 0.05 25);
   --focus: oklch(0.78 0.15 288);
   --shadow-low: 0 8px 30px oklch(0 0 0 / 0.35);
   --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
-  --radius-sm: 7px;
+  --radius-sm: var(--clarity-control-radius);
   --radius-md: 9px;
   --radius-lg: 14px;
 }
@@ -180,13 +182,13 @@ code,
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 0 14px;
+  padding: 0 var(--clarity-button-padding);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   cursor: pointer;
   color: var(--text-strong);
-  font-size: 0.83rem;
-  font-weight: 620;
+  font-size: var(--clarity-button-text);
+  font-weight: 500;
   line-height: 1;
   text-decoration: none;
   transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -725,15 +727,15 @@ code,
   50% { opacity: 1; transform: scaleY(1); }
 }
 
-.viewer-stage { width: 100%; height: 100%; min-height: 0; position: relative; overflow: hidden; background: oklch(0.085 0.004 260); }
+.viewer-stage { width: 100%; height: 100%; min-height: 0; position: relative; overflow: hidden; background: var(--clarity-stage); }
 .video-viewport { position: absolute; inset: 0; min-width: 0; min-height: 0; display: grid; place-items: center; overflow: hidden; }
 .video-viewport--pixel { display: block; overflow: auto; }
-.shared-video { display: block; background: oklch(0.085 0.004 260); }
+.shared-video { display: block; background: var(--clarity-stage); }
 .shared-video--fit { width: 100%; height: 100%; object-fit: contain; }
 .shared-video--fill { width: 100%; height: 100%; object-fit: cover; }
 .shared-video--pixel { width: var(--source-width); height: var(--source-height); max-width: none; object-fit: fill; }
-.negotiating-overlay { position: absolute; inset: 0; display: grid; place-items: center; color: oklch(0.58 0.012 260); background: oklch(0.085 0.004 260); font-family: var(--font-mono); font-size: 0.76rem; letter-spacing: 0.035em; }
-.viewer-sharing-paused { position: absolute; inset: 0; z-index: 2; display: grid; place-content: center; justify-items: center; gap: 10px; padding: 32px; color: oklch(0.66 0.012 260); background: oklch(0.125 0.005 260); text-align: center; }
+.negotiating-overlay { position: absolute; inset: 0; display: grid; place-items: center; color: oklch(0.58 0.012 260); background: var(--clarity-stage); font-family: var(--font-mono); font-size: 0.76rem; letter-spacing: 0.035em; }
+.viewer-sharing-paused { position: absolute; inset: 0; z-index: 2; display: grid; place-content: center; justify-items: center; gap: 10px; padding: 32px; color: oklch(0.66 0.012 260); background: var(--clarity-panel); text-align: center; }
 .viewer-sharing-paused__icon { width: 62px; height: 62px; margin-bottom: 10px; display: flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid oklch(1 0 0 / 0.14); border-radius: 50%; color: oklch(0.7 0.05 288); }
 .viewer-sharing-paused__icon i { width: 7px; height: 25px; border-radius: 2px; background: currentColor; }
 .viewer-sharing-paused strong { color: oklch(0.96 0.004 260); font-size: 1.75rem; font-weight: 650; letter-spacing: -0.025em; }

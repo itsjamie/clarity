@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 
+import logo from '@/assets/clarity-logo.svg';
 import { useSessionState } from '@/hooks/use-session-state';
 import {
   contactsStore,
@@ -36,6 +37,14 @@ export function ShellSidebar({
 
   return (
     <aside className="shell-sidebar">
+      <div className="shell-sidebar__top">
+        <NavLink end to="/" className="shell-brand"><img src={logo} alt="" />Clarity Share</NavLink>
+        <nav aria-label="Main navigation" className="shell-nav">
+          <NavLink end to="/">Home</NavLink>
+          <NavLink to="/friends">Friends{invites.length ? ' (' + invites.length + ')' : ''}</NavLink>
+          <NavLink to="/settings">Settings</NavLink>
+        </nav>
+      </div>
       <div className="shell-sidebar__actions">
         <button type="button" className="shell-button shell-button--accent" onClick={onCreateRoom}>
           Create room{createRoomHint ? <> <kbd>{createRoomHint}</kbd></> : null}
@@ -52,7 +61,7 @@ export function ShellSidebar({
           <span>{live.length}</span>
         </div>
         {live.length === 0 ? (
-          <p className="shell-sidebar__quiet">No friend rooms open.</p>
+          <p className="shell-sidebar__quiet">{presence.status === 'ready' ? 'No friend rooms open.' : 'Friend rooms unavailable.'}</p>
         ) : (
           live.map((row) => <LiveRoomCard key={row.code} row={row} />)
         )}
@@ -90,7 +99,7 @@ export function ShellSidebar({
         </span>
         <span className="shell-sidebar__identity-copy">
           <strong>
-            {identity.displayName ? `${identity.displayName} · ${identity.deviceLabel}` : 'You'}
+            {identity.displayName || 'You'}
           </strong>
           <span>{identity.friendCode ?? 'no identity yet'}</span>
         </span>

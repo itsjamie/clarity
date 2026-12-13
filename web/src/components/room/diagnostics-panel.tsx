@@ -3,6 +3,7 @@ import {
   bitratePeak,
   type BitrateSample,
 } from '@/lib/metrics/bitrate-history';
+import type { WebRtcMetrics } from '@/lib/webrtc/stats-collector';
 import type { CandidatePath } from '@/lib/webrtc/candidate-pair-classifier';
 import { formatBitrate, formatPercent } from '@/utils/format';
 
@@ -13,6 +14,7 @@ export interface PeerDiagnosticsRow {
   name: string;
   path: CandidatePath | 'unknown';
   rttMs: number | null;
+  audio?: WebRtcMetrics['audio'];
   lossRatio: number | null;
   codec: string | null;
   note?: string | null;
@@ -64,6 +66,15 @@ export function DiagnosticsPanel({
                 <span><span>loss</span><span>{peer.lossRatio === null ? '—' : formatPercent(peer.lossRatio)}</span></span>
                 <span><span>codec</span><span>{peer.codec ?? '—'}</span></span>
               </div>
+              {peer.audio && (
+                <div className="room-diag__note">
+                  Audio · {peer.audio.packetsLost ?? '—'} packets lost · {peer.audio.jitterMs?.toFixed(1) ?? '—'} ms jitter
+                  {peer.audio.concealedSamples !== undefined && <> · {peer.audio.concealedSamples} concealed samples</>}
+                  {peer.audio.concealmentEvents !== undefined && <> · {peer.audio.concealmentEvents} concealment events</>}
+                  {peer.audio.interruptions !== undefined && <> · {peer.audio.interruptions} interruptions</>}
+                  {peer.audio.interruptionMs !== undefined && <> ({peer.audio.interruptionMs.toFixed(0)} ms)</>}
+                </div>
+              )}
               {peer.note ? <div className="room-diag__note">{peer.note}</div> : null}
             </div>
           ))}

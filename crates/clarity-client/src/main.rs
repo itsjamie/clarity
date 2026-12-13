@@ -626,6 +626,7 @@ fn report_presenter(update: PresenterUpdate) {
             );
         }
         PresenterUpdate::ViewerLeft { peer_id } => info!(viewer = %peer_id, "viewer left"),
+        PresenterUpdate::Stage { .. } => {}
         PresenterUpdate::Chat {
             peer_id,
             sender,
@@ -734,6 +735,7 @@ fn report(update: ViewerUpdate) {
             ViewerPhase::Negotiating => info!("setting up the stream"),
             ViewerPhase::Live => info!("live — the stream window is open"),
         },
+        ViewerUpdate::Marker { .. } => {}
         ViewerUpdate::Chat { sender, text } => info!("chat: {sender}: {text}"),
         // The CLI never requests the native overlay (`native: None` above).
         ViewerUpdate::NativeSurface(_) => {}

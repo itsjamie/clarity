@@ -79,6 +79,11 @@ pub enum IceState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaybackEvent {
+    Marker {
+        x: u16,
+        y: u16,
+        name: String,
+    },
     /// The SDP answer to relay to the presenter.
     Answer {
         sdp: String,
@@ -150,6 +155,9 @@ struct Shared {
     codec: Mutex<Option<String>>,
     volume: Mutex<Volume>,
     stats_baseline: Mutex<Option<StatsBaseline>>,
+    opus: Mutex<gst::glib::WeakRef<gst::Element>>,
+    audio_gaps: Arc<AtomicU64>,
+    decoded_audio_buffers: Arc<AtomicU64>,
     /// Decoded frames are written here when set; otherwise video opens a window.
     frames: Option<FrameSink>,
     /// Decoded audio samples land here when set; otherwise audio plays.
@@ -297,6 +305,9 @@ impl Playback {
                 element: None,
             }),
             stats_baseline: Mutex::new(None),
+            opus: Mutex::default(),
+            audio_gaps: Arc::default(),
+            decoded_audio_buffers: Arc::default(),
             frames: config.frames.clone(),
             audio_samples: config.audio_samples.clone(),
             native,
@@ -408,6 +419,17 @@ impl Playback {
         Ok(())
     }
 
+    /// Send a transient pointer only when the channel is already open.
+    pub fn point(&self, x: u16, y: u16) {
+        let channel = match &*self.shared.chat.lock().expect("chat lock") {
+            ChatLink::Open(channel) => channel.clone(),
+            _ => return,
+        };
+        if let Ok(text) = serde_json::to_string(&clarity_protocol::StageSignal::Point { x, y }) {
+            crate::broadcast::send_chat_string(Some(&channel), &text);
+        }
+    }
+
     /// Sends a chat message to the presenter. Messages sent before the data
     /// channel is open are queued and flushed on open, so nothing typed
     /// during negotiation is lost; once the channel has closed they are
@@ -444,6 +466,13 @@ impl Playback {
             let events = shared.events.clone();
             channel.connect_on_message_string(move |_channel, message| {
                 if let Some(text) = message
+                    && text.len() < 1024
+                    && let Ok(clarity_protocol::StageSignal::Marker { x, y, name }) =
+                        serde_json::from_str(text)
+                    && name.chars().count() <= 48
+                {
+                    let _ = events.send(PlaybackEvent::Marker { x, y, name });
+                } else if let Some(text) = message
                     && ChatMessage::from_json(text).is_some()
                 {
                     let _ = events.send(PlaybackEvent::Chat {
@@ -683,6 +712,19 @@ fn attach_stream(
     {
         let pipeline_weak = pipeline.downgrade();
         let shared = Arc::clone(shared);
+        let weak = Arc::downgrade(&shared);
+        decode
+            .downcast_ref::<gst::Bin>()
+            .expect("decodebin")
+            .connect_deep_element_added(move |_, _, child| {
+                if child.factory().is_some_and(|f| f.name() == "opusdec") {
+                    child.set_property("plc", true);
+                    child.set_property("use-inband-fec", true);
+                    if let Some(shared) = weak.upgrade() {
+                        *shared.opus.lock().expect("opus lock") = child.downgrade();
+                    }
+                }
+            });
         decode.connect_pad_added(move |_, decoded_pad| {
             let Some(pipeline) = pipeline_weak.upgrade() else {
                 return;
@@ -730,7 +772,14 @@ fn attach_sink(
         // included — not the one-shot values negotiation produced.
         let probe_shared = Arc::clone(shared);
         pad.add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
-            probe_shared.frames_decoded.fetch_add(1, Ordering::Relaxed);
+            if probe_shared.frames_decoded.fetch_add(1, Ordering::Relaxed) == 0
+                && let Ok(text) = serde_json::to_string(&clarity_protocol::StageSignal::FirstFrame)
+            {
+                let channel = probe_shared.chat.lock().expect("chat lock").send(&text);
+                if let Some(channel) = channel {
+                    crate::broadcast::send_chat_string(Some(&channel), &text);
+                }
+            }
             if let Some(caps) = pad.current_caps()
                 && let Some(video) = caps.structure(0)
                 && let (Ok(width), Ok(height)) =
@@ -768,6 +817,22 @@ fn attach_sink(
                 .collect::<Result<_, _>>()?,
         }
     } else if media.name().starts_with("audio/") {
+        let gaps = Arc::clone(&shared.audio_gaps);
+        let decoded = Arc::clone(&shared.decoded_audio_buffers);
+        let last = Mutex::new(None);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            decoded.fetch_add(1, Ordering::Relaxed);
+            let now = Instant::now();
+            if last
+                .lock()
+                .expect("audio gap lock")
+                .replace(now)
+                .is_some_and(|t| now.duration_since(t) > Duration::from_millis(200))
+            {
+                gaps.fetch_add(1, Ordering::Relaxed);
+            }
+            gst::PadProbeReturn::Ok
+        });
         if let Some(samples) = &shared.audio_samples {
             // The content-assertion tap: decoded audio, normalized to mono
             // f32 at 48 kHz, accumulates in the slot instead of playing.
@@ -1142,7 +1207,14 @@ fn request_stats(webrtc: &gst::Element, shared: &Arc<Shared>) {
         let Ok(Some(report)) = reply else {
             return;
         };
-        let parsed = stats::parse_report(report);
+        let mut parsed = stats::parse_report(report);
+        if let Some(decoder) = shared.opus.lock().expect("opus lock").upgrade() {
+            parsed.audio.gaps = Some(shared.audio_gaps.load(Ordering::Relaxed));
+            parsed.audio.decoded_buffers =
+                Some(shared.decoded_audio_buffers.load(Ordering::Relaxed));
+            let counters = decoder.property::<gst::Structure>("stats");
+            parsed.audio.concealed_samples = stats::get_u64(&counters, "plc-num-samples");
+        }
         let bitrate = parsed.bytes_received.and_then(|bytes| {
             let mut baseline = shared.stats_baseline.lock().expect("stats lock");
             let bitrate = stats::bitrate_kbps(baseline.as_ref(), bytes);
@@ -1170,6 +1242,7 @@ fn request_stats(webrtc: &gst::Element, shared: &Arc<Shared>) {
             fps
         };
         let _ = shared.events.send(PlaybackEvent::Stats(StreamStats {
+            audio: parsed.audio,
             bitrate_kbps: bitrate,
             packets_lost: parsed.packets_lost,
             packets_received: parsed.packets_received,
@@ -1194,6 +1267,8 @@ fn end(shared: &Shared, reason: &str) {
 pub(crate) fn ensure_gstreamer() -> Result<(), PlaybackError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
+        #[cfg(windows)]
+        use_bundled_plugin_scanner();
         gst::init().map_err(|error| error.to_string())?;
         // Registered once, here, rather than as part of a plugin: the
         // OnceLock guarantees this body runs at most once even if
@@ -1202,6 +1277,23 @@ pub(crate) fn ensure_gstreamer() -> Result<(), PlaybackError> {
     })
     .clone()
     .map_err(PlaybackError::Init)
+}
+
+#[cfg(windows)]
+fn use_bundled_plugin_scanner() {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    // Windows resolves the scanner's DLL imports relative to the scanner itself.
+    // The MSIX puts it beside Clarity and the runtime DLLs in bin.
+    let scanner = executable.with_file_name("gst-plugin-scanner.exe");
+    if scanner.is_file() {
+        // SAFETY: Windows supports process environment updates on multithreaded programs.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("GST_PLUGIN_SCANNER_1_0", scanner);
+        }
+    }
 }
 
 #[cfg(test)]

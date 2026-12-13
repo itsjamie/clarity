@@ -65,7 +65,10 @@ export function PresenterStage({
         </div>
       </header>
 
-      <LocalStreamPreview capture={capture} />
+      <LocalStreamPreview capture={capture} pointer={state.pointer} />
+      {state.receipt.kind === 'received' && capture.kind === 'live' && (
+        <div className="presenter-stage__receipt" role="status">{state.receipt.name} received your video</div>
+      )}
 
       <div className="presenter-stage__toolbar" aria-label="Sharing controls">
         <fieldset className="presenter-stage__mode" disabled={ended}>

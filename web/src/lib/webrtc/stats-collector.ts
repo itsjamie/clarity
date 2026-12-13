@@ -5,6 +5,14 @@ import {
 } from './candidate-pair-classifier';
 
 export interface WebRtcMetrics {
+  audio?: {
+    packetsLost?: number;
+    jitterMs?: number;
+    concealedSamples?: number;
+    concealmentEvents?: number;
+    interruptions?: number;
+    interruptionMs?: number;
+  };
   bitrate?: number;
   frameWidth?: number;
   frameHeight?: number;
@@ -89,7 +97,19 @@ export class WebRtcStatsCollector {
     const candidate = classifyCandidatePair(reports);
     const codecId = stringValue(primary.codecId);
     const codec = codecId ? reports.find((report) => report.id === codecId) : undefined;
+    const audio = reports.find((report) =>
+      report.kind === 'audio' &&
+      report.type === (this.#direction === 'outbound' ? 'remote-inbound-rtp' : 'inbound-rtp'),
+    );
     const metrics: WebRtcMetrics = {
+      audio: audio ? {
+        packetsLost: numberValue(audio.packetsLost),
+        jitterMs: secondsToMilliseconds(numberValue(audio.jitter)),
+        concealedSamples: numberValue(audio.concealedSamples),
+        concealmentEvents: numberValue(audio.concealmentEvents),
+        interruptions: numberValue(audio.interruptionCount),
+        interruptionMs: secondsToMilliseconds(numberValue(audio.totalInterruptionDuration)),
+      } : undefined,
       bitrate,
       frameWidth: numberValue(primary.frameWidth),
       frameHeight: numberValue(primary.frameHeight),

@@ -67,6 +67,7 @@ impl ViewerPhase {
 /// What a host asks the running session to do.
 #[derive(Debug)]
 pub enum ViewerCommand {
+    Point(u16, u16),
     /// Send a chat message to the room.
     Chat(String),
     /// Playback volume, `0.0` (muted) to `1.0`.
@@ -83,6 +84,11 @@ pub enum ViewerCommand {
 /// Progress reports for whatever front end hosts the session.
 #[derive(Debug)]
 pub enum ViewerUpdate {
+    Marker {
+        x: u16,
+        y: u16,
+        name: String,
+    },
     Signaling(SignalingState),
     Phase(ViewerPhase),
     SharingState(SharingState),
@@ -518,6 +524,11 @@ impl ViewerSession {
 
     fn handle_command(&mut self, command: ViewerCommand) -> Option<EndReason> {
         match command {
+            ViewerCommand::Point(x, y) => {
+                if let Media::Active { playback, .. } = &self.media {
+                    playback.point(x, y)
+                }
+            }
             ViewerCommand::Chat(text) => {
                 let sender = self
                     .display_name
@@ -734,6 +745,9 @@ impl ViewerSession {
             }
             PlaybackEvent::Stats(stats) => {
                 let _ = self.updates.send(ViewerUpdate::Stats(stats));
+            }
+            PlaybackEvent::Marker { x, y, name } => {
+                let _ = self.updates.send(ViewerUpdate::Marker { x, y, name });
             }
             PlaybackEvent::Chat { text } => match ChatMessage::from_json(&text) {
                 Some(chat) => {

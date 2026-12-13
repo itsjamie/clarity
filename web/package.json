@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "dev:test": "cross-env VITE_ENABLE_SYNTHETIC_CAPTURE=true vite --mode test",
+    "generate:theme": "node scripts/generate-theme.mjs",
     "generate:validators": "node scripts/generate-validators.mjs",
     "assert:production": "node scripts/assert-production-build.mjs",
     "assert:dist": "node scripts/assert-production-dist.mjs",

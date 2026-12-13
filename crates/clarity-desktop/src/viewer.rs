@@ -24,6 +24,11 @@ use crate::state::{ChatMessage, RoomCountdown, push_chat_message};
 use crate::watch::{ViewerView, WatchEnd, WatchEvent};
 
 enum Event {
+    Marker {
+        x: u16,
+        y: u16,
+        name: String,
+    },
     Phase(ViewerPhase),
     Connection(ConnectionState),
     Signaling(SignalingState),
@@ -33,6 +38,7 @@ enum Event {
     Stats {
         bitrate_kbps: Option<u32>,
         round_trip_ms: Option<f64>,
+        audio: clarity_client::AudioStats,
         packets_lost: Option<i64>,
         packets_received: Option<u64>,
         fps: Option<f64>,
@@ -189,6 +195,7 @@ impl ViewerLink {
                 Event::Stats {
                     bitrate_kbps,
                     round_trip_ms,
+                    audio,
                     packets_lost,
                     packets_received,
                     fps,
@@ -198,6 +205,7 @@ impl ViewerLink {
                 } => {
                     view.bitrate_kbps = bitrate_kbps;
                     view.round_trip_ms = round_trip_ms;
+                    view.audio = audio;
                     view.packets_lost = packets_lost;
                     view.packets_received = packets_received;
                     view.fps = fps;
@@ -212,6 +220,10 @@ impl ViewerLink {
                     {
                         view.frame_size = Some((w, h));
                     }
+                }
+                Event::Marker { x, y, name } => {
+                    view.pointer.point(std::time::Instant::now(), name, x, y);
+                    ctx.request_repaint_after(std::time::Duration::from_secs(2));
                 }
                 Event::Chat { sender, text } => push_chat_message(
                     &mut view.messages,
@@ -289,6 +301,7 @@ fn forward_update(update: ViewerUpdate, emit: &impl Fn(Event)) {
         ViewerUpdate::Stats(stats) => emit(Event::Stats {
             bitrate_kbps: stats.bitrate_kbps,
             round_trip_ms: stats.round_trip_ms,
+            audio: stats.audio,
             packets_lost: stats.packets_lost,
             packets_received: stats.packets_received,
             fps: stats.frames_per_second,
@@ -296,6 +309,7 @@ fn forward_update(update: ViewerUpdate, emit: &impl Fn(Event)) {
             width: stats.width,
             height: stats.height,
         }),
+        ViewerUpdate::Marker { x, y, name } => emit(Event::Marker { x, y, name }),
         ViewerUpdate::Chat { sender, text } => emit(Event::Chat { sender, text }),
         ViewerUpdate::NativeSurface(surface) => emit(Event::NativeSurface(surface)),
         ViewerUpdate::PresenterConnected(connected) => {

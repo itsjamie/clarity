@@ -7,7 +7,7 @@ import type {
 import { PROTOCOL_VERSION, signalingUrl } from '@/config/environment';
 import type { ExternalStateStore } from '@/hooks/use-session-state';
 import { ChatLog } from '@/lib/chat/chat-log';
-import { DiagnosticsCollector } from '@/lib/diagnostics/diagnostics-collector';
+import { DiagnosticsCollector, mediaSummary } from '@/lib/diagnostics/diagnostics-collector';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { identityStore } from '@/lib/presence/presence-service';
 import { SignalingClient } from '@/lib/signaling/signaling-client';
@@ -37,6 +37,7 @@ export interface ViewerRoom {
 }
 
 export interface ViewerSessionState {
+  marker: { x: number; y: number; name: string } | null;
   /**
    * Where this viewer is: admission, media, presenter, sharing, and its own
    * signaling. The one source for every status the viewer UI shows.
@@ -87,6 +88,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
   /** Ids of the requests this session sent, oldest first. */
   readonly #sentRequestIds = new Set<string>();
   #state: ViewerSessionState = {
+    marker: null,
     phase: INITIAL_VIEWER_PHASE,
     nameEditor: CLOSED_NAME_EDITOR,
     room: null,
@@ -139,6 +141,12 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
         this.#diagnostics.record('connection.state', { connectionState, iceState });
         this.#dispatch({ type: 'connection', state: connectionState });
       },
+      onMarker: (marker) => {
+        this.#patch({ marker });
+        setTimeout(() => {
+          if (this.#state.marker === marker) this.#patch({ marker: null });
+        }, 2000);
+      },
       onChat: (message) => this.chat.addMessage(message.sender, message.text),
     });
     this.#signaling.connect();
@@ -148,6 +156,14 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
   public disconnect(): void {
     this.#teardown(true);
     this.#dispatch({ type: 'leave' });
+  }
+
+  public receivedFrame(stream: MediaStream): void {
+    if (this.#state.stream === stream) this.#peer?.signal({ kind: 'firstFrame' });
+  }
+
+  public point(x: number, y: number): void {
+    this.#peer?.signal({ kind: 'point', x: Math.round(x * 65535), y: Math.round(y * 65535) });
   }
 
   public sendChat(text: string): void {
@@ -199,6 +215,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
         signaling: this.#signaling?.state ?? 'closed',
         phase: describeViewerPhase(this.#state.phase),
         connectionState: this.#peer?.connectionState ?? 'closed',
+        media: mediaSummary(this.#state.metrics),
         roomExpiresAt: this.#state.room?.expiresAt,
       }),
       null,
@@ -452,7 +469,11 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
   }
 
   #patch(patch: Partial<ViewerSessionState>): void {
-    this.#state = { ...this.#state, ...patch };
+    const next = { ...this.#state, ...patch };
+    if (next.stream !== this.#state.stream || next.phase.kind !== 'admitted' || next.phase.sharing !== 'live') {
+      next.marker = null;
+    }
+    this.#state = next;
     this.#listeners.forEach((listener) => listener());
   }
 }

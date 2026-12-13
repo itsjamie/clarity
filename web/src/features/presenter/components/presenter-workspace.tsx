@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useReducer, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
+import { inviteCopyTransition } from '../session/invite-copy-machine';
 import { Button } from '@/components/ui/button';
 import {
   PUBLIC_ROOM_VIEWERS,
@@ -59,7 +60,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   const identityDisplayName = useSessionState(identityStore).displayName;
   const now = useNow();
   const navigate = useNavigate();
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [copy, dispatchCopy] = useReducer(inviteCopyTransition, { kind: 'idle' });
   const [confirmClose, setConfirmClose] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>('chat');
   const { theatre, toggleTheatre } = useTheatreMode();
@@ -76,10 +77,10 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   }, [identityDisplayName, session]);
 
   useEffect(() => {
-    if (copyState !== 'copied') return;
-    const timer = window.setTimeout(() => setCopyState('idle'), 2_000);
+    if (copy.kind !== 'copied') return;
+    const timer = window.setTimeout(() => dispatchCopy({ kind: 'reset', request: copy.request }), 2_000);
     return () => window.clearTimeout(timer);
-  }, [copyState]);
+  }, [copy]);
 
   const { capture } = state;
   const ended = capture.kind === 'ended';
@@ -134,9 +135,13 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   const capacityDraft = capacityDraftValue(state.capacityDraft, state.snapshot?.maximumViewers ?? null);
   const parsedCapacity = Number(capacityDraft);
   const requestedProfile = initialProfile(state.captureMode);
-  const directCount = statuses.filter((status) => status.metrics?.candidatePath === 'direct').length;
-  const relayCount = statuses.filter((status) => status.metrics?.candidatePath === 'relay').length;
-  const pathLabel = relayCount > 0 ? 'relay' : directCount > 0 ? 'direct' : 'waiting';
+  const connectedPeers = statuses.filter((peer) => peer.connectionState === 'connected');
+  const directCount = connectedPeers.filter((status) => status.metrics?.candidatePath === 'direct').length;
+  const relayCount = connectedPeers.filter((status) => status.metrics?.candidatePath === 'relay').length;
+  const pathLabel = relayCount > 0 && directCount > 0 ? 'mixed'
+    : relayCount > 0 ? 'relay' : directCount > 0 ? 'direct'
+    : connectedPeers.length ? 'connected'
+    : approvedViewerCount ? 'connecting' : 'waiting';
   const expiresIn = state.snapshot ? formatRemaining(state.snapshot.expiresAt, now) : null;
   const meta = roomMetaLine(
     props.roomId.slice(0, 8).toUpperCase(),
@@ -152,6 +157,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
       name: viewer.displayName || 'Unnamed viewer',
       path: status?.metrics?.candidatePath ?? 'unknown',
       rttMs: status?.metrics?.roundTripTimeMs ?? null,
+      audio: status?.metrics?.audio,
       lossRatio: status?.metrics?.packetLossRatio ?? null,
       codec: status?.metrics?.codec ?? null,
       note: status?.lastAdaptationReason ?? null,
@@ -159,11 +165,13 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   });
 
   const copyInvite = async () => {
+    const request = Symbol();
+    dispatchCopy({ kind: 'start', request });
     try {
       await navigator.clipboard.writeText(state.viewerUrl);
-      setCopyState('copied');
+      dispatchCopy({ kind: 'success', request });
     } catch {
-      setCopyState('failed');
+      dispatchCopy({ kind: 'blocked', request });
     }
   };
 
@@ -203,12 +211,29 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
         title="Your room"
         meta={meta}
       >
+        {capture.kind === 'live' && (
+          <Button variant="secondary" onClick={() => session.togglePointers()}>
+            {state.pointer.kind === 'disabled' ? 'Pointers off' : 'Pointers on'}
+          </Button>
+        )}
+        <Button
+          className="room-copy"
+          variant="secondary"
+          disabled={!state.viewerUrl || copy.kind === 'copying'}
+          onClick={() => void copyInvite()}
+          aria-live="polite"
+        >
+          {copy.kind === 'copied' ? 'Copied!' : 'Copy invite'}
+        </Button>
         <SharingControls capture={capture} connected={connected} session={session} />
         <Button
           variant="quiet"
           onClick={() => {
             if (theatre) setTheatreChatOpen((value) => !value);
-            else setPanelTab('chat');
+            else {
+              setPanelTab('chat');
+              document.querySelector('.room-panel')?.scrollIntoView({ block: 'nearest' });
+            }
           }}
         >
           Chat
@@ -231,6 +256,15 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
         <Button variant="danger" onClick={() => setConfirmClose(true)}>Close room</Button>
       </RoomHeader>
 
+      {copy.kind === 'manual' && (
+        <div className="room-copy-fallback" role="status">
+          <label htmlFor="manual-invite">Clipboard blocked. Select and copy this link.</label>
+          <input id="manual-invite" type="text" autoComplete="off" spellCheck={false} readOnly value={state.viewerUrl}
+            onFocus={(event) => event.currentTarget.select()}
+            onClick={(event) => event.currentTarget.select()} />
+          <Button onClick={() => dispatchCopy({ kind: 'reset', request: copy.request })}>Done</Button>
+        </div>
+      )}
       {confirmClose ? (
         <div className="room-confirm" role="alert">
           <span>Closing this room ends it for everyone watching.</span>
@@ -319,7 +353,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
               <PresenterSidebar
                 snapshot={state.snapshot}
                 viewerUrl={state.viewerUrl}
-                copyState={copyState}
+                copyState={copy.kind === 'copied' ? 'copied' : 'idle'}
                 capacityDraft={capacityDraft}
                 capacityValid={isValidViewerLimit(parsedCapacity)}
                 capacitySubmitting={state.capacityDraft.kind === 'submitting'}

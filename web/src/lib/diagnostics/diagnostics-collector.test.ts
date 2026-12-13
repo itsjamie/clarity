@@ -1,6 +1,19 @@
-import { DiagnosticsCollector } from './diagnostics-collector';
+import { DiagnosticsCollector, mediaSummary } from './diagnostics-collector';
 
 describe('sanitized diagnostics export', () => {
+  it('reports audio and video health without raw peer or device metadata', () => {
+    const sample = {
+      sampledAt: 0, candidatePath: 'direct' as const, bitrate: 1_200_000, roundTripTimeMs: 32,
+      audio: { concealedSamples: 960, interruptions: 1 }, deviceLabel: 'private',
+    };
+    const report = new DiagnosticsCollector().export({ media: mediaSummary(sample) });
+    expect(report.context.media).toMatchObject({
+      path: 'direct', bitrateKbps: 1200, rttMs: 32, audio: { concealedSamples: 960, interruptions: 1 },
+    });
+    expect(JSON.stringify(report)).not.toContain('private');
+    expect(mediaSummary(null)).toBeNull();
+  });
+
   it('excludes secrets, signaling bodies, fragments, and IP addresses', () => {
     const collector = new DiagnosticsCollector();
     collector.record('signal', {

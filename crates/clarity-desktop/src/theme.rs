@@ -32,6 +32,13 @@ pub fn mod_key() -> &'static str {
     }
 }
 
+/// Logical pixels shared with the web client via pnpm generate:theme.
+pub const CARD_RADIUS: u8 = 11;
+pub const CONTROL_RADIUS: u8 = 8;
+pub const BUTTON_PADDING: f32 = 14.0;
+pub const BUTTON_TEXT: f32 = 13.0;
+pub const NEUTRAL_TEXT: f32 = 12.5;
+
 /// Every color the design uses, resolved from oklch to sRGB.
 #[derive(Clone, Copy)]
 #[allow(dead_code)] // some fields are used by screens landing in the next pass

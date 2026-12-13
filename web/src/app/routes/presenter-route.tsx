@@ -18,6 +18,7 @@ export function PresenterRoute() {
   }
   return (
     <PresenterWorkspace
+      key={roomId}
       roomId={roomId}
       presenterSecret={credentials.presenterSecret}
       viewerUrl={credentials.viewerUrl}

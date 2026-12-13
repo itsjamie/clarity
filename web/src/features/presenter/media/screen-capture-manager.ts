@@ -90,6 +90,7 @@ export class ScreenCaptureManager {
     ) {
       const { createSyntheticCapture } = await import('@/testing/synthetic-capture');
       stream = createSyntheticCapture({
+        audio: includeAudio,
         width: dimensions.width,
         height: dimensions.height,
         framesPerSecond: mode === 'motion' ? 60 : 30,

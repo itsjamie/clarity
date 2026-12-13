@@ -7,6 +7,67 @@ interface ViewerHarness {
 }
 
 test.describe('Clarity Share browser mesh', () => {
+  test('keeps navigation, room actions and blocked clipboard recovery usable on small screens', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await enableSyntheticCapture(page);
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: () => Promise.reject(new Error('Blocked by browser')) },
+      });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Create my identity' }).click();
+    const nav = page.getByRole('navigation', { name: 'Main navigation' });
+    for (const name of ['Friends', 'Settings', 'Home']) {
+      const link = nav.getByRole('link', { name });
+      await link.click();
+      await expect(link).toHaveAttribute('aria-current', 'page');
+      if (name === 'Settings') {
+        const server = page.getByLabel('Signaling server');
+        await expect(server).toHaveValue(new URL(page.url()).origin);
+        await expect(server).not.toBeEditable();
+        await page.getByLabel('Preferred codec').selectOption('VP8');
+        await page.getByLabel('Quality control').selectOption('fixed');
+      }
+    }
+    const create = page.getByRole('main').getByRole('button', { name: 'Create room' });
+    await create.click();
+    const modal = page.getByRole('dialog', { name: 'Create a room' });
+    await expect(modal).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(create).toBeFocused();
+    await create.click();
+    await expect(modal.getByRole('button', { name: 'Open room' })).toBeInViewport({ ratio: 1 });
+    await modal.getByRole('button', { name: 'Open room' }).click();
+    await expect(page.getByLabel('Codec')).toHaveValue('VP8');
+    await expect(page.getByLabel('Quality control')).toHaveValue('fixed');
+    await page.getByRole('button', { name: 'Share my screen' }).click();
+    await expect(page.getByRole('button', { name: 'Stop sharing' })).toBeVisible();
+    await page.getByRole('button', { name: 'Copy invite' }).click();
+    const field = page.getByLabel('Clipboard blocked', { exact: false });
+    await expect(field).toHaveValue(/\/r\/.+#.+/u);
+    await field.click();
+    expect(await field.evaluate((node: HTMLInputElement) =>
+      node.selectionStart === 0 && node.selectionEnd === node.value.length)).toBe(true);
+    await page.getByRole('button', { name: 'Done' }).click();
+    await expect(field).toHaveCount(0);
+    const chat = page.getByRole('tab', { name: 'Chat' });
+    await chat.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByRole('tab', { name: 'Diagnostics' })).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(page.getByRole('tab', { name: 'Room', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await page.evaluate(() => window.scrollTo(0, 0));
+    for (const width of [320, 390, 768, 1024, 1200]) {
+      await page.setViewportSize({ width, height: 760 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await expect(page.getByRole('button', { name: 'Close room', exact: true })).toBeInViewport({ ratio: 1 });
+    }
+    await page.getByRole('button', { name: 'Close room', exact: true }).click();
+    await page.getByRole('button', { name: 'Close room now' }).click();
+    await expect(page.getByRole('heading', { name: 'This room has ended' })).toBeVisible();
+  });
+
   test('defaults to public admission and connects an invited viewer without approval', async ({ browser, page, baseURL }) => {
     await enableSyntheticCapture(page);
     await page.goto('/welcome');
@@ -33,6 +94,22 @@ test.describe('Clarity Share browser mesh', () => {
     const invite = await viewerInvite(page, baseURL ?? 'http://127.0.0.1:5173');
     const viewer = await joinViewer(browser, invite, 'Public Viewer', false);
     await expectViewerLive(viewer.page);
+    await expect(page.getByText(/received your video/u)).toBeVisible();
+    await expect(page.locator('.room-header__meta')).not.toContainText('waiting');
+    const video = viewer.page.locator('.shared-video');
+    await video.click();
+    await expect(viewer.page.locator('.video-viewport')).toHaveClass(/video-viewport--pixel/u);
+    await viewer.page.getByRole('tab', { name: 'Chat' }).focus();
+    await viewer.page.keyboard.press('f');
+    await expect(viewer.page.locator('.video-viewport')).toHaveClass(/video-viewport--fit/u);
+    await video.click({ modifiers: ['Shift'] });
+    await expect(page.locator('.viewer-pointer')).toBeVisible();
+    await expect(viewer.page.locator('.viewer-pointer')).toBeVisible();
+    await page.getByRole('button', { name: 'Pointers on' }).click();
+    await expect(page.locator('.viewer-pointer')).toHaveCount(0);
+    await video.click({ modifiers: ['Shift'] });
+    await expect(viewer.page.locator('.viewer-pointer')).toHaveCount(0);
+    await expect(page.locator('.viewer-pointer')).toHaveCount(0);
     await expect(page.getByLabel('Room limit')).toHaveValue('10');
     await expect(page.getByRole('heading', { name: "Who's watching" })).toBeVisible();
     await expect(page.getByText('1 active', { exact: true })).toBeVisible();

@@ -130,6 +130,7 @@ pub struct ViewerCard {
     pub packets_lost: Option<i64>,
     /// Cumulative packets sent to this viewer, the denominator for loss %.
     pub packets_sent: Option<u64>,
+    pub audio_target_kbps: Option<u32>,
     pub target_kbps: u32,
     /// The codec encoding this viewer's stream ("AV1", "H264", "VP8").
     pub codec: Option<String>,
@@ -495,7 +496,7 @@ pub enum RoomTab {
 pub enum StageFit {
     Fit,
     Fill,
-    Native,
+    Native(u16, u16),
 }
 
 /// Who may join a new room — the create modal's "Who can join" dropdown.
@@ -556,6 +557,9 @@ impl RoomExpiry {
 }
 
 pub struct AppState {
+    pub codecs: crate::screens::CodecScan,
+    #[cfg(windows)]
+    pub tray: crate::tray::Tray,
     pub mode: Mode,
     pub overlay: Overlay,
     /// The room's right-panel tab and the stage's fit mode.
@@ -573,6 +577,10 @@ pub struct AppState {
     pub new_room_motion: bool,
     #[cfg(windows)]
     pub share_all_audio: bool,
+    #[cfg(windows)]
+    pub quick_error: Option<String>,
+    #[cfg(windows)]
+    pub quick_hotkey: crate::quick_share::Hotkey,
     pub new_room_access: RoomAccess,
     pub new_room_expiry: RoomExpiry,
     /// Draft text for the room chat input.
@@ -642,6 +650,13 @@ impl AppState {
             new_room_motion: false,
             #[cfg(windows)]
             share_all_audio: false,
+            #[cfg(windows)]
+            quick_error: None,
+            #[cfg(windows)]
+            quick_hotkey: crate::quick_share::Hotkey::Off,
+            codecs: crate::screens::CodecScan::Idle,
+            #[cfg(windows)]
+            tray: crate::tray::Tray::default(),
             new_room_access: RoomAccess::FriendsOnly,
             new_room_expiry: RoomExpiry::TwoHours,
             chat_draft: String::new(),
@@ -703,6 +718,7 @@ impl AppState {
 
     /// Replaces the session, dropping (and so leaving) the old one.
     pub fn set_session(&mut self, session: Session) {
+        self.stage_fit = StageFit::Fit;
         self.session = session;
         self.report_note = None;
     }
@@ -812,9 +828,11 @@ impl AppState {
     #[cfg(windows)]
     pub fn share_target(&mut self, target: clarity_client::CaptureTarget) {
         self.overlay = Overlay::None;
-        if let Session::Hosting { link, view } = &self.session
+        if let Session::Hosting { link, view } = &mut self.session
             && let Some(ticket) = view.picking_ticket()
         {
+            view.pointer.clear();
+            link.source_label.clear();
             link.share(crate::presenter::Source::Target(target), ticket);
         }
     }
