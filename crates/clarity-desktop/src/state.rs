@@ -991,17 +991,10 @@ impl AppState {
                 self.store.settings.include_system_audio,
             );
             self.audio_choices = if clarity_client::supports_process_loopback() {
-                clarity_client::audio_apps::playing_applications()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|app| app.binary)
-                    .filter(|exe| !exe.to_ascii_lowercase().contains("discord"))
-                    .collect()
+                clarity_client::audio_apps::shareable_executables().unwrap_or_default()
             } else {
                 Vec::new()
             };
-            self.audio_choices.sort();
-            self.audio_choices.dedup();
         }
         let next = match decide(self.session.role(), Start::Open) {
             Decision::Refuse => Overlay::Busy(Attempt::Create),

@@ -172,6 +172,11 @@ export class WebRtcStatsCollector {
     };
     if (metrics.audio) {
       const at = performance.now();
+      const prior = this.#audioHistory.at(-1);
+      if ((metrics.audio.interruptions ?? Infinity) < (prior?.interruptions ?? 0) ||
+          (metrics.audio.concealedSamples ?? Infinity) < (prior?.concealedSamples ?? 0)) {
+        this.#audioHistory = [];
+      }
       this.#audioHistory = this.#audioHistory.filter((point) => at - point.at < 60_000).slice(-119);
       this.#audioHistory.push({ at, ...metrics.audio });
       metrics.audioHistory = this.#audioHistory;

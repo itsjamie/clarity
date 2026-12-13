@@ -3,7 +3,6 @@ import type { PointerState } from '@/lib/webrtc/pointer-machine';
 
 import { contentBox, type DisplayMode } from './video-geometry';
 
-
 export function StagePointer({ pointer, videoRef, mode }: {
   pointer: Extract<PointerState, { kind: 'visible' }>;
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -30,7 +29,7 @@ export function StagePointer({ pointer, videoRef, mode }: {
       observer.disconnect();
       video.removeEventListener('resize', place);
     };
-  }, [mode, videoRef, pointer]);
+  }, [mode, videoRef]);
 
   return (
     <div ref={overlay} style={{ position: 'absolute', pointerEvents: 'none', zIndex: 1 }}>

@@ -1510,9 +1510,15 @@ type RateTarget = Arc<Mutex<VideoRate>>;
 /// ceiling, or remove it. Neither transition changes the congestion estimate.
 /// Codec changes retain the limit. Retirement drops the entire budget.
 struct VideoRate {
-    encoder: Option<(VideoCodec, gst::Element)>,
+    encoder: Option<ActiveEncoder>,
     requested: (u32, u32),
     limit: VideoLimit,
+}
+
+struct ActiveEncoder {
+    codec: VideoCodec,
+    element: gst::Element,
+    applied: (u32, u32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1530,17 +1536,28 @@ impl VideoRate {
         }
     }
 
-    fn apply(&self, published: &AtomicU32) {
+    fn apply(&mut self, published: &AtomicU32) {
         let (target, peak) = self.effective();
-        if let Some((codec, encoder)) = &self.encoder {
-            codec.set_rate(encoder, target, peak);
+        // A cap can change the VBR peak alone. The published target is
+        // insufficient to tell whether the encoder needs updating.
+        if let Some(encoder) = &mut self.encoder
+            && encoder.applied != (target, peak)
+        {
+            encoder.codec.set_rate(&encoder.element, target, peak);
+            encoder.applied = (target, peak);
         }
         published.store(target, Ordering::Relaxed);
     }
 
-    fn attach(&mut self, codec: VideoCodec, encoder: gst::Element, published: &AtomicU32) {
-        self.encoder = Some((codec, encoder));
-        self.apply(published);
+    fn attach(&mut self, codec: VideoCodec, element: gst::Element, published: &AtomicU32) {
+        let (target, peak) = self.effective();
+        codec.set_rate(&element, target, peak);
+        self.encoder = Some(ActiveEncoder {
+            codec,
+            element,
+            applied: (target, peak),
+        });
+        published.store(target, Ordering::Relaxed);
     }
 }
 
@@ -1554,6 +1571,11 @@ fn a_viewer_limit_never_raises_video_and_restores_the_latest_estimate() {
     assert_eq!(rate.effective(), (12000, 16000));
     rate.limit = VideoLimit::Reduced;
     assert_eq!(rate.effective(), (5000, 5000));
+    rate.requested = (4500, 6500);
+    assert_eq!(rate.effective(), (4500, 5000));
+    rate.limit = VideoLimit::Normal;
+    assert_eq!(rate.effective(), (4500, 6500));
+    rate.limit = VideoLimit::Reduced;
     rate.requested = (600, 700);
     assert_eq!(rate.effective(), (600, 700));
     rate.requested = (7000, 9000);
@@ -3325,12 +3347,11 @@ fn relay_chat(shared: &Arc<Shared>, incarnation: &Arc<Incarnation>, text: &str) 
                 && Arc::ptr_eq(&entry.incarnation, incarnation)
             {
                 let mut rate = entry.rate_target.lock().expect("rate target lock");
-                let limit = if reduced {
+                rate.limit = if reduced {
                     VideoLimit::Reduced
                 } else {
                     VideoLimit::Normal
                 };
-                rate.limit = limit;
             }
             return;
         }
@@ -4123,12 +4144,7 @@ fn request_all_stats(shared: &Arc<Shared>) {
     for (incarnation, webrtc, target_kbps, rate, audio, codec) in peers {
         // Fixed-rate senders may have no GCC updates. Coalesce quality requests
         // here rather than reconfiguring an encoder on the data channel thread.
-        {
-            let rate = rate.lock().expect("rate target lock");
-            if rate.effective().0 != target_kbps.load(Ordering::Relaxed) {
-                rate.apply(&target_kbps);
-            }
-        }
+        rate.lock().expect("rate target lock").apply(&target_kbps);
         // GCC may stop notifying once it reaches the floor.
         let audio_target_kbps = audio
             .map(|budget| budget.update(Instant::now(), target_kbps.load(Ordering::Relaxed), None));

@@ -17,6 +17,18 @@ describe('WebRTC stats polling', () => {
     { id: 'v', type: 'inbound-rtp', kind: 'video', bytesReceived: timestamp * 100, timestamp },
   ];
 
+  it('detects a fresh interruption immediately after the audio counters reset', async () => {
+    const getStats = vi.fn();
+    const collector = new WebRtcStatsCollector({ getStats } as unknown as RTCPeerConnection, 'inbound', vi.fn());
+    for (const interruptionCount of [8, 0, 1]) {
+      getStats.mockResolvedValueOnce([...reports(1), {
+        id: 'a', type: 'inbound-rtp', kind: 'audio', interruptionCount,
+      }]);
+      const history = (await collector.sample())?.audioHistory ?? [];
+      expect(audioIssue(history)).toBe(interruptionCount === 1 ? 'Recent audio interruption' : null);
+    }
+  });
+
   it('discards a pending read on stop, including its bitrate baseline', async () => {
     const getStats = vi.fn().mockResolvedValueOnce(reports(1)).mockResolvedValue(reports(2));
     const connection = { getStats } as unknown as RTCPeerConnection;

@@ -297,6 +297,15 @@ pub struct AudioHistory(
 
 impl AudioHistory {
     pub fn record(&mut self, now: std::time::Instant, sample: clarity_client::AudioStats) {
+        if self.0.back().is_some_and(|(_, prior)| {
+            sample.gaps.zip(prior.gaps).is_some_and(|(a, b)| a < b)
+                || sample
+                    .concealed_samples
+                    .zip(prior.concealed_samples)
+                    .is_some_and(|(a, b)| a < b)
+        }) {
+            self.0.clear();
+        }
         self.0
             .retain(|(at, _)| now.duration_since(*at).as_secs() < 60);
         if self.0.len() >= 120 {
@@ -360,7 +369,7 @@ fn audio_history_ignores_baselines_resets_and_expired_samples() {
     assert_eq!(history.issue(t), None);
     history.record(t, sample(1, 0, 10.));
     assert_eq!(history.issue(t), None);
-    history.record(t, sample(6, 4100, 10.));
+    history.record(t, sample(2, 100, 10.));
     assert_eq!(history.issue(t), Some("Recent audio interruption"));
     let later = t + Duration::from_secs(7);
     assert_eq!(history.issue(later), None);

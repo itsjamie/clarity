@@ -166,6 +166,7 @@ The same concept appears in several layers. A change to one machine usually mean
 
 **Audio head: `AudioHead`** (`broadcast.rs`)
 - States: `Absent | Plain { source, kind } | Mix | Degraded { reason, remains, retry_at }`, under one lock with the mix targets.
+- A decrease in interruption or concealment counters starts a fresh viewer diagnostics history so the previous baseline cannot mask a new glitch.
 - A capture error leaves video and chat running. While live, the presenter retries a degraded head with an existing audio tail after ten seconds. A failure schedules the next attempt. The current source mode and stream targets are preserved. Swapping sources replaces the deadline and stale element errors are ignored.
 - The presenter's outgoing audio display derives from the installed head and its attached application sources. A failed application leg is removed only if the failed element still belongs to it. A degraded head supplies the capture error. The meter samples the shared PCM before encoding and treats samples older than half a second as silence.
 
@@ -187,7 +188,7 @@ The same concept appears in several layers. A change to one machine usually mean
 - An offer whose SDP session id changed (the presenter rebuilt the peer) replaces the viewer's `RTCPeerConnection` (`viewer-peer-connection.ts`).
 
 **Per-viewer video and adaptive content** (broadcast.rs, presenter-connection-manager.ts, content-machine.ts)
-- Each peer starts with normal video. A reduced request limits only that peer. Normal restores the current adaptation decision. Native VideoRate retains the requested rate across encoder attachment and clamps both target and peak to 5000 kbps when reduced. Audio is independent.
+- Each peer starts with normal video. A reduced request limits only that peer. Normal restores the current adaptation decision. Native VideoRate compares both target and peak against the attached encoder’s last settings, retains the requested rate across encoder attachment and clamps both target and peak to 5000 kbps when reduced. Audio is independent.
 - Adaptive browser Motion starts with zero still samples. Four consecutive samples with at most 2% change select Detail. At least 10% change selects Motion immediately. Replacing the source discards its samples.
 - Browser picture-in-picture follows the document's active video element. Pause and teardown exit the viewer's own floating playback.
 
