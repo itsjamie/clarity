@@ -605,8 +605,19 @@ pub enum ServerMessage {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum StageSignal {
     FirstFrame,
-    Point { x: u16, y: u16 },
-    Marker { x: u16, y: u16, name: String },
+    /// A viewer may reduce its own video budget. Audio and other peers are unaffected.
+    VideoLimit {
+        reduced: bool,
+    },
+    Point {
+        x: u16,
+        y: u16,
+    },
+    Marker {
+        x: u16,
+        y: u16,
+        name: String,
+    },
 }
 
 /// The JSON payload of the peer-to-peer `chat` data channel. Chat travels

@@ -47,10 +47,16 @@ pub struct Settings {
     pub always_relay: bool,
     /// Windows Quick Share preferences.
     pub quick_share: bool,
+    pub hdr_tone_mapping: bool,
     pub quick_key: char,
     pub quick_modifiers: String,
     pub quick_source: String,
     pub notify_first_frame: bool,
+    pub favorites: Vec<String>,
+    pub notify_favorites: bool,
+    pub notify_viewers: bool,
+    pub close_when_empty: bool,
+    pub room_access: RoomAccess,
     /// Video codec preference for sharing, best first, as stable lowercase
     /// ids (`av1`, `h265`, `h264`, `vp9`, `vp8`). Every ranked codec the
     /// machine can encode is offered; the viewer's answer picks the first it
@@ -88,10 +94,16 @@ impl Default for Settings {
             include_system_audio: true,
             always_relay: false,
             quick_share: false,
+            hdr_tone_mapping: false,
             quick_key: 'S',
             quick_modifiers: "Ctrl+Alt+Shift".into(),
             quick_source: "primary".into(),
             notify_first_frame: true,
+            favorites: Vec::new(),
+            notify_favorites: false,
+            notify_viewers: false,
+            close_when_empty: false,
+            room_access: RoomAccess::FriendsOnly,
             codec_ranking: Vec::new(),
             dismissed_requests: Vec::new(),
         }
@@ -128,5 +140,29 @@ mod tests {
         assert_eq!(settings.max_capture_dimensions(), (1920, 1080));
         settings.max_capture = "garbage".to_owned();
         assert_eq!(settings.max_capture_dimensions(), (2560, 1440));
+    }
+}
+
+/// Who may join a new room — the create modal's "Who can join" dropdown.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum RoomAccess {
+    FriendsOnly,
+    AnyoneWithLink,
+    AskFirst,
+}
+
+impl RoomAccess {
+    pub const ALL: [RoomAccess; 3] = [
+        RoomAccess::FriendsOnly,
+        RoomAccess::AnyoneWithLink,
+        RoomAccess::AskFirst,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RoomAccess::FriendsOnly => "Friends only",
+            RoomAccess::AnyoneWithLink => "Anyone with the link",
+            RoomAccess::AskFirst => "Ask me first",
+        }
     }
 }

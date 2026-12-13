@@ -33,6 +33,8 @@ const IDLE_FRAME_RATE: i32 = 4;
 const SCREEN_SOURCE: &str = "pipewiresrc";
 #[cfg(windows)]
 const SCREEN_SOURCE: &str = "d3d11screencapturesrc";
+#[cfg(windows)]
+const HDR_SOURCE: &str = "d3d12screencapturesrc";
 /// The full Opus bitrate reserved for audio on each viewer's transport; the
 /// congestion estimate covers the whole transport, so this is subtracted
 /// before the remainder is given to the video encoder.
@@ -1217,6 +1219,8 @@ impl Share {
 /// The audio path's replaceable head and the per-application targets it
 /// mixes.
 struct AudioState {
+    /// Set only by source selection. Recovery must never turn idle into capture.
+    mode: AudioHeadMode,
     /// The most recently requested stream targets, applied on every rebuild
     /// so a swap back from idle resumes the current mix, not the one from
     /// start.
@@ -1229,7 +1233,9 @@ struct AudioState {
 /// ```text
 /// Absent                                          (no audio path; terminal)
 /// Plain | Mix | Degraded --source swap-->         Plain{kind} | Mix | Degraded
-/// Plain | Mix            --capture error-->       Degraded{reason}
+/// Plain | Mix            --capture error-->       Degraded{reason, retry_at}
+/// Degraded with tail     --live retry due-->      Plain | Mix | Degraded
+/// Only the current head can request a retry. A swap cancels the deadline.
 /// Mix                    --set_audio_streams-->   Mix              (legs reconciled)
 /// Mix                    --a leg's error-->       Mix              (that leg falls silent)
 /// ```
@@ -1250,10 +1256,9 @@ enum AudioHead {
         kind: PlainAudio,
     },
     Mix(AudioMixState),
-    /// Nothing live feeds the tail, so viewers get no audio until the next
-    /// source swap rebuilds the head. `remains` is the failed head, kept for
-    /// that rebuild to dismantle.
+    /// Failed elements stay attributable until the next rebuild.
     Degraded {
+        retry_at: Instant,
         reason: String,
         remains: Vec<gst::Element>,
     },
@@ -1276,6 +1281,18 @@ enum AudioFault {
 }
 
 impl AudioHead {
+    fn degraded(reason: String, remains: Vec<gst::Element>) -> Self {
+        Self::Degraded {
+            reason,
+            remains,
+            retry_at: Instant::now() + Duration::from_secs(10),
+        }
+    }
+
+    fn retry_due(&self, now: Instant) -> bool {
+        matches!(self, Self::Degraded { retry_at, .. } if now >= *retry_at)
+    }
+
     /// Every element the head owns, output last.
     fn elements(&self) -> Vec<gst::Element> {
         match self {
@@ -1487,7 +1504,84 @@ enum Abandoned {
 /// The encoder live rate control drives, and the codec whose property scheme
 /// applies. `None` until the answer's codec pick attaches the encode chain;
 /// swapped together with it.
-type RateTarget = Arc<Mutex<Option<(VideoCodec, gst::Element)>>>;
+type RateTarget = Arc<Mutex<VideoRate>>;
+
+/// One connection starts unrestricted. A viewer can request a video-only
+/// ceiling, or remove it. Neither transition changes the congestion estimate.
+/// Codec changes retain the limit. Retirement drops the entire budget.
+struct VideoRate {
+    encoder: Option<ActiveEncoder>,
+    requested: (u32, u32),
+    limit: VideoLimit,
+}
+
+struct ActiveEncoder {
+    codec: VideoCodec,
+    element: gst::Element,
+    applied: (u32, u32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum VideoLimit {
+    Normal,
+    Reduced,
+}
+
+impl VideoRate {
+    fn effective(&self) -> (u32, u32) {
+        let (target, peak) = self.requested;
+        match self.limit {
+            VideoLimit::Normal => self.requested,
+            VideoLimit::Reduced => (target.min(5000), peak.min(5000)),
+        }
+    }
+
+    fn apply(&mut self, published: &AtomicU32) {
+        let (target, peak) = self.effective();
+        // A cap can change the VBR peak alone. The published target is
+        // insufficient to tell whether the encoder needs updating.
+        if let Some(encoder) = &mut self.encoder
+            && encoder.applied != (target, peak)
+        {
+            encoder.codec.set_rate(&encoder.element, target, peak);
+            encoder.applied = (target, peak);
+        }
+        published.store(target, Ordering::Relaxed);
+    }
+
+    fn attach(&mut self, codec: VideoCodec, element: gst::Element, published: &AtomicU32) {
+        let (target, peak) = self.effective();
+        codec.set_rate(&element, target, peak);
+        self.encoder = Some(ActiveEncoder {
+            codec,
+            element,
+            applied: (target, peak),
+        });
+        published.store(target, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_viewer_limit_never_raises_video_and_restores_the_latest_estimate() {
+    let mut rate = VideoRate {
+        encoder: None,
+        requested: (12000, 16000),
+        limit: VideoLimit::Normal,
+    };
+    assert_eq!(rate.effective(), (12000, 16000));
+    rate.limit = VideoLimit::Reduced;
+    assert_eq!(rate.effective(), (5000, 5000));
+    rate.requested = (4500, 6500);
+    assert_eq!(rate.effective(), (4500, 5000));
+    rate.limit = VideoLimit::Normal;
+    assert_eq!(rate.effective(), (4500, 6500));
+    rate.limit = VideoLimit::Reduced;
+    rate.requested = (600, 700);
+    assert_eq!(rate.effective(), (600, 700));
+    rate.requested = (7000, 9000);
+    rate.limit = VideoLimit::Normal;
+    assert_eq!(rate.effective(), (7000, 9000));
+}
 
 impl Broadcast {
     pub fn start(
@@ -1497,6 +1591,8 @@ impl Broadcast {
             .map_err(|error| BroadcastError::Init(error.to_string()))?;
         let source_element = match &config.source {
             SourceConfig::Synthetic(_) | SourceConfig::Idle => "videotestsrc",
+            #[cfg(windows)]
+            SourceConfig::Screen(stream) if stream.tone_map => HDR_SOURCE,
             SourceConfig::Screen(_) => SCREEN_SOURCE,
         };
         let codecs = VideoCodec::resolve_ranking(&config.video_codecs);
@@ -1529,6 +1625,7 @@ impl Broadcast {
             ended: AtomicBool::new(false),
             level: Arc::default(),
             audio: Mutex::new(AudioState {
+                mode: AudioHeadMode::of(&config.source),
                 targets: match &config.audio {
                     AudioCapture::Streams { targets } => targets.clone(),
                     _ => Vec::new(),
@@ -1662,10 +1759,8 @@ impl Broadcast {
             Ok(chain) => chain,
             Err(reason) => {
                 tracing::warn!(%reason, "sharing without audio");
-                shared.audio.lock().expect("audio lock").head = AudioHead::Degraded {
-                    reason,
-                    remains: Vec::new(),
-                };
+                shared.audio.lock().expect("audio lock").head =
+                    AudioHead::degraded(reason, Vec::new());
                 None
             }
         };
@@ -1826,6 +1921,24 @@ impl Broadcast {
             return;
         };
         let mut audio = self.shared.audio.lock().expect("audio lock");
+        audio.mode = mode;
+        self.rebuild_audio(&mut audio, tail_input);
+    }
+
+    /// Called on the presenter loop only while live. No timer can outlive a
+    /// source change and no WebRTC sender or video element is replaced.
+    pub fn recover_audio(&self, now: Instant) {
+        let Some(input) = &self.audio_tail_input else {
+            return;
+        };
+        let mut audio = self.shared.audio.lock().expect("audio lock");
+        if audio.mode != AudioHeadMode::Idle && audio.head.retry_due(now) {
+            self.rebuild_audio(&mut audio, input);
+        }
+    }
+
+    fn rebuild_audio(&self, audio: &mut AudioState, tail_input: &gst::Element) {
+        let mode = audio.mode;
         let old = std::mem::replace(&mut audio.head, AudioHead::Absent);
         let from = old.label();
         if let AudioHead::Degraded { reason, .. } = &old {
@@ -1870,7 +1983,7 @@ impl Broadcast {
             let remains = attach(AudioHeadMode::Idle)
                 .map(|head| head.elements())
                 .unwrap_or_default();
-            AudioHead::Degraded { reason, remains }
+            AudioHead::degraded(reason, remains)
         });
         tracing::debug!(from, to = head.label(), "audio head");
         audio.head = head;
@@ -2020,7 +2133,11 @@ impl Broadcast {
         };
         let target_kbps = Arc::new(AtomicU32::new(initial_kbps));
         let video_bytes_sent = Arc::new(AtomicU64::new(0));
-        let rate_target: RateTarget = Arc::new(Mutex::new(None));
+        let rate_target: RateTarget = Arc::new(Mutex::new(VideoRate {
+            encoder: None,
+            requested: (initial_kbps, initial_kbps),
+            limit: VideoLimit::Normal,
+        }));
         let incarnation = Incarnation::new(peer_id);
         let webrtc = gst::ElementFactory::make("webrtcbin")
             .property_from_str("bundle-policy", "max-bundle")
@@ -2436,8 +2553,11 @@ impl Broadcast {
                             ))
                         } else {
                             valve.set_property("drop", share.drops());
-                            *entry.rate_target.lock().expect("rate target lock") =
-                                Some((codec, encoder));
+                            entry.rate_target.lock().expect("rate target lock").attach(
+                                codec,
+                                encoder,
+                                &entry.target_kbps,
+                            );
                             tracing::debug!(
                                 peer = %incarnation.peer_id,
                                 from = entry.video.label(),
@@ -2643,8 +2763,11 @@ impl Broadcast {
                                 );
                                 current.codec = codec;
                                 current.encode = encode.clone();
-                                *entry.rate_target.lock().expect("rate target lock") =
-                                    Some((codec, encoder));
+                                entry.rate_target.lock().expect("rate target lock").attach(
+                                    codec,
+                                    encoder,
+                                    &entry.target_kbps,
+                                );
                                 true
                             }
                             _ => false,
@@ -2778,7 +2901,7 @@ impl Broadcast {
                                 reason: reason.clone(),
                                 sink_pad: sink_pad.or_else(|| entry.video.kept_sink_pad()),
                             };
-                            *entry.rate_target.lock().expect("rate target lock") = None;
+                            entry.rate_target.lock().expect("rate target lock").encoder = None;
                         }
                     }
                     true
@@ -3023,10 +3146,9 @@ impl Broadcast {
             if let Some(budget) = &entry.audio_budget {
                 budget.update(Instant::now(), bitrate_kbps, Some(u32::MAX));
             }
-            entry.target_kbps.store(bitrate_kbps, Ordering::Relaxed);
-            if let Some((codec, encoder)) = &*entry.rate_target.lock().expect("rate target lock") {
-                codec.set_rate(encoder, bitrate_kbps, bitrate_kbps);
-            }
+            let mut rate = entry.rate_target.lock().expect("rate target lock");
+            rate.requested = (bitrate_kbps, bitrate_kbps);
+            rate.apply(&entry.target_kbps);
         }
     }
 
@@ -3200,7 +3322,7 @@ fn create_chat_channel(
         if let Some(text) = message
             && incarnation.is_live()
         {
-            relay_chat(&shared, &incarnation.peer_id, text);
+            relay_chat(&shared, &incarnation, text);
         }
     });
     Some(channel)
@@ -3213,12 +3335,29 @@ fn create_chat_channel(
 /// with the server-known display name of the peer the payload arrived from; a
 /// viewer cannot speak as the presenter or another viewer. A payload that is
 /// not a `ChatMessage` envelope is dropped, matching the web hub.
-fn relay_chat(shared: &Arc<Shared>, from: &str, text: &str) {
+fn relay_chat(shared: &Arc<Shared>, incarnation: &Arc<Incarnation>, text: &str) {
     use clarity_protocol::StageSignal;
+    let from = incarnation.peer_id.as_str();
     if text.len() <= 256
-        && let Ok(signal @ (StageSignal::FirstFrame | StageSignal::Point { .. })) =
-            serde_json::from_str::<StageSignal>(text)
+        && let Ok(signal) = serde_json::from_str::<StageSignal>(text)
     {
+        if let StageSignal::VideoLimit { reduced } = signal {
+            let viewers = shared.viewers.lock().expect("viewer lock");
+            if let Some(entry) = viewers.get(from)
+                && Arc::ptr_eq(&entry.incarnation, incarnation)
+            {
+                let mut rate = entry.rate_target.lock().expect("rate target lock");
+                rate.limit = if reduced {
+                    VideoLimit::Reduced
+                } else {
+                    VideoLimit::Normal
+                };
+            }
+            return;
+        }
+        if matches!(signal, StageSignal::Marker { .. }) {
+            return;
+        }
         let _ = shared.events.send(BroadcastEvent::Stage {
             peer_id: from.into(),
             signal,
@@ -3649,9 +3788,13 @@ fn build_source_head(
             use crate::capture::CaptureTarget;
             // Windows Graphics Capture for displays and windows alike: it
             // works whichever GPU drives the display and draws the cursor.
-            let source = gst::ElementFactory::make(SCREEN_SOURCE)
-                .property_from_str("capture-api", "wgc")
-                .property("show-cursor", stream.show_cursor);
+            let source = if stream.tone_map {
+                gst::ElementFactory::make(HDR_SOURCE).property_from_str("tonemap", "reinhard")
+            } else {
+                gst::ElementFactory::make(SCREEN_SOURCE)
+            }
+            .property_from_str("capture-api", "wgc")
+            .property("show-cursor", stream.show_cursor);
             let source = match stream.target {
                 CaptureTarget::Display(monitor) => source.property("monitor-handle", monitor),
                 // The client area is the window's content; the frame and
@@ -3689,6 +3832,7 @@ fn build_source_head(
                 .property(
                     "caps",
                     gst::Caps::builder("video/x-raw")
+                        .field("format", "BGRA")
                         .field("framerate", gst::Fraction::new(frame_rate, 1))
                         .build(),
                 )
@@ -3798,7 +3942,7 @@ fn error_scope(shared: &Shared, source: Option<&gst::Object>) -> ErrorScope {
 /// A capture source (or the mix carrying the per-stream legs) failed
 /// mid-share. The head is marked degraded instead of ending the broadcast,
 /// per this crate's audio contract: video and chat continue, and the next
-/// source swap rebuilds the head.
+/// live retry or source swap rebuilds the head.
 fn degrade_audio_head(shared: &Shared, element: &gst::Element, reason: &str) {
     let mut audio = shared.audio.lock().expect("audio lock");
     let from = audio.head.label();
@@ -3809,22 +3953,22 @@ fn degrade_audio_head(shared: &Shared, element: &gst::Element, reason: &str) {
         return;
     }
     let remains = audio.head.elements();
-    audio.head = AudioHead::Degraded {
-        reason: reason.to_owned(),
-        remains,
-    };
+    audio.head = AudioHead::degraded(reason.to_owned(), remains);
     tracing::warn!(
         %reason,
         from,
         to = "degraded",
-        "the audio capture failed; viewers get no audio until the source changes"
+        "audio capture failed; live capture will retry"
     );
 }
 
 #[cfg(windows)]
 fn windows_target(source: &gst::Element) -> Option<crate::capture::CaptureTarget> {
     use crate::capture::CaptureTarget;
-    if source.factory()?.name() != SCREEN_SOURCE {
+    if !matches!(
+        source.factory()?.name().as_str(),
+        SCREEN_SOURCE | HDR_SOURCE
+    ) {
         return None;
     }
     let window = source.property::<u64>("window-handle");
@@ -3988,6 +4132,7 @@ fn request_all_stats(shared: &Arc<Shared>) {
                     Arc::clone(&entry.incarnation),
                     entry.webrtc.clone(),
                     Arc::clone(&entry.target_kbps),
+                    Arc::clone(&entry.rate_target),
                     entry.audio_budget.clone(),
                     // Only an attached branch encodes anything; before the
                     // answer, or without an accepted codec, there is none.
@@ -3996,7 +4141,10 @@ fn request_all_stats(shared: &Arc<Shared>) {
             })
             .collect()
     };
-    for (incarnation, webrtc, target_kbps, audio, codec) in peers {
+    for (incarnation, webrtc, target_kbps, rate, audio, codec) in peers {
+        // Fixed-rate senders may have no GCC updates. Coalesce quality requests
+        // here rather than reconfiguring an encoder on the data channel thread.
+        rate.lock().expect("rate target lock").apply(&target_kbps);
         // GCC may stop notifying once it reaches the floor.
         let audio_target_kbps = audio
             .map(|budget| budget.update(Instant::now(), target_kbps.load(Ordering::Relaxed), None));
@@ -4205,10 +4353,9 @@ fn wire_gcc_bwe(
             // Indirect so the answer-driven codec pick (and any later swap)
             // redirects rate control to the encoder actually in use; before
             // the pick there is nothing to drive.
-            if let Some((codec, encoder)) = &*rate_target.lock().expect("rate target lock") {
-                codec.set_rate(encoder, command.target_kbps, command.max_kbps);
-            }
-            target_kbps.store(command.target_kbps, Ordering::Relaxed);
+            let mut rate = rate_target.lock().expect("rate target lock");
+            rate.requested = (command.target_kbps, command.max_kbps);
+            rate.apply(&target_kbps);
             tracing::debug!(
                 estimate_kbps,
                 target_kbps = command.target_kbps,
@@ -4374,7 +4521,15 @@ fn build_audio_chain(
     // Head elements whose last member's src pad carries the captured audio: a
     // single source directly, or the reconcilable mixer skeleton for
     // per-application streams.
-    let head = build_audio_head(pipeline, shared, audio, mode)?;
+    let head = match build_audio_head(pipeline, shared, audio, mode) {
+        Ok(head) => head,
+        Err(reason) if mode != AudioHeadMode::Idle => {
+            // Preserve the Opus track so a later retry needs no renegotiation.
+            let silence = build_audio_head(pipeline, shared, audio, AudioHeadMode::Idle)?;
+            AudioHead::degraded(reason, silence.elements())
+        }
+        Err(reason) => return Err(reason),
+    };
     // A chain that cannot be completed leaves nothing behind: the broadcast
     // then runs without audio rather than with orphaned capture elements.
     let mut tail: Vec<gst::Element> = Vec::new();
@@ -4673,6 +4828,97 @@ fn application_source(target_object: &str) -> Result<gst::Element, String> {
         .property("low-latency", true)
         .build()
         .map_err(|_| "the audio component `wasapi2src` is unavailable".to_owned())
+}
+
+/// Measure the strongest short RMS window from the selected inputs. Local
+/// only, no sound output, media retention, video capture or network peers.
+pub fn check_audio_inputs(
+    audio: AudioCapture,
+    cancelled: impl Fn() -> bool,
+) -> Result<i16, String> {
+    crate::playback::ensure_gstreamer().map_err(|err| err.to_string())?;
+    let sources = match audio {
+        AudioCapture::Disabled => vec![],
+        AudioCapture::SystemMix => vec![system_audio_source()?],
+        AudioCapture::Streams { targets } => targets
+            .iter()
+            .map(|target| application_source(target))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    measure_inputs(sources, cancelled, Duration::from_secs(2))
+}
+
+fn measure_inputs(
+    sources: Vec<gst::Element>,
+    cancelled: impl Fn() -> bool,
+    duration: Duration,
+) -> Result<i16, String> {
+    if sources.is_empty() || cancelled() {
+        return Err("No audio sources available.".into());
+    }
+    let pipeline = gst::Pipeline::new();
+    let peak = Arc::new(std::sync::atomic::AtomicI16::new(i16::MIN));
+    for source in sources {
+        let filter = make_audio("capsfilter")?;
+        filter.set_property(
+            "caps",
+            gst::Caps::builder("audio/x-raw")
+                .field("format", "S16LE")
+                .build(),
+        );
+        let level = peak.clone();
+        filter
+            .static_pad("src")
+            .expect("capsfilter source")
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer()
+                    && let Ok(map) = buffer.map_readable()
+                {
+                    level.fetch_max(pcm_dbfs(map.as_slice()), Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        let sink = make_audio("fakesink")?;
+        sink.set_property("sync", false);
+        sink.set_property("async", false);
+        let chain = [source, make_audio("audioconvert")?, filter, sink];
+        pipeline.add_many(&chain).map_err(|e| e.to_string())?;
+        gst::Element::link_many(&chain).map_err(|e| e.to_string())?;
+    }
+    let bus = pipeline.bus().expect("pipeline bus");
+    let result = (|| {
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        while start.elapsed() < duration && !cancelled() {
+            if bus
+                .timed_pop_filtered(
+                    gst::ClockTime::from_mseconds(50),
+                    &[gst::MessageType::Error],
+                )
+                .is_some()
+            {
+                return Err("Audio input failed.".to_owned());
+            }
+        }
+        let level = peak.load(Ordering::Relaxed);
+        if level == i16::MIN {
+            return Err("No samples received.".into());
+        }
+        Ok(level)
+    })();
+    let _ = pipeline.set_state(gst::State::Null);
+    result
+}
+
+#[test]
+fn sound_check_measures_a_synthetic_tone_without_a_playback_device() {
+    crate::playback::ensure_gstreamer().unwrap();
+    let source = make_audio("audiotestsrc").unwrap();
+    source.set_property("is-live", true);
+    assert!(measure_inputs(vec![source], || false, Duration::from_millis(350)).unwrap() > -30);
+    assert!(measure_inputs(vec![], || false, Duration::ZERO).is_err());
 }
 
 #[cfg(test)]
@@ -5354,6 +5600,19 @@ mod tests {
             .label()
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn installed_hdr_source_accepts_wgc_tone_mapping_without_capture() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find(HDR_SOURCE).is_some() {
+            gst::ElementFactory::make(HDR_SOURCE)
+                .property_from_str("capture-api", "wgc")
+                .property_from_str("tonemap", "reinhard")
+                .build()
+                .unwrap();
+        }
+    }
+
     fn audio_state(broadcast: &Broadcast) -> &'static str {
         broadcast
             .shared
@@ -5538,7 +5797,12 @@ mod tests {
                 .lock()
                 .expect("viewer lock")
                 .get(LIVE)
-                .is_some_and(|entry| entry.rate_target.lock().expect("rate lock").is_none()),
+                .is_some_and(|entry| entry
+                    .rate_target
+                    .lock()
+                    .expect("rate lock")
+                    .encoder
+                    .is_none()),
             "rate control no longer drives a removed encoder"
         );
         let stranded: Vec<gst::Element> = [attached.queue.clone(), attached.valve.clone()]
@@ -5670,6 +5934,13 @@ mod tests {
         })
         .await;
         assert!(ended.is_err(), "the broadcast ended: {ended:?}");
+        broadcast.recover_audio(Instant::now());
+        assert_eq!(audio_state(&broadcast), "degraded");
+        broadcast.recover_audio(Instant::now() + Duration::from_secs(11));
+        assert_eq!(audio_state(&broadcast), "tone");
+        assert!(!in_pipeline(&broadcast, &source));
+        degrade_audio_head(&broadcast.shared, &source, "late error");
+        assert_eq!(audio_state(&broadcast), "tone");
 
         broadcast
             .replace_source(SourceConfig::Synthetic(SyntheticSource {

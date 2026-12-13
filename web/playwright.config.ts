@@ -18,7 +18,9 @@ export default defineConfig({
     video: 'retain-on-failure',
     permissions: [],
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: process.env.CLARITY_TEST_EDGE === '1'
+    ? [{ name: 'edge', use: { ...devices['Desktop Edge'], channel: 'msedge', video: 'off', launchOptions: { args: ['--mute-audio'] } } }]
+    : [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
   webServer: [
     {
       command: 'cargo run -p clarity-server',

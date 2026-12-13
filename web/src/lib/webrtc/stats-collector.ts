@@ -13,6 +13,7 @@ export interface WebRtcMetrics {
     interruptions?: number;
     interruptionMs?: number;
   };
+  audioHistory?: readonly AudioSample[];
   bitrate?: number;
   frameWidth?: number;
   frameHeight?: number;
@@ -33,6 +34,24 @@ export interface WebRtcMetrics {
   sampledAt: number;
 }
 
+export type AudioSample = NonNullable<WebRtcMetrics['audio']> & { at: number };
+
+/** Recent deltas only. Cumulative counts from earlier packet loss and
+ * counter resets must not keep triggering warnings after recovery. */
+export function audioIssue(history: readonly AudioSample[]): string | null {
+  const last = history.at(-1);
+  if (!last) return null;
+  const first = history.find((point) => last.at - point.at < 6_000);
+  if (!first || first === last) return null;
+  if (first.interruptions !== undefined && (last.interruptions ?? 0) > first.interruptions)
+    return 'Recent audio interruption';
+  if (first.concealedSamples !== undefined && (last.concealedSamples ?? 0) - first.concealedSamples >= 2_400)
+    return 'Audio decoder filled in missing sound';
+  if ((first.jitterMs ?? 0) >= 30 && (last.jitterMs ?? 0) >= 30)
+    return 'High audio jitter';
+  return null;
+}
+
 interface CounterState {
   bytes: number;
   timestamp: number;
@@ -47,6 +66,7 @@ export class WebRtcStatsCollector {
   readonly #onMetrics: (metrics: WebRtcMetrics) => void;
   #timer: number | null = null;
   #request = 0;
+  #audioHistory: AudioSample[] = [];
   #previous: CounterState | null = null;
 
   public constructor(
@@ -70,6 +90,7 @@ export class WebRtcStatsCollector {
     this.#timer = null;
     this.#request++;
     this.#previous = null;
+    this.#audioHistory = [];
   }
 
   public async sample(): Promise<WebRtcMetrics | null> {
@@ -149,6 +170,19 @@ export class WebRtcStatsCollector {
       qualityLimitationReason: limitationValue(primary.qualityLimitationReason),
       sampledAt,
     };
+    if (metrics.audio) {
+      const at = performance.now();
+      const prior = this.#audioHistory.at(-1);
+      if ((metrics.audio.interruptions ?? Infinity) < (prior?.interruptions ?? 0) ||
+          (metrics.audio.concealedSamples ?? Infinity) < (prior?.concealedSamples ?? 0)) {
+        this.#audioHistory = [];
+      }
+      this.#audioHistory = this.#audioHistory.filter((point) => at - point.at < 60_000).slice(-119);
+      this.#audioHistory.push({ at, ...metrics.audio });
+      metrics.audioHistory = this.#audioHistory;
+    } else {
+      this.#audioHistory = [];
+    }
     this.#onMetrics(metrics);
     return metrics;
   }

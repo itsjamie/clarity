@@ -87,6 +87,9 @@ try {
         } else {
             & $sign verify /pa $package
             if ($LASTEXITCODE) { throw 'MSIX signature verification failed.' }
+            . "$PSScriptRoot\feed.ps1"
+            New-ClarityFeed -Manifest $manifest -PackagePath $package -OutputDirectory $out
+            Write-Output "Release tag v$($manifest.Package.Identity.Version) needs this MSIX and ClarityShare.appinstaller"
         }
     }
     Write-Output $package

@@ -280,10 +280,12 @@ export class PresenterConnectionManager {
           entry.adaptation.reset();
         } else {
           entry.mode = this.#mode;
+          const limit = entry.adaptation.videoLimit;
           entry.adaptation = new QualityAdaptationController(
             entry.mode,
             this.#qualityStrategy,
           );
+          entry.adaptation.videoLimit = limit;
           entry.profile = entry.adaptation.profile;
           entry.lastAdaptationReason = `Capture mode changed. Reset to ${entry.profile.label}.`;
           const result = await this.#senderParameters.apply(
@@ -410,7 +412,9 @@ export class PresenterConnectionManager {
     let transceiver: RTCRtpTransceiver;
     try {
       chat = connection.createDataChannel(CHAT_CHANNEL_LABEL);
-      chat.onmessage = (event: MessageEvent<unknown>) => this.#onChatPayload(peerId, event.data);
+      chat.onmessage = (event: MessageEvent<unknown>) => {
+        if (this.#entries.get(peerId)?.chat === chat) this.#onChatPayload(peerId, event.data);
+      };
       transceiver = videoTrack && this.#source
         ? connection.addTransceiver(videoTrack, { direction: 'sendonly', streams: [this.#source] })
         : connection.addTransceiver('video', { direction: 'sendonly' });
@@ -570,9 +574,11 @@ export class PresenterConnectionManager {
     }
     const decision: AdaptationDecision = entry.adaptation.evaluate(metrics, performance.now());
     entry.metrics = metrics;
+    const changed = entry.profile !== decision.profile;
     entry.profile = decision.profile;
-    entry.lastAdaptationReason = decision.reason;
-    if (decision.changed) {
+    entry.lastAdaptationReason = entry.adaptation.videoLimit === 'reduced'
+      ? 'Viewer requested data saver.' : decision.reason;
+    if (changed) {
       const result = await this.#senderParameters.apply(
         entry.videoSender,
         decision.profile,
@@ -694,6 +700,13 @@ export class PresenterConnectionManager {
       if (typeof payload === 'string' && payload.length <= 256) {
         try {
           const signal = JSON.parse(payload) as StageSignal;
+          if (signal?.kind === 'videoLimit' && typeof signal.reduced === 'boolean') {
+            const entry = this.#entries.get(fromPeerId);
+            if (entry) entry.adaptation.videoLimit = signal.reduced ? 'reduced' : 'normal';
+            // Coalesce requests until the next stats tick. A peer cannot
+            // cause one encoder reconfiguration per incoming message.
+            return;
+          }
           if (signal?.kind === 'firstFrame' || (signal?.kind === 'point' &&
             [signal.x, signal.y].every(value => Number.isInteger(value) && value >= 0 && value <= 65535))) {
             this.#options.onStage?.(this.#displayNames.get(fromPeerId) ?? 'Viewer', signal);

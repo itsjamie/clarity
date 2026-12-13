@@ -193,14 +193,7 @@ fn applications_except_in(
     }
     let kept: Vec<&PlaybackStream> = streams
         .iter()
-        .filter(|stream| {
-            !excluded.iter().any(|name| {
-                let needle = name.to_lowercase();
-                stream
-                    .exclusion_terms()
-                    .any(|term| term.to_lowercase().contains(&needle))
-            })
-        })
+        .filter(|stream| !stream.excluded_by(excluded))
         .collect();
     // A process-tree capture already carries its descendants; capturing a
     // kept descendant on its own as well would play its audio twice.
@@ -253,12 +246,7 @@ pub enum NoAudioReason {
 /// Decides the default-share audio against the live graph. See
 /// [`DefaultAudioDecision`] for the policy.
 pub fn default_audio_exclusion(excluded: &[String]) -> DefaultAudioDecision {
-    match snapshot() {
-        Ok(streams) => decide_default_audio(&streams, excluded),
-        Err(error) => {
-            DefaultAudioDecision::NoAudio(NoAudioReason::GraphUnreadable(error.to_string()))
-        }
-    }
+    AudioFilter::Except(excluded.to_vec()).inspect()
 }
 
 /// One watchdog poll: the stream targets the shared mix should hold right
@@ -272,6 +260,59 @@ pub fn excluded_mix_targets(excluded: &[String]) -> Option<Vec<String>> {
         }
         DefaultAudioDecision::NoAudio(NoAudioReason::GraphUnreadable(_)) => None,
         DefaultAudioDecision::NoAudio(_) => Some(Vec::new()),
+    }
+}
+
+/// The app picker and the live watchdog must agree about excluded process
+/// trees. A child can still be chosen independently of its parent.
+#[cfg(windows)]
+pub fn shareable_executables() -> Result<Vec<String>, AudioAppError> {
+    Ok(executable_choices(snapshot()?))
+}
+
+#[cfg(any(windows, test))]
+fn executable_choices(streams: Vec<PlaybackStream>) -> Vec<String> {
+    let excluded = default_excluded();
+    let mut names: Vec<_> = streams
+        .into_iter()
+        .filter(|stream| !stream.excluded_by(&excluded))
+        .filter_map(|stream| stream.binary)
+        .collect();
+    names.sort_by_cached_key(|name| name.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
+/// A watched mix either excludes selected names or follows a single exact
+/// executable (including its process trees) with the default exclusions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioFilter {
+    Except(Vec<String>),
+    Application(String),
+}
+
+impl AudioFilter {
+    pub fn inspect(&self) -> DefaultAudioDecision {
+        match snapshot() {
+            Ok(streams) => self.select(streams),
+            Err(error) => {
+                DefaultAudioDecision::NoAudio(NoAudioReason::GraphUnreadable(error.to_string()))
+            }
+        }
+    }
+
+    fn select(&self, mut streams: Vec<PlaybackStream>) -> DefaultAudioDecision {
+        match self {
+            Self::Except(excluded) => decide_default_audio(&streams, excluded),
+            Self::Application(name) => {
+                streams.retain(|s| {
+                    s.binary
+                        .as_ref()
+                        .is_some_and(|exe| exe.eq_ignore_ascii_case(name))
+                });
+                decide_default_audio(&streams, &default_excluded())
+            }
+        }
     }
 }
 
@@ -349,6 +390,14 @@ impl PlaybackStream {
 
     /// What an exclusion is tested against: the stream's own names, plus
     /// every executable its capture would carry along.
+    fn excluded_by(&self, excluded: &[String]) -> bool {
+        excluded.iter().any(|name| {
+            let needle = name.to_lowercase();
+            self.exclusion_terms()
+                .any(|term| term.to_lowercase().contains(&needle))
+        })
+    }
+
     fn exclusion_terms(&self) -> impl Iterator<Item = &str> {
         self.match_terms()
             .chain(self.descendants.iter().map(String::as_str))
@@ -451,16 +500,24 @@ fn windows_streams(
         chain
     };
 
+    // Walk each process tree once per poll, even when many apps have sessions.
+    let mut descendants: std::collections::HashMap<u32, Vec<String>> =
+        sessions.iter().map(|(id, _)| (*id, Vec::new())).collect();
+    for process in processes {
+        for ancestor in ancestors_of(process.id) {
+            if ancestor != process.id
+                && let Some(names) = descendants.get_mut(&ancestor)
+            {
+                names.push(process.executable.clone());
+            }
+        }
+    }
     sessions
         .iter()
         .filter(|(id, _)| *id != 0 && *id != own_process)
         .filter_map(|(id, display_name)| {
             let process = by_id.get(id)?;
-            let descendants = processes
-                .iter()
-                .filter(|other| other.id != *id && ancestors_of(other.id).contains(id))
-                .map(|other| other.executable.clone())
-                .collect();
+            let descendants = descendants.remove(id)?;
             Some(PlaybackStream {
                 serial: u64::from(*id),
                 application_name: Some(
@@ -695,6 +752,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_selected_app_follows_only_its_executable_and_keeps_calls_private() {
+        let filter = AudioFilter::Application("game.exe".into());
+        let run = |processes: &[Process]| {
+            filter.select(windows_streams(
+                &[(1, None), (2, None), (3, None)],
+                processes,
+                999,
+            ))
+        };
+        let mut processes = vec![
+            process(1, 0, "mygame.exe", 10),
+            process(2, 0, "GAME.exe", 20),
+            process(3, 2, "game.exe", 30),
+        ];
+        let DefaultAudioDecision::Share(apps) = run(&processes) else {
+            panic!()
+        };
+        assert_eq!(apps.iter().map(|a| a.serial).collect::<Vec<_>>(), [2]);
+        processes.push(process(4, 3, "Discord", 40));
+        assert!(matches!(run(&processes), DefaultAudioDecision::NoAudio(_)));
+        assert!(matches!(
+            run(&processes[..1]),
+            DefaultAudioDecision::NoAudio(_)
+        ));
+    }
+
     /// Discord launched from Steam sits inside Steam's process tree, so
     /// capturing Steam's tree would carry a later Discord call along. Steam
     /// is excluded with it; unrelated apps still play.
@@ -709,6 +793,7 @@ mod tests {
         let sessions = [(100, None), (300, Some("Spotify".to_owned()))];
         let streams = windows_streams(&sessions, &processes, 999);
         assert_eq!(kept_names(&streams, &["discord"]), ["Spotify"]);
+        assert_eq!(executable_choices(streams), ["Spotify"]);
     }
 
     /// The same excluded app also excludes its own session (a call playing

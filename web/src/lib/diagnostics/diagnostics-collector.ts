@@ -15,6 +15,10 @@ export function mediaSummary(metrics: WebRtcMetrics | null | undefined) {
     packetsLost: metrics.packetsLost,
     jitterMs: metrics.jitterMs,
     rttMs: metrics.roundTripTimeMs,
+    audioHistory: metrics.audioHistory?.map(({ at, packetsLost, jitterMs, concealedSamples, interruptions, interruptionMs }) => ({
+      ageMs: Math.round(performance.now() - at), packetsLost, jitterMs, concealedSamples,
+      interruptions, interruptionMs,
+    })).filter(({ ageMs }) => ageMs < 60_000),
     audio: audio && {
       packetsLost: audio.packetsLost,
       jitterMs: audio.jitterMs,

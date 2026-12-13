@@ -531,7 +531,9 @@ async fn present(
             origin: endpoints.origin,
             source: media.source,
             audio: media.audio,
-            audio_exclude: media.audio_exclude,
+            audio_filter: media
+                .audio_exclude
+                .map(clarity_client::audio_apps::AudioFilter::Except),
             video_codecs: media.video_codecs,
             frame_rate: media.frame_rate,
             capture_ceiling: None,

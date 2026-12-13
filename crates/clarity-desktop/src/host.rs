@@ -877,13 +877,15 @@ impl Receipt {
     }
 }
 
-/// Off rejects points. Enabled accepts one marker at a time. A newer point replaces
-/// the previous one after a short cooldown. Expiry is derived from its own timestamp.
+/// Off rejects points. Enabled accepts one marker. Consecutive points from
+/// the same name within 300 ms extend a bounded stroke. Gaps and name changes
+/// replace it. Expiry is derived from the most recent timestamp.
 pub enum Pointer {
     Off,
     Enabled,
     Visible {
         at: std::time::Instant,
+        trail: std::collections::VecDeque<(u16, u16)>,
         name: String,
         x: u16,
         y: u16,
@@ -903,16 +905,30 @@ impl Pointer {
         };
     }
     pub fn point(&mut self, now: std::time::Instant, name: String, x: u16, y: u16) -> bool {
-        match self {
+        let trail = match self {
             Self::Off => return false,
-            Self::Visible { at, .. } if now.duration_since(*at).as_millis() < 250 => return false,
-            _ => {}
-        }
+            Self::Visible { at, .. } if now.duration_since(*at).as_millis() < 60 => return false,
+            Self::Visible {
+                at,
+                name: old,
+                trail,
+                x,
+                y,
+            } if *old == name && now.duration_since(*at).as_millis() < 300 => {
+                if trail.len() >= 31 {
+                    trail.pop_front();
+                }
+                trail.push_back((*x, *y));
+                std::mem::take(trail)
+            }
+            _ => Default::default(),
+        };
         *self = Self::Visible {
             at: now,
             name,
             x,
             y,
+            trail,
         };
         true
     }
@@ -935,4 +951,24 @@ fn disabled_points_are_dropped_and_receipts_are_once_per_room() {
     let mut receipt = Receipt::Waiting;
     assert!(receipt.confirm());
     assert!(!receipt.confirm());
+}
+
+#[test]
+fn pointer_strokes_are_bounded_and_do_not_cross_names_or_pauses() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut p = Pointer::Enabled;
+    for i in 0..40 {
+        assert!(p.point(
+            start + Duration::from_millis(i * 80),
+            "A".into(),
+            i as u16,
+            1
+        ));
+    }
+    assert!(matches!(&p,Pointer::Visible { trail, .. } if trail.len()==31));
+    assert!(p.point(start + Duration::from_millis(3200), "B".into(), 0, 1));
+    assert!(matches!(&p,Pointer::Visible { trail, .. } if trail.is_empty()));
+    assert!(p.point(start + Duration::from_millis(3600), "B".into(), 0, 1));
+    assert!(matches!(&p,Pointer::Visible { trail, .. } if trail.is_empty()));
 }

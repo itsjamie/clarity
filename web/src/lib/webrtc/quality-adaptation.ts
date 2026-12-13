@@ -39,6 +39,9 @@ export class QualityAdaptationController {
   readonly #mode: CaptureMode;
   #strategy: QualityStrategy;
   #profileIndex: number;
+  // A receiver can only lower its own ceiling. The adaptive index remains
+  // independent, so removing a limit cannot undo a congestion downgrade.
+  videoLimit: 'normal' | 'reduced' = 'normal';
   #unhealthySamples = 0;
   #healthySamples = 0;
   #lastChangeAt = Number.NEGATIVE_INFINITY;
@@ -59,7 +62,8 @@ export class QualityAdaptationController {
   }
 
   public get profile(): EncodingProfile {
-    const profile = profilesForMode(this.#mode)[this.#profileIndex];
+    const profiles = profilesForMode(this.#mode);
+    const profile = this.videoLimit === 'reduced' ? profiles.at(-1) : profiles[this.#profileIndex];
     if (!profile) throw new Error('Adaptation profile is unavailable.');
     return profile;
   }
@@ -70,6 +74,7 @@ export class QualityAdaptationController {
       this.#strategy,
       this.#profileIndex,
     );
+    copy.videoLimit = this.videoLimit;
     copy.#unhealthySamples = this.#unhealthySamples;
     copy.#healthySamples = this.#healthySamples;
     copy.#lastChangeAt = this.#lastChangeAt;

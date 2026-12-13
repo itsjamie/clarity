@@ -103,6 +103,11 @@ The same concept appears in several layers. A change to one machine usually mean
 **Background sharing and Settings** (quick_share.rs, tray.rs, screens.rs)
 - Changing a binding releases the old listener and its queued presses. Each press carries the foreground window at that instant. Missing targets return to Settings before a room opens.
 - Tray commands carry the room ID and sharing state shown when the menu opened. The current hosted room handles matching commands through its existing transitions.
+- With Quick Share enabled, a separate stop listener follows the live or paused room. A room change retires the old receiver. Idle releases it. A background launch requires an identity and a working tray before hiding. Taskbar recreation restores the current snapshot. Losing the icon makes the window visible.
+- Startup (startup.rs) starts Unknown. Opening settings, retrying or requesting a change enters Pending with a private reply channel. Windows returns Ready with its actual status or Unavailable on failure. Only the active channel can settle.
+- Attendance (tray.rs) starts Waiting. A nonzero viewer count enters Occupied for this room. Losing the last viewer with auto-close enabled enters Grace for five minutes. Rejoining cancels the deadline. Pending approvals, reconnecting, room replacement or disabling auto-close invalidate the timer. Expiry emits one close and returns to Waiting.
+- A live notification carries the contact and room IDs. Activation rechecks presence, friendship, pin, notification preference, current room and local session before joining.
+- AudioScope selects Off, Filtered, All, Unsupported or one Application executable on Windows. The presenter resolves the filter against current processes. SoundCheck (sound_check.rs) moves from Idle or Reading to Measuring on request. The current channel supplies the Reading. A scope change or dismissal drops the token and invalidates late results.
 - CodecScan starts idle. Expanding Advanced video starts a worker, whose private channel settles into Ready or Failed. Refresh replaces the scan.
 
 **Stage interactions** (host.rs, room.rs, watch.rs)
@@ -160,8 +165,9 @@ The same concept appears in several layers. A change to one machine usually mean
 - Stats report a codec only while `Attached`.
 
 **Audio head: `AudioHead`** (`broadcast.rs`)
-- States: `Absent | Plain { source, kind } | Mix | Degraded { reason }`, under one lock with the mix targets.
-- A capture error downgrades the audio rather than ending the broadcast.
+- States: `Absent | Plain { source, kind } | Mix | Degraded { reason, remains, retry_at }`, under one lock with the mix targets.
+- A decrease in interruption or concealment counters starts a fresh viewer diagnostics history so the previous baseline cannot mask a new glitch.
+- A capture error leaves video and chat running. While live, the presenter retries a degraded head with an existing audio tail after ten seconds. A failure schedules the next attempt. The current source mode and stream targets are preserved. Swapping sources replaces the deadline and stale element errors are ignored.
 - The presenter's outgoing audio display derives from the installed head and its attached application sources. A failed application leg is removed only if the failed element still belongs to it. A degraded head supplies the capture error. The meter samples the shared PCM before encoding and treats samples older than half a second as silence.
 
 **Playback chat and volume: `ChatLink`, `Volume`** (`crates/clarity-media/src/playback.rs`)
@@ -181,8 +187,13 @@ The same concept appears in several layers. A change to one machine usually mean
 - `ended` ignores every event and tears down media and signaling.
 - An offer whose SDP session id changed (the presenter rebuilt the peer) replaces the viewer's `RTCPeerConnection` (`viewer-peer-connection.ts`).
 
-**Viewer pointers and frame receipts** (pointer-machine.ts, viewer-session.ts)
-- Disabled ignores points. Enabled accepts a point from a live stream. Only the current visible marker can expire. Source changes and disabling clear it.
+**Per-viewer video and adaptive content** (broadcast.rs, presenter-connection-manager.ts, content-machine.ts)
+- Each peer starts with normal video. A reduced request limits only that peer. Normal restores the current adaptation decision. Native VideoRate compares both target and peak against the attached encoder’s last settings, retains the requested rate across encoder attachment and clamps both target and peak to 5000 kbps when reduced. Audio is independent.
+- Adaptive browser Motion starts with zero still samples. Four consecutive samples with at most 2% change select Detail. At least 10% change selects Motion immediately. Replacing the source discards its samples.
+- Browser picture-in-picture follows the document's active video element. Pause and teardown exit the viewer's own floating playback.
+
+**Viewer pointers and frame receipts** (lib/webrtc/pointer-machine.ts, viewer-session.ts)
+- Disabled ignores points. Enabled accepts a point from a live stream. Shift-drag appends at most 32 samples, starting a fresh trail on a name change or a gap of 300 ms. Only the current visible marker can expire. Source changes and disabling clear it.
 - The viewer reports its first rendered frame for the current stream. A presenter moves from waiting to received to dismissed once per session.
 
 **Viewer name editor: `NameEditor`** (`features/viewer/session/name-editor-machine.ts`)

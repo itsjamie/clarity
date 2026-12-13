@@ -105,6 +105,19 @@ test.describe('Clarity Share browser mesh', () => {
     await video.click({ modifiers: ['Shift'] });
     await expect(page.locator('.viewer-pointer')).toBeVisible();
     await expect(viewer.page.locator('.viewer-pointer')).toBeVisible();
+    const bounds = await video.boundingBox();
+    if (!bounds) throw new Error('Missing viewport');
+    await viewer.page.keyboard.down('Shift');
+    await viewer.page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await viewer.page.mouse.down();
+    for (let i = 1; i <= 6; i++) {
+      await viewer.page.waitForTimeout(95);
+      await viewer.page.mouse.move(bounds.x + bounds.width / 2 + 8 * i, bounds.y + bounds.height / 2 + 4 * i);
+    }
+    await viewer.page.mouse.up();
+    await viewer.page.keyboard.up('Shift');
+    await expect(page.locator('.presenter-stage__preview polyline')).toHaveCount(1);
+    await expect(viewer.page.locator('.video-viewport polyline')).toHaveCount(1);
     await page.getByRole('button', { name: 'Pointers on' }).click();
     await expect(page.locator('.viewer-pointer')).toHaveCount(0);
     await video.click({ modifiers: ['Shift'] });
@@ -124,6 +137,11 @@ test.describe('Clarity Share browser mesh', () => {
     await expect(publicViewerCard).toContainText('Public Viewer');
     await expect(metricValue(publicViewerCard, 'Codec')).toContainText('video/AV1', { timeout: 10_000 });
     await expect(metricValue(publicViewerCard, 'Profile')).toHaveText('Text High');
+    await viewer.page.getByRole('tab', { name: 'Diagnostics' }).click();
+    await viewer.page.getByRole('button', { name: 'Data saver' }).click();
+    await expect(metricValue(publicViewerCard, 'Profile')).toHaveText('Text Low', { timeout: 10_000 });
+    await viewer.page.getByRole('button', { name: 'Normal', exact: true }).click();
+    await expect(metricValue(publicViewerCard, 'Profile')).toHaveText('Text High', { timeout: 10_000 });
     await expect(page.getByRole('img', { name: /Upload bitrate over the last 30 seconds/u })).toBeVisible();
     await expect(page.locator('.bitrate-chart__line')).toBeVisible();
     await expect(page.locator('.pending-list')).toHaveCount(0);

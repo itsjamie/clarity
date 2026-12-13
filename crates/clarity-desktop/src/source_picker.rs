@@ -95,6 +95,13 @@ pub fn source_picker_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppSt
             });
 
             ui.label(text(&picker.audio, 12.0, pal.text_bright));
+            let recent = state.recent_sources.iter().filter(|recent| sources.contains(recent));
+            for source in recent.take(2) {
+                let label = format!("Recent · {}",source.name.chars().take(42).collect::<String>());
+                if ui.button(label).on_hover_text(&source.detail).clicked() {
+                    chosen = Some(source.target);
+                }
+            }
             section_label(ui, pal, "Displays", Some(&displays.len().to_string()));
             for source in &displays {
                 if source_row(ui, pal, source).clicked() {
@@ -132,6 +139,11 @@ pub fn source_picker_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppSt
         });
 
     if let Some(target) = chosen {
+        if let Some(source) = sources.iter().find(|s| s.target == target).cloned() {
+            state.recent_sources.retain(|old| old.target != target);
+            state.recent_sources.insert(0, source);
+            state.recent_sources.truncate(2);
+        }
         state.share_target(target);
     } else if close {
         state.close_overlay();

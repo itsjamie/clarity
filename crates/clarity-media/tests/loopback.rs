@@ -445,6 +445,42 @@ async fn av1_broadcast_streams_to_playback() {
     drain();
 }
 
+// Require two distinct decoded buffers per connection. A bitrate sample
+// depends on the stats backend and can be positive even without a decoder.
+async fn connected_viewer(
+    broadcast: &Broadcast,
+    events: &mut mpsc::UnboundedReceiver<BroadcastEvent>,
+    stage: &str,
+) -> Playback {
+    let sink = clarity_media::FrameSink::default();
+    let (playback, mut replies) = Playback::start(PlaybackConfig {
+        frames: Some(sink.clone()),
+        native: None,
+        audio_samples: None,
+        ice: empty_ice(),
+        force_relay: false,
+    })
+    .expect("playback starts");
+    let mut frames = 0;
+    pump_until(
+        broadcast,
+        events,
+        &playback,
+        &mut replies,
+        VIEWER,
+        stage,
+        || {
+            if let Some(frame) = sink.lock().unwrap().take() {
+                assert_eq!((frame.width, frame.height), (320, 240));
+                frames += 1;
+            }
+            frames >= 2
+        },
+    )
+    .await;
+    playback
+}
+
 /// A mid-session rebuild — the media-layer effect of the presenter's recovery
 /// escalation — re-establishes flowing media: the viewer is removed and re-added
 /// on the same broadcast while a fresh playback negotiates the new connection,
@@ -473,22 +509,7 @@ async fn rebuilt_viewer_reconnects_and_flows() {
     broadcast
         .add_viewer(VIEWER, settings)
         .expect("viewer builds");
-    let (playback, mut playback_events) = Playback::start(PlaybackConfig {
-        frames: None,
-        native: None,
-        audio_samples: None,
-        ice: empty_ice(),
-        force_relay: false,
-    })
-    .expect("playback starts");
-    pump_until_media(
-        &broadcast,
-        &mut broadcast_events,
-        &playback,
-        &mut playback_events,
-        VIEWER,
-    )
-    .await;
+    let playback = connected_viewer(&broadcast, &mut broadcast_events, "initial frames").await;
 
     // Rebuild: tear down and re-establish both ends, as the recovery escalation
     // does after an ICE restart fails. Removing forgets the viewer's chat name,
@@ -503,6 +524,13 @@ async fn rebuilt_viewer_reconnects_and_flows() {
         "removing a viewer forgets its name"
     );
     playback.close();
+    // This single-viewer harness reuses the peer ID and event receiver.
+    // Discard queued signals from the retired viewer before creating its successor.
+    while let Ok(event) = broadcast_events.try_recv() {
+        if let BroadcastEvent::Ended { reason } = event {
+            panic!("broadcast ended during rebuild: {reason}");
+        }
+    }
     broadcast
         .add_viewer(VIEWER, settings)
         .expect("viewer rebuilds");
@@ -511,22 +539,7 @@ async fn rebuilt_viewer_reconnects_and_flows() {
         broadcast.viewer_display_name(VIEWER).as_deref(),
         Some("Ada")
     );
-    let (playback, mut playback_events) = Playback::start(PlaybackConfig {
-        frames: None,
-        native: None,
-        audio_samples: None,
-        ice: empty_ice(),
-        force_relay: false,
-    })
-    .expect("playback restarts");
-    pump_until_media(
-        &broadcast,
-        &mut broadcast_events,
-        &playback,
-        &mut playback_events,
-        VIEWER,
-    )
-    .await;
+    let playback = connected_viewer(&broadcast, &mut broadcast_events, "rebuilt frames").await;
 
     broadcast.close();
     playback.close();

@@ -88,7 +88,7 @@ impl PresenceLink {
     }
 
     /// Drains pending presence events into `view`. Cheap to call every frame.
-    pub fn pump(&mut self, view: &mut PresenceView) {
+    pub fn pump(&mut self, view: &mut PresenceView, mut started: impl FnMut(&str, &str)) {
         while let Ok(event) = self.incoming.try_recv() {
             match event {
                 PresenceEvent::State(state) => view.link = PresenceLinkState::Running(state),
@@ -100,6 +100,19 @@ impl PresenceLink {
                         .collect();
                 }
                 PresenceEvent::Update(friend) => {
+                    if let Some(next) = &friend.hosting
+                        && next.sharing_state == clarity_protocol::SharingState::Live
+                        && !view
+                            .friends
+                            .get(&friend.code)
+                            .and_then(|f| f.hosting.as_ref())
+                            .is_some_and(|old| {
+                                old.room_id == next.room_id
+                                    && old.sharing_state != clarity_protocol::SharingState::Idle
+                            })
+                    {
+                        started(&friend.code, &next.room_id);
+                    }
                     view.friends.insert(friend.code.clone(), friend);
                 }
                 PresenceEvent::Requests(codes) => view.requests = codes,

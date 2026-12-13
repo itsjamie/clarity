@@ -1,4 +1,4 @@
-import { calculateBitrate, WebRtcStatsCollector } from './stats-collector';
+import { audioIssue, calculateBitrate, WebRtcStatsCollector } from './stats-collector';
 
 describe('WebRTC counter deltas', () => {
   it('calculates bitrate from byte and timestamp deltas', () => {
@@ -16,6 +16,18 @@ describe('WebRTC stats polling', () => {
   const reports = (timestamp: number) => [
     { id: 'v', type: 'inbound-rtp', kind: 'video', bytesReceived: timestamp * 100, timestamp },
   ];
+
+  it('detects a fresh interruption immediately after the audio counters reset', async () => {
+    const getStats = vi.fn();
+    const collector = new WebRtcStatsCollector({ getStats } as unknown as RTCPeerConnection, 'inbound', vi.fn());
+    for (const interruptionCount of [8, 0, 1]) {
+      getStats.mockResolvedValueOnce([...reports(1), {
+        id: 'a', type: 'inbound-rtp', kind: 'audio', interruptionCount,
+      }]);
+      const history = (await collector.sample())?.audioHistory ?? [];
+      expect(audioIssue(history)).toBe(interruptionCount === 1 ? 'Recent audio interruption' : null);
+    }
+  });
 
   it('discards a pending read on stop, including its bitrate baseline', async () => {
     const getStats = vi.fn().mockResolvedValueOnce(reports(1)).mockResolvedValue(reports(2));
@@ -40,4 +52,15 @@ describe('WebRTC stats polling', () => {
     expect(await newer).not.toBeNull();
     expect(publish).toHaveBeenCalledTimes(1);
   });
+});
+
+it('shows recent audio issues without flagging old losses or counter resets', () => {
+  const baseline = { at: 1, concealedSamples: 3000, interruptions: 1, jitterMs: 40 };
+  expect(audioIssue([])).toBeNull();
+  expect(audioIssue([baseline])).toBeNull();
+  expect(audioIssue([baseline, { at: 1000, concealedSamples: 0 }])).toBeNull();
+  expect(audioIssue([baseline, { at: 1000, concealedSamples: 5400 }])).toMatch(/decoder/);
+  expect(audioIssue([baseline, { at: 1000, interruptions: 2 }])).toMatch(/interruption/);
+  expect(audioIssue([baseline, { at: 1000, jitterMs: 35 }])).toMatch(/jitter/);
+  expect(audioIssue([baseline, { at: 7000, jitterMs: 35 }])).toBeNull();
 });

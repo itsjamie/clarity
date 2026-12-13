@@ -3,7 +3,7 @@ import {
   bitratePeak,
   type BitrateSample,
 } from '@/lib/metrics/bitrate-history';
-import type { WebRtcMetrics } from '@/lib/webrtc/stats-collector';
+import { audioIssue, type WebRtcMetrics } from '@/lib/webrtc/stats-collector';
 import { formatBitrate, formatPercent } from '@/utils/format';
 
 export const DIAGNOSTICS_HISTORY_WINDOW_MS = 60_000;
@@ -22,6 +22,7 @@ interface DiagnosticsPanelProps {
   peers: readonly PeerDiagnosticsRow[];
   roomId: string;
   report: () => string;
+  requestVideoLimit?: (reduced: boolean) => void;
 }
 
 export function DiagnosticsPanel({
@@ -31,6 +32,7 @@ export function DiagnosticsPanel({
   peers,
   roomId,
   report,
+  requestVideoLimit,
 }: DiagnosticsPanelProps) {
   const onExport = () => {
     const blob = new Blob([report()], { type: 'application/json' });
@@ -56,11 +58,19 @@ export function DiagnosticsPanel({
       </div>
 
       <BitrateSparkline samples={history} />
+      {requestVideoLimit && (
+        <div>
+          <div className="room-diag__heading">Request video quality</div>
+          <button type="button" className="room-diag__export" onClick={() => requestVideoLimit(true)}>Data saver</button>
+          <button type="button" className="room-diag__export" onClick={() => requestVideoLimit(false)}>Normal</button>
+        </div>
+      )}
 
       <div className="room-diag__heading">Per peer</div>
       {peers.length > 0 ? (
         <div className="room-diag__peers">
           {peers.map((peer) => {
+            const issue = audioIssue(peer.metrics?.audioHistory ?? []);
             const {
               candidatePath: path = 'unknown',
               roundTripTimeMs: rttMs,
@@ -81,6 +91,7 @@ export function DiagnosticsPanel({
                   <span><span>loss</span><span>{lossRatio === undefined ? '—' : formatPercent(lossRatio)}</span></span>
                   <span><span>codec</span><span>{codec ?? '—'}</span></span>
                 </div>
+                {issue && <div className="room-diag__note">{issue}</div>}
                 {audio && (
                   <div className="room-diag__note">
                     Audio · {audio.packetsLost ?? '—'} packets lost · {audio.jitterMs?.toFixed(1) ?? '—'} ms jitter

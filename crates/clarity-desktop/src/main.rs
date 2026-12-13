@@ -16,7 +16,11 @@ mod quick_share;
 mod room;
 mod screens;
 #[cfg(windows)]
+mod sound_check;
+#[cfg(windows)]
 mod source_picker;
+#[cfg(windows)]
+mod startup;
 mod state;
 mod theme;
 #[cfg(windows)]
@@ -46,12 +50,16 @@ fn main() -> eframe::Result<()> {
     if std::env::var_os("CLARITY_SEED_DEMO").is_some() {
         seed_demo(&mut store);
     }
+    let background = cfg!(windows)
+        && store.identity.is_some()
+        && std::env::args_os().any(|arg| arg == "--background");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 872.0])
             .with_min_inner_size([1040.0, 680.0])
             .with_decorations(false)
             .with_transparent(true)
+            .with_active(!background)
             .with_title("Clarity"),
         ..Default::default()
     };
@@ -77,6 +85,14 @@ fn main() -> eframe::Result<()> {
                 state.open_room();
             }
             let mut app = ClarityApp::new(state);
+            #[cfg(windows)]
+            if background {
+                tray::pump(&mut app.state, &cc.egui_ctx);
+                if app.state.tray.available() {
+                    cc.egui_ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+            }
             if let Some(scene) = std::env::var_os("CLARITY_SEED_PRESENT") {
                 app.seed_demo_presenter(&cc.egui_ctx, &scene.to_string_lossy());
             }
@@ -162,7 +178,21 @@ impl ClarityApp {
             }
         }
         if let Some(link) = &mut self.presence {
-            link.pump(&mut self.state.presence_view);
+            link.pump(&mut self.state.presence_view, |_code, _room| {
+                #[cfg(windows)]
+                if self.state.store.settings.notify_favorites
+                    && self
+                        .state
+                        .store
+                        .settings
+                        .favorites
+                        .iter()
+                        .any(|p| p == _code)
+                    && let Some(name) = self.state.store.contacts.name_of(_code)
+                {
+                    self.state.tray.friend_live(name, _code, _room);
+                }
+            });
             link.sync(presence::contact_codes(&self.state.store));
         }
         self.confirm_seen_contacts();
@@ -245,8 +275,8 @@ impl ClarityApp {
         };
         let mut config = presenter::PresenterConfig::from_settings(&self.state.store.settings);
         #[cfg(windows)]
-        if initial.is_none() && self.state.share_all_audio {
-            config.audio_scope = presenter::AudioScope::All;
+        if initial.is_none() {
+            config.audio_scope = self.state.room_audio.clone();
         }
         config.expires_in_seconds = self.state.new_room_expiry.seconds();
         config.display_name = self
@@ -258,6 +288,10 @@ impl ClarityApp {
         let access = if initial.is_some() {
             RoomAccess::AnyoneWithLink
         } else {
+            if self.state.store.settings.room_access != self.state.new_room_access {
+                self.state.store.settings.room_access = self.state.new_room_access;
+                let _ = self.state.store.persist_settings();
+            }
             self.state.new_room_access
         };
         match access {
@@ -384,6 +418,29 @@ impl eframe::App for ClarityApp {
             let enabled = self.state.store.settings.quick_share
                 && !self.offline_mode()
                 && matches!(self.state.mode, Mode::Main { .. });
+            if enabled {
+                static WARM: std::sync::Once = std::sync::Once::new();
+                WARM.call_once(|| {
+                    let _ = std::thread::Builder::new()
+                        .name("clarity-warmup".into())
+                        .spawn(clarity_client::ensure_gstreamer);
+                });
+            }
+            let active = self
+                .state
+                .session
+                .hosting()
+                .and_then(|view| view.open())
+                .filter(|open| {
+                    enabled
+                        && !open.closing
+                        && open.share.sharing() != clarity_protocol::SharingState::Idle
+                })
+                .map(|open| open.room_id.as_str());
+            if self.state.stop_hotkey.stop_requested(active, ctx) {
+                self.state.stop_share();
+                return;
+            }
             if let Some(foreground) =
                 self.state
                     .quick_hotkey
@@ -408,7 +465,13 @@ impl eframe::App for ClarityApp {
                             foreground,
                         ) {
                             Some((target, label)) => {
-                                self.open_room(ctx, Some(presenter::Source::Target(target)));
+                                self.open_room(
+                                    ctx,
+                                    Some(presenter::Source::Target {
+                                        target,
+                                        tone_map: self.state.store.settings.hdr_tone_mapping,
+                                    }),
+                                );
                                 if let Session::Hosting { link, .. } = &mut self.state.session {
                                     link.source_label = label;
                                 }
@@ -418,8 +481,7 @@ impl eframe::App for ClarityApp {
                                 self.state.quick_error = Some(
                                     "Source unavailable. Choose a Quick Share source before sharing.".into()
                                 );
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                tray::show(ctx);
                             }
                         }
                     }

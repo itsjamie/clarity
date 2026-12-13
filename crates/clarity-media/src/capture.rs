@@ -43,6 +43,11 @@ pub struct CaptureStream {
 }
 
 impl CaptureStream {
+    /// On Linux the compositor controls the screen capture color space.
+    pub fn with_hdr_tone_mapping(self, _enabled: bool) -> Self {
+        self
+    }
+
     /// Opens the system picker and waits for the user's choice. This can take
     /// arbitrarily long — the user is choosing — and resolves to `Cancelled`
     /// if they dismiss the dialog.

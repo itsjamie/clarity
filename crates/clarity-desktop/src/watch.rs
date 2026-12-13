@@ -132,6 +132,7 @@ pub struct ViewerView {
     pub bitrate_kbps: Option<u32>,
     pub round_trip_ms: Option<f64>,
     pub audio: clarity_client::AudioStats,
+    pub audio_history: AudioHistory,
     pub packets_lost: Option<i64>,
     /// Cumulative packets received, the denominator half for loss %.
     pub packets_received: Option<u64>,
@@ -163,6 +164,7 @@ impl ViewerView {
             bitrate_kbps: None,
             round_trip_ms: None,
             audio: Default::default(),
+            audio_history: AudioHistory::default(),
             packets_lost: None,
             packets_received: None,
             fps: None,
@@ -201,6 +203,9 @@ impl ViewerView {
             WatchEvent::Sharing(sharing) => self.sharing = Some(sharing),
             WatchEvent::PresenterConnected(connected) => self.presenter_connected = connected,
             WatchEvent::Ended(end) => self.phase = WatchPhase::Ended(end),
+        }
+        if !self.showing_video() || matches!(self.phase, WatchPhase::Live { recovering: true }) {
+            self.audio_history = AudioHistory::default();
         }
     }
 
@@ -281,6 +286,102 @@ impl ViewerView {
             _ => None,
         }
     }
+}
+
+/// Numeric measurements from this uninterrupted live segment only. No PCM,
+/// user identifiers or capture labels are retained.
+#[derive(Default)]
+pub struct AudioHistory(
+    std::collections::VecDeque<(std::time::Instant, clarity_client::AudioStats)>,
+);
+
+impl AudioHistory {
+    pub fn record(&mut self, now: std::time::Instant, sample: clarity_client::AudioStats) {
+        if self.0.back().is_some_and(|(_, prior)| {
+            sample.gaps.zip(prior.gaps).is_some_and(|(a, b)| a < b)
+                || sample
+                    .concealed_samples
+                    .zip(prior.concealed_samples)
+                    .is_some_and(|(a, b)| a < b)
+        }) {
+            self.0.clear();
+        }
+        self.0
+            .retain(|(at, _)| now.duration_since(*at).as_secs() < 60);
+        if self.0.len() >= 120 {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, sample));
+    }
+
+    pub fn issue(&self, now: std::time::Instant) -> Option<&'static str> {
+        let mut recent = self
+            .0
+            .iter()
+            .rev()
+            .take_while(|(at, _)| now.duration_since(*at).as_secs() < 6);
+        let (_, last) = recent.next()?;
+        let (_, first) = recent.last()?;
+        if last.gaps.zip(first.gaps).is_some_and(|(a, b)| a > b) {
+            return Some("Recent audio interruption");
+        }
+        if last
+            .concealed_samples
+            .zip(first.concealed_samples)
+            .is_some_and(|(a, b)| a.saturating_sub(b) >= 2400)
+        {
+            return Some("Audio decoder filled in missing sound");
+        }
+        if last.jitter_ms.is_some_and(|v| v >= 30.) && first.jitter_ms.is_some_and(|v| v >= 30.) {
+            return Some("High audio jitter");
+        }
+        None
+    }
+
+    pub fn report(&self, now: std::time::Instant) -> Vec<serde_json::Value> {
+        self.0
+            .iter()
+            .filter(|(at, _)| now.duration_since(*at).as_secs() < 60)
+            .map(|(at, s)| {
+                serde_json::json!({
+                    "ageMs": now.duration_since(*at).as_millis(),
+                    "jitterMs": s.jitter_ms, "lost": s.packets_lost,
+                    "concealedSamples": s.concealed_samples, "gaps": s.gaps,
+                    "decodedBuffers": s.decoded_buffers
+                })
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn audio_history_ignores_baselines_resets_and_expired_samples() {
+    use std::time::{Duration, Instant};
+    let mut history = AudioHistory::default();
+    let t = Instant::now();
+    let sample = |gaps, concealed, jitter| clarity_client::AudioStats {
+        gaps: Some(gaps),
+        concealed_samples: Some(concealed),
+        jitter_ms: Some(jitter),
+        ..Default::default()
+    };
+    history.record(t, sample(5, 4000, 10.));
+    assert_eq!(history.issue(t), None);
+    history.record(t, sample(1, 0, 10.));
+    assert_eq!(history.issue(t), None);
+    history.record(t, sample(2, 100, 10.));
+    assert_eq!(history.issue(t), Some("Recent audio interruption"));
+    let later = t + Duration::from_secs(7);
+    assert_eq!(history.issue(later), None);
+    history.record(later, sample(6, 4100, 40.));
+    history.record(later, sample(6, 4100, 45.));
+    assert_eq!(history.issue(later), Some("High audio jitter"));
+    history.record(later, sample(6, 8100, 10.));
+    assert_eq!(
+        history.issue(later),
+        Some("Audio decoder filled in missing sound")
+    );
+    assert!(history.report(t + Duration::from_secs(67)).is_empty());
 }
 
 #[cfg(test)]

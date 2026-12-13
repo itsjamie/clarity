@@ -45,11 +45,11 @@ mod teardown;
 pub use audio_sessions::{
     AudioSession, ProcessInfo, audio_sessions, running_processes, supports_process_loopback,
 };
-pub use broadcast::OutgoingAudio;
 pub use broadcast::{
     AudioCapture, Broadcast, BroadcastConfig, BroadcastError, BroadcastEvent, EncoderSettings,
     SourceConfig, SyntheticSource, VideoCodecCapability, VideoCodecId, video_codec_inventory,
 };
+pub use broadcast::{OutgoingAudio, check_audio_inputs};
 pub use capture::{CaptureError, CaptureRequest, CaptureStream};
 #[cfg(windows)]
 pub use capture::{CaptureSource, CaptureTarget, capture_sources};
@@ -60,3 +60,5 @@ pub use playback::{
 };
 pub use stats::{AudioStats, SenderStats, StreamStats};
 pub use teardown::drain_teardowns;
+
+pub use playback::ensure_gstreamer;

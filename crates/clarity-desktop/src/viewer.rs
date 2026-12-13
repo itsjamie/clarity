@@ -199,6 +199,14 @@ impl ViewerLink {
                     view.bitrate_kbps = bitrate_kbps;
                     view.round_trip_ms = round_trip_ms;
                     view.audio = audio;
+                    if view.showing_video()
+                        && matches!(
+                            view.phase,
+                            crate::watch::WatchPhase::Live { recovering: false }
+                        )
+                    {
+                        view.audio_history.record(std::time::Instant::now(), audio);
+                    }
                     view.packets_lost = packets_lost;
                     view.packets_received = packets_received;
                     view.fps = fps;
