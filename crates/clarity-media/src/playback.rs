@@ -421,11 +421,19 @@ impl Playback {
 
     /// Send a transient pointer only when the channel is already open.
     pub fn point(&self, x: u16, y: u16) {
+        self.send_stage(clarity_protocol::StageSignal::Point { x, y });
+    }
+
+    pub fn request_video_limit(&self, reduced: bool) {
+        self.send_stage(clarity_protocol::StageSignal::VideoLimit { reduced });
+    }
+
+    fn send_stage(&self, signal: clarity_protocol::StageSignal) {
         let channel = match &*self.shared.chat.lock().expect("chat lock") {
             ChatLink::Open(channel) => channel.clone(),
             _ => return,
         };
-        if let Ok(text) = serde_json::to_string(&clarity_protocol::StageSignal::Point { x, y }) {
+        if let Ok(text) = serde_json::to_string(&signal) {
             crate::broadcast::send_chat_string(Some(&channel), &text);
         }
     }
@@ -1264,7 +1272,8 @@ fn end(shared: &Shared, reason: &str) {
     }
 }
 
-pub(crate) fn ensure_gstreamer() -> Result<(), PlaybackError> {
+/// Initialize plugins once without opening a capture device or a room.
+pub fn ensure_gstreamer() -> Result<(), PlaybackError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
         #[cfg(windows)]

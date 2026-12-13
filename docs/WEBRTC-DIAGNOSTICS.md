@@ -47,3 +47,9 @@ When the test server is not on the TURN host, `TURN_EXTERNAL_IP` still belongs t
 - A WebSocket reconnect does not repair an already failed ICE path; ICE restart does.
 - TURN is relay-only and cannot fix insufficient presenter encoder capacity or insufficient VPS bandwidth.
 - TCP/TLS relay can connect through restrictive networks but is usually less resilient than UDP for live media.
+
+## Investigating intermittent audio
+
+Export viewer diagnostics soon after a glitch. The rolling history covers up to the last minute of audio counters and timing measurements. It contains no audio samples. Compare interruptions, jitter and concealment around the incident. Counter resets establish a new baseline. Audible distortion can occur without packet loss, so a clean history alone cannot rule it out.
+
+If a native capture source fails while the Opus track is available, the live presenter retries after ten seconds. Missing encoder components still require a working installation. The Windows nightly job runs synthetic Opus tests and muted Edge interoperability checks. It skips the physical WASAPI test.

@@ -83,9 +83,16 @@ pub enum CaptureError {
 pub struct CaptureStream {
     pub(crate) target: CaptureTarget,
     pub(crate) show_cursor: bool,
+    pub(crate) tone_map: bool,
 }
 
 impl CaptureStream {
+    /// Request a tone-mapped SDR output from the D3D12 capture plugin.
+    pub fn with_hdr_tone_mapping(mut self, enabled: bool) -> Self {
+        self.tone_map = enabled;
+        self
+    }
+
     /// Resolves the request's target, the primary display when none was
     /// chosen, and checks that it still exists. Returns at once: on Windows
     /// the picker is the caller's own UI.
@@ -100,6 +107,7 @@ impl CaptureStream {
         Ok(Self {
             target,
             show_cursor: request.show_cursor,
+            tone_map: false,
         })
     }
 

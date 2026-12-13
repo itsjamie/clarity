@@ -51,7 +51,7 @@ pub struct PresenterSessionConfig {
     /// [`AudioCapture::Streams`] (an empty target list included); with any
     /// other capture there is no mix to reconcile, so the exclusion is ignored
     /// with a warning.
-    pub audio_exclude: Option<Vec<String>>,
+    pub audio_filter: Option<crate::audio_apps::AudioFilter>,
     /// Ranked codec preference for the offer, best first; empty means the
     /// media engine's default order. Codecs without an installed encoder are
     /// skipped.
@@ -609,7 +609,7 @@ enum Room {
 /// `Fixed` is the configured capture, never revisited: no audio, the system
 /// mix, or a pinned set of streams. `Watched` is a per-stream mix that starts
 /// from `initial` and is reconciled every [`AUDIO_WATCH_INTERVAL`] against
-/// `excluded`: applications that start playing join it, excluded ones never
+/// the filter: selected applications that start playing join it, excluded ones never
 /// do. Each poll runs off-thread, one at a time, so a wedged `pw-dump` cannot
 /// pile up tasks or stall signaling.
 ///
@@ -620,7 +620,7 @@ enum AudioPlan {
     Fixed(AudioCapture),
     Watched {
         initial: Vec<String>,
-        excluded: Vec<String>,
+        filter: crate::audio_apps::AudioFilter,
         tick: tokio::time::Interval,
         probe: Option<tokio::task::JoinHandle<crate::audio_apps::DefaultAudioDecision>>,
         labels: HashMap<String, String>,
@@ -637,14 +637,14 @@ enum AudioWatch {
 }
 
 impl AudioPlan {
-    fn new(audio: AudioCapture, exclude: Option<Vec<String>>) -> Self {
-        match (audio, exclude) {
-            (AudioCapture::Streams { targets }, Some(excluded)) => {
+    fn new(audio: AudioCapture, filter: Option<crate::audio_apps::AudioFilter>) -> Self {
+        match (audio, filter) {
+            (AudioCapture::Streams { targets }, Some(filter)) => {
                 let mut tick = tokio::time::interval(AUDIO_WATCH_INTERVAL);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 Self::Watched {
                     initial: targets,
-                    excluded,
+                    filter,
                     tick,
                     probe: None,
                     labels: HashMap::new(),
@@ -758,7 +758,7 @@ impl PresenterSession {
             signaling_events,
             updates,
             commands,
-            audio: AudioPlan::new(config.audio, config.audio_exclude),
+            audio: AudioPlan::new(config.audio, config.audio_filter),
             video_codecs: config.video_codecs,
             frame_rate: config.frame_rate,
             capture_ceiling: config.capture_ceiling,
@@ -870,6 +870,7 @@ impl PresenterSession {
         let Some(broadcast) = self.broadcast() else {
             return;
         };
+        broadcast.recover_audio(std::time::Instant::now());
         let mut reading = broadcast.outgoing_audio();
         if let OutgoingAudio::Applications { sources, .. } = &mut reading
             && let AudioPlan::Watched {
@@ -896,7 +897,7 @@ impl PresenterSession {
 
     fn handle_audio_watch(&mut self, watch: AudioWatch) {
         let AudioPlan::Watched {
-            excluded,
+            filter,
             probe,
             labels,
             inspection_error,
@@ -910,10 +911,8 @@ impl PresenterSession {
             // graph must not stall signaling or chat.
             AudioWatch::Due => {
                 if matches!(self.media, Media::Running { .. }) {
-                    let excluded = excluded.clone();
-                    *probe = Some(tokio::task::spawn_blocking(move || {
-                        crate::audio_apps::default_audio_exclusion(&excluded)
-                    }));
+                    let filter = filter.clone();
+                    *probe = Some(tokio::task::spawn_blocking(move || filter.inspect()));
                 }
             }
             AudioWatch::Polled(decision) => {
@@ -1835,7 +1834,9 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_per_stream_mix_is_watched() {
-        let excluded = Some(vec!["discord".to_owned()]);
+        let excluded = Some(crate::audio_apps::AudioFilter::Except(vec![
+            "discord".to_owned(),
+        ]));
         let watched = AudioPlan::new(AudioCapture::Streams { targets: vec![] }, excluded.clone());
         assert!(matches!(watched, AudioPlan::Watched { .. }));
         assert!(matches!(

@@ -102,7 +102,7 @@ export class ViewerPeerConnection {
   }
 
   public signal(signal: Exclude<StageSignal, { kind: 'marker' }>): void {
-    if (signal.kind === 'point' && this.#chat?.readyState !== 'open') return;
+    if (signal.kind !== 'firstFrame' && this.#chat?.readyState !== 'open') return;
     this.#send(JSON.stringify(signal));
   }
 

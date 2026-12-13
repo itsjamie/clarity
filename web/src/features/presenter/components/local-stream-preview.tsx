@@ -2,14 +2,18 @@ import { useEffect, useRef } from 'react';
 
 import type { Capture } from '../session/capture-machine';
 
-import type { PointerState } from '../session/pointer-machine';
+import type { PointerState } from '@/lib/webrtc/pointer-machine';
+import { StagePointer } from '@/components/room/stage-pointer';
+
+import { changedFraction, classifyContent, type Content } from '../media/content-machine';
 
 interface LocalStreamPreviewProps {
+  adaptiveMotion: boolean;
   pointer: PointerState;
   capture: Capture;
 }
 
-export function LocalStreamPreview({ capture, pointer }: LocalStreamPreviewProps) {
+export function LocalStreamPreview({ capture, pointer, adaptiveMotion }: LocalStreamPreviewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const stream = capture.kind === 'live' ? capture.stream : null;
 
@@ -23,25 +27,39 @@ export function LocalStreamPreview({ capture, pointer }: LocalStreamPreviewProps
     };
   }, [stream]);
 
-  const markerRef = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     const video = videoRef.current;
-    const element = markerRef.current;
-    if (!video || !element || pointer.kind !== 'visible') return;
-    const { x, y } = pointer.marker;
-    const place = () => {
-      const scale = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
-      element.style.left = video.offsetLeft + video.clientWidth / 2 + (x / 65535 - 0.5) * scale * video.videoWidth + 'px';
-      element.style.top = video.offsetTop + video.clientHeight / 2 + (y / 65535 - 0.5) * scale * video.videoHeight + 'px';
-    };
-    const observer = new ResizeObserver(place);
-    observer.observe(video);
-    video.addEventListener('resize', place);
+    const track = stream?.getVideoTracks()[0];
+    if (!video || !track || !adaptiveMotion || !('contentHint' in track)) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = 32;
+    canvas.height = 18;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    const original = track.contentHint;
+    let state: Content = { kind: 'motion', still: 0 };
+    let prior: Uint8ClampedArray | undefined;
+    const timer = window.setInterval(() => {
+      if (video.srcObject !== stream || track.readyState !== 'live' || video.readyState < 2) return;
+      try {
+        ctx.drawImage(video, 0, 0, 32, 18);
+        const current = ctx.getImageData(0, 0, 32, 18).data;
+        if (prior) {
+          const next = classifyContent(state, changedFraction(prior, current));
+          if (next.kind !== state.kind) track.contentHint = next.kind;
+          state = next;
+        }
+        prior = current;
+      } catch {
+        window.clearInterval(timer);
+        track.contentHint = original;
+      }
+    }, 500);
     return () => {
-      observer.disconnect();
-      video.removeEventListener('resize', place);
+      window.clearInterval(timer);
+      track.contentHint = original;
     };
-  }, [pointer, stream]);
+  }, [adaptiveMotion, stream]);
 
   const placeholder = placeholderCopy(capture);
   return (
@@ -49,7 +67,7 @@ export function LocalStreamPreview({ capture, pointer }: LocalStreamPreviewProps
       className={`presenter-stage__preview${capture.kind === 'live' ? ' presenter-stage__preview--live' : ''}${capture.kind === 'paused' ? ' presenter-stage__preview--paused' : ''}`}
     >
       {stream && pointer.kind === 'visible' && (
-        <span ref={markerRef} className="viewer-pointer">{pointer.marker.name}</span>
+        <StagePointer videoRef={videoRef} mode="fit" pointer={pointer} />
       )}
       {stream ? (
         <video

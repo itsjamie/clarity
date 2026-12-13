@@ -52,7 +52,7 @@ import {
 } from './notice-machine';
 import { withPendingViewer, withResumedViewer } from './presenter-snapshot';
 
-import { transitionPointer, type PointerState } from './pointer-machine';
+import { transitionPointer, type PointerState } from '@/lib/webrtc/pointer-machine';
 
 export interface PresenterSessionState {
   pointer: PointerState;

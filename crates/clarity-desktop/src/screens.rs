@@ -305,10 +305,45 @@ pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppStat
             });
 
             #[cfg(windows)]
-            ui.checkbox(
-                &mut state.share_all_audio,
-                "Share all system audio, including calls, in this room",
-            );
+            {
+                use crate::presenter::AudioScope;
+                let previous = state.room_audio.clone();
+                let label = match &state.room_audio {
+                    AudioScope::Off => "Video only".to_owned(),
+                    AudioScope::Unsupported => "Video only (app audio unavailable)".into(),
+                    AudioScope::Filtered => "Apps except Discord".into(),
+                    AudioScope::All => "All system audio, including calls".into(),
+                    AudioScope::Application(name) => format!("{name} and child processes"),
+                };
+                egui::ComboBox::from_label("Room audio")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.room_audio, AudioScope::Off, "Video only");
+                        if clarity_client::supports_process_loopback() {
+                            ui.selectable_value(
+                                &mut state.room_audio,
+                                AudioScope::Filtered,
+                                "Apps except Discord",
+                            );
+                            for name in &state.audio_choices {
+                                ui.selectable_value(
+                                    &mut state.room_audio,
+                                    AudioScope::Application(name.clone()),
+                                    format!("{name} and child processes"),
+                                );
+                            }
+                        }
+                        ui.selectable_value(
+                            &mut state.room_audio,
+                            AudioScope::All,
+                            "All system audio, including calls",
+                        );
+                    });
+                if previous != state.room_audio {
+                    state.sound_check = Default::default();
+                }
+                state.sound_check.ui(ui, &state.room_audio);
+            }
             field_label(ui, pal, "Room expires in");
             let expiry_labels: Vec<&str> = crate::state::RoomExpiry::ALL
                 .iter()
@@ -1282,6 +1317,44 @@ pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                     let _ = state.store.persist_settings();
                 }
                 crate::quick_share::settings(ui, state);
+                if state.store.settings.quick_share {
+                    ui.label(text(
+                        "Stop sharing with Ctrl+Alt+Shift+F10. The room stays open.",
+                        12.0,
+                        pal.text_dim,
+                    ));
+                    if let crate::quick_share::Hotkey::Unavailable(..) = &state.stop_hotkey {
+                        ui.label("Stop shortcut unavailable. Use the tray menu.");
+                    }
+                }
+                let prefs = &mut state.store.settings;
+                let mut changed = ui
+                    .checkbox(
+                        &mut prefs.notify_favorites,
+                        "Notify me when pinned friends start sharing",
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut prefs.notify_viewers,
+                        "Notify me when viewers join or leave",
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut prefs.close_when_empty,
+                        "Close my room 5 minutes after the last viewer leaves",
+                    )
+                    .changed();
+                if changed {
+                    let _ = state.store.persist_settings();
+                }
+                state.startup.ui(ui);
+                if state.tray.available() && ui.button("Hide Clarity in the system tray").clicked()
+                {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
                 if let crate::quick_share::Hotkey::Unavailable(_, error) = &state.quick_hotkey {
                     ui.label(text(error, 12.0, pal.text_dim));
                 }
@@ -1353,6 +1426,16 @@ fn capture_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             let _ = state.store.persist_settings();
         }
         ui.add_space(16.0);
+        #[cfg(windows)]
+        if ui
+            .checkbox(
+                &mut state.store.settings.hdr_tone_mapping,
+                "HDR to SDR tone mapping (experimental, requires Direct3D 12)",
+            )
+            .changed()
+        {
+            let _ = state.store.persist_settings();
+        }
         let audio = state.store.settings.include_system_audio;
         if checkbox_row(
             ui,

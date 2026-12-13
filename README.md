@@ -117,7 +117,11 @@ To build the native desktop client (`clarity-gui`) and CLI from source on Window
 
 In **Settings → Quick Share**, enable the shortcut (default **Ctrl+Alt+Shift+S**). Choose a key combination and the primary display, a specific display, or the active window. Press the shortcut with Clarity running, then paste the copied invite into your conversation. Anyone with the link can watch a new Quick Share room. During an existing room the shortcut copies its current invite and preserves access settings. Use the Windows tray icon to copy, pause, resume or stop sharing. Stopping keeps the room open. Close the room in Clarity to end it for everyone.
 
-Click the shared video in the Windows or web viewer to inspect a detail at 1:1. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can disable this notification in Quick Share settings. Expand **Advanced video** to check or refresh encoder availability.
+On Windows, Quick Share settings also offer optional startup in the tray, viewer notifications and automatic room closure five minutes after the last viewer leaves. With Quick Share enabled, **Ctrl+Alt+Shift+F10** stops an active share and keeps the room open. The tray menu can show floating controls during a share. Before opening a room you can select one application's audio and run a two-second local sound check. Enable HDR tone mapping for supported Windows capture sources.
+
+Pin a friend with the star in the sidebar. Right-click their name to copy a share request, then paste it into your chat. You can opt in to notifications when pinned friends go live.
+
+Click the shared video in the Windows or web viewer to inspect a detail at 1:1. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds or **Shift-drag** to draw a temporary trail. Use Data saver in viewer diagnostics to request lower video quality just for your connection. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can disable this notification in Quick Share settings. Expand **Advanced video** to check or refresh encoder availability.
 
 How Windows differs from Linux:
 

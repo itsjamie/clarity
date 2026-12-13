@@ -2,7 +2,9 @@
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-         IgnorableNamespaces="uap rescap">
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+         IgnorableNamespaces="uap rescap desktop uap10">
   <Identity Name="ClarityShare.Desktop" Publisher="CN=Clarity Share" Version="0.1.0.0" ProcessorArchitecture="x64"/>
   <Properties>
     <DisplayName>Clarity Share</DisplayName>
@@ -17,6 +19,12 @@
     <Application Id="Clarity" Executable="bin\clarity-gui.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="Clarity Share" Description="Share a window or display"
           BackgroundColor="transparent" Square150x150Logo="Assets\Tile.png" Square44x44Logo="Assets\Icon.png"/>
+      <Extensions>
+        <desktop:Extension Category="windows.startupTask" Executable="bin\clarity-gui.exe"
+            EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--background">
+          <desktop:StartupTask TaskId="ClarityStartup" Enabled="false" DisplayName="Clarity Share"/>
+        </desktop:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>

@@ -1,3 +1,4 @@
+import { transitionPointer, type PointerState } from '@/lib/webrtc/pointer-machine';
 import type {
   ClientMessage,
   RoomSnapshot,
@@ -36,7 +37,7 @@ export interface ViewerRoom {
 }
 
 export interface ViewerSessionState {
-  marker: { x: number; y: number; name: string } | null;
+  pointer: PointerState;
   /**
    * Where this viewer is: admission, media, presenter, sharing, and its own
    * signaling. The one source for every status the viewer UI shows.
@@ -87,7 +88,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
   /** Ids of the requests this session sent, oldest first. */
   readonly #sentRequestIds = new Set<string>();
   #state: ViewerSessionState = {
-    marker: null,
+    pointer: { kind: 'enabled' },
     phase: INITIAL_VIEWER_PHASE,
     nameEditor: CLOSED_NAME_EDITOR,
     room: null,
@@ -141,9 +142,13 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
         this.#dispatch({ type: 'connection', state: connectionState });
       },
       onMarker: (marker) => {
-        this.#patch({ marker });
+        const pointer = transitionPointer(this.#state.pointer, { kind: 'point', marker, now: performance.now() });
+        if (pointer === this.#state.pointer) return;
+        this.#patch({ pointer });
         setTimeout(() => {
-          if (this.#state.marker === marker) this.#patch({ marker: null });
+          if (this.#state.pointer === pointer) {
+            this.#patch({ pointer: transitionPointer(pointer, { kind: 'expire', marker }) });
+          }
         }, 2000);
       },
       onChat: (message) => this.chat.addMessage(message.sender, message.text),
@@ -159,6 +164,10 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
 
   public receivedFrame(stream: MediaStream): void {
     if (this.#state.stream === stream) this.#peer?.signal({ kind: 'firstFrame' });
+  }
+
+  public requestVideoLimit(reduced: boolean): void {
+    this.#peer?.signal({ kind: 'videoLimit', reduced });
   }
 
   public point(x: number, y: number): void {
@@ -470,7 +479,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
   #patch(patch: Partial<ViewerSessionState>): void {
     const next = { ...this.#state, ...patch };
     if (next.stream !== this.#state.stream || next.phase.kind !== 'admitted' || next.phase.sharing !== 'live') {
-      next.marker = null;
+      next.pointer = { kind: 'enabled' };
     }
     this.#state = next;
     this.#listeners.forEach((listener) => listener());

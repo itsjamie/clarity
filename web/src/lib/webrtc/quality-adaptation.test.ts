@@ -62,3 +62,17 @@ describe('quality adaptation', () => {
     }
   });
 });
+
+it('lets one viewer cap video without resetting the adaptive or fixed profile', () => {
+  const normal = new QualityAdaptationController('motion', 'adaptive', 2);
+  const limited = normal.clone();
+  limited.videoLimit = 'reduced';
+  expect(limited.profile.id).toBe('motion-low');
+  expect(limited.clone().profile.id).toBe('motion-low');
+  expect(normal.profile.id).toBe('motion-constrained');
+  limited.videoLimit = 'normal';
+  expect(limited.profile.id).toBe('motion-constrained');
+  limited.videoLimit = 'reduced';
+  limited.setStrategy('fixed');
+  expect(limited.setFixedProfile(0).id).toBe('motion-low');
+});

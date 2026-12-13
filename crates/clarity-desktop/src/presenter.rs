@@ -50,7 +50,10 @@ pub enum Source {
     Screen,
     /// A display or window chosen in the app's own source picker.
     #[cfg(windows)]
-    Target(clarity_client::CaptureTarget),
+    Target {
+        target: clarity_client::CaptureTarget,
+        tone_map: bool,
+    },
     /// A local test pattern, for verifying the pipeline without the picker.
     Synthetic,
 }
@@ -201,7 +204,7 @@ impl PresenterLink {
         let (link, commands_rx) = Self::channels(runtime, ctx, config.profile);
         #[cfg(windows)]
         let link = Self {
-            audio_scope: config.audio_scope,
+            audio_scope: config.audio_scope.clone(),
             ..link
         };
         let forward = link.forward.clone();
@@ -533,7 +536,7 @@ async fn run(
         None => None,
     };
 
-    let (audio, audio_exclude) = config.audio_scope.capture();
+    let (audio, audio_filter) = config.audio_scope.capture();
     let (updates, mut updates_rx) = tokio::sync::mpsc::unbounded_channel::<PresenterUpdate>();
     let session = PresenterSession::start(
         PresenterSessionConfig {
@@ -543,7 +546,7 @@ async fn run(
             origin: endpoints.origin,
             source,
             audio,
-            audio_exclude,
+            audio_filter,
             video_codecs: config.video_codecs.clone(),
             frame_rate: config.profile.fps(),
             capture_ceiling: Some(config.max_capture),
@@ -630,7 +633,7 @@ fn forward_update(update: PresenterUpdate, emit: &impl Fn(Event)) {
 /// Audio policy fixed when a room opens. The picker describes this same policy.
 /// Filtered follows eligible applications as they start or stop. Off and
 /// Unsupported both send video only. All explicitly includes the output mix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioScope {
     Off,
     Filtered,
@@ -638,6 +641,8 @@ pub enum AudioScope {
     Unsupported,
     #[cfg(windows)]
     All,
+    #[cfg(windows)]
+    Application(String),
 }
 
 impl AudioScope {
@@ -652,16 +657,29 @@ impl AudioScope {
         Self::Filtered
     }
 
-    fn capture(self) -> (AudioCapture, Option<Vec<String>>) {
+    pub(crate) fn capture(
+        &self,
+    ) -> (
+        AudioCapture,
+        Option<clarity_client::audio_apps::AudioFilter>,
+    ) {
+        use clarity_client::audio_apps::AudioFilter;
         match self {
             Self::Off => (AudioCapture::Disabled, None),
             #[cfg(windows)]
             Self::Unsupported => (AudioCapture::Disabled, None),
             #[cfg(windows)]
             Self::All => (AudioCapture::SystemMix, None),
+            #[cfg(windows)]
+            Self::Application(name) => (
+                AudioCapture::Streams { targets: vec![] },
+                Some(AudioFilter::Application(name.clone())),
+            ),
             Self::Filtered => (
                 AudioCapture::Streams { targets: vec![] },
-                Some(clarity_client::audio_apps::default_excluded()),
+                Some(AudioFilter::Except(
+                    clarity_client::audio_apps::default_excluded(),
+                )),
             ),
         }
     }
@@ -675,6 +693,9 @@ impl AudioScope {
             Self::Off => "Video only. Audio is off for this room.".into(),
             Self::Unsupported => {
                 "Video only. This Windows build cannot isolate application audio.".into()
+            }
+            Self::Application(name) => {
+                format!("Only {name} and its child processes. Discord is excluded.")
             }
             Self::All => "All system audio, including calls and notifications.".into(),
             Self::Filtered => {
@@ -720,14 +741,14 @@ async fn open_source(source: Source, profile: CaptureProfile) -> Result<SourceCo
             .await
         }
         #[cfg(windows)]
-        Source::Target(target) => {
-            open_screen(CaptureRequest {
-                show_cursor: true,
-                target: Some(target),
-                ..Default::default()
-            })
-            .await
-        }
+        Source::Target { target, tone_map } => CaptureStream::open(CaptureRequest {
+            show_cursor: true,
+            target: Some(target),
+            ..Default::default()
+        })
+        .await
+        .map(|stream| SourceConfig::Screen(stream.with_hdr_tone_mapping(tone_map)))
+        .map_err(|error| format!("Screen capture did not start: {error}")),
     }
 }
 
@@ -767,7 +788,9 @@ mod audio_tests {
         assert!(matches!(capture, AudioCapture::Streams { targets } if targets.is_empty()));
         assert_eq!(
             excluded,
-            Some(clarity_client::audio_apps::default_excluded())
+            Some(clarity_client::audio_apps::AudioFilter::Except(
+                clarity_client::audio_apps::default_excluded()
+            ))
         );
         assert!(matches!(
             AudioScope::All.capture(),

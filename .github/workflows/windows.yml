@@ -1,5 +1,7 @@
 name: Windows
 on:
+  schedule:
+    - cron: '17 6 * * *'
   pull_request:
   push:
     branches: [main]
@@ -51,6 +53,23 @@ jobs:
       - run: cargo check --locked --all-targets -p clarity-client -p clarity-desktop -p clarity-media
       - name: Desktop-independent Windows tests
         run: cargo test --locked -p clarity-client -p clarity-media -p clarity-desktop --lib --bins -- --test-threads=1
+      - name: Nightly headless Edge and native interop
+        if: github.event_name == 'schedule'
+        env:
+          CLARITY_MEDIA_HEADLESS: '1'
+          CLARITY_NATIVE_TESTS: '1'
+          CLARITY_TEST_EDGE: '1'
+        run: |
+          cargo build --locked -p clarity-client --bin clarity --example browser_viewer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm --dir web exec playwright test tests/native.spec.ts tests/sharing.spec.ts
+      - name: Nightly synthetic WebRTC audio stress and drift tests
+        if: github.event_name == 'schedule'
+        env:
+          CLARITY_MEDIA_HEADLESS: '1'
+        run: cargo test --locked -p clarity-media --lib broadcast::audio_quality -- --ignored --skip wasapi --test-threads=1 --nocapture
+      - name: Validate update metadata and development isolation
+        run: ./deploy/windows/test-feed.ps1
       - name: Build and self-sign the test installer
         run: ./deploy/windows/package.ps1 -SelfSign
       - uses: actions/upload-artifact@v4

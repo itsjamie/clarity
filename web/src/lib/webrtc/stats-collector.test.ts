@@ -1,4 +1,4 @@
-import { calculateBitrate, WebRtcStatsCollector } from './stats-collector';
+import { audioIssue, calculateBitrate, WebRtcStatsCollector } from './stats-collector';
 
 describe('WebRTC counter deltas', () => {
   it('calculates bitrate from byte and timestamp deltas', () => {
@@ -40,4 +40,15 @@ describe('WebRTC stats polling', () => {
     expect(await newer).not.toBeNull();
     expect(publish).toHaveBeenCalledTimes(1);
   });
+});
+
+it('shows recent audio issues without flagging old losses or counter resets', () => {
+  const baseline = { at: 1, concealedSamples: 3000, interruptions: 1, jitterMs: 40 };
+  expect(audioIssue([])).toBeNull();
+  expect(audioIssue([baseline])).toBeNull();
+  expect(audioIssue([baseline, { at: 1000, concealedSamples: 0 }])).toBeNull();
+  expect(audioIssue([baseline, { at: 1000, concealedSamples: 5400 }])).toMatch(/decoder/);
+  expect(audioIssue([baseline, { at: 1000, interruptions: 2 }])).toMatch(/interruption/);
+  expect(audioIssue([baseline, { at: 1000, jitterMs: 35 }])).toMatch(/jitter/);
+  expect(audioIssue([baseline, { at: 7000, jitterMs: 35 }])).toBeNull();
 });

@@ -499,29 +499,7 @@ pub enum StageFit {
     Native(u16, u16),
 }
 
-/// Who may join a new room — the create modal's "Who can join" dropdown.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RoomAccess {
-    FriendsOnly,
-    AnyoneWithLink,
-    AskFirst,
-}
-
-impl RoomAccess {
-    pub const ALL: [RoomAccess; 3] = [
-        RoomAccess::FriendsOnly,
-        RoomAccess::AnyoneWithLink,
-        RoomAccess::AskFirst,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            RoomAccess::FriendsOnly => "Friends only",
-            RoomAccess::AnyoneWithLink => "Anyone with the link",
-            RoomAccess::AskFirst => "Ask me first",
-        }
-    }
-}
+pub use clarity_identity::RoomAccess;
 
 /// How long a new room lives — the create modal's "Room expires in" dropdown.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -576,11 +554,21 @@ pub struct AppState {
     /// and how long the room lives. Kept across openings.
     pub new_room_motion: bool,
     #[cfg(windows)]
-    pub share_all_audio: bool,
+    pub room_audio: crate::presenter::AudioScope,
+    #[cfg(windows)]
+    pub sound_check: crate::sound_check::SoundCheck,
+    #[cfg(windows)]
+    pub audio_choices: Vec<String>,
+    #[cfg(windows)]
+    pub recent_sources: Vec<clarity_client::CaptureSource>,
     #[cfg(windows)]
     pub quick_error: Option<String>,
     #[cfg(windows)]
     pub quick_hotkey: crate::quick_share::Hotkey,
+    #[cfg(windows)]
+    pub stop_hotkey: crate::quick_share::Hotkey,
+    #[cfg(windows)]
+    pub startup: crate::startup::Startup,
     pub new_room_access: RoomAccess,
     pub new_room_expiry: RoomExpiry,
     /// Draft text for the room chat input.
@@ -624,9 +612,12 @@ impl AppState {
     /// One projection for Home, the sidebar and the command palette. Borrow
     /// contact names and invite links until the user actually joins.
     pub fn hosted_rooms(&self) -> impl Iterator<Item = (&str, &HostedRoom)> {
-        self.presence_view
-            .live()
-            .map(|(code, room)| (self.store.contacts.name_of(code).unwrap_or(code), room))
+        [true, false].into_iter().flat_map(move |pinned| {
+            self.presence_view
+                .live()
+                .filter(move |(code, _)| self.store.settings.favorites.contains(code) == pinned)
+                .map(|(code, room)| (self.store.contacts.name_of(code).unwrap_or(code), room))
+        })
     }
 
     /// Builds the initial state from persisted data. First run — no identity —
@@ -657,15 +648,25 @@ impl AppState {
             theatre_chat_pos: None,
             new_room_motion: false,
             #[cfg(windows)]
-            share_all_audio: false,
+            room_audio: crate::presenter::AudioScope::Off,
+            #[cfg(windows)]
+            sound_check: Default::default(),
+            #[cfg(windows)]
+            audio_choices: Vec::new(),
+            #[cfg(windows)]
+            recent_sources: Vec::new(),
             #[cfg(windows)]
             quick_error: None,
             #[cfg(windows)]
             quick_hotkey: crate::quick_share::Hotkey::Off,
+            #[cfg(windows)]
+            stop_hotkey: crate::quick_share::Hotkey::Off,
+            #[cfg(windows)]
+            startup: crate::startup::Startup::Unknown,
             codecs: crate::screens::CodecScan::Idle,
             #[cfg(windows)]
             tray: crate::tray::Tray::default(),
-            new_room_access: RoomAccess::FriendsOnly,
+            new_room_access: store.settings.room_access,
             new_room_expiry: RoomExpiry::TwoHours,
             chat_draft: String::new(),
             viewer_volume: 1.0,
@@ -777,7 +778,7 @@ impl AppState {
                 #[cfg(windows)]
                 if matches!(source, crate::presenter::Source::Screen) {
                     self.overlay = Overlay::SourcePicker(crate::source_picker::SourcePicker::open(
-                        link.audio_scope,
+                        link.audio_scope.clone(),
                     ));
                     return;
                 }
@@ -828,7 +829,7 @@ impl AppState {
         if let (Overlay::SourcePicker(picker), Session::Hosting { link, .. }) =
             (&mut self.overlay, &self.session)
         {
-            *picker = crate::source_picker::SourcePicker::open(link.audio_scope);
+            *picker = crate::source_picker::SourcePicker::open(link.audio_scope.clone());
         }
     }
 
@@ -841,7 +842,13 @@ impl AppState {
         {
             view.pointer.clear();
             link.source_label.clear();
-            link.share(crate::presenter::Source::Target(target), ticket);
+            link.share(
+                crate::presenter::Source::Target {
+                    target,
+                    tone_map: self.store.settings.hdr_tone_mapping,
+                },
+                ticket,
+            );
         }
     }
 
@@ -954,6 +961,10 @@ impl AppState {
             self.overlay = Overlay::None;
             self.host(HostEvent::CancelPick);
         }
+        #[cfg(windows)]
+        if !matches!(next, Overlay::Create { .. }) {
+            self.sound_check = Default::default();
+        }
         self.overlay = next;
     }
 
@@ -975,7 +986,22 @@ impl AppState {
     pub fn open_create(&mut self) {
         #[cfg(windows)]
         {
-            self.share_all_audio = false;
+            self.sound_check = Default::default();
+            self.room_audio = crate::presenter::AudioScope::from_setting(
+                self.store.settings.include_system_audio,
+            );
+            self.audio_choices = if clarity_client::supports_process_loopback() {
+                clarity_client::audio_apps::playing_applications()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|app| app.binary)
+                    .filter(|exe| !exe.to_ascii_lowercase().contains("discord"))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.audio_choices.sort();
+            self.audio_choices.dedup();
         }
         let next = match decide(self.session.role(), Start::Open) {
             Decision::Refuse => Overlay::Busy(Attempt::Create),

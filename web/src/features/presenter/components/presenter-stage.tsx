@@ -65,7 +65,11 @@ export function PresenterStage({
         </div>
       </header>
 
-      <LocalStreamPreview capture={capture} pointer={state.pointer} />
+      <LocalStreamPreview
+        capture={capture}
+        pointer={state.pointer}
+        adaptiveMotion={state.captureMode === 'motion' && state.qualityStrategy === 'adaptive'}
+      />
       {state.receipt.kind === 'received' && capture.kind === 'live' && (
         <div className="presenter-stage__receipt" role="status">{state.receipt.name} received your video</div>
       )}

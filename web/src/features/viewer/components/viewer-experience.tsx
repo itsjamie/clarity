@@ -1,3 +1,5 @@
+import { framePoint, type DisplayMode } from '@/components/room/video-geometry';
+import { StagePointer } from '@/components/room/stage-pointer';
 import {
   useEffect,
   useLayoutEffect,
@@ -34,7 +36,6 @@ import { describeViewerPhase, type ViewerEndReason } from '../session/viewer-mac
 import { ViewerSession } from '../session/viewer-session';
 import '@/styles/room.css';
 
-type DisplayMode = 'fit' | 'fill' | 'pixel';
 type PanelTab = 'chat' | 'diagnostics';
 
 export function ViewerExperience({
@@ -154,7 +155,7 @@ export function ViewerExperience({
     saveAppSettings({ viewerMuted: next });
   };
   const focusPoint = useRef<{ x: number; y: number } | null>(null);
-  const markerRef = useRef<HTMLSpanElement>(null);
+  const lastDraw = useRef(-Infinity);
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     const video = videoRef.current;
@@ -165,19 +166,7 @@ export function ViewerExperience({
       viewport.scrollTop = focus.y * video.clientHeight - viewport.clientHeight / 2;
       focusPoint.current = null;
     }
-    const marker = state.marker;
-    const element = markerRef.current;
-    if (!marker || !element) return;
-    const place = () => {
-      const box = contentBox(video, displayMode);
-      element.style.left = (video.offsetLeft + box.left + box.width * marker.x / 65535) + 'px';
-      element.style.top = (video.offsetTop + box.top + box.height * marker.y / 65535) + 'px';
-    };
-    place();
-    const observer = new ResizeObserver(place);
-    observer.observe(video);
-    return () => observer.disconnect();
-  }, [displayMode, zoom, state.marker, sourceSize]);
+  }, [displayMode, zoom, sourceSize]);
 
   // Match the native room shortcut even when the viewport has lost focus.
   useEffect(() => {
@@ -229,6 +218,16 @@ export function ViewerExperience({
   const admitted = phase.kind === 'admitted' ? phase : null;
   const media = admitted?.media ?? null;
   const sharing = phase.kind === 'admitted' || phase.kind === 'pending' ? phase.sharing : null;
+  const pipStream = sharing === 'live' ? state.stream : null;
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !pipStream) return;
+    return () => {
+      if (document.pictureInPictureElement === video) {
+        void document.exitPictureInPicture().catch(() => undefined);
+      }
+    };
+  }, [pipStream]);
   const joining = phase.kind === 'joining' || (phase.kind === 'idle' && autoJoin);
   const recovering = media === 'recovering';
   const mediaLive = media === 'connected' && admitted?.presenter === 'online';
@@ -265,16 +264,25 @@ export function ViewerExperience({
       >
         <video
           ref={videoRef}
-          title="Click for 1:1 · F to fit · Shift-click to point"
+          disablePictureInPicture={!pipStream}
+          title="Click for 1:1 · F to fit · Shift-click to point or Shift-drag to draw"
+          onPointerMove={event => {
+            const video = event.currentTarget;
+            if (!event.shiftKey || event.buttons !== 1 || !video.videoWidth || sharing !== 'live') return;
+            if (event.timeStamp - lastDraw.current < 80) return;
+            const point = framePoint(video, displayMode, event.clientX, event.clientY);
+            if (!point) return;
+            const { x, y } = point;
+            lastDraw.current = event.timeStamp;
+            session.point(x, y);
+          }}
           onResize={event => setSourceSize({ width: event.currentTarget.videoWidth, height: event.currentTarget.videoHeight })}
           onClick={event => {
             const video = event.currentTarget;
             if (!video.videoWidth || sharing !== 'live' || event.detail > 1) return;
-            const rect = video.getBoundingClientRect();
-            const box = contentBox(video, displayMode);
-            const x = (event.clientX - rect.left - box.left) / box.width;
-            const y = (event.clientY - rect.top - box.top) / box.height;
-            if (x < 0 || y < 0 || x > 1 || y > 1) return;
+            const point = framePoint(video, displayMode, event.clientX, event.clientY);
+            if (!point) return;
+            const { x, y } = point;
             viewportRef.current?.focus({ preventScroll: true });
             if (event.shiftKey) session.point(x, y);
             else if (displayMode !== 'pixel') {
@@ -292,8 +300,8 @@ export function ViewerExperience({
             setSourceSize({ width: event.currentTarget.videoWidth, height: event.currentTarget.videoHeight })
           }
         />
-        {state.marker && sharing === 'live' && (
-          <span className="viewer-pointer" ref={markerRef}>{state.marker.name}</span>
+        {state.pointer.kind === 'visible' && sharing === 'live' && (
+          <StagePointer videoRef={videoRef} mode={displayMode} pointer={state.pointer} />
         )}
         {sharing === 'paused' ? (
           <SharingPausedSlate />
@@ -475,6 +483,32 @@ export function ViewerExperience({
 
           <span className="viewer-toolbar__spacer" />
 
+          {pipStream && document.pictureInPictureEnabled && (
+            <button
+              type="button"
+              className="viewer-icon-button"
+              aria-label="Toggle picture-in-picture"
+              title="Picture-in-picture"
+              onClick={() => {
+                const video = videoRef.current;
+                if (!video || !video.videoWidth) return;
+                if (document.pictureInPictureElement === video) {
+                  void document.exitPictureInPicture().catch(() => undefined);
+                  return;
+                }
+                void video.requestPictureInPicture().then(() => {
+                  if (video.srcObject !== pipStream || video.disablePictureInPicture || !video.isConnected) {
+                    if (document.pictureInPictureElement === video) return document.exitPictureInPicture();
+                  }
+                }).catch(() => undefined);
+              }}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="2" y="4" width="20" height="16" rx="2" stroke="currentColor" strokeWidth="1.6" />
+                <rect x="11" y="11" width="8" height="6" rx="1" fill="currentColor" />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
             className="viewer-icon-button"
@@ -542,6 +576,7 @@ export function ViewerExperience({
               ) : (
                 <DiagnosticsPanel
                   incomingBitrate={state.metrics?.bitrate ?? null}
+                  requestVideoLimit={mediaLive ? (reduced) => session.requestVideoLimit(reduced) : undefined}
                   outgoingBitrate={null}
                   history={bitrateHistory}
                   peers={peerRows}
@@ -687,12 +722,4 @@ function FullscreenIcon({ active }: { active: boolean }) {
       <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
-}
-
-function contentBox(video: HTMLVideoElement, mode: DisplayMode) {
-  const { clientWidth, clientHeight, videoWidth, videoHeight } = video;
-  const scale = (mode === 'fill' ? Math.max : Math.min)(clientWidth / videoWidth, clientHeight / videoHeight);
-  const width = videoWidth * scale;
-  const height = videoHeight * scale;
-  return { width, height, left: (clientWidth - width) / 2, top: (clientHeight - height) / 2 };
 }

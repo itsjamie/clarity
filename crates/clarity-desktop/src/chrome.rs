@@ -37,9 +37,37 @@ pub fn title_bar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             }
 
             ui.horizontal_centered(|ui| {
-                traffic_light(ui, pal.red, true);
-                traffic_light(ui, pal.amber, false);
-                traffic_light(ui, pal.green, false);
+                if traffic_light(ui, pal.red, "Quit Clarity") {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                #[cfg(windows)]
+                let to_tray = state.tray.available();
+                #[cfg(not(windows))]
+                let to_tray = false;
+                if traffic_light(
+                    ui,
+                    pal.amber,
+                    if to_tray {
+                        "Hide in system tray"
+                    } else {
+                        "Minimize"
+                    },
+                ) {
+                    ui.ctx().send_viewport_cmd(if to_tray {
+                        egui::ViewportCommand::Visible(false)
+                    } else {
+                        egui::ViewportCommand::Minimized(true)
+                    });
+                }
+                let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                if traffic_light(
+                    ui,
+                    pal.green,
+                    if maximized { "Restore" } else { "Maximize" },
+                ) {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
                 ui.add_space(6.0);
                 ui.label(mono_text(window_title(state), 11.0, pal.text_dim));
 
@@ -218,12 +246,12 @@ fn session_row(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn traffic_light(ui: &mut egui::Ui, color: Color32, closes: bool) {
+fn traffic_light(ui: &mut egui::Ui, color: Color32, label: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::click());
     ui.painter().circle_filled(rect.center(), 5.5, color);
-    if closes && resp.clicked() {
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+        .clicked()
 }
 
 /// The full-width "Join by link" button under Create, matching the design's
@@ -496,19 +524,37 @@ fn friends_list(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 ));
             });
     } else {
-        let rows: Vec<(String, bool, bool, Option<u64>)> = state
-            .store
-            .contacts
-            .iter()
-            .map(|contact| {
-                let presence = state.presence_view.friends.get(&contact.code);
-                let online = presence.is_some_and(|friend| friend.online);
-                let last_seen = presence.and_then(|friend| friend.last_seen_seconds_ago);
-                (contact.name.clone(), contact.pending, online, last_seen)
-            })
-            .collect();
-        for (name, pending, online, last_seen) in rows {
-            friend_row(ui, pal, &name, pending, online, last_seen);
+        let pins = &mut state.store.settings.favorites;
+        let mut rows: Vec<_> = state.store.contacts.iter().collect();
+        rows.sort_by_key(|contact| !pins.contains(&contact.code));
+        for contact in rows {
+            let presence = state.presence_view.friends.get(&contact.code);
+            let pinned = state.store.settings.favorites.contains(&contact.code);
+            let clicked = ui
+                .push_id(&contact.code, |ui| {
+                    friend_row(
+                        ui,
+                        pal,
+                        &contact.name,
+                        contact.pending,
+                        presence.is_some_and(|friend| friend.online),
+                        presence.and_then(|friend| friend.last_seen_seconds_ago),
+                        pinned,
+                    )
+                })
+                .inner;
+            if clicked {
+                if pinned {
+                    state
+                        .store
+                        .settings
+                        .favorites
+                        .retain(|code| code != &contact.code);
+                } else {
+                    state.store.settings.favorites.push(contact.code.clone());
+                }
+                let _ = state.store.persist_settings();
+            }
         }
     }
 
@@ -534,7 +580,9 @@ fn friend_row(
     pending: bool,
     online: bool,
     last_seen: Option<u64>,
-) {
+    pinned: bool,
+) -> bool {
+    let mut toggle = false;
     // Offline friends dim, per the design's faded rows with a "2d" label.
     let name_color = if online || pending {
         pal.text
@@ -548,8 +596,22 @@ fn friend_row(
             ui.horizontal(|ui| {
                 avatar(ui, 24.0, &crate::ui::initials(name), pal.raised, name_color);
                 ui.add_space(9.0);
-                ui.label(strong(name, 12.5, name_color));
+                let label = ui.label(strong(name, 12.5, name_color));
+                if !pending {
+                    label.on_hover_text("Right-click to copy a share request").context_menu(|ui| {
+                        if ui.button("Copy share request").clicked() {
+                            ui.ctx().copy_text(format!("Hey {name}, could you share your screen with me in Clarity? Paste the invite here when you're ready."));
+                            ui.close();
+                        }
+                    });
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !pending {
+                        toggle = ui
+                            .small_button(if pinned { "★" } else { "☆" })
+                            .on_hover_text(if pinned { "Unpin friend" } else { "Pin friend" })
+                            .clicked();
+                    }
                     if pending {
                         ui.label(mono_text("pending", 9.5, pal.amber));
                     } else if online {
@@ -566,6 +628,7 @@ fn friend_row(
                 });
             });
         });
+    toggle
 }
 
 pub(crate) fn logo_mark(ui: &mut egui::Ui, pal: &Palette, size: f32) {

@@ -9,10 +9,23 @@ use windows_sys::Win32::{
 };
 
 const CALLBACK: u32 = WM_APP + 42;
-type Snapshot = (String, SharingState);
+#[derive(Clone, PartialEq, Eq)]
+enum Snapshot {
+    Ready,
+    Room(String, SharingState),
+}
+enum Action {
+    Unavailable,
+    Menu(Snapshot, i32),
+    Join { code: String, room: String },
+}
+
+const RESTORE_ICON: u32 = WM_APP + 44;
 thread_local! {
+    // SAFETY: RegisterWindowMessageW copies the terminated name during this call.
+    static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     static MENU:RefCell<Option<Snapshot>>=const { RefCell::new(None) };
-    static ACTION:RefCell<Option<std::sync::mpsc::Sender<(Snapshot,i32)>>> = const { RefCell::new(None) };
+    static ACTION:RefCell<Option<std::sync::mpsc::Sender<Action>>> = const { RefCell::new(None) };
     static REPAINT:RefCell<Option<egui::Context>>=const { RefCell::new(None) };
 }
 
@@ -32,26 +45,94 @@ fn copy(dst: &mut [u16], s: &str) {
     *dst.last_mut().unwrap() = 0;
 }
 
+fn dispatch(snapshot: Snapshot, id: i32) {
+    ACTION.with_borrow(|sender| {
+        if let Some(sender) = sender {
+            let _ = sender.send(Action::Menu(snapshot, id));
+        }
+    });
+    REPAINT.with_borrow(|ctx| {
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    });
+}
+
+// The toolbar is the tray owner itself. It has no invite or user-supplied
+// text and is shown only if Windows accepts capture exclusion.
+fn toggle_toolbar(hwnd: HWND, snapshot: &Snapshot) {
+    // SAFETY: the caller owns this window on the tray thread.
+    unsafe {
+        if IsWindowVisible(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        if !matches!(
+            snapshot,
+            Snapshot::Room(_, SharingState::Live | SharingState::Paused)
+        ) {
+            return;
+        }
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+            dispatch(snapshot.clone(), 7);
+            return;
+        }
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: Win32 calls this on the owner thread. The menu lives through TrackPopupMenu.
     unsafe {
+        if msg != 0 && TASKBAR_CREATED.with(|id| *id == msg) {
+            PostMessageW(hwnd, RESTORE_ICON, 0, 0);
+            return 0;
+        }
+        if msg == WM_CLOSE {
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
+        if msg == WM_COMMAND && l != 0 {
+            let id = (w & 0xffff) as i32;
+            if GetDlgItem(hwnd, id) == l as HWND
+                && let Some(snapshot) = MENU.with_borrow(Clone::clone)
+            {
+                match id {
+                    1..=3 => dispatch(snapshot, id),
+                    6 => toggle_toolbar(hwnd, &snapshot),
+                    _ => {}
+                }
+            }
+            return 0;
+        }
         if msg == CALLBACK && matches!(l as u32, WM_RBUTTONUP | WM_LBUTTONUP) {
             if let Some(snapshot) = MENU.with_borrow(Clone::clone) {
                 let menu = CreatePopupMenu();
                 if menu.is_null() {
                     return 0;
                 }
-                AppendMenuW(menu, MF_STRING, 1, wide("Copy invite").as_ptr());
-                if snapshot.1 != SharingState::Idle {
-                    let label = if snapshot.1 == SharingState::Paused {
-                        "Resume"
-                    } else {
-                        "Pause"
-                    };
-                    AppendMenuW(menu, MF_STRING, 2, wide(label).as_ptr());
-                    AppendMenuW(menu, MF_STRING, 3, wide("Stop sharing").as_ptr());
+                if let Snapshot::Room(_, sharing) = &snapshot {
+                    AppendMenuW(menu, MF_STRING, 1, wide("Copy invite").as_ptr());
+                    if *sharing != SharingState::Idle {
+                        let label = if *sharing == SharingState::Paused {
+                            "Resume"
+                        } else {
+                            "Pause"
+                        };
+                        AppendMenuW(menu, MF_STRING, 2, wide(label).as_ptr());
+                        AppendMenuW(menu, MF_STRING, 3, wide("Stop sharing").as_ptr());
+                        let label = if IsWindowVisible(hwnd) == 0 {
+                            "Show floating controls"
+                        } else {
+                            "Hide floating controls"
+                        };
+                        AppendMenuW(menu, MF_STRING, 6, wide(label).as_ptr());
+                    }
                 }
                 AppendMenuW(menu, MF_STRING, 4, wide("Open Clarity").as_ptr());
+                if snapshot == Snapshot::Ready {
+                    AppendMenuW(menu, MF_STRING, 5, wide("Quit Clarity").as_ptr());
+                }
                 let mut pos = POINT::default();
                 GetCursorPos(&mut pos);
                 SetForegroundWindow(hwnd);
@@ -66,16 +147,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 );
                 DestroyMenu(menu);
                 PostMessageW(hwnd, WM_NULL, 0, 0);
-                ACTION.with_borrow(|sender| {
-                    if let Some(sender) = sender {
-                        let _ = sender.send((snapshot, id));
-                    }
-                });
-                REPAINT.with_borrow(|ctx| {
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                });
+                if id == 6 {
+                    toggle_toolbar(hwnd, &snapshot);
+                } else if id != 0 {
+                    dispatch(snapshot, id);
+                }
             }
             return 0;
         }
@@ -136,24 +212,20 @@ impl Owner {
         }
     }
 
-    fn sync(&mut self, ctx: &egui::Context, room: Option<Snapshot>) {
-        MENU.set(room.clone());
-        // SAFETY: this private hidden window and its icon are created and destroyed on this thread.
+    fn sync(&mut self, ctx: &egui::Context, snapshot: Snapshot) {
+        MENU.set(Some(snapshot.clone()));
+        // SAFETY: the window and icon are owned by this thread.
         unsafe {
-            let Some((_, sharing)) = room else {
-                Shell_NotifyIconW(NIM_DELETE, &self.data());
-                return;
-            };
             if self.owner.is_null() {
                 self.owner = CreateWindowExW(
-                    0,
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                     wide("STATIC").as_ptr(),
-                    wide("Clarity tray").as_ptr(),
-                    WS_POPUP,
-                    0,
-                    0,
-                    0,
-                    0,
+                    wide("Clarity Share").as_ptr(),
+                    WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                    40,
+                    40,
+                    400,
+                    90,
                     null_mut(),
                     null_mut(),
                     null_mut(),
@@ -163,8 +235,39 @@ impl Owner {
                     return;
                 }
                 SetWindowLongPtrW(self.owner, GWLP_WNDPROC, procedure as *const () as isize);
+                for (id, label, left, width) in [
+                    (1, "Copy link", 0, 112),
+                    (2, "Pause", 112, 98),
+                    (3, "Stop", 210, 88),
+                    (6, "Hide", 298, 82),
+                ] {
+                    CreateWindowExW(
+                        0,
+                        wide("BUTTON").as_ptr(),
+                        wide(label).as_ptr(),
+                        WS_CHILD | WS_VISIBLE,
+                        left,
+                        0,
+                        width,
+                        36,
+                        self.owner,
+                        id as usize as HMENU,
+                        null_mut(),
+                        null_mut(),
+                    );
+                }
                 self.icon = clarity_icon();
                 REPAINT.set(Some(ctx.clone()));
+            }
+            match &snapshot {
+                Snapshot::Room(_, SharingState::Live) | Snapshot::Room(_, SharingState::Paused) => {
+                    let paused = matches!(snapshot, Snapshot::Room(_, SharingState::Paused));
+                    let label = if paused { "Resume" } else { "Pause" };
+                    SetWindowTextW(GetDlgItem(self.owner, 2), wide(label).as_ptr());
+                }
+                _ => {
+                    ShowWindow(self.owner, SW_HIDE);
+                }
             }
             let mut data = self.data();
             data.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
@@ -176,14 +279,21 @@ impl Owner {
             };
             copy(
                 &mut data.szTip,
-                match sharing {
-                    SharingState::Live => "Clarity · Sharing",
-                    SharingState::Paused => "Clarity · Paused",
-                    SharingState::Idle => "Clarity · Room open",
+                match snapshot {
+                    Snapshot::Ready => "Clarity",
+                    Snapshot::Room(_, SharingState::Live) => "Clarity · Sharing",
+                    Snapshot::Room(_, SharingState::Paused) => "Clarity · Paused",
+                    Snapshot::Room(_, SharingState::Idle) => "Clarity · Room open",
                 },
             );
-            if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
-                Shell_NotifyIconW(NIM_ADD, &data);
+            if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 && Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+                // Never hide the application without a working way back.
+                DestroyWindow(self.owner);
+                self.owner = null_mut();
+                if !self.icon.is_null() {
+                    DestroyIcon(self.icon);
+                    self.icon = null_mut();
+                }
             }
         }
     }
@@ -206,12 +316,18 @@ impl Drop for Owner {
 }
 
 enum Update {
-    Room(Option<Snapshot>),
+    Room(Snapshot),
     Notify(String),
+    Live {
+        name: String,
+        code: String,
+        room: String,
+    },
 }
 
 #[derive(Default)]
 pub struct Tray {
+    attendance: Attendance,
     last: Option<Snapshot>,
     worker: Option<Worker>,
 }
@@ -219,7 +335,7 @@ pub struct Tray {
 struct Worker {
     window: isize,
     updates: std::sync::mpsc::Sender<Update>,
-    actions: std::sync::mpsc::Receiver<(Snapshot, i32)>,
+    actions: std::sync::mpsc::Receiver<Action>,
 }
 
 const UPDATE: u32 = WM_APP + 43;
@@ -231,9 +347,9 @@ impl Worker {
         std::thread::Builder::new()
             .name("clarity-tray".into())
             .spawn(move || {
-                ACTION.set(Some(sender));
+                ACTION.set(Some(sender.clone()));
                 let mut owner = Owner::default();
-                owner.sync(&ctx, Some(room));
+                owner.sync(&ctx, room);
                 if owner.owner.is_null() || ready.send(owner.owner as isize).is_err() {
                     return;
                 }
@@ -241,15 +357,39 @@ impl Worker {
                 unsafe {
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                        if msg.message == UPDATE {
+                        if msg.message == RESTORE_ICON {
+                            if let Some(snapshot) = MENU.with_borrow(Clone::clone) {
+                                owner.sync(&ctx, snapshot);
+                            }
+                        } else if msg.message == UPDATE {
                             while let Ok(update) = rx.try_recv() {
                                 match update {
                                     Update::Room(snapshot) => owner.sync(&ctx, snapshot),
                                     Update::Notify(message) => owner.notify(&message),
+                                    Update::Live { name, code, room } => {
+                                        if live_toast(
+                                            &name,
+                                            code,
+                                            room,
+                                            sender.clone(),
+                                            ctx.clone(),
+                                        )
+                                        .is_err()
+                                        {
+                                            owner.notify(&format!(
+                                                "{name} started sharing. Open Clarity to join."
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         } else {
                             DispatchMessageW(&msg);
+                        }
+                        if owner.owner.is_null() {
+                            let _ = sender.send(Action::Unavailable);
+                            ctx.request_repaint();
+                            break;
                         }
                     }
                 }
@@ -281,47 +421,252 @@ impl Drop for Worker {
     }
 }
 
+/// A room starts Waiting. The first viewer makes it Occupied. Losing
+/// the last starts Grace only when automatic closing is enabled. A viewer
+/// cancels Grace. A different room or loss of authority resets to Waiting.
+/// Expiry requests close once and returns to Waiting. No terminal state.
+#[derive(Default, Clone, PartialEq, Debug)]
+enum Attendance {
+    #[default]
+    Waiting,
+    Occupied(String, usize),
+    Grace(String, std::time::Instant),
+}
+
+#[derive(PartialEq, Debug)]
+enum Change {
+    Joined,
+    Left,
+    Close,
+    None,
+}
+
+impl Attendance {
+    fn observe(&mut self, room: &str, count: usize, auto: bool, now: std::time::Instant) -> Change {
+        let before = match self {
+            Self::Occupied(id, n) if id == room => *n,
+            Self::Grace(id, deadline) if id == room && count == 0 && auto => {
+                if now < *deadline {
+                    return Change::None;
+                }
+                *self = Self::Waiting;
+                return Change::Close;
+            }
+            _ => 0,
+        };
+        if count == before && count != 0 {
+            return Change::None;
+        }
+        *self = if count > 0 {
+            Self::Occupied(room.to_owned(), count)
+        } else if before > 0 && auto {
+            Self::Grace(room.to_owned(), now + std::time::Duration::from_secs(300))
+        } else {
+            Self::Waiting
+        };
+        match count.cmp(&before) {
+            std::cmp::Ordering::Greater => Change::Joined,
+            std::cmp::Ordering::Less => Change::Left,
+            _ => Change::None,
+        }
+    }
+}
+
+fn live_toast(
+    name: &str,
+    code: String,
+    room: String,
+    actions: std::sync::mpsc::Sender<Action>,
+    ctx: egui::Context,
+) -> windows::core::Result<()> {
+    use windows::{
+        Data::Xml::Dom::XmlDocument,
+        Foundation::TypedEventHandler,
+        UI::Notifications::{ToastNotification, ToastNotificationManager},
+    };
+    // Windows sees the local display label only. The activation handler keeps
+    // the room identity in memory and never serializes an invitation link.
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(windows::core::h!(r#"<toast><visual><binding template="ToastGeneric"><text></text><text>Click to join in Clarity</text></binding></visual></toast>"#))?;
+    xml.GetElementsByTagName(windows::core::h!("text"))?
+        .Item(0)?
+        .SetInnerText(&format!("{name} started sharing").into())?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
+    toast.Activated(&TypedEventHandler::new(move |_, _| {
+        let _ = actions.send(Action::Join {
+            code: code.clone(),
+            room: room.clone(),
+        });
+        ctx.request_repaint();
+        Ok(())
+    }))?;
+    ToastNotificationManager::CreateToastNotifier()?.Show(&toast)
+}
+
+impl Tray {
+    pub fn friend_live(&self, name: &str, code: &str, room: &str) {
+        if let Some(worker) = &self.worker {
+            worker.send(Update::Live {
+                name: name.into(),
+                code: code.into(),
+                room: room.into(),
+            });
+        }
+    }
+
+    pub fn notify(&self, message: String) {
+        if let Some(worker) = &self.worker {
+            worker.send(Update::Notify(message));
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        self.worker.is_some()
+    }
+}
+
+pub fn show(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
 pub fn pump(state: &mut AppState, ctx: &egui::Context) {
-    let room = state.session.hosting().and_then(|view| {
-        let open = view.open()?;
-        (!open.closing).then(|| (open.room_id.clone(), open.share.sharing()))
-    });
+    let room = state
+        .session
+        .hosting()
+        .and_then(|view| {
+            let open = view.open()?;
+            (!open.closing).then(|| Snapshot::Room(open.room_id.clone(), open.share.sharing()))
+        })
+        .unwrap_or(Snapshot::Ready);
     let tray = &mut state.tray;
-    if tray.last != room {
+    if tray.last.as_ref() != Some(&room) {
         if let Some(worker) = &tray.worker {
             worker.send(Update::Room(room.clone()));
-        } else if let Some(snapshot) = room.clone() {
-            tray.worker = Worker::start(ctx.clone(), snapshot);
+        } else {
+            tray.worker = Worker::start(ctx.clone(), room.clone());
         }
-        tray.last = room.clone();
+        tray.last = Some(room.clone());
+    }
+    let now = std::time::Instant::now();
+    if let Some(view) = state.session.hosting()
+        && let Some(open) = view.open()
+        && !open.closing
+        && !open.reconnecting
+    {
+        let auto = state.store.settings.close_when_empty && open.requests.is_empty();
+        let change = tray
+            .attendance
+            .observe(&open.room_id, view.viewers.len(), auto, now);
+        if let Attendance::Grace(_, deadline) = tray.attendance {
+            ctx.request_repaint_after(deadline.saturating_duration_since(now));
+        }
+        if change == Change::Close {
+            tray.notify("Room closed after five minutes without viewers.".into());
+            state.close_room();
+            return;
+        }
+        if state.store.settings.notify_viewers {
+            match change {
+                Change::Joined => tray.notify("A viewer joined your room.".into()),
+                Change::Left => tray.notify("A viewer left your room.".into()),
+                _ => {}
+            }
+        }
+    } else {
+        tray.attendance = Attendance::Waiting;
     }
     let Some(worker) = &tray.worker else { return };
-    let Session::Hosting { view, link } = &mut state.session else {
-        return;
-    };
-    if let Some(msg) = link.feedback.take() {
-        worker.send(Update::Notify(msg))
+    if let Session::Hosting { link, .. } = &mut state.session
+        && let Some(msg) = link.feedback.take()
+    {
+        worker.send(Update::Notify(msg));
     }
-    let Ok((snapshot, id)) = worker.actions.try_recv() else {
-        return;
+    let (snapshot, id) = match worker.actions.try_recv() {
+        Ok(Action::Unavailable) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            tray.worker = None;
+            show(ctx);
+            return;
+        }
+        Ok(Action::Menu(snapshot, id)) => (snapshot, id),
+        Ok(Action::Join { code, room }) => {
+            if matches!(state.session, Session::None)
+                && state.pending_start.is_none()
+                && state.store.settings.notify_favorites
+                && state.store.settings.favorites.contains(&code)
+                && matches!(
+                    state.presence_view.link,
+                    crate::state::PresenceLinkState::Running(
+                        clarity_client::presence::PresenceState::Connected
+                    )
+                )
+                && state.store.contacts.active().any(|c| c.code == code)
+                && let Some(hosted) = state
+                    .presence_view
+                    .friends
+                    .get(&code)
+                    .and_then(|f| f.hosting.as_ref())
+                && hosted.room_id == room
+                && hosted.sharing_state == SharingState::Live
+            {
+                state.join_room(hosted.viewer_url.clone());
+            }
+            show(ctx);
+            return;
+        }
+        Err(_) => return,
     };
-    if room.as_ref() != Some(&snapshot) {
+    if id == 4 {
+        show(ctx);
         return;
     }
-    match id {
-        1 => {
-            if let Some(open) = view.open() {
+    if room != snapshot {
+        return;
+    }
+    match (snapshot, id) {
+        (Snapshot::Ready, 5) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        (Snapshot::Room(..), 1) => {
+            if let Session::Hosting { view, link } = &mut state.session
+                && let Some(open) = view.open()
+            {
                 link.copy(&open.viewer_url, view.sharing());
                 ctx.request_repaint();
             }
         }
-        2 if snapshot.1 == SharingState::Paused => state.resume_share(),
-        2 => state.pause_share(),
-        3 => state.stop_share(),
-        4 => {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
+        (Snapshot::Room(_, SharingState::Paused), 2) => state.resume_share(),
+        (Snapshot::Room(_, SharingState::Live), 2) => state.pause_share(),
+        (Snapshot::Room(..), 3) => state.stop_share(),
+        (Snapshot::Room(..), 7) => worker.send(Update::Notify(
+            "Windows could not exclude the toolbar from capture. Use tray controls.".into(),
+        )),
         _ => {}
+    }
+}
+
+#[test]
+fn cleanup_only_fires_once_after_the_last_viewer_of_this_room_leaves() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let later = now + Duration::from_secs(300);
+    let mut state = Attendance::Waiting;
+    assert_eq!(state.observe("a", 0, true, now), Change::None);
+    assert_eq!(state.observe("a", 2, true, now), Change::Joined);
+    assert_eq!(state.observe("a", 1, true, now), Change::Left);
+    assert_eq!(state.observe("a", 1, true, later), Change::None);
+    assert_eq!(state.observe("a", 0, true, later), Change::Left);
+    assert_eq!(state.observe("a", 0, true, later), Change::None);
+    assert_eq!(state.observe("a", 1, true, later), Change::Joined);
+    assert_eq!(state.observe("a", 0, false, later), Change::Left);
+    assert_eq!(state, Attendance::Waiting);
+    for (room, auto, expected) in [
+        ("b", true, Change::None),
+        ("a", false, Change::None),
+        ("a", true, Change::Close),
+    ] {
+        state.observe("a", 1, true, now);
+        state.observe("a", 0, true, now);
+        assert_eq!(state.observe(room, 0, auto, later), expected);
+        assert_eq!(state.observe(room, 0, true, later), Change::None);
     }
 }

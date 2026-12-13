@@ -338,6 +338,18 @@ fn viewer_diagnostics(ui: &mut egui::Ui, pal: &Palette, state: &AppState) {
     let Some(view) = state.session.watching() else {
         return;
     };
+    if view.showing_video() {
+        ui.label("Request video quality for this connection");
+        ui.horizontal(|ui| {
+            for (label, reduced) in [("Data saver", true), ("Normal", false)] {
+                if ui.button(label).clicked() {
+                    state.watch_command(clarity_client::viewer::ViewerCommand::VideoLimit {
+                        reduced,
+                    });
+                }
+            }
+        });
+    }
     let incoming = view
         .bitrate_kbps
         .map(|k| format!("{:.1} Mb/s", k as f32 / 1000.0))
@@ -389,6 +401,9 @@ fn viewer_diagnostics(ui: &mut egui::Ui, pal: &Palette, state: &AppState) {
             });
             let audio = view.audio;
             if audio != Default::default() {
+                if let Some(reason) = view.audio_history.issue(std::time::Instant::now()) {
+                    ui.colored_label(pal.amber, reason);
+                }
                 let missing = || "—".to_owned();
                 ui.add_space(10.);
                 ui.columns(2, |cols| {
@@ -604,6 +619,7 @@ fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
                 "audioDecodedBuffers": view.audio.decoded_buffers,
                 "packetsReceived": view.packets_received,
             },
+            "audioHistory": view.audio_history.report(std::time::Instant::now()),
             "incomingKbpsHistory": history(&view.bitrate_history),
         })
     } else {
@@ -830,20 +846,26 @@ fn viewer_stage(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         let mut hit = stage.intersect(bounds);
         hit.max.y = hit.max.y.min(stage.bottom() - 72.);
         let click = ui
-            .interact(hit, ui.id().with("inspect"), egui::Sense::click())
-            .on_hover_text("Click for 1:1 · F to fit · Shift-click to point");
+            .interact(hit, ui.id().with("inspect"), egui::Sense::click_and_drag())
+            .on_hover_text("Click for 1:1 · F to fit · Shift-click to point or Shift-drag to draw");
         if !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::F))
         {
             state.stage_fit = StageFit::Fit;
         }
-        if click.clicked()
-            && let Some(pos) = click.interact_pointer_pos()
+        let drawing =
+            click.dragged_by(egui::PointerButton::Primary) && ui.input(|i| i.modifiers.shift);
+        let last = ui.id().with("last drawn point");
+        let now = ui.input(|i| i.time);
+        let due = ui.data(|data| data.get_temp::<f64>(last).is_none_or(|t| now - t >= 0.08));
+        if (click.clicked() || (drawing && due))
+            && let Some(pos) = click.interact_pointer_pos().filter(|p| hit.contains(*p))
         {
             let x = ((pos.x - bounds.left()) / bounds.width() * 65535.) as u16;
             let y = ((pos.y - bounds.top()) / bounds.height() * 65535.) as u16;
             if ui.input(|i| i.modifiers.shift) {
                 if let Session::Watching { link, .. } = &state.session {
+                    ui.data_mut(|data| data.insert_temp(last, now));
                     link.command(clarity_client::viewer::ViewerCommand::Point(x, y));
                 }
             } else {
@@ -1061,7 +1083,13 @@ fn paint_pointer(
     pointer: &crate::host::Pointer,
 ) {
     let painter = painter.with_clip_rect(stage);
-    if let crate::host::Pointer::Visible { at, name, x, y } = pointer
+    if let crate::host::Pointer::Visible {
+        at,
+        name,
+        x,
+        y,
+        trail,
+    } = pointer
         && at.elapsed().as_secs_f32() < 2.0
     {
         let pos = bounds.min
@@ -1069,6 +1097,23 @@ fn paint_pointer(
                 bounds.width() * f32::from(*x) / 65535.,
                 bounds.height() * f32::from(*y) / 65535.,
             );
+        if !trail.is_empty() {
+            let points = trail
+                .iter()
+                .map(|&(x, y)| {
+                    bounds.min
+                        + vec2(
+                            bounds.width() * f32::from(x) / 65535.,
+                            bounds.height() * f32::from(y) / 65535.,
+                        )
+                })
+                .chain([pos])
+                .collect();
+            painter.add(egui::Shape::line(
+                points,
+                Stroke::new(3., Color32::from_rgb(255, 77, 96)),
+            ));
+        }
         painter.circle_filled(pos, 8., Color32::from_rgb(255, 77, 96));
         painter.circle_stroke(pos, 8., Stroke::new(2., Color32::WHITE));
         painter.text(

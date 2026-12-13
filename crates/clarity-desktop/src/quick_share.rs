@@ -39,18 +39,44 @@ impl Hotkey {
             return None;
         }
         let binding = format!("{}+{}", settings.quick_modifiers, settings.quick_key);
+        let modifiers = match settings.quick_modifiers.as_str() {
+            "Ctrl+Shift" => MOD_CONTROL | MOD_SHIFT,
+            "Ctrl+Alt" => MOD_CONTROL | MOD_ALT,
+            _ => MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+        };
+        self.listen(binding, modifiers, settings.quick_key.into(), ctx)
+    }
+
+    pub fn stop_requested(&mut self, room: Option<&str>, ctx: &egui::Context) -> bool {
+        let Some(room) = room else {
+            *self = Self::Off;
+            return false;
+        };
+        // Scope the receiver to one active room. A queued keypress from a
+        // previous room must never stop its replacement.
+        self.listen(
+            room.to_owned(),
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+            0x79,
+            ctx,
+        )
+        .is_some()
+    }
+
+    fn listen(
+        &mut self,
+        binding: String,
+        modifiers: u32,
+        key: u32,
+        ctx: &egui::Context,
+    ) -> Option<u64> {
         let registered = match self {
             Self::Listening(key, _) | Self::Unavailable(key, _) => *key == binding,
             Self::Off => false,
         };
         if !registered {
             *self = Self::Off;
-            let modifiers = match settings.quick_modifiers.as_str() {
-                "Ctrl+Shift" => MOD_CONTROL | MOD_SHIFT,
-                "Ctrl+Alt" => MOD_CONTROL | MOD_ALT,
-                _ => MOD_CONTROL | MOD_ALT | MOD_SHIFT,
-            };
-            *self = match Listener::start(ctx.clone(), modifiers, settings.quick_key) {
+            *self = match Listener::start(ctx.clone(), modifiers, key) {
                 Ok(listener) => Self::Listening(binding, listener),
                 Err(err) => Self::Unavailable(
                     binding,
@@ -66,7 +92,7 @@ impl Hotkey {
 }
 
 impl Listener {
-    fn start(ctx: egui::Context, modifiers: u32, key: char) -> Result<Self, String> {
+    fn start(ctx: egui::Context, modifiers: u32, key: u32) -> Result<Self, String> {
         let (registered, result) = mpsc::sync_channel(1);
         let (press, presses) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
@@ -76,13 +102,7 @@ impl Listener {
                 unsafe {
                     let mut msg: MSG = std::mem::zeroed();
                     PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-                    if RegisterHotKey(
-                        std::ptr::null_mut(),
-                        1,
-                        modifiers | MOD_NOREPEAT,
-                        u32::from(key),
-                    ) == 0
-                    {
+                    if RegisterHotKey(std::ptr::null_mut(), 1, modifiers | MOD_NOREPEAT, key) == 0 {
                         let _ = registered.send(Err(std::io::Error::last_os_error().to_string()));
                         return;
                     }

@@ -275,6 +275,39 @@ pub fn excluded_mix_targets(excluded: &[String]) -> Option<Vec<String>> {
     }
 }
 
+/// A watched mix either excludes selected names or follows a single exact
+/// executable (including its process trees) with the default exclusions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioFilter {
+    Except(Vec<String>),
+    Application(String),
+}
+
+impl AudioFilter {
+    pub fn inspect(&self) -> DefaultAudioDecision {
+        match snapshot() {
+            Ok(streams) => self.select(streams),
+            Err(error) => {
+                DefaultAudioDecision::NoAudio(NoAudioReason::GraphUnreadable(error.to_string()))
+            }
+        }
+    }
+
+    fn select(&self, mut streams: Vec<PlaybackStream>) -> DefaultAudioDecision {
+        match self {
+            Self::Except(excluded) => decide_default_audio(&streams, excluded),
+            Self::Application(name) => {
+                streams.retain(|s| {
+                    s.binary
+                        .as_ref()
+                        .is_some_and(|exe| exe.eq_ignore_ascii_case(name))
+                });
+                decide_default_audio(&streams, &default_excluded())
+            }
+        }
+    }
+}
+
 fn decide_default_audio(streams: &[PlaybackStream], excluded: &[String]) -> DefaultAudioDecision {
     let kept = applications_except_in(streams, excluded, MissingExclusion::Ignore)
         .expect("Ignore never rejects");
@@ -693,6 +726,33 @@ mod tests {
             DefaultAudioDecision::Share(kept) => kept.iter().map(|app| app.label.clone()).collect(),
             DefaultAudioDecision::NoAudio(_) => Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_selected_app_follows_only_its_executable_and_keeps_calls_private() {
+        let filter = AudioFilter::Application("game.exe".into());
+        let run = |processes: &[Process]| {
+            filter.select(windows_streams(
+                &[(1, None), (2, None), (3, None)],
+                processes,
+                999,
+            ))
+        };
+        let mut processes = vec![
+            process(1, 0, "mygame.exe", 10),
+            process(2, 0, "GAME.exe", 20),
+            process(3, 2, "game.exe", 30),
+        ];
+        let DefaultAudioDecision::Share(apps) = run(&processes) else {
+            panic!()
+        };
+        assert_eq!(apps.iter().map(|a| a.serial).collect::<Vec<_>>(), [2]);
+        processes.push(process(4, 3, "Discord", 40));
+        assert!(matches!(run(&processes), DefaultAudioDecision::NoAudio(_)));
+        assert!(matches!(
+            run(&processes[..1]),
+            DefaultAudioDecision::NoAudio(_)
+        ));
     }
 
     /// Discord launched from Steam sits inside Steam's process tree, so

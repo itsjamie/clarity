@@ -68,6 +68,9 @@ impl ViewerPhase {
 #[derive(Debug)]
 pub enum ViewerCommand {
     Point(u16, u16),
+    VideoLimit {
+        reduced: bool,
+    },
     /// Send a chat message to the room.
     Chat(String),
     /// Playback volume, `0.0` (muted) to `1.0`.
@@ -524,6 +527,11 @@ impl ViewerSession {
 
     fn handle_command(&mut self, command: ViewerCommand) -> Option<EndReason> {
         match command {
+            ViewerCommand::VideoLimit { reduced } => {
+                if let Media::Active { playback, .. } = &self.media {
+                    playback.request_video_limit(reduced);
+                }
+            }
             ViewerCommand::Point(x, y) => {
                 if let Media::Active { playback, .. } = &self.media {
                     playback.point(x, y)
