@@ -129,6 +129,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Check coturn startup validation and private config
+        run: bash deploy/coturn/test-start.sh
       - name: Build production image
         run: docker build --file deploy/Dockerfile --tag clarity-share:ci .
       - name: Validate deployment and private monitoring configuration
