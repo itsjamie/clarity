@@ -48,6 +48,7 @@ async fn direct_browser_routes_serve_the_same_shell_as_home() {
     let shell = home.bytes().await.unwrap();
     for path in [
         "welcome",
+        "groups",
         "onboarding",
         "friends",
         "settings",

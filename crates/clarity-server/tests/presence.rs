@@ -4,6 +4,9 @@
 
 use std::{collections::HashSet, net::SocketAddr};
 
+#[path = "presence/groups.rs"]
+mod groups;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clarity_core::{RoomActorConfig, TurnConfig};

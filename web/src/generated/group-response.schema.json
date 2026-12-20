@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GroupResponse",
+  "type": "object",
+  "properties": {
+    "requestId": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "result": {
+      "$ref": "#/$defs/GroupResult"
+    }
+  },
+  "required": [
+    "requestId",
+    "result"
+  ],
+  "$defs": {
+    "ChannelKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "voice"
+      ]
+    },
+    "GroupChannel": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ChannelKind"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind"
+      ]
+    },
+    "GroupError": {
+      "type": "string",
+      "enum": [
+        "invalid",
+        "forbidden",
+        "notFound",
+        "conflict",
+        "limitReached",
+        "invalidInvite",
+        "unavailable",
+        "rateLimited"
+      ]
+    },
+    "GroupInvite": {
+      "description": "Revocation metadata only. A snapshot never contains an invite token.",
+      "type": "object",
+      "properties": {
+        "expiresAt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "expiresAt"
+      ]
+    },
+    "GroupMember": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/GroupRole"
+        }
+      },
+      "required": [
+        "code",
+        "role"
+      ]
+    },
+    "GroupReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "groups": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/GroupSnapshot"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "snapshot"
+            }
+          },
+          "required": [
+            "type",
+            "groups"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groups": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/GroupSnapshot"
+              }
+            },
+            "inviteId": {
+              "type": "string"
+            },
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "inviteCreated"
+            }
+          },
+          "required": [
+            "type",
+            "groups",
+            "inviteId",
+            "token"
+          ]
+        }
+      ]
+    },
+    "GroupResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "reply": {
+              "$ref": "#/$defs/GroupReply"
+            },
+            "type": {
+              "type": "string",
+              "const": "ok"
+            }
+          },
+          "required": [
+            "type",
+            "reply"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/GroupError"
+            },
+            "type": {
+              "type": "string",
+              "const": "error"
+            }
+          },
+          "required": [
+            "type",
+            "error"
+          ]
+        }
+      ]
+    },
+    "GroupRole": {
+      "type": "string",
+      "enum": [
+        "owner",
+        "moderator",
+        "member"
+      ]
+    },
+    "GroupSnapshot": {
+      "type": "object",
+      "properties": {
+        "bans": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupChannel"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "invites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupInvite"
+          }
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupMember"
+          }
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "channels",
+        "members",
+        "bans",
+        "invites"
+      ]
+    }
+  }
+}

@@ -124,6 +124,7 @@ jobs:
       - name: Browser tests
         env:
           CLARITY_NATIVE_TESTS: '1'
+          CLARITY_TEST_GROUPS: '1'
         working-directory: web
         run: pnpm playwright
 
@@ -138,6 +139,25 @@ jobs:
         run: bash deploy/coturn/test-allocation.sh
       - name: Build production image
         run: docker build --file deploy/Dockerfile --tag clarity-share:ci .
+      - name: Verify private group storage on the read-only runtime
+        run: |
+          container=$(docker run -d --read-only --cap-drop ALL -v /data \
+            -e APP_BIND_ADDRESS=0.0.0.0:8080 -e GROUPS_DB_PATH=/data/groups.sqlite3 \
+            -e GROUPS_CREATOR_KEY="$(openssl rand -base64 32)" \
+            -e ROOM_TOKEN_HMAC_KEY="$(openssl rand -hex 32)" \
+            -e RESUME_TOKEN_HMAC_KEY="$(openssl rand -hex 32)" \
+            -e TURN_SHARED_SECRET="$(openssl rand -hex 32)" clarity-share:ci)
+          trap 'docker rm -fv "$container" >/dev/null' EXIT
+          for attempt in {1..10}; do
+            if docker exec "$container" /usr/local/bin/clarity-server --probe /readyz; then
+              docker cp "$container:/data/groups.sqlite3" "$RUNNER_TEMP/groups.sqlite3"
+              test -s "$RUNNER_TEMP/groups.sqlite3"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
       - name: Validate deployment and private monitoring configuration
         env:
           GRAFANA_ADMIN_PASSWORD: disposable-ci-fixture

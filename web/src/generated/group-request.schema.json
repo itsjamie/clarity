@@ -1,0 +1,368 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GroupRequest",
+  "type": "object",
+  "properties": {
+    "command": {
+      "$ref": "#/$defs/GroupCommand"
+    },
+    "requestId": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "requestId",
+    "command"
+  ],
+  "$defs": {
+    "ChannelKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "voice"
+      ]
+    },
+    "GroupCommand": {
+      "description": "The acting identity is always taken from the socket. A command's code\nidentifies only the target of a membership operation.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "list"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "create"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "rename"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "delete"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/ChannelKind"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "createChannel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "name",
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "renameChannel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "deleteChannel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/GroupRole"
+            },
+            "type": {
+              "type": "string",
+              "const": "setRole"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code",
+            "role"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "transfer"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "kick"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "ban"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "unban"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "leave"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "ttlSeconds": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "createInvite"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "ttlSeconds"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "inviteId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "revokeInvite"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "inviteId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "redeem"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "token"
+          ]
+        }
+      ]
+    },
+    "GroupRole": {
+      "type": "string",
+      "enum": [
+        "owner",
+        "moderator",
+        "member"
+      ]
+    }
+  }
+}

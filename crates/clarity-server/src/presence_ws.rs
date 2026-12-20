@@ -120,10 +120,10 @@ async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::l
             finish(outbound_tx, writer).await;
             return;
         }
-        result = authenticate(&mut stream, &challenge, &identity_hosts, state.config.websocket_auth_timeout) => result,
+        result = authenticate(&mut stream, &challenge, &identity_hosts, IDENTITY_CONTEXT_PRESENCE, state.config.websocket_auth_timeout) => result,
     };
     let code = match authentication {
-        Ok(code) => code,
+        Ok((code, _)) => code,
         Err(reason) => {
             let _ = outbound_tx.send(presence_error(reason)).await;
             finish(outbound_tx, writer).await;
@@ -307,12 +307,13 @@ fn viewer_url_is_local(config: &crate::config::AppConfig, viewer_url: &str) -> b
 
 /// Reads the first message, which must be a valid `Hello`, and returns the
 /// friend code proven by its domain-separated signature over `challenge`.
-async fn authenticate(
+pub(crate) async fn authenticate(
     stream: &mut (impl StreamExt<Item = Result<Message, axum::Error>> + Unpin),
     challenge: &str,
     identity_hosts: &[String],
+    context: &str,
     timeout: std::time::Duration,
-) -> Result<String, Reject> {
+) -> Result<(String, String), Reject> {
     // Control frames can precede Hello. They never extend the auth deadline.
     let text = tokio::time::timeout(timeout, async {
         loop {
@@ -338,18 +339,13 @@ async fn authenticate(
     if protocol_version != PROTOCOL_VERSION {
         return Err(Reject::UnsupportedVersion);
     }
-    verify_identity_for_hosts(
-        &public_key,
-        &signature,
-        IDENTITY_CONTEXT_PRESENCE,
-        identity_hosts,
-        challenge,
-    )
-    .map_err(|_| Reject::BadSignature)
+    verify_identity_for_hosts(&public_key, &signature, context, identity_hosts, challenge)
+        .map(|code| (code, public_key))
+        .map_err(|_| Reject::BadSignature)
 }
 
 #[derive(Clone, Copy)]
-enum Reject {
+pub(crate) enum Reject {
     Timeout,
     Malformed,
     NotHello,
@@ -424,7 +420,7 @@ async fn finish(
     }
 }
 
-fn now_string() -> String {
+pub(crate) fn now_string() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| OffsetDateTime::now_utc().unix_timestamp().to_string())

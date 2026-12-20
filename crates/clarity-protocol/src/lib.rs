@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod code;
+mod groups;
+pub use groups::*;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

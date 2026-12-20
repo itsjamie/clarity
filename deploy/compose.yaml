@@ -11,6 +11,8 @@ services:
     stop_grace_period: ${COMPOSE_STOP_GRACE:-75s}
     environment:
       APP_ENV: "${APP_ENV:-production}"
+      GROUPS_DB_PATH: /data/groups.sqlite3
+      GROUPS_CREATOR_KEY: "${GROUPS_CREATOR_KEY:-}"
       APP_BIND_ADDRESS: "${APP_BIND_ADDRESS:-0.0.0.0:8080}"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}"
       ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:?Set ALLOWED_ORIGINS in .env}"
@@ -58,6 +60,8 @@ services:
     expose:
       - "8080"
     read_only: true
+    volumes:
+      - groups_data:/data
     tmpfs:
       - /tmp:size=16m,noexec,nosuid,nodev
     cap_drop:
@@ -136,5 +140,6 @@ networks:
     driver: bridge
 
 volumes:
+  groups_data:
   caddy_data:
   caddy_config:

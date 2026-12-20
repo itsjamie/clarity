@@ -1,0 +1,227 @@
+//! Authenticated private groups use a separate socket. The initial presence
+//! challenge and hello use the groups context, then requests are correlated
+//! with responses by a client-selected request ID scoped to that socket.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+pub const IDENTITY_CONTEXT_GROUPS: &str = "groups";
+pub const MIN_GROUP_INVITE_TTL_SECONDS: u32 = 60;
+pub const MAX_GROUP_INVITE_TTL_SECONDS: u32 = 604_800;
+pub const MAX_GROUP_NAME_CHARS: usize = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum GroupRole {
+    Owner,
+    Moderator,
+    Member,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ChannelKind {
+    Text,
+    Voice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct GroupChannel {
+    pub id: String,
+    pub name: String,
+    pub kind: ChannelKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct GroupMember {
+    pub code: String,
+    pub role: GroupRole,
+}
+
+/// Revocation metadata only. A snapshot never contains an invite token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInvite {
+    pub id: String,
+    // Unix time in seconds.
+    #[ts(type = "number")]
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct GroupSnapshot {
+    pub id: String,
+    pub name: String,
+    pub channels: Vec<GroupChannel>,
+    pub members: Vec<GroupMember>,
+    pub bans: Vec<String>,
+    pub invites: Vec<GroupInvite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroupRequest {
+    pub request_id: u32,
+    pub command: GroupCommand,
+}
+
+/// The acting identity is always taken from the socket. A command's code
+/// identifies only the target of a membership operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum GroupCommand {
+    List,
+    Create {
+        name: String,
+    },
+    Rename {
+        group_id: String,
+        name: String,
+    },
+    Delete {
+        group_id: String,
+    },
+    CreateChannel {
+        group_id: String,
+        name: String,
+        kind: ChannelKind,
+    },
+    RenameChannel {
+        group_id: String,
+        channel_id: String,
+        name: String,
+    },
+    DeleteChannel {
+        group_id: String,
+        channel_id: String,
+    },
+    SetRole {
+        group_id: String,
+        code: String,
+        role: GroupRole,
+    },
+    Transfer {
+        group_id: String,
+        code: String,
+    },
+    Kick {
+        group_id: String,
+        code: String,
+    },
+    Ban {
+        group_id: String,
+        code: String,
+    },
+    Unban {
+        group_id: String,
+        code: String,
+    },
+    Leave {
+        group_id: String,
+    },
+    CreateInvite {
+        group_id: String,
+        ttl_seconds: u32,
+    },
+    RevokeInvite {
+        group_id: String,
+        invite_id: String,
+    },
+    Redeem {
+        token: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum GroupError {
+    Invalid,
+    Forbidden,
+    NotFound,
+    Conflict,
+    LimitReached,
+    InvalidInvite,
+    Unavailable,
+    RateLimited,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum GroupReply {
+    Snapshot {
+        groups: Vec<GroupSnapshot>,
+    },
+    InviteCreated {
+        groups: Vec<GroupSnapshot>,
+        #[serde(rename = "inviteId")]
+        invite_id: String,
+        token: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum GroupResult {
+    Ok { reply: GroupReply },
+    Error { error: GroupError },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupResponse {
+    pub request_id: u32,
+    pub result: GroupResult,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn group_identity_proofs_are_scoped_to_the_group_socket() {
+        let payload = |context| crate::identity_challenge_payload(context, "example.org", "nonce");
+        assert_eq!(
+            payload(IDENTITY_CONTEXT_GROUPS),
+            "clarity-identity:v1:groups:example.org:nonce"
+        );
+        for other in [
+            crate::IDENTITY_CONTEXT_PRESENCE,
+            crate::IDENTITY_CONTEXT_ROOM_AUTH,
+        ] {
+            assert_ne!(payload(IDENTITY_CONTEXT_GROUPS), payload(other));
+        }
+    }
+
+    #[test]
+    fn group_commands_use_camel_case_and_reject_unspecified_actor_fields() {
+        let mut request = json!({
+            "requestId": 3,
+            "command": {"type":"createInvite", "groupId":"g", "ttlSeconds": 60}
+        });
+        let decoded: GroupRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        request["command"]["actor"] = json!("not-the-socket-identity");
+        assert!(serde_json::from_value::<GroupRequest>(request).is_err());
+    }
+
+    #[test]
+    fn rejected_invites_correlate_without_echoing_the_token() {
+        let error = GroupResponse {
+            request_id: 9,
+            result: GroupResult::Error {
+                error: GroupError::InvalidInvite,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            json!({"requestId":9, "result":{"type":"error", "error":"invalidInvite"}})
+        );
+    }
+}

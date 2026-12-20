@@ -43,6 +43,7 @@ pub struct AppState {
     pub sockets: crate::limits::SocketLimits,
     pub metrics: crate::metrics::Metrics,
     pub playback_reports: bool,
+    pub(crate) groups: Option<crate::groups::Groups>,
     stop_room_events: tokio::sync::watch::Sender<()>,
 }
 
@@ -56,12 +57,25 @@ impl std::fmt::Debug for AppState {
 }
 
 impl AppState {
+    /// Opt into durable groups with one designated group creator.
+    pub fn with_groups(
+        mut self,
+        path: &std::path::Path,
+        creator: [u8; 32],
+    ) -> anyhow::Result<Self> {
+        self.groups = Some(crate::groups::Groups::open(path, creator)?);
+        Ok(self)
+    }
+
     /// Called after room actors and socket readers have ended. Drain the
     /// remaining room events before shutting down their presence consumer.
     pub async fn shutdown_presence(&self) {
         self.stop_room_events.send_replace(());
         self.stop_room_events.closed().await;
         self.presence.shutdown().await;
+        if let Some(groups) = &self.groups {
+            groups.shutdown().await;
+        }
     }
 
     #[must_use]
@@ -72,7 +86,9 @@ impl AppState {
     }
 
     pub fn try_new(config: AppConfig) -> anyhow::Result<Self> {
+        let groups = crate::groups::Groups::from_env()?;
         let mut state = Self::starting(config, crate::limits::LimitConfig::from_env()?);
+        state.groups = groups;
         state.playback_reports = std::env::var("VITE_PLAYBACK_METRICS").as_deref() == Ok("true");
         Ok(state)
     }
@@ -136,6 +152,7 @@ impl AppState {
             sockets: crate::limits::SocketLimits::new(&limits),
             metrics,
             playback_reports: false,
+            groups: None,
             stop_room_events,
         }
     }
@@ -155,6 +172,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/rooms", post(create_room))
         .route("/api/v1/ws", get(ws::upgrade))
         .route("/api/v1/presence", get(crate::presence_ws::upgrade));
+    if state.groups.is_some() {
+        router = router.route("/api/v1/groups", get(crate::groups::upgrade));
+    }
     if state.playback_reports {
         router = router.route(
             "/api/v1/playback",
@@ -385,7 +405,7 @@ async fn spa_fallback(State(_state): State<AppState>, uri: Uri, request: Request
     // Keep direct navigation in sync with web/src/app/router.tsx.
     let valid_spa_path = matches!(
         path.trim_end_matches('/'),
-        "" | "welcome" | "onboarding" | "friends" | "settings"
+        "" | "welcome" | "onboarding" | "friends" | "settings" | "groups"
     ) || path.starts_with("present/")
         || path.starts_with("r/");
     if !valid_spa_path {

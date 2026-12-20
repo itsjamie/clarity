@@ -1,0 +1,262 @@
+//! Membership is checked inside each transaction. A socket proves a key once
+//! but carries no role or cached group grants across requests.
+mod store;
+
+use crate::{
+    AppState,
+    app::{AppError, validate_origin},
+    client_ip::client_ip,
+    presence_ws::{authenticate, now_string},
+};
+use anyhow::Context;
+use axum::{
+    extract::{
+        ConnectInfo, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use clarity_protocol::{
+    ErrorCode, GroupCommand, GroupError, GroupReply, GroupRequest, GroupResponse, GroupResult,
+    IDENTITY_CONTEXT_GROUPS, PROTOCOL_VERSION, PresenceServerMessage,
+};
+use std::{net::SocketAddr, path::Path};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Clone)]
+pub(crate) struct Groups {
+    creator: [u8; 32],
+    queue: mpsc::Sender<Job>,
+}
+
+enum Job {
+    Execute {
+        code: String,
+        key: [u8; 32],
+        command: GroupCommand,
+        response: oneshot::Sender<Result<GroupReply, GroupError>>,
+    },
+    Shutdown,
+}
+
+impl Groups {
+    pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
+        let Some(key) = std::env::var_os("GROUPS_CREATOR_KEY").filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let path = std::env::var_os("GROUPS_DB_PATH")
+            .filter(|s| !s.is_empty())
+            .context("Set GROUPS_DB_PATH to a persistent SQLite file")?;
+        let key = STANDARD
+            .decode(key.to_str().context("Invalid GROUPS_CREATOR_KEY")?)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Expected a 32-byte Ed25519 public key"))?;
+        let path = Path::new(&path);
+        anyhow::ensure!(
+            durable_path(path),
+            "GROUPS_DB_PATH must be a persistent filesystem path"
+        );
+        Self::open(path, key).map(Some)
+    }
+
+    pub(crate) fn open(path: &Path, creator: [u8; 32]) -> anyhow::Result<Self> {
+        let mut store = store::Store::open(path)?;
+        let (queue, mut jobs) = mpsc::channel(64);
+        std::thread::Builder::new()
+            .name("groups-sqlite".into())
+            .spawn(move || {
+                while let Some(Job::Execute {
+                    code,
+                    key,
+                    command,
+                    response,
+                }) = jobs.blocking_recv()
+                {
+                    if !response.is_closed() {
+                        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                        let _ = response.send(store.execute(&code, &key, command, now));
+                    }
+                }
+                drop(store);
+            })?;
+        Ok(Self { creator, queue })
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let _ = self.queue.send(Job::Shutdown).await;
+        self.queue.closed().await;
+    }
+
+    async fn execute(
+        &self,
+        code: &str,
+        key: [u8; 32],
+        command: GroupCommand,
+    ) -> Result<GroupReply, GroupError> {
+        if matches!(command, GroupCommand::Create { .. }) && key != self.creator {
+            return Err(GroupError::Forbidden);
+        }
+        let (response, result) = oneshot::channel();
+        self.queue
+            .try_send(Job::Execute {
+                code: code.to_owned(),
+                key,
+                command,
+                response,
+            })
+            .map_err(|_| GroupError::Unavailable)?;
+        result.await.unwrap_or(Err(GroupError::Unavailable))
+    }
+}
+
+fn durable_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path != Path::new(":memory:")
+        && !path.as_os_str().as_encoded_bytes().starts_with(b"file:")
+}
+
+#[test]
+fn deployment_requires_a_file_backed_database() {
+    for path in [
+        "",
+        ":memory:",
+        "file::memory:?cache=shared",
+        "file:test?mode=memory",
+    ] {
+        assert!(!durable_path(Path::new(path)));
+    }
+    assert!(durable_path(Path::new("/data/groups.sqlite3")));
+}
+
+pub(crate) async fn upgrade(
+    State(state): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    websocket: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+    validate_origin(&state.config, &headers)?;
+    let ip = client_ip(remote, &headers, state.config.trusted_proxy_hops).to_string();
+    if !state.rate_limits.check(
+        "groups-connect",
+        &ip,
+        state.config.websocket_connection_rate_limit,
+    ) {
+        return Err(AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "Too many group connections.",
+        ));
+    }
+    let handshake = state.sockets.reserve(true)?;
+    let size = state.config.websocket_max_message_bytes.min(4096);
+    Ok(websocket
+        .max_message_size(size)
+        .max_frame_size(size)
+        .on_upgrade(move |socket| async move {
+            tokio::select! {
+                _ = state.lifecycle.stopping() => {},
+                _ = serve(socket, &state, handshake, ip) => {},
+            }
+        })
+        .into_response())
+}
+
+async fn send(
+    socket: &mut WebSocket,
+    value: impl serde::Serialize,
+    timeout: std::time::Duration,
+) -> Option<()> {
+    let frame = Message::Text(serde_json::to_string(&value).ok()?.into());
+    tokio::time::timeout(timeout, socket.send(frame))
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn serve(
+    mut socket: WebSocket,
+    state: &AppState,
+    handshake: crate::limits::Handshake,
+    ip: String,
+) -> Option<()> {
+    let groups = state.groups.as_ref()?;
+    let config = &state.config;
+    let timeout = config.websocket_heartbeat_timeout;
+    let nonce = clarity_core::new_challenge();
+    send(
+        &mut socket,
+        PresenceServerMessage::Challenge {
+            protocol_version: PROTOCOL_VERSION,
+            server_timestamp: now_string(),
+            nonce: nonce.clone(),
+        },
+        timeout,
+    )
+    .await?;
+    let (code, public_key) = authenticate(
+        &mut socket,
+        &nonce,
+        &config.identity_hosts(),
+        IDENTITY_CONTEXT_GROUPS,
+        config.websocket_auth_timeout,
+    )
+    .await
+    .ok()?;
+    let key = STANDARD.decode(public_key).ok()?.try_into().ok()?;
+    let _permits = handshake.authenticated();
+    send(
+        &mut socket,
+        PresenceServerMessage::Ready {
+            protocol_version: PROTOCOL_VERSION,
+            server_timestamp: now_string(),
+            code: code.clone(),
+        },
+        timeout,
+    )
+    .await?;
+
+    let interval = config.websocket_heartbeat_interval;
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut deadline = tokio::time::Instant::now() + interval + timeout;
+    loop {
+        let frame = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = ping.tick() => {
+                tokio::time::timeout(timeout, socket.send(Message::Ping(Vec::new().into()))).await.ok()?.ok()?;
+                continue;
+            },
+            next = socket.recv() => next?.ok()?,
+        };
+        deadline = tokio::time::Instant::now() + interval + timeout;
+        let text = match frame {
+            Message::Text(text) => text,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => return None,
+        };
+        let request: GroupRequest = serde_json::from_str(&text).ok()?;
+        let result = if state
+            .rate_limits
+            .check("group-commands", &ip, config.signal_rate_limit)
+        {
+            groups.execute(&code, key, request.command).await
+        } else {
+            Err(GroupError::RateLimited)
+        };
+        let result = match result {
+            Ok(reply) => GroupResult::Ok { reply },
+            Err(error) => GroupResult::Error { error },
+        };
+        send(
+            &mut socket,
+            GroupResponse {
+                request_id: request.request_id,
+                result,
+            },
+            timeout,
+        )
+        .await?;
+    }
+}

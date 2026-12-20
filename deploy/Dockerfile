@@ -35,7 +35,9 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     grep -Fq '.dep-v0' /tmp/elf-info && \
     ! grep -q INTERP /tmp/elf-info
 
+RUN mkdir -m 0700 /data
 FROM scratch AS runtime
+COPY --from=rust-builder --chown=10001:10001 /data /data
 COPY --from=rust-builder /tmp/clarity-server /usr/local/bin/clarity-server
 USER 10001:10001
 EXPOSE 8080
