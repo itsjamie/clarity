@@ -49,6 +49,7 @@ pub enum ViewerPhase {
     Connecting,
     AwaitingApproval,
     Negotiating,
+    RetryNeeded,
     Live,
 }
 
@@ -261,6 +262,7 @@ fn renegotiates(ice_restart: bool, offered: Option<&str>, current: Option<&str>)
 /// Scheduled --at, presenter reachable-->  Idle   request sent
 /// Scheduled --at, presenter unreachable--> Held
 /// Held      --presenter reachable-->      Idle   request sent
+/// Idle      --failure after 3 requests--> Exhausted until manual retry or recovery
 /// any       --manual, reachable-->        Idle   request sent, cooldown bypassed
 /// any       --manual, unreachable-->      Held
 /// ```
@@ -283,6 +285,7 @@ enum RestartTimer {
     Idle,
     Scheduled { at: Instant },
     Held,
+    Exhausted,
 }
 
 impl RestartTimer {
@@ -291,6 +294,7 @@ impl RestartTimer {
             Self::Idle => "idle",
             Self::Scheduled { .. } => "scheduled",
             Self::Held => "held",
+            Self::Exhausted => "exhausted",
         }
     }
 }
@@ -307,7 +311,7 @@ impl IceRestartScheduler {
     fn deadline(&self) -> Option<Instant> {
         match self.timer {
             RestartTimer::Scheduled { at } => Some(at),
-            RestartTimer::Idle | RestartTimer::Held => None,
+            RestartTimer::Idle | RestartTimer::Held | RestartTimer::Exhausted => None,
         }
     }
 
@@ -328,6 +332,10 @@ impl IceRestartScheduler {
     /// lets it bring an armed timer forward.
     fn schedule(&mut self, now: Instant, delay: Duration, advance: bool) {
         if self.attempts >= 3 {
+            // A manual request held for the presenter must still be sent.
+            if self.timer != RestartTimer::Held {
+                self.set(RestartTimer::Exhausted);
+            }
             return;
         }
         let at = now + delay.max(self.cooldown_left(now));
@@ -336,7 +344,7 @@ impl IceRestartScheduler {
             RestartTimer::Scheduled { at: armed } if advance && at < armed => {
                 self.set(RestartTimer::Scheduled { at });
             }
-            RestartTimer::Scheduled { .. } | RestartTimer::Held => {}
+            RestartTimer::Scheduled { .. } | RestartTimer::Held | RestartTimer::Exhausted => {}
         }
     }
 
@@ -611,6 +619,11 @@ impl ViewerSession {
                 });
             }
             ViewerCommand::RestartIce => {
+                if self.restart.timer == RestartTimer::Exhausted
+                    && let Media::Active { established, .. } = &mut self.media
+                {
+                    *established = false;
+                }
                 if matches!(self.media, Media::Active { .. })
                     && self
                         .restart
@@ -618,6 +631,7 @@ impl ViewerSession {
                 {
                     self.send_ice_restart();
                 }
+                self.update_phase();
             }
             ViewerCommand::Leave => return Some(self.finish(EndReason::Left, true)),
         }
@@ -955,7 +969,13 @@ impl ViewerSession {
     /// Reports the phase derived from the current admission and media, when
     /// it changed.
     fn update_phase(&mut self) {
-        let phase = ViewerPhase::of(&self.admission, self.media.established());
+        let phase = if self.restart.timer == RestartTimer::Exhausted
+            && matches!(self.admission, Admission::Approved { .. })
+        {
+            ViewerPhase::RetryNeeded
+        } else {
+            ViewerPhase::of(&self.admission, self.media.established())
+        };
         if self.reported_phase != phase {
             tracing::debug!(from = ?self.reported_phase, to = ?phase, "viewer phase");
             self.reported_phase = phase;
@@ -1078,7 +1098,15 @@ mod tests {
         }
         scheduler.on_connection(ConnectionState::Failed, now);
         assert_eq!(scheduler.deadline(), None);
+        assert_eq!(scheduler.timer, RestartTimer::Exhausted);
+        assert!(!scheduler.request_now(now, false));
+        scheduler.on_connection(ConnectionState::Disconnected, now);
+        assert_eq!(scheduler.timer, RestartTimer::Held);
+        assert!(scheduler.on_reachable(now));
+        scheduler.on_connection(ConnectionState::Failed, now);
+        assert_eq!(scheduler.timer, RestartTimer::Exhausted);
         assert!(scheduler.request_now(now, true));
+        assert_eq!(scheduler.timer, RestartTimer::Idle);
         scheduler.on_connection(ConnectionState::Connected, now);
         now += ICE_RESTART_MIN_INTERVAL;
         scheduler.on_connection(ConnectionState::Failed, now);

@@ -109,8 +109,8 @@ The same concept appears in several layers. A change to one machine usually mean
 - `Admission`: `Unauthenticated → Pending { peer_id } → Approved { peer_id }`.
 - `Media`: `None | AwaitingResume | Active { playback, presenter, session_id, established }`. Media is dropped when the peer id changes. When relay updates require replacement, `AwaitingResume` discards offers until successful authentication returns the viewer to `None`.
 - On resume, `Media::None` requests a fresh offer even if approval happened while detached. Active playback keeps its transport.
-- `ViewerPhase` is derived from admission and media, never stored.
-- The ICE-restart scheduler (`Idle | Scheduled { at } | Held`) suspends automatic retries after three requests without a connection. Manual retries remain available. A successful connection resets the count.
+- `ViewerPhase` is derived from admission, media and the restart timer. A failure after the third request reports `RetryNeeded`. Manual retry returns to negotiation and successful recovery restores live video.
+- The ICE-restart scheduler (`Idle | Scheduled { at } | Held | Exhausted`) suspends automatic retries after three requests without a connection. Manual retries remain available. A successful connection resets the count.
 - `EndReason::RequestExpired` is distinct from a rejection.
 
 ## Desktop app (`clarity-desktop`)
@@ -148,7 +148,7 @@ The same concept appears in several layers. A change to one machine usually mean
 - `PresenterView::on(HostEvent) -> HostEffect` is the only transition.
 
 **Watched room: `WatchPhase`** (`watch.rs`)
-- States: `Connecting | AwaitingApproval | Negotiating | Live { recovering } | Ended(WatchEnd)`, alongside signaling, sharing and presenter presence.
+- States: `Connecting | AwaitingApproval | Negotiating | RetryNeeded | Live { recovering } | Ended(WatchEnd)`, alongside signaling, sharing and presenter presence.
 - Stage label, banner, headline and status dot are each one function of that state. Precedence runs: an ending, then approval, then presenter away, then the room's sharing state, then media.
 
 **Overlays and first run: `Overlay`, `Mode`** (`state.rs`)
