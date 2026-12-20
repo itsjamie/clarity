@@ -34,6 +34,50 @@ impl Drop for TestServer {
     }
 }
 
+#[tokio::test]
+async fn direct_browser_routes_serve_the_same_shell_as_home() {
+    let server = spawn_server().await;
+    let client = Client::new();
+    let home = client.get(&server.base_url).send().await.unwrap();
+    // Some native-only builds omit the embedded web assets.
+    let status = home.status();
+    assert!(matches!(
+        status,
+        StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE
+    ));
+    let shell = home.bytes().await.unwrap();
+    for path in [
+        "welcome",
+        "onboarding",
+        "friends",
+        "settings",
+        "settings/",
+        "present/test",
+        "r/test",
+    ] {
+        let response = client
+            .get(format!("{}/{path}", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}");
+        assert!(response.bytes().await.unwrap() == shell, "{path}");
+    }
+    for path in [
+        "welcome/unknown",
+        "api/missing",
+        "assets/missing.js",
+        "unknown",
+    ] {
+        let response = client
+            .get(format!("{}/{path}", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
 async fn spawn_server() -> TestServer {
     spawn_server_with(|_| {}).await
 }

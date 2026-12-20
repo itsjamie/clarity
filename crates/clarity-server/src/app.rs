@@ -382,7 +382,11 @@ async fn spa_fallback(State(_state): State<AppState>, uri: Uri, request: Request
         return embedded_response(path, true)
             .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
-    let valid_spa_path = path.is_empty() || path.starts_with("present/") || path.starts_with("r/");
+    let valid_spa_path = matches!(
+        path.trim_end_matches('/'),
+        "" | "welcome" | "onboarding" | "friends" | "settings"
+    ) || path.starts_with("present/")
+        || path.starts_with("r/");
     if !valid_spa_path {
         return StatusCode::NOT_FOUND.into_response();
     }
