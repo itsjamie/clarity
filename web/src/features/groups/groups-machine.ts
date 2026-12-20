@@ -2,6 +2,7 @@ import type { GroupCommand, GroupError, GroupResponse, GroupSnapshot } from '@/g
 
 type Notice =
   | { kind: 'none' }
+  | { kind: 'recovery'; token: string }
   | { kind: 'devices'; publicKeys: string[] }
   | { kind: 'error'; error: GroupError }
   | { kind: 'invite'; token: string; groupId: string; inviteId: string };
@@ -15,7 +16,8 @@ interface View {
  * Each socket starts connecting. Challenge -> authenticating, ready -> loading.
  * Only the matching initial response reveals the view. Ready allows one request
  * at a time. Refresh keeps the previous view and never replays a mutation.
- * Only a device command can show device keys. Dismiss clears a notice.
+ * Only matching device and issuance commands reveal keys and recovery codes.
+ * Dismiss clears a notice. Recovered is terminal and requests an account switch.
  * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. Failed is terminal for this socket. Retry starts a new one.
  */
@@ -23,6 +25,7 @@ export type GroupsState =
   | { kind: 'connecting' }
   | { kind: 'authenticating' }
   | { kind: 'loading'; requestId: number }
+  | { kind: 'recovered'; publicKey: string }
   | ({ kind: 'ready' } & View)
   | ({ kind: 'pending'; requestId: number; command: GroupCommand } & View)
   | { kind: 'failed'; error: GroupError | 'connection' };
@@ -35,7 +38,7 @@ export type GroupsEvent =
   | { kind: 'disconnect' };
 
 export function transition(state: GroupsState, event: GroupsEvent): GroupsState {
-  if (state.kind === 'failed') return state;
+  if (state.kind === 'failed' || state.kind === 'recovered') return state;
   switch (event.kind) {
     case 'challenge':
       return state.kind === 'connecting' ? { kind: 'authenticating' } : state;
@@ -61,6 +64,16 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         }
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
+      const command = state.kind === 'pending' ? state.command.type : 'list';
+      if (result.reply.type === 'recovered') {
+        if (command !== 'recover' || event.linked) return { kind: 'failed', error: 'connection' };
+        return { kind: 'recovered', publicKey: result.reply.publicKey };
+      }
+      if (result.reply.type === 'recoveryIssued') {
+        if (state.kind !== 'pending' || command !== 'issueRecovery') return { kind: 'failed', error: 'connection' };
+        return { kind: 'ready', groups: state.groups, notice: { kind: 'recovery', token: result.reply.token } };
+      }
+      if (command === 'recover' || command === 'issueRecovery') return { kind: 'failed', error: 'connection' };
       const deviceCommand = state.kind === 'pending' && ['linkDevice', 'revokeDevice', 'listDevices'].includes(state.command.type);
       if (result.reply.type === 'devices') {
         if (!deviceCommand) return { kind: 'failed', error: 'connection' };
@@ -76,7 +89,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
             kind: 'invite', token: result.reply.token,
             groupId: state.command.groupId, inviteId: result.reply.inviteId,
           };
-        } else if (prior.kind === 'error' || (prior.kind === 'devices' && groups.length > 0) || (prior.kind === 'invite' &&
+        } else if (prior.kind === 'error' || ((prior.kind === 'devices' || prior.kind === 'recovery') && groups.length > 0) || (prior.kind === 'invite' &&
           groups.some(group => group.id === prior.groupId &&
             group.invites.some(invite => invite.id === prior.inviteId)))) {
           notice = prior;

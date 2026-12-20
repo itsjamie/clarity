@@ -59,7 +59,7 @@ pub struct GroupSnapshot {
     pub invites: Vec<GroupInvite>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GroupRequest {
     pub request_id: u32,
@@ -71,9 +71,9 @@ pub struct GroupRequest {
     pub command: GroupCommand,
 }
 
-/// The acting identity is always taken from the socket. A command's code
-/// identifies only the target of a membership operation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+/// The verified socket signer acts only for itself or an authorized account.
+/// A command's code identifies the target of a membership operation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -81,6 +81,10 @@ pub struct GroupRequest {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    IssueRecovery,
+    Recover {
+        token: String,
+    },
     ListDevices,
     LinkDevice {
         public_key: String,
@@ -163,9 +167,16 @@ pub enum GroupError {
     RateLimited,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum GroupReply {
+    RecoveryIssued {
+        token: String,
+    },
+    Recovered {
+        #[serde(rename = "publicKey")]
+        public_key: String,
+    },
     Devices {
         #[serde(rename = "publicKeys")]
         public_keys: Vec<String>,
@@ -193,6 +204,28 @@ pub enum GroupResult {
 pub struct GroupResponse {
     pub request_id: u32,
     pub result: GroupResult,
+}
+
+// Keep bearer codes, account selections and membership details out of
+// diagnostic formatting, including nested request/response debug output.
+impl std::fmt::Debug for GroupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupRequest")
+            .field("request_id", &self.request_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for GroupCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GroupCommand { .. }")
+    }
+}
+
+impl std::fmt::Debug for GroupReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GroupReply { .. }")
+    }
 }
 
 #[cfg(test)]
@@ -225,6 +258,25 @@ mod tests {
         assert_eq!(serde_json::to_value(decoded).unwrap(), request);
         request["command"]["actor"] = json!("not-the-socket-identity");
         assert!(serde_json::from_value::<GroupRequest>(request).is_err());
+    }
+
+    #[test]
+    fn diagnostics_omit_recovery_credentials_and_account_keys() {
+        let command = GroupCommand::Recover {
+            token: "secret".into(),
+        };
+        let request = GroupRequest {
+            command: command.clone(),
+            acting_for: Some("private-account".into()),
+            request_id: 42,
+        };
+        let reply = GroupResult::Ok {
+            reply: GroupReply::RecoveryIssued {
+                token: "secret".into(),
+            },
+        };
+        let debug = format!("{command:?} {request:?} {reply:?}");
+        assert!(!debug.contains("secret") && !debug.contains("private-account"));
     }
 
     #[test]

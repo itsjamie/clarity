@@ -35,27 +35,41 @@ interface LocalIdentity { publicKey: string; code: string }
 
 function Groups({ publicKey, code }: LocalIdentity) {
   const storageKey = 'clarity:groups:primary:' + publicKey;
-  const [primary, setPrimary] = useState(() => window.localStorage.getItem(storageKey));
-  function select(value: string | null) {
-    if (value) window.localStorage.setItem(storageKey, value);
-    else window.localStorage.removeItem(storageKey);
-    setPrimary(value);
+  const [selection, setSelection] = useState(() => {
+    try { return window.localStorage.getItem(storageKey); }
+    catch { return null; }
+  });
+  function select(key: string | null, controller = false) {
+    if (key && !/^[A-Za-z0-9+/]{43}=$/u.test(key)) {
+      window.alert('Enter the full public key from your primary device.');
+      return;
+    }
+    const value = controller && key ? 'recovered:' + key : key;
+    setSelection(value);
+    try {
+      if (value) window.localStorage.setItem(storageKey, value);
+      else window.localStorage.removeItem(storageKey);
+    } catch {
+      window.alert('This browser could not save the account selection. Keep the original group public key and check the selected account after reloading.');
+    }
   }
-  if (primary) {
+  if (selection) {
+    const mode = selection.startsWith('recovered:') ? 'recovered' : 'linked';
+    const primary = selection.replace(/^recovered:/u, '');
     return (
       <>
         <div className="groups-row">
-          <span>Using a linked identity for Groups only</span>
+          <span>{mode === 'linked' ? 'Using a linked identity for Groups only' : 'Recovered group identity'}</span>
           <button className={ghost} onClick={() => select(null)}>Use this device instead</button>
         </div>
-        <LinkedGroups key={primary} publicKey={publicKey} code={code} primary={primary} />
+        <LinkedGroups key={selection} publicKey={publicKey} code={code} primary={primary} mode={mode} />
       </>
     );
   }
   return <GroupSession publicKey={publicKey} code={code} account={{ kind: 'local', select }} />;
 }
 
-function LinkedGroups({ publicKey, code, primary }: LocalIdentity & { primary: string }) {
+function LinkedGroups({ publicKey, code, primary, mode }: LocalIdentity & { primary: string; mode: 'linked' | 'recovered' }) {
   const [resolved, setResolved] = useState<string>();
   useEffect(() => {
     let current = true;
@@ -69,16 +83,19 @@ function LinkedGroups({ publicKey, code, primary }: LocalIdentity & { primary: s
   }, [primary]);
   if (resolved === undefined) return <p role="status">Checking primary key…</p>;
   if (!resolved) return <p role="alert">Invalid primary public key. Switch back and check the key.</p>;
-  return <GroupSession publicKey={publicKey} code={code} account={{ kind: 'linked', primary, resolved }} />;
+  return <GroupSession publicKey={publicKey} code={code} account={{ kind: mode, primary, resolved }} />;
 }
 
 type Account =
-  | { kind: 'local'; select: (key: string) => void }
-  | { kind: 'linked'; primary: string; resolved: string };
+  | { kind: 'local'; select: (key: string, controller?: boolean) => void }
+  | { kind: 'linked' | 'recovered'; primary: string; resolved: string };
 
 function GroupSession({ publicKey, code, account }: LocalIdentity & { account: Account }) {
-  const [client] = useState(() => new GroupsClient(account.kind === 'linked' ? account.primary : undefined));
+  const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary));
   const state = useSessionState(client);
+  useEffect(() => {
+    if (state.kind === 'recovered' && account.kind === 'local') account.select(state.publicKey, true);
+  }, [state, account]);
   const connect = useCallback(() => client.connect({
     publicKeyBase64: publicKey, friendCode: code, sign: payload => identityStore.sign(payload),
   }), [client, publicKey, code]);
@@ -90,7 +107,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   return (
     <div className="shell-page groups">
       <h1>Private groups</h1>
-      {account.kind === 'linked' && <p>Primary identity · {account.resolved}</p>}
+      {account.kind !== 'local' && <p>Primary identity · {account.resolved}</p>}
       <p className="shell-page__lede">
         Join with an invitation from a friend. Groups and channels stay on this server.
         Keep this device’s key to keep your membership.
@@ -122,11 +139,41 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             }
           }}
         >
-          {account.kind === 'local' && (
+          {account.kind !== 'linked' && (
+            <details className="shell-panel">
+              <summary>Account recovery</summary>
+              {state.groups.length > 0 && <>
+                <p>Keep a one-time code and the group account public key offline. Anyone with the code can take control of all your groups.</p>
+                <CopyValue label="Group account public key" value={account.kind === 'local' ? publicKey : account.primary} />
+                <button className={ghost} onClick={() => {
+                  if (window.confirm('Replace any previous recovery code? Save the new code offline immediately.')) {
+                    client.send({ type: 'issueRecovery' });
+                  }
+                }}>Create recovery code</button>
+                {state.notice.kind === 'recovery' && <>
+                  <CopyValue label="One-time recovery code" value={state.notice.token} />
+                  <p>Save this code now. Clear your clipboard after copying. You cannot view it again after hiding it.</p>
+                  <button className={ghost} onClick={client.dismiss}>Hide recovery code</button>
+                </>}
+              </>}
+              {account.kind === 'local' && <>
+                <p>Recovering replaces the old primary, revokes linked access and cancels outstanding group invitations you issued. Contacts, presence and guest rooms stay separate.</p>
+                <p>If you lose the response, open Linked devices and enter the saved group account public key. Select the option for a previously recovered account.</p>
+                <Entry label="Recovery code" action="Recover groups" secret onSubmit={token => {
+                  if (window.confirm('Use this one-time code to replace the primary device and revoke its links and invitations?')) {
+                    client.send({ type: 'recover', token });
+                  }
+                }} />
+              </>}
+              {account.kind === 'recovered' && <p>Save the group account public key to return to this account. Create a new recovery code and authorize your other devices again.</p>}
+            </details>
+          )}
+          {account.kind !== 'linked' && (
             <details className="shell-panel">
               <summary>Linked devices</summary>
               <p>Use the public keys shown here on your own devices. Contacts and guest rooms stay separate.</p>
               <CopyValue label="This device public key" value={publicKey} />
+              {account.kind === 'recovered' && <CopyValue label="Primary public key for linking" value={account.primary} />}
               {state.groups.length > 0 ? (
                 <>
                   <h3>On your primary device</h3>
@@ -154,9 +201,13 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
                   )}
                 </>
               ) : <p>Join or create a group before authorizing other devices.</p>}
+              {account.kind === 'local' && <>
               <h3>On your second device</h3>
               <p>After authorization, paste the primary device’s public key to use its groups in this browser.</p>
-              <Entry label="Primary public key" action="Use linked identity" onSubmit={account.select} />
+              <Entry label="Primary public key" action="Use linked identity" onSubmit={(key, data) => account.select(key, data.has('controller'))}>
+                <label><input type="checkbox" name="controller" /> I previously recovered this account on this device</label>
+              </Entry>
+              </>}
             </details>
           )}
           <div className="friends-grid">
@@ -179,7 +230,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </div>
           )}
           {state.groups.map(group => (
-            <Group key={group.id} group={group} code={account.kind === 'linked' ? account.resolved : code} send={client.send}>
+            <Group key={group.id} group={group} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
                   <CopyValue label={'Invitation ' + state.notice.inviteId.slice(0, 8) + ' · share this code privately'} value={state.notice.token} />
@@ -227,7 +278,7 @@ function Entry({ label, action, onSubmit, secret = false, initial = '', children
     <form className="groups-row" onSubmit={submit}>
       <label className="shell-field">
         {label}
-        <input key={initial} name="value" autoComplete="off" spellCheck={false} maxLength={secret ? 256 : 48} required pattern=".*\S.*" defaultValue={initial} />
+        <input key={initial} name="value" type={secret ? 'password' : 'text'} autoComplete="off" spellCheck={false} maxLength={secret ? 256 : 48} required pattern=".*\S.*" defaultValue={initial} />
       </label>
       {children}
       <button className={accent}>{action}</button>

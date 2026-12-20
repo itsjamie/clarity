@@ -32,8 +32,38 @@
       ]
     },
     "GroupCommand": {
-      "description": "The acting identity is always taken from the socket. A command's code\nidentifies only the target of a membership operation.",
+      "description": "The verified socket signer acts only for itself or an authorized account.\nA command's code identifies the target of a membership operation.",
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "issueRecovery"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "recover"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "token"
+          ]
+        },
         {
           "type": "object",
           "properties": {

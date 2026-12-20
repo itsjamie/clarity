@@ -18,7 +18,11 @@ do not establish a public concurrency or bandwidth guarantee.
   migration from schema 1, persistence and revocation across restart,
   two Chromium profiles and a native client. A revoked key loses access
   on its next request. Presence and contacts still use local identities.
-- [ ] Next acceptance checks. Recovery, personal blocks, cross-device
+- [x] Group recovery. Schema 3 stores a one-time digest. Tests cover
+  replacement, replay, restart, lost replies and old controller denial.
+  Three Chromium profiles exercised replacement and reload. Recovery
+  excludes local contacts, presence and guest signing keys.
+- [ ] Next acceptance checks. Personal blocks, cross-device
   presence and live rosters. Validate the production volume and restore.
 - [ ] Phase 2. Compare SFU and direct voice, then validate ten participants,
   controls, reconnect and audio isolation across web and desktop.

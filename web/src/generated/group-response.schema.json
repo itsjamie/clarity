@@ -94,6 +94,38 @@
         {
           "type": "object",
           "properties": {
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "recoveryIssued"
+            }
+          },
+          "required": [
+            "type",
+            "token"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "publicKey": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "recovered"
+            }
+          },
+          "required": [
+            "type",
+            "publicKey"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "publicKeys": {
               "type": "array",
               "items": {

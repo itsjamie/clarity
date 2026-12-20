@@ -46,7 +46,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=2).contains(&version),
+            (0..=3).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -54,6 +54,9 @@ impl Store {
         }
         if version < 2 {
             tx.execute_batch(include_str!("devices.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("recovery.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -107,23 +110,44 @@ impl Store {
         let account;
         let actor = if let Some(root) = acting_for {
             let root = decode_key(root)?;
-            account = tx
-                .query_row(
-                    "SELECT account FROM device_grants JOIN identities ON account=code
+            account = code::encode(&root);
+            let replacement = exists(
+                &tx,
+                "SELECT 1 FROM primary_replacements JOIN identities ON account=code
+                 WHERE public_key=?1 AND signer=?2",
+                params![root, key],
+            )?;
+            if !replacement
+                && !exists(
+                    &tx,
+                    "SELECT 1 FROM device_grants JOIN identities ON account=code
                  WHERE public_key=?1 AND device_key=?2",
                     params![root, key],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .ok_or(GroupError::Forbidden)?;
-            authorize_device(&tx, signer, &command)?;
+                )?
+            {
+                return Err(GroupError::Forbidden.into());
+            }
+            authorize_device(&tx, signer, replacement, &command)?;
             account.as_str()
         } else {
+            if exists(
+                &tx,
+                "SELECT 1 FROM primary_replacements WHERE account=?1",
+                [actor],
+            )? {
+                return Err(GroupError::Forbidden.into());
+            }
             actor
         };
+        if let GroupCommand::Recover { token } = command {
+            let reply = recover(&tx, key, &token)?;
+            tx.commit()?;
+            return Ok(reply);
+        }
         if matches!(
             command,
-            GroupCommand::ListDevices
+            GroupCommand::IssueRecovery
+                | GroupCommand::ListDevices
                 | GroupCommand::LinkDevice { .. }
                 | GroupCommand::RevokeDevice { .. }
         ) {
@@ -159,10 +183,23 @@ impl Store {
 
 // Check the signing identity as well as the account. Enumerate commands
 // explicitly so future operations must choose a delegation policy.
-fn authorize_device(db: &Connection, signer: &str, command: &GroupCommand) -> DbResult<()> {
+fn authorize_device(
+    db: &Connection,
+    signer: &str,
+    replacement: bool,
+    command: &GroupCommand,
+) -> DbResult<()> {
     use GroupCommand::*;
     let group = match command {
-        Create { .. } | ListDevices | LinkDevice { .. } | RevokeDevice { .. } => {
+        ListDevices | LinkDevice { .. } | RevokeDevice { .. } | IssueRecovery if replacement => {
+            return Ok(());
+        }
+        Create { .. }
+        | Recover { .. }
+        | IssueRecovery
+        | ListDevices
+        | LinkDevice { .. }
+        | RevokeDevice { .. } => {
             return Err(GroupError::Forbidden.into());
         }
         // List filters each row. Redemption checks the group after token lookup.
@@ -199,6 +236,42 @@ fn decode_key(value: &str) -> DbResult<[u8; 32]> {
         .map_err(|_| GroupError::Invalid.into())
 }
 
+/// Redemption, authority rotation and revocation share the caller's
+/// immediate transaction. The signer still has its own separate account.
+fn recover(db: &Connection, key: &[u8], token: &str) -> DbResult<GroupReply> {
+    let digest = Sha256::digest(token.as_bytes());
+    let (account, public_key) = db
+        .query_row(
+            "SELECT account, public_key FROM recovery_tokens JOIN identities ON account=code
+         WHERE digest=?1 AND public_key<>?2
+           AND NOT EXISTS (SELECT 1 FROM primary_replacements p
+                           WHERE p.account=recovery_tokens.account AND p.signer=?2)",
+            params![digest.as_slice(), key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, [u8; 32]>(1)?)),
+        )
+        .optional()?
+        .ok_or(GroupError::Forbidden)?;
+    if exists(
+        db,
+        "SELECT 1 FROM members JOIN bans USING(group_id)
+                    WHERE members.code=?1 AND bans.code=?2",
+        params![account, code::encode(key)],
+    )? {
+        return Err(GroupError::Forbidden.into());
+    }
+    db.execute("DELETE FROM recovery_tokens WHERE account=?1", [&account])?;
+    db.execute("DELETE FROM device_grants WHERE account=?1", [&account])?;
+    db.execute("DELETE FROM invites WHERE issuer=?1", [&account])?;
+    db.execute(
+        "INSERT INTO primary_replacements(account,signer) VALUES(?1,?2)
+        ON CONFLICT(account) DO UPDATE SET signer=excluded.signer",
+        params![account, key],
+    )?;
+    Ok(GroupReply::Recovered {
+        public_key: STANDARD.encode(public_key),
+    })
+}
+
 fn devices(
     db: &Connection,
     actor: &str,
@@ -209,10 +282,20 @@ fn devices(
         return Err(GroupError::Forbidden.into());
     }
     match command {
+        GroupCommand::IssueRecovery => {
+            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let digest = Sha256::digest(token.as_bytes());
+            db.execute(
+                "INSERT INTO recovery_tokens(account,digest) VALUES(?1,?2)
+                ON CONFLICT(account) DO UPDATE SET digest=excluded.digest",
+                params![actor, digest.as_slice()],
+            )?;
+            return Ok(GroupReply::RecoveryIssued { token });
+        }
         GroupCommand::ListDevices => (),
         GroupCommand::LinkDevice { public_key } => {
             let device = decode_key(&public_key)?;
-            if device == key {
+            if device == key || code::encode(&device) == actor {
                 return Err(GroupError::Invalid.into());
             }
             if exists(
@@ -253,6 +336,7 @@ fn devices(
 }
 
 // Don't expose SQL, paths, codes or credentials through errors or logs.
+#[derive(Debug)]
 struct Failure(GroupError);
 type DbResult<T> = Result<T, Failure>;
 
@@ -395,7 +479,7 @@ fn apply(
     use GroupCommand::*;
     match command {
         List => (),
-        ListDevices | LinkDevice { .. } | RevokeDevice { .. } => {
+        IssueRecovery | Recover { .. } | ListDevices | LinkDevice { .. } | RevokeDevice { .. } => {
             return Err(GroupError::Invalid.into());
         }
         Create { name: title } => {
@@ -756,19 +840,164 @@ mod tests {
     }
 
     #[test]
+    fn recovery_replaces_only_account_authority_and_survives_restart() {
+        let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
+        let mut db = Store::open(&path).unwrap();
+        let id = db.create();
+        db.add(2, &id);
+        let before = db.act(1, List).unwrap();
+        let own = db.act(2, List).unwrap();
+        let invite = db.invite(1, &id);
+        db.act(1, link(3)).unwrap();
+        assert_eq!(
+            db.delegated(3, 1, IssueRecovery),
+            Err(GroupError::Forbidden)
+        );
+        let GroupReply::RecoveryIssued { token: old } = db.act(1, IssueRecovery).unwrap() else {
+            panic!()
+        };
+        let GroupReply::RecoveryIssued { token } = db.act(1, IssueRecovery).unwrap() else {
+            panic!()
+        };
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            db.act(2, Recover { token: old }),
+            Err(GroupError::Forbidden)
+        );
+        let recover = Recover { token };
+        assert_eq!(db.act(1, recover.clone()), Err(GroupError::Forbidden));
+        assert_eq!(
+            db.delegated(3, 1, recover.clone()),
+            Err(GroupError::Forbidden)
+        );
+        assert_eq!(
+            db.act(2, recover.clone()),
+            Ok(GroupReply::Recovered { public_key: key(1) })
+        );
+        assert_eq!(db.act(2, List).unwrap(), own);
+        assert_eq!(db.act(1, List), Err(GroupError::Forbidden));
+        assert_eq!(db.delegated(3, 1, List), Err(GroupError::Forbidden));
+        assert_eq!(
+            db.act(4, Redeem { token: invite }),
+            Err(GroupError::InvalidInvite)
+        );
+        drop(db);
+        let mut db = Store::open(&path).unwrap();
+        assert_eq!(db.act(1, IssueRecovery), Err(GroupError::Forbidden));
+        assert_eq!(db.act(4, recover), Err(GroupError::Forbidden));
+        assert_eq!(db.delegated(2, 1, List).unwrap(), before);
+        assert_eq!(db.delegated(2, 1, link(1)), Err(GroupError::Invalid));
+        db.delegated(2, 1, link(5)).unwrap();
+        assert_eq!(db.delegated(5, 1, List).unwrap(), before);
+        let GroupReply::RecoveryIssued { token } = db.delegated(2, 1, IssueRecovery).unwrap()
+        else {
+            panic!()
+        };
+        // The response was lost. After reconnecting, select the original
+        // public key from the offline copy rather than reusing the secret.
+        drop(
+            db.act(
+                6,
+                Recover {
+                    token: token.clone(),
+                },
+            )
+            .unwrap(),
+        );
+        drop(db);
+        let mut db = Store::open(&path).unwrap();
+        assert_eq!(db.act(6, Recover { token }), Err(GroupError::Forbidden));
+        assert_eq!(db.delegated(2, 1, List), Err(GroupError::Forbidden));
+        assert_eq!(db.delegated(5, 1, List), Err(GroupError::Forbidden));
+        assert_eq!(db.delegated(6, 1, List).unwrap(), before);
+        db.delegated(6, 1, link(2)).unwrap();
+        assert_eq!(db.delegated(2, 1, List).unwrap(), before);
+        assert_eq!(
+            db.delegated(2, 1, IssueRecovery),
+            Err(GroupError::Forbidden)
+        );
+        db.delegated(6, 1, Delete { group_id: id }).unwrap();
+        assert_eq!(db.delegated(6, 1, List), Err(GroupError::Forbidden));
+        assert_eq!(db.delegated(2, 1, List), Err(GroupError::Forbidden));
+        assert_eq!(
+            db.0.query_row("SELECT count(*) FROM primary_replacements", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn banned_signer_cannot_recover_and_last_membership_retires_codes() {
+        let mut db = Store::memory();
+        assert_eq!(db.act(2, IssueRecovery), Err(GroupError::Forbidden));
+        let id = db.create();
+        db.add(2, &id);
+        db.add(3, &id);
+        let GroupReply::RecoveryIssued { token } = db.act(2, IssueRecovery).unwrap() else {
+            panic!()
+        };
+        db.act(
+            1,
+            Ban {
+                group_id: id.clone(),
+                code: identity(3),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.act(
+                3,
+                Recover {
+                    token: token.clone()
+                }
+            ),
+            Err(GroupError::Forbidden)
+        );
+        db.act(
+            1,
+            Ban {
+                group_id: id,
+                code: identity(2),
+            },
+        )
+        .unwrap();
+        assert_eq!(db.act(4, Recover { token }), Err(GroupError::Forbidden));
+    }
+
+    #[test]
     fn migration_preserves_v1_groups_and_revoked_devices_stay_revoked_after_restart() {
         let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
-        let mut old = Store(Connection::open(&path).unwrap());
+        let old = Store(Connection::open(&path).unwrap());
         old.0.execute_batch(include_str!("schema.sql")).unwrap();
-        let id = old.create();
-        let before = old.groups(1);
+        let id = "existing".to_string();
+        let tx = old.0.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO identities VALUES(?1,?2)",
+            params![identity(1), [1u8; 32]],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO groups VALUES(?1,'Existing',?2)",
+            params![id, identity(1)],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO members(group_id,code) VALUES(?1,?2)",
+            params![id, identity(1)],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let before = snapshot(&old.0, &identity(1), &identity(1), 100).unwrap();
         drop(old);
 
         let mut db = Store::open(&path).unwrap();
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            2
+            3
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -1018,7 +1247,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=3").unwrap();
+        db.0.execute_batch("PRAGMA user_version=4").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

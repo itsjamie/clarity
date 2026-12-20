@@ -138,6 +138,71 @@ async fn native_groups_prove_identity_and_redeem_a_single_use_invitation() {
     assert_eq!(list().await, Err(GroupError::Forbidden));
 }
 
+#[tokio::test]
+async fn recovered_native_controller_can_reopen_the_account_without_replaying_the_secret() {
+    use clarity_client::presence::{
+        group_command, group_command_as, group_creator_key, group_public_key,
+    };
+    use clarity_protocol::{GroupCommand, GroupReply};
+    let original = Identity::create("Owner", "original").unwrap();
+    let replacement = Identity::create("Owner", "replacement").unwrap();
+    let server = spawn_with_creator(Some(original.public_key())).await;
+    let config = |identity: &Identity| {
+        let mut config = presence_config(&server, identity);
+        config.url = config.url.replace("/presence", "/groups");
+        config
+    };
+    let before = group_command(
+        config(&original),
+        GroupCommand::Create {
+            name: "Game night".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let saved_key = group_creator_key(original.public_key());
+    let GroupReply::RecoveryIssued { token } =
+        group_command(config(&original), GroupCommand::IssueRecovery)
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+    let recover = GroupCommand::Recover { token };
+    let GroupReply::Recovered { public_key } = group_command(config(&replacement), recover.clone())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(public_key, saved_key);
+    assert!(group_command(config(&original), recover).await.is_err());
+    let account = group_public_key(&saved_key);
+    assert_eq!(
+        group_command_as(config(&replacement), account, GroupCommand::List)
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        group_command_as(config(&replacement), account, GroupCommand::ListDevices)
+            .await
+            .unwrap(),
+        GroupReply::Devices {
+            public_keys: vec![]
+        }
+    );
+    assert!(matches!(
+        group_command_as(config(&replacement), account, GroupCommand::IssueRecovery).await,
+        Ok(GroupReply::RecoveryIssued { .. })
+    ));
+    assert!(
+        group_command(config(&original), GroupCommand::IssueRecovery)
+            .await
+            .is_err()
+    );
+}
+
 fn test_config(address: SocketAddr) -> AppConfig {
     let base = format!("http://{address}");
     AppConfig {

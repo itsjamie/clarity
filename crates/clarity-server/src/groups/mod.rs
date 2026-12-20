@@ -250,6 +250,10 @@ async fn serve(
         let result = if state
             .rate_limits
             .check("group-commands", &ip, config.signal_rate_limit)
+            && (!matches!(request.command, GroupCommand::Recover { .. })
+                || state
+                    .rate_limits
+                    .check("group-recovery", &ip, config.auth_rate_limit))
         {
             groups
                 .execute(&code, key, request.acting_for, request.command)

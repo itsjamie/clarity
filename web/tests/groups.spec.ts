@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 
 test.skip(process.env.CLARITY_TEST_GROUPS !== '1', 'Requires an isolated groups database');
 test.use({ video: 'off', trace: 'off' });
@@ -27,11 +28,13 @@ async function openCreator(page: Page) {
 
 test('create a group, join from another profile and revoke live access', async ({ page, browser, baseURL }) => {
   await openCreator(page);
-  await page.getByLabel('Group name', { exact: true }).first().fill('Game night');
+  const title = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(title);
   await page.getByRole('button', { name: 'Create group' }).click();
-  await page.getByLabel('New channel').fill('weekend');
-  await page.getByRole('button', { name: 'Add channel' }).click();
-  await page.getByRole('button', { name: 'Create invitation' }).click();
+  const group = page.getByRole('region', { name: title });
+  await group.getByLabel('New channel').fill('weekend');
+  await group.getByRole('button', { name: 'Add channel' }).click();
+  await group.getByRole('button', { name: 'Create invitation' }).click();
   const token = await page.locator('[role=status] input[readonly]').inputValue();
   const friend = await browser.newPage({ baseURL });
   try {
@@ -46,8 +49,8 @@ test('create a group, join from another profile and revoke live access', async (
     await expect(friend.getByText('weekend', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Refresh' }).click();
     page.once('dialog', dialog => dialog.accept());
-    await page.getByRole('button', { name: 'Ban', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Unban' })).toBeVisible();
+    await group.getByRole('button', { name: 'Ban', exact: true }).click();
+    await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
     await friend.getByRole('button', { name: 'Refresh' }).click();
     await expect(friend.getByText('Your groups (0)')).toBeVisible();
   } finally {
@@ -55,11 +58,52 @@ test('create a group, join from another profile and revoke live access', async (
   }
 });
 
+test('recover a membership on a fresh profile and retire the old primary', async ({ page, browser, baseURL }) => {
+  await openCreator(page);
+  const title = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(title);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name: title });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const invite = await group.locator('[role=status] input[readonly]').inputValue();
+  const old = await browser.newPage({ baseURL });
+  const fresh = await browser.newPage({ baseURL });
+  try {
+    for (const profile of [old, fresh]) {
+      await profile.goto('/onboarding');
+      await profile.getByRole('button', { name: 'Create my identity' }).click();
+      await expect(profile).toHaveURL('/');
+      await profile.goto('/groups');
+    }
+    await old.getByLabel('Invitation code', { exact: true }).fill(invite);
+    await old.getByRole('button', { name: 'Join group' }).click();
+    await expect(old.getByRole('heading', { name: title })).toBeVisible();
+    await old.getByText('Account recovery', { exact: true }).click();
+    old.once('dialog', dialog => dialog.accept());
+    await old.getByRole('button', { name: 'Create recovery code' }).click();
+    const code = await old.getByLabel('One-time recovery code').inputValue();
+    await fresh.getByText('Account recovery', { exact: true }).click();
+    await fresh.getByLabel('Recovery code', { exact: true }).fill(code);
+    fresh.once('dialog', dialog => dialog.accept());
+    await fresh.getByRole('button', { name: 'Recover groups' }).click();
+    await expect(fresh.getByRole('heading', { name: title })).toBeVisible();
+    await fresh.reload();
+    await expect(fresh.getByRole('heading', { name: title })).toBeVisible();
+    await old.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(old.getByRole('alert')).toBeVisible();
+    await expect(old.getByRole('heading', { name: title })).toHaveCount(0);
+  } finally {
+    await old.close();
+    await fresh.close();
+  }
+});
+
 test('link a second signing key, reconnect and revoke it', async ({ page, browser, baseURL }) => {
   await openCreator(page);
-  await page.getByLabel('Group name', { exact: true }).first().fill('Two devices');
+  const title = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(title);
   await page.getByRole('button', { name: 'Create group' }).click();
-  await expect(page.getByRole('heading', { name: 'Two devices' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: title })).toBeVisible();
   const other = await browser.newPage({ baseURL });
   try {
     await other.goto('/onboarding');
@@ -78,7 +122,7 @@ test('link a second signing key, reconnect and revoke it', async ({ page, browse
     await expect(revoke).toBeVisible();
     await other.getByLabel('Primary public key').fill(primary);
     await other.getByRole('button', { name: 'Use linked identity' }).click();
-    const group = other.getByRole('heading', { name: 'Two devices' });
+    const group = other.getByRole('heading', { name: title });
     await expect(group).toBeVisible();
     await other.reload();
     await expect(group).toBeVisible();

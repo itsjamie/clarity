@@ -82,7 +82,7 @@ export class GroupsClient {
     const next = transition(this.#state, { kind: 'response', response: message as GroupResponse, linked: !!this.actingFor });
     if (next === this.#state) return;
     window.clearTimeout(this.#timeout);
-    if (next.kind === 'failed') this.close();
+    if (next.kind === 'failed' || next.kind === 'recovered') this.close();
     this.#update(next);
   }
 

@@ -42,6 +42,52 @@ describe('Groups route', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([true, false])('switches to a recovered account with writable storage = %s', async writable => {
+    vi.stubGlobal('crypto', webcrypto);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [] } } });
+    fireEvent.click(screen.getByText('Account recovery'));
+    const primary = btoa('r'.repeat(32));
+    const warning = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    if (!writable) vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Storage full', 'QuotaExceededError');
+    });
+    expect(screen.getByLabelText('Recovery code')).toHaveAttribute('type', 'password');
+    expect(screen.getByLabelText('Invitation code')).toHaveAttribute('type', 'password');
+    const token = 'a'.repeat(64);
+    for (const authorized of [false, true]) {
+      confirm.mockReturnValue(authorized);
+      fireEvent.change(screen.getByLabelText('Recovery code'), { target: { value: token } });
+      fireEvent.click(screen.getByText('Recover groups'));
+      expect(socket.sent).toHaveLength(authorized ? 3 : 2);
+      expect(screen.getByLabelText('Recovery code')).toHaveValue('');
+    }
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: { type: 'recovered', publicKey: primary } } });
+    await screen.findByText(/Primary identity/);
+    expect(localStorage.getItem('clarity:groups:primary:' + identity.publicKeyBase64)).toBe(writable ? 'recovered:' + primary : null);
+    expect(warning).toHaveBeenCalledTimes(writable ? 0 : 1);
+    const current = Socket.current;
+    current.receive(challenge);
+    await screen.findByText(/Connecting/);
+    current.receive(ready);
+    expect(current.sent[1]).toMatchObject({ actingFor: primary });
+    current.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [group] } } });
+    fireEvent.click(screen.getByText('Account recovery'));
+    expect(screen.getByLabelText('Group account public key')).toHaveValue(primary);
+    expect(screen.getByText('Authorize device')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Create recovery code'));
+    expect(current.sent[2]).toMatchObject({ actingFor: primary, command: { type: 'issueRecovery' } });
+    current.receive({ requestId: 2, result: { type: 'ok', reply: { type: 'recoveryIssued', token: 'new-code' } } });
+    expect(screen.getByLabelText('One-time recovery code')).toHaveValue('new-code');
+    fireEvent.click(screen.getByText('Hide recovery code'));
+    expect(screen.queryByDisplayValue('new-code')).toBeNull();
+  });
+
   it('requires confirmation to grant and revoke another device', async () => {
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     render(<GroupsRoute />);

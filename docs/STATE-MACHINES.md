@@ -301,7 +301,9 @@ move to Waiting. Only the matching reply channel can return the view to
 Loaded or Failed. Switching group accounts drops outstanding replies and
 forms. Hiding the screen keeps only the selected account until restart or
 a change of server or signer. A timeout never
-replays a write. Unit tests cover concurrent starts, retirement and retry.
+replays a write. A recovery code remains in Loaded until cleared or retired.
+On successful recovery, the view resets to Initial with the original account
+public key, then requests a fresh list. Unit tests cover selection and retry.
 
 ## Browser groups
 
@@ -309,5 +311,6 @@ replays a write. Unit tests cover concurrent starts, retirement and retry.
 
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data.
 - Choosing a primary key remounts the client for that account and site. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
+- A matching issue request displays the recovery secret only in memory until dismissal, a mutation, loss of membership or disconnect. A matching own-account recovery reply enters terminal `recovered`, closes the socket and mounts a new session under the original account public key. The server checks controller authority independently of the selected UI mode.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.

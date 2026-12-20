@@ -24,6 +24,29 @@ const invited = reply(pending, {
 });
 
 describe('private group state', () => {
+  it('displays only requested recovery codes and drops them on dismissal or loss of membership', () => {
+    const issued: GroupResult = { type: 'ok', reply: { type: 'recoveryIssued', token: 'offline' } };
+    const creating = request(ready, { type: 'issueRecovery' });
+    const shown = reply(creating, issued);
+    expect(shown).toMatchObject({ notice: { kind: 'recovery', token: 'offline' } });
+    expect(reply(request(shown, list), snapshot)).toEqual(shown);
+    expect(reply(request(shown, list), { type: 'ok', reply: { type: 'snapshot', groups: [] } })).toMatchObject({ notice: { kind: 'none' } });
+    expect(transition(shown, { kind: 'dismiss' })).toEqual(ready);
+    expect(reply(pending, issued).kind).toBe('failed');
+    expect(reply(creating, snapshot).kind).toBe('failed');
+  });
+
+  it('switches only for a matching recovery and retires the old socket', () => {
+    const recovered: GroupResult = { type: 'ok', reply: { type: 'recovered', publicKey: 'primary' } };
+    const recovering = request(ready, { type: 'recover', token: 'offline' });
+    expect(reply(recovering, recovered, 2)).toBe(recovering);
+    expect(reply(pending, recovered).kind).toBe('failed');
+    expect(transition(recovering, { kind: 'response', linked: true, response: { requestId: 1, result: recovered } }).kind).toBe('failed');
+    const switched = reply(recovering, recovered);
+    expect(switched).toEqual({ kind: 'recovered', publicKey: 'primary' });
+    expect(transition(switched, { kind: 'disconnect' })).toBe(switched);
+  });
+
   it('accepts device lists only after device requests and clears them on membership loss', () => {
     const devices: GroupResult = { type: 'ok', reply: { type: 'devices', publicKeys: ['key'] } };
     const querying = request(ready, { type: 'listDevices' });

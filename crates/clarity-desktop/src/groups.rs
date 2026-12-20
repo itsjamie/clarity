@@ -15,6 +15,8 @@ type Reply = Result<GroupReply, GroupError>;
 /// accepts only its own receiver's completion into Loaded or Failed.
 /// There is no terminal state. Server or key changes drop the whole view,
 /// including the receiver, so an old response cannot enter the new view.
+/// A successful recovery selects the original account and starts a new List.
+/// RecoveryIssued stays in Loaded only until dismissed or the view closes.
 #[derive(Default)]
 enum View {
     #[default]
@@ -50,6 +52,7 @@ pub struct Groups {
     device_key: String,
     name: String,
     token: String,
+    recovery: String,
     channels: std::collections::HashMap<String, String>,
 }
 
@@ -67,6 +70,21 @@ impl Groups {
         self.hide();
     }
 
+    fn complete(&mut self, reply: Reply) {
+        if !matches!(self.view, View::Waiting(_)) {
+            return;
+        }
+        if let Ok(GroupReply::Recovered { public_key }) = reply {
+            if let Some(key) = group_public_key(&public_key) {
+                self.select(Some(key));
+            } else {
+                self.view.finish(Err(GroupError::Invalid));
+            }
+        } else {
+            self.view.finish(reply);
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -76,7 +94,7 @@ impl Groups {
     ) {
         if let View::Waiting(rx) = &mut self.view {
             match rx.try_recv() {
-                Ok(reply) => self.view.finish(reply),
+                Ok(reply) => self.complete(reply),
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.view.finish(Err(GroupError::Unavailable))
@@ -101,22 +119,58 @@ impl Groups {
                 ui.spinner();
                 return;
             }
-            if self.primary.is_some() {
+            if let View::Loaded(GroupReply::RecoveryIssued { token }) = &self.view {
+                let key = group_creator_key(self.primary.unwrap_or_else(|| identity.public_key()));
+                ui.label("Save this account public key with the single-use recovery code in a secure offline location. Anyone with the code can take control. Clear the clipboard after saving.");
+                ui.label("After restart or a lost recovery reply, enter this public key under Linked devices on the replacement device.");
+                ui.monospace(&key);
+                if ui.button("Copy account public key").clicked() {
+                    ui.ctx().copy_text(key);
+                }
+                if ui.button("Copy recovery code").clicked() {
+                    ui.ctx().copy_text(token.clone());
+                }
+                if ui.button("Clear code and return").clicked() {
+                    action = Some(GroupCommand::List);
+                }
+                return;
+            }
+            if let Some(primary) = self.primary {
+                ui.label("Account public key (save to resume after restart)");
+                ui.monospace(group_creator_key(primary));
                 if ui.button("Return to this device’s groups").clicked() {
                     self.select(None);
                     action = Some(GroupCommand::List);
                     return;
                 }
-            } else {
+            }
+            ui.collapsing("Account recovery", |ui| {
+                ui.label("Only the primary or its recovered controller can replace the recovery code. The previous code stops working immediately.");
+                if confirmed(ui, "Issue recovery code", "Replace any existing code") {
+                    action = Some(GroupCommand::IssueRecovery);
+                }
+                if self.primary.is_none() {
+                    ui.label("On a new device, enter the saved code. This replaces the previous controller, revokes linked devices and cancels pending invitations issued by the account. Keep the original account public key for future sign-ins.");
+                    ui.add(egui::TextEdit::singleline(&mut self.recovery).password(true).char_limit(512).hint_text("Single-use recovery code"));
+                    if !self.recovery.trim().is_empty() && confirmed(ui, "Recover group account", "Replace controller and revoke devices") {
+                        action = Some(GroupCommand::Recover { token: self.recovery.trim().to_owned() });
+                        self.recovery.clear();
+                    }
+                }
+            });
+            {
                 let mut selected = None;
                 ui.collapsing("Linked devices", |ui| {
+                    if self.primary.is_some() {
+                        ui.label("Only a recovered controller can manage this account’s devices. Ordinary linked devices cannot grant access.");
+                    }
                     ui.label("Exchange public keys directly between your own devices. Check the full key before granting access to all your memberships and roles.");
                     ui.monospace(group_creator_key(identity.public_key()));
                     ui.add(egui::TextEdit::singleline(&mut self.device_key).char_limit(48).hint_text("Other device’s public key"));
                     let key = group_public_key(&self.device_key).filter(|k| *k != identity.public_key());
                     if let Some(key) = key {
                         ui.monospace(group_creator_key(key));
-                        if ui.button("Use this primary’s memberships").clicked() {
+                        if self.primary.is_none() && ui.button("Use this primary’s memberships").clicked() {
                             selected = Some(key);
                         }
                         ui.push_id(key, |ui| {
@@ -188,6 +242,9 @@ impl Groups {
             });
             ui.add_space(14.0);
             let groups = match &self.view {
+                View::Loaded(GroupReply::RecoveryIssued { .. } | GroupReply::Recovered { .. }) => {
+                    return;
+                }
                 View::Initial | View::Waiting(_) => return,
                 View::Failed(error) => {
                     ui.colored_label(pal.amber, explanation(*error));
@@ -508,6 +565,45 @@ fn explanation(error: GroupError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_selects_original_account_and_clears_forms_only_for_the_live_request() {
+        let mut groups = Groups::default();
+        let recovered = || {
+            Ok(GroupReply::Recovered {
+                public_key: group_creator_key([2; 32]),
+            })
+        };
+        groups.complete(recovered());
+        assert!(groups.primary.is_none());
+        groups.recovery = "temporary".into();
+        groups.view.start(oneshot::channel().1);
+        groups.complete(recovered());
+        assert_eq!(groups.primary, Some([2; 32]));
+        assert!(groups.recovery.is_empty());
+        assert!(matches!(groups.view, View::Initial));
+        groups.view.start(oneshot::channel().1);
+        groups.complete(Ok(GroupReply::Recovered {
+            public_key: "invalid".into(),
+        }));
+        assert!(matches!(groups.view, View::Failed(GroupError::Invalid)));
+        assert_eq!(groups.primary, Some([2; 32]));
+    }
+
+    #[test]
+    fn closing_recovery_drops_the_single_use_code() {
+        let mut groups = Groups::default();
+        groups.view.start(oneshot::channel().1);
+        groups.complete(Ok(GroupReply::RecoveryIssued {
+            token: "temporary".into(),
+        }));
+        assert!(matches!(
+            groups.view,
+            View::Loaded(GroupReply::RecoveryIssued { .. })
+        ));
+        groups.hide();
+        assert!(matches!(groups.view, View::Initial));
+    }
 
     #[test]
     fn switching_account_retires_requests_and_navigation_preserves_only_the_selection() {

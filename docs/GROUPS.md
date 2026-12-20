@@ -8,7 +8,7 @@ chat, use the existing guest room flow. A guest link grants no group access.
 
 1. Create an identity and open **Groups → Server setup** in the browser,
    or [copy the desktop public key](NATIVE-GROUPS.md). Keep this profile.
-   Losing the key can strand a group. Transfer ownership before replacing it.
+   Set up recovery after joining. Without it, losing a key can strand a group.
 2. Set `GROUPS_CREATOR_KEY` in the host's private environment file to the
    standard Base64 encoding of that 32-byte Ed25519 **public** key.
    Leave it empty to disable the endpoint. This setting controls creation
@@ -49,6 +49,33 @@ ownership transfers or independent memberships. Audit those separately.
 A group ban covers both the acting account and the signing key in that
 group. Losing the final membership clears all device grants. Keep the
 primary secure. A linked device cannot recover its signing key.
+
+## Recover a group identity
+
+On the primary, open **Account recovery → Create recovery code**. Save
+the original group account public key and the one-time code offline.
+Keep the code out of chats and screenshots. Clear clipboard history and
+hide the code. Anyone holding it can take over the account. Issuing a
+new code invalidates the previous one. The store keeps only a digest.
+
+On the replacement device, open its own Groups view, enter the code
+under **Account recovery** and confirm **Recover groups**. The server
+atomically consumes the code, retires the old controller, removes all
+linked devices and cancels unclaimed invitations from this account.
+Memberships, roles, bans and the group account identifier stay intact.
+Verify the group list, generate another code and reauthorize devices.
+If the reply is lost, use the original public key under **Linked devices**
+on the replacement device and select the previously recovered account
+option. See [desktop recovery](NATIVE-GROUPS.md#recover-a-group-account).
+
+Recovery is scoped to this server's group account. It cannot restore a
+signing key, guest identity, presence or local contacts. Audit any other
+accounts the lost key could access. For a lost server creator key, immediately
+rotate `GROUPS_CREATOR_KEY` and restart the app. Removing the last membership
+and ban deletes the account pin and its replacement record. A lost key still
+configured for creation could then create new groups. Leaving the last
+group invalidates the recovery code. Without a valid code or the primary
+key, access to the account cannot be recovered through this flow.
 
 ## Permissions
 
@@ -97,6 +124,8 @@ copy only the main database while the service is writing. Never remove
 the volume during routine deployment. To roll back, stop the app, retain
 the current volume for recovery and restore a compatible snapshot into a
 fresh volume with the previous app version. Test privately before reopening
-access. A restore may undo bans and re-enable spent invitations. Reconcile
-membership and revoke outstanding invitations before allowing traffic.
+access. A restore may undo bans, device revocations and primary rotations.
+It can re-enable spent recovery codes and invitations. Reconcile account
+authority and membership, rotate codes and invalidate outstanding invites
+before allowing traffic.
 A tested operator restore drill remains a release gate.

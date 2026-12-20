@@ -44,4 +44,22 @@ voice calls are still pending. Guest screen sharing uses the existing room flow.
    and verify the full public key before revocation. A revoked device loses
    access on the next request. An old view may remain until refreshed.
 
-Device links do not recover a lost primary key. Keep the primary secure.
+## Recover a group account
+
+1. While the primary is available and belongs to a group, open **Account
+   recovery → Issue recovery code**. Confirm replacement of any older code.
+2. Save **both** the original account public key and the recovery code in
+   secure offline storage. Anyone with the code can take control of your
+   groups. Clear clipboard history and choose **Clear code and return**.
+   Clarity cannot show that code again.
+3. On a replacement device, select your own local groups and enter the
+   saved code under **Account recovery**. Confirm **Recover group account**.
+   Recovery retires the old controller, removes linked devices and cancels
+   outstanding invitations issued by that account. It preserves group roles.
+   It does not restore your local signing key, friends or presence identity.
+4. After restart or if the recovery reply is lost, enter the saved **original**
+   public key in **Linked devices → Use this primary’s memberships** on the
+   replacement device. Check your groups before retrying a timed-out action.
+   The controller can now authorize devices and issue a fresh recovery code.
+   Save the new code offline. Ordinary linked devices cannot perform these
+   administrative actions.
