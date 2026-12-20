@@ -144,8 +144,7 @@ capture reliability or behavior during suspend.
   transport was confirmed as UDP. These clients shared one Windows host.
 - [x] Corrected CRLF in the staging coturn startup files. The candidate
   returned 404 for direct requests to four frontend routes. A staging
-  Caddy rewrite serves the index for those paths until the server fix
-  ships.
+  Caddy rewrite temporarily served the index until the server fix shipped.
 - [x] Verified public DNS and HTTPS through Caddy. After allowing TCP 5349
   in the host firewall, Chromium confirmed TLS relay delivery. The staging
   certificate sync checks every six hours. A forced refresh with the current
@@ -155,13 +154,36 @@ capture reliability or behavior during suspend.
   and last samples. Of 600 viewer samples, 543 were 480p and 57 were 720p.
   All four Prometheus rules fired and cleared with simulated metrics.
 
+## Follow-up on merged commit `c88303a`
+
+- [x] The [candidate workflow](https://github.com/itsjamie/clarity/actions/runs/50657456819)
+  passed after the main push checks. Verified the unsigned archive and
+  loaded image, deployed it and removed the temporary Caddy rewrite.
+  Direct HTTPS requests to /welcome, /onboarding, /friends and /settings
+  returned the same shell as /, with no rewrite in the running proxy.
+- [x] A disposable Windows viewer build restricted the server-provided
+  TURN URLs to UDP before handing them to the unmodified media library.
+  With Chromium also restricted to UDP and both peers forced to relay,
+  the native viewer decoded motion and audio before and after an ICE
+  restart during a 45-second run. This used the normal credential lifetime.
+- [x] Closed the signaling WebSocket three times per browser participant,
+  alternating between presenter and viewer. Reauthentication took
+  1,005–1,200 ms. Decoded frame counts advanced after all six interruptions
+  with relay candidates selected at both ends.
+- [x] Blocked both participants' signaling reconnects while leaving UDP
+  media available. The viewer decoded 120 additional frames in eight
+  seconds. The presenter ended both synthetic capture tracks at 60.017 s.
+  Both peer connections closed and the viewer removed its video element.
+  Each side attempted nine reconnects. This exercised signaling loss on
+  one Windows machine, without a physical network handoff.
+- [ ] Track the Linux media unit-test allocator abort seen before the
+  test environment write was removed. Ten parallel Linux suite runs on
+  the reviewed head passed, but the original cause remains unconfirmed.
+
 ## External release gates
 
-- [ ] Remove the staging Caddy rewrite on the next candidate and verify
-  direct loads of /welcome, /onboarding, /friends and /settings.
-
 - [ ] Repeat CI and candidate verification for a changed commit. Exercise
-  native UDP, repeated network interruption, sustained high-bitrate
+  physical network handoffs, sustained high-bitrate
   ten-viewer load across independent networks and relay headroom.
   Verify certificate renewal including propagation from Caddy to coturn.
 - [ ] Complete the interactive [hardware matrix](TESTING.md) on Windows
