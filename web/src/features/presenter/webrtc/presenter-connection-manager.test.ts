@@ -20,6 +20,22 @@ describe('presenter connection manager reconfiguration', () => {
     vi.unstubAllGlobals();
   });
 
+  it('rotates TURN credentials independently without restarting healthy peers', async () => {
+    const manager = createManager();
+    await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
+    await manager.addApprovedViewer('one');
+    const first = activeConnection();
+    await manager.addApprovedViewer('two');
+    const second = FakePeerConnection.instances[1]!;
+    first.setConfiguration.mockImplementationOnce(() => { throw new Error('closing'); });
+    const iceServers = [{ urls: ['turn:relay.test'], username: 'new', credential: 'fresh' }];
+    await manager.configure({ ...iceConfiguration, iceServers }, 'text', 'adaptive', 'auto');
+    expect(second.setConfiguration).toHaveBeenCalledWith({ iceServers, iceTransportPolicy: 'relay' });
+    expect(second.restartIce).not.toHaveBeenCalled();
+    expect(FakePeerConnection.instances).toHaveLength(2);
+    manager.stopAll();
+  });
+
   it('reapplies a motion profile when an active text source is replaced', async () => {
     const manager = createManager();
     await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
@@ -601,6 +617,8 @@ class FakePeerConnection {
   }
 
   readonly restartIce = vi.fn();
+  readonly getConfiguration = () => ({ iceTransportPolicy: 'relay' });
+  readonly setConfiguration = vi.fn();
   readonly setRemoteDescription = vi.fn((description: RTCSessionDescriptionInit) => {
     this.remoteDescription = description as RTCSessionDescription;
     this.signalingState = 'stable';

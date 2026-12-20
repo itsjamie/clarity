@@ -11,6 +11,7 @@ import {
 } from '@/lib/chat/chat-channel';
 import type { DiagnosticsCollector } from '@/lib/diagnostics/diagnostics-collector';
 import { forceRelayEnabled } from '@/lib/settings/app-settings';
+import { MAX_PENDING_CANDIDATES, toRtcIceServers, updateIceServers } from '@/lib/webrtc/ice-servers';
 import {
   CodecCapabilityService,
   type CodecMode,
@@ -120,6 +121,13 @@ export class PresenterConnectionManager {
     codec: CodecMode,
   ): Promise<void> {
     const strategyChanged = this.#qualityStrategy !== strategy;
+    if (iceConfiguration !== this.#iceConfiguration) {
+      for (const { connection } of this.#entries.values()) {
+        if (!updateIceServers(connection, iceConfiguration)) {
+          this.#options.diagnostics.record('ice.refresh-failed', {});
+        }
+      }
+    }
     this.#iceConfiguration = iceConfiguration;
     this.#mode = mode;
     this.#qualityStrategy = strategy;
@@ -218,7 +226,7 @@ export class PresenterConnectionManager {
     const entry = this.#entries.get(peerId);
     if (!entry) return;
     if (!entry.connection.remoteDescription) {
-      entry.queuedCandidates.push(candidate);
+      if (entry.queuedCandidates.length < MAX_PENDING_CANDIDATES) entry.queuedCandidates.push(candidate);
     } else {
       await entry.connection.addIceCandidate(candidate);
     }
@@ -652,6 +660,7 @@ export class PresenterConnectionManager {
   async #offerIceRestart(entry: PeerEntry): Promise<void> {
     entry.iceRestartCount += 1;
     try {
+      if (this.#iceConfiguration) updateIceServers(entry.connection, this.#iceConfiguration);
       entry.connection.restartIce();
       await this.#negotiate(entry, true);
     } catch {
@@ -750,12 +759,4 @@ export class PresenterConnectionManager {
       metrics: entry.metrics,
     };
   }
-}
-
-function toRtcIceServers(configuration: IceConfiguration): RTCIceServer[] {
-  return configuration.iceServers.map((server) => ({
-    urls: server.urls,
-    ...(server.username ? { username: server.username } : {}),
-    ...(server.credential ? { credential: server.credential } : {}),
-  }));
 }

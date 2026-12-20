@@ -8,6 +8,7 @@ import {
   trySendChatPayload,
 } from '@/lib/chat/chat-channel';
 import { forceRelayEnabled } from '@/lib/settings/app-settings';
+import { MAX_PENDING_CANDIDATES, toRtcIceServers, updateIceServers } from '@/lib/webrtc/ice-servers';
 import {
   WebRtcStatsCollector,
   type WebRtcMetrics,
@@ -41,6 +42,9 @@ export class ViewerPeerConnection {
   }
 
   public configure(configuration: IceConfiguration): void {
+    if (this.#connection && configuration !== this.#iceConfiguration) {
+      updateIceServers(this.#connection, configuration);
+    }
     this.#iceConfiguration = configuration;
   }
 
@@ -72,6 +76,9 @@ export class ViewerPeerConnection {
       iceRestart || (sessionId !== null && sessionId === this.#remoteSessionId);
     if (this.#connection && !sameConnection) this.#closeConnection();
     if (sessionId !== null) this.#remoteSessionId = sessionId;
+    if (iceRestart && this.#connection && this.#iceConfiguration) {
+      updateIceServers(this.#connection, this.#iceConfiguration);
+    }
     const connection = this.#connection ?? this.#createConnection(presenterPeerId);
     await connection.setRemoteDescription({ type: 'offer', sdp });
     for (const candidate of this.#queuedCandidates.splice(0)) {
@@ -90,7 +97,7 @@ export class ViewerPeerConnection {
 
   public async addRemoteCandidate(candidate: RTCIceCandidateInit): Promise<void> {
     if (!this.#connection?.remoteDescription) {
-      this.#queuedCandidates.push(candidate);
+      if (this.#queuedCandidates.length < MAX_PENDING_CANDIDATES) this.#queuedCandidates.push(candidate);
     } else {
       await this.#connection.addIceCandidate(candidate);
     }
@@ -147,11 +154,7 @@ export class ViewerPeerConnection {
   #createConnection(presenterPeerId: string): RTCPeerConnection {
     if (!this.#iceConfiguration) throw new Error('ICE configuration is unavailable.');
     const connection = new RTCPeerConnection({
-      iceServers: this.#iceConfiguration.iceServers.map((server) => ({
-        urls: server.urls,
-        ...(server.username ? { username: server.username } : {}),
-        ...(server.credential ? { credential: server.credential } : {}),
-      })),
+      iceServers: toRtcIceServers(this.#iceConfiguration),
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
       iceTransportPolicy: forceRelayEnabled() ? 'relay' : 'all',

@@ -18,6 +18,28 @@ describe('viewer peer connection track adoption', () => {
     vi.unstubAllGlobals();
   });
 
+  it('retries a rejected credential refresh on the same peer before answering a restart', async () => {
+    const { viewer, connection } = await connectedViewer();
+    connection.setConfiguration.mockImplementationOnce(() => { throw new Error('rejected'); });
+    const iceServers = [{ urls: ['turn:relay.test'], username: 'new', credential: 'fresh' }];
+    viewer.configure({ ...iceConfiguration, iceServers });
+    await viewer.acceptOffer('presenter', 'offer', true);
+    expect(connection.setConfiguration).toHaveBeenCalledTimes(2);
+    expect(connection.setConfiguration).toHaveBeenLastCalledWith({ iceServers, bundlePolicy: 'max-bundle' });
+    expect(FakePeerConnection.instances).toHaveLength(1);
+    viewer.close();
+  });
+
+  it('bounds candidates waiting for an offer', async () => {
+    const { viewer } = viewerWithSignals();
+    const added = vi.spyOn(FakePeerConnection.prototype, 'addIceCandidate');
+    for (let i = 0; i < 150; i++) await viewer.addRemoteCandidate({ candidate: String(i) });
+    await viewer.acceptOffer('presenter', 'offer');
+    expect(added).toHaveBeenCalledTimes(128);
+    added.mockRestore();
+    viewer.close();
+  });
+
   it('merges tracks delivered in separate remote streams into one stream', async () => {
     const { viewer, onStream, connection } = await connectedViewer();
     const audio = fakeTrack('audio-1', 'audio');
@@ -250,6 +272,8 @@ class FakeMediaStream {
 }
 
 class FakePeerConnection {
+  readonly getConfiguration = () => ({ bundlePolicy: 'max-bundle' });
+  readonly setConfiguration = vi.fn();
   static readonly instances: FakePeerConnection[] = [];
 
   connectionState: RTCPeerConnectionState = 'new';
