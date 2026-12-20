@@ -134,6 +134,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check coturn startup validation and private config
         run: bash deploy/coturn/test-start.sh
+      - name: Check TURN allocation, authentication and exhaustion reporting
+        run: bash deploy/coturn/test-allocation.sh
       - name: Build production image
         run: docker build --file deploy/Dockerfile --tag clarity-share:ci .
       - name: Validate deployment and private monitoring configuration

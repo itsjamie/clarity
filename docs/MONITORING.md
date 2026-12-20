@@ -46,6 +46,39 @@ host outage. Use an independent HTTPS probe of /readyz for that case.
   Coturn has separate allocation and bandwidth limits. Inspect its local
   logs and provider network metrics. Never forward raw payloads.
 
+## Local TURN allocation probe
+
+On the Linux Compose host with Python 3.10+ and coturn on host networking,
+run this from a trusted checkout as the operator with Docker access.
+Keep the pipe private. The app environment contains credentials. Never
+run the inspect command alone, log its output or enable shell tracing.
+
+```bash
+set -o pipefail
+docker inspect --format '{{json .Config.Env}}' clarity-share-app-1 |
+  python3 -I scripts/check-turn.py
+```
+
+The probe uses the app's TURN secret to request one short-lived UDP
+allocation on 127.0.0.1 and immediately requests its release. It sends no
+media. A successful probe prints `clarity_turn_allocation=ok` and exits
+zero. Sample every five minutes and alert on two consecutive failures or
+missing samples. Keep only the fixed result, never the raw response.
+
+| Result | Investigate |
+| --- | --- |
+| quota_reached (486) | Total concurrent allocations and overlapping ICE generations. The probe cannot establish another user's remaining quota. |
+| capacity_exhausted (508) | Relay port range, sockets, file descriptors and memory |
+| auth_failed | Shared secret agreement and host clock |
+| unreachable | Socket error or timeout during the initial challenge or authenticated allocation. Check listener, port and container health. |
+| release_failed | Missing or unsuccessful zero-lifetime refresh after allocation |
+| Other nonzero result | Probe configuration, challenge, allocation or release exchange |
+
+Loopback success cannot establish external reachability, TLS validity,
+remaining bandwidth or delivery of real media. Check those separately.
+Run `bash deploy/coturn/test-allocation.sh` to exercise disposable
+loopback fixtures for bad credentials, quota, port exhaustion and recovery.
+
 ## Optional browser reports
 
 Set VITE_PLAYBACK_METRICS=true **at build time and server startup** to enable
