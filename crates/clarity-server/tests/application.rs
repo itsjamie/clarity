@@ -45,7 +45,8 @@ async fn spawn_server_with(configure: impl FnOnce(&mut AppConfig)) -> TestServer
     let address = listener.local_addr().expect("local address");
     let mut config = test_config(address);
     configure(&mut config);
-    let state = AppState::new(config);
+    let mut state = AppState::new(config);
+    state.playback_reports = true;
     let app = build_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -464,6 +465,27 @@ async fn health_readiness_room_creation_and_origin_policy() {
             .expect("content type")
             .starts_with("application/json")
     );
+}
+
+#[tokio::test]
+async fn default_auth_budget_admits_a_full_room_behind_one_nat() {
+    let server = spawn_server_with(|config| {
+        config.auth_rate_limit = clarity_server::config::DEFAULT_AUTH_RATE_LIMIT;
+        config.websocket_connection_rate_limit = 60;
+    })
+    .await;
+    let room = create_public_room(&server, 10).await;
+    let (_host, _, _) = authenticate_presenter(&server, &room).await;
+    let mut viewers = Vec::new();
+    for i in 0..10 {
+        viewers.push(
+            authenticate_viewer(&server, &room, &format!("guest-{i}"))
+                .await
+                .0,
+        );
+    }
+    assert_eq!(server.state.sockets.active(), 11);
+    server.state.registry.shutdown().await;
 }
 
 #[tokio::test]

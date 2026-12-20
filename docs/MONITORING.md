@@ -48,7 +48,7 @@ host outage. Use an independent HTTPS probe of /readyz for that case.
 
 ## Optional browser reports
 
-Set VITE_PLAYBACK_METRICS=true **at build time** and rebuild the app to enable
+Set VITE_PLAYBACK_METRICS=true **at build time and server startup** to enable
 anonymous first-party browser reports. The default is off. Inform users
 before enabling. Reports are individual fixed strings sent to /api/v1/playback
 without cookies or referrers. There are no peer, room or device identifiers.

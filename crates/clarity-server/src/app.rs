@@ -42,6 +42,7 @@ pub struct AppState {
     pub lifecycle: crate::lifecycle::Lifecycle,
     pub sockets: crate::limits::SocketLimits,
     pub metrics: crate::metrics::Metrics,
+    pub playback_reports: bool,
 }
 
 impl std::fmt::Debug for AppState {
@@ -62,10 +63,9 @@ impl AppState {
     }
 
     pub fn try_new(config: AppConfig) -> anyhow::Result<Self> {
-        Ok(Self::starting(
-            config,
-            crate::limits::LimitConfig::from_env()?,
-        ))
+        let mut state = Self::starting(config, crate::limits::LimitConfig::from_env()?);
+        state.playback_reports = std::env::var("VITE_PLAYBACK_METRICS").as_deref() == Ok("true");
+        Ok(state)
     }
 
     fn starting(config: AppConfig, limits: crate::limits::LimitConfig) -> Self {
@@ -115,6 +115,7 @@ impl AppState {
             lifecycle: crate::lifecycle::Lifecycle::new(),
             sockets: crate::limits::SocketLimits::new(&limits),
             metrics,
+            playback_reports: false,
         }
     }
 }
@@ -132,8 +133,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/readyz", get(ready))
         .route("/api/v1/rooms", post(create_room))
         .route("/api/v1/ws", get(ws::upgrade))
-        .route("/api/v1/presence", get(crate::presence_ws::upgrade))
-        .route("/api/v1/playback", post(crate::metrics::playback).layer(axum::extract::DefaultBodyLimit::max(32)))
+        .route("/api/v1/presence", get(crate::presence_ws::upgrade));
+    if state.playback_reports {
+        router = router.route(
+            "/api/v1/playback",
+            post(crate::metrics::playback).layer(axum::extract::DefaultBodyLimit::max(32)),
+        );
+    }
+    let mut router = router
         .route_layer(axum::middleware::map_response(move |response: Response| {
             metrics.response(response.status().as_u16());
             std::future::ready(response)

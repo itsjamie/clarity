@@ -6,6 +6,9 @@ use secrecy::{ExposeSecret, SecretString};
 use time::Duration;
 use url::Url;
 
+/// Allow a presenter plus ten viewers on one NAT and a full reconnect wave.
+pub const DEFAULT_AUTH_RATE_LIMIT: u32 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Environment {
     Development,
@@ -117,6 +120,9 @@ impl AppConfig {
         let turn_host = env_string("TURN_HOST", "localhost");
         let turn_port = env_parse("TURN_PORT", 3_478_u16)?;
         let turns_port = env_parse("TURNS_PORT", 5_349_u16)?;
+        if turn_port == 0 || turns_port == 0 || turn_host.trim().is_empty() {
+            bail!("TURN_HOST and nonzero TURN_PORT and TURNS_PORT are required");
+        }
         let mut turn_urls = vec![
             format!("stun:{turn_host}:{turn_port}"),
             format!("turn:{turn_host}:{turn_port}?transport=udp"),
@@ -179,7 +185,7 @@ impl AppConfig {
             ice_candidate_max_bytes: env_parse("ICE_CANDIDATE_MAX_BYTES", 4_096_usize)?,
             room_creation_rate_limit: env_parse("ROOM_CREATION_RATE_LIMIT", 10_u32)?,
             websocket_connection_rate_limit: env_parse("JOIN_RATE_LIMIT", 60_u32)?,
-            auth_rate_limit: env_parse("AUTH_RATE_LIMIT", 10_u32)?,
+            auth_rate_limit: env_parse("AUTH_RATE_LIMIT", DEFAULT_AUTH_RATE_LIMIT)?,
             signal_rate_limit: env_parse("SIGNAL_RATE_LIMIT", 240_u32)?,
             turn: TurnConfig {
                 urls: turn_urls,
@@ -217,6 +223,21 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if [
+            self.room_creation_rate_limit,
+            self.websocket_connection_rate_limit,
+            self.auth_rate_limit,
+            self.signal_rate_limit,
+        ]
+        .contains(&0)
+        {
+            bail!("Room, join, authentication and signal rate limits must be positive");
+        }
+        if !self.room_actor.presenter_resume_grace.is_positive()
+            || !self.room_actor.viewer_resume_grace.is_positive()
+        {
+            bail!("Presenter and viewer resume grace must be positive");
+        }
         if self.environment == Environment::Production {
             let mut secrets = HashSet::new();
             for secret in [
@@ -271,11 +292,16 @@ impl AppConfig {
                 bail!("{name} must contain at least 32 characters");
             }
         }
-        if self.websocket_auth_timeout.is_zero()
-            || self.websocket_heartbeat_interval.is_zero()
-            || self.websocket_heartbeat_timeout.is_zero()
-        {
-            bail!("WebSocket timeout and heartbeat settings must be positive");
+        for interval in [
+            self.websocket_auth_timeout,
+            self.websocket_heartbeat_interval,
+            self.websocket_heartbeat_timeout,
+        ] {
+            if interval.is_zero() || interval.as_secs() > 86400 {
+                bail!(
+                    "WebSocket timeout and heartbeat settings must be between 1 and 86400 seconds"
+                );
+            }
         }
         Ok(())
     }
@@ -320,6 +346,9 @@ fn secret_env(
 }
 
 fn seconds(value: u64, name: &str) -> Result<Duration> {
+    if value > 31_536_000 {
+        bail!("{name} exceeds the one-year duration limit");
+    }
     let value = i64::try_from(value).with_context(|| format!("{name} is too large"))?;
     Ok(Duration::seconds(value))
 }
