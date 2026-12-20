@@ -43,7 +43,7 @@ to reproduce them.
 | Check | Result |
 | --- | --- |
 | Rust workspace | Format and strict Clippy passed. 408 passed, zero failed and 10 opt-in tests excluded from the default run. |
-| Web | Frozen install, protocol regeneration, TypeScript, ESLint, 293 unit tests and production guards passed. Vite warned about a minified chunk over 500 kB. |
+| Web | Frozen install, protocol regeneration, TypeScript, ESLint, 295 unit tests and production guards passed. Vite warned about a minified chunk over 500 kB. |
 | Dependency checks | RustSec went from 18 vulnerabilities to zero. Four unmaintained-package warnings remain for ttf-parser, zbus_names, zvariant and zvariant_derive. pnpm went from 32 high or critical findings to zero known vulnerabilities. |
 | Native | Windows capture, source closure with Edge, muted WASAPI process mixing and all five extended synthetic audio tests passed. The 300-second audio run ended with a cumulative difference of −13 ms. |
 | Browser | Ten Chromium tests passed, including admission, synthetic source changes, removal, chat and both native interoperability directions. Firefox admission passed. WebKit on this host exercised the unsupported WebRTC path only. |

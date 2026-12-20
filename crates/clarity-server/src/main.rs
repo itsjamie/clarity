@@ -13,8 +13,8 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--probe") {
         let path = std::env::args().nth(2).context("missing probe path")?;
-        let bind = std::env::var("APP_BIND_ADDRESS").unwrap_or_else(|_| "0.0.0.0:8080".into());
-        return tokio::time::timeout(Duration::from_secs(2), probe::check(bind.parse()?, &path))
+        let bind = AppConfig::bind_address_from_env()?;
+        return tokio::time::timeout(Duration::from_secs(2), probe::check(bind, &path))
             .await
             .context("HTTP probe timed out")?;
     }

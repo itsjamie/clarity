@@ -62,15 +62,19 @@ impl std::fmt::Debug for AppConfig {
 }
 
 impl AppConfig {
+    pub fn bind_address_from_env() -> Result<SocketAddr> {
+        env_string("APP_BIND_ADDRESS", "127.0.0.1:3000")
+            .parse()
+            .context("APP_BIND_ADDRESS must be a socket address such as 127.0.0.1:3000")
+    }
+
     pub fn from_env() -> Result<Self> {
         let environment = match env_string("APP_ENV", "development").as_str() {
             "development" => Environment::Development,
             "production" => Environment::Production,
             value => bail!("APP_ENV must be `development` or `production`, got `{value}`"),
         };
-        let bind_address = env_string("APP_BIND_ADDRESS", "127.0.0.1:3000")
-            .parse()
-            .context("APP_BIND_ADDRESS must be a socket address such as 127.0.0.1:3000")?;
+        let bind_address = Self::bind_address_from_env()?;
         let public_base_url = Url::parse(&env_string("PUBLIC_BASE_URL", "http://localhost:3000"))
             .context("PUBLIC_BASE_URL must be an absolute URL")?;
         if environment == Environment::Production && public_base_url.scheme() != "https" {

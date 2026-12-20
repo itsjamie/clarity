@@ -120,8 +120,16 @@ jobs:
         with:
           image-ref: ${{ steps.build.outputs.image }}
           scanners: vuln
+          format: json
+          output: trivy-report.json
+          list-all-pkgs: 'true'
           severity: HIGH,CRITICAL
           exit-code: '1'
+      - name: Require an inventory of the embedded Rust dependencies
+        if: success() || failure()
+        run: |
+          jq -r '.Results[]?.Vulnerabilities[]? | [.PkgName, .VulnerabilityID, .Severity, .FixedVersion] | @tsv' trivy-report.json
+          jq -e 'any(.Results[]?.Packages[]?; .Name == "axum")' trivy-report.json
       - name: Preserve the scanned image
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         run: bash scripts/release.sh save

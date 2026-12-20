@@ -21,6 +21,7 @@ RUN pnpm lint && pnpm typecheck && pnpm test && pnpm build
 
 FROM rust:1.96-alpine AS rust-builder
 RUN apk add --no-cache build-base
+RUN cargo install cargo-auditable --locked --version 0.7.8
 WORKDIR /workspace
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -28,9 +29,11 @@ COPY --from=web-builder /workspace/web/dist ./web/dist
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target,target=/workspace/target \
     target="$(rustc -vV | sed -n 's/^host: //p')" && \
-    RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release --target "$target" -p clarity-server && \
+    RUSTFLAGS="-C target-feature=+crt-static" cargo auditable build --locked --release --target "$target" -p clarity-server && \
     cp "/workspace/target/$target/release/clarity-server" /tmp/clarity-server && \
-    ! readelf -l /tmp/clarity-server | grep -q INTERP
+    readelf -l -S /tmp/clarity-server > /tmp/elf-info && \
+    grep -Fq '.dep-v0' /tmp/elf-info && \
+    ! grep -q INTERP /tmp/elf-info
 
 FROM scratch AS runtime
 COPY --from=rust-builder /tmp/clarity-server /usr/local/bin/clarity-server

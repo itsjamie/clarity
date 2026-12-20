@@ -63,7 +63,7 @@ to zero, and the 500 unclaimed rooms were reclaimed. A repeat after the
 separate unclaimed limit and presence fixes took 889, 896 and 864 ms. At 20 rooms the observed
 times were 222, 176 and 177 ms. These measurements include local HTTP and
 WebSocket setup and exclude encoding, TURN and external network latency.
-Do not use them as an internet throughput or production VPS guarantee.
+The static Linux image uses musl. Measure its allocator and CPU use under load on the intended host before using these Windows timings for sizing.
 
 ## Relay sizing
 
