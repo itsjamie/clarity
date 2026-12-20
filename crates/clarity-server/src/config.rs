@@ -136,6 +136,11 @@ impl AppConfig {
             default_room_ttl: seconds(default_room_ttl_seconds, "DEFAULT_ROOM_TTL_SECONDS")?,
             maximum_room_ttl: seconds(maximum_room_ttl_seconds, "MAX_ROOM_TTL_SECONDS")?,
             room_actor: RoomActorConfig {
+                maximum_rooms: env_parse("MAX_ROOMS", RoomActorConfig::default().maximum_rooms)?,
+                unclaimed_room_ttl: seconds(
+                    env_parse("UNCLAIMED_ROOM_TTL_SECONDS", 120_u64)?,
+                    "UNCLAIMED_ROOM_TTL_SECONDS",
+                )?,
                 maximum_viewers_hard_limit,
                 maximum_pending_viewers: env_parse("MAX_PENDING_VIEWERS", 16_usize)?,
                 pending_viewer_ttl: seconds(
@@ -209,6 +214,9 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.room_actor.maximum_rooms == 0 || !self.room_actor.unclaimed_room_ttl.is_positive() {
+            bail!("MAX_ROOMS and UNCLAIMED_ROOM_TTL_SECONDS must be positive");
+        }
         if self.allowed_origins.is_empty() {
             bail!("ALLOWED_ORIGINS must include at least one exact origin");
         }

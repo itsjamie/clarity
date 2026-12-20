@@ -1,5 +1,14 @@
 # Single-VPS deployment
 
+## Room admission
+
+`MAX_ROOMS` defaults to 500 per server, including rooms waiting for a presenter.
+At capacity, room creation returns HTTP 503. Existing rooms remain available.
+`UNCLAIMED_ROOM_TTL_SECONDS` defaults to 120. The first presenter must
+authenticate within that window even if viewers have already joined.
+Both settings must be positive. Size the cap using load tests on your host.
+The default does not predict how many relayed streams your network can carry.
+
 ## Host requirements
 
 Use a public Linux VPS with Docker Engine, Compose v2, a stable public IPv4 address, enough CPU for encrypted packet forwarding, and enough network quota for the intended relay bitrate. The host must expose UDP; platforms limited to HTTP/TCP cannot run a complete TURN deployment.

@@ -34,11 +34,17 @@ impl Drop for TestServer {
 }
 
 async fn spawn_server() -> TestServer {
+    spawn_server_with(|_| {}).await
+}
+
+async fn spawn_server_with(configure: impl FnOnce(&mut AppConfig)) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test server");
     let address = listener.local_addr().expect("local address");
-    let state = AppState::new(test_config(address));
+    let mut config = test_config(address);
+    configure(&mut config);
+    let state = AppState::new(config);
     let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -455,6 +461,27 @@ async fn health_readiness_room_creation_and_origin_policy() {
             .to_str()
             .expect("content type")
             .starts_with("application/json")
+    );
+}
+
+#[tokio::test]
+async fn server_capacity_returns_a_retryable_error_instead_of_room_full() {
+    let server = spawn_server_with(|config| config.room_actor.maximum_rooms = 1).await;
+    create_public_room(&server, 1).await;
+    let response = Client::new()
+        .post(format!("{}/api/v1/rooms", server.base_url))
+        .header("origin", &server.base_url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("second creation");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        response
+            .text()
+            .await
+            .expect("error")
+            .contains("Try again later")
     );
 }
 

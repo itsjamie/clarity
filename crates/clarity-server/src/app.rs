@@ -374,6 +374,7 @@ impl AppError {
 
     pub fn from_domain(error: clarity_core::DomainError) -> Self {
         let status = match error {
+            clarity_core::DomainError::RoomCapacityReached => StatusCode::SERVICE_UNAVAILABLE,
             clarity_core::DomainError::InvalidCapacity => StatusCode::BAD_REQUEST,
             clarity_core::DomainError::RoomNotFound => StatusCode::NOT_FOUND,
             clarity_core::DomainError::RoomFull
