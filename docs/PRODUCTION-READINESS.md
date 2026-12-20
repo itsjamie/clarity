@@ -80,6 +80,28 @@ The following push workflows passed on `0228239` on 2026-12-20.
   IMAGE_ID. The configuration and layer hashes matched their blob names.
   This unsigned candidate still requires publisher verification and signing.
 
+## Windows codec verification
+
+- [x] Tested the native media code from `0228239` on Windows x64 build
+  26300, GeForce RTX 5090, driver 617.14 and GStreamer 1.28.9. A local
+  headless harness based on [codec fallback](../crates/clarity-media/tests/codec_fallback.rs)
+  used a synthetic 1280 × 720 source at 30 fps, a 4,000 kb/s encoder
+  target, direct WebRTC and no audio. Each process started with the default
+  codec ranking. Successively denying higher-ranked viewer decoders with
+  `CLARITY_DECODE_DENY` produced AV1, H265, H264, VP9 and VP8 in order.
+  The first three used hardware encoders. Each run required the expected
+  codec in playback stats, 50 fresh 720p frame samples at 100 ms intervals
+  and completion of media teardown. All five passed on repeat.
+- [x] With an isolated GStreamer registry and plugin directory excluding
+  nvcodec, mediafoundation, qsv and amfcodec, the inventory reported all
+  three hardware codecs unavailable. VP9 passed with default settings and
+  VP8 passed when the viewer denied VP9. Both met the same decode and
+  teardown criteria. The installed plugins were unchanged.
+
+These checks establish negotiation and decoding on one driver. The source
+rate and bitrate target are inputs. Sustained output rate, visual quality,
+physical capture and mid-session device loss require separate measurements.
+
 ## Endurance
 
 - [x] Two independent [native endurance tests](NATIVE.md#synthetic-endurance-check)
