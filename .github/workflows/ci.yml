@@ -33,8 +33,10 @@ jobs:
 
       - name: Install native Linux dependencies
         run: |
+          sudo systemctl mask coturn.service
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
+            coturn \
             gstreamer1.0-nice \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-base \
@@ -102,6 +104,9 @@ jobs:
 
       - name: Rust tests
         run: cargo test --workspace --all-features --locked
+
+      - name: Verify native TURN rotation over TCP
+        run: bash deploy/coturn/test-relay.sh native
 
       - name: Rust release build
         run: cargo build --release --locked -p clarity-server

@@ -1,0 +1,48 @@
+name: Browser admission and TURN
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build embedded frontend and signaling server
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+          cargo build --locked -p clarity-server
+      - name: Install browsers and coturn without starting a public service
+        run: |
+          pnpm --dir web exec playwright install --with-deps chromium firefox webkit
+          sudo systemctl mask coturn.service
+          sudo apt-get install -y --no-install-recommends coturn libnss3-tools
+      - name: Verify relay and credential rotation over UDP
+        run: bash deploy/coturn/test-relay.sh udp
+      - name: Verify relay and credential rotation over TCP
+        run: bash deploy/coturn/test-relay.sh tcp
+      - name: Verify relay and credential rotation over trusted TURNS
+        run: bash deploy/coturn/test-relay.sh tls
+      - name: Check signaling loss and ten-viewer relay isolation
+        run: bash deploy/coturn/test-relay.sh mesh
+      - name: Verify Firefox and WebKit admission
+        run: pnpm --dir web playwright:admission
