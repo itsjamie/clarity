@@ -975,7 +975,8 @@ fn frame_from_sample(sample: &gst::Sample) -> Option<VideoFrame> {
 /// `CLARITY_MEDIA_HEADLESS` decodes and consumes media without a window or
 /// audio device, for tests and displayless environments.
 fn headless() -> bool {
-    std::env::var_os("CLARITY_MEDIA_HEADLESS").is_some()
+    // Parallel unit tests must not mutate the environment while GStreamer reads it.
+    cfg!(test) || std::env::var_os("CLARITY_MEDIA_HEADLESS").is_some()
 }
 
 fn video_sink_name() -> &'static str {

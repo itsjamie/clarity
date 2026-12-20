@@ -5390,15 +5390,6 @@ mod tests {
         }
     }
 
-    /// Renders media to null sinks so the test runs without a display.
-    // The crate denies unsafe code for its own logic; setting the test
-    // environment is the one exception, matching the integration suite.
-    #[allow(unsafe_code)]
-    fn headless() {
-        // SAFETY: the other tests in this binary never read the environment.
-        unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
-    }
-
     /// The bug this contains: a viewer's browser tab closing kills its SCTP
     /// association, the error reaches the bus from inside that viewer's
     /// `webrtcbin`, and the whole broadcast used to end for everyone. Media
@@ -5407,7 +5398,6 @@ mod tests {
     /// viewer's failure while the healthy viewer keeps receiving.
     #[tokio::test]
     async fn an_error_inside_one_viewers_connection_fails_that_viewer_alone() {
-        headless();
         let (broadcast, mut events) = match Broadcast::start(synthetic_config()) {
             Ok(started) => started,
             // A machine without the media runtime cannot run this test.
@@ -5545,7 +5535,6 @@ mod tests {
     /// the broadcast for everyone, exactly as before.
     #[tokio::test]
     async fn an_error_outside_any_viewer_ends_the_broadcast() {
-        headless();
         let (broadcast, mut events) = match Broadcast::start(synthetic_config()) {
             Ok(started) => started,
             Err(_) => return,
@@ -5667,7 +5656,6 @@ mod tests {
     /// send its own.
     #[tokio::test]
     async fn a_retired_connections_late_negotiation_leaves_the_rebuilt_offer_alone() {
-        headless();
         let Ok((broadcast, _events)) = Broadcast::start(synthetic_config()) else {
             return;
         };
@@ -5711,7 +5699,6 @@ mod tests {
     /// answer's attach requests.
     #[tokio::test]
     async fn a_failed_video_attach_leaves_nothing_behind_and_a_later_answer_attaches() {
-        headless();
         let Ok((broadcast, _events)) = Broadcast::start(synthetic_config()) else {
             return;
         };
@@ -5776,7 +5763,6 @@ mod tests {
     /// stranded in the pipeline.
     #[tokio::test]
     async fn a_failed_codec_swap_detaches_the_branch_and_a_later_answer_reattaches() {
-        headless();
         let Ok((broadcast, _events)) = Broadcast::start(synthetic_config()) else {
             return;
         };
@@ -5848,7 +5834,6 @@ mod tests {
     /// and stopping the share opens every valve for the placeholder.
     #[tokio::test]
     async fn valves_follow_the_share_through_pause_attach_and_idle() {
-        headless();
         let mut config = synthetic_config();
         config.audio = AudioCapture::SystemMix;
         let Ok((broadcast, _events)) = Broadcast::start(config) else {
@@ -5909,7 +5894,6 @@ mod tests {
     /// despite the audio-downgrade contract.
     #[tokio::test]
     async fn an_audio_capture_error_downgrades_audio_instead_of_ending_the_broadcast() {
-        headless();
         let mut config = synthetic_config();
         config.audio = AudioCapture::SystemMix;
         let Ok((broadcast, mut events)) = Broadcast::start(config) else {
