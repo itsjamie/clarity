@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
         while state.sockets.active() != 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        state.shutdown_presence().await;
         Ok::<_, anyhow::Error>(())
     };
     match tokio::time::timeout(drain + Duration::from_secs(5), finish).await {

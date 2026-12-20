@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use clarity_core::{RoomCommand, new_challenge, verify_identity_for_hosts};
+use clarity_core::{PresenceHandle, RoomCommand, new_challenge, verify_identity_for_hosts};
 use clarity_protocol::{
     ErrorCode, HostedRoom, IDENTITY_CONTEXT_PRESENCE, PROTOCOL_VERSION, PresenceClientMessage,
     PresenceServerMessage, RoomLifecycle,
@@ -66,15 +66,17 @@ pub async fn upgrade(
 
 async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::limits::Handshake) {
     let (mut sink, mut stream) = socket.split();
+    // Subscribe always emits a snapshot followed by pending requests.
     let (outbound_tx, mut outbound_rx) =
-        mpsc::channel::<PresenceServerMessage>(state.config.room_actor.outbound_capacity);
+        mpsc::channel::<PresenceServerMessage>(state.config.room_actor.outbound_capacity.max(2));
 
     // The writer owns the sink: it serializes outbound presence messages and
     // pings the client on an interval so a dead peer can be detected by the
     // absence of any returning frame (the reader's read deadline).
     let ping_interval = state.config.websocket_heartbeat_interval;
     let writer = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(ping_interval);
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -130,11 +132,8 @@ async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::l
     };
 
     let _permits = handshake.authenticated();
-    let session_id = match state
-        .presence
-        .connect(code.clone(), outbound_tx.clone())
-        .await
-    {
+    let (outbound, mut invalidated) = PresenceHandle::new(outbound_tx.clone());
+    let session_id = match state.presence.connect(code.clone(), outbound).await {
         Ok(session_id) => session_id,
         Err(_) => {
             finish(outbound_tx, writer).await;
@@ -160,6 +159,7 @@ async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::l
     loop {
         let next = tokio::select! {
             _ = state.lifecycle.stopping() => break,
+            _ = invalidated.changed() => break,
             result = tokio::time::timeout(read_deadline, stream.next()) => result,
         };
         let frame = match next {
@@ -313,12 +313,18 @@ async fn authenticate(
     identity_hosts: &[String],
     timeout: std::time::Duration,
 ) -> Result<String, Reject> {
-    let first = tokio::time::timeout(timeout, stream.next())
-        .await
-        .map_err(|_| Reject::Timeout)?;
-    let Some(Ok(Message::Text(text))) = first else {
-        return Err(Reject::Malformed);
-    };
+    // Control frames can precede Hello. They never extend the auth deadline.
+    let text = tokio::time::timeout(timeout, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Text(text))) => return Ok(text),
+                _ => return Err(Reject::Malformed),
+            }
+        }
+    })
+    .await
+    .map_err(|_| Reject::Timeout)??;
     let message =
         serde_json::from_str::<PresenceClientMessage>(&text).map_err(|_| Reject::Malformed)?;
     let PresenceClientMessage::Hello {

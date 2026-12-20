@@ -16,7 +16,7 @@ The first limit reached wins, including the room's own expiry.
 | MAX_PRESENCE_HISTORY | 4096 | Offline identities and closed room tombstones, each independently |
 | MAX_RATE_LIMIT_KEYS | 65536 | Distinct scope and source buckets across shards |
 | MAX_PENDING_VIEWERS | 16 | Per room, separate from admitted viewers |
-| WS_OUTBOUND_QUEUE_CAPACITY | 128 | Per signaling writer |
+| WS_OUTBOUND_QUEUE_CAPACITY | 128 | Per signaling or presence writer. Presence reserves at least two slots for the initial snapshot and request list. |
 | WS_MAX_MESSAGE_BYTES | 262144 | Individual signaling frame/message limit |
 
 Room and socket exhaustion return HTTP 503. Rate limits return 429. The

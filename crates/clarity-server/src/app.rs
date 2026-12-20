@@ -43,6 +43,7 @@ pub struct AppState {
     pub sockets: crate::limits::SocketLimits,
     pub metrics: crate::metrics::Metrics,
     pub playback_reports: bool,
+    stop_room_events: tokio::sync::watch::Sender<()>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -55,6 +56,14 @@ impl std::fmt::Debug for AppState {
 }
 
 impl AppState {
+    /// Called after room actors and socket readers have ended. Drain the
+    /// remaining room events before shutting down their presence consumer.
+    pub async fn shutdown_presence(&self) {
+        self.stop_room_events.send_replace(());
+        self.stop_room_events.closed().await;
+        self.presence.shutdown().await;
+    }
+
     #[must_use]
     pub fn new(config: AppConfig) -> Self {
         let state = Self::starting(config, Default::default());
@@ -83,8 +92,19 @@ impl AppState {
         let presence_sink = presence.clone();
         let metrics = crate::metrics::Metrics::default();
         let room_metrics = metrics.clone();
+        let (stop_room_events, mut stop) = tokio::sync::watch::channel(());
         tokio::spawn(async move {
-            while let Some(event) = room_events_rx.recv().await {
+            loop {
+                let event = tokio::select! {
+                    _ = stop.changed(), if !room_events_rx.is_closed() => {
+                        room_events_rx.close();
+                        continue;
+                    }
+                    event = room_events_rx.recv() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                };
                 let result = match event {
                     RoomEvent::Updated {
                         room_id,
@@ -116,6 +136,7 @@ impl AppState {
             sockets: crate::limits::SocketLimits::new(&limits),
             metrics,
             playback_reports: false,
+            stop_room_events,
         }
     }
 }

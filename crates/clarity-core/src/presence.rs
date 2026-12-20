@@ -23,7 +23,7 @@ use clarity_protocol::{
 };
 use rand::RngCore;
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
 use crate::Clock;
@@ -124,8 +124,31 @@ impl Edge {
     }
 }
 
-/// The outbound half of one presence connection.
-pub type PresenceHandle = mpsc::Sender<PresenceServerMessage>;
+/// One presence connection. A failed enqueue invalidates the incremental
+/// view. Wake only this reader to reconnect and request a fresh snapshot.
+pub struct PresenceHandle {
+    messages: mpsc::Sender<PresenceServerMessage>,
+    invalidated: watch::Sender<()>,
+}
+
+impl PresenceHandle {
+    pub fn new(messages: mpsc::Sender<PresenceServerMessage>) -> (Self, watch::Receiver<()>) {
+        let (invalidated, listener) = watch::channel(());
+        (
+            Self {
+                messages,
+                invalidated,
+            },
+            listener,
+        )
+    }
+
+    fn deliver(&self, message: PresenceServerMessage) {
+        if self.messages.try_send(message).is_err() {
+            self.invalidated.send_replace(());
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PresenceAuthError {
@@ -668,7 +691,7 @@ impl PresenceState {
 
     fn send_to_code(&self, code: &str, message: PresenceServerMessage) {
         for session in self.sessions_for(code) {
-            let _ = session.outbound.try_send(message.clone());
+            session.outbound.deliver(message.clone());
         }
     }
 }
@@ -821,6 +844,7 @@ impl PresenceRegistry {
 
     pub async fn shutdown(&self) {
         let _ = self.commands.send(PresenceCommand::Shutdown).await;
+        self.commands.closed().await;
     }
 }
 
@@ -933,7 +957,41 @@ mod tests {
     }
 
     fn session() -> (PresenceHandle, mpsc::Receiver<PresenceServerMessage>) {
-        mpsc::channel(16)
+        let (tx, rx) = mpsc::channel(16);
+        (PresenceHandle::new(tx).0, rx)
+    }
+
+    #[test]
+    fn missing_an_update_invalidates_only_the_slow_device() {
+        let mut state = PresenceState::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let (slow, stale) = PresenceHandle::new(tx);
+        let (tx, mut rx) = mpsc::channel(2);
+        let (fast, current) = PresenceHandle::new(tx);
+        state.connect(1, A.into(), slow);
+        state.connect(2, A.into(), fast);
+        state.subscribe(1, vec![], at());
+        assert!(stale.has_changed().unwrap());
+        assert!(!current.has_changed().unwrap());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PresenceServerMessage::Snapshot { .. })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PresenceServerMessage::Requests { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_session_release_even_with_other_handles() {
+        let registry = PresenceRegistry::new(Arc::new(crate::SystemClock));
+        let (outbound, messages) = session();
+        registry.connect(A.into(), outbound).await.unwrap();
+        registry.clone().shutdown().await;
+        assert!(messages.is_closed());
+        assert!(registry.connect(B.into(), session().0).await.is_err());
+        registry.shutdown().await;
     }
 
     /// Drains a receiver into the friend-presences it was told about, last write
