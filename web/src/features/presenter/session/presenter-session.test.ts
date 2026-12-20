@@ -185,6 +185,36 @@ describe('presenter session', () => {
     expect(sharingUpdates(socket)).not.toContain('live');
   });
 
+  it.each(['pauseSharing', 'stopSharing', 'endRoom'] as const)(
+    'immediately stops a pending replacement on %s and never passes it to later viewers',
+    async (method) => {
+      const socket = await openRoom(room({ approved: ['viewer-1', 'viewer-2'] }));
+      const previous = await startLive(socket);
+      const first = FakePeerConnection.instances[0]!.videoSender;
+      const second = FakePeerConnection.instances[1]!.videoSender;
+      const started = deferred();
+      const gate = deferred();
+      first.replaceTrack.mockImplementationOnce(async (track) => {
+        first.track = track;
+        started.resolve();
+        await gate.promise;
+      });
+      const swapping = current().changeSource();
+      await started.promise;
+      const pending = captures.at(-1)!;
+      expect(first.track).toBe(pending.videoTrack);
+      const stopping = current()[method]();
+      expect(pending.videoTrack.readyState).toBe('ended');
+      expect(previous.videoTrack.readyState).toBe('ended');
+      gate.resolve();
+      await Promise.all([stopping, swapping]);
+      expect(second.replaceTrack).not.toHaveBeenCalledWith(pending.videoTrack);
+      expect(state().capture.kind).toBe(
+        method === 'endRoom' ? 'ended' : method === 'pauseSharing' ? 'paused' : 'idle',
+      );
+    },
+  );
+
   it('never shows paused over live video when the echo arrives mid-pause', async () => {
     const socket = await openRoom(room({ approved: ['viewer-1'] }));
     await startLive(socket);

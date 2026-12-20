@@ -7,6 +7,40 @@ interface ViewerHarness {
 }
 
 test.describe('Clarity Share browser mesh', () => {
+  test('admits a selected friend after mutual contact confirmation', async ({ browser, page, baseURL }) => {
+    const friend = await browser.newPage({ baseURL });
+    try {
+      await enableSyntheticCapture(page);
+      for (const client of [page, friend]) {
+        await client.goto('/');
+        await client.getByLabel('Display name').fill(client === friend ? 'Viewer' : 'Host');
+        await client.getByRole('button', { name: 'Create my identity' }).click();
+        await expect(client.getByRole('link', { name: /Add a friend/u }).first()).toBeVisible();
+        await client.goto('/friends');
+      }
+      const code = friend.locator('.friends-code');
+      await expect(code).toHaveText(/^clr-/iu);
+      await page.getByLabel('Friend code', { exact: true }).fill(await code.innerText());
+      await page.getByPlaceholder('e.g. Mara').fill('Test contact');
+      await page.getByRole('button', { name: 'Add friend', exact: true }).click();
+      await friend.getByRole('button', { name: 'Accept', exact: true }).click();
+      await expect(page.getByLabel('Your friends').getByText('Test contact')).toBeVisible();
+      await page.goto('/welcome');
+      await page.getByRole('button', { name: /Friends only/u }).click();
+      await page.getByRole('checkbox', { name: /Test contact/u }).check();
+      await page.getByRole('button', { name: 'Open room' }).click();
+      await expect(page.getByText('Ready to share', { exact: true })).toBeVisible();
+      await page.getByRole('button', { name: 'Share my screen' }).click();
+      await friend.goto(await viewerInvite(page, baseURL ?? 'http://127.0.0.1:5173'));
+      await friend.getByRole('button', { name: 'Join room' }).click();
+      await expect(friend.locator('.shared-video')).toBeVisible({ timeout: 15_000 });
+      await expectViewerLive(friend);
+      await expect(page.locator('.join-prompt')).toHaveCount(0);
+    } finally {
+      await friend.close();
+    }
+  });
+
   test('keeps navigation, room actions and blocked clipboard recovery usable on small screens', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await enableSyntheticCapture(page);

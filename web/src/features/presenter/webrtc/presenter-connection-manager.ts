@@ -257,18 +257,20 @@ export class PresenterConnectionManager {
     );
   }
 
-  public async replaceSource(stream: MediaStream): Promise<string[]> {
+  public async replaceSource(stream: MediaStream, signal?: AbortSignal): Promise<string[]> {
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) throw new Error('The replacement source has no video track.');
     const audioTrack = stream.getAudioTracks()[0] ?? null;
     const failures = new Set<string>();
     const replacements: SourceReplacementSnapshot[] = [];
     for (const entry of this.#entries.values()) {
+      signal?.throwIfAborted();
       const snapshot = this.#sourceSnapshot(entry);
       replacements.push(snapshot);
       try {
         let needsOffer = !entry.negotiatedWithTrack;
         await entry.videoSender.replaceTrack(videoTrack);
+        signal?.throwIfAborted();
         if (entry.audioSender) {
           await entry.audioSender.replaceTrack(audioTrack);
         } else if (audioTrack) {
@@ -276,6 +278,7 @@ export class PresenterConnectionManager {
           needsOffer = true;
         }
         if (needsOffer) {
+          signal?.throwIfAborted();
           // A peer born in an idle room negotiated its media section without
           // a track; re-offer so the session is negotiated against the real
           // source and its stream ids, like a peer created mid-share.
@@ -313,14 +316,17 @@ export class PresenterConnectionManager {
         break;
       }
     }
+    signal?.throwIfAborted();
     if (failures.size === 0) {
       this.#source = stream;
       return [];
     }
     for (const snapshot of replacements.reverse()) {
+      signal?.throwIfAborted();
       try {
-        await this.#rollbackSource(snapshot);
+        await this.#rollbackSource(snapshot, signal);
       } catch {
+        signal?.throwIfAborted();
         failures.add(snapshot.entry.peerId);
         this.#options.diagnostics.record('source.rollback-failed', {
           peerId: snapshot.entry.peerId,
@@ -360,16 +366,18 @@ export class PresenterConnectionManager {
     };
   }
 
-  async #rollbackSource(snapshot: SourceReplacementSnapshot): Promise<void> {
+  async #rollbackSource(snapshot: SourceReplacementSnapshot, signal?: AbortSignal): Promise<void> {
     const { entry } = snapshot;
     if (this.#entries.get(entry.peerId) !== entry) return;
     await entry.videoSender.replaceTrack(snapshot.videoTrack);
+    signal?.throwIfAborted();
     const audioSenderChanged = entry.audioSender !== snapshot.audioSender;
     if (audioSenderChanged) {
       if (entry.audioSender) entry.connection.removeTrack(entry.audioSender);
       entry.audioSender = snapshot.audioSender;
     }
     await snapshot.audioSender?.replaceTrack(snapshot.audioTrack);
+    signal?.throwIfAborted();
     const negotiationChanged =
       audioSenderChanged || entry.negotiatedWithTrack !== snapshot.negotiatedWithTrack;
     entry.negotiatedWithTrack = snapshot.negotiatedWithTrack;
@@ -378,6 +386,7 @@ export class PresenterConnectionManager {
     entry.profile = snapshot.profile;
     entry.lastAdaptationReason = snapshot.lastAdaptationReason;
     await entry.videoSender.setParameters(snapshot.videoParameters);
+    signal?.throwIfAborted();
     if (negotiationChanged) await this.#negotiate(entry, false);
     this.#emit(entry);
   }

@@ -28,6 +28,8 @@ interface ExtendedDisplayMediaOptions {
 
 export class ScreenCaptureManager {
   #stream: MediaStream | null = null;
+  // stop() invalidates both outstanding pickers and uncommitted sender swaps.
+  #lifetime = new AbortController();
   #intentionalStop = false;
   readonly #onCaptureEnded: () => void;
 
@@ -45,7 +47,12 @@ export class ScreenCaptureManager {
     resolution: CaptureResolution,
   ): Promise<CaptureResult> {
     if (this.#stream) throw new Error('A capture source is already active.');
+    const { signal } = this.#lifetime;
     const result = await this.#acquire(mode, includeAudio, resolution);
+    if (signal.aborted) {
+      result.stream.getTracks().forEach((track) => track.stop());
+      signal.throwIfAborted();
+    }
     this.#adopt(result.stream);
     return result;
   }
@@ -54,14 +61,30 @@ export class ScreenCaptureManager {
     mode: CaptureMode,
     includeAudio: boolean,
     resolution: CaptureResolution,
-    replaceTracks: (stream: MediaStream) => Promise<string[]>,
+    replaceTracks: (stream: MediaStream, signal: AbortSignal) => Promise<string[]>,
   ): Promise<CaptureResult> {
     const previous = this.#stream;
+    const { signal } = this.#lifetime;
     const result = await this.#acquire(mode, includeAudio, resolution);
-    const failures = await replaceTracks(result.stream);
-    if (failures.length > 0) {
-      result.stream.getTracks().forEach((track) => track.stop());
-      throw new Error(`Could not replace the source for ${failures.length} viewer connection(s).`);
+    const release = () => result.stream.getTracks().forEach((track) => track.stop());
+    if (signal.aborted) {
+      release();
+      signal.throwIfAborted();
+    }
+    // A sender may already be transmitting the new source before the other
+    // replacements settle. Release it synchronously on pause, stop or expiry.
+    signal.addEventListener('abort', release, { once: true });
+    try {
+      const failures = await replaceTracks(result.stream, signal);
+      signal.throwIfAborted();
+      if (failures.length > 0) {
+        throw new Error(`Could not replace the source for ${failures.length} viewer connection(s).`);
+      }
+    } catch (error) {
+      if (!signal.aborted) release();
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', release);
     }
     this.#intentionalStop = true;
     previous?.getTracks().forEach((track) => track.stop());
@@ -71,6 +94,8 @@ export class ScreenCaptureManager {
   }
 
   public stop(): void {
+    this.#lifetime.abort();
+    this.#lifetime = new AbortController();
     this.#intentionalStop = true;
     this.#stream?.getTracks().forEach((track) => track.stop());
     this.#stream = null;

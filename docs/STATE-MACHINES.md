@@ -55,6 +55,9 @@ The same concept appears in several layers. A change to one machine usually mean
 - An outstanding ping is never replaced, so its deadline always holds.
 
 **Friend-request edge: `Edge`** (`crates/clarity-core/src/presence.rs`)
+- The server accepts Ping and Pong while awaiting Hello. Control frames never extend the authentication deadline.
+- Each connection owns a bounded outbound queue. A missed update invalidates only that connection. The reader disconnects so the client resubscribes and fetches a fresh snapshot and request list. Tests cover two devices sharing one identity with only one queue full.
+- On graceful shutdown the server waits for socket cleanup, drains the room event bridge, then waits for the presence actor to release its sessions. All three steps share the server shutdown deadline.
 - States: `Requested { since }`, `Mutual { since }` and `Lapsed { since }`.
 - A lapsed edge stays while its subscriber keeps asserting it, so an ended friendship is never reissued as a new request.
 - Closed-room tombstones drop a hosting announcement that arrives after its room closed.
@@ -244,6 +247,7 @@ The same concept appears in several layers. A change to one machine usually mean
 - Acquisition checks video after sender replacement. An ended track follows `FAILED`, releasing senders and restoring idle or paused.
 - A suspend always completes locally; only the server sync waits for signaling.
 - Every authentication re-announces the state the capture implies.
+- Each capture lifetime has an abort signal. Stopping invalidates pending picker results and stops replacement tracks immediately. A cancelled swap cannot attach tracks to later peers or adopt its source.
 - Header, stage, preview and presence announcement all render from `Capture`.
 
 **Presenter notices, connection and capacity: `NoticeState`, `PresenterConnection`, `CapacityDraft`** (`features/presenter/session/*-machine.ts`)

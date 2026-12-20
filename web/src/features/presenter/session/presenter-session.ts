@@ -342,15 +342,9 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         this.#state.captureMode,
         this.#state.audioRequested,
         this.#state.captureResolution,
-        (stream) => {
-          // Stop sharing (or Pause, or the room ending) while the picker was
-          // open supersedes this operation: the freshly picked capture must
-          // never reach viewer senders behind an idle or paused room.
-          if (!this.#isCurrentOperation(op)) {
-            stream.getTracks().forEach((track) => track.stop());
-            throw new CaptureSupersededError();
-          }
-          return this.#connections.replaceSource(stream);
+        (stream, signal) => {
+          if (!this.#isCurrentOperation(op)) throw new CaptureSupersededError();
+          return this.#connections.replaceSource(stream, signal);
         },
       );
       if (!this.#isCurrentOperation(op)) {
