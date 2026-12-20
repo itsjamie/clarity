@@ -22,21 +22,7 @@ Browser `chrome://webrtc-internals` or equivalent tools contain raw IPs, ICE can
 
 ## Forced-relay acceptance test
 
-The regular Playwright suite skips the relay test. On a Linux test host with reachable coturn, provide the same TURN settings used by the server and run:
-
-```bash
-export TURN_HOST=turn.example.com
-export TURN_REALM=turn.example.com
-export TURN_EXTERNAL_IP=203.0.113.10
-export TURN_SHARED_SECRET='test-secret-at-least-32-characters-long'
-export ROOM_TOKEN_HMAC_KEY='test-room-key-at-least-32-characters-long'
-export RESUME_TOKEN_HMAC_KEY='test-resume-key-at-least-32-characters-long'
-docker compose -f deploy/compose.yaml up -d coturn
-cd web
-pnpm playwright:relay
-```
-
-The test build enables a guarded `iceTransportPolicy: relay` in both browser peers, creates a real room through the Rust server, approves the viewer, waits for real video frames, and requires both UIs to classify the selected candidate pair as TURN relay. The override is available only in Vite test mode. Production builds reject synthetic-capture configuration and scan the emitted bundle for its marker.
+The regular browser run skips forced relay. Follow [relay verification](RELAY.md) to run the isolated UDP, TCP, TLS and ten-viewer tests. Test-only relay policy and synthetic capture are excluded from production builds.
 
 When the test server is not on the TURN host, `TURN_EXTERNAL_IP` still belongs to coturn, while the Rust process needs `TURN_HOST` and the matching `TURN_SHARED_SECRET`. If coturn is behind NAT, set `TURN_PRIVATE_IP` correctly. Run the browsers from a network that can reach the advertised address; loopback-only testing does not validate public relay behavior.
 

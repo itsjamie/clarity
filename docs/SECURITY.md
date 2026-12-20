@@ -4,18 +4,18 @@
 
 - Public room IDs contain 96 bits of OS randomness and are identifiers, not credentials.
 - Presenter, viewer-invitation, and resume secrets contain 256 bits of OS randomness.
-- The presenter secret is returned once, stored in `sessionStorage`, and never placed in a URL.
+- The presenter secret is returned once and never placed in a URL. Browser presenters store it and the invitation in local and session storage for cross-tab rejoin. Closure or expiry clears the credentials. After an abrupt exit, the next page load sweeps expired entries. Older entries without a deadline get an eight-hour cleanup window. Use a private browser profile on shared computers.
 - Viewer invitations use `/r/{roomId}#{secret}`. The browser reads the fragment, stores it in `sessionStorage`, and immediately removes it with `history.replaceState`.
 - The Rust service retains domain-separated HMAC-SHA-256 digests, not raw room secrets, and compares supplied digests in constant time.
 - Raw secrets use `secrecy::SecretString`; Debug output and structured application logs redact them.
 
-Anyone possessing an invitation can enter a public room while capacity remains. In an approval-required room, the presenter sees a self-supplied label and must approve the browser. Neither policy provides verified viewer identity.
+Anyone possessing an invitation can enter a public room while capacity remains. In an approval-required room, the presenter sees a self-supplied label and must approve the browser. Display names are unverified. Friends-only rooms also require proof of possession of a device key matching an allowed friend code. Review [local identity storage](IDENTITY.md) before upgrading.
 
 ## Signaling authorization
 
 Every socket must authenticate within the configured deadline. The server assigns peer IDs and rejects pre-authentication commands, unsupported versions, role-inappropriate commands, cross-room destinations, viewer-to-viewer signaling, and SDP exchange by pending viewers. Public-room viewers become approved atomically during authentication; approval-required viewers cannot exchange SDP until the presenter admits them. Message/frame size limits, bounded queues, heartbeats, origin checks, and per-source/per-session rate limits constrain resource use.
 
-Logs include request/room/peer context where useful but omit raw SDP, ICE candidates, credentials, invitation fragments, and TURN secrets. Client diagnostic exports redact credential-like keys, URLs, candidates, SDP, and IP-shaped strings.
+Application logs omit room and peer IDs, friend codes, SDP, ICE candidates, credentials, invitations and TURN secrets. The supplied proxy disables request access logging. Keep raw third-party debug logs private. Optional [browser reports](MONITORING.md) send fixed event names to the same origin without cookies or referrers.
 
 ## Browser and HTTP policy
 

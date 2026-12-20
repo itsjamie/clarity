@@ -16,12 +16,12 @@ Caddy terminates application HTTPS and proxies HTTP and WebSocket traffic. `clar
 
 ### `clarity-protocol`
 
-The protocol crate is the source of truth for HTTP payloads, access policies, roles, room/viewer states, ICE configuration, errors, and every client/server WebSocket variant. Serde-tagged unions use `type`, camel-case fields, protocol version 2, request IDs for request/response correlation, and server timestamps on live events. Schemars and ts-rs feed deterministic artifacts in `web/src/generated`.
+The protocol crate is the source of truth for HTTP payloads, access policies, roles, room/viewer states, ICE configuration, errors, and every client/server WebSocket variant. Serde-tagged unions use `type`, camel-case fields, protocol version 5, request IDs for request/response correlation, and server timestamps on live events. Schemars and ts-rs feed deterministic artifacts in `web/src/generated`.
 
 ### `clarity-core`
 
 - `crypto`: URL-safe OS-random room IDs and secrets, domain-separated HMAC-SHA-256 digests, constant-time verification, and redacted secret wrappers.
-- `room`: the registry, one bounded-command actor per room, public or approval-required admission, capacity rules, resume records, signal authorization, expiration, and deterministic cleanup.
+- `room`: the registry, one bounded-command actor per room, public, approval-required or friends-only admission, capacity rules, resume records, signal authorization, expiration, and deterministic cleanup.
 - `turn`: short-lived coturn REST usernames and HMAC-SHA-1 credentials.
 - `clock`: system and injectable test clocks.
 
@@ -32,8 +32,25 @@ The global registry holds only room IDs and actor handles. Exactly one Tokio tas
 - `config`: development defaults plus strict production validation.
 - `app`: health/readiness, room creation, exact-origin validation, response headers, API errors, and embedded SPA routing.
 - `ws`: upgrade authentication, frame limits, one reader and writer per socket, heartbeats, session limits, redacted logging, and room-command routing.
-- `rate_limit`: bounded per-source and per-session token buckets.
+- `rate_limit` uses sharded rolling windows and a fixed key budget.
+- `limits` reserves socket and authentication permits before upgrade. The permits follow the connection and release on drop.
+- `lifecycle` gates room creation while allowing reconnects during draining.
+- `metrics` serves aggregate counters on an optional, separate loopback listener. Browser reporting is opt-in.
 - `main`: structured logging, listener startup, signals, registry shutdown, and graceful drain.
+
+### Desktop and identity
+
+The egui desktop in `clarity-desktop` drives the native client. The
+`clarity-identity` store holds local names, keys, contacts and settings.
+On Windows, `clarity-dpapi` protects the identity for the current user.
+An authenticated presence socket shares contact requests, mutual status and
+hosted rooms. The server verifies hosting proof and forwards room changes
+from the room actors. A device identity proves possession of the signing key.
+It does not establish the user's real name.
+
+Chat and temporary stage markers travel over peer data channels. The presenter
+forwards chat to other viewers. The signaling service does not store chat
+history. See [identity storage](IDENTITY.md) for migration behavior.
 
 ### `clarity-media`
 
@@ -51,7 +68,7 @@ GStreamer is the hidden implementation of both engines and does not cross the cr
 
 The native client binary (`clarity`). A signaling client owns the WebSocket lifecycle — authentication, session resume, heartbeat replies, and the same bounded reconnect backoff as the web client — and sends the exact `Origin` the server allowlists, derived from the invitation or server URL. `ViewerSession` mirrors the web viewer session's state machine and drives one `Playback`; `PresenterSession` mirrors the web presenter's admission model, treating the server's room snapshot as the authority on which viewer connections exist, and drives one `Broadcast`. `clarity view <invitation-url>` joins a room as a viewer; `clarity present` creates a room over HTTP, prints the viewer invitation, and streams until the room ends. Secrets are parsed once and never logged.
 
-Peer recovery mirrors the web presenter. A viewer connection that fails triggers an ICE restart; if it has not recovered within an eight-second grace window, the presenter tears that connection down and rebuilds it from a fresh encoder and transport, and the viewer recreates its `Playback` when the resulting plain offer arrives over an existing connection. A viewer that detects its own connection failing asks the presenter to restart, covering asymmetric breaks. A signaling reconnect never disturbs media: re-authentication with the resume token keeps the broadcast and every viewer connection running, refreshing only ICE configuration in case TURN credentials rotated.
+Peer recovery mirrors the web presenter. A viewer connection that fails triggers an ICE restart; if it has not recovered within an eight-second grace window, the presenter tears that connection down and rebuilds it from a fresh encoder and transport, and the viewer recreates its `Playback` when the resulting plain offer arrives over an existing connection. A viewer that detects its own connection failing asks the presenter to restart, covering asymmetric breaks. A short signaling outage normally preserves media. Re-authentication with the resume token keeps the broadcast and every viewer connection running, refreshing only ICE configuration in case TURN credentials rotated.
 
 ## Frontend dependency direction
 
@@ -72,7 +89,7 @@ React renders state and invokes focused session objects. `PresenterSession` and 
 
 The presenter calls `getDisplayMedia` only from a Start Sharing or Change Source user gesture. Text and Motion modes select distinct content hints and requested constraints. Capture resolution defaults to 2560 x 1440 and can be raised to 3840 x 2160; the target is applied directly to the browser-native capture track without an application canvas or extra scaling pass. Shared audio is requested by default but can be disabled before capture; window selection prefers application audio when the browser supports it. Microphone capture is never requested. A single captured video track, plus shared audio if the browser provides it, is attached to one independent `RTCPeerConnection` per approved viewer.
 
-Invitation authentication always precedes admission. Public rooms immediately admit invitation holders while capacity remains. Approval-required rooms keep authenticated viewers pending and prohibit SDP exchange until the presenter approves them.
+Invitation authentication always precedes admission. Public rooms immediately admit invitation holders while capacity remains. Approval-required rooms keep authenticated viewers pending and prohibit SDP exchange until the presenter approves them. Friends-only rooms additionally require a signed challenge from a key on the allowlist.
 
 Each presenter peer has its own sender, encoding profile, stats collector, adaptation controller, ICE recovery counter, and lifecycle. Adding, removing, degrading, or restarting ICE for one viewer does not intentionally touch any other peer. Change Source uses `RTCRtpSender.replaceTrack`, preserving negotiated peer connections where the browser allows it.
 
@@ -84,4 +101,4 @@ Adaptive mode uses smoothed samples, three unhealthy samples before degradation,
 
 ## Session recovery
 
-Each recovery path below is an explicit state machine on every side of the connection; [STATE-MACHINES.md](STATE-MACHINES.md) maps them. WebSocket loss schedules bounded reconnect attempts using the opaque resume token stored in `sessionStorage`. Healthy media remains open during signaling recovery. Presenter and viewer records have configurable grace windows. ICE failure triggers an isolated restart for that peer. Room closure, expiry, capture-ended events, and graceful server shutdown cancel timers, tracks, sockets, actors, and peer connections.
+Each recovery path below is an explicit state machine on every side of the connection; [STATE-MACHINES.md](STATE-MACHINES.md) maps them. WebSocket loss schedules bounded reconnect attempts using the opaque resume token stored in `sessionStorage`. Healthy media remains open during signaling recovery. Presenter and viewer records have configurable grace windows. ICE failure triggers an isolated restart for that peer. Ending capture releases the source while the room can stay open. Room closure, expiry and server shutdown also end the associated signaling, media and actor lifetimes.

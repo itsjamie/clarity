@@ -5,4 +5,14 @@ web/dist
 web/playwright-report
 web/test-results
 .env
+**/.env
+**/.env.*
+**/.npmrc
+**/*.pem
+**/*.key
+**/*.pfx
+**/*.p12
+**/identity.json
+web/.tmp
+deploy/release.local.yaml
 *.log

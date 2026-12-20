@@ -6,5 +6,10 @@
 /web/.tmp/
 /crates/clarity-protocol/bindings/
 /.env
+.env
+.env.*
+!.env.example
+/deploy/release.local.yaml
+/deploy/certs/
 *.log
 .DS_Store

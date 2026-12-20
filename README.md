@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>Share the pixels that matter.</strong><br>
-  High-fidelity, expiring screen sharing from your browser to theirs.
+  High-fidelity, expiring screen sharing from a browser or desktop app.
 </p>
 
 <p align="center">
-  <img alt="Rust 1.95+" src="https://img.shields.io/badge/Rust-1.95%2B-000000?logo=rust">
+  <img alt="Rust 1.96+" src="https://img.shields.io/badge/Rust-1.96%2B-000000?logo=rust">
   <img alt="React 19" src="https://img.shields.io/badge/React-19-20232a?logo=react">
   <img alt="WebRTC" src="https://img.shields.io/badge/media-WebRTC-333333?logo=webrtc">
   <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-7c3aed">
@@ -22,14 +22,14 @@ Clarity Share is an open-source screen-sharing application for one presenter and
 
 There is nothing for viewers to install and no meeting UI to work around. Send an expiring link; the viewer opens a focused, full-window canvas containing your share and only the controls they need.
 
-> Clarity Share is deliberately not a meeting suite. It has no accounts, recording, chat, remote control, or server-side media processing. It does one job: high-quality browser sharing with visible, understandable connection state.
+> Present from a supported browser, the native desktop app or the CLI. Viewers can join in a browser without installing software. Optional device identities enable contacts, presence and friends-only rooms. Text chat travels over the peer data channel.
 
 ## Why Clarity Share?
 
 - **Detail-first capture.** Text and Motion modes target different frame-rate and bitrate profiles, with selectable 2560 x 1440 (default) or 3840 x 2160 capture targets and up to 60 FPS where the browser, source, and network allow it.
 - **A viewer made for the content.** Fit, zoom, fullscreen, volume, and diagnostics stay out of the way until needed.
 - **Independent quality per viewer.** Every admitted viewer gets a dedicated peer connection, encoding profile, stats collector, adaptation controller, and recovery path.
-- **Access that expires.** Rooms last from one to eight hours, accept one to ten viewers, and can admit anyone with the link or require presenter approval.
+- **Access that expires.** Rooms last from one to eight hours, accept one to ten viewers, and can admit anyone with the link, require presenter approval or restrict admission to selected friend codes.
 - **Privacy you can reason about.** Media travels browser-to-browser when possible, falling back to your own TURN relay when direct connectivity fails. The application server never ingests media.
 - **Useful live diagnostics.** See bitrate, resolution, frame rate, codec, packet loss, round-trip time, quality profile, and whether each connection is direct or relayed.
 - **Accessible by design.** The interface targets WCAG 2.2 AA with semantic controls, complete keyboard access, visible focus, non-color status cues, and reduced-motion support.
@@ -44,7 +44,7 @@ Presenter browser <-----------> clarity-server <-----------> Viewer browser
                     direct when possible, TURN when needed
 ```
 
-1. The presenter creates an expiring room and chooses public-link or approval-required admission.
+1. The presenter creates an expiring room and chooses public, approval-required or friends-only admission.
 2. Clarity Share generates a viewer invitation whose secret lives in the URL fragment, never in an HTTP request.
 3. An admitted viewer negotiates an independent WebRTC connection with the presenter.
 4. The Rust server coordinates room policy and signaling. Media goes directly between browsers or through coturn as encrypted packets.
@@ -67,7 +67,7 @@ System audio is included only when the browser and selected source provide it. C
 
 ### Prerequisites
 
-- Rust 1.95 or newer with `rustfmt` and `clippy`
+- Rust 1.96 or newer with `rustfmt` and `clippy`
 - GStreamer 1.22+ development libraries with the base, good, and bad plugin sets (used by the native client crates); on Linux, native screen sharing additionally uses the PipeWire GStreamer plugin and an xdg-desktop-portal at runtime. For Windows, see [Native client on Windows](#native-client-on-windows)
 - Node.js 24
 - pnpm 11.9 through Corepack
@@ -143,8 +143,8 @@ The included production stack runs on one public Linux VPS:
 ```bash
 cp .env.example .env
 # Replace every REPLACE_WITH value and configure your domains and public IP.
-docker compose -f deploy/compose.yaml build --pull
-docker compose -f deploy/compose.yaml up -d
+docker compose --env-file .env -f deploy/compose.yaml build --pull
+docker compose --env-file .env -f deploy/compose.yaml up -d
 curl --fail https://share.example.com/readyz
 ```
 
@@ -186,9 +186,9 @@ This design does not provide verified viewer identity or application-layer end-t
 - Rooms live in memory and end when the application restarts.
 - The topology is one presenter to at most ten viewers; presenter upload grows roughly linearly with viewer count.
 - Relayed sessions consume VPS ingress and egress and add latency.
-- Presentation requires a supported desktop browser. Mobile browsers may view, but are not part of the tested support matrix.
+- Presentation requires a supported desktop browser or the native Linux or Windows client. Mobile browsers may view, but are not part of the tested support matrix.
 - Resolution, frame rate, codecs, hardware encoding, and system audio depend on the browser, operating system, source, and network.
-- There is no database, account system, recording, chat, remote control, voice calling, SFU, or server-side transcoding.
+- There is no database, account system, recording, remote control, voice calling, SFU, or server-side transcoding.
 
 ## Development
 
@@ -231,6 +231,10 @@ The forced-relay acceptance test requires a reachable coturn instance; follow th
 Contributions and bug reports are welcome. Keep protocol changes in `clarity-protocol`, regenerate the checked-in frontend artifacts, and include tests for behavior changes.
 
 ## Documentation
+
+- [Operations](docs/OPERATIONS.md), [monitoring](docs/MONITORING.md) and [capacity](docs/CAPACITY.md)
+- [Native media](docs/NATIVE.md), [device identities](docs/IDENTITY.md) and [relay verification](docs/RELAY.md)
+- [Testing](docs/TESTING.md), [troubleshooting](docs/TROUBLESHOOTING.md), [releasing](docs/RELEASING.md) and [readiness](docs/PRODUCTION-READINESS.md)
 
 - [Architecture](docs/ARCHITECTURE.md) - runtime topology, room actors, frontend boundaries, media lifecycle, and recovery
 - [State machines](docs/STATE-MACHINES.md) - every session, link, admission, capture, recovery, and UI-flow machine, and how the layers' machines correspond
