@@ -180,6 +180,25 @@ capture reliability or behavior during suspend.
   test environment write was removed. Ten parallel Linux suite runs on
   the reviewed head passed, but the original cause remains unconfirmed.
 
+### Linux allocator investigation
+
+Compared `24fa6a7` (the revision that aborted in CI) with `c88303a`
+in an isolated Ubuntu 24.04 container on Hetzner using Rust 1.96.0,
+GStreamer 1.24.2 and four test threads. The media library test binaries
+were built with `cargo test --locked --all-features -p clarity-media --lib
+--no-run` and test profile debug level 1. Each revision passed ten runs
+with `MALLOC_PERTURB_=137` and `GLIBC_TUNABLES=glibc.malloc.tcache_count=0`,
+then three runs with GCC's libasan preloaded and leak detection disabled.
+Each run passed 89 tests with five opt-in tests ignored. Preloading checks
+allocator calls without instrumenting every memory access.
+
+One Valgrind Memcheck run per revision reported zero address errors with
+undefined-value checks and leak detection disabled. Each run passed 87
+tests and failed two. Both missed the audio/video startup deadline. The
+earlier revision also missed synthetic tone samples and the merged build
+missed the rebuilt peer's offer deadline. Neither reproduced the abort.
+Keep the original timeouts and capture a native backtrace if it recurs.
+
 ## External release gates
 
 - [ ] Repeat CI and candidate verification for a changed commit. Exercise
