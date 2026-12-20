@@ -16,10 +16,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.96.0
       - name: Test migration and rotation in an isolated Secret Service
@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Check signed release verification with disposable keys
@@ -85,11 +85,13 @@ jobs:
           reject publisher
           echo changed >> "$bundle/clarity-server-v0.1.0-$GITHUB_SHA-linux-amd64.tar.gz"
           reject "$publisher"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: pnpm/action-setup@v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11.9.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Review frontend lockfile
@@ -107,14 +109,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Build and smoke-test production image
         id: build
         run: bash scripts/release.sh image
       - name: Scan exact runtime image
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ steps.build.outputs.image }}
           scanners: vuln
@@ -123,7 +125,7 @@ jobs:
       - name: Preserve the scanned image
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         run: bash scripts/release.sh save
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         with:
           name: scanned-image-${{ github.sha }}
@@ -141,7 +143,7 @@ jobs:
       actions: read
     steps:
       - name: Require passing validation on this exact main commit
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             for (const workflow_id of ['ci.yml', 'windows.yml', 'relay.yml']) {
@@ -154,10 +156,10 @@ jobs:
                 core.setFailed('Missing successful main push for ' + workflow_id)
               }
             }
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.96.0
       - name: Prepare Linux dependencies
@@ -165,13 +167,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libglib2.0-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: scanned-image-${{ github.sha }}
           path: target/candidate/
       - name: Build Linux clients and verify bundle
         run: bash scripts/release.sh package
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: clarity-candidate-${{ github.sha }}
           path: target/candidate/

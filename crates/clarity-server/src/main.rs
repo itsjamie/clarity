@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod probe;
+
 use anyhow::{Context, Result, ensure};
 use clarity_server::{AppConfig, AppState, build_router};
 use std::{net::SocketAddr, time::Duration};
@@ -9,6 +11,13 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--probe") {
+        let path = std::env::args().nth(2).context("missing probe path")?;
+        let bind = std::env::var("APP_BIND_ADDRESS").unwrap_or_else(|_| "0.0.0.0:8080".into());
+        return tokio::time::timeout(Duration::from_secs(2), probe::check(bind.parse()?, &path))
+            .await
+            .context("HTTP probe timed out")?;
+    }
     let config = AppConfig::from_env().context("invalid Clarity Share configuration")?;
     init_tracing(&config);
     let address = config.bind_address;

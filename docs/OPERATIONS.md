@@ -6,6 +6,10 @@ commands. Keep the previous verified bundle, its matching Compose files,
 a protected copy of the environment and the Caddy data volume. Test restores
 on an isolated host. Rooms, chat and live presence cannot be restored.
 
+The server image contains a static executable running as UID 10001.
+For an in-container check run `docker compose --env-file .env -f deploy/compose.yaml exec -T app /usr/local/bin/clarity-server --probe /readyz`.
+The probe also accepts /healthz and /. There is no shell in the image.
+
 ## Before admitting users
 
 1. Validate the private configuration on the host. Run the following from

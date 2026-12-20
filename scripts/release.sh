@@ -73,9 +73,14 @@ case "$1" in
       -e RESUME_TOKEN_HMAC_KEY="$(openssl rand -hex 32)" \
       -e TURN_SHARED_SECRET="$(openssl rand -hex 32)" "$image")
     trap 'docker rm -f "$container" >/dev/null' EXIT
-    for path in readyz healthz ''; do
-      docker exec "$container" curl -fsS --retry 8 --retry-connrefused --retry-delay 1 \
-        --max-time 5 "http://127.0.0.1:8080/$path" -o /dev/null
+    for path in /readyz /healthz /; do
+      for attempt in {1..9}; do
+        if docker exec "$container" /usr/local/bin/clarity-server --probe "$path"; then
+          break
+        fi
+        if [[ $attempt == 9 ]]; then exit 1; fi
+        sleep 1
+      done
     done
     if [[ -n ${GITHUB_OUTPUT:-} ]]; then echo "image=$image" >> "$GITHUB_OUTPUT"; fi
     ;;
