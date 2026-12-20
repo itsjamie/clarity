@@ -202,13 +202,16 @@ Keep the original timeouts and capture a native backtrace if it recurs.
 ## Staging relay monitoring
 
 - [x] Verified a local authenticated allocation and release against the
-  staging relay. Enabled five-minute checks with local status logging.
+  staging relay. A host-local cron entry logs the result every five minutes
+  on staging. No notification destination is configured.
   Disposable coturn fixtures separately rejected mismatched credentials,
   returned 486 at quota and 508 on port exhaustion, and accepted new
   allocations after cleanup. See [monitoring](MONITORING.md).
 
 ## External release gates
 
+- [ ] Confirm native UDP relay selection with the unmodified shipping
+  client on a network where TCP and TLS relay paths are unavailable.
 - [ ] Repeat CI and candidate verification for a changed commit. Exercise
   physical network handoffs, sustained high-bitrate
   ten-viewer load across independent networks and relay headroom.

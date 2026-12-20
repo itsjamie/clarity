@@ -89,7 +89,10 @@ def allocation(env):
         try:
             yield "ok" if 0x16 in reply else "invalid_response"
         finally:
-            code, released = exchange(sock, 4, attr(0x0D, bytes(4)) + auth, key)
+            try:
+                code, released = exchange(sock, 4, attr(0x0D, bytes(4)) + auth, key)
+            except OSError as error:
+                raise ReleaseFailed() from error
             if code or released.get(0x0D) != bytes(4):
                 raise ReleaseFailed()
 

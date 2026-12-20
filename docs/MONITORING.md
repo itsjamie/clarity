@@ -67,10 +67,11 @@ missing samples. Keep only the fixed result, never the raw response.
 
 | Result | Investigate |
 | --- | --- |
-| quota_reached (486) | Concurrent allocations, overlapping ICE generations and user quotas |
+| quota_reached (486) | Total concurrent allocations and overlapping ICE generations. The probe cannot establish another user's remaining quota. |
 | capacity_exhausted (508) | Relay port range, sockets, file descriptors and memory |
 | auth_failed | Shared secret agreement and host clock |
-| unreachable | Local UDP listener, port and container health |
+| unreachable | Socket error or timeout during the initial challenge or authenticated allocation. Check listener, port and container health. |
+| release_failed | Missing or unsuccessful zero-lifetime refresh after allocation |
 | Other nonzero result | Probe configuration, challenge, allocation or release exchange |
 
 Loopback success cannot establish external reachability, TLS validity,
