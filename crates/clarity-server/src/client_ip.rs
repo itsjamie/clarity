@@ -11,6 +11,15 @@ use axum::http::HeaderMap;
 /// limit key with a forged header.
 #[must_use]
 pub fn client_ip(remote: SocketAddr, headers: &HeaderMap, trusted_proxy_hops: usize) -> IpAddr {
+    // Group privacy addresses on the same IPv6 network. Mapped IPv4
+    // addresses share a budget with their native IPv4 representation.
+    match resolve(remote, headers, trusted_proxy_hops).to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6((ip.to_bits() & (u128::MAX << 64)).into()),
+        ip => ip,
+    }
+}
+
+fn resolve(remote: SocketAddr, headers: &HeaderMap, trusted_proxy_hops: usize) -> IpAddr {
     if trusted_proxy_hops == 0 {
         return remote.ip();
     }
@@ -52,6 +61,21 @@ mod tests {
             forwarded_for.parse().expect("valid header"),
         );
         headers
+    }
+
+    #[test]
+    fn ipv6_buckets_follow_the_network_after_proxy_resolution() {
+        let source = "[2001:db8:1:2::abcd]:443".parse().unwrap();
+        let key = client_ip(source, &HeaderMap::new(), 0);
+        assert_eq!(
+            key,
+            client_ip(remote(), &headers("2001:db8:1:2:ffff::1"), 1)
+        );
+        assert_ne!(key, client_ip(remote(), &headers("2001:db8:1:3::1"), 1));
+        assert_eq!(
+            client_ip(remote(), &headers("::ffff:198.51.100.7"), 1),
+            client_ip(remote(), &headers("198.51.100.7"), 1)
+        );
     }
 
     #[test]

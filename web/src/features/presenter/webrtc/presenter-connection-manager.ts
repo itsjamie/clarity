@@ -551,17 +551,24 @@ export class PresenterConnectionManager {
   }
 
   async #negotiate(entry: PeerEntry, iceRestart: boolean): Promise<void> {
+    // A browser may rotate the bundled ICE generation on an ordinary
+    // re-offer after setConfiguration. Native viewers need the same signal
+    // as for a requested restart to apply their refreshed relay settings.
+    const previous = entry.connection.currentLocalDescription?.sdp.match(/^a=ice-ufrag:(\S+)/mu)?.[1];
     const offer = await entry.connection.createOffer({ iceRestart });
+    const next = offer.sdp?.match(/^a=ice-ufrag:(\S+)/mu)?.[1];
+    const implicitRestart = !iceRestart && !!previous && !!next && previous !== next;
     if (!this.#entryIsActive(entry)) return;
     await entry.connection.setLocalDescription(offer);
     if (!this.#entryIsActive(entry)) return;
+    if (implicitRestart) entry.iceRestartCount += 1;
     this.#options.sendSignal({
       type: 'signal:offer',
       protocolVersion: PROTOCOL_VERSION,
       requestId: crypto.randomUUID(),
       destinationPeerId: entry.peerId,
       sdp: offer.sdp ?? '',
-      iceRestart,
+      iceRestart: iceRestart || implicitRestart,
     });
   }
 

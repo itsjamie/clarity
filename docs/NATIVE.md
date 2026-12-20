@@ -6,7 +6,10 @@ The presenter and viewer use the room's remaining lifetime from the server.
 Joining and each detected signaling outage have a 60-second budget. A
 successful handshake clears the outage deadline. Later snapshots can
 shorten the room deadline. Elapsed wall and monotonic time cover suspend
-and clock rollback. Local room expiry applies independently of socket state.
+and clock rollback. A forward wall-clock correction can cause early
+expiry. This favors stopping capture over extending the room after suspend.
+A throttled browser tab can also exhaust its recovery budget before a
+retry runs. Rejoin manually if the room remains open. Local room expiry applies independently of socket state.
 
 Both native and web clients check authenticated room signaling for silence.
 After 30 seconds without server traffic, they request a new ICE configuration

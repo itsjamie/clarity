@@ -2,7 +2,9 @@
 
 ## Admission limits
 
-All budgets are per server process. The default of 500 rooms includes rooms
+All budgets are per server process. Rate limits use an IPv4 address or
+IPv6 /64 after trusted proxy resolution. IPv4-mapped addresses share the
+native IPv4 bucket. Clients sharing a network also share the source budget. The default of 500 rooms includes rooms
 waiting for a presenter. A viewer cannot claim a room. The server checks the
 120-second unclaimed deadline on authentication and sweeps once a second.
 The first limit reached wins, including the room's own expiry.

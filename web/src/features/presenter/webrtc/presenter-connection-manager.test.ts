@@ -36,6 +36,27 @@ describe('presenter connection manager reconfiguration', () => {
     manager.stopAll();
   });
 
+  it.each(['original', 'rotated'])('signals the actual ICE generation on a %s source offer', async (generation) => {
+    const sendSignal = vi.fn();
+    const manager = new PresenterConnectionManager({
+      sendSignal, onStatus: vi.fn(), onChat: vi.fn(), diagnostics: new DiagnosticsCollector(),
+    });
+    await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
+    await manager.addApprovedViewer('viewer-1');
+    const connection = activeConnection();
+    connection.currentLocalDescription = { type: 'offer', sdp: 'v=0\r\na=ice-ufrag:original\r\n' };
+    connection.signalingState = 'stable';
+    vi.spyOn(connection, 'createOffer').mockResolvedValue({
+      type: 'offer', sdp: `v=0\r\na=ice-ufrag:${generation}\r\n`,
+    });
+    sendSignal.mockClear();
+    await manager.replaceSource(streamWith(videoTrack('source')));
+    expect(sendSignal).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'signal:offer', iceRestart: generation === 'rotated',
+    }));
+    manager.stopAll();
+  });
+
   it('reapplies a motion profile when an active text source is replaced', async () => {
     const manager = createManager();
     await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
@@ -624,6 +645,8 @@ class FakePeerConnection {
     this.signalingState = 'stable';
     return Promise.resolve();
   });
+
+  public currentLocalDescription: RTCSessionDescriptionInit | null = null;
 
   public createOffer(): Promise<RTCSessionDescriptionInit> {
     return Promise.resolve({ type: 'offer', sdp: 'v=0' });
