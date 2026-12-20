@@ -170,6 +170,11 @@ async fn scrape(State(state): State<AppState>) -> impl IntoResponse {
         ("uptime_seconds", counters.started.elapsed().as_secs()),
         ("rooms", state.registry.len().await as u64),
         ("room_limit", state.config.room_actor.maximum_rooms as u64),
+        ("unclaimed_rooms", state.registry.unclaimed_count() as u64),
+        (
+            "unclaimed_room_limit",
+            state.config.room_actor.maximum_unclaimed_rooms as u64,
+        ),
         ("websockets", state.sockets.active() as u64),
         ("unauthenticated_websockets", state.sockets.pending() as u64),
         ("presence_websockets", state.sockets.presence() as u64),

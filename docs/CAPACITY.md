@@ -10,6 +10,7 @@ The first limit reached wins, including the room's own expiry.
 | Variable | Default | Scope |
 | --- | ---: | --- |
 | MAX_ROOMS | 500 | Registry entries, including unclaimed rooms |
+| MAX_UNCLAIMED_ROOMS | 128 | Subset awaiting first presenter authentication |
 | MAX_WEBSOCKETS | 2000 | Both WebSocket routes, including upgrades and pending authentication |
 | MAX_UNAUTHENTICATED_WEBSOCKETS | 128 | Until successful authentication |
 | MAX_PRESENCE_WEBSOCKETS | 1000 | Subset of the global WebSocket limit |
@@ -42,6 +43,11 @@ $env:CLARITY_LOAD_ROOMS = '100'
 cargo test --locked -p clarity-server --test application signaling_load -- --ignored --exact --nocapture
 ```
 
+The harness sets the unclaimed budget to 500 for the abandonment phase.
+The default 128 matches the unauthenticated socket budget and limits the
+share of room slots a burst of abandoned links can occupy. Each first
+presenter claim returns one slot even while the room stays active.
+
 The harness binds only to localhost and starts a disposable server. It raises
 per-source test budgets for the shared loopback IP, admits ten viewers per
 room, leaves their sockets unread after admission, then closes each room and
@@ -51,7 +57,8 @@ checks that all actors and permits are released. Three waves are followed by
 
 On Windows on 2026-12-20, a debug build with 100 rooms (1,100 sockets) per
 wave took 861, 854 and 860 ms to admit the complete wave. All three returned
-to zero, and the 500 unclaimed rooms were reclaimed. At 20 rooms the observed
+to zero, and the 500 unclaimed rooms were reclaimed. A repeat after the
+separate unclaimed limit and presence fixes took 889, 896 and 864 ms. At 20 rooms the observed
 times were 222, 176 and 177 ms. These measurements include local HTTP and
 WebSocket setup and exclude encoding, TURN and external network latency.
 Do not use them as an internet throughput or production VPS guarantee.

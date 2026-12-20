@@ -10,7 +10,7 @@ use clarity_protocol::{
 use secrecy::SecretString;
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tracing::{debug, warn};
 
 use crate::clock::format_time;
@@ -85,6 +85,7 @@ impl DomainError {
 #[derive(Debug, Clone)]
 pub struct RoomActorConfig {
     pub maximum_rooms: usize,
+    pub maximum_unclaimed_rooms: usize,
     pub unclaimed_room_ttl: Duration,
     pub maximum_viewers_hard_limit: u8,
     pub maximum_pending_viewers: usize,
@@ -98,6 +99,7 @@ impl Default for RoomActorConfig {
     fn default() -> Self {
         Self {
             maximum_rooms: 500,
+            maximum_unclaimed_rooms: 128,
             unclaimed_room_ttl: Duration::minutes(2),
             maximum_viewers_hard_limit: MAXIMUM_VIEWERS_LIMIT,
             maximum_pending_viewers: 16,
@@ -1565,6 +1567,7 @@ type RegistryMap = Arc<RwLock<HashMap<String, mpsc::Sender<RoomCommand>>>>;
 #[derive(Clone)]
 pub struct RoomRegistry {
     rooms: RegistryMap,
+    unclaimed: Arc<Semaphore>,
     secrets: Arc<SecretDigestService>,
     clock: Arc<dyn Clock>,
     config: RoomActorConfig,
@@ -1594,6 +1597,7 @@ impl RoomRegistry {
     ) -> Self {
         Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
+            unclaimed: Arc::new(Semaphore::new(config.maximum_unclaimed_rooms)),
             secrets,
             clock,
             config,
@@ -1639,21 +1643,24 @@ impl RoomRegistry {
         )?;
         // Reserve capacity and publish the command channel atomically. No
         // suspension point between insertion and spawning the owning actor.
-        let receiver = {
+        let (receiver, permit) = {
             let mut rooms = self.rooms.write().await;
             if rooms.len() >= self.config.maximum_rooms {
                 return Err(DomainError::RoomCapacityReached);
             }
+            let permit = Arc::clone(&self.unclaimed)
+                .try_acquire_owned()
+                .map_err(|_| DomainError::RoomCapacityReached)?;
             let (sender, receiver) = mpsc::channel(256);
             rooms.insert(generated.room_id.clone(), sender);
-            receiver
+            (receiver, permit)
         };
         let rooms = Arc::clone(&self.rooms);
         let room_id = generated.room_id.clone();
         let clock = Arc::clone(&self.clock);
         let events = self.events.clone();
         tokio::spawn(async move {
-            run_room_actor(state, receiver, clock, events).await;
+            run_room_actor(state, receiver, clock, events, permit).await;
             rooms.write().await.remove(&room_id);
             debug!("room actor removed from registry");
         });
@@ -1686,6 +1693,11 @@ impl RoomRegistry {
 
     pub async fn len(&self) -> usize {
         self.rooms.read().await.len()
+    }
+
+    #[must_use]
+    pub fn unclaimed_count(&self) -> usize {
+        self.config.maximum_unclaimed_rooms - self.unclaimed.available_permits()
     }
 
     pub async fn is_empty(&self) -> bool {
@@ -1726,7 +1738,10 @@ async fn run_room_actor(
     mut commands: mpsc::Receiver<RoomCommand>,
     clock: Arc<dyn Clock>,
     events: Option<mpsc::Sender<RoomEvent>>,
+    permit: OwnedSemaphorePermit,
 ) {
+    // Released on the first successful claim or when an unclaimed actor exits.
+    let mut unclaimed = Some(permit);
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut announced = (room.approved_viewer_count(), room.sharing_state());
@@ -1744,7 +1759,11 @@ async fn run_room_actor(
                 let now = clock.now();
                 match command {
                     RoomCommand::AuthenticatePresenter { credential, session, reply } => {
-                        let _ = reply.send(room.authenticate_presenter(&credential, session, now));
+                        let result = room.authenticate_presenter(&credential, session, now);
+                        if result.is_ok() {
+                            unclaimed.take();
+                        }
+                        let _ = reply.send(result);
                     }
                     RoomCommand::AuthenticateViewer { credential, display_name, friend_code, session, reply } => {
                         let _ = reply.send(room.authenticate_viewer(&credential, display_name, friend_code, session, now));

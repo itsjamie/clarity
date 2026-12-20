@@ -7,7 +7,7 @@ groups:
         annotations:
           summary: Check the app process and private metrics listener
       - alert: ClarityNearRoomLimit
-        expr: clarity_rooms / clarity_room_limit > 0.8
+        expr: (clarity_rooms / clarity_room_limit > 0.8) or (clarity_unclaimed_rooms / clarity_unclaimed_room_limit > 0.8)
         for: 5m
         annotations:
           summary: Check room demand and unclaimed expirations before raising capacity

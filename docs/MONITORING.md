@@ -66,6 +66,6 @@ short visits affect ratios. The initial alert threshold is below 95% over
 15 minutes with at least 20 starts for five consecutive minutes. Investigate
 with a fresh direct and forced relay test before attributing cause.
 
-Other rules flag scrape failure for one minute, over 80% room usage for five
+Other rules flag scrape failure for one minute, over 80% total or unclaimed room usage for five
 minutes, and sustained full queues for one minute. Tune after collecting
 a representative baseline.

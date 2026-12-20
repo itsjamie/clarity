@@ -503,6 +503,7 @@ async fn signaling_load() {
         config.auth_rate_limit = 5000;
         config.websocket_auth_timeout = std::time::Duration::from_secs(10);
         config.room_actor.unclaimed_room_ttl = Duration::seconds(2);
+        config.room_actor.maximum_unclaimed_rooms = 500;
     })
     .await;
     let server = &server;
@@ -661,6 +662,23 @@ async fn monitoring_is_separate_and_does_not_include_room_data() {
     assert!(!metrics.contains(&room.presenter_secret));
     assert!(!metrics.contains("opaque-id"));
     assert!(metrics.contains("clarity_playback_total{event=\"relay\"} 1"));
+}
+
+#[tokio::test]
+async fn unclaimed_budget_is_released_by_a_presenter_not_a_viewer() {
+    let server = spawn_server_with(|config| config.room_actor.maximum_unclaimed_rooms = 1).await;
+    let room = create_public_room(&server, 1).await;
+    let _viewer = authenticate_viewer(&server, &room, "Waiting").await;
+    let response = Client::new()
+        .post(format!("{}/api/v1/rooms", server.base_url))
+        .header("origin", &server.base_url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _host = authenticate_presenter(&server, &room).await;
+    create_public_room(&server, 1).await;
 }
 
 #[tokio::test]

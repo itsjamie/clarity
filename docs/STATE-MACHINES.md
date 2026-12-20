@@ -48,6 +48,7 @@ The same concept appears in several layers. A change to one machine usually mean
 **Room lifecycle: `RoomLifecycle`** (`room.rs`)
 - The first presenter must authenticate before both room expiry and the unclaimed deadline. Viewer activity cannot claim a room. Once claimed, presenter detachment uses resume grace. Authentication checks the deadline even between cleanup ticks.
 - States: `Open` → `Closed` | `Expired`. Both endings are terminal; the actor exits.
+- Creation reserves a room slot and an unclaimed slot atomically. The first successful presenter authentication releases the unclaimed slot. Exit releases any remaining reservation.
 - A fresh presenter authentication resets `SharingState` to idle, because the new connection has captured nothing. A resume keeps it.
 
 **WebSocket heartbeat: `Heartbeat`** (`crates/clarity-server/src/ws.rs`)

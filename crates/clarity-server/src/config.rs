@@ -146,6 +146,10 @@ impl AppConfig {
             maximum_room_ttl: seconds(maximum_room_ttl_seconds, "MAX_ROOM_TTL_SECONDS")?,
             room_actor: RoomActorConfig {
                 maximum_rooms: env_parse("MAX_ROOMS", RoomActorConfig::default().maximum_rooms)?,
+                maximum_unclaimed_rooms: env_parse(
+                    "MAX_UNCLAIMED_ROOMS",
+                    RoomActorConfig::default().maximum_unclaimed_rooms,
+                )?,
                 unclaimed_room_ttl: seconds(
                     env_parse("UNCLAIMED_ROOM_TTL_SECONDS", 120_u64)?,
                     "UNCLAIMED_ROOM_TTL_SECONDS",
@@ -273,6 +277,11 @@ impl AppConfig {
             bail!(
                 "Queue capacities, pending limits, credential TTL and message limits must be positive and supported"
             );
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS)
+            .contains(&self.room_actor.maximum_unclaimed_rooms)
+        {
+            bail!("MAX_UNCLAIMED_ROOMS must be positive and fit the semaphore budget");
         }
         if self.room_actor.maximum_rooms == 0 || !self.room_actor.unclaimed_room_ttl.is_positive() {
             bail!("MAX_ROOMS and UNCLAIMED_ROOM_TTL_SECONDS must be positive");
