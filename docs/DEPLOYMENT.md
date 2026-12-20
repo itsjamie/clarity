@@ -5,6 +5,13 @@ attributes change. Deploy from a fresh checkout or use
 `git archive --format=tar -o deploy.tar HEAD deploy scripts .env.example`
 and extract on Linux. Keep the host's private environment file separate.
 
+## Optional private groups
+
+Follow [Groups setup and recovery](GROUPS.md) to configure the creator's
+public key and protect the persistent `groups_data` volume. The default
+configuration leaves group access disabled. Never use `down -v` on a host
+with persistent data.
+
 ## Room admission
 
 `MAX_ROOMS` defaults to 500 per server, including rooms waiting for a presenter.

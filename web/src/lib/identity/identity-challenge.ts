@@ -8,7 +8,7 @@
  * room authentication) obtains a signature over the wrong payload, which
  * never verifies.
  */
-export type IdentityChallengeContext = 'room-auth' | 'presence';
+export type IdentityChallengeContext = 'room-auth' | 'presence' | 'groups';
 
 /**
  * The exact string an identity signs to answer a challenge from the server at

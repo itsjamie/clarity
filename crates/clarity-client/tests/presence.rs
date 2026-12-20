@@ -31,10 +31,18 @@ impl Drop for TestServer {
 }
 
 async fn spawn_server() -> TestServer {
+    spawn_with_creator(None).await
+}
+
+async fn spawn_with_creator(creator: Option<[u8; 32]>) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("addr");
-    let app = build_router(AppState::new(test_config(address)))
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let state = AppState::new(test_config(address));
+    let state = match creator {
+        None => state,
+        Some(key) => state.with_groups(":memory:".as_ref(), key).expect("groups"),
+    };
+    let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -42,6 +50,56 @@ async fn spawn_server() -> TestServer {
         http_base: format!("http://{address}"),
         task,
     }
+}
+
+#[tokio::test]
+async fn native_groups_prove_identity_and_redeem_a_single_use_invitation() {
+    use clarity_client::presence::group_command;
+    use clarity_protocol::{GroupCommand, GroupError, GroupReply};
+    let owner = Identity::create("Owner", "desktop").unwrap();
+    let guest = Identity::create("Guest", "desktop").unwrap();
+    let server = spawn_with_creator(Some(owner.public_key())).await;
+    let config = |identity: &Identity| {
+        let mut config = presence_config(&server, identity);
+        config.url = config.url.replace("/presence", "/groups");
+        config
+    };
+    let create = GroupCommand::Create {
+        name: "Friends".into(),
+    };
+    assert_eq!(
+        group_command(config(&guest), create.clone()).await,
+        Err(GroupError::Forbidden)
+    );
+    let GroupReply::Snapshot { groups } = group_command(config(&owner), create).await.unwrap()
+    else {
+        panic!()
+    };
+    let group_id = groups[0].id.clone();
+    let GroupReply::InviteCreated { token, .. } = group_command(
+        config(&owner),
+        GroupCommand::CreateInvite {
+            group_id: group_id.clone(),
+            ttl_seconds: 3600,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    let join = GroupCommand::Redeem { token };
+    let GroupReply::Snapshot { groups } =
+        group_command(config(&guest), join.clone()).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(groups[0].id, group_id);
+    assert_eq!(groups[0].members.len(), 2);
+    assert_eq!(groups[0].channels.len(), 2);
+    assert_eq!(
+        group_command(config(&guest), join).await,
+        Err(GroupError::InvalidInvite)
+    );
 }
 
 fn test_config(address: SocketAddr) -> AppConfig {

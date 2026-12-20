@@ -1,0 +1,260 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import type { GroupCommand, GroupError, GroupSnapshot } from '@/generated/protocol';
+import { useSessionState } from '@/hooks/use-session-state';
+import { contactsStore, identityStore } from '@/lib/presence/presence-service';
+import { GroupsClient } from '@/features/groups/groups-client';
+import '@/styles/groups.css';
+
+const errors: Record<GroupError | 'connection', string> = {
+  invalid: 'Check the name or invitation and try again.',
+  forbidden: 'You do not have permission to make this change. Check your access with the group owner.',
+  notFound: 'This item is no longer available. Refresh your groups.',
+  conflict: 'This change conflicts with the current group. Refresh and try again.',
+  limitReached: 'The server limit has been reached.',
+  invalidInvite: 'This invitation is invalid, expired or revoked.',
+  unavailable: 'The group service is unavailable. Try again later.',
+  rateLimited: 'Too many requests. Wait a moment before retrying.',
+  connection: 'Could not connect to Groups. Check your connection and whether the server has Groups enabled. Reconnect to check any pending changes.',
+};
+
+const accent = 'shell-button shell-button--accent';
+const ghost = 'shell-button shell-button--ghost';
+const danger = 'shell-button shell-button--danger-ghost';
+type Send = (command: GroupCommand) => void;
+
+export function GroupsRoute() {
+  const identity = useSessionState(identityStore);
+  if (identity.status !== 'ready') return <p>Groups requires a device identity.</p>;
+  return (
+    <Groups key={identity.publicKeyBase64} publicKey={identity.publicKeyBase64} code={identity.friendCode} />
+  );
+}
+
+function Groups({ publicKey, code }: { publicKey: string; code: string }) {
+  const [client] = useState(() => new GroupsClient());
+  const state = useSessionState(client);
+  const connect = useCallback(() => client.connect({
+    publicKeyBase64: publicKey, friendCode: code, sign: payload => identityStore.sign(payload),
+  }), [client, publicKey, code]);
+  useEffect(() => {
+    connect();
+    return () => client.close();
+  }, [client, connect]);
+
+  return (
+    <div className="shell-page groups">
+      <h1>Private groups</h1>
+      <p className="shell-page__lede">
+        Join with an invitation from a friend. Groups and channels stay on this server.
+        Keep this device’s key to keep your membership.
+      </p>
+      <details>
+        <summary>Server setup</summary>
+        <p>To enable groups, the server operator sets GROUPS_CREATOR_KEY to the public key of the person who can create groups.</p>
+        <CopyValue label="Your public key" value={publicKey} />
+      </details>
+      {state.kind === 'failed' ? (
+        <section className="shell-panel">
+          <p role="alert">{errors[state.error]}</p>
+          <button className={accent} onClick={connect}>Reconnect</button>
+        </section>
+      ) : state.kind === 'ready' || state.kind === 'pending' ? (
+        <fieldset
+          disabled={state.kind === 'pending' && state.command.type !== 'list'}
+          aria-busy={state.kind === 'pending'}
+          onClickCapture={event => {
+            if (state.kind === 'pending' && event.target instanceof Element && event.target.closest('button')) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
+          onSubmitCapture={event => {
+            if (state.kind === 'pending') {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
+        >
+          <div className="friends-grid">
+            <section className="shell-panel">
+              <Entry label="Invitation code" action="Join group" onSubmit={token => client.send({ type: 'redeem', token })} secret />
+            </section>
+            <section className="shell-panel">
+              <Entry label="Group name" action="Create group" onSubmit={name => client.send({ type: 'create', name })} />
+              <p className="shell-panel__note">Requires the server’s creator key.</p>
+            </section>
+          </div>
+          <div className="groups-row">
+            <h2>Your groups ({state.groups.length})</h2>
+            <button className={ghost} onClick={() => client.send({ type: 'list' })}>Refresh</button>
+          </div>
+          {state.notice.kind === 'error' && (
+            <div className="groups-row shell-panel groups-notice" role="alert">
+              {errors[state.notice.error]}
+              <button className={ghost} onClick={client.dismiss}>Dismiss</button>
+            </div>
+          )}
+          {state.groups.map(group => (
+            <Group key={group.id} group={group} code={code} send={client.send}>
+              {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
+                <div role="status">
+                  <CopyValue label={'Invitation ' + state.notice.inviteId.slice(0, 8) + ' · share this code privately'} value={state.notice.token} />
+                  <button className={ghost} onClick={client.dismiss}>Hide code</button>
+                </div>
+              )}
+            </Group>
+          ))}
+        </fieldset>
+      ) : <p role="status">Connecting to Groups…</p>}
+    </div>
+  );
+}
+
+function CopyValue({ label, value }: { label: string; value: string }) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <div className="groups-row">
+      <label className="shell-field">
+        {label}
+        <input ref={input} readOnly value={value} onFocus={event => event.target.select()} />
+      </label>
+      <button className={ghost} onClick={() => {
+        input.current?.select();
+        void navigator.clipboard?.writeText(value).catch(() => input.current?.select());
+      }}>Copy</button>
+    </div>
+  );
+}
+
+function Entry({ label, action, onSubmit, secret = false, initial = '', children }: {
+  label: string; action: string; onSubmit: (value: string, data: FormData) => void;
+  secret?: boolean; initial?: string; children?: React.ReactNode;
+}) {
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const input = data.get('value');
+    const value = typeof input === 'string' ? input.trim() : '';
+    if (!value) return;
+    onSubmit(value, data);
+    if (!initial) event.currentTarget.reset();
+  }
+  return (
+    <form className="groups-row" onSubmit={submit}>
+      <label className="shell-field">
+        {label}
+        <input key={initial} name="value" autoComplete="off" spellCheck={false} maxLength={secret ? 256 : 48} required pattern=".*\S.*" defaultValue={initial} />
+      </label>
+      {children}
+      <button className={accent}>{action}</button>
+    </form>
+  );
+}
+
+function Group({ group, send, code, children }: {
+  group: GroupSnapshot; send: Send; code: string; children: React.ReactNode;
+}) {
+  const { contacts } = useSessionState(contactsStore);
+  const groupId = group.id;
+  const role = group.members.find(member => member.code === code)?.role;
+  const owner = role === 'owner';
+  const manage = owner || role === 'moderator';
+  function confirm(message: string, command: GroupCommand) {
+    if (window.confirm(message)) send(command);
+  }
+  return (
+    <section className="shell-panel" aria-label={group.name}>
+      <div className="groups-row">
+        <h2>{group.name}</h2>
+        <span>{role}</span>
+      </div>
+      {owner && (
+        <details>
+          <summary>Group settings</summary>
+          <Entry label="Group name" initial={group.name} action="Rename group" onSubmit={name => send({ type: 'rename', groupId, name })} />
+          <button className={danger} onClick={() => confirm('Permanently delete ' + group.name + ' and all its channels for everyone?', { type: 'delete', groupId })}>Delete group</button>
+        </details>
+      )}
+      <h3>Channels</h3>
+      {group.channels.length === 0 && <p>No channels yet.</p>}
+      {group.channels.map(channel => (
+        <div key={channel.id} className="groups-row">
+          <strong>{channel.name}</strong> {channel.kind}
+          {manage && (
+            <details>
+              <summary>Manage {channel.name}</summary>
+              <Entry label="Channel name" initial={channel.name} action="Rename" onSubmit={name => send({ type: 'renameChannel', groupId, channelId: channel.id, name })} />
+              <button className={danger} onClick={() => confirm('Delete channel ' + channel.name + '?', { type: 'deleteChannel', groupId, channelId: channel.id })}>Delete channel</button>
+            </details>
+          )}
+        </div>
+      ))}
+      {manage && (
+        <Entry label="New channel" action="Add channel" onSubmit={(name, data) => send({
+          type: 'createChannel', groupId, name, kind: data.get('kind') === 'voice' ? 'voice' : 'text',
+        })}>
+          <label className="shell-field">Type<select name="kind"><option value="text">Text</option><option value="voice">Voice</option></select></label>
+        </Entry>
+      )}
+      {manage && (
+        <>
+          <h3>Invitations</h3>
+          <p>Each code works once. Copy it before making another change.</p>
+          <form className="groups-row" onSubmit={event => {
+            event.preventDefault();
+            send({ type: 'createInvite', groupId, ttlSeconds: Number(new FormData(event.currentTarget).get('ttl')) });
+          }}>
+            <label className="shell-field">Expires after
+              <select name="ttl" defaultValue="86400">
+                <option value="3600">1 hour</option>
+                <option value="86400">1 day</option>
+                <option value="604800">7 days</option>
+              </select>
+            </label>
+            <button className={accent}>Create invitation</button>
+          </form>
+          {children}
+          {group.invites.map(invite => (
+            <div className="groups-row" key={invite.id}>
+              <span>{invite.id.slice(0, 8)} · Expires {new Date(invite.expiresAt * 1000).toLocaleString()}</span>
+              <button className={danger} onClick={() => send({ type: 'revokeInvite', groupId, inviteId: invite.id })}>Revoke</button>
+            </div>
+          ))}
+        </>
+      )}
+      <h3>Members ({group.members.length})</h3>
+      {group.members.map(member => {
+        const self = code === member.code;
+        const target = { groupId, code: member.code };
+        const name = self ? 'You' : contacts.find(contact => contact.code === member.code)?.name;
+        return (
+          <div className="groups-row" key={member.code}>
+            <strong>{name} {member.code}</strong>
+            <span>{member.role}</span>
+            {!self && owner && (
+              <>
+                <button className={ghost} onClick={() => send({ type: 'setRole', ...target, role: member.role === 'moderator' ? 'member' : 'moderator' })}>
+                  {member.role === 'moderator' ? 'Remove moderator' : 'Make moderator'}
+                </button>
+                <button className={ghost} onClick={() => confirm('Give ownership of ' + group.name + ' to ' + member.code + '? You will lose owner controls.', { type: 'transfer', ...target })}>Transfer ownership</button>
+              </>
+            )}
+            {!self && (owner || (manage && member.role === 'member')) && (
+              <>
+                <button className={danger} onClick={() => confirm('Remove ' + member.code + ' from this group?', { type: 'kick', ...target })}>Kick</button>
+                <button className={danger} onClick={() => confirm('Remove ' + member.code + ' and prevent rejoining?', { type: 'ban', ...target })}>Ban</button>
+              </>
+            )}
+          </div>
+        );
+      })}
+      {manage && group.bans.map(banned => (
+        <div className="groups-row" key={banned}>
+          Banned · {banned}
+          <button className={ghost} onClick={() => send({ type: 'unban', groupId, code: banned })}>Unban</button>
+        </div>
+      ))}
+      {!owner && <button className={danger} onClick={() => confirm('Leave ' + group.name + '? You will need a new invitation to return.', { type: 'leave', groupId })}>Leave group</button>}
+    </section>
+  );
+}

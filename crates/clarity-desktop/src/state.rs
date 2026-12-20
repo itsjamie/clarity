@@ -366,6 +366,7 @@ pub enum Screen {
     Home,
     Room,
     Friends,
+    Groups,
     Settings,
 }
 

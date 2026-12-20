@@ -1,0 +1,53 @@
+.groups {
+  overflow-wrap: anywhere;
+  color: var(--sh-text-mid);
+}
+
+.groups fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.groups summary {
+  cursor: pointer;
+  color: var(--sh-text-strong);
+  padding-block: 12px;
+}
+
+.groups .shell-panel {
+  min-width: 0;
+  margin-block: 12px;
+}
+
+.groups-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-block: 6px;
+  font-size: 14px;
+}
+
+.groups-row:has(.shell-field) { align-items: end; }
+.groups-row .shell-field { flex: 1 1 120px; min-width: 0; }
+.groups-row .shell-field input { box-sizing: border-box; min-width: 0; }
+.groups-row .shell-button { min-height: 40px; }
+.groups-row h2, .groups-row strong { margin: 0 auto 0 0; }
+.groups h2, .groups h3, .groups strong { color: var(--sh-text-strong); }
+.groups h3 { margin: 24px 0 8px; font-size: 15px; }
+.groups h2 { font-size: 19px; }
+.groups-notice { position: sticky; top: 8px; z-index: 1; color: var(--sh-danger); }
+
+.groups [aria-busy="true"] button {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+@media (max-width: 540px) {
+  .groups-row .shell-field { flex-basis: 100%; }
+  .groups .shell-field :is(input, select) { font-size: 16px; }
+  .groups .shell-button { min-height: 44px; }
+  .groups .friends-grid { gap: 0; margin-top: 8px; }
+}

@@ -1,5 +1,12 @@
 # Security model
 
+## Group access
+
+See [group permissions, identity checks and operator visibility](GROUPS.md).
+Guest room credentials cannot authenticate group requests. Group invitation
+codes are single-use bearer secrets. Send them privately and keep them out
+of URLs, logs, issue reports and screenshots.
+
 ## Credentials and invitations
 
 - Public room IDs contain 96 bits of OS randomness and are identifiers, not credentials.

@@ -42,6 +42,7 @@ export function ShellSidebar({
         <nav aria-label="Main navigation" className="shell-nav">
           <NavLink end to="/">Home</NavLink>
           <NavLink to="/friends">Friends{invites.length ? ' (' + invites.length + ')' : ''}</NavLink>
+          <NavLink to="/groups">Groups</NavLink>
           <NavLink to="/settings">Settings</NavLink>
         </nav>
       </div>

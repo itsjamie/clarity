@@ -1,6 +1,7 @@
 import { createBrowserRouter } from 'react-router-dom';
 
 import { FriendsRoute } from './routes/friends-route';
+import { GroupsRoute } from './routes/groups-route';
 import { HomeRoute } from './routes/home-route';
 import { LandingRoute } from './routes/landing-route';
 import { OnboardingRoute } from './routes/onboarding-route';
@@ -21,6 +22,7 @@ export const router = createBrowserRouter([
         children: [
           { index: true, element: <HomeRoute /> },
           { path: 'friends', element: <FriendsRoute /> },
+          { path: 'groups', element: <GroupsRoute /> },
           { path: 'settings', element: <SettingsRoute /> },
         ],
       },

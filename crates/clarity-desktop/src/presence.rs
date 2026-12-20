@@ -180,7 +180,7 @@ pub fn contact_codes(store: &Store) -> Vec<String> {
 
 /// Derives the presence WebSocket URL and Origin header from the configured
 /// signaling server (an `http`/`https` base URL).
-fn presence_endpoint(server: &str) -> Option<(String, String)> {
+pub(crate) fn presence_endpoint(server: &str) -> Option<(String, String)> {
     let origin = server.trim().trim_end_matches('/').to_owned();
     let ws = match origin.split_once("://") {
         Some(("https", rest)) => format!("wss://{rest}"),

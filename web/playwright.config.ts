@@ -1,10 +1,17 @@
 import { defineConfig, devices } from '@playwright/test';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
 
 const testServerPort = process.env.CLARITY_TEST_SERVER_PORT ?? '3000';
 const testServerOrigin = `http://127.0.0.1:${testServerPort}`;
 const testWebPort = process.env.CLARITY_TEST_WEB_PORT ?? '5173';
 const testWebOrigin = `http://127.0.0.1:${testWebPort}`;
-const isolated = process.env.CLARITY_FORCE_RELAY === '1' || process.env.CLARITY_TEST_ROTATION === '1';
+const groupTest = process.env.CLARITY_TEST_GROUPS === '1';
+const isolated = groupTest || process.env.CLARITY_FORCE_RELAY === '1' || process.env.CLARITY_TEST_ROTATION === '1';
+// Generate a disposable signing identity once for this isolated run. Workers
+// inherit it so the browser can import it into its test-only IndexedDB.
+if (groupTest && !process.env.CLARITY_TEST_GROUP_KEY) {
+  process.env.CLARITY_TEST_GROUP_KEY = JSON.stringify(generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' }));
+}
 const crossBrowser = process.env.CLARITY_CROSS_BROWSER === '1';
 
 export default defineConfig({
@@ -40,6 +47,8 @@ export default defineConfig({
         PUBLIC_BASE_URL: testServerOrigin,
         ALLOWED_ORIGINS: [testWebOrigin, testServerOrigin].join(','),
         AUTH_RATE_LIMIT: '100',
+        GROUPS_DB_PATH: `target/groups-test-${randomUUID()}.sqlite3`,
+        GROUPS_CREATOR_KEY: groupTest ? Buffer.from((JSON.parse(process.env.CLARITY_TEST_GROUP_KEY!) as { x: string }).x, 'base64url').toString('base64') : '',
       },
     },
     {

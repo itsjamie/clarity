@@ -26,8 +26,98 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::signaling::{Backoff, server_host, wait_out};
+use clarity_protocol::{
+    GroupCommand, GroupError, GroupReply, GroupRequest, GroupResponse, GroupResult,
+};
 
 pub use crate::signaling::Signer;
+
+/// Value for GROUPS_CREATOR_KEY when this device operates the server.
+pub fn group_creator_key(public_key: [u8; 32]) -> String {
+    BASE64.encode(public_key)
+}
+
+/// Issue exactly one private-group command on a fresh, dedicated socket.
+/// Never replay after timeout. The server may already have committed it.
+pub async fn group_command(
+    config: PresenceConfig,
+    command: GroupCommand,
+) -> Result<GroupReply, GroupError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        group_exchange(config, command),
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(Err(GroupError::Unavailable))
+}
+
+async fn group_exchange(
+    config: PresenceConfig,
+    command: GroupCommand,
+) -> Option<Result<GroupReply, GroupError>> {
+    let request = build_request(&config).ok()?;
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.ok()?;
+    let PresenceServerMessage::Challenge {
+        nonce,
+        protocol_version: PROTOCOL_VERSION,
+        ..
+    } = recv(&mut socket).await?
+    else {
+        return None;
+    };
+    let payload = clarity_protocol::identity_challenge_payload(
+        clarity_protocol::IDENTITY_CONTEXT_GROUPS,
+        &server_host(&config.url),
+        &nonce,
+    );
+    send(
+        &mut socket,
+        &PresenceClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            public_key: BASE64.encode(&config.public_key),
+            signature: BASE64.encode((config.sign)(payload.as_bytes())),
+        },
+    )
+    .await
+    .ok()?;
+    let PresenceServerMessage::Ready {
+        code,
+        protocol_version: PROTOCOL_VERSION,
+        ..
+    } = recv(&mut socket).await?
+    else {
+        return None;
+    };
+    if code != clarity_protocol::code::encode(&config.public_key) {
+        return None;
+    }
+    let request = GroupRequest {
+        request_id: 1,
+        command,
+    };
+    socket
+        .send(Message::text(serde_json::to_string(&request).ok()?))
+        .await
+        .ok()?;
+    loop {
+        match socket.next().await?.ok()? {
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Text(text) => {
+                let response: GroupResponse = serde_json::from_str(&text).ok()?;
+                if response.request_id != request.request_id {
+                    return None;
+                }
+                return Some(match response.result {
+                    GroupResult::Ok { reply } => Ok(reply),
+                    GroupResult::Error { error } => Err(error),
+                });
+            }
+            _ => return None,
+        }
+    }
+}
 
 /// Presence connection health. Each state is reported once, on entry:
 ///

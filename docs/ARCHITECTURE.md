@@ -12,6 +12,14 @@ Presenter == encrypted WebRTC media ==> Viewer 1..10
 
 Caddy terminates application HTTPS and proxies HTTP and WebSocket traffic. `clarity-server` serves the embedded React build and owns all application policy. Coturn provides STUN and TURN only. Media flows directly between browsers when ICE permits, or as encrypted packets through coturn. It never passes through Axum.
 
+## Group storage
+
+The [optional group service](GROUPS.md) uses a separate authenticated
+WebSocket and a single bounded worker thread for SQLite. Each request
+executes in an immediate transaction. The response snapshot reflects that
+transaction and is sent only after commit. No socket holds a cached role.
+Guest rooms, presence, media and room chat remain ephemeral.
+
 ## Rust workspace
 
 ### `clarity-protocol`

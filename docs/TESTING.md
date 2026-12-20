@@ -1,5 +1,17 @@
 # Verification guide
 
+## Private groups
+
+Run `cargo test --locked -p clarity-server` for permission, restart, ban,
+expiry, migration and simultaneous redemption coverage. In `web/`, run
+`pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts`
+with the test ports free. The test uses a fresh SQLite file in `target/`,
+a disposable owner and a second Chromium profile. It creates a channel,
+redeems a code, reloads and verifies removal on refresh. No real user keys
+or invitations are needed.
+
+## General setup
+
 Use an isolated profile, local test content and disposable credentials. Do
 not run load tests against a public instance. Install the [native prerequisites](../README.md)
 and use the Rust, Node and pnpm versions in [CI](../.github/workflows/ci.yml).

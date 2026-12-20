@@ -291,3 +291,20 @@ These were found and deliberately left alone, because changing them needs a prot
 - **Contacts have no "removed by them" state.** The store records only `pending` and `added_at` (`crates/clarity-identity`). A lapsed friend request therefore comes back as a fresh request after a server restart.
 - **The web presenter handles signaling messages unserialized.** Restarts are folded together, but a plain renegotiation can still overlap one.
 - **`gcc/`, the congestion-control port, keeps its internal flags.** They are part of the ported algorithm.
+
+## Desktop groups
+
+**Private groups, `View`** (`crates/clarity-desktop/src/groups.rs`)
+
+Opening sends List. Initial, Loaded and Failed accept a single request and
+move to Waiting. Only the matching reply channel can return the view to
+Loaded or Failed. A new identity or server drops the view. A timeout never
+replays a write. Unit tests cover concurrent starts, retirement and retry.
+
+## Browser groups
+
+**Private group session, `GroupsState`** (`web/src/features/groups/groups-machine.ts`)
+
+- Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data.
+- `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
+- `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.

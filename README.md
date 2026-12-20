@@ -188,7 +188,7 @@ This design does not provide verified viewer identity or application-layer end-t
 - Relayed sessions consume VPS ingress and egress and add latency.
 - Presentation requires a supported desktop browser or the native Linux or Windows client. Mobile browsers may view, but are not part of the tested support matrix.
 - Resolution, frame rate, codecs, hardware encoding, and system audio depend on the browser, operating system, source, and network.
-- There is no database, account system, recording, remote control, voice calling, SFU, or server-side transcoding.
+- Optional [private groups](docs/GROUPS.md) persist memberships, channel names and moderation data in SQLite. Guest rooms still expire. There is no recording, remote control, voice calling, SFU, or server-side transcoding.
 
 ## Development
 

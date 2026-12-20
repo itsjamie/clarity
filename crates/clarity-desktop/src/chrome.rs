@@ -97,6 +97,7 @@ fn window_title(state: &AppState) -> String {
             (Screen::Room, Session::Watching { view, .. }) => view.headline(),
             (Screen::Room, Session::None) => "Room",
             (Screen::Friends, _) => "Add friend",
+            (Screen::Groups, _) => "Private groups",
             (Screen::Settings, _) => "Settings",
         },
     };
@@ -570,6 +571,20 @@ fn friends_list(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         .count();
     if add_friend_button(ui, pal, invites).clicked() {
         state.go(Screen::Friends);
+    }
+    if ui
+        .selectable_label(
+            matches!(
+                state.mode,
+                Mode::Main {
+                    screen: Screen::Groups
+                }
+            ),
+            "Private groups",
+        )
+        .clicked()
+    {
+        state.go(Screen::Groups);
     }
 }
 

@@ -6,6 +6,29 @@ per-viewer WebRTC connections and optional TURN. A restart loses rooms.
 Local measurements support staging trials with synthetic content. They
 do not establish a public concurrency or bandwidth guarantee.
 
+## Private friend group trial — NO-GO
+
+- [x] Phase 1 increment. Authenticated [group management](GROUPS.md),
+  SQLite WAL, bounded requests, key pinning, roles, channels and single-use
+  invitations. Windows tests covered restart, simultaneous redemption,
+  expiry, revocation, ownership changes, bans and guest compatibility.
+  Two Chromium profiles exercised create, invite, join, reload and ban.
+  The native client redeemed an invitation against a real local server.
+- [ ] Next acceptance check. Link a second device, verify synchronized
+  membership after restart, revoke the device and test live access and
+  reconnect. Complete recovery, personal blocks, desktop management and
+  live rosters. Validate the production volume and perform a restore drill.
+- [ ] Phase 2. Compare SFU and direct voice, then validate ten participants,
+  controls, reconnect and audio isolation across web and desktop.
+- [ ] Phase 3. Durable channels and DMs, offline delivery and read state.
+  Run the consenting friend trial and record feedback.
+- [ ] Phase 4. Two concurrent shares inside a ten-person call.
+- [ ] Phase 5. Search, attachments, notifications and mobile usability.
+- [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
+
+Earlier results below cover guest screen sharing. They do not establish a
+group voice capacity, trial outcome or cost.
+
 ## Implemented and reviewed
 
 - [x] Enforce server-derived room deadlines and a 60-second recovery budget

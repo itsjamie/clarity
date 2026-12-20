@@ -1082,6 +1082,7 @@
 .shell-brand img { width: 34px; }
 .shell-nav {
   display: flex;
+  flex-wrap: wrap;
   gap: 3px;
   margin: 18px 0 2px;
   padding: 3px;
@@ -1090,7 +1091,8 @@
   background: var(--sh-panel);
 }
 .shell-nav a {
-  flex: 1;
+  flex: 1 0 auto;
+  padding-inline: 4px;
   border-radius: 6px;
   line-height: 34px;
   text-align: center;

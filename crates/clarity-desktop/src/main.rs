@@ -8,6 +8,7 @@
 
 mod capture;
 mod chrome;
+mod groups;
 mod host;
 mod presence;
 mod presenter;
@@ -156,6 +157,7 @@ struct ClarityApp {
     runtime: Option<tokio::runtime::Runtime>,
     presence: Option<presence::PresenceLink>,
     presence_binding: presence::Binding,
+    groups: groups::Groups,
 }
 
 impl ClarityApp {
@@ -167,6 +169,7 @@ impl ClarityApp {
             runtime: None,
             presence: None,
             presence_binding: presence::Binding::default(),
+            groups: groups::Groups::default(),
         }
     }
 
@@ -202,6 +205,7 @@ impl ClarityApp {
             .update(server, self.state.store.identity.as_ref())
         {
             self.presence = None;
+            self.groups = groups::Groups::default();
             self.state.presence_view = state::PresenceView::default();
             if self.state.store.identity.is_some()
                 && let Some(handle) = self.runtime()
@@ -452,6 +456,14 @@ impl eframe::App for ClarityApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drive_presence(ctx);
+        if !matches!(
+            self.state.mode,
+            Mode::Main {
+                screen: Screen::Groups
+            }
+        ) {
+            self.groups = groups::Groups::default();
+        }
         self.drive_session(ctx, frame);
         #[cfg(windows)]
         {
@@ -591,6 +603,14 @@ impl eframe::App for ClarityApp {
                     Screen::Home => screens::home(ui, &self.pal, &mut self.state),
                     Screen::Room => room::view(ui, &self.pal, &mut self.state),
                     Screen::Friends => screens::friends(ui, &self.pal, &mut self.state),
+                    Screen::Groups => {
+                        let runtime = self
+                            .runtime
+                            .as_ref()
+                            .filter(|_| !self.offline_mode())
+                            .map(|rt| rt.handle());
+                        self.groups.show(ui, &self.pal, &self.state.store, runtime);
+                    }
                     Screen::Settings => screens::settings(ui, &self.pal, &mut self.state),
                 },
             });

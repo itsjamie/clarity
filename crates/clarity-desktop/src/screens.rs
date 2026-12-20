@@ -1889,7 +1889,7 @@ fn create_identity(state: &mut AppState) {
 // --- Shared page scaffolding ---
 
 /// A vertically scrolling screen body with the design's outer padding.
-fn scrolled_page(ui: &mut egui::Ui, _pal: &Palette, body: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn scrolled_page(ui: &mut egui::Ui, _pal: &Palette, body: impl FnOnce(&mut egui::Ui)) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
