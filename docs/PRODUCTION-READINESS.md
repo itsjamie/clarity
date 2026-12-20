@@ -53,21 +53,58 @@ to reproduce them.
 | Builds | Windows release CLI, GUI, unsigned MSIX with SHA-256 checksum and embedded server passed. The Linux x86-64 server cross-built with a linker flag warning. Local production HTTP smoke passed for the frontend, health, readiness and metrics isolation. |
 | Operations | Compose rendering including monitoring, four Prometheus rules, workflow lint and local signed-bundle rejection tests passed. No image was published or deployed. |
 
+## Verification on merged main
+
+The following push workflows passed on `0228239` on 2026-12-20.
+
+- [x] [Linux CI](https://github.com/itsjamie/clarity/actions/runs/50589058571)
+  checked generated files, Rust and frontend validation, release builds,
+  container configuration and native TCP and browser-to-native TURN rotation.
+- [x] [Browser and TURN](https://github.com/itsjamie/clarity/actions/runs/50589058138)
+  exercised isolated coturn over UDP, TCP and trusted TLS, signaling loss,
+  ten-viewer isolation and Firefox and WebKit admission checks. Admission
+  checks allow an unsupported-browser result where WebRTC is unavailable.
+- [x] [Release checks](https://github.com/itsjamie/clarity/actions/runs/50589058199)
+  tested Secret Service migration, dependency advisories and disposable-key
+  bundle verification. The production image passed its smoke test, Trivy
+  scan and Rust inventory check. The push did not archive a release image.
+- [x] [Windows](https://github.com/itsjamie/clarity/actions/runs/50589058122)
+  ran desktop-independent tests and installed a development-signed MSIX
+  on a fresh VM. The interactive capture and nightly jobs were outside
+  this run. Locally, unsigned MSIX revision 21 passed checksum verification
+  and both packaged executables matched the Windows release binaries.
+- [x] The separate [candidate build](https://github.com/itsjamie/clarity/actions/runs/50635268411)
+  scanned and archived the server image and packaged the Linux CLI and GUI.
+  The downloaded candidate matched the full commit and all five manifest
+  checksums. The Docker archive tag and configuration matched IMAGE and
+  IMAGE_ID. The configuration and layer hashes matched their blob names.
+  This unsigned candidate still requires publisher verification and signing.
+
 ## Endurance
 
-- [ ] Complete eight hours of decoded synthetic native media and verify
-  natural expiration at both ends. An interrupted first run reached 18
-  minutes. A separate run started at 04:30 UTC using the development
-  build before the final dependency and presence changes. Record completed
-  results independently.
+- [x] Two independent [native endurance tests](NATIVE.md#synthetic-endurance-check)
+  each completed 28,800 seconds with 28,792 one-second samples containing
+  fresh decoded video. The presenter and viewer both reported room expiry
+  in each run. Neither triggered the ten-second stall threshold. An earlier
+  interrupted 18-minute trial is excluded.
+
+| Windows x64 build, start (UTC) | Working set (MiB) | Private bytes (MiB) | Handles |
+| --- | ---: | ---: | ---: |
+| Development before final dependency and presence changes, 04:30 | 221.40–223.77 | 628.04–629.08 | 964–1,049 |
+| Merged `0228239`, 06:06 | 219.85–221.76 | 625.90–626.96 | 965–1,050 |
+
+Both runs started on 2026-12-20 and overlapped on one machine. Each
+process included the test server and both native peers. Ranges use 470
+minute samples per process after discarding the first ten. CPU was only
+spot-checked. This measures synthetic direct VP8 continuity and cleanup.
+It does not establish frame rate, sustained relay capacity, physical
+capture reliability or behavior during suspend.
 
 ## External release gates
 
-- [ ] Run all hosted workflows on the exact candidate. Build, smoke-test
-  and scan the Docker image on Linux. Verify Secret Service migration,
-  Linux GUI and CLI packaging and the monitored Compose rollback procedure.
-- [ ] Run isolated coturn UDP, TCP and trusted TLS on Linux, then check
-  paths across real networks, certificate renewal, port and bandwidth
+- [ ] Rehearse the monitored Compose upgrade, drain and rollback with the
+  archived image. Repeat CI and candidate verification if the commit changes.
+- [ ] Check TURN paths across real networks, certificate renewal, port and bandwidth
   headroom and sustained ten-viewer load on the deployment host. Include
   native UDP, mixed-client rotation and repeated network interruption.
 - [ ] Complete the interactive [hardware matrix](TESTING.md) on Windows
