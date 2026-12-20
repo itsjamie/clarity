@@ -40,6 +40,8 @@ pub struct GroupMember {
     // Only the caller's outgoing block, never the peer's private choice.
     #[serde(default)]
     pub blocked: bool,
+    #[serde(default)]
+    pub online: bool,
 }
 
 /// Revocation metadata only. A snapshot never contains an invite token.
@@ -54,6 +56,8 @@ pub struct GroupInvite {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct GroupSnapshot {
+    #[serde(default, rename = "showPresence")]
+    pub show_presence: bool,
     pub id: String,
     pub name: String,
     pub channels: Vec<GroupChannel>,
@@ -84,6 +88,10 @@ pub struct GroupRequest {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    SetPresence {
+        group_id: String,
+        visible: bool,
+    },
     ListBlocks,
     Block {
         code: String,

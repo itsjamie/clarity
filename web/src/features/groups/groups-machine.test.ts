@@ -2,7 +2,7 @@ import type { GroupCommand, GroupResult, GroupSnapshot } from '@/generated/proto
 import { transition, type GroupsState } from './groups-machine';
 
 const group: GroupSnapshot = {
-  id: 'id', name: 'Friends', members: [], bans: [], channels: [],
+  id: 'id', name: 'Friends', members: [], bans: [], channels: [], showPresence: false,
   invites: [{ id: 'invite', expiresAt: 123 }],
 };
 const snapshot: GroupResult = { type: 'ok', reply: { type: 'snapshot', groups: [group] } };

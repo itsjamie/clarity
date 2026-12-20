@@ -22,13 +22,67 @@ use clarity_protocol::{
     ErrorCode, GroupCommand, GroupError, GroupReply, GroupRequest, GroupResponse, GroupResult,
     IDENTITY_CONTEXT_GROUPS, PROTOCOL_VERSION, PresenceServerMessage,
 };
-use std::{net::SocketAddr, path::Path};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone)]
 pub(crate) struct Groups {
     creator: [u8; 32],
     queue: mpsc::Sender<Job>,
+    online: Online,
+}
+
+/// Live presence sockets by verified signing key. Concurrent tabs hold
+/// separate leases. No status or last-seen timestamp is written to disk.
+#[derive(Clone, Default)]
+pub(super) struct Online(Arc<Mutex<HashMap<[u8; 32], usize>>>);
+
+struct Connection {
+    online: Online,
+    key: [u8; 32],
+}
+
+impl Online {
+    fn enter(&self, key: [u8; 32]) -> impl Drop + use<> {
+        *self.0.lock().expect("online keys").entry(key).or_default() += 1;
+        Connection {
+            online: self.clone(),
+            key,
+        }
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.0.lock().expect("online keys").contains_key(key)
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut keys = self.online.0.lock().expect("online keys");
+        if let Some(count) = keys.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                keys.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[test]
+fn online_status_ends_when_the_last_matching_socket_drops() {
+    let online = Online::default();
+    let first = online.enter([1; 32]);
+    let second = online.enter([1; 32]);
+    drop(first);
+    assert!(online.contains(&[1; 32]));
+    assert!(!online.contains(&[2; 32]));
+    drop(second);
+    assert!(!online.contains(&[1; 32]));
 }
 
 enum Job {
@@ -43,6 +97,13 @@ enum Job {
 }
 
 impl Groups {
+    pub(crate) fn connected(&self, public_key: &str) -> Option<impl Drop + use<>> {
+        Some(
+            self.online
+                .enter(STANDARD.decode(public_key).ok()?.try_into().ok()?),
+        )
+    }
+
     pub(crate) fn from_env(
         presence: clarity_core::PresenceRegistry,
     ) -> anyhow::Result<Option<Self>> {
@@ -84,6 +145,8 @@ impl Groups {
             .initialize_blocks(store.blocks()?)
             .map_err(|_| anyhow::anyhow!("Cannot initialize presence blocks"))?;
         let runtime = tokio::runtime::Handle::current();
+        let online = Online::default();
+        let active = online.clone();
         let (queue, mut jobs) = mpsc::channel(64);
         std::thread::Builder::new()
             .name("groups-sqlite".into())
@@ -98,8 +161,14 @@ impl Groups {
                 {
                     if !response.is_closed() {
                         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                        let result =
-                            store.execute_as(&code, &key, acting_for.as_deref(), command, now);
+                        let result = store.execute_as(
+                            &code,
+                            &key,
+                            acting_for.as_deref(),
+                            command,
+                            now,
+                            &active,
+                        );
                         // Serialize policy changes with writes. A successful response
                         // means live sessions have also had their visibility updated.
                         let result = result.and_then(|commit| {
@@ -115,7 +184,11 @@ impl Groups {
                 }
                 drop(store);
             })?;
-        Ok(Self { creator, queue })
+        Ok(Self {
+            creator,
+            queue,
+            online,
+        })
     }
 
     pub(crate) async fn shutdown(&self) {

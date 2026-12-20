@@ -5,7 +5,7 @@ use clarity_client::presence::{
 };
 use clarity_identity::Store;
 use clarity_protocol::{
-    ChannelKind, GroupCommand, GroupError, GroupReply, GroupRole, GroupSnapshot,
+    ChannelKind, GroupCommand, GroupError, GroupMember, GroupReply, GroupRole, GroupSnapshot,
 };
 use tokio::sync::oneshot;
 
@@ -336,6 +336,16 @@ impl Groups {
                 ui.push_id(&group.id, |ui| {
                     ui.separator();
                     ui.label(heading(&group.name, 20.0, pal.text_bright));
+                    // Only the server snapshot persists the choice. A failed
+                    // write never leaves an optimistic local visibility flag.
+                    let mut visible = group.show_presence;
+                    if ui.checkbox(&mut visible, "Show me online in this group from this device").changed() {
+                        action = Some(GroupCommand::SetPresence {
+                            group_id: group.id.clone(),
+                            visible,
+                        });
+                    }
+                    ui.small("Applies to this account while connected, even outside Groups. Refresh to update the roster.");
                     let role = group
                         .members
                         .iter()
@@ -344,7 +354,7 @@ impl Groups {
                     for channel in &group.channels {
                         ui.label(format!("{:?}   {}", channel.kind, channel.name));
                     }
-                    members(ui, store, group, role, &code, &mut action);
+                    members(ui, pal, store, group, role, &code, &mut action);
                     if matches!(role, Some(GroupRole::Owner | GroupRole::Moderator)) {
                         manage(
                             ui,
@@ -409,8 +419,21 @@ fn confirmed(ui: &mut egui::Ui, label: &str, confirm: &str) -> bool {
     .unwrap_or(false)
 }
 
+fn visible_online(member: &GroupMember) -> bool {
+    member.online && !member.blocked
+}
+
+fn roster_title(members: &[GroupMember]) -> String {
+    let count = members
+        .iter()
+        .filter(|member| visible_online(member))
+        .count();
+    format!("Members ({}) · {count} online", members.len())
+}
+
 fn members(
     ui: &mut egui::Ui,
+    pal: &Palette,
     store: &Store,
     group: &GroupSnapshot,
     role: Option<GroupRole>,
@@ -419,7 +442,8 @@ fn members(
 ) {
     let owner = role == Some(GroupRole::Owner);
     let group_id = &group.id;
-    ui.collapsing(format!("{} members", group.members.len()), |ui| {
+    let roster = egui::CollapsingHeader::new(roster_title(&group.members)).id_salt("members");
+    roster.show(ui, |ui| {
         for member in &group.members {
             let code = &member.code;
             ui.push_id(code, |ui| {
@@ -428,6 +452,9 @@ fn members(
                         ui.label(name);
                     }
                     ui.label(format!("{}   {:?}", code, member.role));
+                    if visible_online(member) {
+                        ui.colored_label(pal.green, "Online");
+                    }
                     if code == actor {
                         return;
                     }
@@ -624,6 +651,21 @@ fn explanation(error: GroupError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_counts_only_visible_online_members() {
+        let entry = |online, blocked| GroupMember {
+            code: "clr-ABCD-EFGH".into(),
+            role: GroupRole::Member,
+            online,
+            blocked,
+        };
+        assert_eq!(roster_title(&[]), "Members (0) · 0 online");
+        let members = [entry(true, false), entry(false, false), entry(true, true)];
+        assert_eq!(roster_title(&members), "Members (3) · 1 online");
+        assert!(!visible_online(&members[1]));
+        assert!(!visible_online(&members[2]));
+    }
 
     #[test]
     fn personal_blocks_use_canonical_codes_and_reject_self() {

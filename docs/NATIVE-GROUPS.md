@@ -18,6 +18,20 @@ you a different identity.
   the local view. Each command opens a new authenticated socket. After
   a timeout, refresh before trying again because a write may have succeeded.
 
+## Online status
+
+Select **Show me online in this group from this device** to share your
+status with that group's members. The default is off. Choose separately
+for each group, account and device. Closing Groups still leaves you visible
+while the app's presence connection is active. Turn off the setting on each
+device you want to hide. Other opted-in devices can keep your account online.
+
+**Refresh** updates the online count and the **Online** labels in Members.
+An absent label can mean offline, private or blocked. A personal block hides
+online status in both directions.
+
+## Managing a group
+
 Under **Members**, use the controls for your role to manage membership,
 transfer ownership or leave. Under **Manage channels and invites**, type
 a new name and select Rename beside a channel or Rename group. See

@@ -34,6 +34,12 @@ test('create a group, join from another profile and revoke live access', async (
   const group = page.getByRole('region', { name: title });
   await group.getByLabel('New channel').fill('weekend');
   await group.getByRole('button', { name: 'Add channel' }).click();
+  const shareStatus = group.getByRole('checkbox', { name: 'Show me online from this device' });
+  await expect(shareStatus).not.toBeChecked();
+  // The controlled checkbox changes only after the server commits consent.
+  await shareStatus.click();
+  await expect(shareStatus).toBeChecked();
+  await expect(group.getByText('Online', { exact: true })).toBeVisible();
   await group.getByRole('button', { name: 'Create invitation' }).click();
   const token = await page.locator('[role=status] input[readonly]').inputValue();
   const friend = await browser.newPage({ baseURL });
@@ -47,10 +53,13 @@ test('create a group, join from another profile and revoke live access', async (
     await expect(friend.getByText('weekend', { exact: true })).toBeVisible();
     await friend.reload();
     await expect(friend.getByText('weekend', { exact: true })).toBeVisible();
+    await expect(friend.getByText('Online', { exact: true })).toBeVisible();
     friend.once('dialog', dialog => dialog.accept());
     await friend.getByRole('button', { name: 'Block', exact: true }).click();
     await expect(friend.getByText('Blocked codes (1/64)')).toBeVisible();
     await friend.reload();
+    await expect(friend.getByText('Blocked', { exact: true })).toBeVisible();
+    await expect(friend.getByText('Online', { exact: true })).toHaveCount(0);
     await friend.getByRole('button', { name: 'Review blocks' }).click();
     await expect(friend.getByText('Blocked codes (1/64)')).toBeVisible();
     friend.once('dialog', dialog => dialog.accept());

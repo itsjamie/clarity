@@ -260,7 +260,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </div>
           )}
           {state.groups.map(group => (
-            <Group key={group.id} group={group} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
+            <Group key={group.id} group={group} busy={state.kind === 'pending'} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
                   <CopyValue label={'Invitation ' + state.notice.inviteId.slice(0, 8) + ' · share this code privately'} value={state.notice.token} />
@@ -316,14 +316,16 @@ function Entry({ label, action, onSubmit, secret = false, initial = '', children
   );
 }
 
-function Group({ group, send, code, children }: {
-  group: GroupSnapshot; send: Send; code: string; children: React.ReactNode;
+function Group({ group, send, code, busy, children }: {
+  group: GroupSnapshot; send: Send; code: string; busy: boolean; children: React.ReactNode;
 }) {
   const { contacts } = useSessionState(contactsStore);
   const groupId = group.id;
   const role = group.members.find(member => member.code === code)?.role;
   const owner = role === 'owner';
   const manage = owner || role === 'moderator';
+  const online = group.members.filter(member => member.online && !member.blocked);
+  const remaining = group.members.filter(member => !member.online || member.blocked);
   function confirm(message: string, command: GroupCommand) {
     if (window.confirm(message)) send(command);
   }
@@ -331,8 +333,23 @@ function Group({ group, send, code, children }: {
     <section className="shell-panel" aria-label={group.name}>
       <div className="groups-row">
         <h2>{group.name}</h2>
+        <span className={online.length ? 'groups-online' : undefined}>{online.length} online</span>
         <span>{role}</span>
       </div>
+      <label className="groups-visibility">
+        <input
+          type="checkbox"
+          checked={group.showPresence}
+            disabled={busy}
+          aria-describedby={'visibility-' + groupId}
+          onChange={event => send({ type: 'setPresence', groupId, visible: event.target.checked })}
+        />
+        Show me online from this device
+      </label>
+      <p id={'visibility-' + groupId} className="shell-panel__note">
+        Members can see when this account is connected to Clarity, even outside Groups.
+        Other devices have their own setting. Blocks hide status both ways.
+      </p>
       {owner && (
         <details>
           <summary>Group settings</summary>
@@ -388,13 +405,14 @@ function Group({ group, send, code, children }: {
         </>
       )}
       <h3>Members ({group.members.length})</h3>
-      {group.members.map(member => {
+      {[...online, ...remaining].map(member => {
         const self = code === member.code;
         const target = { groupId, code: member.code };
         const name = self ? 'You' : contacts.find(contact => contact.code === member.code)?.name;
         return (
           <div className="groups-row" key={member.code}>
             <strong>{name} {member.code}</strong>
+            {member.online && !member.blocked && <span className="groups-online">Online</span>}
             <span>{member.role}</span>
             {!self && (member.blocked ? <span>Blocked</span> : (
               <button className={ghost} onClick={() => confirm(

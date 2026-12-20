@@ -25,8 +25,15 @@ do not establish a public concurrency or bandwidth guarantee.
 - [x] Schema 4 personal blocks. Real presence sockets lost visibility in
   both directions. Blocks survived group deletion and restart. Unblocking
   restored mutual visibility without a new subscription.
-- [ ] Next acceptance checks. Cross-device
-  presence and live rosters. Validate the production volume and restore.
+- [x] Schema 5 opt-in member availability. Chromium exercised opt-in,
+  visibility from another profile and suppression after blocking. Unit
+  tests cover multiple sockets, grant revocation and group isolation.
+- [x] Local Windows verification for the roster milestone. All 454
+  non-ignored Rust workspace tests passed including TLS and capture.
+  Ten were ignored. Formatting, workspace Clippy, 312 web tests, lint,
+  types, the production frontend build and three Chromium flows passed.
+- [ ] Live voice and sharing indicators, sidebar integration, desktop
+  interaction, production volume and restore verification.
 - [ ] Phase 2. Compare SFU and direct voice, then validate ten participants,
   controls, reconnect and audio isolation across web and desktop.
 - [ ] Phase 3. Durable channels and DMs, offline delivery and read state.

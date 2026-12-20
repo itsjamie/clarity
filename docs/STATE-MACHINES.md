@@ -296,6 +296,12 @@ These were found and deliberately left alone, because changing them needs a prot
 
 ## Desktop groups
 
+Group availability is a projection of device consent, membership, blocks
+and authenticated presence connections. The last socket for a signing key
+removes its in-memory entry. The browser and desktop use the server's
+acknowledged snapshot for the checkbox. A new block hides online status
+immediately. Removing a block waits for the next snapshot.
+
 **Private groups, `View`** (`crates/clarity-desktop/src/groups.rs`)
 
 Opening sends List. Initial, Loaded and Failed accept a single request and

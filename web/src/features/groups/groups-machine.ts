@@ -81,7 +81,10 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         const { codes } = result.reply;
         const groups = state.groups.map(group => ({
           ...group,
-          members: group.members.map(member => ({ ...member, blocked: codes.includes(member.code) })),
+          members: group.members.map(member => {
+            const blocked = codes.includes(member.code);
+            return { ...member, blocked, online: member.online && !blocked };
+          }),
         }));
         return { kind: 'ready', groups, notice: { kind: 'blocks', codes } };
       }

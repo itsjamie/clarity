@@ -77,6 +77,22 @@ configured for creation could then create new groups. Leaving the last
 group invalidates the recovery code. Without a valid code or the primary
 key, access to the account cannot be recovered through this flow.
 
+## Online roster
+
+**Show me online from this device** is off by default. Enable it separately
+for each group and signing device. Members can then see the selected group
+identity online whenever this device has a live Clarity presence connection,
+even after leaving the Groups screen. Each device makes its own choice.
+Switching the displayed account does not withdraw earlier consent. Turn
+off the setting before switching if needed.
+
+Online means at least one authorized, opted-in device is connected. A hidden
+member and an offline member look the same. Neither last-seen timestamps
+nor room details appear here. Blocking hides status both ways. Revoking a
+device, recovering an account or removing a membership clears the affected
+consents. The server stores consent and discards live status on restart.
+Browser snapshots update every 30 seconds. Refresh manually on desktop.
+
 ## Personal blocks
 
 Select **Block** beside another member or enter a friend code in Groups.

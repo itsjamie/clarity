@@ -2,6 +2,7 @@
 //! authorization and builds its caller's snapshot in the same transaction.
 use std::{path::Path, time::Duration};
 
+use super::Online;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clarity_protocol::{
     ChannelKind, GroupChannel, GroupCommand, GroupError, GroupInvite, GroupMember, GroupReply,
@@ -60,7 +61,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=4).contains(&version),
+            (0..=5).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -74,6 +75,9 @@ impl Store {
         }
         if version < 4 {
             tx.execute_batch(include_str!("blocks.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("roster.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -91,7 +95,7 @@ impl Store {
         command: GroupCommand,
         now: i64,
     ) -> Result<GroupReply, GroupError> {
-        self.execute_as(actor, public_key, None, command, now)
+        self.execute_as(actor, public_key, None, command, now, &Online::default())
             .map(|commit| commit.reply)
     }
 
@@ -102,11 +106,12 @@ impl Store {
         acting_for: Option<&str>,
         command: GroupCommand,
         now: i64,
+        online: &Online,
     ) -> Result<Commit, GroupError> {
         if public_key.len() != 32 || code::encode(public_key) != actor {
             return Err(GroupError::Forbidden);
         }
-        self.run(actor, public_key, acting_for, command, now)
+        self.run(actor, public_key, acting_for, command, now, online)
             .map_err(|e| e.0)
     }
 
@@ -117,6 +122,7 @@ impl Store {
         acting_for: Option<&str>,
         command: GroupCommand,
         now: i64,
+        online: &Online,
     ) -> DbResult<Commit> {
         let tx = self
             .0
@@ -203,8 +209,8 @@ impl Store {
                 params![actor, key],
             )?;
         }
-        let token = apply(&tx, actor, acting_for.map(|_| key), command, now)?;
-        let groups = snapshot(&tx, actor, signer, now)?;
+        let token = apply(&tx, actor, acting_for.map(|_| key), key, command, now)?;
+        let groups = snapshot(&tx, actor, signer, key, now, online)?;
         tx.commit()?;
         Ok(match token {
             Some((invite_id, token)) => GroupReply::InviteCreated {
@@ -241,7 +247,8 @@ fn authorize_device(
         }
         // List filters each row. Redemption checks the group after token lookup.
         List | Redeem { .. } | Block { .. } | Unblock { .. } | ListBlocks => return Ok(()),
-        Rename { group_id, .. }
+        SetPresence { group_id, .. }
+        | Rename { group_id, .. }
         | Delete { group_id }
         | CreateChannel { group_id, .. }
         | RenameChannel { group_id, .. }
@@ -487,6 +494,7 @@ fn member(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
         code: row.get(0)?,
         role,
         blocked: row.get(3)?,
+        online: false,
     })
 }
 
@@ -566,12 +574,28 @@ fn apply(
     db: &Connection,
     actor: &str,
     device: Option<&[u8]>,
+    key: &[u8],
     command: GroupCommand,
     now: i64,
 ) -> DbResult<Option<(String, String)>> {
     use GroupCommand::*;
     match command {
         List => (),
+        SetPresence { group_id, visible } => {
+            role(db, &group_id, actor)?;
+            if visible {
+                db.execute(
+                    "INSERT INTO roster_consent(group_id,account,signer,signer_code)
+                    VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
+                    params![group_id, actor, key, code::encode(key)],
+                )?;
+            } else {
+                db.execute(
+                    "DELETE FROM roster_consent WHERE group_id=?1 AND account=?2 AND signer=?3",
+                    params![group_id, actor, key],
+                )?;
+            }
+        }
         Block { .. }
         | Unblock { .. }
         | ListBlocks
@@ -802,7 +826,14 @@ fn rows<T>(
     db.prepare_cached(query)?.query_map(args, map)?.collect()
 }
 
-fn snapshot(db: &Connection, actor: &str, signer: &str, now: i64) -> DbResult<Vec<GroupSnapshot>> {
+fn snapshot(
+    db: &Connection,
+    actor: &str,
+    signer: &str,
+    key: &[u8],
+    now: i64,
+    online: &Online,
+) -> DbResult<Vec<GroupSnapshot>> {
     let memberships = rows(
         db,
         "SELECT id,name,code=owner OR moderator FROM groups JOIN members ON id=group_id
@@ -830,7 +861,7 @@ fn snapshot(db: &Connection, actor: &str, signer: &str, now: i64) -> DbResult<Ve
                 })
             },
         )?;
-        let members = rows(
+        let mut members = rows(
             db,
             "SELECT code,code=owner,moderator,
                 EXISTS(SELECT 1 FROM blocks WHERE account=?2 AND target=members.code)
@@ -839,7 +870,30 @@ fn snapshot(db: &Connection, actor: &str, signer: &str, now: i64) -> DbResult<Ve
             [id.as_str(), actor],
             member,
         )?;
+        let show_presence = exists(
+            db,
+            "SELECT 1 FROM roster_consent WHERE group_id=?1 AND account=?2 AND signer=?3",
+            params![id, actor, key],
+        )?;
+        // A block on either account or physical signer hides the pair. Only
+        // consent for this group can contribute to its projected online bit.
+        let mut active = std::collections::HashSet::new();
+        let mut roster = db.prepare_cached("SELECT account,signer FROM roster_consent c
+            WHERE group_id=?1
+            AND NOT EXISTS(SELECT 1 FROM blocks b WHERE b.account IN (?2,?3) AND b.target IN (c.account,c.signer_code))
+            AND NOT EXISTS(SELECT 1 FROM blocks b WHERE b.account IN (c.account,c.signer_code) AND b.target IN (?2,?3))
+            AND NOT EXISTS(SELECT 1 FROM bans WHERE group_id=?1 AND code=c.signer_code)")?;
+        let mut consenting = roster.query(params![id, actor, signer])?;
+        while let Some(row) = consenting.next()? {
+            if online.contains(&row.get::<_, [u8; 32]>(1)?) {
+                active.insert(row.get::<_, String>(0)?);
+            }
+        }
+        for member in &mut members {
+            member.online = active.contains(&member.code);
+        }
         let mut group = GroupSnapshot {
+            show_presence,
             id,
             name,
             channels,
@@ -896,8 +950,15 @@ mod tests {
             root: u8,
             command: GroupCommand,
         ) -> Result<GroupReply, GroupError> {
-            self.execute_as(&identity(n), &[n; 32], Some(&key(root)), command, 100)
-                .map(|commit| commit.reply)
+            self.execute_as(
+                &identity(n),
+                &[n; 32],
+                Some(&key(root)),
+                command,
+                100,
+                &Online::default(),
+            )
+            .map(|commit| commit.reply)
         }
         fn memory() -> Self {
             Self::open(Path::new(":memory:")).unwrap()
@@ -940,6 +1001,133 @@ mod tests {
             let token = self.invite(1, id);
             self.act(n, Redeem { token }).unwrap();
         }
+    }
+
+    #[test]
+    fn roster_consent_is_scoped_to_group_and_signer_and_respects_both_block_directions() {
+        let mut db = Store::memory();
+        let first = db.create();
+        let second = db.create();
+        db.add(2, &first);
+        db.add(2, &second);
+        let online = Online::default();
+        let connected = online.enter([1; 32]);
+        let visible = |db: &mut Store| {
+            let reply = db
+                .execute_as(&identity(2), &[2; 32], None, List, 100, &online)
+                .unwrap()
+                .reply;
+            let GroupReply::Snapshot { groups } = reply else {
+                panic!()
+            };
+            assert!(groups.iter().all(|g| !g.show_presence));
+            groups
+                .iter()
+                .map(|g| g.members.iter().any(|m| m.online && m.code == identity(1)))
+                .collect::<Vec<_>>()
+        };
+        let toggle = |visible| SetPresence {
+            group_id: first.clone(),
+            visible,
+        };
+        assert_eq!(db.act(3, toggle(true)), Err(GroupError::Forbidden));
+        assert_eq!(visible(&mut db), [false, false]);
+        db.act(1, toggle(true)).unwrap();
+        assert!(db.groups(1)[0].show_presence);
+        assert_eq!(visible(&mut db), [true, false]);
+        for (from, to) in [(1, 2), (2, 1)] {
+            db.act(from, Block { code: identity(to) }).unwrap();
+            assert_eq!(visible(&mut db), [false, false]);
+            db.act(from, Unblock { code: identity(to) }).unwrap();
+            assert_eq!(visible(&mut db), [true, false]);
+        }
+        drop(connected);
+        assert_eq!(visible(&mut db), [false, false]);
+        let _connected = online.enter([1; 32]);
+        db.act(1, toggle(false)).unwrap();
+        assert_eq!(visible(&mut db), [false, false]);
+    }
+
+    #[test]
+    fn revoked_banned_or_recovered_signers_cannot_republish_old_consent() {
+        let mut db = Store::memory();
+        let id = db.create();
+        db.add(2, &id);
+        db.add(3, &id);
+        db.act(1, link(2)).unwrap();
+        let online = Online::default();
+        let _connected = online.enter([2; 32]);
+        let published = |db: &mut Store| {
+            let reply = db
+                .execute_as(&identity(3), &[3; 32], None, List, 100, &online)
+                .unwrap()
+                .reply;
+            let GroupReply::Snapshot { groups } = reply else {
+                panic!()
+            };
+            groups[0].members.iter().any(|m| m.online)
+        };
+        let enable = || SetPresence {
+            group_id: id.clone(),
+            visible: true,
+        };
+        db.act(1, enable()).unwrap();
+        assert!(!published(&mut db));
+        db.delegated(2, 1, enable()).unwrap();
+        assert!(published(&mut db));
+        db.act(1, RevokeDevice { public_key: key(2) }).unwrap();
+        db.act(1, link(2)).unwrap();
+        assert!(!published(&mut db));
+        db.delegated(2, 1, enable()).unwrap();
+        db.act(
+            1,
+            Ban {
+                group_id: id.clone(),
+                code: identity(2),
+            },
+        )
+        .unwrap();
+        assert_eq!(db.delegated(2, 1, enable()), Err(GroupError::Forbidden));
+        db.act(
+            1,
+            Unban {
+                group_id: id.clone(),
+                code: identity(2),
+            },
+        )
+        .unwrap();
+        assert!(!published(&mut db));
+        let _primary = online.enter([1; 32]);
+        assert!(published(&mut db));
+        let GroupReply::RecoveryIssued { token } = db.act(1, IssueRecovery).unwrap() else {
+            panic!()
+        };
+        db.act(4, Recover { token }).unwrap();
+        assert!(!published(&mut db));
+        db.act(3, enable()).unwrap();
+        db.act(
+            3,
+            Leave {
+                group_id: id.clone(),
+            },
+        )
+        .unwrap();
+        let token = match db
+            .delegated(
+                4,
+                1,
+                CreateInvite {
+                    group_id: id,
+                    ttl_seconds: 60,
+                },
+            )
+            .unwrap()
+        {
+            GroupReply::InviteCreated { token, .. } => token,
+            _ => panic!(),
+        };
+        db.act(3, Redeem { token }).unwrap();
+        assert!(!db.groups(3)[0].show_presence);
     }
 
     #[test]
@@ -1093,14 +1281,27 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
-        let before = snapshot(&old.0, &identity(1), &identity(1), 100).unwrap();
+        let before = vec![GroupSnapshot {
+            id: id.clone(),
+            name: "Existing".into(),
+            show_presence: false,
+            members: vec![GroupMember {
+                code: identity(1),
+                role: GroupRole::Owner,
+                blocked: false,
+                online: false,
+            }],
+            channels: vec![],
+            bans: vec![],
+            invites: vec![],
+        }];
         drop(old);
 
         let mut db = Store::open(&path).unwrap();
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            4
+            5
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -1413,7 +1614,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=5").unwrap();
+        db.0.execute_batch("PRAGMA user_version=6").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

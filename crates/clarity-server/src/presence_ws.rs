@@ -122,8 +122,8 @@ async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::l
         }
         result = authenticate(&mut stream, &challenge, &identity_hosts, IDENTITY_CONTEXT_PRESENCE, state.config.websocket_auth_timeout) => result,
     };
-    let code = match authentication {
-        Ok((code, _)) => code,
+    let (code, public_key) = match authentication {
+        Ok(identity) => identity,
         Err(reason) => {
             let _ = outbound_tx.send(presence_error(reason)).await;
             finish(outbound_tx, writer).await;
@@ -140,6 +140,10 @@ async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::l
             return;
         }
     };
+    let _online = state
+        .groups
+        .as_ref()
+        .and_then(|groups| groups.connected(&public_key));
     if outbound_tx
         .send(PresenceServerMessage::Ready {
             protocol_version: PROTOCOL_VERSION,

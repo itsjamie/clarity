@@ -38,6 +38,19 @@
 .groups h2, .groups h3, .groups strong { color: var(--sh-text-strong); }
 .groups h3 { margin: 24px 0 8px; font-size: 15px; }
 .groups h2 { font-size: 19px; }
+.groups-visibility {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  font-size: 14px;
+  color: var(--sh-text-strong);
+  cursor: pointer;
+}
+.groups-visibility input { width: 18px; height: 18px; margin: 0; accent-color: var(--sh-accent); }
+.groups-online { display: inline-flex; align-items: center; gap: 6px; color: var(--sh-online); }
+.groups-online::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.groups [aria-busy="true"] .groups-visibility { pointer-events: none; opacity: 0.55; }
 .groups-notice { position: sticky; top: 8px; z-index: 1; color: var(--sh-danger); }
 
 .groups [aria-busy="true"] button {

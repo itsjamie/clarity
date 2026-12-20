@@ -27,7 +27,8 @@ const challenge = { type: 'presence:challenge', protocolVersion: PROTOCOL_VERSIO
 const ready = { type: 'presence:ready', protocolVersion: PROTOCOL_VERSION, code: identity.friendCode };
 const group = {
   id: 'g', name: 'Friends', channels: [], bans: [], invites: [],
-  members: [{ code: identity.friendCode, role: 'owner', blocked: false }],
+  showPresence: false,
+  members: [{ code: identity.friendCode, role: 'owner', blocked: false, online: false }],
 };
 
 describe('Groups route', () => {
@@ -42,6 +43,39 @@ describe('Groups route', () => {
     vi.unstubAllGlobals();
   });
 
+  it('waits for a matching snapshot before changing device visibility in a group', async () => {
+    render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const snapshot = (showPresence: boolean) => ({
+      type: 'ok', reply: { type: 'snapshot', groups: [{
+        ...group, showPresence,
+        members: group.members.map(member => ({ ...member, online: showPresence })),
+      }] },
+    });
+    socket.receive({ requestId: 1, result: snapshot(false) });
+    const toggle = screen.getByRole('checkbox', { name: 'Show me online from this device' });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(socket.sent[2]).toMatchObject({ command: { type: 'setPresence', groupId: 'g', visible: true } });
+    socket.receive({ requestId: 1, result: snapshot(true) });
+    expect(toggle).not.toBeChecked();
+    socket.receive({ requestId: 2, result: snapshot(true) });
+    expect(toggle).toBeChecked();
+    expect(screen.getByText('1 online')).toBeVisible();
+    fireEvent.click(screen.getByText('Refresh'));
+    expect(toggle).toBeDisabled();
+    socket.receive({ requestId: 3, result: snapshot(true) });
+    expect(toggle).toBeEnabled();
+    fireEvent.click(toggle);
+    expect(socket.sent[4]).toMatchObject({ command: { type: 'setPresence', groupId: 'g', visible: false } });
+    socket.receive({ requestId: 4, result: snapshot(false) });
+    expect(toggle).not.toBeChecked();
+    expect(screen.queryByText('Online')).toBeNull();
+  });
+
   it('blocks by member or normalized code and can unblock without memberships', async () => {
     const code = 'clr-ABCD-EFGH';
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -50,14 +84,17 @@ describe('Groups route', () => {
     socket.receive(challenge);
     await screen.findByText(/Connecting/);
     socket.receive(ready);
-    const members = [...group.members, { code, role: 'member' }];
+    const members = [...group.members, { code, role: 'member', online: true }];
     socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [{ ...group, members }] } } });
+    expect(screen.getByText('Online')).toBeVisible();
     fireEvent.click(screen.getByText('Block'));
     expect(confirm).toHaveBeenCalledOnce();
     expect(socket.sent[2]).toMatchObject({ command: { type: 'block', code } });
     const blocked = { type: 'ok', reply: { type: 'blocks', codes: [code] } };
     socket.receive({ requestId: 2, result: blocked });
     expect(screen.getByText('Blocked')).toBeVisible();
+    expect(screen.queryByText('Online')).toBeNull();
+    expect(screen.getByText('0 online')).toBeVisible();
     fireEvent.change(screen.getByLabelText('Friend code to block'), { target: { value: 'abcd efgh' } });
     fireEvent.click(screen.getByText('Block friend'));
     expect(socket.sent[3]).toMatchObject({ command: { type: 'block', code } });
