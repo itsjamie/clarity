@@ -10,6 +10,7 @@ import { SettingsRoute } from './routes/settings-route';
 import { ShellRoute } from './routes/shell-route';
 import { ViewerRoute } from './routes/viewer-route';
 
+// Add new browser paths to spa_fallback in crates/clarity-server/src/app.rs too.
 export const router = createBrowserRouter([
   {
     element: <RootRoute />,

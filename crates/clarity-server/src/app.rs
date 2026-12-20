@@ -382,6 +382,7 @@ async fn spa_fallback(State(_state): State<AppState>, uri: Uri, request: Request
         return embedded_response(path, true)
             .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
+    // Keep direct navigation in sync with web/src/app/router.tsx.
     let valid_spa_path = matches!(
         path.trim_end_matches('/'),
         "" | "welcome" | "onboarding" | "friends" | "settings"

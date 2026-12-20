@@ -145,9 +145,20 @@ capture reliability or behavior during suspend.
 - [x] Corrected CRLF in the staging coturn startup files. The candidate
   returned 404 for direct requests to four frontend routes. A staging
   Caddy rewrite serves the index for those paths until the server fix
-  ships. Retest without that override on the next candidate.
+  ships.
+- [x] Verified public DNS and HTTPS through Caddy. After allowing TCP 5349
+  in the host firewall, Chromium confirmed TLS relay delivery. The staging
+  certificate sync checks every six hours. A forced refresh with the current
+  certificate verified the served fingerprint. An active room deferred it.
+- [x] In a separate five-minute UDP test, ten viewers decoded fresh video at
+  all 60 checks. Total received video averaged 48.7 Mb/s between the first
+  and last samples. Of 600 viewer samples, 543 were 480p and 57 were 720p.
+  All four Prometheus rules fired and cleared with simulated metrics.
 
 ## External release gates
+
+- [ ] Remove the staging Caddy rewrite on the next candidate and verify
+  direct loads of /welcome, /onboarding, /friends and /settings.
 
 - [ ] Repeat CI and candidate verification for a changed commit. Exercise
   native UDP, repeated network interruption, sustained high-bitrate
