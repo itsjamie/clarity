@@ -3,6 +3,11 @@ import { PROTOCOL_VERSION } from '@/config/environment';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { parseServerMessage } from '@/lib/protocol/validate-message';
 import { storageKeys } from '@/lib/storage/session-storage';
+import { advanceDeadline, beginSession, nextCheck, type DeadlineEvent, type DeadlineReason, type SessionDeadline } from './session-deadline-machine';
+
+function sampleClock() {
+  return { wall: Date.now(), monotonic: performance.now() };
+}
 
 /**
  * The signaling socket's lifecycle.
@@ -45,6 +50,7 @@ interface SignalingClientOptions {
   authentication: ClientMessage;
   onMessage: (message: ServerMessage) => void;
   onStateChange: (state: SignalingState) => void;
+  onDeadline: (reason: DeadlineReason) => void;
   identity?: SignalingIdentityProvider;
   needsViewerOffer?: () => boolean;
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -60,6 +66,8 @@ export class SignalingClient {
   #attempt = 0;
   #reconnectTimer: number | null = null;
   #state: SignalingState = 'idle';
+  #deadline: SessionDeadline | null = null;
+  #deadlineTimer: number | undefined;
 
   public constructor(options: SignalingClientOptions) {
     this.#options = options;
@@ -74,7 +82,42 @@ export class SignalingClient {
   public connect(): void {
     if (!this.#stopped) return;
     this.#stopped = false;
+    this.#deadline = beginSession(sampleClock());
+    window.addEventListener('pageshow', this.#checkDeadline);
+    window.addEventListener('focus', this.#checkDeadline);
+    document.addEventListener('visibilitychange', this.#checkDeadline);
+    this.#checkDeadline();
     this.#open(false);
+  }
+
+  readonly #checkDeadline = (): void => {
+    this.#advance({ type: 'check' });
+  };
+
+  #advance(event: DeadlineEvent): boolean {
+    if (!this.#deadline) return false;
+    const now = sampleClock();
+    const state = advanceDeadline(this.#deadline, event, now);
+    this.#deadline = state;
+    window.clearTimeout(this.#deadlineTimer);
+    if (state.kind === 'ended') {
+      this.disconnect(false);
+      this.#options.onDeadline(state.reason);
+      return false;
+    }
+    // Periodically re-read wall time across OS suspend even without focus.
+    this.#deadlineTimer = window.setTimeout(() => {
+      if (state === this.#deadline) this.#checkDeadline();
+    }, Math.min(1000, nextCheck(state, now)));
+    return true;
+  }
+
+  #stopDeadline(): void {
+    window.clearTimeout(this.#deadlineTimer);
+    this.#deadline = null;
+    window.removeEventListener('pageshow', this.#checkDeadline);
+    window.removeEventListener('focus', this.#checkDeadline);
+    document.removeEventListener('visibilitychange', this.#checkDeadline);
   }
 
   public send(message: ClientMessage): void {
@@ -85,6 +128,7 @@ export class SignalingClient {
   }
 
   public disconnect(sendLeave = true): void {
+    this.#stopDeadline();
     this.#stopped = true;
     if (this.#reconnectTimer !== null) {
       window.clearTimeout(this.#reconnectTimer);
@@ -137,6 +181,12 @@ export class SignalingClient {
       }
       try {
         const message = parseServerMessage(event.data);
+        if (message.type === 'auth:succeeded' || message.type === 'room:snapshot') {
+          if (!this.#advance({
+            type: message.type === 'auth:succeeded' ? 'authenticated' : 'snapshot',
+            seconds: message.snapshot.expiresInSeconds,
+          })) return;
+        }
         if (message.type === 'heartbeat:ping') {
           this.send({
             type: 'heartbeat:pong',
@@ -175,6 +225,7 @@ export class SignalingClient {
           // re-run the identity challenge into the same rejection forever,
           // so the client stops; recovery is a fresh connect().
           this.#stopped = true;
+          this.#stopDeadline();
           this.#setState('failed');
         }
         this.#options.onMessage(message);
@@ -214,6 +265,7 @@ export class SignalingClient {
   }
 
   #scheduleReconnect(): void {
+    if (!this.#advance({ type: 'lost' })) return;
     this.#setState('reconnecting');
     const delay = reconnectDelay(this.#attempt, secureJitter());
     this.#attempt += 1;

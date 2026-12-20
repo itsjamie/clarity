@@ -22,6 +22,7 @@ describe('signaling reconnect backoff', () => {
         presenterSecret: 'secret',
       },
       onMessage: vi.fn(),
+      onDeadline: vi.fn(),
       onStateChange: vi.fn(),
       storage: memoryStorage(),
       webSocketFactory: () => {
@@ -105,6 +106,7 @@ function presenterClient(): {
       presenterSecret: 'secret',
     },
     onMessage: vi.fn(),
+    onDeadline: vi.fn(),
     onStateChange: (state) => states.push(state),
     storage: memoryStorage(),
     webSocketFactory: () => {

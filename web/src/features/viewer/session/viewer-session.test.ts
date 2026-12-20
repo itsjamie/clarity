@@ -178,6 +178,28 @@ describe('viewer session', () => {
     expect(session.getSnapshot().phase).toEqual({ kind: 'ended', reason: 'rejected' });
   });
 
+  it('expires playback immediately on wake before the timer runs', async () => {
+    const { session, socket } = joined({ expiresInSeconds: 2 });
+    socket.receive(offer('111'));
+    await flush();
+    vi.setSystemTime(Date.now() + 3000);
+    window.dispatchEvent(new Event('pageshow'));
+    expect(session.getSnapshot().phase).toEqual({ kind: 'ended', reason: 'room-expired' });
+    expect(socket.closed).toBe(true);
+    expect(FakePeerConnection.latest().connectionState).toBe('closed');
+  });
+
+  it('ends viewer playback when reconnection stalls', async () => {
+    const { session, socket } = joined();
+    socket.receive(offer('111'));
+    await flush();
+    socket.drop();
+    vi.advanceTimersByTime(60_000);
+    expect(session.getSnapshot().phase).toMatchObject({ kind: 'ended', reason: 'failed' });
+    expect(FakeWebSocket.latest().closed).toBe(true);
+    expect(FakePeerConnection.latest().connectionState).toBe('closed');
+  });
+
   it('ends when an error reports the room closed', () => {
     const { session, socket } = joined();
     socket.receive(error('anything', 'room_closed'));

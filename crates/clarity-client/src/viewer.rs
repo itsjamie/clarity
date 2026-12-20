@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::invite::Invitation;
 use crate::presenter::{chat_envelope, queue_chat};
+use crate::session_guard::{End, SessionGuard};
 use crate::signaling::{
     ResumeOffer, SessionIdentity, SignalingClient, SignalingConfig, SignalingEvent, SignalingState,
     ice_refresh_delay, ice_refresh_retry, new_request_id,
@@ -453,8 +454,24 @@ impl ViewerSession {
         }
     }
 
+    fn guard_ended(&mut self, end: End) -> Result<EndReason, ViewerError> {
+        match end {
+            End::Expired => Ok(self.finish(EndReason::RoomExpired, false)),
+            End::Unreachable => {
+                self.drop_media();
+                self.signaling.disconnect(false);
+                Err(ViewerError::SignalingEnded)
+            }
+        }
+    }
+
     pub async fn run(mut self) -> Result<EndReason, ViewerError> {
+        let mut guard = SessionGuard::new();
         loop {
+            let delay = match guard.check() {
+                Ok(delay) => delay,
+                Err(end) => return self.guard_ended(end),
+            };
             let playback_event = async {
                 match &mut self.media {
                     Media::Active { events, .. } => events.recv().await,
@@ -475,6 +492,7 @@ impl ViewerSession {
                 }
             };
             tokio::select! {
+                () = tokio::time::sleep(delay) => continue,
                 command = self.commands.recv() => {
                     let Some(command) = command else {
                         return Ok(self.finish(EndReason::Left, true));
@@ -506,8 +524,11 @@ impl ViewerSession {
                 }
                 event = self.signaling_events.recv() => {
                     let Some(event) = event else {
-                        return Err(ViewerError::SignalingEnded);
+                        return self.guard_ended(End::Unreachable);
                     };
+                    if let Err(end) = guard.observe(&event) {
+                        return self.guard_ended(end);
+                    }
                     match event {
                         SignalingEvent::State(state) => {
                             self.signaling_connected = state == SignalingState::Connected;

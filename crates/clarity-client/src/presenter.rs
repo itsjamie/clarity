@@ -14,6 +14,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::session_guard::{End, SessionGuard};
 use crate::signaling::{
     SignalingClient, SignalingConfig, SignalingEvent, SignalingState, ice_refresh_delay,
     ice_refresh_retry, new_request_id,
@@ -783,10 +784,26 @@ impl PresenterSession {
         }
     }
 
+    fn guard_ended(&mut self, end: End) -> Result<PresenterEnd, PresenterError> {
+        match end {
+            End::Expired => Ok(self.finish(PresenterEnd::RoomExpired)),
+            End::Unreachable => {
+                self.finish_broadcast();
+                self.signaling.disconnect(false);
+                Err(PresenterError::SignalingEnded)
+            }
+        }
+    }
+
     pub async fn run(mut self) -> Result<PresenterEnd, PresenterError> {
+        let mut guard = SessionGuard::new();
         let mut meter_tick = tokio::time::interval(Duration::from_millis(200));
         meter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let delay = match guard.check() {
+                Ok(delay) => delay,
+                Err(end) => return self.guard_ended(end),
+            };
             let broadcast_event = async {
                 match &mut self.media {
                     Media::Running { events, .. } => events.recv().await,
@@ -815,6 +832,7 @@ impl PresenterSession {
             };
             let audio_watch = self.audio.next();
             tokio::select! {
+                () = tokio::time::sleep(delay) => continue,
                 watch = audio_watch => self.handle_audio_watch(watch),
                 _ = meter_tick.tick(), if self.sharing == SharingState::Live => self.report_audio(),
                 command = self.commands.recv() => {
@@ -848,8 +866,11 @@ impl PresenterSession {
                 }
                 event = self.signaling_events.recv() => {
                     let Some(event) = event else {
-                        return Err(PresenterError::SignalingEnded);
+                        return self.guard_ended(End::Unreachable);
                     };
+                    if let Err(end) = guard.observe(&event) {
+                        return self.guard_ended(end);
+                    }
                     match event {
                         SignalingEvent::State(state) => {
                             let _ = self.updates.send(PresenterUpdate::Signaling(state));

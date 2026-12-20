@@ -127,6 +127,9 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
       identity: (nonce) => this.#proveIdentity(nonce),
       needsViewerOffer: () => this.#peer?.needsOffer ?? true,
       onMessage: (message) => void this.#handleMessage(message),
+      onDeadline: (reason) => this.#dispatch(reason === 'expired'
+        ? { type: 'room-expired' }
+        : { type: 'auth-failed', error: 'Connection lost. Reopen the invitation to try again.' }),
       onStateChange: (signaling) => {
         this.#diagnostics.record('signaling.state', { state: signaling });
         this.#dispatch({ type: 'signaling', state: signaling });

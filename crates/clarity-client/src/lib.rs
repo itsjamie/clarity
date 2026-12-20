@@ -12,6 +12,7 @@ pub mod invite;
 pub mod presence;
 pub mod presenter;
 pub mod rooms;
+mod session_guard;
 pub mod signaling;
 pub mod viewer;
 

@@ -507,6 +507,75 @@ async fn join_requests_wait_for_explicit_approval() {
 }
 
 #[tokio::test]
+async fn both_media_sessions_expire_when_signaling_is_severed() {
+    // Set headless mode before GStreamer starts, without mutating the
+    // environment of other tests running on the same process.
+    if std::env::var_os("CLARITY_MEDIA_HEADLESS").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("CLARITY_MEDIA_HEADLESS", "1")
+            .args([
+                "--exact",
+                "both_media_sessions_expire_when_signaling_is_severed",
+            ])
+            .status()
+            .expect("start isolated media test");
+        assert!(status.success());
+        return;
+    }
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let proxy = FlakyProxy::spawn(base.socket_addrs(|| None).expect("address")[0]).await;
+    let room = create_test_room(
+        &base,
+        RoomOptions {
+            expires_in_seconds: 30,
+            ..public_room()
+        },
+    )
+    .await;
+    let mut endpoints = server_endpoints(&base).expect("endpoints");
+    endpoints.signaling_url = format!("ws://{}/api/v1/ws", proxy.address);
+    let mut invitation = parse_invitation(&room.viewer_url).expect("invitation");
+    invitation
+        .signaling_url
+        .clone_from(&endpoints.signaling_url);
+    let (_host, mut presenter_rx, presenter) =
+        start_presenter(&room, &endpoints, Some(synthetic_source()), true);
+    let (_viewer, mut viewer_rx, viewer) = start_viewer(invitation, "Viewer", None);
+    assert!(
+        wait_update(&mut viewer_rx, 22, |event| matches!(
+            event,
+            ViewerUpdate::Phase(ViewerPhase::Live)
+        ))
+        .await
+    );
+
+    // Remove both sockets and the listener. Neither side can learn of
+    // expiration from the server, but their direct media link still works.
+    drop(proxy);
+    assert!(
+        wait_update(&mut presenter_rx, 3, |event| matches!(
+            event,
+            PresenterUpdate::Signaling(SignalingState::Reconnecting)
+        ))
+        .await
+    );
+    assert!(
+        wait_update(&mut viewer_rx, 3, |event| matches!(
+            event,
+            ViewerUpdate::Signaling(SignalingState::Reconnecting)
+        ))
+        .await
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        assert!(matches!(presenter.await, Ok(Ok(PresenterEnd::RoomExpired))));
+        assert!(matches!(viewer.await, Ok(Ok(EndReason::RoomExpired))));
+    })
+    .await
+    .expect("both clients must stop before reconnect grace elapses");
+}
+
+#[tokio::test]
 async fn viewer_resume_expiry_falls_back_to_fresh_authentication() {
     unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
 

@@ -40,6 +40,7 @@ The same concept appears in several layers. A change to one machine usually mean
 - The wire `ViewerState` is a projection of admission × link.
 
 **Room lifecycle: `RoomLifecycle`** (`room.rs`)
+- The first presenter must authenticate before both room expiry and the unclaimed deadline. Viewer activity cannot claim a room. Once claimed, presenter detachment uses resume grace. Authentication checks the deadline even between cleanup ticks.
 - States: `Open` → `Closed` | `Expired`. Both endings are terminal; the actor exits.
 - A fresh presenter authentication resets `SharingState` to idle, because the new connection has captured nothing. A resume keeps it.
 
@@ -54,6 +55,11 @@ The same concept appears in several layers. A change to one machine usually mean
 - The actor indexes live session IDs by identity and hosted room. Visibility requires reciprocal subscriptions across the identities’ live devices. Moving a device to another room removes it from the previous room’s index before subsequent updates or closure.
 
 ## Native client (`clarity-client`)
+
+**Native room deadline: `SessionGuard`** (`crates/clarity-client/src/session_guard.rs`)
+- Both media loops move from `Joining` to `Active` on authentication. A lost connection enters `Recovering`. Initial authentication and each recovery have a 60-second budget that retries cannot extend.
+- Server snapshots set the remaining room lifetime. Later snapshots can only shorten it. The earlier of the wall and monotonic deadlines wins. `Ended(Expired | Unreachable)` releases media and is terminal.
+- Tests in `session_guard.rs` cover retries, resume, expiry during outages, suspend and clock rollback.
 
 **Signaling: `Link`, `Backoff`** (`crates/clarity-client/src/signaling.rs`)
 - States: `Connecting → Authenticating { resuming } → Connected`, then `Backoff { until }` while reconnecting, with `Closed` and `Failed` as terminals.
@@ -175,6 +181,11 @@ The same concept appears in several layers. A change to one machine usually mean
 - `Volume { level, element }`: one lock, so a level set while the sink attaches is not lost.
 
 ## Web app (`web/src`)
+
+**Browser room deadline: `SessionDeadline`** (`lib/signaling/session-deadline-machine.ts`)
+- Connecting has a 60-second budget. Authentication starts the room clock from the snapshot's remaining lifetime. Socket loss enters recovery for at most 60 seconds. Only authentication clears recovery. Later snapshots can only shorten room life.
+- Expiry and timeout end the session and release media. The earlier of the wall and monotonic deadlines wins. Focus, pageshow and visibility changes recheck deadlines on wake. Old timers cannot end a replacement session.
+- Tests in `session-deadline-machine.test.ts` cover initial joins, recovery and clock changes.
 
 **Signaling: `SignalingState`** (`lib/signaling/signaling-client.ts`)
 - States: `idle → connecting → authenticating → connected ⇄ reconnecting`, ending in `closed` or `failed`.

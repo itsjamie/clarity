@@ -26,6 +26,7 @@ describe('presenter session', () => {
 
   afterEach(() => {
     session?.disconnect();
+    vi.useRealTimers();
     session = null;
     vi.unstubAllGlobals();
     restoreProperty(window, 'isSecureContext', originalSecureContext);
@@ -70,6 +71,34 @@ describe('presenter session', () => {
   function state() {
     return current().getSnapshot();
   }
+
+  it('stops live capture and peers on expiry with signaling down', async () => {
+    vi.useFakeTimers();
+    const socket = await openRoom({ ...room({ approved: ['viewer-1'] }), expiresInSeconds: 3 });
+    const capture = await startLive(socket);
+    socket.drop();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(state().capture.kind).toBe('ended');
+    expect(capture.videoTrack.stop).toHaveBeenCalled();
+    expect(FakePeerConnection.instances[0]!.connectionState).toBe('closed');
+    expect(latestSocket().readyState).toBe(FakeSocket.CLOSED);
+  });
+
+  it('releases live media after a definitive authentication failure', async () => {
+    const socket = await openRoom(room({ approved: ['viewer-1'] }));
+    const capture = await startLive(socket);
+    socket.drop();
+    const resume = await nextSocket(socket);
+    resume.open();
+    resume.receive(authFailed('session_expired'));
+    const fresh = latestSocket();
+    fresh.open();
+    fresh.receive(authFailed('session_expired'));
+    expect(state().connection.kind).toBe('rejected');
+    expect(capture.videoTrack.stop).toHaveBeenCalled();
+    expect(FakePeerConnection.instances[0]!.connectionState).toBe('closed');
+    expect(fresh.readyState).toBe(FakeSocket.CLOSED);
+  });
 
   it.each([
     ['stopSharing', 'idle'],
