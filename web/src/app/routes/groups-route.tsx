@@ -3,7 +3,7 @@ import type { GroupCommand, GroupError, GroupSnapshot } from '@/generated/protoc
 import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { GroupsClient } from '@/features/groups/groups-client';
-import { friendCodeForPublicKey } from '@/lib/identity/friend-code';
+import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
 const errors: Record<GroupError | 'connection', string> = {
@@ -219,6 +219,36 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
               <p className="shell-panel__note">Requires the server’s creator key.</p>
             </section>}
           </div>
+          <section className="shell-panel" aria-label="Personal blocks">
+            <h3>Personal blocks</h3>
+            <p>Blocking hides presence, friend requests and hosting updates in both directions for {account.kind === 'local' ? code : account.resolved}. Other device identities are separate. Shared groups stay visible and guest links still work.</p>
+            <p>Blocks stay in effect after you leave your last group. You can block up to 64 codes.</p>
+            {state.groups.length > 0 ? <Entry label="Friend code to block" action="Block friend" onSubmit={value => {
+              const target = normalizeFriendCode(value);
+              if (!target || target === (account.kind === 'local' ? code : account.resolved)) {
+                window.alert('Enter another person’s friend code, such as clr-ABCD-EFGH.');
+                return;
+              }
+              client.send({ type: 'block', code: target });
+            }} /> : <p>Join a group to add blocks.</p>}
+            <button className={ghost} onClick={() => client.send({ type: 'listBlocks' })}>Review blocks</button>
+            {state.notice.kind === 'blocks' && (
+                <>
+                  <p role="status">Blocked codes ({state.notice.codes.length}/64)</p>
+                  {state.notice.codes.map(target => (
+                    <div className="groups-row" key={target}>
+                      <strong>{target}</strong>
+                      <button className={ghost} onClick={() => {
+                        if (window.confirm('Allow presence and friend requests again for ' + target + '?')) {
+                          client.send({ type: 'unblock', code: target });
+                        }
+                      }}>Unblock</button>
+                    </div>
+                  ))}
+                  <button className={ghost} onClick={client.dismiss}>Hide blocks</button>
+                </>
+              )}
+          </section>
           <div className="groups-row">
             <h2>Your groups ({state.groups.length})</h2>
             <button className={ghost} onClick={() => client.send({ type: 'list' })}>Refresh</button>
@@ -366,6 +396,12 @@ function Group({ group, send, code, children }: {
           <div className="groups-row" key={member.code}>
             <strong>{name} {member.code}</strong>
             <span>{member.role}</span>
+            {!self && (member.blocked ? <span>Blocked</span> : (
+              <button className={ghost} onClick={() => confirm(
+                'Block presence and friend requests with ' + member.code + '? Shared groups stay visible.',
+                { type: 'block', code: member.code },
+              )}>Block</button>
+            ))}
             {!self && owner && (
               <>
                 <button className={ghost} onClick={() => send({ type: 'setRole', ...target, role: member.role === 'moderator' ? 'member' : 'moderator' })}>

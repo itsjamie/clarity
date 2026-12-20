@@ -27,7 +27,7 @@ const challenge = { type: 'presence:challenge', protocolVersion: PROTOCOL_VERSIO
 const ready = { type: 'presence:ready', protocolVersion: PROTOCOL_VERSION, code: identity.friendCode };
 const group = {
   id: 'g', name: 'Friends', channels: [], bans: [], invites: [],
-  members: [{ code: identity.friendCode, role: 'owner' }],
+  members: [{ code: identity.friendCode, role: 'owner', blocked: false }],
 };
 
 describe('Groups route', () => {
@@ -40,6 +40,38 @@ describe('Groups route', () => {
     localStorage.removeItem('clarity:groups:primary:' + identity.publicKeyBase64);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('blocks by member or normalized code and can unblock without memberships', async () => {
+    const code = 'clr-ABCD-EFGH';
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const members = [...group.members, { code, role: 'member' }];
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [{ ...group, members }] } } });
+    fireEvent.click(screen.getByText('Block'));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(socket.sent[2]).toMatchObject({ command: { type: 'block', code } });
+    const blocked = { type: 'ok', reply: { type: 'blocks', codes: [code] } };
+    socket.receive({ requestId: 2, result: blocked });
+    expect(screen.getByText('Blocked')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Friend code to block'), { target: { value: 'abcd efgh' } });
+    fireEvent.click(screen.getByText('Block friend'));
+    expect(socket.sent[3]).toMatchObject({ command: { type: 'block', code } });
+    socket.receive({ requestId: 3, result: blocked });
+    fireEvent.click(screen.getByText('Refresh'));
+    socket.receive({ requestId: 4, result: { type: 'ok', reply: { type: 'snapshot', groups: [] } } });
+    expect(screen.queryByText('Block friend')).toBeNull();
+    fireEvent.click(screen.getByText('Review blocks'));
+    expect(socket.sent[5]).toMatchObject({ command: { type: 'listBlocks' } });
+    socket.receive({ requestId: 5, result: blocked });
+    fireEvent.click(screen.getByText('Unblock'));
+    expect(socket.sent[6]).toMatchObject({ command: { type: 'unblock', code } });
+    socket.receive({ requestId: 6, result: { type: 'ok', reply: { type: 'blocks', codes: [] } } });
+    expect(screen.getByText('Blocked codes (0/64)')).toBeVisible();
   });
 
   it.each([true, false])('switches to a recovered account with writable storage = %s', async writable => {

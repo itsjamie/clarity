@@ -47,6 +47,15 @@ test('create a group, join from another profile and revoke live access', async (
     await expect(friend.getByText('weekend', { exact: true })).toBeVisible();
     await friend.reload();
     await expect(friend.getByText('weekend', { exact: true })).toBeVisible();
+    friend.once('dialog', dialog => dialog.accept());
+    await friend.getByRole('button', { name: 'Block', exact: true }).click();
+    await expect(friend.getByText('Blocked codes (1/64)')).toBeVisible();
+    await friend.reload();
+    await friend.getByRole('button', { name: 'Review blocks' }).click();
+    await expect(friend.getByText('Blocked codes (1/64)')).toBeVisible();
+    friend.once('dialog', dialog => dialog.accept());
+    await friend.getByRole('button', { name: 'Unblock', exact: true }).click();
+    await expect(friend.getByText('Blocked codes (0/64)')).toBeVisible();
     await page.getByRole('button', { name: 'Refresh' }).click();
     page.once('dialog', dialog => dialog.accept());
     await group.getByRole('button', { name: 'Ban', exact: true }).click();

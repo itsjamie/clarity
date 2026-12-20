@@ -95,6 +95,85 @@ async fn list(socket: &mut ClientWebSocket) -> Vec<GroupSnapshot> {
 }
 
 #[tokio::test]
+async fn a_personal_block_hides_existing_sessions_and_survives_group_deletion_and_restart() {
+    let db = std::env::temp_dir().join(format!("clarity-{}.sqlite3", uuid::Uuid::new_v4()));
+    let owner = Identity::new();
+    let friend = Identity::new();
+    let (server, state) = start(&db, &owner).await;
+    let mut groups = login(&server, &owner).await;
+    run(
+        &mut groups,
+        Cmd::Create {
+            name: "Team".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let group_id = list(&mut groups).await.remove(0).id;
+    let mut a = connect_presence(&server).await;
+    let mut b = connect_presence(&server).await;
+    handshake(&mut a, &owner, &server).await;
+    handshake(&mut b, &friend, &server).await;
+    subscribe(&mut a, vec![friend.code()]).await;
+    subscribe(&mut b, vec![owner.code()]).await;
+    wait_presence(&mut a, |f| f.online).await;
+    wait_presence(&mut b, |f| f.online).await;
+    let expected = GroupReply::Blocks {
+        codes: vec![friend.code()],
+    };
+    assert_eq!(
+        run(
+            &mut groups,
+            Cmd::Block {
+                code: friend.code()
+            }
+        )
+        .await
+        .unwrap(),
+        expected
+    );
+    for socket in [&mut a, &mut b] {
+        loop {
+            if let PresenceServerMessage::Snapshot { friends, .. } = recv(socket).await {
+                assert!(friends.is_empty());
+                break;
+            }
+        }
+    }
+    run(&mut groups, Cmd::Delete { group_id }).await.unwrap();
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
+    drop((server, state, a, b, groups));
+
+    let (server, state) = start(&db, &owner).await;
+    let mut groups = login(&server, &owner).await;
+    assert_eq!(run(&mut groups, Cmd::ListBlocks).await.unwrap(), expected);
+    let mut a = connect_presence(&server).await;
+    let mut b = connect_presence(&server).await;
+    handshake(&mut a, &owner, &server).await;
+    handshake(&mut b, &friend, &server).await;
+    subscribe(&mut a, vec![friend.code()]).await;
+    assert!(wait_requests(&mut a).await.is_empty());
+    subscribe(&mut b, vec![owner.code()]).await;
+    assert!(
+        matches!(recv(&mut b).await, PresenceServerMessage::Snapshot {friends, ..} if friends.is_empty())
+    );
+    run(
+        &mut groups,
+        Cmd::Unblock {
+            code: friend.code(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_presence(&mut a, |f| f.online).await;
+    wait_presence(&mut b, |f| f.online).await;
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
+    std::fs::remove_file(db).unwrap();
+}
+
+#[tokio::test]
 async fn presence_proof_cannot_open_groups() {
     let owner = Identity::new();
     let (server, state) = start(":memory:".as_ref(), &owner).await;

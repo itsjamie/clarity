@@ -124,6 +124,29 @@ async fn native_groups_prove_identity_and_redeem_a_single_use_invitation() {
         }
     );
     assert_eq!(list().await, Ok(GroupReply::Snapshot { groups }));
+    let target = guest.friend_code();
+    let blocked = GroupReply::Blocks {
+        codes: vec![target.clone()],
+    };
+    assert_eq!(
+        group_command_as(
+            config(&device),
+            primary,
+            GroupCommand::Block {
+                code: target.clone()
+            }
+        )
+        .await,
+        Ok(blocked.clone())
+    );
+    assert_eq!(
+        group_command(config(&owner), GroupCommand::ListBlocks).await,
+        Ok(blocked)
+    );
+    assert_eq!(
+        group_command(config(&owner), GroupCommand::Unblock { code: target }).await,
+        Ok(GroupReply::Blocks { codes: vec![] })
+    );
     assert_eq!(
         group_command_as(config(&device), primary, GroupCommand::ListDevices).await,
         Err(GroupError::Forbidden)

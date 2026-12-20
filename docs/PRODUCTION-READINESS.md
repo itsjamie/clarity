@@ -22,7 +22,10 @@ do not establish a public concurrency or bandwidth guarantee.
   replacement, replay, restart, lost replies and old controller denial.
   Three Chromium profiles exercised replacement and reload. Recovery
   excludes local contacts, presence and guest signing keys.
-- [ ] Next acceptance checks. Personal blocks, cross-device
+- [x] Schema 4 personal blocks. Real presence sockets lost visibility in
+  both directions. Blocks survived group deletion and restart. Unblocking
+  restored mutual visibility without a new subscription.
+- [ ] Next acceptance checks. Cross-device
   presence and live rosters. Validate the production volume and restore.
 - [ ] Phase 2. Compare SFU and direct voice, then validate ten participants,
   controls, reconnect and audio isolation across web and desktop.

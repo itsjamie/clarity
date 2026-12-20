@@ -37,6 +37,9 @@ pub struct GroupChannel {
 pub struct GroupMember {
     pub code: String,
     pub role: GroupRole,
+    // Only the caller's outgoing block, never the peer's private choice.
+    #[serde(default)]
+    pub blocked: bool,
 }
 
 /// Revocation metadata only. A snapshot never contains an invite token.
@@ -81,6 +84,13 @@ pub struct GroupRequest {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    ListBlocks,
+    Block {
+        code: String,
+    },
+    Unblock {
+        code: String,
+    },
     IssueRecovery,
     Recover {
         token: String,
@@ -170,6 +180,9 @@ pub enum GroupError {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum GroupReply {
+    Blocks {
+        codes: Vec<String>,
+    },
     RecoveryIssued {
         token: String,
     },

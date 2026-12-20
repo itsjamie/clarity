@@ -43,8 +43,20 @@ enum Job {
 }
 
 impl Groups {
-    pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
+    pub(crate) fn from_env(
+        presence: clarity_core::PresenceRegistry,
+    ) -> anyhow::Result<Option<Self>> {
         let Some(key) = std::env::var_os("GROUPS_CREATOR_KEY").filter(|s| !s.is_empty()) else {
+            // Turning off management must not silently lift existing blocks.
+            if let Some(path) = std::env::var_os("GROUPS_DB_PATH") {
+                let path = Path::new(&path);
+                if durable_path(path) && path.try_exists()? {
+                    let blocks = store::Store::open(path)?.blocks()?;
+                    presence
+                        .initialize_blocks(blocks)
+                        .map_err(|_| anyhow::anyhow!("Cannot initialize presence blocks"))?;
+                }
+            }
             return Ok(None);
         };
         let path = std::env::var_os("GROUPS_DB_PATH")
@@ -59,11 +71,19 @@ impl Groups {
             durable_path(path),
             "GROUPS_DB_PATH must be a persistent filesystem path"
         );
-        Self::open(path, key).map(Some)
+        Self::open(path, key, presence).map(Some)
     }
 
-    pub(crate) fn open(path: &Path, creator: [u8; 32]) -> anyhow::Result<Self> {
+    pub(crate) fn open(
+        path: &Path,
+        creator: [u8; 32],
+        presence: clarity_core::PresenceRegistry,
+    ) -> anyhow::Result<Self> {
         let mut store = store::Store::open(path)?;
+        presence
+            .initialize_blocks(store.blocks()?)
+            .map_err(|_| anyhow::anyhow!("Cannot initialize presence blocks"))?;
+        let runtime = tokio::runtime::Handle::current();
         let (queue, mut jobs) = mpsc::channel(64);
         std::thread::Builder::new()
             .name("groups-sqlite".into())
@@ -78,13 +98,19 @@ impl Groups {
                 {
                     if !response.is_closed() {
                         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                        let _ = response.send(store.execute_as(
-                            &code,
-                            &key,
-                            acting_for.as_deref(),
-                            command,
-                            now,
-                        ));
+                        let result =
+                            store.execute_as(&code, &key, acting_for.as_deref(), command, now);
+                        // Serialize policy changes with writes. A successful response
+                        // means live sessions have also had their visibility updated.
+                        let result = result.and_then(|commit| {
+                            if let Some(blocks) = commit.blocks {
+                                runtime
+                                    .block_on(presence.replace_blocks(blocks))
+                                    .map_err(|_| GroupError::Unavailable)?;
+                            }
+                            Ok(commit.reply)
+                        });
+                        let _ = response.send(result);
                     }
                 }
                 drop(store);

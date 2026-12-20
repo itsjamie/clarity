@@ -24,6 +24,23 @@ const invited = reply(pending, {
 });
 
 describe('private group state', () => {
+  it('shows only matching block results and allows review after leaving the final group', () => {
+    const code = 'clr-BCDE-FGHI';
+    const blocks: GroupResult = { type: 'ok', reply: { type: 'blocks', codes: [code] } };
+    const adding = request(ready, { type: 'block', code });
+    expect(reply(adding, blocks, 2)).toBe(adding);
+    expect(reply(adding, snapshot).kind).toBe('failed');
+    expect(reply(loading, blocks).kind).toBe('failed');
+    const shown = reply(adding, blocks);
+    expect(shown).toMatchObject({ notice: { kind: 'blocks', codes: [code] } });
+    const empty = reply(request(shown, list), { type: 'ok', reply: { type: 'snapshot', groups: [] } });
+    expect(empty).toMatchObject({ groups: [], notice: { kind: 'blocks', codes: [code] } });
+    expect(reply(request(empty, { type: 'listBlocks' }), blocks)).toEqual(empty);
+    expect(reply(request(empty, { type: 'unblock', code }), { type: 'ok', reply: { type: 'blocks', codes: [] } }))
+      .toMatchObject({ groups: [], notice: { kind: 'blocks', codes: [] } });
+    expect(transition(shown, { kind: 'dismiss' })).toEqual(ready);
+  });
+
   it('displays only requested recovery codes and drops them on dismissal or loss of membership', () => {
     const issued: GroupResult = { type: 'ok', reply: { type: 'recoveryIssued', token: 'offline' } };
     const creating = request(ready, { type: 'issueRecovery' });

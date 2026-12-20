@@ -4,6 +4,7 @@ type Notice =
   | { kind: 'none' }
   | { kind: 'recovery'; token: string }
   | { kind: 'devices'; publicKeys: string[] }
+  | { kind: 'blocks'; codes: string[] }
   | { kind: 'error'; error: GroupError }
   | { kind: 'invite'; token: string; groupId: string; inviteId: string };
 
@@ -16,7 +17,7 @@ interface View {
  * Each socket starts connecting. Challenge -> authenticating, ready -> loading.
  * Only the matching initial response reveals the view. Ready allows one request
  * at a time. Refresh keeps the previous view and never replays a mutation.
- * Only matching device and issuance commands reveal keys and recovery codes.
+ * Only matching block, device and issuance commands reveal private lists or codes.
  * Dismiss clears a notice. Recovered is terminal and requests an account switch.
  * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. Failed is terminal for this socket. Retry starts a new one.
@@ -74,6 +75,17 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'ready', groups: state.groups, notice: { kind: 'recovery', token: result.reply.token } };
       }
       if (command === 'recover' || command === 'issueRecovery') return { kind: 'failed', error: 'connection' };
+      const blockCommand = state.kind === 'pending' && ['block', 'unblock', 'listBlocks'].includes(command);
+      if (result.reply.type === 'blocks') {
+        if (!blockCommand) return { kind: 'failed', error: 'connection' };
+        const { codes } = result.reply;
+        const groups = state.groups.map(group => ({
+          ...group,
+          members: group.members.map(member => ({ ...member, blocked: codes.includes(member.code) })),
+        }));
+        return { kind: 'ready', groups, notice: { kind: 'blocks', codes } };
+      }
+      if (blockCommand) return { kind: 'failed', error: 'connection' };
       const deviceCommand = state.kind === 'pending' && ['linkDevice', 'revokeDevice', 'listDevices'].includes(state.command.type);
       if (result.reply.type === 'devices') {
         if (!deviceCommand) return { kind: 'failed', error: 'connection' };
@@ -89,7 +101,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
             kind: 'invite', token: result.reply.token,
             groupId: state.command.groupId, inviteId: result.reply.inviteId,
           };
-        } else if (prior.kind === 'error' || ((prior.kind === 'devices' || prior.kind === 'recovery') && groups.length > 0) || (prior.kind === 'invite' &&
+        } else if (prior.kind === 'error' || prior.kind === 'blocks' || ((prior.kind === 'devices' || prior.kind === 'recovery') && groups.length > 0) || (prior.kind === 'invite' &&
           groups.some(group => group.id === prior.groupId &&
             group.invites.some(invite => invite.id === prior.inviteId)))) {
           notice = prior;

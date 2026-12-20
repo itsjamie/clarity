@@ -77,6 +77,10 @@
     "GroupMember": {
       "type": "object",
       "properties": {
+        "blocked": {
+          "type": "boolean",
+          "default": false
+        },
         "code": {
           "type": "string"
         },
@@ -91,6 +95,25 @@
     },
     "GroupReply": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "codes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "blocks"
+            }
+          },
+          "required": [
+            "type",
+            "codes"
+          ]
+        },
         {
           "type": "object",
           "properties": {

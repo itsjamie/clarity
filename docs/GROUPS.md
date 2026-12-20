@@ -77,6 +77,22 @@ configured for creation could then create new groups. Leaving the last
 group invalidates the recovery code. Without a valid code or the primary
 key, access to the account cannot be recovered through this flow.
 
+## Personal blocks
+
+Select **Block** beside another member or enter a friend code in Groups.
+Either person's block hides friend requests, online status, last seen and
+hosted room announcements in both directions. This applies to the selected
+account code. Other device identities remain separate. It does not hide
+membership, kick anyone or invalidate guest invitations. Existing contacts
+and subscriptions stay in place. Removing the last block between two people
+allows ordinary presence updates to resume.
+
+Adding a block requires a group membership. Blocks persist after leaving
+the last group and retain the account pin. Review and remove them under
+**Review blocks** even after leaving. Up to 64 per account and 8,192 per
+server are stored. Keep the same database path when disabling group
+management so the server continues to apply existing blocks.
+
 ## Permissions
 
 | Action | Member | Moderator | Owner |

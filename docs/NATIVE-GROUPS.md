@@ -25,6 +25,20 @@ a new name and select Rename beside a channel or Rename group. See
 Text and voice channel names are for organizing the group. Messaging and
 voice calls are still pending. Guest screen sharing uses the existing room flow.
 
+## Personal blocks
+
+In a group, expand the member list and choose **Block** beside a member.
+You can also open **Personal blocks**, enter a friend code and choose
+**Block by code**. Confirm the target code. Use **Review blocks** to
+see your list or unblock someone. **Refresh** returns to the group list.
+
+Each group account can block up to 64 codes. A block hides presence,
+friend requests and hosted room updates in both directions. Shared group
+membership stays visible and guest links still work. Check the selected
+group identity first, especially on a linked device. Adding a block requires
+membership in at least one group. Existing blocks remain after leaving the
+last group. You can still review and remove them.
+
 ## Linked devices
 
 1. Exchange public keys directly between your devices. Each device uses

@@ -50,6 +50,7 @@ pub struct Groups {
     view: View,
     primary: Option<[u8; 32]>,
     device_key: String,
+    block_code: String,
     name: String,
     token: String,
     recovery: String,
@@ -144,6 +145,27 @@ impl Groups {
                     return;
                 }
             }
+            ui.collapsing("Personal blocks", |ui| {
+                ui.label("Hide presence, friend requests and shared room updates in both directions. Membership and guest links are unaffected. Blocks remain after leaving your last group.");
+                if ui.button("Review blocks").clicked() {
+                    action = Some(GroupCommand::ListBlocks);
+                }
+                if matches!(&self.view, View::Loaded(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) if !groups.is_empty()) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.block_code).hint_text("Friend code").char_limit(48));
+                        if let Some(target) = block_target(&code, &self.block_code) {
+                            if confirmed(ui, "Block by code", &format!("Block {target}")) {
+                                action = Some(GroupCommand::Block { code: target });
+                                self.block_code.clear();
+                            }
+                        } else if !self.block_code.trim().is_empty() {
+                            ui.label("Enter another person's friend code.");
+                        }
+                    });
+                } else {
+                    ui.label("To add a block, refresh your groups. Membership in at least one group is required.");
+                }
+            });
             ui.collapsing("Account recovery", |ui| {
                 ui.label("Only the primary or its recovered controller can replace the recovery code. The previous code stops working immediately.");
                 if confirmed(ui, "Issue recovery code", "Replace any existing code") {
@@ -251,6 +273,28 @@ impl Groups {
                     return;
                 }
                 View::Loaded(GroupReply::Snapshot { groups }) => groups,
+                View::Loaded(GroupReply::Blocks { codes }) => {
+                    ui.label(format!(
+                        "{} of 64 blocked. Refresh to return to groups.",
+                        codes.len()
+                    ));
+                    for target in codes {
+                        ui.push_id(target, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(name) = store.contacts.name_of(target) {
+                                    ui.label(name);
+                                }
+                                ui.monospace(target);
+                                if confirmed(ui, "Unblock", &format!("Unblock {target}")) {
+                                    action = Some(GroupCommand::Unblock {
+                                        code: target.clone(),
+                                    });
+                                }
+                            });
+                        });
+                    }
+                    return;
+                }
                 View::Loaded(GroupReply::Devices { public_keys }) => {
                     ui.label(format!(
                         "{} linked devices. Refresh to return to groups.",
@@ -349,6 +393,10 @@ impl Groups {
     }
 }
 
+fn block_target(actor: &str, input: &str) -> Option<String> {
+    clarity_protocol::code::normalize(input).filter(|target| target != actor)
+}
+
 fn confirmed(ui: &mut egui::Ui, label: &str, confirm: &str) -> bool {
     ui.menu_button(label, |ui| {
         let response = ui.button(confirm);
@@ -382,6 +430,15 @@ fn members(
                     ui.label(format!("{}   {:?}", code, member.role));
                     if code == actor {
                         return;
+                    }
+                    if member.blocked {
+                        ui.label("Blocked");
+                    } else if confirmed(
+                        ui,
+                        "Block",
+                        &format!("Hide presence and requests both ways with {code}"),
+                    ) {
+                        *action = Some(GroupCommand::Block { code: code.clone() });
                     }
                     if owner {
                         let (label, role) = if member.role == GroupRole::Moderator {
@@ -553,7 +610,9 @@ fn explanation(error: GroupError) -> &'static str {
         GroupError::Conflict => {
             "That change conflicts with the current group. Refresh and check again."
         }
-        GroupError::LimitReached => "Group limit reached. Ask the owner to free space.",
+        GroupError::LimitReached => {
+            "Limit reached. Check your blocks, memberships or group capacity."
+        }
         GroupError::InvalidInvite => "Invitation unavailable. Ask for a fresh invitation.",
         GroupError::Unavailable => {
             "Check the server address and whether groups are enabled. Refresh before retrying a change."
@@ -565,6 +624,36 @@ fn explanation(error: GroupError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn personal_blocks_use_canonical_codes_and_reject_self() {
+        let actor = "clr-ABCD-EFGH";
+        assert_eq!(block_target(actor, "abcd efgh"), None);
+        assert_eq!(block_target(actor, "bad"), None);
+        assert_eq!(
+            block_target(actor, "ijkl mnop").as_deref(),
+            Some("clr-IJKL-MNOP")
+        );
+    }
+
+    #[test]
+    fn changing_accounts_discards_block_targets_and_results() {
+        let mut groups = Groups {
+            block_code: "clr-ABCD-EFGH".into(),
+            ..Default::default()
+        };
+        groups.view.start(oneshot::channel().1);
+        groups.complete(Ok(GroupReply::Blocks {
+            codes: vec![groups.block_code.clone()],
+        }));
+        assert!(matches!(
+            groups.view,
+            View::Loaded(GroupReply::Blocks { .. })
+        ));
+        groups.select(Some([1; 32]));
+        assert!(groups.block_code.is_empty());
+        assert!(matches!(groups.view, View::Initial));
+    }
 
     #[test]
     fn recovery_selects_original_account_and_clears_forms_only_for_the_live_request() {

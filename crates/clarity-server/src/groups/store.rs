@@ -22,6 +22,20 @@ const MAX_DEVICES: usize = 8;
 
 pub(super) struct Store(Connection);
 
+pub(super) struct Commit {
+    pub reply: GroupReply,
+    pub blocks: Option<Vec<(String, String)>>,
+}
+
+impl From<GroupReply> for Commit {
+    fn from(reply: GroupReply) -> Self {
+        Self {
+            reply,
+            blocks: None,
+        }
+    }
+}
+
 impl Store {
     pub(super) fn open(path: &Path) -> anyhow::Result<Self> {
         #[cfg(unix)]
@@ -46,7 +60,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=3).contains(&version),
+            (0..=4).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -58,8 +72,15 @@ impl Store {
         if version < 3 {
             tx.execute_batch(include_str!("recovery.sql"))?;
         }
+        if version < 4 {
+            tx.execute_batch(include_str!("blocks.sql"))?;
+        }
         tx.commit()?;
         Ok(Self(db))
+    }
+
+    pub(super) fn blocks(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        read_blocks(&self.0)
     }
 
     #[cfg(test)]
@@ -71,6 +92,7 @@ impl Store {
         now: i64,
     ) -> Result<GroupReply, GroupError> {
         self.execute_as(actor, public_key, None, command, now)
+            .map(|commit| commit.reply)
     }
 
     pub(super) fn execute_as(
@@ -80,7 +102,7 @@ impl Store {
         acting_for: Option<&str>,
         command: GroupCommand,
         now: i64,
-    ) -> Result<GroupReply, GroupError> {
+    ) -> Result<Commit, GroupError> {
         if public_key.len() != 32 || code::encode(public_key) != actor {
             return Err(GroupError::Forbidden);
         }
@@ -95,7 +117,7 @@ impl Store {
         acting_for: Option<&str>,
         command: GroupCommand,
         now: i64,
-    ) -> DbResult<GroupReply> {
+    ) -> DbResult<Commit> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -139,10 +161,24 @@ impl Store {
             }
             actor
         };
+        if matches!(
+            command,
+            GroupCommand::Block { .. } | GroupCommand::Unblock { .. } | GroupCommand::ListBlocks
+        ) {
+            let before = tx.total_changes();
+            let reply = personal_blocks(&tx, actor, command)?;
+            // Reading the new policy is part of the write. A read failure
+            // must roll back the block, so a retry cannot skip publication.
+            let blocks = (before != tx.total_changes())
+                .then(|| read_blocks(&tx))
+                .transpose()?;
+            tx.commit()?;
+            return Ok(Commit { reply, blocks });
+        }
         if let GroupCommand::Recover { token } = command {
             let reply = recover(&tx, key, &token)?;
             tx.commit()?;
-            return Ok(reply);
+            return Ok(reply.into());
         }
         if matches!(
             command,
@@ -153,7 +189,7 @@ impl Store {
         ) {
             let reply = devices(&tx, actor, key, command)?;
             tx.commit()?;
-            return Ok(reply);
+            return Ok(reply.into());
         }
         if acting_for.is_none()
             && matches!(
@@ -177,7 +213,8 @@ impl Store {
                 token,
             },
             None => GroupReply::Snapshot { groups },
-        })
+        }
+        .into())
     }
 }
 
@@ -203,7 +240,7 @@ fn authorize_device(
             return Err(GroupError::Forbidden.into());
         }
         // List filters each row. Redemption checks the group after token lookup.
-        List | Redeem { .. } => return Ok(()),
+        List | Redeem { .. } | Block { .. } | Unblock { .. } | ListBlocks => return Ok(()),
         Rename { group_id, .. }
         | Delete { group_id }
         | CreateChannel { group_id, .. }
@@ -226,6 +263,61 @@ fn authorize_device(
         return Err(GroupError::Forbidden.into());
     }
     Ok(())
+}
+
+fn read_blocks(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    rows(db, "SELECT account,target FROM blocks", [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+}
+
+fn personal_blocks(db: &Connection, actor: &str, command: GroupCommand) -> DbResult<GroupReply> {
+    let normalize = |code: &str| {
+        code::normalize(code)
+            .filter(|target| target != actor)
+            .ok_or(GroupError::Invalid)
+    };
+    match command {
+        GroupCommand::ListBlocks => (),
+        GroupCommand::Block { code } => {
+            let target = normalize(&code)?;
+            if !exists(db, "SELECT 1 FROM members WHERE code=?1", [actor])? {
+                return Err(GroupError::Forbidden.into());
+            }
+            if !exists(
+                db,
+                "SELECT 1 FROM blocks WHERE account=?1 AND target=?2",
+                [actor, &target],
+            )? {
+                capacity(
+                    db,
+                    "SELECT count(*) FROM blocks WHERE account=?1",
+                    [actor],
+                    64,
+                )?;
+                capacity(db, "SELECT count(*) FROM blocks", [], 8192)?;
+                db.execute(
+                    "INSERT INTO blocks(account,target) VALUES(?1,?2)",
+                    [actor, &target],
+                )?;
+            }
+        }
+        GroupCommand::Unblock { code } => {
+            db.execute(
+                "DELETE FROM blocks WHERE account=?1 AND target=?2",
+                [actor, &normalize(&code)?],
+            )?;
+        }
+        _ => return Err(GroupError::Invalid.into()),
+    }
+    Ok(GroupReply::Blocks {
+        codes: rows(
+            db,
+            "SELECT target FROM blocks WHERE account=?1 ORDER BY target",
+            [actor],
+            |row| row.get(0),
+        )?,
+    })
 }
 
 fn decode_key(value: &str) -> DbResult<[u8; 32]> {
@@ -394,12 +486,13 @@ fn member(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
     Ok(GroupMember {
         code: row.get(0)?,
         role,
+        blocked: row.get(3)?,
     })
 }
 
 fn role(db: &Connection, group: &str, actor: &str) -> DbResult<GroupRole> {
     db.query_row(
-        "SELECT code,code=owner,moderator FROM members JOIN groups ON id=group_id
+        "SELECT code,code=owner,moderator,0 FROM members JOIN groups ON id=group_id
          WHERE group_id=?1 AND code=?2",
         [group, actor],
         member,
@@ -479,7 +572,14 @@ fn apply(
     use GroupCommand::*;
     match command {
         List => (),
-        IssueRecovery | Recover { .. } | ListDevices | LinkDevice { .. } | RevokeDevice { .. } => {
+        Block { .. }
+        | Unblock { .. }
+        | ListBlocks
+        | IssueRecovery
+        | Recover { .. }
+        | ListDevices
+        | LinkDevice { .. }
+        | RevokeDevice { .. } => {
             return Err(GroupError::Invalid.into());
         }
         Create { name: title } => {
@@ -732,9 +832,11 @@ fn snapshot(db: &Connection, actor: &str, signer: &str, now: i64) -> DbResult<Ve
         )?;
         let members = rows(
             db,
-            "SELECT code,code=owner,moderator FROM members JOIN groups ON id=group_id
+            "SELECT code,code=owner,moderator,
+                EXISTS(SELECT 1 FROM blocks WHERE account=?2 AND target=members.code)
+             FROM members JOIN groups ON id=group_id
              WHERE group_id=?1 ORDER BY members.rowid",
-            [&id],
+            [id.as_str(), actor],
             member,
         )?;
         let mut group = GroupSnapshot {
@@ -795,6 +897,7 @@ mod tests {
             command: GroupCommand,
         ) -> Result<GroupReply, GroupError> {
             self.execute_as(&identity(n), &[n; 32], Some(&key(root)), command, 100)
+                .map(|commit| commit.reply)
         }
         fn memory() -> Self {
             Self::open(Path::new(":memory:")).unwrap()
@@ -997,7 +1100,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -1149,6 +1252,69 @@ mod tests {
     }
 
     #[test]
+    fn block_projection_is_private_and_an_unreadable_policy_rolls_back_new_blocks() {
+        let mut db = Store::memory();
+        let id = db.create();
+        db.add(2, &id);
+        db.act(1, Block { code: identity(2) }).unwrap();
+        assert!(
+            db.groups(1)[0]
+                .members
+                .iter()
+                .any(|m| m.code == identity(2) && m.blocked)
+        );
+        assert!(!db.groups(2)[0].members.iter().any(|m| m.blocked));
+        // SQLite accepts invalid UTF-8 cast to TEXT. Force a failure reading
+        // another account's row when constructing the policy for presence.
+        db.0.execute(
+            "INSERT INTO blocks VALUES(?1,CAST(x'ff313233343536373839303132' AS TEXT))",
+            [identity(2)],
+        )
+        .unwrap();
+        assert_eq!(
+            db.act(1, Block { code: identity(3) }),
+            Err(GroupError::Unavailable)
+        );
+        assert_eq!(
+            db.act(1, ListBlocks),
+            Ok(GroupReply::Blocks {
+                codes: vec![identity(2)]
+            })
+        );
+    }
+
+    #[test]
+    fn blocks_are_private_bounded_and_scoped_to_the_selected_identity() {
+        let mut db = Store::memory();
+        db.create();
+        db.act(1, link(2)).unwrap();
+        assert_eq!(
+            db.act(1, Block { code: identity(1) }),
+            Err(GroupError::Invalid)
+        );
+        assert_eq!(
+            db.act(2, Block { code: identity(1) }),
+            Err(GroupError::Forbidden)
+        );
+        for n in 3..67 {
+            db.delegated(2, 1, Block { code: identity(n) }).unwrap();
+        }
+        assert_eq!(db.blocks().unwrap().len(), 64);
+        assert_eq!(
+            db.act(2, ListBlocks),
+            Ok(GroupReply::Blocks { codes: vec![] })
+        );
+        assert_eq!(
+            db.act(1, Block { code: identity(67) }),
+            Err(GroupError::LimitReached)
+        );
+        db.act(1, Block { code: identity(3) }).unwrap();
+        db.act(1, Unblock { code: identity(3) }).unwrap();
+        db.act(1, Block { code: identity(67) }).unwrap();
+        assert_eq!(db.blocks().unwrap().len(), 64);
+    }
+
+    #[test]
     fn grants_require_a_member_and_distinct_well_formed_bounded_keys() {
         let mut db = Store::memory();
         assert_eq!(db.act(1, link(2)), Err(GroupError::Forbidden));
@@ -1247,7 +1413,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=4").unwrap();
+        db.0.execute_batch("PRAGMA user_version=5").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

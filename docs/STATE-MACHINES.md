@@ -56,6 +56,8 @@ The same concept appears in several layers. A change to one machine usually mean
 - An outstanding ping is never replaced, so its deadline always holds.
 
 **Friend-request edge: `Edge`** (`crates/clarity-core/src/presence.rs`)
+
+- A personal block in either direction hides the pair's presence and pending requests while preserving subscriptions and edge clocks. The server queues the stored block list before accepting connections. Changes replace affected snapshots before acknowledgment. Removing the last direction restores normal visibility subject to expiry.
 - The server accepts Ping and Pong while awaiting Hello. Control frames never extend the authentication deadline.
 - Each connection owns a bounded outbound queue. A missed update invalidates only that connection. The reader disconnects so the client resubscribes and fetches a fresh snapshot and request list. Tests cover two devices sharing one identity with only one queue full.
 - On graceful shutdown the server waits for socket cleanup, drains the room event bridge, then waits for the presence actor to release its sessions. All three steps share the server shutdown deadline.
@@ -312,5 +314,6 @@ public key, then requests a fresh list. Unit tests cover selection and retry.
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data.
 - Choosing a primary key remounts the client for that account and site. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
 - A matching issue request displays the recovery secret only in memory until dismissal, a mutation, loss of membership or disconnect. A matching own-account recovery reply enters terminal `recovered`, closes the socket and mounts a new session under the original account public key. The server checks controller authority independently of the selected UI mode.
+- Only matching block, unblock or list-blocks replies show the selected account's private block list. The list survives ordinary refresh and membership loss until dismissal, another command, disconnect or account switch.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.

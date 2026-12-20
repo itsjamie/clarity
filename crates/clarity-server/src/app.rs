@@ -63,7 +63,11 @@ impl AppState {
         path: &std::path::Path,
         creator: [u8; 32],
     ) -> anyhow::Result<Self> {
-        self.groups = Some(crate::groups::Groups::open(path, creator)?);
+        self.groups = Some(crate::groups::Groups::open(
+            path,
+            creator,
+            self.presence.clone(),
+        )?);
         Ok(self)
     }
 
@@ -72,10 +76,10 @@ impl AppState {
     pub async fn shutdown_presence(&self) {
         self.stop_room_events.send_replace(());
         self.stop_room_events.closed().await;
-        self.presence.shutdown().await;
         if let Some(groups) = &self.groups {
             groups.shutdown().await;
         }
+        self.presence.shutdown().await;
     }
 
     #[must_use]
@@ -86,9 +90,8 @@ impl AppState {
     }
 
     pub fn try_new(config: AppConfig) -> anyhow::Result<Self> {
-        let groups = crate::groups::Groups::from_env()?;
         let mut state = Self::starting(config, crate::limits::LimitConfig::from_env()?);
-        state.groups = groups;
+        state.groups = crate::groups::Groups::from_env(state.presence.clone())?;
         state.playback_reports = std::env::var("VITE_PLAYBACK_METRICS").as_deref() == Ok("true");
         Ok(state)
     }
