@@ -12,7 +12,7 @@ export interface IceRefreshSchedulerOptions {
 
 export const ICE_REFRESH_LEAD_MS = 60_000;
 export const ICE_REFRESH_RETRY_MS = 60_000;
-const MINIMUM_DELAY_MS = 5_000;
+const MINIMUM_DELAY_MS = 1_000;
 
 /**
  * Schedules `ice:refresh` ahead of the ICE configuration's TURN credential
@@ -41,13 +41,16 @@ export class IceRefreshScheduler {
   }
 
   /** Arms the timer for a configuration expiring at `expiresAt` (RFC 3339). */
-  public schedule(expiresAt: string): void {
+  public schedule(expiresAt: string, serverTimestamp: string): void {
     this.stop();
-    const expiryMs = Date.parse(expiresAt);
-    const delay = Number.isNaN(expiryMs)
-      ? this.#retryMs
-      : Math.max(expiryMs - this.#now() - this.#leadMs, MINIMUM_DELAY_MS);
-    this.#arm(delay);
+    const issued = Date.parse(serverTimestamp);
+    const lifetime = Date.parse(expiresAt) - (Number.isFinite(issued) ? issued : this.#now());
+    if (!Number.isFinite(lifetime)) {
+      this.#arm(this.#retryMs);
+      return;
+    }
+    const delay = lifetime - Math.min(lifetime / 2, this.#leadMs);
+    this.#arm(Math.min(2_147_483_647, Math.max(delay, MINIMUM_DELAY_MS)));
   }
 
   public stop(): void {
@@ -56,11 +59,12 @@ export class IceRefreshScheduler {
   }
 
   #arm(delayMs: number): void {
-    this.#timer = this.#setTimer(() => {
-      this.#timer = null;
-      this.#requestRefresh();
+    const timer = this.#setTimer(() => {
+      if (this.#timer !== timer) return;
       // Retry until a fresh configuration re-arms via schedule().
       this.#arm(this.#retryMs);
+      this.#requestRefresh();
     }, delayMs);
+    this.#timer = timer;
   }
 }

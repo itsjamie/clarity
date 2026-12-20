@@ -63,9 +63,8 @@ describe('viewer peer connection track adoption', () => {
     connection.fireTrack(video, [new FakeMediaStream()]);
 
     expect(onStream).toHaveBeenCalledTimes(1);
-    expect(trackIds(onStream.mock.calls[0]?.[0] as unknown as FakeMediaStream)).toEqual([
-      'video-1',
-    ]);
+    const stream = onStream.mock.calls[0]?.[0] as FakeMediaStream;
+    expect(trackIds(stream)).toEqual(['video-1']);
     viewer.close();
   });
 

@@ -3,6 +3,7 @@ import { PROTOCOL_VERSION } from '@/config/environment';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { parseServerMessage } from '@/lib/protocol/validate-message';
 import { storageKeys } from '@/lib/storage/session-storage';
+import { advanceWatch, checkWatch, type LinkWatch } from './link-watch-machine';
 import { advanceDeadline, beginSession, nextCheck, type DeadlineEvent, type DeadlineReason, type SessionDeadline } from './session-deadline-machine';
 
 function sampleClock() {
@@ -68,6 +69,7 @@ export class SignalingClient {
   #state: SignalingState = 'idle';
   #deadline: SessionDeadline | null = null;
   #deadlineTimer: number | undefined;
+  #watch: LinkWatch = { kind: 'authenticating' };
 
   public constructor(options: SignalingClientOptions) {
     this.#options = options;
@@ -91,8 +93,30 @@ export class SignalingClient {
   }
 
   readonly #checkDeadline = (): void => {
-    this.#advance({ type: 'check' });
+    if (!this.#advance({ type: 'check' }) || !this.#socket) return;
+    const socket = this.#socket;
+    const now = sampleClock();
+    switch (checkWatch(this.#watch, now)) {
+      case 'wait': return;
+      case 'lost': this.#dropSilentSocket(socket); return;
+      case 'probe': {
+        const requestId = crypto.randomUUID();
+        this.#watch = advanceWatch(this.#watch, now, { type: 'probe', requestId });
+        try {
+          this.send({ type: 'ice:refresh', protocolVersion: PROTOCOL_VERSION, requestId });
+        } catch {
+          this.#dropSilentSocket(socket);
+        }
+      }
+    }
   };
+
+  #dropSilentSocket(socket: WebSocket): void {
+    if (socket !== this.#socket) return;
+    this.#socket = null;
+    socket.close(4003, 'signaling timeout');
+    if (!this.#stopped) this.#scheduleReconnect();
+  }
 
   #advance(event: DeadlineEvent): boolean {
     if (!this.#deadline) return false;
@@ -149,6 +173,7 @@ export class SignalingClient {
   #open(reconnecting: boolean): void {
     this.#setState(reconnecting ? 'reconnecting' : 'connecting');
     const socket = this.#webSocketFactory(this.#options.url);
+    this.#watch = { kind: 'authenticating' };
     this.#socket = socket;
     let resumeAttempted = false;
     socket.addEventListener('open', () => {
@@ -181,6 +206,14 @@ export class SignalingClient {
       }
       try {
         const message = parseServerMessage(event.data);
+        const replyTo = message.type === 'ice:configuration' || message.type === 'error'
+          ? message.requestId : null;
+        this.#watch = advanceWatch(this.#watch, sampleClock(), message.type === 'auth:succeeded'
+          ? { type: 'authenticated' } : { type: 'received', replyTo });
+        if (this.#watch.kind === 'lost') {
+          this.#dropSilentSocket(socket);
+          return;
+        }
         if (message.type === 'auth:succeeded' || message.type === 'room:snapshot') {
           if (!this.#advance({
             type: message.type === 'auth:succeeded' ? 'authenticated' : 'snapshot',

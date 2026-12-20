@@ -510,7 +510,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         this.#dispatchNotice({ type: 'AUTH_SUCCEEDED' });
         this.#dispatchCapacity({ type: 'AUTH_SUCCEEDED' });
         this.#iceConfiguration = message.iceConfiguration;
-        this.#credentialRefresh.schedule(message.iceConfiguration.expiresAt);
+        this.#credentialRefresh.schedule(message.iceConfiguration.expiresAt, message.serverTimestamp);
         await this.#connections.configure(
           message.iceConfiguration,
           this.#state.captureMode,
@@ -578,7 +578,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         break;
       case 'ice:configuration':
         this.#iceConfiguration = message.configuration;
-        this.#credentialRefresh.schedule(message.configuration.expiresAt);
+        this.#credentialRefresh.schedule(message.configuration.expiresAt, message.serverTimestamp);
         await this.#connections.configure(
           message.configuration,
           this.#state.captureMode,

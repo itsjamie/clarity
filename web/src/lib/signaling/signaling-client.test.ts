@@ -50,6 +50,37 @@ describe('signaling failure states', () => {
     vi.useRealTimers();
   });
 
+  it('resumes a silent authenticated socket without waiting for its close event', () => {
+    vi.useFakeTimers();
+    const { client, sockets } = presenterClient();
+    client.connect();
+    const socket = sockets[0]!;
+    socket.open();
+    const timestamp = '2099-01-01T00:00:00Z';
+    socket.receive(JSON.stringify({
+      type: 'auth:succeeded', protocolVersion: 5, requestId: 'auth', serverTimestamp: timestamp,
+      roomId: 'room', peerId: 'host', role: 'presenter', resumeToken: 'token', resumeExpiresAt: timestamp,
+      snapshot: {
+        roomId: 'room', lifecycle: 'open', sharingState: 'idle', accessPolicy: 'public',
+        maximumViewers: 4, expiresAt: timestamp, expiresInSeconds: 3600, presenterConnected: true,
+        pendingViewers: [], approvedViewers: [],
+      },
+      iceConfiguration: { expiresAt: timestamp, iceServers: [] },
+    }));
+    expect(client.state).toBe('connected');
+    vi.advanceTimersByTime(30_000);
+    expect(socket.sent[1]).toContain('ice:refresh');
+    vi.advanceTimersByTime(10_000);
+    expect(socket.closeCode).toBe(4003);
+    expect(client.state).toBe('reconnecting');
+    vi.advanceTimersByTime(1000);
+    sockets[1]!.open();
+    socket.finishClose();
+    expect(sockets[1]!.sent[0]).toContain('session:resume');
+    expect(client.state).toBe('authenticating');
+    client.disconnect(false);
+  });
+
   it('reconnects instead of failing on a frame it cannot parse', () => {
     vi.useFakeTimers();
     const { client, sockets, states } = presenterClient();

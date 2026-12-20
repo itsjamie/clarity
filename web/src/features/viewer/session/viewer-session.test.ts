@@ -178,6 +178,16 @@ describe('viewer session', () => {
     expect(session.getSnapshot().phase).toEqual({ kind: 'ended', reason: 'rejected' });
   });
 
+  it('explains missing media support instead of hanging during admission', () => {
+    vi.stubGlobal('MediaStream', undefined);
+    const session = new ViewerSession('room', 'secret');
+    session.requestAccess(null);
+    const { phase } = session.getSnapshot();
+    expect(phase).toMatchObject({ kind: 'ended', reason: 'failed' });
+    expect(phase.kind === 'ended' && phase.error).toContain('WebRTC');
+    expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
   it('expires playback immediately on wake before the timer runs', async () => {
     const { session, socket } = joined({ expiresInSeconds: 2 });
     socket.receive(offer('111'));

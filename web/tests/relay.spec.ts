@@ -1,12 +1,44 @@
 import { expect, test } from '@playwright/test';
 
-test.describe('forced TURN relay', () => {
-  test.skip(!process.env.CLARITY_FORCE_RELAY, 'Run with the documented coturn integration stack.');
+declare global {
+  interface Window {
+    relayProbe: () => { renewed: boolean; restarted: boolean };
+  }
+}
 
-  test('selects a relay candidate and carries video with temporary credentials', async ({ browser, page, baseURL }) => {
+// Inspect the actual configuration and negotiated ICE generation without
+// exposing credentials, SDP or candidate addresses to the test runner.
+function monitorRelay(relay: boolean): void {
+  if (relay) sessionStorage.setItem('clarity:test:force-relay', 'enabled');
+  const NativePeer = window.RTCPeerConnection;
+  window.RTCPeerConnection = class extends NativePeer {
+    constructor(configuration?: RTCConfiguration) {
+      super(configuration);
+      const expiry = () => Number(this.getConfiguration().iceServers?.[0]?.username?.split(':')[0]);
+      const firstExpiry = expiry();
+      const generation = () => this.currentLocalDescription?.sdp.match(/^a=ice-ufrag:(.+)$/mu)?.[1];
+      let firstGeneration: string | undefined;
+      this.addEventListener('signalingstatechange', () => { firstGeneration ??= generation(); });
+      window.relayProbe = () => ({
+        renewed: Date.now() >= firstExpiry * 1000 && expiry() * 1000 > Date.now(),
+        restarted: !!firstGeneration && !!generation() && generation() !== firstGeneration
+          && this.connectionState === 'connected' && this.signalingState === 'stable',
+      });
+    }
+  };
+}
+
+const relay = process.env.CLARITY_FORCE_RELAY === '1';
+const rotate = process.env.CLARITY_TEST_ROTATION === '1';
+const path = relay ? 'relay' : 'direct';
+test.describe('ICE connectivity', () => {
+  test.skip(!relay && !rotate, 'Run with the documented coturn or direct credential rotation setup.');
+
+  test(`selects a ${path} path and carries video with temporary credentials`, async ({ browser, page, baseURL }) => {
+    test.setTimeout(100_000);
+    await page.addInitScript(monitorRelay, relay);
     await page.addInitScript(() => {
       window.sessionStorage.setItem('clarity:test:synthetic-capture', 'enabled');
-      window.sessionStorage.setItem('clarity:test:force-relay', 'enabled');
     });
     await page.goto('/welcome');
     await page.getByRole('button', { name: 'Open room' }).click();
@@ -25,9 +57,7 @@ test.describe('forced TURN relay', () => {
     invite.host = testOrigin.host;
 
     const viewerContext = await browser.newContext();
-    await viewerContext.addInitScript(() => {
-      window.sessionStorage.setItem('clarity:test:force-relay', 'enabled');
-    });
+    await viewerContext.addInitScript(monitorRelay, relay);
     const viewer = await viewerContext.newPage();
     await viewer.goto(invite.toString());
     await viewer.waitForLoadState('domcontentloaded');
@@ -43,11 +73,26 @@ test.describe('forced TURN relay', () => {
     }), { timeout: 25_000 }).toBe(true);
     await viewer.locator('.viewer-controls-zone').hover();
     await viewer.getByRole('button', { name: 'Diagnostics' }).click();
-    await expect(viewer.locator('.room-diag__badge--relay')).toHaveText('relay', { timeout: 15_000 });
+    const badge = viewer.locator(`.room-diag__badge--${path}`);
+    await expect(badge).toHaveText(path, { timeout: 15_000 });
     await page.getByRole('tab', { name: 'Room', exact: true }).click();
     const relayViewer = page.locator('.peer-card').first();
     await relayViewer.getByText('Connection details', { exact: true }).click();
-    await expect(relayViewer.getByText('TURN relay', { exact: true })).toBeVisible();
+    const presenterPath = relayViewer.getByText(relay ? 'TURN relay' : 'Direct', { exact: true });
+    await expect(presenterPath).toBeVisible();
+
+    if (rotate) {
+      await Promise.all([page, viewer].map((peer) =>
+        expect.poll(() => peer.evaluate(() => window.relayProbe().renewed), { timeout: 30_000 }).toBe(true)));
+      await relayViewer.getByRole('button', { name: 'Restart ICE' }).click();
+      await Promise.all([page, viewer].map((peer) =>
+        expect.poll(() => peer.evaluate(() => window.relayProbe().restarted), { timeout: 20_000 }).toBe(true)));
+      const frames = () => viewer.locator('video').evaluate((video) =>
+        (video as HTMLVideoElement).getVideoPlaybackQuality().totalVideoFrames);
+      await expect.poll(frames, { timeout: 10_000 }).toBeGreaterThan(await frames());
+      await expect(presenterPath).toBeVisible();
+      await expect(badge).toHaveText(path);
+    }
 
     await viewerContext.close();
   });
