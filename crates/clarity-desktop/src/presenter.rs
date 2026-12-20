@@ -35,7 +35,7 @@ use crate::state::{ChatMessage, JoinRequest, RoomCountdown, ViewerCard, push_cha
 /// The capture the presenter shares: the portal picker normally, a synthetic
 /// pattern behind `CLARITY_PRESENT_SYNTHETIC` (dev/screenshot aid).
 pub fn share_source() -> Source {
-    if std::env::var_os("CLARITY_PRESENT_SYNTHETIC").is_some() {
+    if crate::development_env("CLARITY_PRESENT_SYNTHETIC").is_some() {
         Source::Synthetic
     } else {
         Source::Screen
@@ -153,6 +153,8 @@ enum Event {
 }
 
 pub struct PresenterLink {
+    /// Only this presence server may receive the room's presenter secret.
+    pub server: Option<String>,
     incoming: Receiver<Event>,
     commands: UnboundedSender<SessionCommand>,
     /// For the picker tasks `share` spawns.
@@ -202,8 +204,9 @@ impl PresenterLink {
         config: PresenterConfig,
     ) -> Self {
         let (link, commands_rx) = Self::channels(runtime, ctx, config.profile);
-        #[cfg(windows)]
         let link = Self {
+            server: Some(config.server.clone()),
+            #[cfg(windows)]
             audio_scope: config.audio_scope.clone(),
             ..link
         };
@@ -240,6 +243,7 @@ impl PresenterLink {
         let (commands, receiver) = unbounded_channel();
         (
             Self {
+                server: None,
                 incoming,
                 commands,
                 runtime: runtime.clone(),

@@ -12,3 +12,8 @@ ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tempfile = "3.27"
+zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+clarity-dpapi = { path = "../clarity-dpapi" }

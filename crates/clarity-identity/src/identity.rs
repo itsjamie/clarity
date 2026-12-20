@@ -24,9 +24,8 @@ pub enum IdentityError {
 /// carries the same key material.
 #[derive(Clone)]
 pub struct Identity {
-    /// PKCS#8 v2 document holding the Ed25519 private key. Never serialized in
-    /// the clear beyond this machine's config directory.
-    pkcs8: Vec<u8>,
+    /// PKCS#8 v2 document holding the Ed25519 private key.
+    pkcs8: zeroize::Zeroizing<Vec<u8>>,
     public_key: [u8; 32],
     display_name: String,
     device_name: String,
@@ -85,7 +84,7 @@ impl Identity {
     pub fn rotate(&mut self) -> Result<(), IdentityError> {
         let pkcs8 = generate_pkcs8()?;
         self.public_key = public_key_of(&pkcs8)?;
-        self.pkcs8 = pkcs8;
+        self.pkcs8 = pkcs8.into();
         Ok(())
     }
 
@@ -97,7 +96,7 @@ impl Identity {
     ) -> Result<Self, IdentityError> {
         let public_key = public_key_of(&pkcs8)?;
         Ok(Self {
-            pkcs8,
+            pkcs8: pkcs8.into(),
             public_key,
             display_name,
             device_name,
@@ -114,14 +113,14 @@ impl Identity {
         }
     }
 
-    pub(crate) fn from_stored(stored: StoredIdentity) -> Result<Self, IdentityError> {
+    pub(crate) fn from_stored(mut stored: StoredIdentity) -> Result<Self, IdentityError> {
         let pkcs8 = BASE64
             .decode(stored.key.as_bytes())
             .map_err(|_| IdentityError::Corrupt)?;
         Self::from_parts(
             pkcs8,
-            stored.display_name,
-            stored.device_name,
+            std::mem::take(&mut stored.display_name),
+            std::mem::take(&mut stored.device_name),
             stored.created_at,
         )
     }
@@ -129,11 +128,18 @@ impl Identity {
 
 /// On-disk shape of an identity. The key is base64 PKCS#8.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredIdentity {
-    key: String,
-    display_name: String,
-    device_name: String,
-    created_at: u64,
+    pub(crate) key: String,
+    pub(crate) display_name: String,
+    pub(crate) device_name: String,
+    pub(crate) created_at: u64,
+}
+
+impl Drop for StoredIdentity {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
 }
 
 fn generate_pkcs8() -> Result<Vec<u8>, IdentityError> {

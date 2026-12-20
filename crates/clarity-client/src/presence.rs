@@ -97,6 +97,7 @@ enum Command {
 /// session; call [`stop`](Self::stop).
 pub struct PresenceSession {
     commands: mpsc::UnboundedSender<Command>,
+    worker: tokio::task::AbortHandle,
 }
 
 impl PresenceSession {
@@ -104,8 +105,8 @@ impl PresenceSession {
         ensure_crypto_provider();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let (commands, command_receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(config, command_receiver, events));
-        (Self { commands }, event_receiver)
+        let worker = tokio::spawn(run(config, command_receiver, events)).abort_handle();
+        (Self { commands, worker }, event_receiver)
     }
 
     /// Replaces the watched set of friend codes (typically the contact list).
@@ -120,6 +121,13 @@ impl PresenceSession {
 
     pub fn stop(&self) {
         let _ = self.commands.send(Command::Stop);
+    }
+
+    /// Permanently retire a superseded signer, including a pending dial or
+    /// handshake that cannot yet receive a graceful stop command. The event
+    /// stream ends without a final status. Discard its queued events.
+    pub fn retire(&self) {
+        self.worker.abort();
     }
 }
 

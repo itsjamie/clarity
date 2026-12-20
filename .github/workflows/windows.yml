@@ -52,7 +52,7 @@ jobs:
           pnpm build
       - run: cargo check --locked --all-targets -p clarity-client -p clarity-desktop -p clarity-media
       - name: Desktop-independent Windows tests
-        run: cargo test --locked -p clarity-client -p clarity-media -p clarity-desktop --lib --bins -- --test-threads=1
+        run: cargo test --locked -p clarity-client -p clarity-media -p clarity-desktop -p clarity-identity -p clarity-dpapi --lib --bins -- --test-threads=1
       - name: Nightly headless Edge and native interop
         if: github.event_name == 'schedule'
         env:

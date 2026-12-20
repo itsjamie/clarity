@@ -928,15 +928,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "clarity-dpapi"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "clarity-identity"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "clarity-dpapi",
  "clarity-protocol",
  "ring",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.19",
+ "zeroize",
 ]
 
 [[package]]

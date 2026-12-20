@@ -4,6 +4,7 @@ members = [
   "crates/clarity-client",
   "crates/clarity-core",
   "crates/clarity-desktop",
+  "crates/clarity-dpapi",
   "crates/clarity-identity",
   "crates/clarity-media",
   "crates/clarity-protocol",
