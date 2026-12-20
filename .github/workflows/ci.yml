@@ -118,6 +118,9 @@ jobs:
       - name: Build native peers for browser interoperability
         run: cargo build --locked -p clarity-client --bin clarity --example browser_viewer
 
+      - name: Verify browser to native media across TURN rotation
+        run: bash deploy/coturn/test-relay.sh mixed
+
       - name: Browser tests
         env:
           CLARITY_NATIVE_TESTS: '1'

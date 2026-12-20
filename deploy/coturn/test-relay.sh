@@ -5,8 +5,8 @@ cd "$(dirname "$0")/../.."
 mode=${1:-udp}
 case "$mode" in
   udp|mesh) disable=no-tcp ;;
-  tcp|tls|native) disable=no-udp ;;
-  *) echo 'usage: bash deploy/coturn/test-relay.sh [udp|tcp|tls|mesh|native]' >&2; exit 2 ;;
+  tcp|tls|native|mixed) disable=no-udp ;;
+  *) echo 'usage: bash deploy/coturn/test-relay.sh [udp|tcp|tls|mesh|native|mixed]' >&2; exit 2 ;;
 esac
 
 umask 077
@@ -91,6 +91,9 @@ fi
 cd web
 if [[ $mode == mesh ]]; then
   CLARITY_TEST_MESH=1 node node_modules/@playwright/test/cli.js test tests/resilience.spec.ts
+elif [[ $mode == mixed ]]; then
+  TURN_CREDENTIAL_TTL_SECONDS=20 CLARITY_NATIVE_TESTS=1 CLARITY_TEST_NATIVE_ROTATION=1 \
+    node node_modules/@playwright/test/cli.js test tests/native.spec.ts -g 'native receiver'
 else
   TURN_CREDENTIAL_TTL_SECONDS=20 CLARITY_TEST_ROTATION=1 \
     node node_modules/@playwright/test/cli.js test tests/relay.spec.ts

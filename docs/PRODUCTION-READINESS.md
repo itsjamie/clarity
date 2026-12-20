@@ -42,12 +42,12 @@ to reproduce them.
 
 | Check | Result |
 | --- | --- |
-| Rust workspace | Format and strict Clippy passed. 408 passed, zero failed and 10 opt-in tests excluded from the default run. |
+| Rust workspace | Format and strict Clippy passed. 410 passed, zero failed and 10 opt-in tests excluded from the default run. |
 | Web | Frozen install, protocol regeneration, TypeScript, ESLint, 295 unit tests and production guards passed. Vite warned about a minified chunk over 500 kB. |
 | Dependency checks | RustSec went from 18 vulnerabilities to zero. Four unmaintained-package warnings remain for ttf-parser, zbus_names, zvariant and zvariant_derive. pnpm went from 32 high or critical findings to zero known vulnerabilities. |
 | Native | Windows capture, source closure with Edge, muted WASAPI process mixing and all five extended synthetic audio tests passed. The 300-second audio run ended with a cumulative difference of −13 ms. |
 | Browser | Ten Chromium tests passed, including admission, synthetic source changes, removal, chat and both native interoperability directions. Firefox admission passed. WebKit on this host exercised the unsupported WebRTC path only. |
-| Relay | Disposable loopback Pion TURN with REST credentials. Chromium passed UDP, TCP, short-lived renewal, restart, outage expiry and ten-viewer isolation. Native TCP passed decoded samples on first negotiation, after renewal and restart, and on a replacement connection. Native UDP gathered no relay candidates on this host. |
+| Relay | Disposable loopback Pion TURN with REST credentials. Chromium passed UDP, TCP, short-lived renewal, restart, outage expiry and ten-viewer isolation. Chromium to native TCP passed rotation with progressing video and audio. Native TCP passed decoded samples on first negotiation, after renewal and restart, and on a replacement connection. Native UDP gathered no relay candidates on this host. |
 | Repeated relay checks | One combined short-TTL mesh run stalled and one TCP run missed renewal. Separate repeats passed three of three for each with 20-second credentials. Cause remains unconfirmed. Run isolated coturn checks on release hardware. |
 | Signaling | Three waves of 100 rooms and 1,100 sockets admitted in 889, 896 and 864 ms. Actors and sockets returned to zero. 500 abandoned rooms expired with the test override. |
 | Builds | Windows release CLI, GUI, unsigned MSIX with SHA-256 checksum and embedded server passed. The Linux x86-64 server cross-built with a linker flag warning. Local production HTTP smoke passed for the frontend, health, readiness and metrics isolation. |

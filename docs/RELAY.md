@@ -15,6 +15,8 @@ bash deploy/coturn/test-relay.sh tls
 bash deploy/coturn/test-relay.sh mesh
 # With the native GStreamer dependencies installed
 bash deploy/coturn/test-relay.sh native
+cargo build --locked -p clarity-client --example browser_viewer
+bash deploy/coturn/test-relay.sh mixed
 pnpm --dir web playwright:admission
 ```
 
@@ -43,6 +45,16 @@ For a local direct-path check without coturn, run
 `pnpm --dir web playwright:rotation` with the default development settings.
 This exercises the same refresh, restart and media assertions but cannot
 establish whether coturn accepts the refreshed credentials.
+
+## Browser presenter and native viewer
+
+The mixed check forces TCP TURN on both ends. Chromium shares a synthetic
+VP8 source and test tone. After the initial 20-second credential expires,
+the test requires fresh presenter credentials and a changed ICE generation
+on restart. It checks the presenter relay badge and at least three more
+reports from the native viewer. Each report requires changing video and
+at least ten additional decoded audio buffers. This validates delivery and
+does not measure latency or establish that a new allocation was needed.
 
 ## Ten-viewer and outage checks
 
