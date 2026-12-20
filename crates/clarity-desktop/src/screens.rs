@@ -1070,13 +1070,22 @@ fn your_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 ui.ctx().copy_text(code.clone());
             }
             ui.add_space(8.0);
-            if outline_button_wide(ui, pal, w, "Rotate").clicked() {
-                if let Some(identity) = state.store.identity.as_mut() {
-                    let _ = identity.rotate();
-                }
-                let _ = state.store.persist_identity();
+            if outline_button_wide(ui, pal, w, "Rotate").clicked()
+                && let Some(mut identity) = state.store.identity.clone()
+            {
+                let result = identity
+                    .rotate()
+                    .map_err(|err| err.to_string())
+                    .and_then(|()| {
+                        state
+                            .store
+                            .save_identity(identity)
+                            .map_err(|err| err.to_string())
+                    });
+                record_identity_save(ui, result);
             }
         });
+        identity_save_error(ui, pal);
         ui.add_space(16.0);
         ui.label(text(
             "Rotating invalidates the old code. Friends you've already added stay.",
@@ -1374,12 +1383,12 @@ fn identity_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             changed |= labeled_edit(&mut cols[1], pal, "This device", &mut state.device_draft);
         });
         if changed {
-            commit_identity_names(state);
+            record_identity_save(ui, commit_identity_names(state));
         }
+        identity_save_error(ui, pal);
         ui.add_space(14.0);
         ui.label(text(
-            "Your key never leaves this machine. Deleting the app deletes the identity — \
-             friends will need your new code.",
+            "Your identity is stored on this device. Losing the key changes your friend code.",
             12.0,
             pal.text_dim,
         ));
@@ -1487,14 +1496,40 @@ fn network_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 }
 
 /// Writes the drafted display/device names back into the identity and persists.
-fn commit_identity_names(state: &mut AppState) {
+fn commit_identity_names(state: &mut AppState) -> Result<(), String> {
     let name = state.name_draft.trim().to_owned();
     let device = state.device_draft.trim().to_owned();
-    if let Some(identity) = state.store.identity.as_mut() {
+    if let Some(mut identity) = state.store.identity.clone() {
         identity.set_display_name(name);
         identity.set_device_name(device);
+        state
+            .store
+            .save_identity(identity)
+            .map_err(|err| err.to_string())?;
     }
-    let _ = state.store.persist_identity();
+    Ok(())
+}
+
+fn record_identity_save(ui: &egui::Ui, result: Result<(), String>) {
+    let id = egui::Id::new("identity-save-error");
+    ui.data_mut(|data| match result {
+        Ok(()) => data.remove::<String>(id),
+        Err(error) => {
+            data.insert_temp(id, error);
+        }
+    });
+}
+
+fn identity_save_error(ui: &mut egui::Ui, pal: &Palette) {
+    if let Some(error) =
+        ui.data(|data| data.get_temp::<String>(egui::Id::new("identity-save-error")))
+    {
+        ui.label(text(
+            format!("Identity change not saved. {error}"),
+            12.0,
+            pal.red,
+        ));
+    }
 }
 
 /// A settings section: an uppercase mono label over its content, in a card.
@@ -1836,15 +1871,17 @@ fn create_identity(state: &mut AppState) {
     let server = state.server_draft.trim();
     if !server.is_empty() {
         state.store.settings.signaling_server = server.to_owned();
-        let _ = state.store.persist_settings();
+        if let Err(error) = state.store.persist_settings() {
+            fail(state, error.to_string());
+            return;
+        }
     }
     state.server_draft = state.store.settings.signaling_server.clone();
     match clarity_identity::Identity::create(name, device) {
-        Ok(identity) => {
-            state.store.identity = Some(identity);
-            let _ = state.store.persist_identity();
-            state.finish_first_run();
-        }
+        Ok(identity) => match state.store.save_identity(identity) {
+            Ok(()) => state.finish_first_run(),
+            Err(error) => fail(state, error.to_string()),
+        },
         Err(error) => fail(state, error.to_string()),
     }
 }

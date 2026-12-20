@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use clarity_core::{RoomCommand, new_challenge, verify_identity_for_hosts};
+use clarity_core::{PresenceHandle, RoomCommand, new_challenge, verify_identity_for_hosts};
 use clarity_protocol::{
     ErrorCode, HostedRoom, IDENTITY_CONTEXT_PRESENCE, PROTOCOL_VERSION, PresenceClientMessage,
     PresenceServerMessage, RoomLifecycle,
@@ -55,25 +55,28 @@ pub async fn upgrade(
             "Too many presence connection attempts.",
         ));
     }
+    let handshake = state.sockets.reserve(true)?;
     let maximum_size = state.config.websocket_max_message_bytes;
     Ok(websocket
         .max_message_size(maximum_size)
         .max_frame_size(maximum_size)
-        .on_upgrade(move |socket| handle_presence(socket, state))
+        .on_upgrade(move |socket| handle_presence(socket, state, handshake))
         .into_response())
 }
 
-async fn handle_presence(socket: WebSocket, state: AppState) {
+async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::limits::Handshake) {
     let (mut sink, mut stream) = socket.split();
+    // Subscribe always emits a snapshot followed by pending requests.
     let (outbound_tx, mut outbound_rx) =
-        mpsc::channel::<PresenceServerMessage>(state.config.room_actor.outbound_capacity);
+        mpsc::channel::<PresenceServerMessage>(state.config.room_actor.outbound_capacity.max(2));
 
     // The writer owns the sink: it serializes outbound presence messages and
     // pings the client on an interval so a dead peer can be detected by the
     // absence of any returning frame (the reader's read deadline).
     let ping_interval = state.config.websocket_heartbeat_interval;
     let writer = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(ping_interval);
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -112,14 +115,14 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
     let read_deadline =
         state.config.websocket_heartbeat_interval + state.config.websocket_heartbeat_timeout;
     let identity_hosts = state.config.identity_hosts();
-    let code = match authenticate(
-        &mut stream,
-        &challenge,
-        &identity_hosts,
-        state.config.websocket_auth_timeout,
-    )
-    .await
-    {
+    let authentication = tokio::select! {
+        _ = state.lifecycle.stopping() => {
+            finish(outbound_tx, writer).await;
+            return;
+        }
+        result = authenticate(&mut stream, &challenge, &identity_hosts, state.config.websocket_auth_timeout) => result,
+    };
+    let code = match authentication {
         Ok(code) => code,
         Err(reason) => {
             let _ = outbound_tx.send(presence_error(reason)).await;
@@ -128,11 +131,9 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
         }
     };
 
-    let session_id = match state
-        .presence
-        .connect(code.clone(), outbound_tx.clone())
-        .await
-    {
+    let _permits = handshake.authenticated();
+    let (outbound, mut invalidated) = PresenceHandle::new(outbound_tx.clone());
+    let session_id = match state.presence.connect(code.clone(), outbound).await {
         Ok(session_id) => session_id,
         Err(_) => {
             finish(outbound_tx, writer).await;
@@ -152,11 +153,15 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
         finish(outbound_tx, writer).await;
         return;
     }
-    debug!(%code, "presence session authenticated");
+    debug!("presence session authenticated");
 
     let mut limiter = SessionRateLimiter::per_minute(state.config.signal_rate_limit);
     loop {
-        let next = tokio::time::timeout(read_deadline, stream.next()).await;
+        let next = tokio::select! {
+            _ = state.lifecycle.stopping() => break,
+            _ = invalidated.changed() => break,
+            result = tokio::time::timeout(read_deadline, stream.next()) => result,
+        };
         let frame = match next {
             Err(_) => break, // no frame within the read deadline: the peer is gone
             Ok(frame) => frame,
@@ -171,11 +176,21 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
             break;
         }
         let Ok(parsed) = serde_json::from_str::<PresenceClientMessage>(&text) else {
-            let _ = outbound_tx.send(presence_error(Reject::Malformed)).await;
+            if outbound_tx
+                .try_send(presence_error(Reject::Malformed))
+                .is_err()
+            {
+                break;
+            }
             continue;
         };
         if !limiter.check() {
-            let _ = outbound_tx.send(presence_error(Reject::RateLimited)).await;
+            if outbound_tx
+                .try_send(presence_error(Reject::RateLimited))
+                .is_err()
+            {
+                break;
+            }
             continue;
         }
         match parsed {
@@ -222,7 +237,7 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
     }
 
     let _ = state.presence.disconnect(session_id).await;
-    debug!(%code, "presence session disconnected");
+    debug!("presence session disconnected");
     finish(outbound_tx, writer).await;
 }
 
@@ -237,7 +252,7 @@ async fn authoritative_hosting(
     presenter_secret: Option<String>,
 ) -> Option<HostedRoom> {
     if !viewer_url_is_local(&state.config, &room.viewer_url) {
-        debug!(room_id = %room.room_id, "dropping an announcement with a foreign viewer URL");
+        debug!("dropping an announcement with a foreign viewer URL");
         return None;
     }
     let credential = SecretString::from(presenter_secret?);
@@ -254,7 +269,7 @@ async fn authoritative_hosting(
         .await
         .ok()?;
     if !verify_rx.await.ok()? {
-        debug!(room_id = %room.room_id, "dropping an announcement that failed the presenter proof");
+        debug!("dropping an announcement that failed the presenter proof");
         return None;
     }
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -298,12 +313,18 @@ async fn authenticate(
     identity_hosts: &[String],
     timeout: std::time::Duration,
 ) -> Result<String, Reject> {
-    let first = tokio::time::timeout(timeout, stream.next())
-        .await
-        .map_err(|_| Reject::Timeout)?;
-    let Some(Ok(Message::Text(text))) = first else {
-        return Err(Reject::Malformed);
-    };
+    // Control frames can precede Hello. They never extend the auth deadline.
+    let text = tokio::time::timeout(timeout, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Text(text))) => return Ok(text),
+                _ => return Err(Reject::Malformed),
+            }
+        }
+    })
+    .await
+    .map_err(|_| Reject::Timeout)??;
     let message =
         serde_json::from_str::<PresenceClientMessage>(&text).map_err(|_| Reject::Malformed)?;
     let PresenceClientMessage::Hello {

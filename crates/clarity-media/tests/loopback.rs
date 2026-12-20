@@ -755,7 +755,7 @@ async fn ice_restart_keeps_media_flowing() {
             },
         )
         .expect("viewer branch builds");
-    let (playback, mut playback_events) = Playback::start(PlaybackConfig {
+    let (mut playback, mut playback_events) = Playback::start(PlaybackConfig {
         frames: None,
         native: None,
         audio_samples: None,
@@ -773,7 +773,19 @@ async fn ice_restart_keeps_media_flowing() {
     )
     .await;
 
-    broadcast.restart_ice(VIEWER);
+    // Exercise the real webrtcbin update path on an established direct
+    // pair. No external TURN service is required for this regression.
+    let refreshed = IceConfiguration {
+        expires_at: "2040-01-01T00:00:00Z".into(),
+        ice_servers: vec![clarity_protocol::IceServer {
+            urls: vec!["turn:127.0.0.1:3478?transport=udp".into()],
+            username: Some("2208988800:test".into()),
+            credential: Some("test".into()),
+        }],
+    };
+    broadcast.set_ice(&refreshed);
+    assert!(playback.prepare_restart(&refreshed));
+    assert!(broadcast.restart_ice(VIEWER));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut restart_offered = false;

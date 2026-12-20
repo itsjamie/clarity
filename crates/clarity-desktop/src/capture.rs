@@ -22,12 +22,12 @@ impl Capture {
     /// Reads `CLARITY_SHOT`. Absent env var → a no-op capture. `CLARITY_SHOT_FRAME`
     /// delays the shot to let animated content (like live video) settle.
     pub fn from_env() -> Self {
-        let at_frame = std::env::var("CLARITY_SHOT_FRAME")
-            .ok()
+        let at_frame = crate::development_env("CLARITY_SHOT_FRAME")
+            .and_then(|v| v.into_string().ok())
             .and_then(|v| v.parse().ok())
             .unwrap_or(4);
         Self {
-            path: std::env::var_os("CLARITY_SHOT").map(PathBuf::from),
+            path: crate::development_env("CLARITY_SHOT").map(PathBuf::from),
             frame: 0,
             at_frame,
         }

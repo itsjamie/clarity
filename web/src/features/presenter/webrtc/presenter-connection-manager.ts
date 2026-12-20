@@ -11,6 +11,7 @@ import {
 } from '@/lib/chat/chat-channel';
 import type { DiagnosticsCollector } from '@/lib/diagnostics/diagnostics-collector';
 import { forceRelayEnabled } from '@/lib/settings/app-settings';
+import { MAX_PENDING_CANDIDATES, toRtcIceServers, updateIceServers } from '@/lib/webrtc/ice-servers';
 import {
   CodecCapabilityService,
   type CodecMode,
@@ -120,6 +121,13 @@ export class PresenterConnectionManager {
     codec: CodecMode,
   ): Promise<void> {
     const strategyChanged = this.#qualityStrategy !== strategy;
+    if (iceConfiguration !== this.#iceConfiguration) {
+      for (const { connection } of this.#entries.values()) {
+        if (!updateIceServers(connection, iceConfiguration)) {
+          this.#options.diagnostics.record('ice.refresh-failed', {});
+        }
+      }
+    }
     this.#iceConfiguration = iceConfiguration;
     this.#mode = mode;
     this.#qualityStrategy = strategy;
@@ -218,7 +226,7 @@ export class PresenterConnectionManager {
     const entry = this.#entries.get(peerId);
     if (!entry) return;
     if (!entry.connection.remoteDescription) {
-      entry.queuedCandidates.push(candidate);
+      if (entry.queuedCandidates.length < MAX_PENDING_CANDIDATES) entry.queuedCandidates.push(candidate);
     } else {
       await entry.connection.addIceCandidate(candidate);
     }
@@ -249,18 +257,20 @@ export class PresenterConnectionManager {
     );
   }
 
-  public async replaceSource(stream: MediaStream): Promise<string[]> {
+  public async replaceSource(stream: MediaStream, signal?: AbortSignal): Promise<string[]> {
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) throw new Error('The replacement source has no video track.');
     const audioTrack = stream.getAudioTracks()[0] ?? null;
     const failures = new Set<string>();
     const replacements: SourceReplacementSnapshot[] = [];
     for (const entry of this.#entries.values()) {
+      signal?.throwIfAborted();
       const snapshot = this.#sourceSnapshot(entry);
       replacements.push(snapshot);
       try {
         let needsOffer = !entry.negotiatedWithTrack;
         await entry.videoSender.replaceTrack(videoTrack);
+        signal?.throwIfAborted();
         if (entry.audioSender) {
           await entry.audioSender.replaceTrack(audioTrack);
         } else if (audioTrack) {
@@ -268,6 +278,7 @@ export class PresenterConnectionManager {
           needsOffer = true;
         }
         if (needsOffer) {
+          signal?.throwIfAborted();
           // A peer born in an idle room negotiated its media section without
           // a track; re-offer so the session is negotiated against the real
           // source and its stream ids, like a peer created mid-share.
@@ -305,14 +316,17 @@ export class PresenterConnectionManager {
         break;
       }
     }
+    signal?.throwIfAborted();
     if (failures.size === 0) {
       this.#source = stream;
       return [];
     }
     for (const snapshot of replacements.reverse()) {
+      signal?.throwIfAborted();
       try {
-        await this.#rollbackSource(snapshot);
+        await this.#rollbackSource(snapshot, signal);
       } catch {
+        signal?.throwIfAborted();
         failures.add(snapshot.entry.peerId);
         this.#options.diagnostics.record('source.rollback-failed', {
           peerId: snapshot.entry.peerId,
@@ -352,16 +366,18 @@ export class PresenterConnectionManager {
     };
   }
 
-  async #rollbackSource(snapshot: SourceReplacementSnapshot): Promise<void> {
+  async #rollbackSource(snapshot: SourceReplacementSnapshot, signal?: AbortSignal): Promise<void> {
     const { entry } = snapshot;
     if (this.#entries.get(entry.peerId) !== entry) return;
     await entry.videoSender.replaceTrack(snapshot.videoTrack);
+    signal?.throwIfAborted();
     const audioSenderChanged = entry.audioSender !== snapshot.audioSender;
     if (audioSenderChanged) {
       if (entry.audioSender) entry.connection.removeTrack(entry.audioSender);
       entry.audioSender = snapshot.audioSender;
     }
     await snapshot.audioSender?.replaceTrack(snapshot.audioTrack);
+    signal?.throwIfAborted();
     const negotiationChanged =
       audioSenderChanged || entry.negotiatedWithTrack !== snapshot.negotiatedWithTrack;
     entry.negotiatedWithTrack = snapshot.negotiatedWithTrack;
@@ -370,6 +386,7 @@ export class PresenterConnectionManager {
     entry.profile = snapshot.profile;
     entry.lastAdaptationReason = snapshot.lastAdaptationReason;
     await entry.videoSender.setParameters(snapshot.videoParameters);
+    signal?.throwIfAborted();
     if (negotiationChanged) await this.#negotiate(entry, false);
     this.#emit(entry);
   }
@@ -534,17 +551,24 @@ export class PresenterConnectionManager {
   }
 
   async #negotiate(entry: PeerEntry, iceRestart: boolean): Promise<void> {
+    // A browser may rotate the bundled ICE generation on an ordinary
+    // re-offer after setConfiguration. Native viewers need the same signal
+    // as for a requested restart to apply their refreshed relay settings.
+    const previous = entry.connection.currentLocalDescription?.sdp.match(/^a=ice-ufrag:(\S+)/mu)?.[1];
     const offer = await entry.connection.createOffer({ iceRestart });
+    const next = offer.sdp?.match(/^a=ice-ufrag:(\S+)/mu)?.[1];
+    const implicitRestart = !iceRestart && !!previous && !!next && previous !== next;
     if (!this.#entryIsActive(entry)) return;
     await entry.connection.setLocalDescription(offer);
     if (!this.#entryIsActive(entry)) return;
+    if (implicitRestart) entry.iceRestartCount += 1;
     this.#options.sendSignal({
       type: 'signal:offer',
       protocolVersion: PROTOCOL_VERSION,
       requestId: crypto.randomUUID(),
       destinationPeerId: entry.peerId,
       sdp: offer.sdp ?? '',
-      iceRestart,
+      iceRestart: iceRestart || implicitRestart,
     });
   }
 
@@ -652,6 +676,7 @@ export class PresenterConnectionManager {
   async #offerIceRestart(entry: PeerEntry): Promise<void> {
     entry.iceRestartCount += 1;
     try {
+      if (this.#iceConfiguration) updateIceServers(entry.connection, this.#iceConfiguration);
       entry.connection.restartIce();
       await this.#negotiate(entry, true);
     } catch {
@@ -750,12 +775,4 @@ export class PresenterConnectionManager {
       metrics: entry.metrics,
     };
   }
-}
-
-function toRtcIceServers(configuration: IceConfiguration): RTCIceServer[] {
-  return configuration.iceServers.map((server) => ({
-    urls: server.urls,
-    ...(server.username ? { username: server.username } : {}),
-    ...(server.credential ? { credential: server.credential } : {}),
-  }));
 }

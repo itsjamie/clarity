@@ -15,6 +15,43 @@ use clarity_identity::Store;
 
 use crate::state::{PresenceLinkState, PresenceView};
 
+/// Off has no local identity. Bound owns the server and public key for
+/// which the current presence link was attempted, even on startup failure.
+/// Identity removal returns to Off. Rotation and server edits replace the
+/// binding. Renames, failed saves and repeated frames preserve the link.
+/// A room can be announced only through its original server.
+#[derive(Default)]
+pub enum Binding {
+    #[default]
+    Off,
+    Bound {
+        server: String,
+        key: [u8; 32],
+    },
+}
+
+impl Binding {
+    pub fn update(&mut self, server: &str, identity: Option<&clarity_identity::Identity>) -> bool {
+        let Some(identity) = identity else {
+            return !matches!(std::mem::take(self), Self::Off);
+        };
+        let key = identity.public_key();
+        if matches!(self, Self::Bound { server: old, key: previous } if old == server && *previous == key)
+        {
+            return false;
+        }
+        *self = Self::Bound {
+            server: server.to_owned(),
+            key,
+        };
+        true
+    }
+
+    pub fn accepts_room(&self, room_server: Option<&str>) -> bool {
+        matches!(self, Self::Bound { server, .. } if Some(server.as_str()) == room_server)
+    }
+}
+
 pub struct PresenceLink {
     session: PresenceSession,
     incoming: Receiver<PresenceEvent>,
@@ -25,6 +62,12 @@ pub struct PresenceLink {
     /// room's viewer count and sharing state current on its own, so one
     /// announcement per room is enough; a new link starts with none.
     announced: Option<String>,
+}
+
+impl Drop for PresenceLink {
+    fn drop(&mut self) {
+        self.session.retire();
+    }
 }
 
 impl PresenceLink {
@@ -145,4 +188,33 @@ fn presence_endpoint(server: &str) -> Option<(String, String)> {
         _ => return None,
     };
     Some((format!("{ws}/api/v1/presence"), origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clarity_identity::Identity;
+
+    #[test]
+    fn only_committed_rotation_or_a_different_server_replaces_a_binding() {
+        let mut binding = Binding::default();
+        let mut saved = Identity::create("Test", "device").unwrap();
+        assert!(!binding.update("a", None));
+        assert!(!binding.accepts_room(Some("a")));
+        assert!(binding.update("a", Some(&saved)));
+        saved.set_display_name("Renamed");
+        assert!(!binding.update("a", Some(&saved)));
+        let mut draft = saved.clone();
+        draft.rotate().unwrap();
+        // A failed save leaves the store pointing to the original key.
+        assert!(!binding.update("a", Some(&saved)));
+        assert!(binding.update("a", Some(&draft)));
+        assert!(binding.accepts_room(Some("a")));
+        assert!(binding.update("b", Some(&draft)));
+        assert!(!binding.accepts_room(Some("a")));
+        assert!(!binding.accepts_room(None));
+        assert!(binding.accepts_room(Some("b")));
+        assert!(binding.update("b", None));
+        assert!(!binding.accepts_room(Some("b")));
+    }
 }

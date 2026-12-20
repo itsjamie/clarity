@@ -215,6 +215,15 @@ fn start_viewer(
     name: &str,
     identity: Option<SessionIdentity>,
 ) -> ViewerHandle {
+    start_viewer_with_sink(invitation, name, identity, None)
+}
+
+fn start_viewer_with_sink(
+    invitation: Invitation,
+    name: &str,
+    identity: Option<SessionIdentity>,
+    frames: Option<clarity_client::FrameSink>,
+) -> ViewerHandle {
     let (updates, update_receiver) = mpsc::unbounded_channel();
     let (commands, command_receiver) = mpsc::unbounded_channel();
     let session = ViewerSession::start(
@@ -223,7 +232,7 @@ fn start_viewer(
             display_name: Some(name.to_owned()),
             identity,
             force_relay: false,
-            frames: None,
+            frames,
             native: None,
         },
         updates,
@@ -504,6 +513,166 @@ async fn join_requests_wait_for_explicit_approval() {
     let _ = presenter_commands.send(PresenterCommand::CloseRoom);
     let _ = presenter_task.await;
     let _ = viewer_task.await;
+}
+
+#[tokio::test]
+#[ignore = "eight-hour synthetic media endurance run"]
+async fn synthetic_media_endurance() {
+    use std::time::Duration as StdDuration;
+    use tokio::time::Instant;
+
+    let seconds = std::env::var("CLARITY_SOAK_SECONDS")
+        .map(|raw| raw.parse::<u32>().expect("integer seconds"))
+        .unwrap_or(8 * 3600);
+    assert!((1..=8 * 3600).contains(&seconds));
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let room = create_test_room(
+        &base,
+        RoomOptions {
+            // Keep the production eight-hour limit. A full run also exercises
+            // natural expiry instead of manually closing the room.
+            expires_in_seconds: (seconds + 60).min(8 * 3600),
+            ..public_room()
+        },
+    )
+    .await;
+    let (host, mut host_rx, host_task) = start_presenter(
+        &room,
+        &server_endpoints(&base).unwrap(),
+        Some(synthetic_source()),
+        true,
+    );
+    let sink = clarity_client::FrameSink::default();
+    let (viewer, mut viewer_rx, viewer_task) = start_viewer_with_sink(
+        parse_invitation(&room.viewer_url).unwrap(),
+        "Soak",
+        None,
+        Some(sink.clone()),
+    );
+    let start = Instant::now();
+    let mut tick = tokio::time::interval(StdDuration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_frame = None;
+    let mut samples = 0;
+    let natural = seconds + 60 >= 8 * 3600;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let elapsed = start.elapsed().as_secs();
+                if sink.lock().unwrap().take().is_some() {
+                    samples += 1;
+                    if samples == 1 || elapsed.is_multiple_of(60) {
+                        eprintln!("pid={} elapsed={elapsed}s decoded_samples={samples}", std::process::id());
+                    }
+                    last_frame = Some(Instant::now());
+                }
+                match last_frame {
+                    None => assert!(elapsed < 40, "no initial decoded frame"),
+                    Some(last) => assert!(last.elapsed().as_secs() < 10, "video stalled at {elapsed}s"),
+                }
+                if natural {
+                    assert!(elapsed < 8 * 3600 + 30, "room failed to expire");
+                } else if samples > 0 && elapsed >= u64::from(seconds) {
+                    viewer.send(ViewerCommand::Leave).unwrap();
+                    host.send(PresenterCommand::CloseRoom).unwrap();
+                    break;
+                }
+            }
+            update = host_rx.recv() => if update.is_none() { break; },
+            update = viewer_rx.recv() => if update.is_none() { break; },
+        }
+    }
+    tokio::time::timeout(StdDuration::from_secs(30), async {
+        let host_end = host_task.await.unwrap().unwrap();
+        let viewer_end = viewer_task.await.unwrap().unwrap();
+        if natural {
+            assert!(start.elapsed().as_secs() >= 8 * 3600 - 5);
+            assert_eq!(host_end, PresenterEnd::RoomExpired);
+            assert_eq!(viewer_end, EndReason::RoomExpired);
+        } else {
+            assert_eq!(host_end, PresenterEnd::RoomClosed);
+            assert!(matches!(
+                viewer_end,
+                EndReason::RoomClosed | EndReason::Left
+            ));
+        }
+    })
+    .await
+    .expect("teardown timed out");
+    eprintln!(
+        "finished elapsed={:?} decoded_samples={samples}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn both_media_sessions_expire_when_signaling_is_severed() {
+    // Set headless mode before GStreamer starts, without mutating the
+    // environment of other tests running on the same process.
+    if std::env::var_os("CLARITY_MEDIA_HEADLESS").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("CLARITY_MEDIA_HEADLESS", "1")
+            .args([
+                "--exact",
+                "both_media_sessions_expire_when_signaling_is_severed",
+            ])
+            .status()
+            .expect("start isolated media test");
+        assert!(status.success());
+        return;
+    }
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let proxy = FlakyProxy::spawn(base.socket_addrs(|| None).expect("address")[0]).await;
+    let room = create_test_room(
+        &base,
+        RoomOptions {
+            expires_in_seconds: 30,
+            ..public_room()
+        },
+    )
+    .await;
+    let mut endpoints = server_endpoints(&base).expect("endpoints");
+    endpoints.signaling_url = format!("ws://{}/api/v1/ws", proxy.address);
+    let mut invitation = parse_invitation(&room.viewer_url).expect("invitation");
+    invitation
+        .signaling_url
+        .clone_from(&endpoints.signaling_url);
+    let (_host, mut presenter_rx, presenter) =
+        start_presenter(&room, &endpoints, Some(synthetic_source()), true);
+    let (_viewer, mut viewer_rx, viewer) = start_viewer(invitation, "Viewer", None);
+    assert!(
+        wait_update(&mut viewer_rx, 22, |event| matches!(
+            event,
+            ViewerUpdate::Phase(ViewerPhase::Live)
+        ))
+        .await
+    );
+
+    // Remove both sockets and the listener. Neither side can learn of
+    // expiration from the server, but their direct media link still works.
+    drop(proxy);
+    assert!(
+        wait_update(&mut presenter_rx, 3, |event| matches!(
+            event,
+            PresenterUpdate::Signaling(SignalingState::Reconnecting)
+        ))
+        .await
+    );
+    assert!(
+        wait_update(&mut viewer_rx, 3, |event| matches!(
+            event,
+            ViewerUpdate::Signaling(SignalingState::Reconnecting)
+        ))
+        .await
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        assert!(matches!(presenter.await, Ok(Ok(PresenterEnd::RoomExpired))));
+        assert!(matches!(viewer.await, Ok(Ok(EndReason::RoomExpired))));
+    })
+    .await
+    .expect("both clients must stop before reconnect grace elapses");
 }
 
 #[tokio::test]

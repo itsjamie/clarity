@@ -17,6 +17,9 @@ use crate::state::{BitrateHistory, ChatMessage, RoomCountdown};
 /// Connecting --phase-->            AwaitingApproval | Negotiating | Live
 /// AwaitingApproval --phase-->      Negotiating | Live                 (approved)
 /// Negotiating --phase Live-->      Live { recovering: false }
+/// Negotiating | Live --retry budget exhausted--> RetryNeeded
+/// RetryNeeded --manual retry--> Negotiating
+/// RetryNeeded --connection back--> Live { recovering: false }
 /// Live --connection lost-->        Live { recovering: true }          the session restarts ICE
 /// Live --connection back-->        Live { recovering: false }
 /// Live --phase Negotiating-->      Negotiating                        the presenter rebuilt the connection
@@ -31,6 +34,7 @@ pub enum WatchPhase {
     Connecting,
     AwaitingApproval,
     Negotiating,
+    RetryNeeded,
     Live { recovering: bool },
     Ended(WatchEnd),
 }
@@ -88,6 +92,7 @@ pub enum WatchBanner {
     /// The media connection dropped; the session is restarting ICE. Offers
     /// "Reconnect now".
     Recovering,
+    RetryNeeded,
     /// The presenter's own connection dropped; the room waits for them.
     PresenterAway,
 }
@@ -95,6 +100,7 @@ pub enum WatchBanner {
 impl WatchBanner {
     pub fn label(self) -> &'static str {
         match self {
+            WatchBanner::RetryNeeded => "Automatic retries stopped",
             WatchBanner::Signaling => "Reconnecting to the room…",
             WatchBanner::Recovering => "Reconnecting…",
             WatchBanner::PresenterAway => "Presenter disconnected · waiting for them",
@@ -185,6 +191,7 @@ impl ViewerView {
                     ViewerPhase::Connecting => WatchPhase::Connecting,
                     ViewerPhase::AwaitingApproval => WatchPhase::AwaitingApproval,
                     ViewerPhase::Negotiating => WatchPhase::Negotiating,
+                    ViewerPhase::RetryNeeded => WatchPhase::RetryNeeded,
                     ViewerPhase::Live => WatchPhase::Live { recovering: false },
                 };
             }
@@ -234,6 +241,7 @@ impl ViewerView {
     pub fn headline(&self) -> &'static str {
         match &self.phase {
             WatchPhase::Connecting | WatchPhase::Negotiating => "Joining",
+            WatchPhase::RetryNeeded => "Connection lost",
             WatchPhase::AwaitingApproval => "Waiting to be let in",
             WatchPhase::Live { .. } => "Watching",
             WatchPhase::Ended(_) => "Not watching",
@@ -248,6 +256,7 @@ impl ViewerView {
             WatchPhase::Connecting => "connecting…",
             WatchPhase::AwaitingApproval => "waiting for the presenter",
             WatchPhase::Negotiating => "connecting to the stream…",
+            WatchPhase::RetryNeeded => "retry available",
             WatchPhase::Live { recovering: true } => "reconnecting…",
             WatchPhase::Live { recovering: false } => "live",
         }
@@ -268,6 +277,7 @@ impl ViewerView {
             (_, Some(SharingState::Idle), _) => "nothing is being shared right now",
             (_, Some(SharingState::Paused), _) => "share paused",
             (WatchPhase::Negotiating, _, _) => "Connecting to the stream…",
+            (WatchPhase::RetryNeeded, _, _) => "Video connection lost",
             (WatchPhase::Live { .. }, _, _) => "waiting for video…",
         }
     }
@@ -280,6 +290,7 @@ impl ViewerView {
             WatchPhase::Ended(_) => None,
             _ if self.signaling == SignalingState::Reconnecting => Some(WatchBanner::Signaling),
             WatchPhase::Live { recovering: true } => Some(WatchBanner::Recovering),
+            WatchPhase::RetryNeeded if self.presenter_connected => Some(WatchBanner::RetryNeeded),
             _ if !self.presenter_connected && self.showing_video() => {
                 Some(WatchBanner::PresenterAway)
             }
@@ -412,6 +423,22 @@ mod tests {
         // A rebuilt presenter connection negotiates again.
         view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
         assert_eq!(view.phase, WatchPhase::Negotiating);
+    }
+
+    #[test]
+    fn exhausted_retries_offer_manual_recovery_until_media_returns() {
+        let mut view = live();
+        view.on(WatchEvent::Phase(ViewerPhase::RetryNeeded));
+        assert_eq!(view.banner(), Some(WatchBanner::RetryNeeded));
+        assert!(!view.showing_video());
+        view.on(WatchEvent::PresenterConnected(false));
+        assert_eq!(view.banner(), None);
+        view.on(WatchEvent::PresenterConnected(true));
+        assert_eq!(view.banner(), Some(WatchBanner::RetryNeeded));
+        view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
+        assert_eq!(view.banner(), None);
+        view.on(WatchEvent::Phase(ViewerPhase::Live));
+        assert!(view.showing_video());
     }
 
     #[test]

@@ -22,6 +22,12 @@ The same concept appears in several layers. A change to one machine usually mean
 
 ## Server (`clarity-core`, `clarity-server`)
 
+**Service lifecycle: `Phase`** (`crates/clarity-server/src/lifecycle.rs`)
+- Binding the public and optional private listeners moves Starting to Ready.
+  Draining waits for admitted room creation requests before closing admission.
+  Existing rooms retain signaling access. Stopping is terminal and wakes socket
+  readers. Tests cover every transition and in-flight admission.
+
 **Peer link: `Link`** (`crates/clarity-core/src/room.rs`)
 - States: `Attached { connection_id, outbound, close }` and `Detached { since, resume_until }`.
 - Transitions:
@@ -40,7 +46,9 @@ The same concept appears in several layers. A change to one machine usually mean
 - The wire `ViewerState` is a projection of admission × link.
 
 **Room lifecycle: `RoomLifecycle`** (`room.rs`)
+- The first presenter must authenticate before both room expiry and the unclaimed deadline. Viewer activity cannot claim a room. Once claimed, presenter detachment uses resume grace. Authentication checks the deadline even between cleanup ticks.
 - States: `Open` → `Closed` | `Expired`. Both endings are terminal; the actor exits.
+- Creation reserves a room slot and an unclaimed slot atomically. The first successful presenter authentication releases the unclaimed slot. Exit releases any remaining reservation.
 - A fresh presenter authentication resets `SharingState` to idle, because the new connection has captured nothing. A resume keeps it.
 
 **WebSocket heartbeat: `Heartbeat`** (`crates/clarity-server/src/ws.rs`)
@@ -48,17 +56,34 @@ The same concept appears in several layers. A change to one machine usually mean
 - An outstanding ping is never replaced, so its deadline always holds.
 
 **Friend-request edge: `Edge`** (`crates/clarity-core/src/presence.rs`)
+- The server accepts Ping and Pong while awaiting Hello. Control frames never extend the authentication deadline.
+- Each connection owns a bounded outbound queue. A missed update invalidates only that connection. The reader disconnects so the client resubscribes and fetches a fresh snapshot and request list. Tests cover two devices sharing one identity with only one queue full.
+- On graceful shutdown the server waits for socket cleanup, drains the room event bridge, then waits for the presence actor to release its sessions. All three steps share the server shutdown deadline.
 - States: `Requested { since }`, `Mutual { since }` and `Lapsed { since }`.
 - A lapsed edge stays while its subscriber keeps asserting it, so an ended friendship is never reissued as a new request.
 - Closed-room tombstones drop a hosting announcement that arrives after its room closed.
 - The actor indexes live session IDs by identity and hosted room. Visibility requires reciprocal subscriptions across the identities’ live devices. Moving a device to another room removes it from the previous room’s index before subsequent updates or closure.
 
+## Room signaling on browser and native clients
+
+**Silent socket detection, `LinkWatch`** (`crates/clarity-client/src/signaling.rs` and `web/src/lib/signaling/link-watch-machine.ts`)
+- Each socket starts in `Authenticating`. Authentication enters `Listening`. Valid server traffic resets the silence clock, including the usual server pings.
+- After 30 seconds without valid traffic, `Probing` sends one `ice:refresh` with a fresh request ID. A matching configuration or error within ten seconds returns to `Listening`. Other traffic cannot move this deadline.
+- The ten-second deadline enters `Lost`, terminal for that socket. The client redials under the existing session recovery budget without awaiting TCP closure. A new socket gets a fresh watch.
+- Tests in `signaling.rs`, `link-watch-machine.test.ts` and `signaling-client.test.ts` cover delayed and mismatched replies, silence, stale socket events and resumption.
+
 ## Native client (`clarity-client`)
+
+**Native room deadline: `SessionGuard`** (`crates/clarity-client/src/session_guard.rs`)
+- Both media loops move from `Joining` to `Active` on authentication. A lost connection enters `Recovering`. Initial authentication and each recovery have a 60-second budget that retries cannot extend.
+- Server snapshots set the remaining room lifetime. Later snapshots can only shorten it. The earlier of the wall and monotonic deadlines wins. `Ended(Expired | Unreachable)` releases media and is terminal.
+- Tests in `session_guard.rs` cover retries, resume, expiry during outages, suspend and clock rollback.
 
 **Signaling: `Link`, `Backoff`** (`crates/clarity-client/src/signaling.rs`)
 - States: `Connecting → Authenticating { resuming } → Connected`, then `Backoff { until }` while reconnecting, with `Closed` and `Failed` as terminals.
 - A rejected resume redials with fresh credentials. A rejected fresh authentication is `Failed`.
 - Sends never move the link, so they never cut a backoff short.
+- A viewer that must replace its transport requests a resume without sending a leave. This follows the normal loss and backoff path and sets `needs_offer` during resume.
 - The public projection is `SignalingState`.
 - Tests: `signaling.rs` unit tests and `tests/signaling.rs`.
 
@@ -67,7 +92,8 @@ The same concept appears in several layers. A change to one machine usually mean
 - `Failed` is terminal for an unusable endpoint or a refused identity.
 
 **Presenter per-viewer: `Viewer`, `Viewers`** (`presenter.rs`)
-- States: `Pending { announced, approval: NotSent | Sent { request_id } }` → `Active { recovery: Healthy | Restarting { deadline }, connection }`.
+- States: `Pending { announced, approval: NotSent | Sent { request_id } }` → `Active { recovery: Healthy | Restarting { deadline } | Rebuilt, connection }`.
+- A failed automatic restart gets one rebuild. `Rebuilt` waits for connection success or an explicit request before another restart.
 - The recovery deadline lives in the state, so it can't outlive its episode.
 - At the recovery deadline, the presenter checks the connection's current state. A verified, approved viewer can also request an immediate rebuild on resume if its local WebRTC transport is gone. The new transport supersedes the old deadline.
 - A rebuild carries the viewer's chat name across `remove_viewer`/`add_viewer`.
@@ -81,10 +107,10 @@ The same concept appears in several layers. A change to one machine usually mean
 
 **Viewer: `Admission`, `Media`, `IceRestartScheduler`** (`viewer.rs`)
 - `Admission`: `Unauthenticated → Pending { peer_id } → Approved { peer_id }`.
-- `Media`: `None | Active { playback, presenter, session_id, established }`. Media is dropped when the peer id changes.
+- `Media`: `None | AwaitingResume | Active { playback, presenter, session_id, established }`. Media is dropped when the peer id changes. When relay updates require replacement, `AwaitingResume` discards offers until successful authentication returns the viewer to `None`.
 - On resume, `Media::None` requests a fresh offer even if approval happened while detached. Active playback keeps its transport.
-- `ViewerPhase` is derived from admission and media, never stored.
-- The ICE-restart scheduler (`Idle | Scheduled { at } | Held`) is a port of the web scheduler.
+- `ViewerPhase` is derived from admission, media and the restart timer. A failure after the third request reports `RetryNeeded`. Manual retry returns to negotiation and successful recovery restores live video.
+- The ICE-restart scheduler (`Idle | Scheduled { at } | Held | Exhausted`) suspends automatic retries after three requests without a connection. Manual retries remain available. A successful connection resets the count.
 - `EndReason::RequestExpired` is distinct from a rejection.
 
 ## Desktop app (`clarity-desktop`)
@@ -122,7 +148,7 @@ The same concept appears in several layers. A change to one machine usually mean
 - `PresenterView::on(HostEvent) -> HostEffect` is the only transition.
 
 **Watched room: `WatchPhase`** (`watch.rs`)
-- States: `Connecting | AwaitingApproval | Negotiating | Live { recovering } | Ended(WatchEnd)`, alongside signaling, sharing and presenter presence.
+- States: `Connecting | AwaitingApproval | Negotiating | RetryNeeded | Live { recovering } | Ended(WatchEnd)`, alongside signaling, sharing and presenter presence.
 - Stage label, banner, headline and status dot are each one function of that state. Precedence runs: an ending, then approval, then presenter away, then the room's sharing state, then media.
 
 **Overlays and first run: `Overlay`, `Mode`** (`state.rs`)
@@ -132,9 +158,11 @@ The same concept appears in several layers. A change to one machine usually mean
   - The Windows picker snapshots displays, windows and eligible audio sources on open and refresh. It derives the audio scope from the running room, including explicit full-mix selection. The picker closes when its pick ends.
 - `Mode`: `FirstRun { error } | Main { screen }`. Onboarding shows its own errors.
 
-**Presence link: `PresenceLinkState`** (`state.rs`)
+**Presence link: `Binding`, `PresenceLinkState`** (`presence.rs`, `state.rs`)
 - States: `Off | InvalidServer | Running(PresenceState)`. The Settings banner tells every state apart.
-- Changing the server restarts the link once per edit.
+- `Binding` transitions from `Off` to `Bound { server, key }` on identity creation and returns to `Off` on removal. Changing the configured server or the saved public key retires the old signer, discards pending presence events, resets the view and starts a fresh subscription. Renaming the device or failing a rotation leaves the binding unchanged.
+- The new link announces a hosted room only on its original server. Switching servers cannot forward the previous room's presenter credential.
+- Tests in desktop `presence.rs` cover binding and room routing. Native `tests/presence.rs` checks retiring a signer while a handshake is stalled.
 
 ## Media engine (`clarity-media`)
 
@@ -150,7 +178,12 @@ The same concept appears in several layers. A change to one machine usually mean
 - An answer to an offer superseded by an ICE restart is dropped. Limit: two restarts in flight are not told apart.
 
 **Remote candidates: `CandidateQueue`** (`broadcast.rs`, `playback.rs`)
-- States: `Queuing` (bounded) → `Direct` once a description is applied.
+- States: `Queuing` (newest 64 candidates on either peer) → `Direct` once a description is applied.
+
+**Relay updates: `RelayRotation`** (`ice.rs`)
+- `Ready` stores installed endpoints and the remaining update budget. A restart with unchanged endpoints preserves the budget. An install failure or a fifth changed set enters terminal `Rebuild` for that transport.
+- Initial installation tries every relay. Any refused endpoint starts that peer in `Rebuild` even when other endpoints succeeded. Healthy media continues until a restart is requested.
+- The presenter replaces only that viewer. The viewer resumes with an offer request so the presenter can replace its transport too. A new transport starts with the latest endpoints.
 
 **Share: `Share`** (`broadcast.rs`)
 - States: `Idle | Live | Paused`.
@@ -175,6 +208,17 @@ The same concept appears in several layers. A change to one machine usually mean
 - `Volume { level, element }`: one lock, so a level set while the sink attaches is not lost.
 
 ## Web app (`web/src`)
+
+**Browser room deadline: `SessionDeadline`** (`lib/signaling/session-deadline-machine.ts`)
+- Connecting has a 60-second budget. Authentication starts the room clock from the snapshot's remaining lifetime. Socket loss enters recovery for at most 60 seconds. Only authentication clears recovery. Later snapshots can only shorten room life.
+- Expiry and timeout end the session and release media. The earlier of the wall and monotonic deadlines wins. Focus, pageshow and visibility changes recheck deadlines on wake. Old timers cannot end a replacement session.
+- Tests in `session-deadline-machine.test.ts` cover initial joins, recovery and clock changes.
+
+**Optional playback measurements: `Playback`** (`features/viewer/session/playback-machine.ts`)
+- First admission to a live share starts timing. The first decoded-frame sample
+  records one interval. If the route is still unknown, a later sample can supply
+  it. The complete state accepts failure reports until teardown. Ended ignores
+  every sample. Each new join starts idle. Tests cover all timing buckets.
 
 **Signaling: `SignalingState`** (`lib/signaling/signaling-client.ts`)
 - States: `idle → connecting → authenticating → connected ⇄ reconnecting`, ending in `closed` or `failed`.
@@ -204,6 +248,7 @@ The same concept appears in several layers. A change to one machine usually mean
 - Acquisition checks video after sender replacement. An ended track follows `FAILED`, releasing senders and restoring idle or paused.
 - A suspend always completes locally; only the server sync waits for signaling.
 - Every authentication re-announces the state the capture implies.
+- Each capture lifetime has an abort signal. Stopping invalidates pending picker results and stops replacement tracks immediately. A cancelled swap cannot attach tracks to later peers or adopt its source.
 - Header, stage, preview and presence announcement all render from `Capture`.
 
 **Presenter notices, connection and capacity: `NoticeState`, `PresenterConnection`, `CapacityDraft`** (`features/presenter/session/*-machine.ts`)

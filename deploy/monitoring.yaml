@@ -1,0 +1,42 @@
+services:
+  app:
+    environment:
+      METRICS_BIND_ADDRESS: 127.0.0.1:9091
+    ports:
+      - "127.0.0.1:3030:3030"
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    network_mode: service:app
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.listen-address=127.0.0.1:9090
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=14d
+      - --storage.tsdb.retention.size=1GB
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - metrics_data:/prometheus
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    network_mode: service:app
+    restart: unless-stopped
+    environment:
+      GF_SERVER_HTTP_PORT: "3030"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?Set a unique Grafana password}"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/datasource.yml:/etc/grafana/provisioning/datasources/clarity.yml:ro
+      - ./monitoring/provider.yml:/etc/grafana/provisioning/dashboards/clarity.yml:ro
+      - ./monitoring/dashboard.json:/etc/grafana/clarity/dashboard.json:ro
+      - dashboard_data:/var/lib/grafana
+
+volumes:
+  metrics_data:
+  dashboard_data:

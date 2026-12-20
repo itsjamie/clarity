@@ -347,6 +347,28 @@ async fn wait_presence(
 }
 
 #[tokio::test]
+async fn presence_control_frames_before_hello_do_not_reject_the_identity() {
+    let server = spawn_server().await;
+    let mut socket = connect_presence(&server).await;
+    socket.send(Message::Pong(Vec::new().into())).await.unwrap();
+    socket.send(Message::Ping(Vec::new().into())).await.unwrap();
+    let identity = Identity::new();
+    assert_eq!(
+        handshake(&mut socket, &identity, &server).await,
+        identity.code()
+    );
+}
+
+#[tokio::test]
+async fn stopping_presence_waits_for_the_bridge_and_actor_with_state_still_live() {
+    let state = AppState::new(test_config("127.0.0.1:8080".parse().unwrap()));
+    tokio::time::timeout(std::time::Duration::from_secs(2), state.shutdown_presence())
+        .await
+        .unwrap();
+    assert!(state.presence.disconnect(42).await.is_err());
+}
+
+#[tokio::test]
 async fn mutual_friends_see_presence_and_last_seen() {
     let server = spawn_server().await;
     let id_a = Identity::new();

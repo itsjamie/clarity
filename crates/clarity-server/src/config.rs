@@ -6,6 +6,9 @@ use secrecy::{ExposeSecret, SecretString};
 use time::Duration;
 use url::Url;
 
+/// Allow a presenter plus ten viewers on one NAT and a full reconnect wave.
+pub const DEFAULT_AUTH_RATE_LIMIT: u32 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Environment {
     Development,
@@ -59,15 +62,19 @@ impl std::fmt::Debug for AppConfig {
 }
 
 impl AppConfig {
+    pub fn bind_address_from_env() -> Result<SocketAddr> {
+        env_string("APP_BIND_ADDRESS", "127.0.0.1:3000")
+            .parse()
+            .context("APP_BIND_ADDRESS must be a socket address such as 127.0.0.1:3000")
+    }
+
     pub fn from_env() -> Result<Self> {
         let environment = match env_string("APP_ENV", "development").as_str() {
             "development" => Environment::Development,
             "production" => Environment::Production,
             value => bail!("APP_ENV must be `development` or `production`, got `{value}`"),
         };
-        let bind_address = env_string("APP_BIND_ADDRESS", "127.0.0.1:3000")
-            .parse()
-            .context("APP_BIND_ADDRESS must be a socket address such as 127.0.0.1:3000")?;
+        let bind_address = Self::bind_address_from_env()?;
         let public_base_url = Url::parse(&env_string("PUBLIC_BASE_URL", "http://localhost:3000"))
             .context("PUBLIC_BASE_URL must be an absolute URL")?;
         if environment == Environment::Production && public_base_url.scheme() != "https" {
@@ -117,12 +124,18 @@ impl AppConfig {
         let turn_host = env_string("TURN_HOST", "localhost");
         let turn_port = env_parse("TURN_PORT", 3_478_u16)?;
         let turns_port = env_parse("TURNS_PORT", 5_349_u16)?;
+        if turn_port == 0 || turns_port == 0 || turn_host.trim().is_empty() {
+            bail!("TURN_HOST and nonzero TURN_PORT and TURNS_PORT are required");
+        }
         let mut turn_urls = vec![
             format!("stun:{turn_host}:{turn_port}"),
             format!("turn:{turn_host}:{turn_port}?transport=udp"),
             format!("turn:{turn_host}:{turn_port}?transport=tcp"),
         ];
-        if env::var("TURN_TLS_CERT_PATH").is_ok() && env::var("TURN_TLS_KEY_PATH").is_ok() {
+        if tls_enabled(
+            &env_string("TURN_TLS_CERT_PATH", ""),
+            &env_string("TURN_TLS_KEY_PATH", ""),
+        )? {
             turn_urls.push(format!("turns:{turn_host}:{turns_port}?transport=tcp"));
         }
 
@@ -136,6 +149,15 @@ impl AppConfig {
             default_room_ttl: seconds(default_room_ttl_seconds, "DEFAULT_ROOM_TTL_SECONDS")?,
             maximum_room_ttl: seconds(maximum_room_ttl_seconds, "MAX_ROOM_TTL_SECONDS")?,
             room_actor: RoomActorConfig {
+                maximum_rooms: env_parse("MAX_ROOMS", RoomActorConfig::default().maximum_rooms)?,
+                maximum_unclaimed_rooms: env_parse(
+                    "MAX_UNCLAIMED_ROOMS",
+                    RoomActorConfig::default().maximum_unclaimed_rooms,
+                )?,
+                unclaimed_room_ttl: seconds(
+                    env_parse("UNCLAIMED_ROOM_TTL_SECONDS", 120_u64)?,
+                    "UNCLAIMED_ROOM_TTL_SECONDS",
+                )?,
                 maximum_viewers_hard_limit,
                 maximum_pending_viewers: env_parse("MAX_PENDING_VIEWERS", 16_usize)?,
                 pending_viewer_ttl: seconds(
@@ -171,7 +193,7 @@ impl AppConfig {
             ice_candidate_max_bytes: env_parse("ICE_CANDIDATE_MAX_BYTES", 4_096_usize)?,
             room_creation_rate_limit: env_parse("ROOM_CREATION_RATE_LIMIT", 10_u32)?,
             websocket_connection_rate_limit: env_parse("JOIN_RATE_LIMIT", 60_u32)?,
-            auth_rate_limit: env_parse("AUTH_RATE_LIMIT", 10_u32)?,
+            auth_rate_limit: env_parse("AUTH_RATE_LIMIT", DEFAULT_AUTH_RATE_LIMIT)?,
             signal_rate_limit: env_parse("SIGNAL_RATE_LIMIT", 240_u32)?,
             turn: TurnConfig {
                 urls: turn_urls,
@@ -209,6 +231,65 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if [
+            self.room_creation_rate_limit,
+            self.websocket_connection_rate_limit,
+            self.auth_rate_limit,
+            self.signal_rate_limit,
+        ]
+        .contains(&0)
+        {
+            bail!("Room, join, authentication and signal rate limits must be positive");
+        }
+        if !self.room_actor.presenter_resume_grace.is_positive()
+            || !self.room_actor.viewer_resume_grace.is_positive()
+        {
+            bail!("Presenter and viewer resume grace must be positive");
+        }
+        if self.environment == Environment::Production {
+            let mut secrets = HashSet::new();
+            for secret in [
+                &self.room_token_hmac_key,
+                &self.resume_token_hmac_key,
+                &self.turn.shared_secret,
+            ] {
+                let value = secret.expose_secret();
+                if value.starts_with("REPLACE_WITH")
+                    || value.trim().len() < 32
+                    || !secrets.insert(value)
+                {
+                    bail!(
+                        "Production secrets must be distinct and must replace all example values"
+                    );
+                }
+            }
+            for origin in &self.allowed_origins {
+                let parsed = Url::parse(origin).context("invalid ALLOWED_ORIGINS entry")?;
+                if parsed.scheme() != "https" || parsed.origin().ascii_serialization() != *origin {
+                    bail!("ALLOWED_ORIGINS must contain exact HTTPS origins in production");
+                }
+            }
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.room_actor.outbound_capacity)
+            || self.room_actor.maximum_pending_viewers == 0
+            || !self.room_actor.pending_viewer_ttl.is_positive()
+            || !self.turn.credential_ttl.is_positive()
+            || self.websocket_max_message_bytes == 0
+            || self.sdp_max_bytes == 0
+            || self.ice_candidate_max_bytes == 0
+        {
+            bail!(
+                "Queue capacities, pending limits, credential TTL and message limits must be positive and supported"
+            );
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS)
+            .contains(&self.room_actor.maximum_unclaimed_rooms)
+        {
+            bail!("MAX_UNCLAIMED_ROOMS must be positive and fit the semaphore budget");
+        }
+        if self.room_actor.maximum_rooms == 0 || !self.room_actor.unclaimed_room_ttl.is_positive() {
+            bail!("MAX_ROOMS and UNCLAIMED_ROOM_TTL_SECONDS must be positive");
+        }
         if self.allowed_origins.is_empty() {
             bail!("ALLOWED_ORIGINS must include at least one exact origin");
         }
@@ -224,11 +305,16 @@ impl AppConfig {
                 bail!("{name} must contain at least 32 characters");
             }
         }
-        if self.websocket_auth_timeout.is_zero()
-            || self.websocket_heartbeat_interval.is_zero()
-            || self.websocket_heartbeat_timeout.is_zero()
-        {
-            bail!("WebSocket timeout and heartbeat settings must be positive");
+        for interval in [
+            self.websocket_auth_timeout,
+            self.websocket_heartbeat_interval,
+            self.websocket_heartbeat_timeout,
+        ] {
+            if interval.is_zero() || interval.as_secs() > 86400 {
+                bail!(
+                    "WebSocket timeout and heartbeat settings must be between 1 and 86400 seconds"
+                );
+            }
         }
         Ok(())
     }
@@ -273,6 +359,29 @@ fn secret_env(
 }
 
 fn seconds(value: u64, name: &str) -> Result<Duration> {
+    if value > 31_536_000 {
+        bail!("{name} exceeds the one-year duration limit");
+    }
     let value = i64::try_from(value).with_context(|| format!("{name} is too large"))?;
     Ok(Duration::seconds(value))
+}
+
+fn tls_enabled(cert: &str, key: &str) -> Result<bool> {
+    match (cert.is_empty(), key.is_empty()) {
+        (true, true) => Ok(false),
+        (false, false) => Ok(true),
+        _ => bail!("Set both TURN_TLS_CERT_PATH and TURN_TLS_KEY_PATH or leave both empty"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn advertise_turns_only_with_complete_certificate_configuration() {
+        assert!(!tls_enabled("", "").unwrap());
+        assert!(tls_enabled("cert", "key").unwrap());
+        assert!(tls_enabled("cert", "").is_err());
+        assert!(tls_enabled("", "key").is_err());
+    }
 }

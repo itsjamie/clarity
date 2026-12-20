@@ -1,5 +1,5 @@
 //! Run from the repository root with cargo run --release -p clarity-server --example simulated_users.
-use clarity_core::{PresenceRegistry, SystemClock};
+use clarity_core::{PresenceHandle, PresenceRegistry, SystemClock};
 use clarity_protocol::{HostedRoom, PresenceServerMessage, SharingState};
 use clarity_server::rate_limit::RateLimitService;
 use std::{
@@ -66,13 +66,19 @@ fn rate_limit(users: usize, workers: usize) {
 async fn presence(users: usize) {
     let registry = PresenceRegistry::new(Arc::new(SystemClock));
     let (host_tx, _host_rx) = mpsc::channel(64);
-    let host = registry.connect("host".into(), host_tx).await.unwrap();
+    let host = registry
+        .connect("host".into(), PresenceHandle::new(host_tx).0)
+        .await
+        .unwrap();
     let friends: Vec<_> = (0..4).map(|i| format!("friend-{i}")).collect();
     registry.subscribe(host, friends.clone()).await.unwrap();
     let mut receivers = Vec::new();
     for friend in friends {
         let (tx, rx) = mpsc::channel(64);
-        let id = registry.connect(friend, tx).await.unwrap();
+        let id = registry
+            .connect(friend, PresenceHandle::new(tx).0)
+            .await
+            .unwrap();
         registry.subscribe(id, vec!["host".into()]).await.unwrap();
         receivers.push(rx);
     }
@@ -91,7 +97,10 @@ async fn presence(users: usize) {
     let mut bystanders = Vec::new();
     for i in 5..users {
         let (tx, rx) = mpsc::channel(1);
-        registry.connect(format!("user-{i}"), tx).await.unwrap();
+        registry
+            .connect(format!("user-{i}"), PresenceHandle::new(tx).0)
+            .await
+            .unwrap();
         bystanders.push(rx);
     }
     let mut samples = Vec::new();

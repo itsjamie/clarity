@@ -23,6 +23,7 @@ use url::Url;
 type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct TestServer {
+    state: AppState,
     base_url: String,
     task: tokio::task::JoinHandle<()>,
 }
@@ -34,16 +35,24 @@ impl Drop for TestServer {
 }
 
 async fn spawn_server() -> TestServer {
+    spawn_server_with(|_| {}).await
+}
+
+async fn spawn_server_with(configure: impl FnOnce(&mut AppConfig)) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test server");
     let address = listener.local_addr().expect("local address");
-    let state = AppState::new(test_config(address));
-    let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let mut config = test_config(address);
+    configure(&mut config);
+    let mut state = AppState::new(config);
+    state.playback_reports = true;
+    let app = build_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     TestServer {
+        state,
         base_url: format!("http://{address}"),
         task,
     }
@@ -455,6 +464,241 @@ async fn health_readiness_room_creation_and_origin_policy() {
             .to_str()
             .expect("content type")
             .starts_with("application/json")
+    );
+}
+
+#[tokio::test]
+async fn default_auth_budget_admits_a_full_room_behind_one_nat() {
+    let server = spawn_server_with(|config| {
+        config.auth_rate_limit = clarity_server::config::DEFAULT_AUTH_RATE_LIMIT;
+        config.websocket_connection_rate_limit = 60;
+    })
+    .await;
+    let room = create_public_room(&server, 10).await;
+    let (_host, _, _) = authenticate_presenter(&server, &room).await;
+    let mut viewers = Vec::new();
+    for i in 0..10 {
+        viewers.push(
+            authenticate_viewer(&server, &room, &format!("guest-{i}"))
+                .await
+                .0,
+        );
+    }
+    assert_eq!(server.state.sockets.active(), 11);
+    server.state.registry.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "local signaling load test, see docs/CAPACITY.md"]
+async fn signaling_load() {
+    use futures_util::stream::{self, StreamExt};
+    let rooms = std::env::var("CLARITY_LOAD_ROOMS")
+        .unwrap_or_else(|_| "20".into())
+        .parse::<usize>()
+        .unwrap();
+    assert!((1..=100).contains(&rooms));
+    let server = spawn_server_with(|config| {
+        config.websocket_connection_rate_limit = 5000;
+        config.room_creation_rate_limit = 5000;
+        config.auth_rate_limit = 5000;
+        config.websocket_auth_timeout = std::time::Duration::from_secs(10);
+        config.room_actor.unclaimed_room_ttl = Duration::seconds(2);
+        config.room_actor.maximum_unclaimed_rooms = 500;
+    })
+    .await;
+    let server = &server;
+    for round in 1..=3 {
+        let start = std::time::Instant::now();
+        let sessions = stream::iter(0..rooms)
+            .map(|_| async {
+                let room = create_public_room(server, 10).await;
+                let (host, _, _) = authenticate_presenter(server, &room).await;
+                let mut viewers = Vec::new();
+                for i in 0..10 {
+                    viewers.push(
+                        authenticate_viewer(server, &room, &format!("viewer-{i}"))
+                            .await
+                            .0,
+                    );
+                }
+                (host, viewers)
+            })
+            .buffer_unordered(20)
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(server.state.registry.len().await, rooms);
+        assert_eq!(server.state.sockets.active(), 11 * rooms);
+        println!(
+            "round={round} rooms={rooms} sockets={} admission_ms={}",
+            rooms * 11,
+            start.elapsed().as_millis()
+        );
+        stream::iter(sessions)
+            .for_each_concurrent(20, |(mut host, viewers)| async move {
+                send_client(
+                    &mut host,
+                    ClientMessage::RoomClose {
+                        protocol_version: PROTOCOL_VERSION,
+                        request_id: "close".into(),
+                    },
+                )
+                .await;
+                wait_for(&mut host, |message| {
+                    matches!(message, ServerMessage::RoomClosed { .. })
+                })
+                .await;
+                drop(viewers);
+            })
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !server.state.registry.is_empty().await || server.state.sockets.active() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all connections and actors released");
+    }
+    stream::iter(0..500)
+        .for_each_concurrent(20, |_| async {
+            create_public_room(server, 1).await;
+        })
+        .await;
+    assert_eq!(server.state.registry.len().await, 500);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !server.state.registry.is_empty().await {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("abandoned rooms expired");
+}
+
+#[tokio::test]
+async fn drain_keeps_existing_rooms_reachable_but_closes_admission() {
+    let server = spawn_server().await;
+    let room = create_public_room(&server, 1).await;
+    let (mut host, _, _) = authenticate_presenter(&server, &room).await;
+    server.state.lifecycle.drain().await;
+    let client = Client::new();
+    for (path, expected) in [("healthz", 200), ("readyz", 503)] {
+        let response = client
+            .get(format!("{}/{path}", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let response = client
+        .post(format!("{}/api/v1/rooms", server.base_url))
+        .header("origin", &server.base_url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let (mut viewer, _) = authenticate_viewer(&server, &room, "late").await;
+    server.state.registry.shutdown().await;
+    for socket in [&mut host, &mut viewer] {
+        wait_for(socket, |message| {
+            matches!(message, ServerMessage::RoomClosed { .. })
+        })
+        .await;
+    }
+    server.state.lifecycle.stop();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while server.state.sockets.active() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("upgrades release permits");
+}
+
+#[tokio::test]
+async fn monitoring_is_separate_and_does_not_include_room_data() {
+    use tower::ServiceExt;
+    let server = spawn_server().await;
+    let room = create_public_room(&server, 1).await;
+    let (_host, _, _) = authenticate_presenter(&server, &room).await;
+    for (body, status) in [("started", 204), ("opaque-id", 400), ("relay", 204)] {
+        let response = Client::new()
+            .post(format!("{}/api/v1/playback", server.base_url))
+            .header("origin", &server.base_url)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+    let public = Client::new()
+        .get(format!("{}/metrics", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(!public.text().await.unwrap().contains("clarity_rooms "));
+    let response = clarity_server::metrics::router(server.state.clone())
+        .oneshot(
+            http::Request::get("/metrics")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for series in [
+        "clarity_rooms 1",
+        "clarity_presenter_connections 1",
+        "clarity_room_creations_total 1",
+    ] {
+        assert!(metrics.lines().any(|line| line == series), "{series}");
+    }
+    assert!(!metrics.contains(&room.room_id));
+    assert!(!metrics.contains(&room.presenter_secret));
+    assert!(!metrics.contains("opaque-id"));
+    assert!(metrics.contains("clarity_playback_total{event=\"relay\"} 1"));
+}
+
+#[tokio::test]
+async fn unclaimed_budget_is_released_by_a_presenter_not_a_viewer() {
+    let server = spawn_server_with(|config| config.room_actor.maximum_unclaimed_rooms = 1).await;
+    let room = create_public_room(&server, 1).await;
+    let _viewer = authenticate_viewer(&server, &room, "Waiting").await;
+    let response = Client::new()
+        .post(format!("{}/api/v1/rooms", server.base_url))
+        .header("origin", &server.base_url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _host = authenticate_presenter(&server, &room).await;
+    create_public_room(&server, 1).await;
+}
+
+#[tokio::test]
+async fn server_capacity_returns_a_retryable_error_instead_of_room_full() {
+    let server = spawn_server_with(|config| config.room_actor.maximum_rooms = 1).await;
+    create_public_room(&server, 1).await;
+    let response = Client::new()
+        .post(format!("{}/api/v1/rooms", server.base_url))
+        .header("origin", &server.base_url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("second creation");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        response
+            .text()
+            .await
+            .expect("error")
+            .contains("Try again later")
     );
 }
 

@@ -26,6 +26,7 @@ describe('presenter session', () => {
 
   afterEach(() => {
     session?.disconnect();
+    vi.useRealTimers();
     session = null;
     vi.unstubAllGlobals();
     restoreProperty(window, 'isSecureContext', originalSecureContext);
@@ -70,6 +71,34 @@ describe('presenter session', () => {
   function state() {
     return current().getSnapshot();
   }
+
+  it('stops live capture and peers on expiry with signaling down', async () => {
+    vi.useFakeTimers();
+    const socket = await openRoom({ ...room({ approved: ['viewer-1'] }), expiresInSeconds: 3 });
+    const capture = await startLive(socket);
+    socket.drop();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(state().capture.kind).toBe('ended');
+    expect(capture.videoTrack.stop).toHaveBeenCalled();
+    expect(FakePeerConnection.instances[0]!.connectionState).toBe('closed');
+    expect(latestSocket().readyState).toBe(FakeSocket.CLOSED);
+  });
+
+  it('releases live media after a definitive authentication failure', async () => {
+    const socket = await openRoom(room({ approved: ['viewer-1'] }));
+    const capture = await startLive(socket);
+    socket.drop();
+    const resume = await nextSocket(socket);
+    resume.open();
+    resume.receive(authFailed('session_expired'));
+    const fresh = latestSocket();
+    fresh.open();
+    fresh.receive(authFailed('session_expired'));
+    expect(state().connection.kind).toBe('rejected');
+    expect(capture.videoTrack.stop).toHaveBeenCalled();
+    expect(FakePeerConnection.instances[0]!.connectionState).toBe('closed');
+    expect(fresh.readyState).toBe(FakeSocket.CLOSED);
+  });
 
   it.each([
     ['stopSharing', 'idle'],
@@ -155,6 +184,36 @@ describe('presenter session', () => {
     expect(sender.track).toBeNull();
     expect(sharingUpdates(socket)).not.toContain('live');
   });
+
+  it.each(['pauseSharing', 'stopSharing', 'endRoom'] as const)(
+    'immediately stops a pending replacement on %s and never passes it to later viewers',
+    async (method) => {
+      const socket = await openRoom(room({ approved: ['viewer-1', 'viewer-2'] }));
+      const previous = await startLive(socket);
+      const first = FakePeerConnection.instances[0]!.videoSender;
+      const second = FakePeerConnection.instances[1]!.videoSender;
+      const started = deferred();
+      const gate = deferred();
+      first.replaceTrack.mockImplementationOnce(async (track) => {
+        first.track = track;
+        started.resolve();
+        await gate.promise;
+      });
+      const swapping = current().changeSource();
+      await started.promise;
+      const pending = captures.at(-1)!;
+      expect(first.track).toBe(pending.videoTrack);
+      const stopping = current()[method]();
+      expect(pending.videoTrack.readyState).toBe('ended');
+      expect(previous.videoTrack.readyState).toBe('ended');
+      gate.resolve();
+      await Promise.all([stopping, swapping]);
+      expect(second.replaceTrack).not.toHaveBeenCalledWith(pending.videoTrack);
+      expect(state().capture.kind).toBe(
+        method === 'endRoom' ? 'ended' : method === 'pauseSharing' ? 'paused' : 'idle',
+      );
+    },
+  );
 
   it('never shows paused over live video when the echo arrives mid-pause', async () => {
     const socket = await openRoom(room({ approved: ['viewer-1'] }));

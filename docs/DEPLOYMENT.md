@@ -1,5 +1,17 @@
 # Single-VPS deployment
 
+## Room admission
+
+`MAX_ROOMS` defaults to 500 per server, including rooms waiting for a presenter.
+The separate `MAX_UNCLAIMED_ROOMS` cap defaults to 128. Either limit
+returns HTTP 503 on creation. Existing rooms remain available.
+`UNCLAIMED_ROOM_TTL_SECONDS` defaults to 120. The first presenter must
+authenticate within that window even if viewers have already joined.
+Both settings must be positive. Size the cap using load tests on your host.
+The default does not predict how many relayed streams your network can carry.
+
+Upgrading from the old example configuration? Raise AUTH_RATE_LIMIT from 10 to 30 to permit a presenter and ten viewers behind one NAT to authenticate and reconnect. Existing .env values override the new defaults. See [capacity](CAPACITY.md) for all shared budgets.
+
 ## Host requirements
 
 Use a public Linux VPS with Docker Engine, Compose v2, a stable public IPv4 address, enough CPU for encrypted packet forwarding, and enough network quota for the intended relay bitrate. The host must expose UDP; platforms limited to HTTP/TCP cannot run a complete TURN deployment.
@@ -56,16 +68,16 @@ If the VPS has the public address directly on an interface, leave `TURN_PRIVATE_
 
 Caddy automatically obtains the application certificate for `APP_DOMAIN`. This secures HTTPS and WSS only. TURN UDP/TCP on 3478 uses DTLS-SRTP media encryption negotiated by WebRTC but is not a `turns:` control connection.
 
-TURNS is optional. To enable it, obtain a certificate valid for `TURN_HOST`, mount its certificate and private key read-only into the coturn container, uncomment/update the certificate volume in `deploy/compose.yaml`, and set `TURN_TLS_CERT_PATH` and `TURN_TLS_KEY_PATH` to the in-container paths. The Rust service adds the `turns:` URL only when both variables are present. Ensure the coturn process can read the files and open `5349/tcp`.
+TURNS is optional. To enable it, obtain a certificate valid for `TURN_HOST`, mount its certificate and private key read-only into the coturn container, uncomment/update the certificate volume in `deploy/compose.yaml`, and set `TURN_TLS_CERT_PATH` and `TURN_TLS_KEY_PATH` to the in-container paths. The Rust service adds the `turns:` URL only when both paths are nonempty. Ensure the coturn process can read the files and open `5349/tcp`.
 
 ## Start and verify
 
 ```bash
-docker compose -f deploy/compose.yaml pull
-docker compose -f deploy/compose.yaml build --pull
-docker compose -f deploy/compose.yaml up -d
-docker compose -f deploy/compose.yaml ps
-docker compose -f deploy/compose.yaml logs --tail=100 app caddy coturn
+docker compose --env-file .env -f deploy/compose.yaml pull
+docker compose --env-file .env -f deploy/compose.yaml build --pull
+docker compose --env-file .env -f deploy/compose.yaml up -d
+docker compose --env-file .env -f deploy/compose.yaml ps
+docker compose --env-file .env -f deploy/compose.yaml logs --tail=100 app caddy coturn
 curl --fail https://share.example.com/healthz
 curl --fail https://share.example.com/readyz
 ```
@@ -75,13 +87,12 @@ Create a short-lived room from the UI, join from a different network, approve th
 ## Upgrades and rollback
 
 ```bash
-docker compose -f deploy/compose.yaml pull
-docker compose -f deploy/compose.yaml build --pull
-docker compose -f deploy/compose.yaml up -d --remove-orphans
-docker image prune
+docker compose --env-file .env -f deploy/compose.yaml pull
+docker compose --env-file .env -f deploy/compose.yaml build --pull
+docker compose --env-file .env -f deploy/compose.yaml up -d --remove-orphans
 ```
 
-An application restart ends active rooms because there is intentionally no database. Announce a maintenance window and let shares end first. Pin reviewed image versions/digests for controlled production environments and retain the previously built application image for rollback. Rollback restores binaries/configuration, not active rooms.
+On SIGTERM the service withdraws readiness and rejects new rooms while keeping existing rooms available for up to DRAIN_SECONDS (default 60). Allow five additional seconds for cleanup. Set COMPOSE_STOP_GRACE above this total (default 75s). A process restart loses remaining rooms. For verified-image deployment, rollback and monitored installations follow [Releasing](RELEASING.md) and [Operations](OPERATIONS.md).
 
 Back up `.env` securely and the Compose/config files. Caddy's `caddy_data` volume contains account and certificate state and should be included in host backups. There is no room/media database to back up. Never copy the TURN shared secret into the frontend or Caddy configuration.
 

@@ -14,7 +14,7 @@ use gstreamer_webrtc as gst_webrtc;
 use tokio::sync::mpsc;
 
 use crate::capture::CaptureStream;
-use crate::ice::{IceEndpoints, ice_endpoints};
+use crate::ice::{IceEndpoints, RelayRotation, ice_endpoints};
 use crate::playback::{ConnectionState, FrameSink, TWCC_EXTENSION_URI, frame_appsink};
 use crate::rate::{self, AdaptiveController, SendRateSampler};
 use crate::stats::{self, SenderStats, StatsBaseline};
@@ -1115,16 +1115,16 @@ impl OfferPacing {
     }
 }
 
-/// Remote candidates for one connection, held until an answer applies.
+/// Remote candidates for either end of a connection, held until SDP applies.
 ///
 /// ```text
-/// Queuing --answer applied--> Direct   (the queue drains; later candidates go straight in)
+/// Queuing --description applied--> Direct   (the queue drains; later candidates go straight in)
 /// ```
 ///
 /// Bounded at [`MAX_QUEUED_CANDIDATES`]; past it the oldest go first, since
 /// newer candidates belong to the latest ICE generation.
 #[derive(Debug, PartialEq)]
-enum CandidateQueue {
+pub(crate) enum CandidateQueue {
     Queuing(VecDeque<(u32, String)>),
     Direct,
 }
@@ -1136,7 +1136,7 @@ impl Default for CandidateQueue {
 }
 
 impl CandidateQueue {
-    fn accept(&mut self, mline: u32, candidate: String) -> Option<(u32, String)> {
+    pub(crate) fn accept(&mut self, mline: u32, candidate: String) -> Option<(u32, String)> {
         match self {
             Self::Direct => Some((mline, candidate)),
             Self::Queuing(queue) => {
@@ -1149,7 +1149,7 @@ impl CandidateQueue {
         }
     }
 
-    fn drain(&mut self) -> Vec<(u32, String)> {
+    pub(crate) fn drain(&mut self) -> Vec<(u32, String)> {
         match std::mem::replace(self, Self::Direct) {
             Self::Queuing(queue) => queue.into(),
             Self::Direct => Vec::new(),
@@ -1357,6 +1357,7 @@ impl Shared {
 }
 
 struct ViewerEntry {
+    rotation: Arc<Mutex<RelayRotation>>,
     /// Which connection this entry is; see [`Incarnation`].
     incarnation: Arc<Incarnation>,
     webrtc: gst::Element,
@@ -2146,17 +2147,13 @@ impl Broadcast {
         if self.shared.force_relay {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
-        {
-            let ice = self.shared.ice.lock().expect("ice lock");
-            if let Some(stun) = &ice.stun_server {
-                webrtc.set_property("stun-server", stun);
-            }
-            for turn in &ice.turn_servers {
-                if !webrtc.emit_by_name::<bool>("add-turn-server", &[turn]) {
-                    tracing::warn!("a TURN server from the room configuration was not accepted");
-                }
-            }
+        let ice = self.shared.ice.lock().expect("ice lock").clone();
+        if let Some(stun) = &ice.stun_server {
+            webrtc.set_property("stun-server", stun);
         }
+        let rotation = RelayRotation::install(ice, |turn| {
+            webrtc.emit_by_name::<bool>("add-turn-server", &[turn])
+        });
 
         // Everything assembled so far, for the rollback below: every element
         // joins `branch` before the pipeline, and the audio tee pad is the
@@ -2353,6 +2350,7 @@ impl Broadcast {
         viewers.insert(
             peer_id.to_owned(),
             ViewerEntry {
+                rotation: Arc::new(Mutex::new(rotation)),
                 incarnation: Arc::clone(&incarnation),
                 webrtc: webrtc.clone(),
                 audio_valve,
@@ -3130,11 +3128,25 @@ impl Broadcast {
 
     /// Renegotiates this viewer's transport, producing a fresh `Offer` event
     /// with `ice_restart` set. Media to other viewers is unaffected.
-    pub fn restart_ice(&self, peer_id: &str) {
-        let Some((incarnation, webrtc, _)) = self.viewer(peer_id) else {
-            return;
+    /// Returns false if the transport requires replacement to use fresh TURN credentials.
+    pub fn restart_ice(&self, peer_id: &str) -> bool {
+        let (incarnation, webrtc, rotation) = {
+            let viewers = self.shared.viewers.lock().expect("viewer lock");
+            let Some(entry) = viewers.get(peer_id) else {
+                return true;
+            };
+            (
+                entry.incarnation.clone(),
+                entry.webrtc.clone(),
+                entry.rotation.clone(),
+            )
         };
+        let ice = self.shared.ice.lock().expect("ice lock").clone();
+        if !rotation.lock().expect("relay lock").apply(&ice, &webrtc) {
+            return false;
+        }
         negotiate(&webrtc, &self.shared, &incarnation, true);
+        true
     }
 
     /// Overrides this viewer's video bitrate immediately, without
@@ -3287,9 +3299,8 @@ impl Drop for Broadcast {
     }
 }
 
-/// Replaces the ICE server set used for viewers added from now on; existing
-/// connections keep the servers they negotiated with. Room TURN credentials
-/// are short-lived, so refreshed configurations matter for late joiners.
+/// New transports and the next restart use the latest server set. Healthy
+/// connections keep their current allocations without renegotiating.
 impl Broadcast {
     pub fn set_ice(&self, configuration: &IceConfiguration) {
         *self.shared.ice.lock().expect("ice lock") = ice_endpoints(configuration);

@@ -1,0 +1,95 @@
+# Verification guide
+
+Use an isolated profile, local test content and disposable credentials. Do
+not run load tests against a public instance. Install the [native prerequisites](../README.md)
+and use the Rust, Node and pnpm versions in [CI](../.github/workflows/ci.yml).
+Commands are relative to the repository root. Windows needs the MSVC GStreamer
+bin directory on PATH and its lib/pkgconfig directory on PKG_CONFIG_PATH.
+
+## Repeatable checks
+
+```sh
+pnpm --dir web install --frozen-lockfile
+cargo run --locked -p clarity-xtask -- export-protocol
+pnpm --dir web generate:theme
+pnpm --dir web generate:validators
+git diff --exit-code -- web/src/generated
+pnpm --dir web lint
+pnpm --dir web typecheck
+pnpm --dir web test
+pnpm --dir web build
+cargo fmt --all -- --check
+cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo build --release --locked -p clarity-server -p clarity-client -p clarity-desktop --bins
+cargo audit
+pnpm --dir web audit --audit-level high
+```
+
+Run [release checks](RELEASING.md) on the same source. A passing cross-build
+does not establish runtime behavior. Record skipped tests alongside failures.
+Use the Windows workflow's hosted exclusions only on non-interactive workers.
+
+## Browser and transport checks
+
+```sh
+cargo build --locked -p clarity-client --bin clarity --example browser_viewer
+pnpm --dir web exec playwright install chromium firefox webkit
+CLARITY_NATIVE_TESTS=1 pnpm --dir web playwright
+pnpm --dir web playwright:admission
+pnpm --dir web playwright:rotation
+```
+
+These examples use POSIX environment assignments. In PowerShell set the
+corresponding process environment variables before the command. Stop other
+development servers on the test ports. The Chromium tests cover contact
+confirmation, friends-only entry, public and approved viewers, removal,
+source changes, chat and native interoperability. Firefox and WebKit run
+admission tests. If WebRTC is unavailable, the WebKit test checks the
+unsupported message. Record that result separately from media delivery.
+
+Follow [relay verification](RELAY.md) for isolated UDP, TCP and TLS,
+credential rotation, signaling loss at expiry, and the ten-viewer test.
+Run the [native relay fixture](NATIVE.md) and [signaling load](CAPACITY.md).
+Use a separate host or time window for capacity measurements, since other
+builds and decoders compete for resources. Run the full eight-hour
+[native endurance test](NATIVE.md) without a duration override. Record
+memory, handles or file descriptors, CPU and decoding progress once a minute.
+Inspect growth after warm-up and require clean expiry at both endpoints.
+
+## Desktop acceptance
+
+Run the following on an interactive Windows test machine. The process-mix
+test uses muted fixture applications and inserts known signals before mixing.
+
+```sh
+cargo test --locked -p clarity-media --test windows_capture -- --test-threads=1
+cargo test --locked -p clarity-client --test presenter edge_viewer_stays_connected_when_a_shared_window_closes -- --ignored --exact
+cargo test --locked -p clarity-media --lib broadcast::audio_quality -- --ignored --test-threads=1 --nocapture
+```
+
+On Linux use an unlocked disposable desktop session with the ScreenCast
+portal, PipeWire and Wayland. Run the audio suite there too. For each
+supported desktop, document OS, GPU, driver, GStreamer, compositor,
+selected codec, resolution, frame rate and whether encoding used hardware.
+
+1. Use a moving test pattern with a clock and audio pulses. Join from a
+   browser and a native viewer. Confirm text detail, sound and lip sync.
+   Test each available codec, then remove hardware encoding from the test
+   setup and verify software fallback. Compare with a known-good build.
+2. Switch between two distinct sources. Cancel the picker and repeat
+   while pausing, leaving and expiring the room. Check the remote picture
+   and sound for unintended sources. Close the selected window and unplug
+   its display. Confirm capture stops safely and can be reselected.
+3. Mix two identifiable fixture applications. Exclude each in turn,
+   disconnect and restore the output device, change resolution and frame
+   rate, and exercise pause, resume and stop. Verify exclusions remotely.
+4. Change Wi-Fi, block signaling briefly and restore it. Repeat beyond
+   the recovery budget. Suspend through expiry and wake. Confirm recovery
+   or terminal cleanup on both ends and verify a removed viewer stays out.
+5. Rotate a disposable identity, reopen the app and verify contacts and
+   presence on the correct server. Exit during reconnect. Check the OS
+   capture indicators, process list, handles and audio sessions after exit.
+
+Keep a redacted record of failures and retest fixes. Never archive raw
+screens, chat, credentials, WebRTC internals or browser state from users.

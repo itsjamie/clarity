@@ -1,0 +1,248 @@
+{
+  "title": "Clarity Share",
+  "uid": "clarity-share",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Rooms",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "clarity_rooms",
+          "refId": "A",
+          "legendFormat": "rooms"
+        },
+        {
+          "expr": "clarity_room_limit",
+          "refId": "B",
+          "legendFormat": "room_limit"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Signaling connections",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "clarity_presenter_connections",
+          "refId": "A",
+          "legendFormat": "presenter_connections"
+        },
+        {
+          "expr": "clarity_viewer_connections",
+          "refId": "B",
+          "legendFormat": "viewer_connections"
+        },
+        {
+          "expr": "clarity_presence_websockets",
+          "refId": "C",
+          "legendFormat": "presence_websockets"
+        },
+        {
+          "expr": "clarity_unauthenticated_websockets",
+          "refId": "D",
+          "legendFormat": "unauthenticated_websockets"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Authentication and resume per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "rate(clarity_auth_success_total[5m])",
+          "refId": "A",
+          "legendFormat": "auth_success_total"
+        },
+        {
+          "expr": "rate(clarity_auth_failure_total[5m])",
+          "refId": "B",
+          "legendFormat": "auth_failure_total"
+        },
+        {
+          "expr": "rate(clarity_signaling_resumes_total[5m])",
+          "refId": "C",
+          "legendFormat": "signaling_resumes_total"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Room lifecycle per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "rate(clarity_room_creations_total[5m])",
+          "refId": "A",
+          "legendFormat": "room_creations_total"
+        },
+        {
+          "expr": "rate(clarity_rooms_closed_total[5m])",
+          "refId": "B",
+          "legendFormat": "rooms_closed_total"
+        },
+        {
+          "expr": "rate(clarity_rooms_expired_total[5m])",
+          "refId": "C",
+          "legendFormat": "rooms_expired_total"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Admission and heartbeat events in 5 min",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "increase(clarity_http_rate_limited_total[5m])",
+          "refId": "A",
+          "legendFormat": "http_rate_limited_total"
+        },
+        {
+          "expr": "increase(clarity_http_unavailable_total[5m])",
+          "refId": "B",
+          "legendFormat": "http_unavailable_total"
+        },
+        {
+          "expr": "increase(clarity_heartbeat_timeouts_total[5m])",
+          "refId": "C",
+          "legendFormat": "heartbeat_timeouts_total"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Command backlog",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "clarity_queued_commands",
+          "refId": "A",
+          "legendFormat": "queued_commands"
+        },
+        {
+          "expr": "clarity_full_room_queues",
+          "refId": "B",
+          "legendFormat": "full_room_queues"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "ICE events in 5 min",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "increase(clarity_ice_refresh_total[5m])",
+          "refId": "A",
+          "legendFormat": "ice_refresh_total"
+        },
+        {
+          "expr": "increase(clarity_ice_restart_signals_total[5m])",
+          "refId": "B",
+          "legendFormat": "ice_restart_signals_total"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Browser playback reports in 15 min",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "increase(clarity_playback_total[15m])",
+          "refId": "A",
+          "legendFormat": "{{event}}"
+        }
+      ]
+    }
+  ]
+}

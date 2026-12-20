@@ -11,7 +11,8 @@ use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 use tokio::sync::mpsc;
 
-use crate::ice::ice_endpoints;
+use crate::broadcast::CandidateQueue;
+use crate::ice::{RelayRotation, ice_endpoints};
 use crate::overlay::{NativeHandle, NativeVideoSurface};
 use crate::stats::{self, StatsBaseline, StreamStats};
 
@@ -131,6 +132,7 @@ pub enum PlaybackError {
 /// ICE restarts arrive. After an `Ended` event the instance only ignores input;
 /// recovery is a new `Playback`.
 pub struct Playback {
+    rotation: RelayRotation,
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
     shared: Arc<Shared>,
@@ -168,12 +170,6 @@ struct Shared {
     /// The chat link to the presenter; see [`ChatLink`].
     chat: Mutex<ChatLink<gst_webrtc::WebRTCDataChannel>>,
     ended: AtomicBool,
-}
-
-#[derive(Default)]
-struct CandidateQueue {
-    remote_description_set: bool,
-    pending: Vec<(u32, String)>,
 }
 
 /// The viewer's chat link to the presenter's data channel.
@@ -325,17 +321,15 @@ impl Playback {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
         let endpoints = ice_endpoints(&config.ice);
-        if let Some(stun) = endpoints.stun_server {
-            webrtc.set_property("stun-server", &stun);
+        if let Some(stun) = &endpoints.stun_server {
+            webrtc.set_property("stun-server", stun);
         }
         pipeline
             .add(&webrtc)
             .map_err(|error| PlaybackError::Start(error.to_string()))?;
-        for turn in &endpoints.turn_servers {
-            if !webrtc.emit_by_name::<bool>("add-turn-server", &[turn]) {
-                tracing::warn!("a TURN server from the room configuration was not accepted");
-            }
-        }
+        let rotation = RelayRotation::install(endpoints, |turn| {
+            webrtc.emit_by_name::<bool>("add-turn-server", &[turn])
+        });
 
         Self::wire_ice_candidates(&webrtc, &shared);
         Self::wire_connection_states(&webrtc, &shared);
@@ -352,6 +346,7 @@ impl Playback {
 
         Ok((
             Self {
+                rotation,
                 pipeline,
                 webrtc,
                 shared,
@@ -360,6 +355,11 @@ impl Playback {
             },
             receiver,
         ))
+    }
+
+    /// Install any changed relay credentials before answering an ICE restart.
+    pub fn prepare_restart(&mut self, ice: &IceConfiguration) -> bool {
+        self.rotation.apply(&ice_endpoints(ice), &self.webrtc)
     }
 
     /// Applies a presenter offer and produces an `Answer` event. Queued remote
@@ -379,8 +379,7 @@ impl Playback {
             }
             {
                 let mut queue = shared.queued_candidates.lock().expect("candidate lock");
-                queue.remote_description_set = true;
-                for (mline, candidate) in queue.pending.drain(..) {
+                for (mline, candidate) in queue.drain() {
                     webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
                 }
             }
@@ -520,11 +519,9 @@ impl Playback {
             .queued_candidates
             .lock()
             .expect("candidate lock");
-        if queue.remote_description_set {
+        if let Some((mline, candidate)) = queue.accept(sdp_m_line_index, candidate.to_owned()) {
             self.webrtc
-                .emit_by_name::<()>("add-ice-candidate", &[&sdp_m_line_index, &candidate]);
-        } else {
-            queue.pending.push((sdp_m_line_index, candidate.to_owned()));
+                .emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
         }
     }
 

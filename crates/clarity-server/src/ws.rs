@@ -68,15 +68,21 @@ pub async fn upgrade(
             "Too many signaling connection attempts.",
         ));
     }
+    let handshake = state.sockets.reserve(false)?;
     let maximum_size = state.config.websocket_max_message_bytes;
     Ok(websocket
         .max_message_size(maximum_size)
         .max_frame_size(maximum_size)
-        .on_upgrade(move |socket| handle_socket(socket, state, client_ip))
+        .on_upgrade(move |socket| handle_socket(socket, state, client_ip, handshake))
         .into_response())
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    client_ip: IpAddr,
+    handshake: crate::limits::Handshake,
+) {
     let (mut socket_writer, mut socket_reader) = socket.split();
     let (outbound_tx, mut outbound_rx) =
         mpsc::channel::<ServerMessage>(state.config.room_actor.outbound_capacity);
@@ -101,23 +107,30 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     // connection to the room even when it never learned its peer id.
     let connection_id = Uuid::new_v4().to_string();
     let mut auth_room = None;
-    let authentication = tokio::time::timeout(
-        state.config.websocket_auth_timeout,
-        authenticate(
-            &mut socket_reader,
-            &outbound_tx,
-            &connection_id,
-            close_tx,
-            &state,
-            client_ip,
-            &mut auth_room,
-        ),
-    )
-    .await;
+    let authentication = tokio::select! {
+        _ = state.lifecycle.stopping() => {
+            abandon(&state, auth_room, connection_id).await;
+            finish_writer(outbound_tx, writer).await;
+            return;
+        }
+        result = tokio::time::timeout(
+            state.config.websocket_auth_timeout,
+            authenticate(
+                &mut socket_reader,
+                &outbound_tx,
+                &connection_id,
+                close_tx,
+                &state,
+                client_ip,
+                &mut auth_room,
+            ),
+        ) => result,
+    };
 
     let session = match authentication {
         Ok(Ok(session)) => session,
         Ok(Err(error)) => {
+            state.metrics.auth_failed();
             debug!(code = ?error.code(), "signaling authentication rejected");
             let (code, message) = authentication_failure(&error);
             send_auth_failed(&outbound_tx, "authentication-failed", code, message);
@@ -126,6 +139,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
             return;
         }
         Err(_) => {
+            state.metrics.auth_failed();
             send_auth_failed(
                 &outbound_tx,
                 "authentication-timeout",
@@ -138,7 +152,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
         }
     };
 
-    debug!(room_id = %session.room_id, peer_id = %session.peer_id, role = ?session.role, "signaling session authenticated");
+    let _permits = handshake.authenticated();
+    let _authenticated = state
+        .metrics
+        .authenticated(session.role == PeerRole::Presenter);
+    debug!(role = ?session.role, "signaling session authenticated");
     let mut message_limiter = SessionRateLimiter::per_minute(state.config.signal_rate_limit);
     let mut heartbeat = tokio::time::interval(state.config.websocket_heartbeat_interval);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -147,6 +165,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
 
     loop {
         tokio::select! {
+            _ = state.lifecycle.stopping() => break,
             close = close_rx.recv(), if close_channel_open => {
                 if close.is_some() {
                     break;
@@ -168,7 +187,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                     }
                     HeartbeatTick::Waiting => {}
                     HeartbeatTick::TimedOut => {
-                        warn!(room_id = %session.room_id, peer_id = %session.peer_id, "signaling heartbeat timed out");
+                        state.metrics.heartbeat_timeout();
+                        warn!("signaling heartbeat timed out");
                         break;
                     }
                 }
@@ -224,7 +244,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
             },
         )
         .await;
-    debug!(room_id = %session.room_id, peer_id = %session.peer_id, "signaling session disconnected");
+    debug!("signaling session disconnected");
     finish_writer(outbound_tx, writer).await;
 }
 
@@ -418,6 +438,9 @@ async fn authenticate(
                 reply,
             })
             .await;
+            if outcome.is_ok() {
+                state.metrics.resumed();
+            }
             (room_id, request_id, outcome)
         }
         _ => {
@@ -570,6 +593,14 @@ async fn handle_authenticated_message(
 ) -> Result<SessionControl, (Option<String>, DomainError)> {
     let request_id = message.request_id().map(str::to_owned);
     let close_after = matches!(&message, ClientMessage::PeerLeave { .. });
+    let restart = matches!(
+        &message,
+        ClientMessage::SignalIceRestart { .. }
+            | ClientMessage::SignalOffer {
+                ice_restart: true,
+                ..
+            }
+    );
     let route = |destination_peer_id, request_id, signal| {
         action(state, &session.room_id, move |reply| {
             RoomCommand::RouteSignal {
@@ -770,6 +801,7 @@ async fn handle_authenticated_message(
             ) {
                 return Err((None, DomainError::Unavailable));
             }
+            state.metrics.refresh();
             Ok(())
         }
         ClientMessage::AuthPresenter { .. }
@@ -779,6 +811,9 @@ async fn handle_authenticated_message(
         | ClientMessage::HeartbeatPong { .. } => Err(DomainError::AuthorizationDenied),
     };
     action.map_err(|error| (request_id, error))?;
+    if restart {
+        state.metrics.restart();
+    }
     if close_after {
         Ok(SessionControl::Close)
     } else {

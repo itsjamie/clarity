@@ -73,7 +73,7 @@ export function CreateRoomForm({ onCreated }: { onCreated?: () => void } = {}) {
       storePresenterCredentials(room.roomId, {
         presenterSecret: room.presenterSecret,
         viewerUrl: room.viewerUrl,
-      });
+      }, expiresInSeconds);
       storeRoomCaptureMode(room.roomId, captureMode);
       presenterPath = room.presenterPath;
     } catch (caught) {

@@ -14,6 +14,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::session_guard::{End, SessionGuard};
 use crate::signaling::{
     SignalingClient, SignalingConfig, SignalingEvent, SignalingState, ice_refresh_delay,
     ice_refresh_retry, new_request_id,
@@ -223,8 +224,11 @@ pub enum PresenterError {
 ///                                                       ICE restart now
 /// Active { Restarting } --Connected-->                  Active { Healthy }
 /// Active { Restarting } --deadline, Connected-->        Active { Healthy }   recovered in place
-/// Active { Restarting } --deadline, not Connected-->    Active { Healthy }   rebuilt from a fresh
+/// Active { Restarting } --deadline, not Connected-->    Active { Rebuilt }   rebuilt from a fresh
 ///                                                       encoder and transport
+/// Active { Rebuilt } --Failed-->                       unchanged (no automatic restart loop)
+/// Active { Rebuilt } --Connected-->                    Active { Healthy }
+/// Active { Rebuilt } --explicit request-->             Active { Restarting }
 /// Active               --resume without viewer transport--> Active { Healthy, New } rebuilt immediately
 /// Active               --left | kicked | not listed approved--> (unknown)    connection removed
 /// ```
@@ -261,6 +265,7 @@ enum Approval {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Recovery {
     Healthy,
+    Rebuilt,
     /// An ICE restart is in flight; at `deadline` the connection is judged.
     Restarting {
         deadline: Instant,
@@ -279,7 +284,7 @@ impl Viewer {
                 ..
             } => "approving",
             Self::Active {
-                recovery: Recovery::Healthy,
+                recovery: Recovery::Healthy | Recovery::Rebuilt,
                 ..
             } => "active",
             Self::Active {
@@ -451,13 +456,13 @@ impl Viewers {
         *connection = state;
         match state {
             ConnectionState::Connected => {
-                if matches!(recovery, Recovery::Restarting { .. }) {
+                if !matches!(recovery, Recovery::Healthy) {
                     *recovery = Recovery::Healthy;
                     trace_viewer(peer_id, "restarting", "active");
                 }
                 false
             }
-            ConnectionState::Failed => self.restart(peer_id, now),
+            ConnectionState::Failed if *recovery == Recovery::Healthy => self.restart(peer_id, now),
             _ => false,
         }
     }
@@ -531,6 +536,7 @@ impl Viewers {
             if *connection == ConnectionState::Connected {
                 trace_viewer(peer_id, "restarting", "active");
             } else {
+                *recovery = Recovery::Rebuilt;
                 *connection = ConnectionState::New;
                 trace_viewer(peer_id, "restarting", "rebuilt");
                 rebuild.push(peer_id.clone());
@@ -783,10 +789,26 @@ impl PresenterSession {
         }
     }
 
+    fn guard_ended(&mut self, end: End) -> Result<PresenterEnd, PresenterError> {
+        match end {
+            End::Expired => Ok(self.finish(PresenterEnd::RoomExpired)),
+            End::Unreachable => {
+                self.finish_broadcast();
+                self.signaling.disconnect(false);
+                Err(PresenterError::SignalingEnded)
+            }
+        }
+    }
+
     pub async fn run(mut self) -> Result<PresenterEnd, PresenterError> {
+        let mut guard = SessionGuard::new();
         let mut meter_tick = tokio::time::interval(Duration::from_millis(200));
         meter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let delay = match guard.check() {
+                Ok(delay) => delay,
+                Err(end) => return self.guard_ended(end),
+            };
             let broadcast_event = async {
                 match &mut self.media {
                     Media::Running { events, .. } => events.recv().await,
@@ -815,6 +837,7 @@ impl PresenterSession {
             };
             let audio_watch = self.audio.next();
             tokio::select! {
+                () = tokio::time::sleep(delay) => continue,
                 watch = audio_watch => self.handle_audio_watch(watch),
                 _ = meter_tick.tick(), if self.sharing == SharingState::Live => self.report_audio(),
                 command = self.commands.recv() => {
@@ -848,8 +871,11 @@ impl PresenterSession {
                 }
                 event = self.signaling_events.recv() => {
                     let Some(event) = event else {
-                        return Err(PresenterError::SignalingEnded);
+                        return self.guard_ended(End::Unreachable);
                     };
+                    if let Err(end) = guard.observe(&event) {
+                        return self.guard_ended(end);
+                    }
                     match event {
                         SignalingEvent::State(state) => {
                             let _ = self.updates.send(PresenterUpdate::Signaling(state));
@@ -1106,6 +1132,7 @@ impl PresenterSession {
     ) -> Result<Option<PresenterEnd>, PresenterError> {
         match message {
             ServerMessage::AuthSucceeded {
+                server_timestamp,
                 peer_id,
                 snapshot,
                 ice_configuration,
@@ -1116,7 +1143,7 @@ impl PresenterSession {
                     .as_deref()
                     .is_some_and(|known| known != peer_id);
                 self.self_peer_id = Some(peer_id);
-                self.schedule_ice_refresh(&ice_configuration.expires_at);
+                self.schedule_ice_refresh(&server_timestamp, &ice_configuration.expires_at);
                 let buffered = match &self.media {
                     // Re-authentication after a signaling drop: the broadcast
                     // and every viewer connection keep running; only the ICE
@@ -1131,7 +1158,7 @@ impl PresenterSession {
                             // via an ICE restart to converge signaling routes
                             // on the new peer id.
                             for peer in self.viewers.restart_all(Instant::now()) {
-                                broadcast.restart_ice(&peer);
+                                self.restart_or_replace(&peer);
                             }
                         }
                         None
@@ -1206,8 +1233,12 @@ impl PresenterSession {
                 // restart; drive it through the same escalating recovery.
                 self.restart_ice(&source_peer_id);
             }
-            ServerMessage::IceConfiguration { configuration, .. } => {
-                self.schedule_ice_refresh(&configuration.expires_at);
+            ServerMessage::IceConfiguration {
+                configuration,
+                server_timestamp,
+                ..
+            } => {
+                self.schedule_ice_refresh(&server_timestamp, &configuration.expires_at);
                 if let Some(broadcast) = self.broadcast() {
                     broadcast.set_ice(&configuration);
                 }
@@ -1342,10 +1373,8 @@ impl PresenterSession {
                 });
             }
             BroadcastEvent::ViewerConnection { peer_id, state } => {
-                if self.viewers.on_connection(&peer_id, state, Instant::now())
-                    && let Some(broadcast) = self.broadcast()
-                {
-                    broadcast.restart_ice(&peer_id);
+                if self.viewers.on_connection(&peer_id, state, Instant::now()) {
+                    self.restart_or_replace(&peer_id);
                 }
                 let _ = self
                     .updates
@@ -1385,10 +1414,17 @@ impl PresenterSession {
     /// Starts recovering one viewer: an ICE restart now, and a deadline after
     /// which the connection is rebuilt unless it is connected again.
     fn restart_ice(&mut self, peer_id: &str) {
-        if self.viewers.restart(peer_id, Instant::now())
-            && let Some(broadcast) = self.broadcast()
+        if self.viewers.restart(peer_id, Instant::now()) {
+            self.restart_or_replace(peer_id);
+        }
+    }
+
+    fn restart_or_replace(&mut self, peer_id: &str) {
+        if let Some(broadcast) = self.broadcast()
+            && !broadcast.restart_ice(peer_id)
+            && self.viewers.replace_transport(peer_id)
         {
-            broadcast.restart_ice(peer_id);
+            self.rebuild_viewer(peer_id.to_owned());
         }
     }
 
@@ -1525,8 +1561,11 @@ impl PresenterSession {
 
     /// Arms the credential-refresh timer for a configuration expiring at
     /// `expires_at`, replacing any earlier schedule.
-    fn schedule_ice_refresh(&mut self, expires_at: &str) {
-        self.ice_refresh = Some(Box::pin(tokio::time::sleep(ice_refresh_delay(expires_at))));
+    fn schedule_ice_refresh(&mut self, server_timestamp: &str, expires_at: &str) {
+        self.ice_refresh = Some(Box::pin(tokio::time::sleep(ice_refresh_delay(
+            server_timestamp,
+            expires_at,
+        ))));
     }
 
     /// Moves the room to `target`: the one place the session's sharing state
@@ -1679,7 +1718,7 @@ mod tests {
         assert_eq!(
             viewers.0[PEER],
             Viewer::Active {
-                recovery: Recovery::Healthy,
+                recovery: Recovery::Rebuilt,
                 connection: ConnectionState::New,
             },
             "the rebuilt connection starts over"
@@ -1711,6 +1750,20 @@ mod tests {
 
         assert_eq!(viewers.restart_all(t0 + seconds(10.0)), [PEER]);
         assert!(viewers.take_overdue(t0 + seconds(18.0)).is_empty());
+    }
+
+    #[test]
+    fn repeated_failures_after_rebuild_wait_for_recovery_or_explicit_retry() {
+        let now = Instant::now();
+        let mut viewers = connected(now);
+        assert!(viewers.on_connection(PEER, ConnectionState::Failed, now));
+        let at = now + RECOVERY_TIMEOUT;
+        assert_eq!(viewers.take_overdue(at), [PEER]);
+        assert!(!viewers.on_connection(PEER, ConnectionState::Failed, at));
+        assert!(viewers.restart(PEER, at));
+        assert_eq!(viewers.take_overdue(at + RECOVERY_TIMEOUT), [PEER]);
+        assert!(!viewers.on_connection(PEER, ConnectionState::Connected, at + RECOVERY_TIMEOUT));
+        assert!(viewers.on_connection(PEER, ConnectionState::Failed, at + RECOVERY_TIMEOUT));
     }
 
     /// Failed at t0, Connected at t2, Failed again at t5: the t0 episode's

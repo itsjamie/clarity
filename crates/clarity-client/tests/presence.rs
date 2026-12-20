@@ -214,6 +214,27 @@ async fn next_state(events: &mut UnboundedReceiver<PresenceEvent>) -> PresenceSt
     }
 }
 
+#[tokio::test]
+async fn retiring_a_signer_cancels_a_stalled_presence_handshake() {
+    tokio::time::timeout(TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = scripted_config(listener.local_addr().unwrap().port());
+        let signer = std::sync::Arc::downgrade(&config.sign);
+        let (session, mut events) = PresenceSession::connect(config);
+        assert_eq!(next_state(&mut events).await, PresenceState::Connecting);
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Deliberately withhold the challenge. The stale session must stop
+        // before another server round trip or command-loop iteration.
+        session.retire();
+        assert!(events.recv().await.is_none());
+        assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+        assert!(signer.upgrade().is_none());
+    })
+    .await
+    .expect("retire should interrupt the handshake");
+}
+
 /// Every handshake resets the backoff, so each of several drops in a row
 /// reconnects within the shortest delay; and commands sent while waiting
 /// neither cut the wait short nor get lost. Before, the delay kept doubling

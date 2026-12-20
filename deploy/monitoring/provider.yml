@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: Clarity
+    type: file
+    options:
+      path: /etc/grafana/clarity

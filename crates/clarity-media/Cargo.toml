@@ -18,6 +18,9 @@ time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+clarity-core = { path = "../clarity-core" }
+
 # The Linux desktop stack: the ScreenCast portal hands out PipeWire streams,
 # and the native video overlay is a Wayland subsurface.
 [target.'cfg(not(windows))'.dependencies]

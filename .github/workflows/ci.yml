@@ -33,8 +33,10 @@ jobs:
 
       - name: Install native Linux dependencies
         run: |
+          sudo systemctl mask coturn.service
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
+            coturn \
             gstreamer1.0-nice \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-base \
@@ -103,6 +105,9 @@ jobs:
       - name: Rust tests
         run: cargo test --workspace --all-features --locked
 
+      - name: Verify native TURN rotation over TCP
+        run: bash deploy/coturn/test-relay.sh native
+
       - name: Rust release build
         run: cargo build --release --locked -p clarity-server
 
@@ -112,6 +117,9 @@ jobs:
 
       - name: Build native peers for browser interoperability
         run: cargo build --locked -p clarity-client --bin clarity --example browser_viewer
+
+      - name: Verify browser to native media across TURN rotation
+        run: bash deploy/coturn/test-relay.sh mixed
 
       - name: Browser tests
         env:
@@ -124,5 +132,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Check coturn startup validation and private config
+        run: bash deploy/coturn/test-start.sh
       - name: Build production image
         run: docker build --file deploy/Dockerfile --tag clarity-share:ci .
+      - name: Validate deployment and private monitoring configuration
+        env:
+          GRAFANA_ADMIN_PASSWORD: disposable-ci-fixture
+        run: |
+          docker compose --env-file .env.example -f deploy/compose.yaml -f deploy/monitoring.yaml config --quiet
+          docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml

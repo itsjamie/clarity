@@ -10,7 +10,7 @@ use clarity_protocol::{
 use secrecy::SecretString;
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tracing::{debug, warn};
 
 use crate::clock::format_time;
@@ -34,6 +34,8 @@ pub enum DomainError {
     AuthorizationDenied,
     #[error("room is full")]
     RoomFull,
+    #[error("Server room capacity reached. Try again later.")]
+    RoomCapacityReached,
     #[error("room expired")]
     RoomExpired,
     #[error("room closed")]
@@ -65,6 +67,7 @@ impl DomainError {
             Self::SessionExpired => ErrorCode::SessionExpired,
             Self::AuthorizationDenied => ErrorCode::AuthorizationDenied,
             Self::RoomFull => ErrorCode::RoomFull,
+            Self::RoomCapacityReached => ErrorCode::RateLimited,
             Self::RoomExpired => ErrorCode::RoomExpired,
             Self::RoomClosed => ErrorCode::RoomClosed,
             Self::ViewerNotFound => ErrorCode::ViewerNotFound,
@@ -81,6 +84,9 @@ impl DomainError {
 
 #[derive(Debug, Clone)]
 pub struct RoomActorConfig {
+    pub maximum_rooms: usize,
+    pub maximum_unclaimed_rooms: usize,
+    pub unclaimed_room_ttl: Duration,
     pub maximum_viewers_hard_limit: u8,
     pub maximum_pending_viewers: usize,
     pub pending_viewer_ttl: Duration,
@@ -92,6 +98,9 @@ pub struct RoomActorConfig {
 impl Default for RoomActorConfig {
     fn default() -> Self {
         Self {
+            maximum_rooms: 500,
+            maximum_unclaimed_rooms: 128,
+            unclaimed_room_ttl: Duration::minutes(2),
             maximum_viewers_hard_limit: MAXIMUM_VIEWERS_LIMIT,
             maximum_pending_viewers: 16,
             pending_viewer_ttl: Duration::minutes(2),
@@ -411,14 +420,18 @@ impl PeerSession {
     fn detach(&mut self, now: OffsetDateTime) -> bool {
         let detached = self.link.detach(now, self.resume_grace);
         if detached {
-            debug!(peer_id = %self.peer_id, from = "attached", to = "detached", "peer link changed");
+            debug!(from = "attached", to = "detached", "peer link changed");
         }
         detached
     }
 
     fn attach(&mut self, session: SessionHandle) -> Link {
         let superseded = self.link.attach(session);
-        debug!(peer_id = %self.peer_id, from = superseded.name(), to = "attached", "peer link changed");
+        debug!(
+            from = superseded.name(),
+            to = "attached",
+            "peer link changed"
+        );
         superseded
     }
 }
@@ -507,6 +520,10 @@ impl Viewer {
     }
 }
 
+/// Open rooms become terminally Closed on shutdown, close or presenter grace
+/// expiry, and Expired on room TTL or missed first presenter authentication.
+/// A viewer cannot claim a room. Once attached, even a detached presenter
+/// retains the claim for the lifetime of the room.
 pub struct RoomState {
     room_id: String,
     lifecycle: RoomLifecycle,
@@ -520,6 +537,7 @@ pub struct RoomState {
     presenter_resume_grace: Duration,
     viewer_resume_grace: Duration,
     created_at: OffsetDateTime,
+    unclaimed_room_ttl: Duration,
     expires_at: OffsetDateTime,
     presenter_digest: SecretDigest,
     viewer_digest: SecretDigest,
@@ -584,6 +602,7 @@ impl RoomState {
             presenter_resume_grace: config.presenter_resume_grace,
             viewer_resume_grace: config.viewer_resume_grace,
             created_at,
+            unclaimed_room_ttl: config.unclaimed_room_ttl,
             expires_at,
             presenter_digest,
             viewer_digest,
@@ -648,8 +667,13 @@ impl RoomState {
         self.lifecycle
     }
 
+    fn deadline_reached(&self, now: OffsetDateTime) -> bool {
+        now >= self.expires_at
+            || (self.presenter.is_none() && now - self.created_at >= self.unclaimed_room_ttl)
+    }
+
     fn ensure_open(&self, now: OffsetDateTime) -> CommandResult {
-        if now >= self.expires_at || self.lifecycle == RoomLifecycle::Expired {
+        if self.deadline_reached(now) || self.lifecycle == RoomLifecycle::Expired {
             return Err(DomainError::RoomExpired);
         }
         if self.lifecycle == RoomLifecycle::Closed {
@@ -733,7 +757,7 @@ impl RoomState {
         if self.sharing_state == SharingState::Idle {
             return;
         }
-        debug!(room_id = %self.room_id, from = ?self.sharing_state, to = ?SharingState::Idle, "sharing state reset by a fresh presenter authentication");
+        debug!(from = ?self.sharing_state, to = ?SharingState::Idle, "sharing state reset by a fresh presenter authentication");
         self.sharing_state = SharingState::Idle;
         self.broadcast_all_viewers(
             ServerMessage::RoomSharingStateUpdated {
@@ -971,7 +995,11 @@ impl RoomState {
         // A detached request may be approved too: the record then reads
         // `Disconnected`, and the viewer learns its admission when it resumes.
         viewer.admission = Admission::Approved;
-        debug!(peer_id = %target, from = "pending", to = "approved", "viewer admission changed");
+        debug!(
+            from = "pending",
+            to = "approved",
+            "viewer admission changed"
+        );
         try_send(
             &mut viewer.peer,
             ServerMessage::ViewerApproved {
@@ -1003,7 +1031,7 @@ impl RoomState {
             self.viewers.insert(target.to_owned(), viewer);
             return Err(DomainError::AuthorizationDenied);
         }
-        debug!(peer_id = %target, from = "pending", to = "removed", "viewer admission changed");
+        debug!(from = "pending", to = "removed", "viewer admission changed");
         try_send(
             &mut viewer.peer,
             ServerMessage::ViewerRejected {
@@ -1035,7 +1063,11 @@ impl RoomState {
             self.viewers.insert(target.to_owned(), viewer);
             return Err(DomainError::ViewerNotApproved);
         }
-        debug!(peer_id = %target, from = "approved", to = "removed", "viewer admission changed");
+        debug!(
+            from = "approved",
+            to = "removed",
+            "viewer admission changed"
+        );
         try_send(
             &mut viewer.peer,
             ServerMessage::ViewerKicked {
@@ -1106,7 +1138,7 @@ impl RoomState {
     ) -> CommandResult {
         self.ensure_open(now)?;
         let display_name = display_name.and_then(|name| sanitize_display_name(&name));
-        let peer_id = {
+        {
             let viewer = self
                 .viewers
                 .get_mut(source)
@@ -1119,15 +1151,14 @@ impl RoomState {
                     protocol_version: PROTOCOL_VERSION,
                     request_id,
                     server_timestamp: format_time(now),
-                    peer_id: peer_id.clone(),
+                    peer_id,
                     display_name,
                 },
                 now,
                 &mut self.lost_links,
             );
-            peer_id
-        };
-        debug!(peer_id = %peer_id, "viewer display name updated");
+        }
+        debug!("viewer display name updated");
         self.send_snapshot_to_presenter(now);
         Ok(())
     }
@@ -1378,7 +1409,7 @@ impl RoomState {
     }
 
     fn expire_stale(&mut self, now: OffsetDateTime) {
-        if now >= self.expires_at {
+        if self.deadline_reached(now) {
             self.lifecycle = RoomLifecycle::Expired;
             self.close(now, true);
             return;
@@ -1408,7 +1439,7 @@ impl RoomState {
             let Some(mut viewer) = self.viewers.remove(&peer_id) else {
                 continue;
             };
-            debug!(peer_id = %peer_id, ?reason, "viewer removed by the sweep");
+            debug!(?reason, "viewer removed by the sweep");
             if reason == Removal::RequestExpired {
                 // The request ended without a decision. Say so the way a
                 // rejection does (with no request id, since nobody asked),
@@ -1477,7 +1508,7 @@ fn try_send(
     match outbound.try_send(message) {
         Ok(()) => true,
         Err(error) => {
-            warn!(peer_id = %peer.peer_id, error = %error, "peer outbound queue unavailable");
+            warn!(error = %error, "peer outbound queue unavailable");
             let _ = close.send(());
             if peer.detach(now) {
                 lost.push(peer.peer_id.clone());
@@ -1528,7 +1559,7 @@ pub enum RoomEvent {
         sharing_state: SharingState,
     },
     /// The room closed or expired.
-    Closed { room_id: String },
+    Closed { room_id: String, expired: bool },
 }
 
 type RegistryMap = Arc<RwLock<HashMap<String, mpsc::Sender<RoomCommand>>>>;
@@ -1536,6 +1567,7 @@ type RegistryMap = Arc<RwLock<HashMap<String, mpsc::Sender<RoomCommand>>>>;
 #[derive(Clone)]
 pub struct RoomRegistry {
     rooms: RegistryMap,
+    unclaimed: Arc<Semaphore>,
     secrets: Arc<SecretDigestService>,
     clock: Arc<dyn Clock>,
     config: RoomActorConfig,
@@ -1565,6 +1597,7 @@ impl RoomRegistry {
     ) -> Self {
         Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
+            unclaimed: Arc::new(Semaphore::new(config.maximum_unclaimed_rooms)),
             secrets,
             clock,
             config,
@@ -1608,19 +1641,28 @@ impl RoomRegistry {
             Arc::clone(&self.secrets),
             &self.config,
         )?;
-        let (sender, receiver) = mpsc::channel(256);
-        self.rooms
-            .write()
-            .await
-            .insert(generated.room_id.clone(), sender);
+        // Reserve capacity and publish the command channel atomically. No
+        // suspension point between insertion and spawning the owning actor.
+        let (receiver, permit) = {
+            let mut rooms = self.rooms.write().await;
+            if rooms.len() >= self.config.maximum_rooms {
+                return Err(DomainError::RoomCapacityReached);
+            }
+            let permit = Arc::clone(&self.unclaimed)
+                .try_acquire_owned()
+                .map_err(|_| DomainError::RoomCapacityReached)?;
+            let (sender, receiver) = mpsc::channel(256);
+            rooms.insert(generated.room_id.clone(), sender);
+            (receiver, permit)
+        };
         let rooms = Arc::clone(&self.rooms);
         let room_id = generated.room_id.clone();
         let clock = Arc::clone(&self.clock);
         let events = self.events.clone();
         tokio::spawn(async move {
-            run_room_actor(state, receiver, clock, events).await;
+            run_room_actor(state, receiver, clock, events, permit).await;
             rooms.write().await.remove(&room_id);
-            debug!(room_id = %room_id, "room actor removed from registry");
+            debug!("room actor removed from registry");
         });
         Ok(CreateRoomOutcome {
             room_id: generated.room_id,
@@ -1653,8 +1695,28 @@ impl RoomRegistry {
         self.rooms.read().await.len()
     }
 
+    #[must_use]
+    pub fn unclaimed_count(&self) -> usize {
+        self.config.maximum_unclaimed_rooms - self.unclaimed.available_permits()
+    }
+
     pub async fn is_empty(&self) -> bool {
         self.rooms.read().await.is_empty()
+    }
+
+    /// Point-in-time backlog across live actors, without exposing room ids.
+    pub async fn queue_depth(&self) -> (usize, usize) {
+        self.rooms
+            .read()
+            .await
+            .values()
+            .fold((0, 0), |(depth, full), sender| {
+                let available = sender.capacity();
+                (
+                    depth + sender.max_capacity() - available,
+                    full + usize::from(available == 0),
+                )
+            })
     }
 
     pub async fn shutdown(&self) {
@@ -1676,7 +1738,10 @@ async fn run_room_actor(
     mut commands: mpsc::Receiver<RoomCommand>,
     clock: Arc<dyn Clock>,
     events: Option<mpsc::Sender<RoomEvent>>,
+    permit: OwnedSemaphorePermit,
 ) {
+    // Released on the first successful claim or when an unclaimed actor exits.
+    let mut unclaimed = Some(permit);
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut announced = (room.approved_viewer_count(), room.sharing_state());
@@ -1694,7 +1759,11 @@ async fn run_room_actor(
                 let now = clock.now();
                 match command {
                     RoomCommand::AuthenticatePresenter { credential, session, reply } => {
-                        let _ = reply.send(room.authenticate_presenter(&credential, session, now));
+                        let result = room.authenticate_presenter(&credential, session, now);
+                        if result.is_ok() {
+                            unclaimed.take();
+                        }
+                        let _ = reply.send(result);
                     }
                     RoomCommand::AuthenticateViewer { credential, display_name, friend_code, session, reply } => {
                         let _ = reply.send(room.authenticate_viewer(&credential, display_name, friend_code, session, now));
@@ -1756,6 +1825,7 @@ async fn run_room_actor(
         let _ = events
             .send(RoomEvent::Closed {
                 room_id: room.room_id.clone(),
+                expired: room.lifecycle == RoomLifecycle::Expired,
             })
             .await;
     }
@@ -2609,6 +2679,73 @@ mod tests {
         let result =
             room.authenticate_presenter(&presenter_secret, session().0, now + Duration::hours(3));
         assert_eq!(result.expect_err("expired"), DomainError::RoomExpired);
+    }
+
+    #[test]
+    fn viewers_cannot_extend_the_claim_deadline_even_between_actor_ticks() {
+        let (mut room, _, presenter, viewer, now) = fixture_with_policy(RoomAccessPolicy::Public);
+        let deadline = now + room.unclaimed_room_ttl;
+        room.authenticate_viewer(&viewer, None, None, session().0, now)
+            .expect("viewer before presenter");
+        room.expire_stale(deadline - Duration::milliseconds(1));
+        assert_eq!(room.lifecycle, RoomLifecycle::Open);
+        assert_eq!(
+            room.authenticate_presenter(&presenter, session().0, deadline)
+                .expect_err("too late"),
+            DomainError::RoomExpired
+        );
+        room.expire_stale(deadline);
+        assert_eq!(room.lifecycle, RoomLifecycle::Expired);
+    }
+
+    #[test]
+    fn a_claimed_room_obeys_resume_grace_instead_of_the_claim_deadline() {
+        let (mut room, _, presenter, _, now) = fixture();
+        let deadline = now + room.unclaimed_room_ttl;
+        let before = deadline - Duration::seconds(1);
+        let auth = room
+            .authenticate_presenter(&presenter, session().0, before)
+            .expect("in time");
+        room.disconnect(&identity(&auth), before);
+        room.expire_stale(deadline);
+        assert_eq!(room.lifecycle, RoomLifecycle::Open);
+        room.expire_stale(before + room.presenter_resume_grace);
+        assert_eq!(room.lifecycle, RoomLifecycle::Closed);
+    }
+
+    #[tokio::test]
+    async fn concurrent_creations_share_one_capacity_limit_and_release_it_on_expiry() {
+        let (_, secrets, _, _, now) = fixture();
+        let clock = Arc::new(ManualClock::new(now));
+        let registry = RoomRegistry::with_clock(
+            secrets,
+            RoomActorConfig {
+                maximum_rooms: 1,
+                unclaimed_room_ttl: Duration::seconds(5),
+                ..RoomActorConfig::default()
+            },
+            clock.clone(),
+        );
+        let create =
+            || registry.create_room(1, Duration::hours(1), RoomAccessPolicy::Public, vec![]);
+        // Force both futures to wait on the same registry before admission.
+        let guard = registry.rooms.read().await;
+        let (first, second, ()) = tokio::join!(biased; create(), create(), async { drop(guard) });
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(DomainError::RoomCapacityReached))
+                | (Err(DomainError::RoomCapacityReached), Ok(_))
+        ));
+        assert_eq!(registry.len().await, 1);
+        clock.advance(Duration::seconds(5));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !registry.is_empty().await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("capacity released");
+        create().await.expect("new room after expiry");
     }
 
     #[tokio::test]

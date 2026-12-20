@@ -39,15 +39,54 @@ use state::{
 };
 use theme::Palette;
 
+/// Screenshot controls, sample identities and automatic session startup
+/// belong only to debug builds. Normal desktop and CLI options are separate.
+fn development_env(name: &str) -> Option<std::ffi::OsString> {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os(name)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+#[test]
+fn development_env_is_disabled_without_debug_assertions() {
+    assert_eq!(
+        development_env("PATH").is_some(),
+        cfg!(debug_assertions) && std::env::var_os("PATH").is_some()
+    );
+}
+
+struct StartupError(String);
+
+impl eframe::App for StartupError {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.heading("Clarity could not open your local profile");
+        ui.label(&self.0);
+        ui.label("Check the account and folder permissions before reopening Clarity. Keep the original identity file.");
+        if ui.button("Close").clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let mut store = match clarity_identity::Store::open() {
         Ok(store) => store,
         Err(error) => {
             eprintln!("clarity: {error}");
-            std::process::exit(1);
+            return eframe::run_native(
+                "Clarity",
+                eframe::NativeOptions::default(),
+                Box::new(move |_| Ok(Box::new(StartupError(error.to_string())))),
+            );
         }
     };
-    if std::env::var_os("CLARITY_SEED_DEMO").is_some() {
+    if crate::development_env("CLARITY_SEED_DEMO").is_some() {
         seed_demo(&mut store);
     }
     let background = cfg!(windows)
@@ -70,16 +109,16 @@ fn main() -> eframe::Result<()> {
             theme::install_fonts(&cc.egui_ctx);
             configure_style(&cc.egui_ctx, &Palette::clarity());
             let mut state = AppState::new(store);
-            if std::env::var_os("CLARITY_SEED_DEMO").is_some() {
+            if crate::development_env("CLARITY_SEED_DEMO").is_some() {
                 seed_demo_presence(&mut state);
             }
             // Dev/screenshot aid: auto-join a room by URL on launch.
-            if let Some(url) = std::env::var_os("CLARITY_VIEW_URL") {
+            if let Some(url) = crate::development_env("CLARITY_VIEW_URL") {
                 state.join_room(url.to_string_lossy().into_owned());
             }
             // Dev/screenshot aid: open a room sharing a synthetic source on
             // launch (the link reads the same env to pick the source).
-            if std::env::var_os("CLARITY_PRESENT_SYNTHETIC").is_some()
+            if crate::development_env("CLARITY_PRESENT_SYNTHETIC").is_some()
                 && state.store.identity.is_some()
             {
                 state.open_room();
@@ -93,14 +132,14 @@ fn main() -> eframe::Result<()> {
                         .send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
             }
-            if let Some(scene) = std::env::var_os("CLARITY_SEED_PRESENT") {
+            if let Some(scene) = crate::development_env("CLARITY_SEED_PRESENT") {
                 app.seed_demo_presenter(&cc.egui_ctx, &scene.to_string_lossy());
             }
-            if let Some(scene) = std::env::var_os("CLARITY_SEED_WATCH") {
+            if let Some(scene) = crate::development_env("CLARITY_SEED_WATCH") {
                 seed_demo_viewer(&mut app.state, &scene.to_string_lossy());
             }
             // Last, so a scene can place overlays and tabs over seeded state.
-            if let Some(scene) = std::env::var_os("CLARITY_SCENE") {
+            if let Some(scene) = crate::development_env("CLARITY_SCENE") {
                 app.state.apply_scene(&scene.to_string_lossy());
             }
             Ok(Box::new(app))
@@ -116,10 +155,7 @@ struct ClarityApp {
     /// first async need.
     runtime: Option<tokio::runtime::Runtime>,
     presence: Option<presence::PresenceLink>,
-    /// The server address the presence state was last derived from, so a
-    /// changed address restarts the link and an unusable one is not retried
-    /// every frame.
-    presence_server: Option<String>,
+    presence_binding: presence::Binding,
 }
 
 impl ClarityApp {
@@ -130,7 +166,7 @@ impl ClarityApp {
             capture: capture::Capture::from_env(),
             runtime: None,
             presence: None,
-            presence_server: None,
+            presence_binding: presence::Binding::default(),
         }
     }
 
@@ -150,24 +186,26 @@ impl ClarityApp {
     /// Screenshot mode renders a static frame, so it must not open network
     /// connections.
     fn offline_mode(&self) -> bool {
-        std::env::var_os("CLARITY_SHOT").is_some()
+        crate::development_env("CLARITY_SHOT").is_some()
     }
 
     /// Starts the presence connection once an identity exists — and again
-    /// whenever the server address changes — and keeps its subscription and
+    /// whenever the server address or identity changes — and keeps its subscription and
     /// the presence view current.
     fn drive_presence(&mut self, ctx: &egui::Context) {
         if self.offline_mode() {
             return;
         }
         let server = &self.state.store.settings.signaling_server;
-        if self.state.store.identity.is_some() && self.presence_server.as_ref() != Some(server) {
-            // First start, or a new address: friends seen on the old server
-            // say nothing about the new one.
-            self.presence_server = Some(server.clone());
+        if self
+            .presence_binding
+            .update(server, self.state.store.identity.as_ref())
+        {
             self.presence = None;
             self.state.presence_view = state::PresenceView::default();
-            if let Some(handle) = self.runtime() {
+            if self.state.store.identity.is_some()
+                && let Some(handle) = self.runtime()
+            {
                 self.presence = presence::PresenceLink::start(&handle, ctx, &self.state.store);
                 self.state.presence_view.link = match self.presence {
                     Some(_) => PresenceLinkState::Running(
@@ -241,7 +279,7 @@ impl ClarityApp {
             // join a room explicitly named for a live capture.
             Some(SessionStart::Open) if !offline => self.open_room(ctx, None),
             Some(SessionStart::Join(url))
-                if !offline || std::env::var_os("CLARITY_VIEW_URL").is_some() =>
+                if !offline || crate::development_env("CLARITY_VIEW_URL").is_some() =>
             {
                 self.join_room(ctx, frame, &url);
             }
@@ -316,7 +354,7 @@ impl ClarityApp {
             }
         }
         config.initial_source = initial;
-        if std::env::var_os("CLARITY_PRESENT_SYNTHETIC").is_some() {
+        if crate::development_env("CLARITY_PRESENT_SYNTHETIC").is_some() {
             config.initial_source = Some(presenter::Source::Synthetic);
         }
         self.state.set_session(Session::None);
@@ -365,11 +403,14 @@ impl ClarityApp {
         let Some(presence) = &mut self.presence else {
             return;
         };
-        let hosting = self
-            .state
-            .session
-            .hosting()
-            .and_then(|view| view.open().map(|open| (view, open)));
+        let hosting = match &self.state.session {
+            Session::Hosting { link, view }
+                if self.presence_binding.accepts_room(link.server.as_deref()) =>
+            {
+                view.open().map(|open| (view, open))
+            }
+            _ => None,
+        };
         let wanted = hosting.map(|(_, open)| open.room_id.as_str());
         if presence.announced() == wanted {
             return;
@@ -607,9 +648,12 @@ fn seed_demo(store: &mut clarity_identity::Store) {
     if let Some(first) = first {
         store.contacts.confirm(&first);
     }
-    store.identity = Some(identity);
-    let _ = store.persist_identity();
-    let _ = store.persist_contacts();
+    if let Err(error) = store
+        .save_identity(identity)
+        .and_then(|()| store.persist_contacts())
+    {
+        eprintln!("clarity: could not save demo data: {error}");
+    }
 }
 
 /// A demo presenter view for screenshots, in the phase `scene` names (see

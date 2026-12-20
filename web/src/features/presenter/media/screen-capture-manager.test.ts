@@ -24,6 +24,42 @@ describe('ScreenCaptureManager', () => {
     expect(getDisplayMedia.mock.calls[0]?.[0]).not.toHaveProperty('systemAudio');
   });
 
+  it('releases replacement audio and video if the swap throws while preserving the original source', async () => {
+    const current = createCaptureStream(true);
+    const replacement = createCaptureStream(true);
+    const pick = installDisplayCapture(current);
+    const manager = new ScreenCaptureManager(vi.fn());
+    await manager.start('text', true, '1440p');
+    pick.mockResolvedValueOnce(replacement);
+    const stop = replacement.getTracks().map((track) => vi.spyOn(track, 'stop'));
+    await expect(manager.changeSource('text', true, '1440p', () =>
+      Promise.reject(new Error('Sender failed')))).rejects.toThrow('Sender failed');
+    for (const spy of stop) expect(spy).toHaveBeenCalledOnce();
+    expect(manager.stream).toBe(current);
+  });
+
+  it('discards a late source picker result without touching the resumed capture', async () => {
+    const previous = createCaptureStream(false);
+    const late = createCaptureStream(true);
+    const resumed = createCaptureStream(false);
+    const pick = installDisplayCapture(previous);
+    const manager = new ScreenCaptureManager(vi.fn());
+    await manager.start('text', false, '1440p');
+    const stop = late.getTracks().map((track) => vi.spyOn(track, 'stop'));
+    let finish!: (stream: MediaStream) => void;
+    pick.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const replace = vi.fn<() => Promise<string[]>>();
+    const swap = manager.changeSource('text', true, '1440p', replace);
+    manager.stop();
+    pick.mockResolvedValueOnce(resumed);
+    await manager.start('text', false, '1440p');
+    finish(late);
+    await expect(swap).rejects.toMatchObject({ name: 'AbortError' });
+    expect(replace).not.toHaveBeenCalled();
+    for (const spy of stop) expect(spy).toHaveBeenCalledOnce();
+    expect(manager.stream).toBe(resumed);
+  });
+
   it('excludes window audio when shared audio is disabled', async () => {
     const getDisplayMedia = installDisplayCapture(createCaptureStream(false));
     const manager = new ScreenCaptureManager(vi.fn());

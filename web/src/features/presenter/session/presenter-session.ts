@@ -141,6 +141,10 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         presenterSecret,
       },
       onMessage: (message) => void this.#handleMessage(message),
+      onDeadline: (reason) => {
+        if (reason === 'expired') this.#endLocally();
+        else this.#rejectSession('Connection lost. Sharing stopped. Reopen the room to try again.');
+      },
       onStateChange: (signaling) => {
         this.#patch({ signaling });
         this.#dispatchConnection({ type: 'SIGNALING', state: signaling });
@@ -338,15 +342,9 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         this.#state.captureMode,
         this.#state.audioRequested,
         this.#state.captureResolution,
-        (stream) => {
-          // Stop sharing (or Pause, or the room ending) while the picker was
-          // open supersedes this operation: the freshly picked capture must
-          // never reach viewer senders behind an idle or paused room.
-          if (!this.#isCurrentOperation(op)) {
-            stream.getTracks().forEach((track) => track.stop());
-            throw new CaptureSupersededError();
-          }
-          return this.#connections.replaceSource(stream);
+        (stream, signal) => {
+          if (!this.#isCurrentOperation(op)) throw new CaptureSupersededError();
+          return this.#connections.replaceSource(stream, signal);
         },
       );
       if (!this.#isCurrentOperation(op)) {
@@ -506,7 +504,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         this.#dispatchNotice({ type: 'AUTH_SUCCEEDED' });
         this.#dispatchCapacity({ type: 'AUTH_SUCCEEDED' });
         this.#iceConfiguration = message.iceConfiguration;
-        this.#credentialRefresh.schedule(message.iceConfiguration.expiresAt);
+        this.#credentialRefresh.schedule(message.iceConfiguration.expiresAt, message.serverTimestamp);
         await this.#connections.configure(
           message.iceConfiguration,
           this.#state.captureMode,
@@ -574,7 +572,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         break;
       case 'ice:configuration':
         this.#iceConfiguration = message.configuration;
-        this.#credentialRefresh.schedule(message.configuration.expiresAt);
+        this.#credentialRefresh.schedule(message.configuration.expiresAt, message.serverTimestamp);
         await this.#connections.configure(
           message.configuration,
           this.#state.captureMode,
@@ -585,12 +583,13 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
       case 'room:closed':
       case 'room:expired':
         this.#endLocally();
+        this.#signaling.disconnect(false);
         break;
       case 'error':
         this.#handleError(message);
         break;
       case 'auth:failed':
-        this.#dispatchConnection({ type: 'AUTH_FAILED', message: message.message });
+        this.#rejectSession(message.message);
         break;
       case 'viewer:approved':
       case 'viewer:rejected':
@@ -608,6 +607,11 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
    */
   #handleError(message: Extract<ServerMessage, { type: 'error' }>): void {
     const { requestId, code } = message;
+    if (code === 'room_closed' || code === 'room_expired') {
+      this.#endLocally();
+      this.#signaling.disconnect(false);
+      return;
+    }
     if (requestId && this.#state.notices.pending[requestId]) {
       this.#dispatchNotice({ type: 'FAILED', requestId, code, snapshot: this.#state.snapshot });
       return;
@@ -621,10 +625,12 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
   }
 
   async #applySnapshot(snapshot: RoomSnapshot): Promise<void> {
+    if (this.#state.signaling !== 'connected') return;
     this.#patch({ snapshot });
     this.#dispatchNotice({ type: 'SNAPSHOT', snapshot });
     const approved = new Set(snapshot.approvedViewers.map((viewer) => viewer.peerId));
     for (const viewer of snapshot.approvedViewers) {
+      if (this.#state.signaling !== 'connected') return;
       this.#connections.setViewerDisplayName(viewer.peerId, viewer.displayName ?? null);
       await this.#connections.addApprovedViewer(viewer.peerId);
     }
@@ -634,6 +640,11 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         this.#removePeerStatus(status.peerId);
       }
     }
+  }
+
+  #rejectSession(message: string): void {
+    this.disconnect();
+    this.#dispatchConnection({ type: 'AUTH_FAILED', message });
   }
 
   /** Room closed or expired: everything local stops for good. */

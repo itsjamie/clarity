@@ -735,6 +735,9 @@ fn report(update: ViewerUpdate) {
             ViewerPhase::Connecting => {}
             ViewerPhase::AwaitingApproval => info!("waiting for the presenter to approve you"),
             ViewerPhase::Negotiating => info!("setting up the stream"),
+            ViewerPhase::RetryNeeded => {
+                info!("automatic reconnect stopped, rejoin the room to retry")
+            }
             ViewerPhase::Live => info!("live — the stream window is open"),
         },
         ViewerUpdate::Marker { .. } => {}

@@ -944,7 +944,7 @@ fn viewer_banner(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, stage: 
         return;
     };
     let label = banner.label();
-    let retry = banner == WatchBanner::Recovering;
+    let retry = matches!(banner, WatchBanner::Recovering | WatchBanner::RetryNeeded);
     let text_w = ui
         .painter()
         .layout_no_wrap(label.to_owned(), FontId::new(11.5, mono()), pal.text)

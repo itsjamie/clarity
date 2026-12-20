@@ -3,6 +3,9 @@
 pub mod app;
 mod client_ip;
 pub mod config;
+pub mod lifecycle;
+pub mod limits;
+pub mod metrics;
 pub mod presence_ws;
 pub mod rate_limit;
 pub mod ws;

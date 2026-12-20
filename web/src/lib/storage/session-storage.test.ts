@@ -1,4 +1,27 @@
-import { storageKeys, takeInviteSecret } from './session-storage';
+import { loadPresenterCredentials, storageKeys, storePresenterCredentials, sweepPresenterCredentials, takeInviteSecret } from './session-storage';
+
+describe('presenter credential expiry', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+  it('keeps cross-tab rejoin until expiry and sweeps credentials after a closed tab', () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const credentials = { presenterSecret: 'secret', viewerUrl: 'invite' };
+    storePresenterCredentials('one', credentials, 60);
+    storePresenterCredentials('two', credentials, 120);
+    sessionStorage.clear();
+    expect(loadPresenterCredentials('one')).toEqual(credentials);
+    clock.mockReturnValue(61000);
+    sweepPresenterCredentials();
+    expect(loadPresenterCredentials('one')).toBeNull();
+    expect(localStorage.getItem(storageKeys.viewerUrl('one'))).toBeNull();
+    expect(loadPresenterCredentials('two')).toEqual(credentials);
+    clock.mockReturnValue(121000);
+    expect(loadPresenterCredentials('two')).toBeNull();
+  });
+});
 
 describe('viewer invitation storage', () => {
   it('extracts the fragment, stores it in session storage, and removes it from the address bar', () => {

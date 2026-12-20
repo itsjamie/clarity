@@ -1,0 +1,26 @@
+groups:
+  - name: clarity
+    rules:
+      - alert: ClarityScrapeFailed
+        expr: up{job="clarity"} == 0
+        for: 1m
+        annotations:
+          summary: Check the app process and private metrics listener
+      - alert: ClarityNearRoomLimit
+        expr: (clarity_rooms / clarity_room_limit > 0.8) or (clarity_unclaimed_rooms / clarity_unclaimed_room_limit > 0.8)
+        for: 5m
+        annotations:
+          summary: Check room demand and unclaimed expirations before raising capacity
+      - alert: ClarityQueuePressure
+        expr: clarity_full_room_queues > 0
+        for: 1m
+        annotations:
+          summary: Check CPU and signaling backpressure
+      - alert: ClarityPlaybackSlow
+        expr: |
+          sum(increase(clarity_playback_total{event=~"frame_under_3s|frame_3_to_10s"}[15m]))
+            < 0.95 * sum(increase(clarity_playback_total{event="started"}[15m]))
+          and sum(increase(clarity_playback_total{event="started"}[15m])) >= 20
+        for: 5m
+        annotations:
+          summary: Check relay health and browser media recovery

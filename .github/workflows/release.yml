@@ -1,0 +1,190 @@
+name: Release checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '42 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-keyring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.96.0
+      - name: Test migration and rotation in an isolated Secret Service
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-keyring libsecret-tools dbus-daemon
+          test_bin=$(cargo test --locked -p clarity-identity --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "clarity_identity" and .executable != null) | .executable')
+          test -x "$test_bin"
+          "$test_bin" --list --ignored | grep -Fx 'store::linux::tests::isolated_linux_keyring: test'
+          export HOME="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$HOME/run" XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config"
+          mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+          dbus-run-session -- bash -eu -c '
+            printf disposable | gnome-keyring-daemon --unlock --components=secrets
+            CLARITY_DISPOSABLE_KEYRING=1 "$1" --ignored --exact store::linux::tests::isolated_linux_keyring
+          ' test "$test_bin"
+
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check signed release verification with disposable keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          bundle=$(mktemp -d)
+          trap 'gpgconf --kill all || true; rm -rf -- "$GNUPGHOME" "$bundle"' EXIT
+          for key in publisher other; do
+            gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key "$key <test-$key@example.invalid>" ed25519 sign 0
+          done
+          fingerprint() { gpg --batch --list-keys --with-colons "$1" | awk -F: '$1=="fpr" {print $10}'; }
+          publisher=$(fingerprint publisher)
+          other=$(fingerprint other)
+          (
+            cd "$bundle"
+            release="v0.1.0-$GITHUB_SHA"
+            echo "$GITHUB_SHA" > COMMIT
+            echo "clarity-share:$release" > IMAGE
+            printf 'sha256:%064d\n' 1 > IMAGE_ID
+            echo server > "clarity-server-$release-linux-amd64.tar.gz"
+            echo clients > "clarity-clients-$release-linux-amd64.tar.gz"
+            sha256sum clarity-server-* clarity-clients-* IMAGE IMAGE_ID COMMIT > SHA256SUMS
+          )
+          reject() {
+            if bash scripts/release.sh verify "$bundle" "$1"; then
+              echo 'Unexpected verification success' >&2
+              exit 1
+            fi
+          }
+          bash scripts/release.sh check-candidate "$bundle"
+          reject "$publisher"
+          bash scripts/release.sh sign "$bundle" "$publisher"
+          bash scripts/release.sh verify "$bundle" "$publisher"
+          reject "$other"
+          reject publisher
+          echo changed >> "$bundle/clarity-server-v0.1.0-$GITHUB_SHA-linux-amd64.tar.gz"
+          reject "$publisher"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Review frontend lockfile
+        working-directory: web
+        run: |
+          pnpm install --ignore-scripts --frozen-lockfile
+          pnpm audit --audit-level high
+      - name: Review Rust lockfile
+        if: success() || failure()
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test production image
+        id: build
+        run: bash scripts/release.sh image
+      - name: Scan exact runtime image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.build.outputs.image }}
+          scanners: vuln
+          format: json
+          output: trivy-report.json
+          list-all-pkgs: 'true'
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Require an inventory of the embedded Rust dependencies
+        if: success() || failure()
+        run: |
+          jq -r '.Results[]?.Vulnerabilities[]? | [.PkgName, .VulnerabilityID, .Severity, .FixedVersion] | @tsv' trivy-report.json
+          jq -e 'any(.Results[]?.Packages[]?; .Name == "axum")' trivy-report.json
+      - name: Preserve the scanned image
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: bash scripts/release.sh save
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        with:
+          name: scanned-image-${{ github.sha }}
+          path: target/candidate/
+          if-no-files-found: error
+          retention-days: 3
+
+  package:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: [image, advisories, linux-keyring]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require passing validation on this exact main commit
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            for (const workflow_id of ['ci.yml', 'windows.yml', 'relay.yml']) {
+              const {data} = await github.rest.actions.listWorkflowRuns({
+                ...context.repo, workflow_id, head_sha: context.sha, event: 'push',
+                branch: 'main', per_page: 1
+              })
+              const run = data.workflow_runs[0]
+              if (run?.head_sha !== context.sha || run.conclusion !== 'success') {
+                core.setFailed('Missing successful main push for ' + workflow_id)
+              }
+            }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.96.0
+      - name: Prepare Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libglib2.0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: scanned-image-${{ github.sha }}
+          path: target/candidate/
+      - name: Build Linux clients and verify bundle
+        run: bash scripts/release.sh package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: clarity-candidate-${{ github.sha }}
+          path: target/candidate/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

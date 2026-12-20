@@ -15,6 +15,7 @@ import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { IceRestartScheduler } from '@/lib/webrtc/ice-restart-scheduler';
 import type { WebRtcMetrics } from '@/lib/webrtc/stats-collector';
 import { ViewerPeerConnection } from '../webrtc/viewer-peer-connection';
+import { observePlayback, type Observation, type Playback } from './playback-machine';
 import {
   CLOSED_NAME_EDITOR,
   draftDisplayName,
@@ -70,6 +71,19 @@ const NAME_SEND_FAILED = 'Not connected to the room. Try again once it reconnect
  * of state changes. Entering `ended` closes media and signaling for good.
  */
 export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
+  #playback: Playback = { kind: 'idle' };
+
+  #observe(input: Observation): void {
+    if (import.meta.env.VITE_PLAYBACK_METRICS !== 'true') return;
+    const [next, events] = observePlayback(this.#playback, input, performance.now());
+    this.#playback = next;
+    for (const body of events) {
+      void fetch('/api/v1/playback', {
+        method: 'POST', body, credentials: 'omit', referrerPolicy: 'no-referrer',
+        mode: 'cors', redirect: 'error', keepalive: true,
+      }).catch(() => undefined);
+    }
+  }
   public readonly chat = new ChatLog();
   readonly #listeners = new Set<() => void>();
   readonly #diagnostics = new DiagnosticsCollector();
@@ -111,7 +125,15 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
 
   public requestAccess(displayName: string | null): void {
     if (this.#signaling || this.#state.phase.kind !== 'idle') return;
+    this.#playback = { kind: 'idle' };
     this.#dispatch({ type: 'join' });
+    if (typeof MediaStream === 'undefined' || typeof RTCPeerConnection === 'undefined') {
+      this.#dispatch({
+        type: 'auth-failed',
+        error: 'This browser cannot play WebRTC video. Open the invitation in a browser with WebRTC support.',
+      });
+      return;
+    }
     this.#signaling = new SignalingClient({
       url: signalingUrl(),
       roomId: this.#roomId,
@@ -127,6 +149,9 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
       identity: (nonce) => this.#proveIdentity(nonce),
       needsViewerOffer: () => this.#peer?.needsOffer ?? true,
       onMessage: (message) => void this.#handleMessage(message),
+      onDeadline: (reason) => this.#dispatch(reason === 'expired'
+        ? { type: 'room-expired' }
+        : { type: 'auth-failed', error: 'Connection lost. Reopen the invitation to try again.' }),
       onStateChange: (signaling) => {
         this.#diagnostics.record('signaling.state', { state: signaling });
         this.#dispatch({ type: 'signaling', state: signaling });
@@ -135,8 +160,12 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
     this.#peer = new ViewerPeerConnection({
       sendSignal: (message) => this.#sendRequest(message),
       onStream: (stream) => this.#patch({ stream }),
-      onMetrics: (metrics) => this.#patch({ metrics }),
+      onMetrics: (metrics) => {
+        this.#observe(metrics);
+        this.#patch({ metrics });
+      },
       onState: (connectionState, iceState) => {
+        if (iceState === 'failed') this.#observe('failed');
         this.#recovery.update(connectionState);
         this.#diagnostics.record('connection.state', { connectionState, iceState });
         this.#dispatch({ type: 'connection', state: connectionState });
@@ -246,7 +275,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
           this.#diagnostics.record('session.reauthenticated');
         }
         this.#selfPeerId = message.peerId;
-        this.#credentialRefresh.schedule(message.iceConfiguration.expiresAt);
+        this.#credentialRefresh.schedule(message.iceConfiguration.expiresAt, message.serverTimestamp);
         this.#peer?.configure(message.iceConfiguration);
         const self = findSelf(message.snapshot, message.peerId);
         const displayName = self?.displayName ?? null;
@@ -325,7 +354,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
         }
         break;
       case 'ice:configuration':
-        this.#credentialRefresh.schedule(message.configuration.expiresAt);
+        this.#credentialRefresh.schedule(message.configuration.expiresAt, message.serverTimestamp);
         this.#peer?.configure(message.configuration);
         break;
       case 'presenter:disconnected':
@@ -451,6 +480,11 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
     const previous = this.#state.phase;
     const phase = viewerTransition(previous, event);
     if (phase === previous) return;
+    if (phase.kind === 'admitted' && phase.sharing === 'live') this.#observe('live');
+    if (phase.kind === 'ended' || phase.kind === 'idle') {
+      if (phase.kind === 'ended' && phase.reason === 'failed') this.#observe('interrupted');
+      this.#observe('end');
+    }
     if (phase.kind === 'ended') {
       this.#patch({ phase, stream: null, metrics: null });
       // The server already removed this viewer (or never admitted it), so

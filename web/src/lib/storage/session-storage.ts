@@ -1,6 +1,7 @@
 import type { CaptureMode } from '@/lib/webrtc/profiles';
 
 export const storageKeys = {
+  presenterExpiry: (roomId: string) => `clarity:room:${roomId}:presenter-expiry`,
   presenterSecret: (roomId: string) => `clarity:room:${roomId}:presenter-secret`,
   viewerSecret: (roomId: string) => `clarity:room:${roomId}:viewer-secret`,
   viewerUrl: (roomId: string) => `clarity:room:${roomId}:viewer-url`,
@@ -27,8 +28,11 @@ export interface PresenterCredentials {
 export function storePresenterCredentials(
   roomId: string,
   credentials: PresenterCredentials,
+  lifetimeSeconds: number,
 ): void {
+  const expiry = String(Date.now() + lifetimeSeconds * 1000);
   for (const storage of credentialStorages()) {
+    storage.setItem(storageKeys.presenterExpiry(roomId), expiry);
     storage.setItem(storageKeys.presenterSecret(roomId), credentials.presenterSecret);
     storage.setItem(storageKeys.viewerUrl(roomId), credentials.viewerUrl);
   }
@@ -36,6 +40,11 @@ export function storePresenterCredentials(
 
 export function loadPresenterCredentials(roomId: string): PresenterCredentials | null {
   for (const storage of credentialStorages()) {
+    const expiry = storage.getItem(storageKeys.presenterExpiry(roomId));
+    if (expiry !== null && Number(expiry) <= Date.now()) {
+      clearPresenterCredentials(roomId);
+      return null;
+    }
     const presenterSecret = storage.getItem(storageKeys.presenterSecret(roomId));
     const viewerUrl = storage.getItem(storageKeys.viewerUrl(roomId));
     if (presenterSecret && viewerUrl) return { presenterSecret, viewerUrl };
@@ -46,9 +55,28 @@ export function loadPresenterCredentials(roomId: string): PresenterCredentials |
 /** Forgets a room's presenter credentials everywhere (room closed or expired). */
 export function clearPresenterCredentials(roomId: string): void {
   for (const storage of credentialStorages()) {
+    storage.removeItem(storageKeys.presenterExpiry(roomId));
+    storage.removeItem(storageKeys.resumeToken(roomId, 'presenter'));
     storage.removeItem(storageKeys.presenterSecret(roomId));
     storage.removeItem(storageKeys.viewerUrl(roomId));
     storage.removeItem(storageKeys.captureMode(roomId));
+  }
+}
+
+/** Clean up after a tab closed before expiry. Give older entries with no
+ * recorded deadline one maximum room lifetime to preserve existing rejoins. */
+export function sweepPresenterCredentials(): void {
+  for (const storage of credentialStorages()) {
+    for (const key of Object.keys(storage)) {
+      const id = /^clarity:room:([^:]+):presenter-secret$/.exec(key)?.[1];
+      if (!id) continue;
+      const expiry = storage.getItem(storageKeys.presenterExpiry(id));
+      if (expiry === null) {
+        storage.setItem(storageKeys.presenterExpiry(id), String(Date.now() + 8 * 3600_000));
+      } else if (Number(expiry) <= Date.now()) {
+        clearPresenterCredentials(id);
+      }
+    }
   }
 }
 

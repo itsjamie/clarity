@@ -4,6 +4,8 @@ import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 
+import { monitorRelay } from './relay-probe';
+
 const server = 'http://127.0.0.1:' + (process.env.CLARITY_TEST_SERVER_PORT ?? '3000');
 
 function native(binary: string, args: string[]) {
@@ -98,6 +100,11 @@ test.describe('Native interoperability', () => {
   });
 
   test('native receiver decodes changing browser frames', async ({ page }) => {
+    const rotate = process.env.CLARITY_TEST_NATIVE_ROTATION === '1';
+    if (rotate) {
+      test.setTimeout(90_000);
+      await page.addInitScript(monitorRelay, true);
+    }
     await page.addInitScript(() => {
       sessionStorage.setItem('clarity:test:synthetic-capture', 'enabled');
       sessionStorage.setItem('clarity:test:synthetic-tone', 'enabled');
@@ -113,7 +120,20 @@ test.describe('Native interoperability', () => {
     const viewer = native('examples/browser_viewer', []);
     try {
       viewer.input.end(invite + '\n');
-      await expect.poll(() => viewer.read().includes('decoded motion and audio'), { timeout: 32_000 }).toBe(true);
+      const samples = () => viewer.read().match(/decoded motion and audio/gu)?.length ?? 0;
+      await expect.poll(samples, { timeout: 32_000 }).toBeGreaterThan(0);
+      if (rotate) {
+        await page.getByRole('tab', { name: 'Room', exact: true }).click();
+        const card = page.locator('.peer-card').first();
+        await card.getByText('Connection details', { exact: true }).click();
+        const path = card.getByText('TURN relay', { exact: true });
+        await expect(path).toBeVisible();
+        await expect.poll(() => page.evaluate(() => window.relayProbe().renewed), { timeout: 30_000 }).toBe(true);
+        await card.getByRole('button', { name: 'Restart ICE' }).click();
+        await expect.poll(() => page.evaluate(() => window.relayProbe().restarted), { timeout: 20_000 }).toBe(true);
+        await expect.poll(samples, { timeout: 10_000 }).toBeGreaterThan(samples() + 2);
+        await expect(path).toBeVisible();
+      }
     } finally {
       await viewer.stop();
     }

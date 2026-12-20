@@ -60,12 +60,13 @@ impl PresenceView {
 /// ```text
 /// Off           --identity exists-->      Running(Connecting) | InvalidServer
 /// Running(_)    --client reports s-->     Running(s)
-/// any           --server address changed--> restarted as from Off
+/// any           --server or key changed--> restarted as from Off
+/// any           --identity removed-->      Off
 /// ```
 ///
-/// `InvalidServer` is not retried until the address changes; `Running(Failed)`
+/// `InvalidServer` is not retried until the binding changes; `Running(Failed)`
 /// is the client's own terminal state (the server refused this identity or
-/// protocol), also left until the address changes.
+/// protocol), also left until the binding changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PresenceLinkState {
     /// Not started: no identity yet, or a screenshot run (no network).

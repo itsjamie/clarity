@@ -4,6 +4,8 @@ const testServerPort = process.env.CLARITY_TEST_SERVER_PORT ?? '3000';
 const testServerOrigin = `http://127.0.0.1:${testServerPort}`;
 const testWebPort = process.env.CLARITY_TEST_WEB_PORT ?? '5173';
 const testWebOrigin = `http://127.0.0.1:${testWebPort}`;
+const isolated = process.env.CLARITY_FORCE_RELAY === '1' || process.env.CLARITY_TEST_ROTATION === '1';
+const crossBrowser = process.env.CLARITY_CROSS_BROWSER === '1';
 
 export default defineConfig({
   testDir: './tests',
@@ -14,19 +16,22 @@ export default defineConfig({
   reporter: [['list'], ['html', { open: 'never' }]],
   use: {
     baseURL: testWebOrigin,
-    trace: 'on-first-retry',
+    trace: isolated ? 'off' : 'on-first-retry',
     video: 'retain-on-failure',
     permissions: [],
   },
-  projects: process.env.CLARITY_TEST_EDGE === '1'
+  projects: crossBrowser ? [
+    { name: 'firefox', testMatch: '**/admission.spec.ts', use: devices['Desktop Firefox'] },
+    { name: 'webkit', testMatch: '**/admission.spec.ts', use: devices['Desktop Safari'] },
+  ] : process.env.CLARITY_TEST_EDGE === '1'
     ? [{ name: 'edge', use: { ...devices['Desktop Edge'], channel: 'msedge', video: 'off', launchOptions: { args: ['--mute-audio'] } } }]
     : [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
   webServer: [
     {
-      command: 'cargo run -p clarity-server',
+      command: process.env.CLARITY_TEST_SERVER_BINARY ?? 'cargo run --locked -p clarity-server',
       cwd: '..',
       url: `${testServerOrigin}/readyz`,
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer: !isolated && !process.env.CI,
       timeout: 120_000,
       env: {
         ...process.env,
@@ -38,12 +43,13 @@ export default defineConfig({
       },
     },
     {
-      command: 'pnpm dev:test',
+      command: 'node node_modules/vite/bin/vite.js --mode test --strictPort',
       url: testWebOrigin,
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer: !isolated && !process.env.CI,
       timeout: 120_000,
       env: {
         ...process.env,
+        VITE_ENABLE_SYNTHETIC_CAPTURE: 'true',
         CLARITY_DEV_SERVER_ORIGIN: testServerOrigin,
         CLARITY_DEV_WEB_PORT: testWebPort,
       },

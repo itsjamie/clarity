@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::invite::Invitation;
 use crate::presenter::{chat_envelope, queue_chat};
+use crate::session_guard::{End, SessionGuard};
 use crate::signaling::{
     ResumeOffer, SessionIdentity, SignalingClient, SignalingConfig, SignalingEvent, SignalingState,
     ice_refresh_delay, ice_refresh_retry, new_request_id,
@@ -48,6 +49,7 @@ pub enum ViewerPhase {
     Connecting,
     AwaitingApproval,
     Negotiating,
+    RetryNeeded,
     Live,
 }
 
@@ -191,11 +193,14 @@ impl Admission {
 }
 
 /// The media connection to the presenter. Signaling requests a new offer
-/// on resume only while media is None, including before first approval.
+/// on resume only without playback, including before first approval.
 ///
 /// ```text
 /// None   --offer-->                                Active { established: false }  playback created
 /// Active --Connected-->                            Active { established: true }
+/// Active --relay install refused-->                AwaitingResume (retire old transport)
+/// AwaitingResume --old offer-->                    unchanged
+/// AwaitingResume --authenticated-->               None (ready for replacement offer)
 /// Active --ICE restart or same-session re-offer--> Active, renegotiated in place
 /// Active --plain offer, new SDP session id-->      Active { established: false }  playback recreated:
 ///                                                  the presenter rebuilt its connection
@@ -204,6 +209,7 @@ impl Admission {
 /// ```
 enum Media {
     None,
+    AwaitingResume,
     Active {
         playback: Playback,
         events: mpsc::UnboundedReceiver<PlaybackEvent>,
@@ -219,9 +225,15 @@ enum Media {
 }
 
 impl Media {
+    fn authenticated(&mut self) {
+        if matches!(self, Self::AwaitingResume) {
+            *self = Self::None;
+        }
+    }
+
     fn established(&self) -> Option<bool> {
         match self {
-            Self::None => None,
+            Self::None | Self::AwaitingResume => None,
             Self::Active { established, .. } => Some(*established),
         }
     }
@@ -250,10 +262,13 @@ fn renegotiates(ice_restart: bool, offered: Option<&str>, current: Option<&str>)
 /// Scheduled --at, presenter reachable-->  Idle   request sent
 /// Scheduled --at, presenter unreachable--> Held
 /// Held      --presenter reachable-->      Idle   request sent
+/// Idle      --failure after 3 requests--> Exhausted until manual retry or recovery
 /// any       --manual, reachable-->        Idle   request sent, cooldown bypassed
 /// any       --manual, unreachable-->      Held
 /// ```
 ///
+/// Three requests without a successful connection suspend automatic retries.
+/// A manual retry still works. Connected restores the automatic budget.
 /// Every request sent starts the cooldown, so a failure inside it is
 /// deferred to its end rather than dropped. The presenter is reachable while
 /// signaling is connected and the presenter is in the room; a request sent
@@ -261,6 +276,7 @@ fn renegotiates(ice_restart: bool, offered: Option<&str>, current: Option<&str>)
 #[derive(Debug)]
 struct IceRestartScheduler {
     timer: RestartTimer,
+    attempts: u8,
     last_request: Option<Instant>,
 }
 
@@ -269,6 +285,7 @@ enum RestartTimer {
     Idle,
     Scheduled { at: Instant },
     Held,
+    Exhausted,
 }
 
 impl RestartTimer {
@@ -277,6 +294,7 @@ impl RestartTimer {
             Self::Idle => "idle",
             Self::Scheduled { .. } => "scheduled",
             Self::Held => "held",
+            Self::Exhausted => "exhausted",
         }
     }
 }
@@ -285,6 +303,7 @@ impl IceRestartScheduler {
     fn new() -> Self {
         Self {
             timer: RestartTimer::Idle,
+            attempts: 0,
             last_request: None,
         }
     }
@@ -292,7 +311,7 @@ impl IceRestartScheduler {
     fn deadline(&self) -> Option<Instant> {
         match self.timer {
             RestartTimer::Scheduled { at } => Some(at),
-            RestartTimer::Idle | RestartTimer::Held => None,
+            RestartTimer::Idle | RestartTimer::Held | RestartTimer::Exhausted => None,
         }
     }
 
@@ -300,7 +319,11 @@ impl IceRestartScheduler {
         match state {
             ConnectionState::Failed => self.schedule(now, Duration::ZERO, true),
             ConnectionState::Disconnected => self.schedule(now, ICE_RESTART_DEBOUNCE, false),
-            ConnectionState::Connected | ConnectionState::Closed => self.cancel(),
+            ConnectionState::Connected => {
+                self.attempts = 0;
+                self.cancel();
+            }
+            ConnectionState::Closed => self.cancel(),
             ConnectionState::New | ConnectionState::Connecting => {}
         }
     }
@@ -308,13 +331,20 @@ impl IceRestartScheduler {
     /// Arms the timer `delay` from now, never inside the cooldown. `advance`
     /// lets it bring an armed timer forward.
     fn schedule(&mut self, now: Instant, delay: Duration, advance: bool) {
+        if self.attempts >= 3 {
+            // A manual request held for the presenter must still be sent.
+            if self.timer != RestartTimer::Held {
+                self.set(RestartTimer::Exhausted);
+            }
+            return;
+        }
         let at = now + delay.max(self.cooldown_left(now));
         match self.timer {
             RestartTimer::Idle => self.set(RestartTimer::Scheduled { at }),
             RestartTimer::Scheduled { at: armed } if advance && at < armed => {
                 self.set(RestartTimer::Scheduled { at });
             }
-            RestartTimer::Scheduled { .. } | RestartTimer::Held => {}
+            RestartTimer::Scheduled { .. } | RestartTimer::Held | RestartTimer::Exhausted => {}
         }
     }
 
@@ -351,6 +381,7 @@ impl IceRestartScheduler {
 
     fn fire(&mut self, now: Instant, reachable: bool) -> bool {
         if reachable {
+            self.attempts = self.attempts.saturating_add(1);
             self.last_request = Some(now);
             self.set(RestartTimer::Idle);
         } else {
@@ -453,12 +484,28 @@ impl ViewerSession {
         }
     }
 
+    fn guard_ended(&mut self, end: End) -> Result<EndReason, ViewerError> {
+        match end {
+            End::Expired => Ok(self.finish(EndReason::RoomExpired, false)),
+            End::Unreachable => {
+                self.drop_media();
+                self.signaling.disconnect(false);
+                Err(ViewerError::SignalingEnded)
+            }
+        }
+    }
+
     pub async fn run(mut self) -> Result<EndReason, ViewerError> {
+        let mut guard = SessionGuard::new();
         loop {
+            let delay = match guard.check() {
+                Ok(delay) => delay,
+                Err(end) => return self.guard_ended(end),
+            };
             let playback_event = async {
                 match &mut self.media {
                     Media::Active { events, .. } => events.recv().await,
-                    Media::None => std::future::pending().await,
+                    Media::None | Media::AwaitingResume => std::future::pending().await,
                 }
             };
             let ice_refresh_due = async {
@@ -475,6 +522,7 @@ impl ViewerSession {
                 }
             };
             tokio::select! {
+                () = tokio::time::sleep(delay) => continue,
                 command = self.commands.recv() => {
                     let Some(command) = command else {
                         return Ok(self.finish(EndReason::Left, true));
@@ -506,8 +554,11 @@ impl ViewerSession {
                 }
                 event = self.signaling_events.recv() => {
                     let Some(event) = event else {
-                        return Err(ViewerError::SignalingEnded);
+                        return self.guard_ended(End::Unreachable);
                     };
+                    if let Err(end) = guard.observe(&event) {
+                        return self.guard_ended(end);
+                    }
                     match event {
                         SignalingEvent::State(state) => {
                             self.signaling_connected = state == SignalingState::Connected;
@@ -545,7 +596,9 @@ impl ViewerSession {
                 if let Some(envelope) = chat_envelope(&sender, &text) {
                     match &self.media {
                         Media::Active { playback, .. } => playback.send_chat(&envelope),
-                        Media::None => queue_chat(&mut self.pending_chat, envelope),
+                        Media::None | Media::AwaitingResume => {
+                            queue_chat(&mut self.pending_chat, envelope)
+                        }
                     }
                 } else {
                     tracing::warn!("dropping an oversized outbound chat message");
@@ -566,6 +619,11 @@ impl ViewerSession {
                 });
             }
             ViewerCommand::RestartIce => {
+                if self.restart.timer == RestartTimer::Exhausted
+                    && let Media::Active { established, .. } = &mut self.media
+                {
+                    *established = false;
+                }
                 if matches!(self.media, Media::Active { .. })
                     && self
                         .restart
@@ -573,6 +631,7 @@ impl ViewerSession {
                 {
                     self.send_ice_restart();
                 }
+                self.update_phase();
             }
             ViewerCommand::Leave => return Some(self.finish(EndReason::Left, true)),
         }
@@ -582,6 +641,7 @@ impl ViewerSession {
     fn handle_message(&mut self, message: ServerMessage) -> Result<Option<EndReason>, ViewerError> {
         match message {
             ServerMessage::AuthSucceeded {
+                server_timestamp,
                 peer_id,
                 snapshot,
                 ice_configuration,
@@ -599,9 +659,11 @@ impl ViewerSession {
                     self.drop_media();
                 }
                 self.ice_refresh = Some(Box::pin(tokio::time::sleep(ice_refresh_delay(
+                    &server_timestamp,
                     &ice_configuration.expires_at,
                 ))));
                 self.ice = Some(ice_configuration);
+                self.media.authenticated();
                 let approved = find_self(&snapshot, &peer_id)
                     .is_some_and(|viewer| viewer.viewer_state == Some(ViewerState::Approved));
                 self.set_admission(if approved {
@@ -648,9 +710,20 @@ impl ViewerSession {
                         ..
                     } => renegotiates(ice_restart, session_id.as_deref(), current.as_deref()),
                     Media::None => false,
+                    Media::AwaitingResume => return Ok(None),
                 };
                 if !in_place {
                     self.drop_media();
+                } else if ice_restart
+                    && let (Media::Active { playback, .. }, Some(ice)) =
+                        (&mut self.media, &self.ice)
+                    && !playback.prepare_restart(ice)
+                {
+                    self.drop_media();
+                    self.media = Media::AwaitingResume;
+                    self.signaling.resume_for_offer();
+                    self.update_phase();
+                    return Ok(None);
                 }
                 self.ensure_media(source_peer_id, session_id)?
                     .accept_offer(&sdp)?;
@@ -666,8 +739,13 @@ impl ViewerSession {
                         .add_remote_candidate(u32::from(sdp_m_line_index.unwrap_or(0)), &candidate);
                 }
             }
-            ServerMessage::IceConfiguration { configuration, .. } => {
+            ServerMessage::IceConfiguration {
+                configuration,
+                server_timestamp,
+                ..
+            } => {
                 self.ice_refresh = Some(Box::pin(tokio::time::sleep(ice_refresh_delay(
+                    &server_timestamp,
                     &configuration.expires_at,
                 ))));
                 self.ice = Some(configuration);
@@ -780,7 +858,7 @@ impl ViewerSession {
     fn presenter(&self) -> Option<String> {
         match &self.media {
             Media::Active { presenter, .. } => Some(presenter.clone()),
-            Media::None => None,
+            Media::None | Media::AwaitingResume => None,
         }
     }
 
@@ -825,6 +903,7 @@ impl ViewerSession {
                     *current_session = session_id;
                 }
             }
+            Media::AwaitingResume => unreachable!("offers are ignored until resume"),
             Media::None => {
                 let ice = self.ice.clone().ok_or_else(|| {
                     ViewerError::Playback("an offer arrived before the ICE configuration".into())
@@ -890,7 +969,13 @@ impl ViewerSession {
     /// Reports the phase derived from the current admission and media, when
     /// it changed.
     fn update_phase(&mut self) {
-        let phase = ViewerPhase::of(&self.admission, self.media.established());
+        let phase = if self.restart.timer == RestartTimer::Exhausted
+            && matches!(self.admission, Admission::Approved { .. })
+        {
+            ViewerPhase::RetryNeeded
+        } else {
+            ViewerPhase::of(&self.admission, self.media.established())
+        };
         if self.reported_phase != phase {
             tracing::debug!(from = ?self.reported_phase, to = ?phase, "viewer phase");
             self.reported_phase = phase;
@@ -956,6 +1041,16 @@ mod tests {
     }
 
     #[test]
+    fn transport_replacement_waits_for_a_successful_resume() {
+        let mut media = Media::AwaitingResume;
+        assert_eq!(media.established(), None);
+        media.authenticated();
+        assert!(matches!(media, Media::None));
+        media.authenticated();
+        assert!(matches!(media, Media::None));
+    }
+
+    #[test]
     fn the_phase_follows_admission_and_the_media_connection() {
         let pending = Admission::Pending {
             peer_id: "self".into(),
@@ -990,6 +1085,32 @@ mod tests {
         assert!(!renegotiates(false, Some("2"), Some("1")), "a rebuild");
         assert!(!renegotiates(false, None, None), "no origin to compare");
         assert!(!renegotiates(false, Some("1"), None));
+    }
+
+    #[test]
+    fn persistent_failure_caps_restarts_until_connected_but_allows_manual_retry() {
+        let mut scheduler = IceRestartScheduler::new();
+        let mut now = Instant::now();
+        for _ in 0..3 {
+            scheduler.on_connection(ConnectionState::Failed, now);
+            assert!(scheduler.on_due(now, true));
+            now += ICE_RESTART_MIN_INTERVAL;
+        }
+        scheduler.on_connection(ConnectionState::Failed, now);
+        assert_eq!(scheduler.deadline(), None);
+        assert_eq!(scheduler.timer, RestartTimer::Exhausted);
+        assert!(!scheduler.request_now(now, false));
+        scheduler.on_connection(ConnectionState::Disconnected, now);
+        assert_eq!(scheduler.timer, RestartTimer::Held);
+        assert!(scheduler.on_reachable(now));
+        scheduler.on_connection(ConnectionState::Failed, now);
+        assert_eq!(scheduler.timer, RestartTimer::Exhausted);
+        assert!(scheduler.request_now(now, true));
+        assert_eq!(scheduler.timer, RestartTimer::Idle);
+        scheduler.on_connection(ConnectionState::Connected, now);
+        now += ICE_RESTART_MIN_INTERVAL;
+        scheduler.on_connection(ConnectionState::Failed, now);
+        assert!(scheduler.on_due(now, true));
     }
 
     #[test]
