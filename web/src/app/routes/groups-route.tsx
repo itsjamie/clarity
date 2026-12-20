@@ -3,6 +3,7 @@ import type { GroupCommand, GroupError, GroupSnapshot } from '@/generated/protoc
 import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { GroupsClient } from '@/features/groups/groups-client';
+import { friendCodeForPublicKey } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
 const errors: Record<GroupError | 'connection', string> = {
@@ -30,8 +31,53 @@ export function GroupsRoute() {
   );
 }
 
-function Groups({ publicKey, code }: { publicKey: string; code: string }) {
-  const [client] = useState(() => new GroupsClient());
+interface LocalIdentity { publicKey: string; code: string }
+
+function Groups({ publicKey, code }: LocalIdentity) {
+  const storageKey = 'clarity:groups:primary:' + publicKey;
+  const [primary, setPrimary] = useState(() => window.localStorage.getItem(storageKey));
+  function select(value: string | null) {
+    if (value) window.localStorage.setItem(storageKey, value);
+    else window.localStorage.removeItem(storageKey);
+    setPrimary(value);
+  }
+  if (primary) {
+    return (
+      <>
+        <div className="groups-row">
+          <span>Using a linked identity for Groups only</span>
+          <button className={ghost} onClick={() => select(null)}>Use this device instead</button>
+        </div>
+        <LinkedGroups key={primary} publicKey={publicKey} code={code} primary={primary} />
+      </>
+    );
+  }
+  return <GroupSession publicKey={publicKey} code={code} account={{ kind: 'local', select }} />;
+}
+
+function LinkedGroups({ publicKey, code, primary }: LocalIdentity & { primary: string }) {
+  const [resolved, setResolved] = useState<string>();
+  useEffect(() => {
+    let current = true;
+    async function resolve() {
+      const bytes = Uint8Array.from(atob(primary), c => c.charCodeAt(0));
+      if (bytes.length !== 32 || btoa(atob(primary)) !== primary) throw new Error('Invalid public key');
+      return friendCodeForPublicKey(bytes);
+    }
+    void resolve().then(value => { if (current) setResolved(value); }, () => { if (current) setResolved(''); });
+    return () => { current = false; };
+  }, [primary]);
+  if (resolved === undefined) return <p role="status">Checking primary key…</p>;
+  if (!resolved) return <p role="alert">Invalid primary public key. Switch back and check the key.</p>;
+  return <GroupSession publicKey={publicKey} code={code} account={{ kind: 'linked', primary, resolved }} />;
+}
+
+type Account =
+  | { kind: 'local'; select: (key: string) => void }
+  | { kind: 'linked'; primary: string; resolved: string };
+
+function GroupSession({ publicKey, code, account }: LocalIdentity & { account: Account }) {
+  const [client] = useState(() => new GroupsClient(account.kind === 'linked' ? account.primary : undefined));
   const state = useSessionState(client);
   const connect = useCallback(() => client.connect({
     publicKeyBase64: publicKey, friendCode: code, sign: payload => identityStore.sign(payload),
@@ -44,6 +90,7 @@ function Groups({ publicKey, code }: { publicKey: string; code: string }) {
   return (
     <div className="shell-page groups">
       <h1>Private groups</h1>
+      {account.kind === 'linked' && <p>Primary identity · {account.resolved}</p>}
       <p className="shell-page__lede">
         Join with an invitation from a friend. Groups and channels stay on this server.
         Keep this device’s key to keep your membership.
@@ -75,14 +122,51 @@ function Groups({ publicKey, code }: { publicKey: string; code: string }) {
             }
           }}
         >
+          {account.kind === 'local' && (
+            <details className="shell-panel">
+              <summary>Linked devices</summary>
+              <p>Use the public keys shown here on your own devices. Contacts and guest rooms stay separate.</p>
+              <CopyValue label="This device public key" value={publicKey} />
+              {state.groups.length > 0 ? (
+                <>
+                  <h3>On your primary device</h3>
+                  <p>Check the entire new key on the second device first. An authorized device can act as you in all your groups, including as owner.</p>
+                  <Entry label="New device public key" action="Authorize device" onSubmit={key => {
+                    if (window.confirm('Grant this device access to all your groups and roles? Verify its full key first.\n\n' + key)) {
+                      client.send({ type: 'linkDevice', publicKey: key });
+                    }
+                  }} />
+                  <button className={ghost} onClick={() => client.send({ type: 'listDevices' })}>Review devices</button>
+                  {state.notice.kind === 'devices' && (
+                    <>
+                      <p role="status">Authorized devices ({state.notice.publicKeys.length})</p>
+                      {state.notice.publicKeys.map(key => (
+                        <div key={key} className="groups-row">
+                          <code style={{ overflowWrap: 'anywhere' }}>{key}</code>
+                          <button className={danger} onClick={() => {
+                            if (window.confirm('Revoke this device’s access to your groups?\n\n' + key)) {
+                              client.send({ type: 'revokeDevice', publicKey: key });
+                            }
+                          }}>Revoke device</button>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </>
+              ) : <p>Join or create a group before authorizing other devices.</p>}
+              <h3>On your second device</h3>
+              <p>After authorization, paste the primary device’s public key to use its groups in this browser.</p>
+              <Entry label="Primary public key" action="Use linked identity" onSubmit={account.select} />
+            </details>
+          )}
           <div className="friends-grid">
             <section className="shell-panel">
               <Entry label="Invitation code" action="Join group" onSubmit={token => client.send({ type: 'redeem', token })} secret />
             </section>
-            <section className="shell-panel">
+            {account.kind === 'local' && <section className="shell-panel">
               <Entry label="Group name" action="Create group" onSubmit={name => client.send({ type: 'create', name })} />
               <p className="shell-panel__note">Requires the server’s creator key.</p>
-            </section>
+            </section>}
           </div>
           <div className="groups-row">
             <h2>Your groups ({state.groups.length})</h2>
@@ -95,7 +179,7 @@ function Groups({ publicKey, code }: { publicKey: string; code: string }) {
             </div>
           )}
           {state.groups.map(group => (
-            <Group key={group.id} group={group} code={code} send={client.send}>
+            <Group key={group.id} group={group} code={account.kind === 'linked' ? account.resolved : code} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
                   <CopyValue label={'Invitation ' + state.notice.inviteId.slice(0, 8) + ' · share this code privately'} value={state.notice.token} />

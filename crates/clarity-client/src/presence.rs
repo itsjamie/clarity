@@ -37,15 +37,29 @@ pub fn group_creator_key(public_key: [u8; 32]) -> String {
     BASE64.encode(public_key)
 }
 
+/// Decode a copied group public key, rejecting a truncated friend code.
+pub fn group_public_key(value: &str) -> Option<[u8; 32]> {
+    BASE64.decode(value.trim()).ok()?.try_into().ok()
+}
+
 /// Issue exactly one private-group command on a fresh, dedicated socket.
 /// Never replay after timeout. The server may already have committed it.
 pub async fn group_command(
     config: PresenceConfig,
     command: GroupCommand,
 ) -> Result<GroupReply, GroupError> {
+    group_command_as(config, None, command).await
+}
+
+/// Select a primary membership without changing the key that signs the handshake.
+pub async fn group_command_as(
+    config: PresenceConfig,
+    primary: Option<[u8; 32]>,
+    command: GroupCommand,
+) -> Result<GroupReply, GroupError> {
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        group_exchange(config, command),
+        group_exchange(config, primary, command),
     )
     .await
     .ok()
@@ -55,6 +69,7 @@ pub async fn group_command(
 
 async fn group_exchange(
     config: PresenceConfig,
+    primary: Option<[u8; 32]>,
     command: GroupCommand,
 ) -> Option<Result<GroupReply, GroupError>> {
     let request = build_request(&config).ok()?;
@@ -95,6 +110,7 @@ async fn group_exchange(
     }
     let request = GroupRequest {
         request_id: 1,
+        acting_for: primary.map(group_creator_key),
         command,
     };
     socket

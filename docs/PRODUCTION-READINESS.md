@@ -14,10 +14,12 @@ do not establish a public concurrency or bandwidth guarantee.
   expiry, revocation, ownership changes, bans and guest compatibility.
   Two Chromium profiles exercised create, invite, join, reload and ban.
   The native client redeemed an invitation against a real local server.
-- [ ] Next acceptance check. Link a second device, verify synchronized
-  membership after restart, revoke the device and test live access and
-  reconnect. Complete recovery, personal blocks, desktop management and
-  live rosters. Validate the production volume and perform a restore drill.
+- [x] Phase 1 linked group identities and desktop management. Tested
+  migration from schema 1, persistence and revocation across restart,
+  two Chromium profiles and a native client. A revoked key loses access
+  on its next request. Presence and contacts still use local identities.
+- [ ] Next acceptance checks. Recovery, personal blocks, cross-device
+  presence and live rosters. Validate the production volume and restore.
 - [ ] Phase 2. Compare SFU and direct voice, then validate ten participants,
   controls, reconnect and audio isolation across web and desktop.
 - [ ] Phase 3. Durable channels and DMs, offline delivery and read state.

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { webcrypto } from 'node:crypto';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import { identityStore } from '@/lib/presence/presence-service';
 import { GroupsRoute } from './groups-route';
@@ -36,8 +37,55 @@ describe('Groups route', () => {
     vi.spyOn(identityStore, 'sign').mockResolvedValue(new Uint8Array([1]));
   });
   afterEach(() => {
+    localStorage.removeItem('clarity:groups:primary:' + identity.publicKeyBase64);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('requires confirmation to grant and revoke another device', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [group] } } });
+    fireEvent.click(screen.getByText('Linked devices'));
+    const publicKey = btoa('a'.repeat(32));
+    for (const authorized of [false, true]) {
+      confirm.mockReturnValue(authorized);
+      fireEvent.change(screen.getByLabelText('New device public key'), { target: { value: publicKey } });
+      fireEvent.click(screen.getByText('Authorize device'));
+      expect(socket.sent).toHaveLength(authorized ? 3 : 2);
+    }
+    expect(socket.sent[2]).toEqual({ requestId: 2, command: { type: 'linkDevice', publicKey } });
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: { type: 'devices', publicKeys: [publicKey] } } });
+    fireEvent.click(screen.getByText('Revoke device'));
+    expect(socket.sent[3]).toEqual({ requestId: 3, command: { type: 'revokeDevice', publicKey } });
+  });
+
+  it('keeps the local signer when acting for another key, then recovers from revocation', async () => {
+    vi.stubGlobal('crypto', webcrypto);
+    const primary = btoa('a'.repeat(32));
+    localStorage.setItem('clarity:groups:primary:' + identity.publicKeyBase64, primary);
+    render(<GroupsRoute />);
+    await screen.findByText(/Primary identity/);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    expect(socket.sent[0]).toMatchObject({ publicKey: identity.publicKeyBase64 });
+    socket.receive(ready);
+    expect(socket.sent[1]).toEqual({ requestId: 1, command: { type: 'list' }, actingFor: primary });
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [group] } } });
+    expect(screen.queryByText('Authorize device')).toBeNull();
+    expect(screen.queryByText('Create group')).toBeNull();
+    fireEvent.click(screen.getByText('Refresh'));
+    expect(socket.sent[2]).toMatchObject({ actingFor: primary });
+    socket.receive({ requestId: 2, result: { type: 'error', error: 'forbidden' } });
+    expect(screen.queryByText('Friends')).toBeNull();
+    fireEvent.click(screen.getByText('Use this device instead'));
+    expect(Socket.current).not.toBe(socket);
+    expect(localStorage.getItem('clarity:groups:primary:' + identity.publicKeyBase64)).toBeNull();
   });
 
   it('authenticates the device, creates a group, and hides controls after losing membership', async () => {

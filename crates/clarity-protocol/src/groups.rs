@@ -63,6 +63,11 @@ pub struct GroupSnapshot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GroupRequest {
     pub request_id: u32,
+    // Full public key of the account whose device grant must be checked.
+    // Omission always addresses the socket's own identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acting_for: Option<String>,
     pub command: GroupCommand,
 }
 
@@ -76,6 +81,13 @@ pub struct GroupRequest {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    ListDevices,
+    LinkDevice {
+        public_key: String,
+    },
+    RevokeDevice {
+        public_key: String,
+    },
     List,
     Create {
         name: String,
@@ -154,6 +166,10 @@ pub enum GroupError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum GroupReply {
+    Devices {
+        #[serde(rename = "publicKeys")]
+        public_keys: Vec<String>,
+    },
     Snapshot {
         groups: Vec<GroupSnapshot>,
     },

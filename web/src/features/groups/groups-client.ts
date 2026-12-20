@@ -12,6 +12,8 @@ interface Identity {
 }
 
 export class GroupsClient {
+  constructor(private readonly actingFor?: string) {}
+
   #state: GroupsState = { kind: 'connecting' };
   #socket?: WebSocket;
   #requestId = 0;
@@ -77,7 +79,7 @@ export class GroupsClient {
       return this.#fail();
     }
     if (!validate(message)) return this.#fail();
-    const next = transition(this.#state, { kind: 'response', response: message as GroupResponse });
+    const next = transition(this.#state, { kind: 'response', response: message as GroupResponse, linked: !!this.actingFor });
     if (next === this.#state) return;
     window.clearTimeout(this.#timeout);
     if (next.kind === 'failed') this.close();
@@ -93,7 +95,7 @@ export class GroupsClient {
     this.#update(next);
     this.#deadline(socket);
     try {
-      socket.send(JSON.stringify({ requestId, command } satisfies GroupRequest));
+      socket.send(JSON.stringify({ requestId, command, ...(this.actingFor && { actingFor: this.actingFor }) } satisfies GroupRequest));
     } catch {
       this.#fail();
     }

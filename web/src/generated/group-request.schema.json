@@ -3,6 +3,12 @@
   "title": "GroupRequest",
   "type": "object",
   "properties": {
+    "actingFor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "command": {
       "$ref": "#/$defs/GroupCommand"
     },
@@ -28,6 +34,53 @@
     "GroupCommand": {
       "description": "The acting identity is always taken from the socket. A command's code\nidentifies only the target of a membership operation.",
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "listDevices"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "publicKey": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "linkDevice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "publicKey"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "publicKey": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "revokeDevice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "publicKey"
+          ]
+        },
         {
           "type": "object",
           "properties": {

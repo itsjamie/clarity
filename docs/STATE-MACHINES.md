@@ -298,7 +298,9 @@ These were found and deliberately left alone, because changing them needs a prot
 
 Opening sends List. Initial, Loaded and Failed accept a single request and
 move to Waiting. Only the matching reply channel can return the view to
-Loaded or Failed. A new identity or server drops the view. A timeout never
+Loaded or Failed. Switching group accounts drops outstanding replies and
+forms. Hiding the screen keeps only the selected account until restart or
+a change of server or signer. A timeout never
 replays a write. Unit tests cover concurrent starts, retirement and retry.
 
 ## Browser groups
@@ -306,5 +308,6 @@ replays a write. Unit tests cover concurrent starts, retirement and retry.
 **Private group session, `GroupsState`** (`web/src/features/groups/groups-machine.ts`)
 
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data.
+- Choosing a primary key remounts the client for that account and site. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.

@@ -462,7 +462,7 @@ impl eframe::App for ClarityApp {
                 screen: Screen::Groups
             }
         ) {
-            self.groups = groups::Groups::default();
+            self.groups.hide();
         }
         self.drive_session(ctx, frame);
         #[cfg(windows)]

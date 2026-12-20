@@ -27,6 +27,29 @@ chat, use the existing guest room flow. A guest link grants no group access.
    seconds. Desktop refresh is manual. After a timeout refresh before retrying
    a change. A lost response can follow a committed write.
 
+## Link or revoke a device
+
+Use **Groups → Linked devices** on each device. First verify the entire
+second device public key on the device itself, then authorize that key
+from the primary account. On the second device, enter the primary public
+key and select **Use linked identity**. The browser remembers this choice
+for this local signer and site. [Desktop instructions](NATIVE-GROUPS.md)
+cover desktop selection and review.
+
+Each account with a membership may authorize up to eight keys. They can
+exercise **all group roles**, including deleting a group and transferring
+ownership. Only the primary can administer devices. Group creation requires
+the configured creator acting directly. Signing keys stay local. Contacts,
+presence and guest room identity remain separate.
+
+Review devices on the primary and revoke a lost key. The server checks each
+request, including on an existing connection. Revocation cancels unclaimed
+invitations issued through that grant. It cannot undo previous role changes,
+ownership transfers or independent memberships. Audit those separately.
+A group ban covers both the acting account and the signing key in that
+group. Losing the final membership clears all device grants. Keep the
+primary secure. A linked device cannot recover its signing key.
+
 ## Permissions
 
 | Action | Member | Moderator | Owner |
@@ -55,8 +78,8 @@ with presence, so a browser on Groups can occupy two presence slots.
 The operator can read names, membership, public keys, roles, channels,
 invitation IDs, expiry times, invitation digests and bans. SQLite is not
 encrypted by the app. Protect the disk and backups. The service does not
-store signing keys or raw invitation codes. Browser and desktop identities
-are independent until device linking is available.
+store signing keys or raw invitation codes. It stores linked public keys
+and associates invitations with the issuing device until removed.
 
 ## Limits and recovery
 

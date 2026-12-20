@@ -24,6 +24,23 @@ const invited = reply(pending, {
 });
 
 describe('private group state', () => {
+  it('accepts device lists only after device requests and clears them on membership loss', () => {
+    const devices: GroupResult = { type: 'ok', reply: { type: 'devices', publicKeys: ['key'] } };
+    const querying = request(ready, { type: 'listDevices' });
+    const listed = reply(querying, devices);
+    expect(listed).toMatchObject({ groups: [group], notice: { kind: 'devices', publicKeys: ['key'] } });
+    expect(reply(request(listed, list), snapshot)).toEqual(listed);
+    expect(reply(request(listed, list), { type: 'ok', reply: { type: 'snapshot', groups: [] } }))
+      .toMatchObject({ notice: { kind: 'none' } });
+    expect(reply(loading, devices).kind).toBe('failed');
+    expect(reply(querying, snapshot).kind).toBe('failed');
+  });
+
+  it('immediately discards linked membership on authorization failure during a mutation', () => {
+    expect(transition(pending, { kind: 'response', linked: true, response: { requestId: 1, result: error } }))
+      .toEqual({ kind: 'failed', error: 'forbidden' });
+  });
+
   it('allows only list after authentication and only one request at a time', () => {
     expect(request(connecting, list)).toBe(connecting);
     expect(auth.kind).toBe('authenticating');

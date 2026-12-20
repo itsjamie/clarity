@@ -94,6 +94,25 @@
         {
           "type": "object",
           "properties": {
+            "publicKeys": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "devices"
+            }
+          },
+          "required": [
+            "type",
+            "publicKeys"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "groups": {
               "type": "array",
               "items": {

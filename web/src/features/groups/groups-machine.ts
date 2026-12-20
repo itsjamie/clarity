@@ -2,6 +2,7 @@ import type { GroupCommand, GroupError, GroupResponse, GroupSnapshot } from '@/g
 
 type Notice =
   | { kind: 'none' }
+  | { kind: 'devices'; publicKeys: string[] }
   | { kind: 'error'; error: GroupError }
   | { kind: 'invite'; token: string; groupId: string; inviteId: string };
 
@@ -14,7 +15,8 @@ interface View {
  * Each socket starts connecting. Challenge -> authenticating, ready -> loading.
  * Only the matching initial response reveals the view. Ready allows one request
  * at a time. Refresh keeps the previous view and never replays a mutation.
- * Dismiss clears a notice. Disconnect, invalid data or initial failure discard
+ * Only a device command can show device keys. Dismiss clears a notice.
+ * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. Failed is terminal for this socket. Retry starts a new one.
  */
 export type GroupsState =
@@ -28,7 +30,7 @@ export type GroupsState =
 export type GroupsEvent =
   | { kind: 'challenge' }
   | { kind: 'request'; requestId: number; command: GroupCommand }
-  | { kind: 'response'; response: GroupResponse }
+  | { kind: 'response'; response: GroupResponse; linked?: boolean }
   | { kind: 'dismiss' }
   | { kind: 'disconnect' };
 
@@ -54,11 +56,17 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return state;
       }
       if (result.type === 'error') {
-        if (state.kind === 'loading' || state.command.type === 'list') {
+        if (state.kind === 'loading' || state.command.type === 'list' || (event.linked && result.error === 'forbidden')) {
           return { kind: 'failed', error: result.error };
         }
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
+      const deviceCommand = state.kind === 'pending' && ['linkDevice', 'revokeDevice', 'listDevices'].includes(state.command.type);
+      if (result.reply.type === 'devices') {
+        if (!deviceCommand) return { kind: 'failed', error: 'connection' };
+        return { kind: 'ready', groups: state.groups, notice: { kind: 'devices', publicKeys: result.reply.publicKeys } };
+      }
+      if (deviceCommand) return { kind: 'failed', error: 'connection' };
       const { groups } = result.reply;
       let notice: Notice = { kind: 'none' };
       if (state.kind === 'pending') {
@@ -68,7 +76,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
             kind: 'invite', token: result.reply.token,
             groupId: state.command.groupId, inviteId: result.reply.inviteId,
           };
-        } else if (prior.kind === 'error' || (prior.kind === 'invite' &&
+        } else if (prior.kind === 'error' || (prior.kind === 'devices' && groups.length > 0) || (prior.kind === 'invite' &&
           groups.some(group => group.id === prior.groupId &&
             group.invites.some(invite => invite.id === prior.inviteId)))) {
           notice = prior;

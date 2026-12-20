@@ -100,6 +100,42 @@ async fn native_groups_prove_identity_and_redeem_a_single_use_invitation() {
         group_command(config(&guest), join).await,
         Err(GroupError::InvalidInvite)
     );
+
+    use clarity_client::presence::{group_command_as, group_creator_key, group_public_key};
+    let device = Identity::create("Owner", "second device").unwrap();
+    let primary = Some(owner.public_key());
+    let public_key = group_creator_key(device.public_key());
+    assert_eq!(group_public_key(&public_key), Some(device.public_key()));
+    assert_eq!(group_public_key(&owner.friend_code()), None);
+    let list = || group_command_as(config(&device), primary, GroupCommand::List);
+    assert_eq!(list().await, Err(GroupError::Forbidden));
+    let devices = group_command(
+        config(&owner),
+        GroupCommand::LinkDevice {
+            public_key: public_key.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        devices,
+        GroupReply::Devices {
+            public_keys: vec![public_key.clone()]
+        }
+    );
+    assert_eq!(list().await, Ok(GroupReply::Snapshot { groups }));
+    assert_eq!(
+        group_command_as(config(&device), primary, GroupCommand::ListDevices).await,
+        Err(GroupError::Forbidden)
+    );
+    assert_eq!(
+        group_command(config(&device), GroupCommand::List).await,
+        Ok(GroupReply::Snapshot { groups: vec![] })
+    );
+    group_command(config(&owner), GroupCommand::RevokeDevice { public_key })
+        .await
+        .unwrap();
+    assert_eq!(list().await, Err(GroupError::Forbidden));
 }
 
 fn test_config(address: SocketAddr) -> AppConfig {

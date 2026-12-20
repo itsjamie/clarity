@@ -56,9 +56,18 @@ async fn login(server: &TestServer, identity: &Identity) -> ClientWebSocket {
 }
 
 async fn run(socket: &mut ClientWebSocket, command: Cmd) -> Result<GroupReply, GroupError> {
+    run_as(socket, command, None).await
+}
+
+async fn run_as(
+    socket: &mut ClientWebSocket,
+    command: Cmd,
+    acting_for: Option<String>,
+) -> Result<GroupReply, GroupError> {
     send(
         socket,
         serde_json::to_value(GroupRequest {
+            acting_for,
             request_id: 42,
             command,
         })
@@ -95,6 +104,83 @@ async fn presence_proof_cannot_open_groups() {
         .unwrap();
     assert!(matches!(next, None | Some(Err(_) | Ok(Message::Close(_)))));
     state.shutdown_presence().await;
+}
+
+#[tokio::test]
+async fn device_grants_survive_restart_but_revocation_stops_open_and_new_connections() {
+    let db = std::env::temp_dir().join(format!("clarity-{}.sqlite3", uuid::Uuid::new_v4()));
+    let owner = Identity::new();
+    let laptop = Identity::new();
+    let acting_for = Some(owner.public_key_b64());
+    let (server, state) = start(&db, &owner).await;
+    let mut primary = login(&server, &owner).await;
+    let mut secondary = login(&server, &laptop).await;
+    run(
+        &mut primary,
+        Cmd::Create {
+            name: "Team".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let before = run(&mut primary, Cmd::List).await.unwrap();
+    assert_eq!(
+        run_as(&mut secondary, Cmd::List, acting_for.clone()).await,
+        Err(GroupError::Forbidden)
+    );
+    run(
+        &mut primary,
+        Cmd::LinkDevice {
+            public_key: laptop.public_key_b64(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        run_as(&mut secondary, Cmd::List, acting_for.clone())
+            .await
+            .unwrap(),
+        before
+    );
+    assert!(list(&mut secondary).await.is_empty());
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
+    drop((server, state, primary, secondary));
+
+    let (server, state) = start(&db, &owner).await;
+    let mut primary = login(&server, &owner).await;
+    let mut secondary = login(&server, &laptop).await;
+    assert_eq!(
+        run_as(&mut secondary, Cmd::List, acting_for.clone())
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        run_as(&mut secondary, Cmd::ListDevices, acting_for.clone()).await,
+        Err(GroupError::Forbidden)
+    );
+    let group_id = list(&mut primary).await.remove(0).id;
+    run(
+        &mut primary,
+        Cmd::RevokeDevice {
+            public_key: laptop.public_key_b64(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        run_as(&mut secondary, Cmd::Delete { group_id }, acting_for.clone()).await,
+        Err(GroupError::Forbidden)
+    );
+    assert_eq!(
+        run_as(&mut login(&server, &laptop).await, Cmd::List, acting_for).await,
+        Err(GroupError::Forbidden)
+    );
+    assert_eq!(run(&mut primary, Cmd::List).await.unwrap(), before);
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
+    std::fs::remove_file(db).unwrap();
 }
 
 #[tokio::test]

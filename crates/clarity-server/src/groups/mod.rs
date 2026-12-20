@@ -34,6 +34,7 @@ pub(crate) struct Groups {
 enum Job {
     Execute {
         code: String,
+        acting_for: Option<String>,
         key: [u8; 32],
         command: GroupCommand,
         response: oneshot::Sender<Result<GroupReply, GroupError>>,
@@ -69,6 +70,7 @@ impl Groups {
             .spawn(move || {
                 while let Some(Job::Execute {
                     code,
+                    acting_for,
                     key,
                     command,
                     response,
@@ -76,7 +78,13 @@ impl Groups {
                 {
                     if !response.is_closed() {
                         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                        let _ = response.send(store.execute(&code, &key, command, now));
+                        let _ = response.send(store.execute_as(
+                            &code,
+                            &key,
+                            acting_for.as_deref(),
+                            command,
+                            now,
+                        ));
                     }
                 }
                 drop(store);
@@ -93,6 +101,7 @@ impl Groups {
         &self,
         code: &str,
         key: [u8; 32],
+        acting_for: Option<String>,
         command: GroupCommand,
     ) -> Result<GroupReply, GroupError> {
         if matches!(command, GroupCommand::Create { .. }) && key != self.creator {
@@ -102,6 +111,7 @@ impl Groups {
         self.queue
             .try_send(Job::Execute {
                 code: code.to_owned(),
+                acting_for,
                 key,
                 command,
                 response,
@@ -241,7 +251,9 @@ async fn serve(
             .rate_limits
             .check("group-commands", &ip, config.signal_rate_limit)
         {
-            groups.execute(&code, key, request.command).await
+            groups
+                .execute(&code, key, request.acting_for, request.command)
+                .await
         } else {
             Err(GroupError::RateLimited)
         };

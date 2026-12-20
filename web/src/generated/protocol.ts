@@ -150,13 +150,13 @@ export type GroupInvite = { id: string, expiresAt: number, };
 
 export type GroupSnapshot = { id: string, name: string, channels: Array<GroupChannel>, members: Array<GroupMember>, bans: Array<string>, invites: Array<GroupInvite>, };
 
-export type GroupCommand = { "type": "list" } | { "type": "create", name: string, } | { "type": "rename", groupId: string, name: string, } | { "type": "delete", groupId: string, } | { "type": "createChannel", groupId: string, name: string, kind: ChannelKind, } | { "type": "renameChannel", groupId: string, channelId: string, name: string, } | { "type": "deleteChannel", groupId: string, channelId: string, } | { "type": "setRole", groupId: string, code: string, role: GroupRole, } | { "type": "transfer", groupId: string, code: string, } | { "type": "kick", groupId: string, code: string, } | { "type": "ban", groupId: string, code: string, } | { "type": "unban", groupId: string, code: string, } | { "type": "leave", groupId: string, } | { "type": "createInvite", groupId: string, ttlSeconds: number, } | { "type": "revokeInvite", groupId: string, inviteId: string, } | { "type": "redeem", token: string, };
+export type GroupCommand = { "type": "listDevices" } | { "type": "linkDevice", publicKey: string, } | { "type": "revokeDevice", publicKey: string, } | { "type": "list" } | { "type": "create", name: string, } | { "type": "rename", groupId: string, name: string, } | { "type": "delete", groupId: string, } | { "type": "createChannel", groupId: string, name: string, kind: ChannelKind, } | { "type": "renameChannel", groupId: string, channelId: string, name: string, } | { "type": "deleteChannel", groupId: string, channelId: string, } | { "type": "setRole", groupId: string, code: string, role: GroupRole, } | { "type": "transfer", groupId: string, code: string, } | { "type": "kick", groupId: string, code: string, } | { "type": "ban", groupId: string, code: string, } | { "type": "unban", groupId: string, code: string, } | { "type": "leave", groupId: string, } | { "type": "createInvite", groupId: string, ttlSeconds: number, } | { "type": "revokeInvite", groupId: string, inviteId: string, } | { "type": "redeem", token: string, };
 
-export type GroupRequest = { requestId: number, command: GroupCommand, };
+export type GroupRequest = { requestId: number, actingFor?: string, command: GroupCommand, };
 
 export type GroupError = "invalid" | "forbidden" | "notFound" | "conflict" | "limitReached" | "invalidInvite" | "unavailable" | "rateLimited";
 
-export type GroupReply = { "type": "snapshot", groups: Array<GroupSnapshot>, } | { "type": "inviteCreated", groups: Array<GroupSnapshot>, inviteId: string, token: string, };
+export type GroupReply = { "type": "devices", publicKeys: Array<string>, } | { "type": "snapshot", groups: Array<GroupSnapshot>, } | { "type": "inviteCreated", groups: Array<GroupSnapshot>, inviteId: string, token: string, };
 
 export type GroupResult = { "type": "ok", reply: GroupReply, } | { "type": "error", error: GroupError, };
 
