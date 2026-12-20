@@ -418,14 +418,18 @@ impl PeerSession {
     fn detach(&mut self, now: OffsetDateTime) -> bool {
         let detached = self.link.detach(now, self.resume_grace);
         if detached {
-            debug!(peer_id = %self.peer_id, from = "attached", to = "detached", "peer link changed");
+            debug!(from = "attached", to = "detached", "peer link changed");
         }
         detached
     }
 
     fn attach(&mut self, session: SessionHandle) -> Link {
         let superseded = self.link.attach(session);
-        debug!(peer_id = %self.peer_id, from = superseded.name(), to = "attached", "peer link changed");
+        debug!(
+            from = superseded.name(),
+            to = "attached",
+            "peer link changed"
+        );
         superseded
     }
 }
@@ -751,7 +755,7 @@ impl RoomState {
         if self.sharing_state == SharingState::Idle {
             return;
         }
-        debug!(room_id = %self.room_id, from = ?self.sharing_state, to = ?SharingState::Idle, "sharing state reset by a fresh presenter authentication");
+        debug!(from = ?self.sharing_state, to = ?SharingState::Idle, "sharing state reset by a fresh presenter authentication");
         self.sharing_state = SharingState::Idle;
         self.broadcast_all_viewers(
             ServerMessage::RoomSharingStateUpdated {
@@ -989,7 +993,11 @@ impl RoomState {
         // A detached request may be approved too: the record then reads
         // `Disconnected`, and the viewer learns its admission when it resumes.
         viewer.admission = Admission::Approved;
-        debug!(peer_id = %target, from = "pending", to = "approved", "viewer admission changed");
+        debug!(
+            from = "pending",
+            to = "approved",
+            "viewer admission changed"
+        );
         try_send(
             &mut viewer.peer,
             ServerMessage::ViewerApproved {
@@ -1021,7 +1029,7 @@ impl RoomState {
             self.viewers.insert(target.to_owned(), viewer);
             return Err(DomainError::AuthorizationDenied);
         }
-        debug!(peer_id = %target, from = "pending", to = "removed", "viewer admission changed");
+        debug!(from = "pending", to = "removed", "viewer admission changed");
         try_send(
             &mut viewer.peer,
             ServerMessage::ViewerRejected {
@@ -1053,7 +1061,11 @@ impl RoomState {
             self.viewers.insert(target.to_owned(), viewer);
             return Err(DomainError::ViewerNotApproved);
         }
-        debug!(peer_id = %target, from = "approved", to = "removed", "viewer admission changed");
+        debug!(
+            from = "approved",
+            to = "removed",
+            "viewer admission changed"
+        );
         try_send(
             &mut viewer.peer,
             ServerMessage::ViewerKicked {
@@ -1124,7 +1136,7 @@ impl RoomState {
     ) -> CommandResult {
         self.ensure_open(now)?;
         let display_name = display_name.and_then(|name| sanitize_display_name(&name));
-        let peer_id = {
+        {
             let viewer = self
                 .viewers
                 .get_mut(source)
@@ -1137,15 +1149,14 @@ impl RoomState {
                     protocol_version: PROTOCOL_VERSION,
                     request_id,
                     server_timestamp: format_time(now),
-                    peer_id: peer_id.clone(),
+                    peer_id,
                     display_name,
                 },
                 now,
                 &mut self.lost_links,
             );
-            peer_id
-        };
-        debug!(peer_id = %peer_id, "viewer display name updated");
+        }
+        debug!("viewer display name updated");
         self.send_snapshot_to_presenter(now);
         Ok(())
     }
@@ -1426,7 +1437,7 @@ impl RoomState {
             let Some(mut viewer) = self.viewers.remove(&peer_id) else {
                 continue;
             };
-            debug!(peer_id = %peer_id, ?reason, "viewer removed by the sweep");
+            debug!(?reason, "viewer removed by the sweep");
             if reason == Removal::RequestExpired {
                 // The request ended without a decision. Say so the way a
                 // rejection does (with no request id, since nobody asked),
@@ -1495,7 +1506,7 @@ fn try_send(
     match outbound.try_send(message) {
         Ok(()) => true,
         Err(error) => {
-            warn!(peer_id = %peer.peer_id, error = %error, "peer outbound queue unavailable");
+            warn!(error = %error, "peer outbound queue unavailable");
             let _ = close.send(());
             if peer.detach(now) {
                 lost.push(peer.peer_id.clone());
@@ -1546,7 +1557,7 @@ pub enum RoomEvent {
         sharing_state: SharingState,
     },
     /// The room closed or expired.
-    Closed { room_id: String },
+    Closed { room_id: String, expired: bool },
 }
 
 type RegistryMap = Arc<RwLock<HashMap<String, mpsc::Sender<RoomCommand>>>>;
@@ -1644,7 +1655,7 @@ impl RoomRegistry {
         tokio::spawn(async move {
             run_room_actor(state, receiver, clock, events).await;
             rooms.write().await.remove(&room_id);
-            debug!(room_id = %room_id, "room actor removed from registry");
+            debug!("room actor removed from registry");
         });
         Ok(CreateRoomOutcome {
             room_id: generated.room_id,
@@ -1679,6 +1690,21 @@ impl RoomRegistry {
 
     pub async fn is_empty(&self) -> bool {
         self.rooms.read().await.is_empty()
+    }
+
+    /// Point-in-time backlog across live actors, without exposing room ids.
+    pub async fn queue_depth(&self) -> (usize, usize) {
+        self.rooms
+            .read()
+            .await
+            .values()
+            .fold((0, 0), |(depth, full), sender| {
+                let available = sender.capacity();
+                (
+                    depth + sender.max_capacity() - available,
+                    full + usize::from(available == 0),
+                )
+            })
     }
 
     pub async fn shutdown(&self) {
@@ -1780,6 +1806,7 @@ async fn run_room_actor(
         let _ = events
             .send(RoomEvent::Closed {
                 room_id: room.room_id.clone(),
+                expired: room.lifecycle == RoomLifecycle::Expired,
             })
             .await;
     }

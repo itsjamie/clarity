@@ -1,0 +1,74 @@
+# Capacity and load tests
+
+## Admission limits
+
+All budgets are per server process. The default of 500 rooms includes rooms
+waiting for a presenter. A viewer cannot claim a room. The server checks the
+120-second unclaimed deadline on authentication and sweeps once a second.
+The first limit reached wins, including the room's own expiry.
+
+| Variable | Default | Scope |
+| --- | ---: | --- |
+| MAX_ROOMS | 500 | Registry entries, including unclaimed rooms |
+| MAX_WEBSOCKETS | 2000 | Both WebSocket routes, including upgrades and pending authentication |
+| MAX_UNAUTHENTICATED_WEBSOCKETS | 128 | Until successful authentication |
+| MAX_PRESENCE_WEBSOCKETS | 1000 | Subset of the global WebSocket limit |
+| MAX_PRESENCE_HISTORY | 4096 | Offline identities and closed room tombstones, each independently |
+| MAX_RATE_LIMIT_KEYS | 65536 | Distinct scope and source buckets across shards |
+| MAX_PENDING_VIEWERS | 16 | Per room, separate from admitted viewers |
+| WS_OUTBOUND_QUEUE_CAPACITY | 128 | Per signaling writer |
+| WS_MAX_MESSAGE_BYTES | 262144 | Individual signaling frame/message limit |
+
+Room and socket exhaustion return HTTP 503. Rate limits return 429. The
+minute sweep recovers idle rate-limit keys. While full, new keys are denied
+without evicting active limits. Presence evicts the oldest offline identities
+and closed rooms first. Offline requests may disappear on eviction. Closure
+tombstones last at most five minutes. Reconnect with a fresh presence snapshot.
+
+These defaults leave space for short join bursts while bounding retained state.
+The server cannot host 500 full rooms under the default socket budget.
+Ten viewers plus one presenter require eleven signaling sockets per full room.
+Allow additional capacity for presence, pending joins and reconnect overlap.
+A cap on socket count alone does not guarantee a memory ceiling. Measure peak
+RSS with your actual message sizes, queue depths and slow consumers.
+
+## Reproduce the signaling test
+
+From the repository root with a built web dist, set CLARITY_LOAD_ROOMS to
+an integer from 1 through 100. The default is 20.
+
+```powershell
+$env:CLARITY_LOAD_ROOMS = '100'
+cargo test --locked -p clarity-server --test application signaling_load -- --ignored --exact --nocapture
+```
+
+The harness binds only to localhost and starts a disposable server. It raises
+per-source test budgets for the shared loopback IP, admits ten viewers per
+room, leaves their sockets unread after admission, then closes each room and
+checks that all actors and permits are released. Three waves are followed by
+500 abandoned rooms with an accelerated unclaimed lifetime. Run the
+[media soak](NATIVE.md) separately.
+
+On Windows on 2026-12-20, a debug build with 100 rooms (1,100 sockets) per
+wave took 861, 854 and 860 ms to admit the complete wave. All three returned
+to zero, and the 500 unclaimed rooms were reclaimed. At 20 rooms the observed
+times were 222, 176 and 177 ms. These measurements include local HTTP and
+WebSocket setup and exclude encoding, TURN and external network latency.
+Do not use them as an internet throughput or production VPS guarantee.
+
+## Relay sizing
+
+For N viewers at a measured average of B megabits/s per viewer, allow N × B
+presenter upload. If every path is relayed, provision approximately N × B in
+each direction at the relay plus transport overhead. At 10 viewers and
+8 Mb/s each, one hour sends roughly 36 GB out of the relay before overhead.
+Multiply egress GB by your host's incremental price and account for any
+ingress charges. Set bandwidth and spend alerts with the provider.
+
+Each candidate transport and overlapping ICE generation may allocate
+additional relay ports. The default range has 101 UDP ports. The coturn
+per-user quota is 64, total quota 200 and per-session bandwidth ceiling
+10,000,000 bytes/s. Ports or network bandwidth can run out first. Check
+allocation failures, port utilization, NIC saturation, packet loss and
+provider usage before increasing any limit. Repeat [relay verification](RELAY.md)
+on representative hardware and retain headroom for restarts.

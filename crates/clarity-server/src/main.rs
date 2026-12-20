@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clarity_server::{AppConfig, AppState, build_router};
+use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -11,24 +12,94 @@ async fn main() -> Result<()> {
     let config = AppConfig::from_env().context("invalid Clarity Share configuration")?;
     init_tracing(&config);
     let address = config.bind_address;
-    let state = AppState::new(config);
-    let registry = state.registry.clone();
+    let state = AppState::try_new(config)?;
+    let drain = drain_duration(std::env::var("DRAIN_SECONDS").as_deref().unwrap_or("60"))?;
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("bind clarity-server to {address}"))?;
-    info!(%address, "clarity-server ready");
-    axum::serve(
+    let metrics =
+        if let Some(address) = std::env::var_os("METRICS_BIND_ADDRESS").filter(|v| !v.is_empty()) {
+            let address: SocketAddr = address
+                .to_string_lossy()
+                .parse()
+                .context("invalid METRICS_BIND_ADDRESS")?;
+            ensure!(
+                address.ip().is_loopback(),
+                "metrics must bind to a loopback address"
+            );
+            let listener = TcpListener::bind(address).await.context("bind metrics")?;
+            let router = clarity_server::metrics::router(state.clone());
+            Some(tokio::spawn(
+                async move { axum::serve(listener, router).await },
+            ))
+        } else {
+            None
+        };
+    let lifecycle = state.lifecycle.clone();
+    let server = axum::serve(
         listener,
-        build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        build_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        registry.shutdown().await;
-    })
-    .await
-    .context("serve Clarity Share")?;
+    .with_graceful_shutdown(async move { lifecycle.stopping().await });
+    let mut serving = tokio::spawn(async move { server.await });
+    state.lifecycle.ready();
+    info!(%address, "clarity-server ready");
+    tokio::select! {
+        result = &mut serving => return result?.context("serve Clarity Share"),
+        () = shutdown_signal() => {}
+    }
+    info!(seconds = drain.as_secs(), "draining rooms");
+    let finish = async {
+        state.lifecycle.drain().await;
+        let _ = tokio::time::timeout(drain, async {
+            while !state.registry.is_empty().await {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        state.registry.shutdown().await;
+        while !state.registry.is_empty().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Let socket writers flush room:closed before ending presence and orphaned links.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        state.lifecycle.stop();
+        serving.await?.context("stop HTTP server")?;
+        while state.sockets.active() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    match tokio::time::timeout(drain + Duration::from_secs(5), finish).await {
+        Ok(result) => result?,
+        Err(_) => {
+            state.lifecycle.stop();
+            tracing::warn!("shutdown deadline reached");
+        }
+    }
+    if let Some(task) = metrics {
+        task.abort();
+    }
     info!("clarity-server stopped");
     Ok(())
+}
+
+fn drain_duration(raw: &str) -> Result<Duration> {
+    let seconds = raw.parse::<u64>().context("invalid DRAIN_SECONDS")?;
+    ensure!(
+        seconds <= 28800,
+        "DRAIN_SECONDS must be between 0 and 28800"
+    );
+    Ok(Duration::from_secs(seconds))
+}
+
+#[test]
+fn drain_deadline_allows_immediate_shutdown_and_rejects_invalid_values() {
+    assert_eq!(drain_duration("0").unwrap(), Duration::ZERO);
+    assert_eq!(drain_duration("28800").unwrap(), Duration::from_secs(28800));
+    for raw in ["-1", "28801", "1m"] {
+        assert!(drain_duration(raw).is_err());
+    }
 }
 
 fn init_tracing(config: &AppConfig) {

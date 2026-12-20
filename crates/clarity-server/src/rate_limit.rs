@@ -13,6 +13,7 @@ pub struct RateLimitService {
     entries: Arc<[Mutex<Buckets>; SHARDS]>,
     shard_hash: RandomState,
     window: Duration,
+    available_keys: Arc<tokio::sync::Semaphore>,
     // Dropping the last service closes the channel and wakes the cleanup thread.
     _lifetime: mpsc::Sender<()>,
 }
@@ -20,7 +21,13 @@ pub struct RateLimitService {
 impl RateLimitService {
     #[must_use]
     pub fn per_minute() -> Self {
+        Self::with_key_limit(crate::limits::LimitConfig::default().rate_limit_keys)
+    }
+
+    pub fn with_key_limit(limit: usize) -> Self {
         let window = Duration::from_secs(60);
+        let available_keys = Arc::new(tokio::sync::Semaphore::new(limit));
+        let released = Arc::clone(&available_keys);
         let entries = Arc::new(std::array::from_fn(|_| Mutex::new(HashMap::new())));
         let buckets = Arc::clone(&entries);
         let (lifetime, shutdown) = mpsc::channel();
@@ -28,7 +35,9 @@ impl RateLimitService {
             while let Err(mpsc::RecvTimeoutError::Timeout) = shutdown.recv_timeout(window) {
                 for shard in buckets.iter() {
                     if let Ok(mut entries) = shard.lock() {
+                        let before = entries.len();
                         sweep(&mut entries, Instant::now(), window);
+                        released.add_permits(before - entries.len());
                     }
                 }
             }
@@ -36,6 +45,7 @@ impl RateLimitService {
         Self {
             entries,
             shard_hash: RandomState::new(),
+            available_keys,
             window,
             _lifetime: lifetime,
         }
@@ -47,12 +57,22 @@ impl RateLimitService {
         let Ok(mut entries) = self.entries[shard].lock() else {
             return false;
         };
-        admit(
-            entries.entry(bucket_key).or_default(),
-            limit,
-            Instant::now(),
-            self.window,
-        )
+        if limit == 0 {
+            return false;
+        }
+        let bucket = match entries.entry(bucket_key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                // Only new keys contend across shards. Never evict a live
+                // bucket, which would forgive its rolling-window charges.
+                let Ok(permit) = self.available_keys.try_acquire() else {
+                    return false;
+                };
+                permit.forget(); // The sweep releases one permit per removed key.
+                entry.insert(VecDeque::new())
+            }
+        };
+        admit(bucket, limit, Instant::now(), self.window)
     }
 }
 
@@ -105,6 +125,17 @@ fn admit(events: &mut VecDeque<Instant>, limit: u32, now: Instant, window: Durat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_capacity_is_global_and_preserves_existing_windows() {
+        let limiter = RateLimitService::with_key_limit(1);
+        assert!(!limiter.check("deny", "user", 0));
+        assert!(limiter.check("room", "source", 2));
+        assert!(!limiter.clone().check("room", "other", 2));
+        assert!(!limiter.check("auth", "source", 2));
+        assert!(limiter.check("room", "source", 2));
+        assert!(!limiter.check("room", "source", 2));
+    }
 
     #[test]
     fn rejected_requests_do_not_extend_the_window() {

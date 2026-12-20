@@ -1,10 +1,4 @@
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -45,7 +39,9 @@ pub struct AppState {
     pub presence: PresenceRegistry,
     pub turn: Arc<TurnCredentialService>,
     pub rate_limits: RateLimitService,
-    ready: Arc<AtomicBool>,
+    pub lifecycle: crate::lifecycle::Lifecycle,
+    pub sockets: crate::limits::SocketLimits,
+    pub metrics: crate::metrics::Metrics,
 }
 
 impl std::fmt::Debug for AppState {
@@ -60,6 +56,19 @@ impl std::fmt::Debug for AppState {
 impl AppState {
     #[must_use]
     pub fn new(config: AppConfig) -> Self {
+        let state = Self::starting(config, Default::default());
+        state.lifecycle.ready();
+        state
+    }
+
+    pub fn try_new(config: AppConfig) -> anyhow::Result<Self> {
+        Ok(Self::starting(
+            config,
+            crate::limits::LimitConfig::from_env()?,
+        ))
+    }
+
+    fn starting(config: AppConfig, limits: crate::limits::LimitConfig) -> Self {
         let secrets = Arc::new(SecretDigestService::new(
             config.room_token_hmac_key.clone(),
             config.resume_token_hmac_key.clone(),
@@ -69,8 +78,11 @@ impl AppState {
         let (room_events, mut room_events_rx) = tokio::sync::mpsc::channel::<RoomEvent>(256);
         let registry =
             RoomRegistry::new(secrets, config.room_actor.clone()).with_events(room_events);
-        let presence = PresenceRegistry::new(Arc::new(SystemClock));
+        let presence =
+            PresenceRegistry::with_history_limit(Arc::new(SystemClock), limits.presence_history);
         let presence_sink = presence.clone();
+        let metrics = crate::metrics::Metrics::default();
+        let room_metrics = metrics.clone();
         tokio::spawn(async move {
             while let Some(event) = room_events_rx.recv().await {
                 let result = match event {
@@ -83,7 +95,10 @@ impl AppState {
                             .room_updated(room_id, approved_viewers, sharing_state)
                             .await
                     }
-                    RoomEvent::Closed { room_id } => presence_sink.room_closed(room_id).await,
+                    RoomEvent::Closed { room_id, expired } => {
+                        room_metrics.room_ended(expired);
+                        presence_sink.room_closed(room_id).await
+                    }
                 };
                 if result.is_err() {
                     break;
@@ -96,8 +111,10 @@ impl AppState {
             registry,
             presence,
             turn,
-            rate_limits: RateLimitService::per_minute(),
-            ready: Arc::new(AtomicBool::new(true)),
+            rate_limits: RateLimitService::with_key_limit(limits.rate_limit_keys),
+            lifecycle: crate::lifecycle::Lifecycle::new(),
+            sockets: crate::limits::SocketLimits::new(&limits),
+            metrics,
         }
     }
 }
@@ -109,12 +126,18 @@ struct FrontendAssets;
 pub fn build_router(state: AppState) -> Router {
     let maximum_body = state.config.websocket_max_message_bytes;
     let production = state.config.environment == Environment::Production;
+    let metrics = state.metrics.clone();
     let mut router = Router::new()
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/api/v1/rooms", post(create_room))
         .route("/api/v1/ws", get(ws::upgrade))
         .route("/api/v1/presence", get(crate::presence_ws::upgrade))
+        .route("/api/v1/playback", post(crate::metrics::playback).layer(axum::extract::DefaultBodyLimit::max(32)))
+        .route_layer(axum::middleware::map_response(move |response: Response| {
+            metrics.response(response.status().as_u16());
+            std::future::ready(response)
+        }))
         .fallback(spa_fallback)
         .with_state(state)
         .layer(PropagateRequestIdLayer::x_request_id())
@@ -122,7 +145,9 @@ pub fn build_router(state: AppState) -> Router {
         .layer(RequestBodyLimitLayer::new(maximum_body))
         .layer(CompressionLayer::new())
         .layer(CatchPanicLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
+            tracing::debug_span!("http", method = %request.method())
+        }))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -153,14 +178,13 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn ready(State(state): State<AppState>) -> impl IntoResponse {
-    if state.ready.load(Ordering::Relaxed) {
-        (StatusCode::OK, Json(json!({ "status": "ready" })))
+    let phase = state.lifecycle.phase();
+    let status = if phase == crate::lifecycle::Phase::Ready {
+        StatusCode::OK
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "initializing" })),
-        )
-    }
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(json!({ "status": phase.label() })))
 }
 
 async fn create_room(
@@ -207,6 +231,13 @@ async fn create_room(
             "Room lifetime is outside the permitted range.",
         ));
     }
+    let _admission = state.lifecycle.admit().await.ok_or_else(|| {
+        AppError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RateLimited,
+            "Server maintenance in progress. Try again later.",
+        )
+    })?;
     let created = state
         .registry
         .create_room(maximum_viewers, ttl, access_policy, allowed_friend_codes)

@@ -55,15 +55,16 @@ pub async fn upgrade(
             "Too many presence connection attempts.",
         ));
     }
+    let handshake = state.sockets.reserve(true)?;
     let maximum_size = state.config.websocket_max_message_bytes;
     Ok(websocket
         .max_message_size(maximum_size)
         .max_frame_size(maximum_size)
-        .on_upgrade(move |socket| handle_presence(socket, state))
+        .on_upgrade(move |socket| handle_presence(socket, state, handshake))
         .into_response())
 }
 
-async fn handle_presence(socket: WebSocket, state: AppState) {
+async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::limits::Handshake) {
     let (mut sink, mut stream) = socket.split();
     let (outbound_tx, mut outbound_rx) =
         mpsc::channel::<PresenceServerMessage>(state.config.room_actor.outbound_capacity);
@@ -112,14 +113,14 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
     let read_deadline =
         state.config.websocket_heartbeat_interval + state.config.websocket_heartbeat_timeout;
     let identity_hosts = state.config.identity_hosts();
-    let code = match authenticate(
-        &mut stream,
-        &challenge,
-        &identity_hosts,
-        state.config.websocket_auth_timeout,
-    )
-    .await
-    {
+    let authentication = tokio::select! {
+        _ = state.lifecycle.stopping() => {
+            finish(outbound_tx, writer).await;
+            return;
+        }
+        result = authenticate(&mut stream, &challenge, &identity_hosts, state.config.websocket_auth_timeout) => result,
+    };
+    let code = match authentication {
         Ok(code) => code,
         Err(reason) => {
             let _ = outbound_tx.send(presence_error(reason)).await;
@@ -128,6 +129,7 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
         }
     };
 
+    let _permits = handshake.authenticated();
     let session_id = match state
         .presence
         .connect(code.clone(), outbound_tx.clone())
@@ -152,11 +154,14 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
         finish(outbound_tx, writer).await;
         return;
     }
-    debug!(%code, "presence session authenticated");
+    debug!("presence session authenticated");
 
     let mut limiter = SessionRateLimiter::per_minute(state.config.signal_rate_limit);
     loop {
-        let next = tokio::time::timeout(read_deadline, stream.next()).await;
+        let next = tokio::select! {
+            _ = state.lifecycle.stopping() => break,
+            result = tokio::time::timeout(read_deadline, stream.next()) => result,
+        };
         let frame = match next {
             Err(_) => break, // no frame within the read deadline: the peer is gone
             Ok(frame) => frame,
@@ -171,11 +176,21 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
             break;
         }
         let Ok(parsed) = serde_json::from_str::<PresenceClientMessage>(&text) else {
-            let _ = outbound_tx.send(presence_error(Reject::Malformed)).await;
+            if outbound_tx
+                .try_send(presence_error(Reject::Malformed))
+                .is_err()
+            {
+                break;
+            }
             continue;
         };
         if !limiter.check() {
-            let _ = outbound_tx.send(presence_error(Reject::RateLimited)).await;
+            if outbound_tx
+                .try_send(presence_error(Reject::RateLimited))
+                .is_err()
+            {
+                break;
+            }
             continue;
         }
         match parsed {
@@ -222,7 +237,7 @@ async fn handle_presence(socket: WebSocket, state: AppState) {
     }
 
     let _ = state.presence.disconnect(session_id).await;
-    debug!(%code, "presence session disconnected");
+    debug!("presence session disconnected");
     finish(outbound_tx, writer).await;
 }
 
@@ -237,7 +252,7 @@ async fn authoritative_hosting(
     presenter_secret: Option<String>,
 ) -> Option<HostedRoom> {
     if !viewer_url_is_local(&state.config, &room.viewer_url) {
-        debug!(room_id = %room.room_id, "dropping an announcement with a foreign viewer URL");
+        debug!("dropping an announcement with a foreign viewer URL");
         return None;
     }
     let credential = SecretString::from(presenter_secret?);
@@ -254,7 +269,7 @@ async fn authoritative_hosting(
         .await
         .ok()?;
     if !verify_rx.await.ok()? {
-        debug!(room_id = %room.room_id, "dropping an announcement that failed the presenter proof");
+        debug!("dropping an announcement that failed the presenter proof");
         return None;
     }
     let (reply_tx, reply_rx) = oneshot::channel();

@@ -12,7 +12,7 @@
 //! processes [`PresenceCommand`]s serially, so the visibility bookkeeping needs
 //! no locks. [`PresenceRegistry`] is the cheap, cloneable handle to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -230,15 +230,36 @@ struct Session {
 /// need state the client keeps).
 ///
 /// `closed_rooms` remembers rooms the room actors reported closed, so an
-/// announcement that arrives after its room's close is dropped.
-#[derive(Default)]
+/// announcement that arrives after its room's close is dropped. Offline
+/// history and closed rooms independently evict the oldest entries at
+/// capacity. Forgetting an offline identity also withdraws its requests
+/// and lapses the other side of its friendships. Live sessions are exempt.
 pub struct PresenceState {
+    history_limit: usize,
+    offline_order: BTreeSet<(OffsetDateTime, String)>,
+    closed_order: BTreeSet<(OffsetDateTime, String)>,
     sessions: HashMap<SessionId, Session>,
     by_code: HashMap<String, HashSet<SessionId>>,
     by_room: HashMap<String, HashSet<SessionId>>,
     last_seen: HashMap<String, OffsetDateTime>,
     standing: HashMap<String, HashMap<String, Edge>>,
     closed_rooms: HashMap<String, OffsetDateTime>,
+}
+
+impl Default for PresenceState {
+    fn default() -> Self {
+        Self {
+            history_limit: 4096,
+            offline_order: BTreeSet::new(),
+            closed_order: BTreeSet::new(),
+            sessions: HashMap::new(),
+            by_code: HashMap::new(),
+            by_room: HashMap::new(),
+            last_seen: HashMap::new(),
+            standing: HashMap::new(),
+            closed_rooms: HashMap::new(),
+        }
+    }
 }
 
 fn remove_index_entry(index: &mut HashMap<String, HashSet<SessionId>>, key: &str, id: SessionId) {
@@ -273,7 +294,9 @@ impl PresenceState {
             }
         }
         self.by_code.entry(code.clone()).or_default().insert(id);
-        self.last_seen.remove(&code);
+        if let Some(at) = self.last_seen.remove(&code) {
+            self.offline_order.remove(&(at, code.clone()));
+        }
         self.sessions.insert(
             id,
             Session {
@@ -347,7 +370,11 @@ impl PresenceState {
                 let previous = old_standing.remove(&target);
                 let edge = Edge::listed(previous, reciprocated, now);
                 if previous.map(Edge::name) != Some(edge.name()) {
-                    debug!(requester = %code, %target, from = previous.map_or("none", Edge::name), to = edge.name(), "friend edge changed");
+                    debug!(
+                        from = previous.map_or("none", Edge::name),
+                        to = edge.name(),
+                        "friend edge changed"
+                    );
                 }
                 if reciprocated {
                     self.change_edge(&target, &code, |edge| edge.reciprocated(now));
@@ -395,7 +422,7 @@ impl PresenceState {
         };
         let next = change(*edge);
         if next.name() != edge.name() {
-            debug!(%requester, %target, from = edge.name(), to = next.name(), "friend edge changed");
+            debug!(from = edge.name(), to = next.name(), "friend edge changed");
         }
         *edge = next;
     }
@@ -435,6 +462,18 @@ impl PresenceState {
         }
         if !self.online(&code) {
             self.last_seen.insert(code.clone(), now);
+            self.offline_order.insert((now, code.clone()));
+            if self.offline_order.len() > self.history_limit
+                && let Some((_, oldest)) = self.offline_order.pop_first()
+            {
+                self.last_seen.remove(&oldest);
+                for (target, edge) in self.standing.remove(&oldest).unwrap_or_default() {
+                    self.change_edge(&target, &oldest, |reverse| reverse.unreciprocated(now));
+                    if edge.is_request(now) && self.online(&target) {
+                        self.send_to_code(&target, requests(self.requests_of(&target, now), now));
+                    }
+                }
+            }
         }
         for peer in self.watchers_including(&code, &session.subscriptions) {
             let presence = if self.mutual(&code, &peer) {
@@ -473,7 +512,15 @@ impl PresenceState {
     /// remembered as closed for [`CLOSED_ROOM_RETENTION`], so an announcement
     /// for it that arrives late is dropped.
     pub fn room_closed(&mut self, room_id: &str, now: OffsetDateTime) {
-        self.closed_rooms.insert(room_id.to_owned(), now);
+        if let Some(at) = self.closed_rooms.insert(room_id.to_owned(), now) {
+            self.closed_order.remove(&(at, room_id.to_owned()));
+        }
+        self.closed_order.insert((now, room_id.to_owned()));
+        if self.closed_order.len() > self.history_limit
+            && let Some((_, oldest)) = self.closed_order.pop_first()
+        {
+            self.closed_rooms.remove(&oldest);
+        }
         let mut hosts = HashSet::new();
         for id in self.by_room.remove(room_id).into_iter().flatten() {
             let session = self.sessions.get_mut(&id).expect("indexed host session");
@@ -579,11 +626,11 @@ impl PresenceState {
     /// sweep only affects when the withdrawal becomes visible.
     pub fn expire_requests(&mut self, now: OffsetDateTime) {
         let mut affected: HashSet<String> = HashSet::new();
-        for (requester, targets) in &mut self.standing {
+        for targets in self.standing.values_mut() {
             for (target, edge) in targets.iter_mut() {
                 let next = edge.aged(now);
                 if next != *edge {
-                    debug!(%requester, %target, from = edge.name(), to = next.name(), "friend edge changed");
+                    debug!(from = edge.name(), to = next.name(), "friend edge changed");
                     *edge = next;
                     affected.insert(target.clone());
                 }
@@ -597,8 +644,15 @@ impl PresenceState {
     /// Forgets closed rooms older than [`CLOSED_ROOM_RETENTION`]. Room ids are
     /// never reused, so a forgotten one cannot be announced validly again.
     pub fn forget_closed_rooms(&mut self, now: OffsetDateTime) {
-        self.closed_rooms
-            .retain(|_, closed_at| now - *closed_at < CLOSED_ROOM_RETENTION);
+        while self
+            .closed_order
+            .first()
+            .is_some_and(|(at, _)| now - *at >= CLOSED_ROOM_RETENTION)
+        {
+            if let Some((_, oldest)) = self.closed_order.pop_first() {
+                self.closed_rooms.remove(&oldest);
+            }
+        }
     }
 
     /// Seconds since the identity's last session dropped; `None` while online
@@ -684,21 +738,12 @@ pub struct PresenceRegistry {
 
 impl PresenceRegistry {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self::with_history_limit(clock, 4096)
+    }
+
+    pub fn with_history_limit(clock: Arc<dyn Clock>, history_limit: usize) -> Self {
         let (commands, receiver) = mpsc::channel(256);
-        tokio::spawn(run_presence_actor(receiver, clock));
-        // The request sweep: much finer than the TTL it enforces, so an
-        // invite disappears close to on time. Ends itself when the actor
-        // drops its receiver.
-        let sweep = commands.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
-            loop {
-                tick.tick().await;
-                if sweep.send(PresenceCommand::Expire).await.is_err() {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(run_presence_actor(receiver, clock, history_limit));
         Self {
             commands,
             next_id: Arc::new(AtomicU64::new(1)),
@@ -779,9 +824,27 @@ impl PresenceRegistry {
     }
 }
 
-async fn run_presence_actor(mut commands: mpsc::Receiver<PresenceCommand>, clock: Arc<dyn Clock>) {
-    let mut state = PresenceState::new();
-    while let Some(command) = commands.recv().await {
+async fn run_presence_actor(
+    mut commands: mpsc::Receiver<PresenceCommand>,
+    clock: Arc<dyn Clock>,
+    history_limit: usize,
+) {
+    let mut state = PresenceState {
+        history_limit,
+        ..PresenceState::new()
+    };
+    // Let the actor own its sweep. A separate timer retaining a command
+    // sender would keep the actor alive after its final registry was dropped.
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let command = tokio::select! {
+            command = commands.recv() => match command {
+                Some(command) => command,
+                None => break,
+            },
+            _ = tick.tick() => PresenceCommand::Expire,
+        };
         let now = clock.now();
         match command {
             PresenceCommand::Connect { id, code, outbound } => state.connect(id, code, outbound),
@@ -806,6 +869,20 @@ async fn run_presence_actor(mut commands: mpsc::Receiver<PresenceCommand>, clock
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_the_last_registry_releases_sessions_without_an_explicit_shutdown() {
+        let registry = PresenceRegistry::new(Arc::new(crate::SystemClock));
+        let (outbound, mut messages) = session();
+        registry.connect(A.into(), outbound).await.expect("session");
+        drop(registry);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), messages.recv())
+                .await
+                .expect("actor released outbound")
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn registry_waits_for_capacity_instead_of_dropping_lifecycle_commands() {
@@ -893,6 +970,54 @@ mod tests {
 
     const A: &str = "clr-AAAA-AAAA";
     const B: &str = "clr-BBBB-BBBB";
+
+    #[test]
+    fn offline_eviction_withdraws_requests_and_preserves_reconnected_identities() {
+        let mut state = PresenceState {
+            history_limit: 1,
+            ..PresenceState::new()
+        };
+        let (tx, mut rx) = session();
+        state.connect(1, A.into(), session().0);
+        state.connect(2, B.into(), tx);
+        state.subscribe(1, vec![B.into()], at());
+        state.disconnect(1, at());
+        assert_eq!(last_requests(&mut rx), Some(vec![A.into()]));
+        state.connect(3, A.into(), session().0);
+        state.connect(4, "other".into(), session().0);
+        state.disconnect(4, at());
+        assert!(state.standing.contains_key(A));
+        state.disconnect(3, at() + time::Duration::seconds(1));
+        state.connect(5, "other".into(), session().0);
+        state.disconnect(5, at() + time::Duration::seconds(2));
+        assert_eq!(last_requests(&mut rx), Some(vec![]));
+        assert!(!state.standing.contains_key(A));
+        assert_eq!(state.last_seen.len(), 1);
+        assert_eq!(state.offline_order.len(), 1);
+    }
+
+    #[test]
+    fn eviction_lapses_reciprocal_edges_and_bounds_room_tombstones() {
+        let mut state = PresenceState {
+            history_limit: 1,
+            ..PresenceState::new()
+        };
+        state.connect(1, A.into(), session().0);
+        state.connect(2, B.into(), session().0);
+        state.subscribe(1, vec![B.into()], at());
+        state.subscribe(2, vec![A.into()], at());
+        state.disconnect(1, at());
+        state.disconnect(2, at() + time::Duration::seconds(1));
+        assert!(matches!(state.standing[B][A], Edge::Lapsed { .. }));
+        state.room_closed("old", at());
+        state.room_closed("new", at() + time::Duration::seconds(1));
+        state.room_closed("new", at() + time::Duration::seconds(2));
+        assert_eq!(state.closed_order.len(), 1);
+        assert!(!state.closed_rooms.contains_key("old"));
+        state.forget_closed_rooms(at() + time::Duration::seconds(2) + CLOSED_ROOM_RETENTION);
+        assert!(state.closed_rooms.is_empty());
+        assert!(state.closed_order.is_empty());
+    }
 
     #[test]
     fn mutual_friends_see_each_other_online() {

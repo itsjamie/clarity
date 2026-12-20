@@ -122,7 +122,10 @@ impl AppConfig {
             format!("turn:{turn_host}:{turn_port}?transport=udp"),
             format!("turn:{turn_host}:{turn_port}?transport=tcp"),
         ];
-        if env::var("TURN_TLS_CERT_PATH").is_ok() && env::var("TURN_TLS_KEY_PATH").is_ok() {
+        if tls_enabled(
+            &env_string("TURN_TLS_CERT_PATH", ""),
+            &env_string("TURN_TLS_KEY_PATH", ""),
+        )? {
             turn_urls.push(format!("turns:{turn_host}:{turns_port}?transport=tcp"));
         }
 
@@ -214,6 +217,42 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.environment == Environment::Production {
+            let mut secrets = HashSet::new();
+            for secret in [
+                &self.room_token_hmac_key,
+                &self.resume_token_hmac_key,
+                &self.turn.shared_secret,
+            ] {
+                let value = secret.expose_secret();
+                if value.starts_with("REPLACE_WITH")
+                    || value.trim().len() < 32
+                    || !secrets.insert(value)
+                {
+                    bail!(
+                        "Production secrets must be distinct and must replace all example values"
+                    );
+                }
+            }
+            for origin in &self.allowed_origins {
+                let parsed = Url::parse(origin).context("invalid ALLOWED_ORIGINS entry")?;
+                if parsed.scheme() != "https" || parsed.origin().ascii_serialization() != *origin {
+                    bail!("ALLOWED_ORIGINS must contain exact HTTPS origins in production");
+                }
+            }
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.room_actor.outbound_capacity)
+            || self.room_actor.maximum_pending_viewers == 0
+            || !self.room_actor.pending_viewer_ttl.is_positive()
+            || !self.turn.credential_ttl.is_positive()
+            || self.websocket_max_message_bytes == 0
+            || self.sdp_max_bytes == 0
+            || self.ice_candidate_max_bytes == 0
+        {
+            bail!(
+                "Queue capacities, pending limits, credential TTL and message limits must be positive and supported"
+            );
+        }
         if self.room_actor.maximum_rooms == 0 || !self.room_actor.unclaimed_room_ttl.is_positive() {
             bail!("MAX_ROOMS and UNCLAIMED_ROOM_TTL_SECONDS must be positive");
         }
@@ -283,4 +322,24 @@ fn secret_env(
 fn seconds(value: u64, name: &str) -> Result<Duration> {
     let value = i64::try_from(value).with_context(|| format!("{name} is too large"))?;
     Ok(Duration::seconds(value))
+}
+
+fn tls_enabled(cert: &str, key: &str) -> Result<bool> {
+    match (cert.is_empty(), key.is_empty()) {
+        (true, true) => Ok(false),
+        (false, false) => Ok(true),
+        _ => bail!("Set both TURN_TLS_CERT_PATH and TURN_TLS_KEY_PATH or leave both empty"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn advertise_turns_only_with_complete_certificate_configuration() {
+        assert!(!tls_enabled("", "").unwrap());
+        assert!(tls_enabled("cert", "key").unwrap());
+        assert!(tls_enabled("cert", "").is_err());
+        assert!(tls_enabled("", "key").is_err());
+    }
 }

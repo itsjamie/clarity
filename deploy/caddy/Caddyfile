@@ -16,8 +16,4 @@
 		-Server
 	}
 
-	log {
-		output stdout
-		format json
-	}
 }

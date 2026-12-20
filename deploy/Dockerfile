@@ -5,7 +5,7 @@ WORKDIR /workspace
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY web/src/generated ./web/src/generated
-RUN cargo run -p clarity-xtask -- export-protocol
+RUN cargo run --locked -p clarity-xtask -- export-protocol
 
 FROM node:24-bookworm-slim AS web-builder
 ENV PNPM_HOME=/pnpm
@@ -16,6 +16,7 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 COPY web ./
 COPY --from=protocol-builder /workspace/web/src/generated ./src/generated
+ARG VITE_PLAYBACK_METRICS=false
 RUN pnpm lint && pnpm typecheck && pnpm test && pnpm build
 
 FROM rust:1.96-bookworm AS rust-builder

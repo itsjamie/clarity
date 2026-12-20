@@ -5,9 +5,52 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      args:
+        VITE_PLAYBACK_METRICS: "${VITE_PLAYBACK_METRICS:-false}"
     restart: unless-stopped
-    env_file: ../.env
+    stop_grace_period: ${COMPOSE_STOP_GRACE:-75s}
     environment:
+      APP_ENV: "${APP_ENV:-production}"
+      APP_BIND_ADDRESS: "${APP_BIND_ADDRESS:-0.0.0.0:8080}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}"
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:?Set ALLOWED_ORIGINS in .env}"
+      LOG_LEVEL: "${LOG_LEVEL:-info,clarity_server}"
+      DRAIN_SECONDS: "${DRAIN_SECONDS:-60}"
+      METRICS_BIND_ADDRESS: "${METRICS_BIND_ADDRESS:-}"
+      DEFAULT_ROOM_TTL_SECONDS: "${DEFAULT_ROOM_TTL_SECONDS:-7200}"
+      MAX_ROOM_TTL_SECONDS: "${MAX_ROOM_TTL_SECONDS:-28800}"
+      MAX_ROOMS: "${MAX_ROOMS:-500}"
+      UNCLAIMED_ROOM_TTL_SECONDS: "${UNCLAIMED_ROOM_TTL_SECONDS:-120}"
+      MAX_VIEWERS_HARD_LIMIT: "${MAX_VIEWERS_HARD_LIMIT:-10}"
+      MAX_PENDING_VIEWERS: "${MAX_PENDING_VIEWERS:-16}"
+      PENDING_VIEWER_TTL_SECONDS: "${PENDING_VIEWER_TTL_SECONDS:-120}"
+      PRESENTER_RESUME_GRACE_SECONDS: "${PRESENTER_RESUME_GRACE_SECONDS:-60}"
+      VIEWER_RESUME_GRACE_SECONDS: "${VIEWER_RESUME_GRACE_SECONDS:-60}"
+      ROOM_TOKEN_HMAC_KEY: "${ROOM_TOKEN_HMAC_KEY:?Set ROOM_TOKEN_HMAC_KEY in .env}"
+      RESUME_TOKEN_HMAC_KEY: "${RESUME_TOKEN_HMAC_KEY:?Set RESUME_TOKEN_HMAC_KEY in .env}"
+      MAX_WEBSOCKETS: "${MAX_WEBSOCKETS:-2000}"
+      MAX_UNAUTHENTICATED_WEBSOCKETS: "${MAX_UNAUTHENTICATED_WEBSOCKETS:-128}"
+      MAX_PRESENCE_WEBSOCKETS: "${MAX_PRESENCE_WEBSOCKETS:-1000}"
+      MAX_PRESENCE_HISTORY: "${MAX_PRESENCE_HISTORY:-4096}"
+      MAX_RATE_LIMIT_KEYS: "${MAX_RATE_LIMIT_KEYS:-65536}"
+      WS_AUTH_TIMEOUT_SECONDS: "${WS_AUTH_TIMEOUT_SECONDS:-10}"
+      WS_HEARTBEAT_INTERVAL_SECONDS: "${WS_HEARTBEAT_INTERVAL_SECONDS:-15}"
+      WS_HEARTBEAT_TIMEOUT_SECONDS: "${WS_HEARTBEAT_TIMEOUT_SECONDS:-10}"
+      WS_MAX_MESSAGE_BYTES: "${WS_MAX_MESSAGE_BYTES:-262144}"
+      WS_OUTBOUND_QUEUE_CAPACITY: "${WS_OUTBOUND_QUEUE_CAPACITY:-128}"
+      SDP_MAX_BYTES: "${SDP_MAX_BYTES:-131072}"
+      ICE_CANDIDATE_MAX_BYTES: "${ICE_CANDIDATE_MAX_BYTES:-4096}"
+      ROOM_CREATION_RATE_LIMIT: "${ROOM_CREATION_RATE_LIMIT:-10}"
+      JOIN_RATE_LIMIT: "${JOIN_RATE_LIMIT:-60}"
+      AUTH_RATE_LIMIT: "${AUTH_RATE_LIMIT:-10}"
+      SIGNAL_RATE_LIMIT: "${SIGNAL_RATE_LIMIT:-240}"
+      TURN_HOST: "${TURN_HOST:?Set TURN_HOST in .env}"
+      TURN_SHARED_SECRET: "${TURN_SHARED_SECRET:?Set TURN_SHARED_SECRET in .env}"
+      TURN_PORT: "${TURN_PORT:-3478}"
+      TURNS_PORT: "${TURNS_PORT:-5349}"
+      TURN_CREDENTIAL_TTL_SECONDS: "${TURN_CREDENTIAL_TTL_SECONDS:-3600}"
+      TURN_TLS_CERT_PATH: "${TURN_TLS_CERT_PATH:-}"
+      TURN_TLS_KEY_PATH: "${TURN_TLS_KEY_PATH:-}"
       # `app` is private to this network and Caddy is its only ingress hop.
       TRUSTED_PROXY_HOPS: "1"
     expose:
@@ -34,7 +77,9 @@ services:
     depends_on:
       app:
         condition: service_healthy
-    env_file: ../.env
+    environment:
+      APP_DOMAIN: "${APP_DOMAIN:?Set APP_DOMAIN in .env}"
+      CADDY_EMAIL: "${CADDY_EMAIL:-admin@example.com}"
     ports:
       - "80:80"
       - "443:443"
@@ -55,7 +100,17 @@ services:
     image: coturn/coturn:4.14.0-r0
     restart: unless-stopped
     network_mode: host
-    env_file: ../.env
+    environment:
+      TURN_REALM: "${TURN_REALM:?Set TURN_REALM in .env}"
+      TURN_SHARED_SECRET: "${TURN_SHARED_SECRET:?Set TURN_SHARED_SECRET in .env}"
+      TURN_PORT: "${TURN_PORT:-3478}"
+      TURNS_PORT: "${TURNS_PORT:-5349}"
+      TURN_EXTERNAL_IP: "${TURN_EXTERNAL_IP:?Set TURN_EXTERNAL_IP in .env}"
+      TURN_PRIVATE_IP: "${TURN_PRIVATE_IP:-}"
+      TURN_RELAY_MIN_PORT: "${TURN_RELAY_MIN_PORT:-49160}"
+      TURN_RELAY_MAX_PORT: "${TURN_RELAY_MAX_PORT:-49260}"
+      TURN_TLS_CERT_PATH: "${TURN_TLS_CERT_PATH:-}"
+      TURN_TLS_KEY_PATH: "${TURN_TLS_KEY_PATH:-}"
     command: ["/bin/sh", "/etc/coturn/start.sh"]
     volumes:
       - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
