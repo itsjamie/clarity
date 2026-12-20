@@ -3,20 +3,53 @@
 set -euo pipefail
 
 candidate=target/candidate
+
+check_bundle() {
+  local tag release file
+  tag=$(cat IMAGE)
+  [[ $tag =~ ^clarity-share:v[0-9]+\.[0-9]+\.[0-9]+-([0-9a-f]{40})$ ]]
+  [[ $(cat COMMIT) == "${BASH_REMATCH[1]}" ]]
+  [[ $(cat IMAGE_ID) =~ ^sha256:[0-9a-f]{64}$ ]]
+  release=${tag#clarity-share:}
+  local files=("clarity-server-$release-linux-amd64.tar.gz"
+               "clarity-clients-$release-linux-amd64.tar.gz" IMAGE IMAGE_ID COMMIT)
+  for file in "${files[@]}" SHA256SUMS; do
+    [[ -f $file && ! -L $file && -s $file ]]
+  done
+  # Require exactly the files we consume. Never follow manifest-supplied paths.
+  sha256sum "${files[@]}" | cmp - SHA256SUMS
+}
+
+verify_signature() {
+  [[ -s SHA256SUMS.asc && ! -L SHA256SUMS.asc ]]
+  gpg --batch --assert-signer "$fingerprint" --verify SHA256SUMS.asc SHA256SUMS
+}
+
 case "${1:-}" in
-  verify|sign)
+  check-candidate)
     cd "${2:?supply the extracted candidate directory}"
-    sha256sum --check --strict SHA256SUMS
+    check_bundle
+    exit 0
+    ;;
+  verify|sign)
+    fingerprint=${3:?supply the trusted publisher fingerprint}
+    [[ $fingerprint =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]] || {
+      echo 'Expected a full publisher fingerprint' >&2
+      exit 2
+    }
+    cd "${2:?supply the extracted candidate directory}"
     if [[ $1 == sign ]]; then
-      gpg --local-user "${3:?supply a signing fingerprint}" --armor --detach-sign SHA256SUMS
-    fi
-    if [[ -f SHA256SUMS.asc ]]; then
-      gpg --verify SHA256SUMS.asc SHA256SUMS
+      check_bundle
+      gpg --local-user "$fingerprint" --armor --detach-sign SHA256SUMS
+      verify_signature
+    else
+      verify_signature
+      check_bundle
     fi
     exit 0
     ;;
   image|save|package) ;;
-  *) echo 'Expected image, save, package, sign or verify' >&2; exit 2 ;;
+  *) echo 'Expected image, save, package, check-candidate, sign or verify' >&2; exit 2 ;;
 esac
 
 sha=$(git rev-parse HEAD)
@@ -64,6 +97,6 @@ case "$1" in
     echo "$image" > "$candidate/IMAGE"
     cd "$candidate"
     sha256sum "$archive" "$linux" IMAGE IMAGE_ID COMMIT > SHA256SUMS
-    sha256sum --check --strict SHA256SUMS
+    check_bundle
     ;;
 esac

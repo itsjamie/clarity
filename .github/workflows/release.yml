@@ -47,6 +47,44 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check signed release verification with disposable keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          bundle=$(mktemp -d)
+          trap 'gpgconf --kill all || true; rm -rf -- "$GNUPGHOME" "$bundle"' EXIT
+          for key in publisher other; do
+            gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key "$key <test-$key@example.invalid>" ed25519 sign 0
+          done
+          fingerprint() { gpg --batch --list-keys --with-colons "$1" | awk -F: '$1=="fpr" {print $10}'; }
+          publisher=$(fingerprint publisher)
+          other=$(fingerprint other)
+          (
+            cd "$bundle"
+            release="v0.1.0-$GITHUB_SHA"
+            echo "$GITHUB_SHA" > COMMIT
+            echo "clarity-share:$release" > IMAGE
+            printf 'sha256:%064d\n' 1 > IMAGE_ID
+            echo server > "clarity-server-$release-linux-amd64.tar.gz"
+            echo clients > "clarity-clients-$release-linux-amd64.tar.gz"
+            sha256sum clarity-server-* clarity-clients-* IMAGE IMAGE_ID COMMIT > SHA256SUMS
+          )
+          reject() {
+            if bash scripts/release.sh verify "$bundle" "$1"; then
+              echo 'Unexpected verification success' >&2
+              exit 1
+            fi
+          }
+          bash scripts/release.sh check-candidate "$bundle"
+          reject "$publisher"
+          bash scripts/release.sh sign "$bundle" "$publisher"
+          bash scripts/release.sh verify "$bundle" "$publisher"
+          reject "$other"
+          reject publisher
+          echo changed >> "$bundle/clarity-server-v0.1.0-$GITHUB_SHA-linux-amd64.tar.gz"
+          reject "$publisher"
       - uses: dtolnay/rust-toolchain@stable
       - uses: pnpm/action-setup@v4
         with:
