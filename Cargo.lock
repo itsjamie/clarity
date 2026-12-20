@@ -955,6 +955,7 @@ name = "clarity-media"
 version = "0.1.0"
 dependencies = [
  "ashpd",
+ "clarity-core",
  "clarity-protocol",
  "gstreamer",
  "gstreamer-sdp",

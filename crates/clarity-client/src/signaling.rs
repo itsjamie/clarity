@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::session_guard::Sample;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clarity_protocol::{ClientMessage, ErrorCode, PROTOCOL_VERSION, ServerMessage};
@@ -15,6 +16,63 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+const PROBE_AFTER: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One instance per socket. Authentication enters Listening. Any validated
+/// server message postpones a probe while listening. After 30 quiet seconds
+/// request fresh ICE credentials and require a matching reply within 10s.
+/// Other messages cannot postpone the deadline. Lost ends this socket only.
+enum LinkWatch {
+    Authenticating,
+    Listening(Sample),
+    Probing { sent: Sample, request: String },
+    Lost,
+}
+
+impl LinkWatch {
+    fn received(&mut self, message: &ServerMessage, now: Sample) {
+        match self {
+            Self::Authenticating if matches!(message, ServerMessage::AuthSucceeded { .. }) => {
+                *self = Self::Listening(now);
+            }
+            Self::Listening(last) => *last = now,
+            Self::Probing { sent, request } => {
+                if sent.elapsed(now) >= PROBE_TIMEOUT {
+                    *self = Self::Lost;
+                } else if matches!(message,
+                    ServerMessage::IceConfiguration { request_id, .. }
+                    | ServerMessage::Error { request_id: Some(request_id), .. } if request_id == request)
+                {
+                    *self = Self::Listening(now);
+                }
+            }
+            Self::Authenticating | Self::Lost => {}
+        }
+    }
+
+    fn check(&mut self, now: Sample, request: impl FnOnce() -> String) -> Option<ClientMessage> {
+        match self {
+            Self::Listening(last) if last.elapsed(now) >= PROBE_AFTER => {
+                let request_id = request();
+                *self = Self::Probing {
+                    sent: now,
+                    request: request_id.clone(),
+                };
+                Some(ClientMessage::IceRefresh {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id,
+                })
+            }
+            Self::Probing { sent, .. } if sent.elapsed(now) >= PROBE_TIMEOUT => {
+                *self = Self::Lost;
+                None
+            }
+            _ => None,
+        }
+    }
+}
 
 /// Signs a challenge with the local identity's private key, returning the
 /// 64-byte Ed25519 signature. Injected so this crate needs no knowledge of how
@@ -78,6 +136,7 @@ pub struct SignalingConfig {
 }
 
 enum Command {
+    ResumeForOffer,
     Send(Box<ClientMessage>),
     Disconnect { send_leave: bool },
 }
@@ -89,9 +148,8 @@ enum Command {
 /// internally and never surface.
 ///
 /// A resume rejected by the server (grace window passed, or the peer already
-/// pruned) falls back to the original authentication instead of failing, so a
-/// session survives arbitrarily long outages as long as its credentials still
-/// admit it. A rejection of those original credentials is final, as in the
+/// pruned) falls back to the original authentication within the media
+/// session's grace period. A rejection of original credentials is final, as in the
 /// web client: retrying would only meet the same refusal.
 ///
 /// Messages carrying user intent (approvals, kicks, room close, sharing
@@ -133,6 +191,13 @@ impl SignalingClient {
         self.resume_offer.send_replace(offer);
     }
 
+    /// Retire this link without leaving. The next resume requests a fresh
+    /// presenter transport for the existing admission.
+    pub(crate) fn resume_for_offer(&self) {
+        self.set_resume_offer(ResumeOffer::Request);
+        let _ = self.commands.send(Command::ResumeForOffer);
+    }
+
     pub fn send(&self, message: ClientMessage) {
         let _ = self.commands.send(Command::Send(Box::new(message)));
     }
@@ -158,19 +223,20 @@ const ICE_REFRESH_LEAD: time::Duration = time::Duration::seconds(60);
 /// unanswered.
 const ICE_REFRESH_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// When to send `ice:refresh` for a configuration expiring at `expires_at`
-/// (RFC 3339): [`ICE_REFRESH_LEAD`] before expiry, floored at a few seconds.
-pub(crate) fn ice_refresh_delay(expires_at: &str) -> std::time::Duration {
-    const MINIMUM: std::time::Duration = std::time::Duration::from_secs(5);
-    let Ok(expiry) =
-        time::OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339)
-    else {
+/// Use two timestamps from the same server so local clock skew cannot
+/// defer refresh past expiry. Short leases refresh halfway through.
+pub(crate) fn ice_refresh_delay(server_timestamp: &str, expires_at: &str) -> Duration {
+    let parse = |value: &str| {
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+    };
+    let (Ok(now), Ok(expiry)) = (parse(server_timestamp), parse(expires_at)) else {
         return ICE_REFRESH_RETRY;
     };
-    let until = expiry - ICE_REFRESH_LEAD - time::OffsetDateTime::now_utc();
-    std::time::Duration::try_from(until)
-        .unwrap_or(MINIMUM)
-        .max(MINIMUM)
+    let lifetime = expiry - now;
+    let until = lifetime - ICE_REFRESH_LEAD.min(lifetime / 2);
+    Duration::try_from(until)
+        .unwrap_or_default()
+        .max(Duration::from_secs(1))
 }
 
 /// A retry timer for a refresh that got no `ice:configuration` back.
@@ -293,7 +359,7 @@ fn is_user_intent(message: &ClientMessage) -> bool {
 /// Authenticating { resuming: true }  --auth:failed | session_expired--> redial at once
 ///                                       with the original credentials (resume token dropped)
 /// Authenticating { resuming: false } --auth:failed-->  Failed              Failed (terminal)
-/// Authenticating | Connected --socket lost--> Backoff { until }            Reconnecting
+/// Authenticating | Connected --socket lost or resume for offer--> Backoff { until } Reconnecting
 /// any              --disconnect-->            Closed                       Closed (terminal)
 /// ```
 ///
@@ -495,6 +561,7 @@ async fn run(
                     true
                 }
                 Command::Disconnect { .. } => false,
+                Command::ResumeForOffer => true, // already redialing
             })
             .await;
             if !waited {
@@ -503,8 +570,13 @@ async fn run(
                 return;
             }
         }
-        let outcome = match tokio_tungstenite::connect_async(request.clone()).await {
-            Ok((mut socket, _)) => {
+        let outcome = match tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(request.clone()),
+        )
+        .await
+        {
+            Ok(Ok((mut socket, _))) => {
                 let authentication = machine.opened(&config, *offer.borrow());
                 emit_state(&events, machine.state());
                 let outcome = if send_message(&mut socket, &authentication).await.is_ok() {
@@ -521,16 +593,16 @@ async fn run(
                             };
                             let _ = send_message(&mut socket, &leave).await;
                         }
-                        let _ = socket.close(None).await;
+                        let _ = tokio::time::timeout(PROBE_TIMEOUT, socket.close(None)).await;
                     }
                     Outcome::Rejected => {
-                        let _ = socket.close(None).await;
+                        let _ = tokio::time::timeout(PROBE_TIMEOUT, socket.close(None)).await;
                     }
                     Outcome::ConnectionLost | Outcome::ResumeRejected => {}
                 }
                 outcome
             }
-            Err(_) => Outcome::ConnectionLost,
+            _ => Outcome::ConnectionLost,
         };
         match outcome {
             Outcome::Stopped { .. } => {
@@ -559,11 +631,24 @@ async fn drive(
     config: &SignalingConfig,
     machine: &mut Machine,
 ) -> Outcome {
+    let mut watch = LinkWatch::Authenticating;
+    let mut check = tokio::time::interval(Duration::from_secs(1));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = check.tick() => {
+                if let Some(probe) = watch.check(Sample::now(), new_request_id)
+                    && send_message(socket, &probe).await.is_err() {
+                    return Outcome::ConnectionLost;
+                }
+                if matches!(watch, LinkWatch::Lost) {
+                    return Outcome::ConnectionLost;
+                }
+            }
             command = commands.recv() => match command {
                 None => return Outcome::Stopped { send_leave: false },
                 Some(Command::Disconnect { send_leave }) => return Outcome::Stopped { send_leave },
+                Some(Command::ResumeForOffer) => return Outcome::ConnectionLost,
                 Some(Command::Send(message)) => {
                     if let Some(message) = machine.send(*message)
                         && send_message(socket, &message).await.is_err()
@@ -584,6 +669,10 @@ async fn drive(
                     tracing::warn!("received a message that does not match the protocol");
                     return Outcome::ConnectionLost;
                 };
+                watch.received(&message, Sample::now());
+                if matches!(watch, LinkWatch::Lost) {
+                    return Outcome::ConnectionLost;
+                }
                 match &message {
                     ServerMessage::HeartbeatPing { nonce, .. } => {
                         let pong = ClientMessage::HeartbeatPong {
@@ -657,7 +746,9 @@ async fn send_message(
     message: &ClientMessage,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     let json = serde_json::to_string(message).expect("client messages always serialize");
-    socket.send(Message::text(json)).await
+    tokio::time::timeout(PROBE_TIMEOUT, socket.send(Message::text(json)))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
 }
 
 fn build_request(config: &SignalingConfig) -> Result<Request, ()> {
@@ -685,6 +776,21 @@ mod tests {
     use clarity_protocol::{
         IceConfiguration, PeerRole, RoomAccessPolicy, RoomLifecycle, RoomSnapshot, SharingState,
     };
+
+    #[test]
+    fn refresh_is_relative_to_server_time_even_for_short_leases() {
+        let server = "2000-01-01T00:00:00Z";
+        assert_eq!(
+            ice_refresh_delay(server, "2000-01-01T01:00:00Z"),
+            Duration::from_secs(3540)
+        );
+        assert_eq!(
+            ice_refresh_delay(server, "2000-01-01T00:00:30Z"),
+            Duration::from_secs(15)
+        );
+        assert_eq!(ice_refresh_delay(server, server), Duration::from_secs(1));
+        assert_eq!(ice_refresh_delay("invalid", server), ICE_REFRESH_RETRY);
+    }
 
     #[test]
     fn reconnect_delay_matches_the_web_backoff_curve() {
@@ -816,6 +922,109 @@ mod tests {
             };
             assert_eq!(needs_offer, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn silent_socket_probes_then_resumes_without_waiting_for_tcp_close() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = config();
+            config.url = format!("ws://{}/api/v1/ws", listener.local_addr().unwrap());
+            let (client, mut events) = SignalingClient::connect(config);
+            let accept = || async {
+                tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap()
+            };
+            let mut first = accept().await;
+            first.next().await.unwrap().unwrap();
+            first.send(Message::text(serde_json::to_string(&auth_succeeded("resume-1")).unwrap())).await.unwrap();
+            while !matches!(events.recv().await.unwrap(), SignalingEvent::State(SignalingState::Connected)) {}
+            tokio::time::pause();
+            tokio::time::advance(PROBE_AFTER + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            let frame = first.next().await.unwrap().unwrap();
+            assert!(matches!(serde_json::from_str::<ClientMessage>(frame.to_text().unwrap()).unwrap(), ClientMessage::IceRefresh { .. }));
+            tokio::time::pause();
+            tokio::time::advance(PROBE_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            let mut second = accept().await;
+            let frame = second.next().await.unwrap().unwrap();
+            assert!(matches!(serde_json::from_str::<ClientMessage>(frame.to_text().unwrap()).unwrap(), ClientMessage::SessionResume { resume_token, .. } if resume_token == "resume-1"));
+            second.send(Message::text(serde_json::to_string(&auth_succeeded("resume-2")).unwrap())).await.unwrap();
+            while !matches!(events.recv().await.unwrap(), SignalingEvent::State(SignalingState::Connected)) {}
+            client.disconnect(false);
+        }).await.expect("expected bounded recovery");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_matching_probe_reply_rearms_the_watch() {
+        let mut watch = LinkWatch::Authenticating;
+        let check = |watch: &mut LinkWatch| watch.check(Sample::now(), || "probe".into());
+        let reply = |id: &str| ServerMessage::IceConfiguration {
+            request_id: id.into(),
+            server_timestamp: String::new(),
+            protocol_version: PROTOCOL_VERSION,
+            configuration: IceConfiguration {
+                expires_at: String::new(),
+                ice_servers: vec![],
+            },
+        };
+        assert!(check(&mut watch).is_none());
+        watch.received(&auth_succeeded("resume"), Sample::now());
+        tokio::time::advance(PROBE_AFTER / 2).await;
+        watch.received(&reply("normal"), Sample::now());
+        tokio::time::advance(PROBE_AFTER / 2).await;
+        assert!(check(&mut watch).is_none());
+        tokio::time::advance(PROBE_AFTER / 2).await;
+        assert!(check(&mut watch).is_some());
+        watch.received(&reply("probe"), Sample::now());
+        assert!(matches!(watch, LinkWatch::Listening(_)));
+        tokio::time::advance(PROBE_AFTER).await;
+        assert!(check(&mut watch).is_some());
+        watch.received(&reply("stale"), Sample::now());
+        assert!(matches!(watch, LinkWatch::Probing { .. }));
+        tokio::time::advance(PROBE_TIMEOUT).await;
+        watch.received(&reply("probe"), Sample::now());
+        assert!(matches!(watch, LinkWatch::Lost));
+        assert!(check(&mut watch).is_none());
+    }
+
+    #[tokio::test]
+    async fn exhausted_relay_transport_redials_with_admission_and_requests_an_offer() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = config();
+            config.url = format!("ws://{}/api/v1/ws", listener.local_addr().unwrap());
+            let (client, mut events) = SignalingClient::connect(config);
+            let accept = || async {
+                tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap()
+            };
+            let mut first = accept().await;
+            first.next().await.unwrap().unwrap();
+            first
+                .send(Message::text(
+                    serde_json::to_string(&auth_succeeded("resume-1")).unwrap(),
+                ))
+                .await
+                .unwrap();
+            while !matches!(
+                events.recv().await.unwrap(),
+                SignalingEvent::State(SignalingState::Connected)
+            ) {}
+            client.resume_for_offer();
+            let mut second = accept().await;
+            let frame = second.next().await.unwrap().unwrap();
+            let resumed = serde_json::from_str::<ClientMessage>(frame.to_text().unwrap()).unwrap();
+            assert!(matches!(resumed, ClientMessage::SessionResume {
+                resume_token,
+                needs_offer: Some(true),
+                ..
+            } if resume_token == "resume-1"));
+            client.disconnect(false);
+        })
+        .await
+        .expect("expected the resume handshake");
     }
 
     #[test]

@@ -12,20 +12,20 @@ const GRACE: Duration = Duration::from_secs(60);
 const RECHECK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
-struct Sample {
+pub(crate) struct Sample {
     monotonic: Instant,
     wall: SystemTime,
 }
 
 impl Sample {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self {
             monotonic: Instant::now(),
             wall: SystemTime::now(),
         }
     }
 
-    fn elapsed(self, now: Self) -> Duration {
+    pub(crate) fn elapsed(self, now: Self) -> Duration {
         now.monotonic
             .saturating_duration_since(self.monotonic)
             .max(now.wall.duration_since(self.wall).unwrap_or_default())
