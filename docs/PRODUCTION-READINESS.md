@@ -199,6 +199,14 @@ earlier revision also missed synthetic tone samples and the merged build
 missed the rebuilt peer's offer deadline. Neither reproduced the abort.
 Keep the original timeouts and capture a native backtrace if it recurs.
 
+## Staging relay monitoring
+
+- [x] Verified a local authenticated allocation and release against the
+  staging relay. Enabled five-minute checks with local status logging.
+  Disposable coturn fixtures separately rejected mismatched credentials,
+  returned 486 at quota and 508 on port exhaustion, and accepted new
+  allocations after cleanup. See [monitoring](MONITORING.md).
+
 ## External release gates
 
 - [ ] Repeat CI and candidate verification for a changed commit. Exercise
