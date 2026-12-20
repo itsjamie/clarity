@@ -1,5 +1,10 @@
 # Single-VPS deployment
 
+For existing Windows checkouts, Git can leave CRLF files on disk after an
+attributes change. Deploy from a fresh checkout or use
+`git archive --format=tar -o deploy.tar HEAD deploy scripts .env.example`
+and extract on Linux. Keep the host's private environment file separate.
+
 ## Room admission
 
 `MAX_ROOMS` defaults to 500 per server, including rooms waiting for a presenter.

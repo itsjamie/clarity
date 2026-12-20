@@ -53,31 +53,125 @@ to reproduce them.
 | Builds | Windows release CLI, GUI, unsigned MSIX with SHA-256 checksum and embedded server passed. The Linux x86-64 server cross-built with a linker flag warning. Local production HTTP smoke passed for the frontend, health, readiness and metrics isolation. |
 | Operations | Compose rendering including monitoring, four Prometheus rules, workflow lint and local signed-bundle rejection tests passed. No image was published or deployed. |
 
+## Verification on merged main
+
+The following push workflows passed on `0228239` on 2026-12-20.
+
+- [x] [Linux CI](https://github.com/itsjamie/clarity/actions/runs/50589058571)
+  checked generated files, Rust and frontend validation, release builds,
+  container configuration and native TCP and browser-to-native TURN rotation.
+- [x] [Browser and TURN](https://github.com/itsjamie/clarity/actions/runs/50589058138)
+  exercised isolated coturn over UDP, TCP and trusted TLS, signaling loss,
+  ten-viewer isolation and Firefox and WebKit admission checks. Admission
+  checks allow an unsupported-browser result where WebRTC is unavailable.
+- [x] [Release checks](https://github.com/itsjamie/clarity/actions/runs/50589058199)
+  tested Secret Service migration, dependency advisories and disposable-key
+  bundle verification. The production image passed its smoke test, Trivy
+  scan and Rust inventory check. The push did not archive a release image.
+- [x] [Windows](https://github.com/itsjamie/clarity/actions/runs/50589058122)
+  ran desktop-independent tests and installed a development-signed MSIX
+  on a fresh VM. The interactive capture and nightly jobs were outside
+  this run. Locally, unsigned MSIX revision 21 passed checksum verification
+  and both packaged executables matched the Windows release binaries.
+- [x] The separate [candidate build](https://github.com/itsjamie/clarity/actions/runs/50635268411)
+  scanned and archived the server image and packaged the Linux CLI and GUI.
+  The downloaded candidate matched the full commit and all five manifest
+  checksums. The Docker archive tag and configuration matched IMAGE and
+  IMAGE_ID. The configuration and layer hashes matched their blob names.
+  This unsigned candidate still requires publisher verification and signing.
+
+## Windows codec verification
+
+- [x] Tested the native media code from `0228239` on Windows x64 build
+  26300, GeForce RTX 5090, driver 617.14 and GStreamer 1.28.9. A local
+  headless harness based on [codec fallback](../crates/clarity-media/tests/codec_fallback.rs)
+  used a synthetic 1280 × 720 source at 30 fps, a 4,000 kb/s encoder
+  target, direct WebRTC and no audio. Each process started with the default
+  codec ranking. Successively denying higher-ranked viewer decoders with
+  `CLARITY_DECODE_DENY` produced AV1, H265, H264, VP9 and VP8 in order.
+  The first three used hardware encoders. Each run required the expected
+  codec in playback stats, 50 fresh 720p frame samples at 100 ms intervals
+  and completion of media teardown. All five passed on repeat.
+- [x] With an isolated GStreamer registry and plugin directory excluding
+  nvcodec, mediafoundation, qsv and amfcodec, the inventory reported all
+  three hardware codecs unavailable. VP9 passed with default settings and
+  VP8 passed when the viewer denied VP9. Both met the same decode and
+  teardown criteria. The installed plugins were unchanged.
+
+These checks establish negotiation and decoding on one driver. The source
+rate and bitrate target are inputs. Sustained output rate, visual quality,
+physical capture and mid-session device loss require separate measurements.
+
 ## Endurance
 
-- [ ] Complete eight hours of decoded synthetic native media and verify
-  natural expiration at both ends. An interrupted first run reached 18
-  minutes. A separate run started at 04:30 UTC using the development
-  build before the final dependency and presence changes. Record completed
-  results independently.
+- [x] Two independent [native endurance tests](NATIVE.md#synthetic-endurance-check)
+  each completed 28,800 seconds with 28,792 one-second samples containing
+  fresh decoded video. The presenter and viewer both reported room expiry
+  in each run. Neither triggered the ten-second stall threshold. An earlier
+  interrupted 18-minute trial is excluded.
+
+| Windows x64 build, start (UTC) | Working set (MiB) | Private bytes (MiB) | Handles |
+| --- | ---: | ---: | ---: |
+| Development before final dependency and presence changes, 04:30 | 221.40–223.77 | 628.04–629.08 | 964–1,049 |
+| Merged `0228239`, 06:06 | 219.85–221.76 | 625.90–626.96 | 965–1,050 |
+
+Both runs started on 2026-12-20 and overlapped on one machine. Each
+process included the test server and both native peers. Ranges use 470
+minute samples per process after discarding the first ten. CPU was only
+spot-checked. This measures synthetic direct VP8 continuity and cleanup.
+It does not establish frame rate, sustained relay capacity, physical
+capture reliability or behavior during suspend.
+
+## Hetzner staging rehearsal, 2026-12-20
+
+- [x] Deployed the unsigned candidate from `0228239` on a two-vCPU Linux
+  host after archiving the previous image and configuration. Verified the
+  archive checksum and the OCI manifest, configuration and layer digests.
+  Reverted to the previous image, checked health, then redeployed the
+  candidate. Prometheus reported the app up, Grafana reported a healthy
+  database and public /metrics returned 404.
+- [x] With a presenter and viewer connected and a 12-second test drain,
+  SIGTERM produced 503 for readiness and room creation and 200 for health.
+  The app stopped in 13 seconds with exit code zero. The continuous
+  playback probe saw the peer close and exited with its media-loss error
+  after shutdown, as expected for this interruption.
+- [x] From Windows, Chromium decoded synthetic video over forced relay
+  using UDP (30 seconds), TCP (ten viewers for two minutes) and TLS
+  (25 seconds). All ten TCP viewers progressed and refreshed credentials.
+  A native viewer decoded both motion and audio during a 45-second run
+  with a browser presenter, 20-second credentials and an ICE restart
+  after renewal. Both selected relay candidates. Only the browser's
+  transport was confirmed as UDP. These clients shared one Windows host.
+- [x] Corrected CRLF in the staging coturn startup files. The candidate
+  returned 404 for direct requests to four frontend routes. A staging
+  Caddy rewrite serves the index for those paths until the server fix
+  ships.
+- [x] Verified public DNS and HTTPS through Caddy. After allowing TCP 5349
+  in the host firewall, Chromium confirmed TLS relay delivery. The staging
+  certificate sync checks every six hours. A forced refresh with the current
+  certificate verified the served fingerprint. An active room deferred it.
+- [x] In a separate five-minute UDP test, ten viewers decoded fresh video at
+  all 60 checks. Total received video averaged 48.7 Mb/s between the first
+  and last samples. Of 600 viewer samples, 543 were 480p and 57 were 720p.
+  All four Prometheus rules fired and cleared with simulated metrics.
 
 ## External release gates
 
-- [ ] Run all hosted workflows on the exact candidate. Build, smoke-test
-  and scan the Docker image on Linux. Verify Secret Service migration,
-  Linux GUI and CLI packaging and the monitored Compose rollback procedure.
-- [ ] Run isolated coturn UDP, TCP and trusted TLS on Linux, then check
-  paths across real networks, certificate renewal, port and bandwidth
-  headroom and sustained ten-viewer load on the deployment host. Include
-  native UDP, mixed-client rotation and repeated network interruption.
+- [ ] Remove the staging Caddy rewrite on the next candidate and verify
+  direct loads of /welcome, /onboarding, /friends and /settings.
+
+- [ ] Repeat CI and candidate verification for a changed commit. Exercise
+  native UDP, repeated network interruption, sustained high-bitrate
+  ten-viewer load across independent networks and relay headroom.
+  Verify certificate renewal including propagation from Caddy to coturn.
 - [ ] Complete the interactive [hardware matrix](TESTING.md) on Windows
   and Linux. Include monitor removal, audio-device changes, physical audio
   exclusion, suspend through expiry, Wi-Fi changes, multiple GPU drivers,
   portal and PipeWire behavior, and WebKit media on a supported device.
 - [ ] Confirm the measured operating envelope and playback indicators in
-  staging. Test public DNS, Caddy, TURN firewall rules and rollback.
+  staging and verify alert delivery.
   Sign final artifacts with authorized publisher credentials and verify
   installation and upgrade in disposable profiles before distribution.
 
-No live deployment, external infrastructure change, signing with publisher
-credentials or publication is part of these local results.
+The existing public host now serves staging. No publisher signing or
+release publication was performed.

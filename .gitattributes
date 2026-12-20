@@ -1,0 +1,8 @@
+*.sh text eol=lf
+scripts/*.py text eol=lf
+.env.example text eol=lf
+deploy/Dockerfile text eol=lf
+deploy/*.yaml text eol=lf
+deploy/caddy/Caddyfile text eol=lf
+deploy/monitoring/* text eol=lf
+deploy/coturn/turnserver.conf text eol=lf

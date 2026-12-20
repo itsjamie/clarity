@@ -24,7 +24,7 @@ Signing produces a detached SHA256SUMS.asc over the manifest. Keep it beside SHA
 
 ## Running the reviewed server image
 
-After release approval, on a Linux amd64 host with the deployment files and environment configured per [deployment](DEPLOYMENT.md), import the trusted publisher public key into GnuPG. Set `SIGNING_FINGERPRINT` from the independently verified fingerprint. Check out the approved commit, then verify the signed bundle, load the image and check its immutable local Docker image ID. The local ID is distinct from a registry manifest digest. Preserve the previous bundle and matching deployment configuration before upgrading.
+After release approval, on a Linux amd64 host with the deployment files and environment configured per [deployment](DEPLOYMENT.md), import the trusted publisher public key into GnuPG. Set `SIGNING_FINGERPRINT` from the independently verified fingerprint. Check out the approved commit, then verify the signed bundle, load the image and check its immutable local Docker image ID. Docker stores can report a configuration or manifest digest. The check below requires Python 3. Preserve the previous bundle and matching deployment configuration before upgrading.
 
 ```bash
 unset CLARITY_IMAGE
@@ -32,12 +32,19 @@ bundle=/path/to/extracted-candidate
 bash scripts/release.sh verify "$bundle" "$SIGNING_FINGERPRINT" &&
   test "$(cat "$bundle/COMMIT")" = "$(git rev-parse HEAD)" &&
   tag=$(cat "$bundle/IMAGE") &&
-  docker load -i "$bundle/clarity-server-${tag#clarity-share:}-linux-amd64.tar.gz" &&
-  test "$(docker image inspect "$tag" --format '{{.Id}}')" = "$(cat "$bundle/IMAGE_ID")" &&
+  archive="$bundle/clarity-server-${tag#clarity-share:}-linux-amd64.tar.gz" &&
+  docker load -i "$archive" &&
+  python3 scripts/check-loaded-image.py "$archive" "$tag" "$(cat "$bundle/IMAGE_ID")" &&
   export CLARITY_IMAGE="$tag"
 ```
 
-Stop on any error. Only a successful chain exports `CLARITY_IMAGE`. Create a local Compose override named `deploy/release.local.yaml` with the following content.
+Stop on any error. Only a successful chain exports `CLARITY_IMAGE`.
+If the loaded ID differs from IMAGE_ID, the helper requires the loaded
+manifest in the signed archive's OCI index, verifies the manifest and
+configuration digests, and checks the ordered filesystem layer IDs.
+Never accept the tag alone or skip signature verification.
+
+Create a local Compose override named `deploy/release.local.yaml` with the following content.
 
 ```yaml
 services:
