@@ -25,7 +25,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::signaling::{Backoff, ensure_crypto_provider, server_host, wait_out};
+use crate::signaling::{Backoff, server_host, wait_out};
 
 pub use crate::signaling::Signer;
 
@@ -102,7 +102,6 @@ pub struct PresenceSession {
 
 impl PresenceSession {
     pub fn connect(config: PresenceConfig) -> (Self, mpsc::UnboundedReceiver<PresenceEvent>) {
-        ensure_crypto_provider();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let worker = tokio::spawn(run(config, command_receiver, events)).abort_handle();

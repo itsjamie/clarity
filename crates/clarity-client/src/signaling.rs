@@ -173,7 +173,6 @@ pub(crate) enum ResumeOffer {
 
 impl SignalingClient {
     pub fn connect(config: SignalingConfig) -> (Self, mpsc::UnboundedReceiver<SignalingEvent>) {
-        ensure_crypto_provider();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (resume_offer, offer) = watch::channel(ResumeOffer::Skip);
@@ -260,16 +259,24 @@ pub(crate) fn server_host(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// rustls requires a process-level crypto provider before the first TLS
-/// handshake and aborts the connection task with a panic otherwise. Installing
-/// can lose the race to a host application that picked its own provider; that
-/// is fine, so the result is ignored.
-pub(crate) fn ensure_crypto_provider() {
-    use std::sync::OnceLock;
-    static INSTALL: OnceLock<()> = OnceLock::new();
-    INSTALL.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+// Cargo enables a single provider. Rustls selects it automatically unless
+// the embedding application already installed its own.
+#[tokio::test]
+async fn native_tls_starts_a_handshake_without_explicit_provider_selection() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 22); // TLS handshake record
+    };
+    let client = tokio_tungstenite::connect_async(format!("wss://{address}/"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let ((), result) = tokio::join!(server, client);
+        assert!(result.is_err()); // The fixture closes before sending a certificate.
+    })
+    .await
+    .unwrap();
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
