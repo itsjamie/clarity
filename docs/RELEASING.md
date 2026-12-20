@@ -37,7 +37,18 @@ bash scripts/release.sh verify "$bundle" "$SIGNING_FINGERPRINT" &&
   export CLARITY_IMAGE="$tag"
 ```
 
-Stop on any error. Only a successful chain exports `CLARITY_IMAGE`. Create a local Compose override named `deploy/release.local.yaml` with the following content.
+Stop on any error. Only a successful chain exports `CLARITY_IMAGE`.
+If only the ID comparison fails, check which image store Docker uses.
+Some containerd-backed hosts report the OCI manifest digest where the
+builder recorded a configuration digest. Never accept the tag alone.
+After successful signature and archive verification, confirm the loaded
+ID matches the intended platform manifest in the archive's index.json.
+Hash that manifest blob and verify its configuration digest equals IMAGE_ID.
+Verify the loaded root filesystem layers against the configuration's
+ordered diff IDs. Stop if the relationship cannot be established. Record
+both digests before exporting the verified tag as `CLARITY_IMAGE`.
+
+Create a local Compose override named `deploy/release.local.yaml` with the following content.
 
 ```yaml
 services:

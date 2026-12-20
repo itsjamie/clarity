@@ -122,21 +122,45 @@ spot-checked. This measures synthetic direct VP8 continuity and cleanup.
 It does not establish frame rate, sustained relay capacity, physical
 capture reliability or behavior during suspend.
 
+## Hetzner staging rehearsal, 2026-12-20
+
+- [x] Deployed the unsigned candidate from `0228239` on a two-vCPU Linux
+  host after archiving the previous image and configuration. Verified the
+  archive checksum and the OCI manifest, configuration and layer digests.
+  Reverted to the previous image, checked health, then redeployed the
+  candidate. Prometheus reported the app up, Grafana reported a healthy
+  database and public /metrics returned 404.
+- [x] With a presenter and viewer connected and a 12-second test drain,
+  SIGTERM produced 503 for readiness and room creation and 200 for health.
+  The app stopped in 13 seconds with exit code zero. The continuous
+  playback probe saw the peer close and exited with its media-loss error
+  after shutdown, as expected for this interruption.
+- [x] From Windows, Chromium decoded synthetic video over forced relay
+  using UDP (30 seconds), TCP (ten viewers for two minutes) and TLS
+  (25 seconds). All ten TCP viewers progressed and refreshed credentials.
+  A native viewer decoded both motion and audio during a 45-second run
+  with a browser presenter, 20-second credentials and an ICE restart
+  after renewal. Both selected relay candidates. Only the browser's
+  transport was confirmed as UDP. These clients shared one Windows host.
+- [x] Corrected CRLF in the staging coturn startup files. The candidate
+  returned 404 for direct requests to four frontend routes. A staging
+  Caddy rewrite serves the index for those paths until the server fix
+  ships. Retest without that override on the next candidate.
+
 ## External release gates
 
-- [ ] Rehearse the monitored Compose upgrade, drain and rollback with the
-  archived image. Repeat CI and candidate verification if the commit changes.
-- [ ] Check TURN paths across real networks, certificate renewal, port and bandwidth
-  headroom and sustained ten-viewer load on the deployment host. Include
-  native UDP, mixed-client rotation and repeated network interruption.
+- [ ] Repeat CI and candidate verification for a changed commit. Exercise
+  native UDP, repeated network interruption, sustained high-bitrate
+  ten-viewer load across independent networks and relay headroom.
+  Verify certificate renewal including propagation from Caddy to coturn.
 - [ ] Complete the interactive [hardware matrix](TESTING.md) on Windows
   and Linux. Include monitor removal, audio-device changes, physical audio
   exclusion, suspend through expiry, Wi-Fi changes, multiple GPU drivers,
   portal and PipeWire behavior, and WebKit media on a supported device.
 - [ ] Confirm the measured operating envelope and playback indicators in
-  staging. Test public DNS, Caddy, TURN firewall rules and rollback.
+  staging and verify alert delivery.
   Sign final artifacts with authorized publisher credentials and verify
   installation and upgrade in disposable profiles before distribution.
 
-No live deployment, external infrastructure change, signing with publisher
-credentials or publication is part of these local results.
+The existing public host now serves staging. No publisher signing or
+release publication was performed.
