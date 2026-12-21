@@ -6,7 +6,10 @@ per-viewer WebRTC connections and optional TURN. A restart loses rooms.
 Local measurements support staging trials with synthetic content. They
 do not establish a public concurrency or bandwidth guarantee.
 
-## Private friend group trial — NO-GO
+## Private group technical readiness — NO-GO
+
+The user will run the friend-group trial separately after the technical
+work. Trial feedback is outside this checklist.
 
 - [x] Phase 1 increment. Authenticated [group management](GROUPS.md),
   SQLite WAL, bounded requests, key pinning, roles, channels and single-use
@@ -429,7 +432,6 @@ do not establish a public concurrency or bandwidth guarantee.
   stale text with timer polling and pushes suppressed. Three runs after
   the fix showed the edit while preserving the draft and scroll position.
 - [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
-  Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).
   Ten local Chromium profiles exchanged voice on LiveKit. One viewer
   decoded both synthetic screens and a 440 Hz display tone. Muting the
@@ -922,6 +924,16 @@ do not establish a public concurrency or bandwidth guarantee.
   and two 1080p screens. Chromium counted two freezes totaling 6.0 seconds
   including startup. This is partial evidence only. The eight-hour run
   was discontinued and has no passing result.
+- [x] Phase 6. Candidate `fe41b18` built on Windows and as a production
+  image on isolated Hetzner staging. Chromium compared eight direct routes
+  and the complete web asset directory with the Windows release server,
+  loaded the bundled fonts and verified linked history across two restarts.
+  Guest admission passed in Chromium, Firefox and WebKit. Ten local
+  Chromium guest viewers decoded video while one degraded and left.
+  The read-only Linux container served eight routes, all three font files
+  and their notices. Backup and both restore modes failed cleanly on a
+  64 KiB volume and succeeded on an 8 MiB retry. These disposable checks
+  used synthetic data and left the existing staging services running.
 - [ ] Phase 6. Verify external notification delivery. Confirm billed
   cost and physical network handoff.
 
