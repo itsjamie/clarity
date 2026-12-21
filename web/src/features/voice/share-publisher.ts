@@ -82,8 +82,6 @@ export class SharePublisher {
       const capture: Capture = { stream, ticket, publications: [] };
       this.#capture = capture;
       video.addEventListener('ended', () => this.#send({ kind: 'ended', ticket }), { once: true });
-      video.contentHint = profile;
-      if (profile === 'text' && video.contentHint !== 'text') video.contentHint = 'detail';
       const sound = audio ? stream.getAudioTracks()[0] : undefined;
       for (const track of stream.getTracks()) {
         if (track !== video && track !== sound) track.stop();
@@ -92,13 +90,21 @@ export class SharePublisher {
         if (this.#capture !== capture) return;
         const participant = this.#room.localParticipant;
         const { width = 0, height = 0 } = video.getSettings();
+        const hd = Math.min(width, height) >= 720;
+        // Chromium can stall the high HD Text encoder at startup with
+        // text/detail hints. Keep resolution via degradationPreference.
+        video.contentHint = hd ? 'motion' : profile;
+        if (!hd && profile === 'text' && video.contentHint !== 'text') video.contentHint = 'detail';
         capture.publications.push(await participant.publishTrack(video, {
           source: Track.Source.ScreenShare, simulcast: true,
           screenShareEncoding: { priority: 'low', maxBitrate: fps === 60 ? 6_000_000 : 4_000_000, maxFramerate: fps },
-          // Halving both axes makes small text unreadable. For HD text,
-          // spend the fallback budget on pixels and update less often.
-          screenShareSimulcastLayers: profile === 'text' && Math.min(width, height) >= 720
-            ? [new VideoPreset(1920, 1080, 450_000, 5, 'low')] : undefined,
+          // Budget both fallbacks together. Text retains glyphs at 5 fps.
+          // Motion gives up half of each axis for more frequent updates.
+          screenShareSimulcastLayers: !hd ? undefined : [
+            profile === 'text'
+              ? new VideoPreset(1920, 1080, 225_000, 5, 'low')
+              : new VideoPreset(Math.floor(width / 2), Math.floor(height / 2), 350_000, 24, 'low'),
+          ],
           degradationPreference: profile === 'text' ? 'maintain-resolution' : 'maintain-framerate',
         }));
         if (this.#capture !== capture) return;

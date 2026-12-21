@@ -173,20 +173,24 @@ a score above 0.80. The Motion source moves a rectangle at a requested
 over three seconds, with full resolution checked at both ends. The lab
 uses browser frame callbacks and scrolls the video into view to avoid
 background rendering suppression. These thresholds describe this synthetic
-check only. Manual saving on HD Text requests a 450 kbps, 5 fps layer
+check only. Manual saving on HD Text requests a 225 kbps, 5 fps layer
 at up to 1080p. The test checks the readout, repeats the glyph comparison
 and restores Auto. It then requests 540p on Motion and verifies that
-Text stays at 1080p. Real desktop legibility, sustained gaming load and
+Text stays at 1080p. HD Motion budgets 350 kbps and up to 24 fps at
+half width and height. These encoder limits exclude audio, retransmits
+and transport overhead. Real desktop legibility, sustained gaming load and
 WAN loss still need separate measurements.
 
 The standalone quality run also alternates Save bandwidth and Auto
 four times on the original connection. Each switch has 15 seconds to
 reach 1–6 fps or 8–12 fps respectively at 1080p with glyph fidelity
 above 0.80. These ranges apply to the moving 10 fps Text fixture.
-The log includes the viewer readout, the browser's estimated outgoing
-capacity when available and encoder frame counts and limit reasons per
-layer. Compare successive counts. An enabled layer can stop producing
-frames even when the viewer reports zero packet loss.
+Each switch requires a new played frame. After each pair of switches,
+another listener must receive fresh energy from all nine microphones.
+The log includes time since the first sample, played frame count, viewer
+readout, estimated outgoing capacity when available and encoder limits
+and frame counts per layer. Compare successive samples. An enabled layer
+can stop producing frames even when the viewer reports zero packet loss.
 
 In a Windows loopback failure, the high layer stopped at 21 frames
 before the first quality change. Chromium reported a bandwidth limit
@@ -199,6 +203,18 @@ estimate grew from 882 to 4,648 kbps. The high layer had encoded only
 these experiments changed the shipped encoding configuration. Compare
 the time of encoder recovery with the viewer's two-second sampling
 window before attributing a delay to the relay or viewer.
+
+With both endpoints sampled, the original Text encoder stayed at 22
+frames for 13.7 seconds after Auto while the low layer advanced by 69.
+The reported upload estimate held at 517 kbps for nearly 12 seconds.
+Scaling the high bitrate to capture rate missed the deadline on run
+four. Using the detail hint missed it on run three. The browser now
+uses the motion hint for HD sources and keeps the Text profile's
+resolution preference and 30 fps ceiling. With the original bitrates
+this passed 20 returns to Auto across five calls. A constrained call
+then showed Motion settling at 7–8 fps. Reducing the Text fallback
+alone reproduced that result on the second attempt. The combined
+fallback limits leave more of the constrained link available to audio.
 
 ### Constrained viewer
 

@@ -6,6 +6,7 @@ afterEach(() => { vi.unstubAllGlobals(); });
 
 function setup(width = 1920, height = 1080) {
   const video = Object.assign(new EventTarget(), {
+    contentHint: '',
     getSettings: () => ({ width, height }), stop: vi.fn(), enabled: true,
   });
   const sound = { stop: vi.fn(), enabled: true };
@@ -59,21 +60,39 @@ it('pauses both tracks immediately and stops both when the captured surface ends
 it('preserves HD glyph detail on the low rate text layer', async () => {
   const { publisher, video, publishTrack } = setup();
   await publisher.start('text', false);
+  expect(video.contentHint).toBe('motion');
   expect(publishTrack).toHaveBeenCalledWith(video, expect.objectContaining({
+    screenShareEncoding: { priority: 'low', maxBitrate: 4_000_000, maxFramerate: 30 },
     screenShareSimulcastLayers: [expect.objectContaining({
       width: 1920, height: 1080,
-      encoding: { maxFramerate: 5, maxBitrate: 450_000, priority: 'low' },
+      encoding: { maxFramerate: 5, maxBitrate: 225_000, priority: 'low' },
     })],
     degradationPreference: 'maintain-resolution',
   }));
   publisher.stop();
 });
 
+it.each([[1920, 1080], [720, 1280]])('bounds Motion fallback for %ix%i without capping the high layer', async (width, height) => {
+  const { publisher, video, publishTrack } = setup(width, height);
+  await publisher.start('motion', false);
+  expect(video.contentHint).toBe('motion');
+  expect(publishTrack).toHaveBeenCalledWith(video, expect.objectContaining({
+    screenShareEncoding: { priority: 'low', maxBitrate: 6_000_000, maxFramerate: 60 },
+    screenShareSimulcastLayers: [expect.objectContaining({
+      width: width / 2, height: height / 2,
+      encoding: { maxFramerate: 24, maxBitrate: 350_000, priority: 'low' },
+    })],
+    degradationPreference: 'maintain-framerate',
+  }));
+  publisher.stop();
+});
+
 it.each([
-  ['motion', 1920, 1080], ['text', 640, 360],
+  ['motion', 640, 360], ['text', 640, 360],
 ] as const)('keeps the default smaller layer for %s at %ix%i', async (profile, width, height) => {
   const { publisher, video, publishTrack } = setup(width, height);
   await publisher.start(profile, false);
+  expect(video.contentHint).toBe(profile);
   expect(publishTrack).toHaveBeenCalledWith(video, expect.objectContaining({
     simulcast: true, screenShareSimulcastLayers: undefined,
   }));

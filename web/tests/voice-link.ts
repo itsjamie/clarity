@@ -97,7 +97,7 @@ type Link = Awaited<ReturnType<typeof viewerLink>>;
 
 type LabWindow = Window & { peers: RTCPeerConnection[]; microphones?: string[] };
 
-export async function textLayers(presenter: Page) {
+async function textLayers(presenter: Page) {
   return presenter.evaluate(async () => {
     const layers = [];
     let availableKbps: number | undefined;
@@ -116,13 +116,46 @@ export async function textLayers(presenter: Page) {
           report.forEach((row: RTCOutboundRtpStreamStats) => {
             if (row.type === 'outbound-rtp' && row.rid === encoding.rid) stats = row;
           });
-          layers.push({ max: encoding.maxFramerate, active: encoding.active, fps: stats?.framesPerSecond,
+          layers.push({ max: encoding.maxFramerate, cap: encoding.maxBitrate, active: encoding.active, fps: stats?.framesPerSecond,
             frames: stats?.framesEncoded, keys: stats?.keyFramesEncoded, limit: stats?.qualityLimitationReason });
         }
       }
     }
     return { availableKbps, layers };
   });
+}
+
+// Record both ends of a switch. The viewer readout averages two seconds
+// and can still show the old rate after the high encoder has restarted.
+export async function checkTextSwitch(presenter: Page, text: Locator, stats: Locator,
+  quality: Locator, cycle: number, mode: 'auto' | 'saving') {
+  const expected = mode === 'auto'
+    ? /1920x1080 .* (?:[89]|1[0-2]) fps .* kbps/ : /1920x1080 .* [1-6] fps .* kbps/;
+  const started = performance.now();
+  const sample = async () => {
+    const [sender, frames, readout] = await Promise.all([
+      textLayers(presenter),
+      text.evaluate((video: HTMLVideoElement) => {
+        const { totalVideoFrames, droppedVideoFrames } = video.getVideoPlaybackQuality();
+        return totalVideoFrames - droppedVideoFrames;
+      }),
+      stats.innerText(),
+    ]);
+    return { ms: Math.round(performance.now() - started), frames, readout, ...sender };
+  };
+  const before = await sample();
+  const timeline = [before];
+  await quality.selectOption(mode);
+  try {
+    await expect.poll(async () => {
+      const point = await sample();
+      timeline.push(point);
+      return point.frames > before.frames ? point.readout : 'waiting for a new frame';
+    }, { timeout: 15_000, intervals: [250, 500, 750] }).toMatch(expected);
+    expect(await glyphFidelity(text)).toBeGreaterThan(0.80);
+  } finally {
+    console.log('Text switch', cycle, mode, JSON.stringify(timeline));
+  }
 }
 
 // Pin only microphone tracks before either presenter publishes display audio.

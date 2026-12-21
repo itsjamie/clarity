@@ -381,15 +381,27 @@ do not establish a public concurrency or bandwidth guarantee.
   The X11 client found its mapped viewport, requested a window-manager
   close and observed both original textures consuming new frames inline.
   Both Windows opt-in tests passed again, including the F8 conflict check.
+- [x] Phase 4. [Browser layer switching](VOICE-LAB.md#constrained-viewer).
+  With the HD motion hint and both fallback budgets, three ten-profile
+  Chromium calls on Windows passed 12 returns to Auto at 1080p in
+  1.54–3.84 seconds. Initial glyph scores ranged from 0.895 to 0.933.
+  All switches cleared 0.80 and a listener measured fresh energy on nine
+  microphones after each cycle. Full-size Motion started at 21–23.7 fps.
+- [x] Phase 4. Two separate loopback calls with the same HD parameters
+  passed the UDP interruption and 1.2 Mbps downstream test. Capped
+  samples retained 1080p Text and at least 0.935 glyph fidelity. All
+  nine microphones advanced in each interval. Worst concealment in one
+  interval reached 4.3%. Motion still froze for up to 3.12 seconds in
+  a sample. After the cap lifted, both screens reached 1080p with
+  advancing Text and Motion above 20 fps after 2.03 and 28.30 seconds.
+  The second run still showed only 10 new Text frames in two seconds.
 - [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
   links. Reduce freeze time during abrupt drops without degrading voice,
-  full-rate Motion or text legibility. Restore full Text frame rate
-  reliably within 15 seconds of returning to Auto. [Layer measurements](VOICE-LAB.md#constrained-viewer)
-  identified publisher bandwidth limitation despite zero reported
-  downstream loss. Three configuration experiments still reproduced
-  missed deadlines. The standalone quality lab now checks repeated switches.
+  full-rate Motion or text legibility. Confirm the 15-second Auto target
+  across real capture sources and networks. Verify full Text frame rate
+  after automatic recovery from congestion separately from manual switches.
 - [x] Phase 5. Channel, DM and archive search on browser and desktop.
   Store tests cover paging, revoked access, blocks, edits, deletion and unread
   counts. Client tests cover filter preservation and read suppression.
