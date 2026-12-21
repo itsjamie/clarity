@@ -1,5 +1,8 @@
 # Capacity and load tests
 
+The [voice experiment](VOICE-LAB.md) records the separate ten-peer local
+mesh and forwarding results. The room limits below apply to guest shares.
+
 ## Admission limits
 
 All budgets are per server process. Rate limits use an IPv4 address or

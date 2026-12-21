@@ -34,8 +34,11 @@ do not establish a public concurrency or bandwidth guarantee.
   types, the production frontend build and three Chromium flows passed.
 - [ ] Live voice and sharing indicators, sidebar integration, desktop
   interaction, production volume and restore verification.
-- [ ] Phase 2. Compare SFU and direct voice, then validate ten participants,
-  controls, reconnect and audio isolation across web and desktop.
+- [x] Phase 2 [local ten-peer comparison](VOICE-LAB.md). One upstream
+  per speaker reduced measured ICE upload from 470 to 48 kbps per person.
+- [ ] Phase 2. Implement and authorize voice. Validate ten participants,
+  controls, reconnect and audio isolation across web and desktop. Measure
+  TURN, WAN quality, host capacity and cost on staging.
 - [ ] Phase 3. Durable channels and DMs, offline delivery and read state.
   Run the consenting friend trial and record feedback.
 - [ ] Phase 4. Two concurrent shares inside a ten-person call.
