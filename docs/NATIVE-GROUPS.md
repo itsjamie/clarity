@@ -49,6 +49,10 @@ before them read. **Mark read** also works if all unread posts are on
 earlier pages. This updates all linked devices on the selected account.
 **Retry send** uses the original ID after an interrupted request. Leaving
 Groups or starting a management action can discard an unsent draft.
+Use **Edit** to change one of your own messages or **Delete** to start
+a confirmed deletion. Reload history after a conflicting change on
+another device. A successful change returns to the latest page and leaves
+your separate outgoing draft intact.
 Review [who can read stored messages](GROUPS.md#text-channels) before posting.
 
 ## Managing a group

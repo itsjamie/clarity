@@ -12,6 +12,9 @@ fn upgrading_existing_members_preserves_their_offline_backlog() {
         "DROP TRIGGER initialize_reads;
         DROP TABLE channel_reads;
         DROP INDEX channel_history;
+        ALTER TABLE channel_messages DROP COLUMN deleted;
+        ALTER TABLE channel_messages DROP COLUMN editor;
+        ALTER TABLE channel_messages DROP COLUMN revision;
         CREATE INDEX channel_history ON channel_messages(channel,sequence);
         PRAGMA user_version=7;",
     )

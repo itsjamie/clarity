@@ -370,7 +370,7 @@ There is no automatic redial. The next user action can open a new socket.
 ## Text channel history
 
 - [Browser ChannelState](../web/src/features/groups/channel-machine.ts)
-  starts closed. A matching History, MarkRead or PostMessage response with the right
+  starts closed. A matching history, read, post, edit or delete response with the right
   channel, group and acknowledgement opens one page. GroupsState serializes
   all commands. A five-second refresh replaces the same page. Sending
   returns to latest. On a transport loss or transient post failure Retry
@@ -386,6 +386,18 @@ There is no automatic redial. The next user action can open a new socket.
   refresh or a post. Failed transport and throttling enter Retry with the
   original request. A denial or malformed reply clears the draft and enters
   terminal Denied until a new conversation opens.
+- [Browser Editor](../web/src/features/groups/channel-machine.ts) starts
+  reading an owned message. Edit creates an independent draft. Input
+  changes the draft, cancel discards it and a different revision or
+  removal retires the editor. Delete uses a confirmation dialog.
+- [Desktop Change](../crates/clarity-desktop/src/message_change.rs) starts
+  Idle. Editing or Confirming binds an owned post ID and revision. A
+  changed target requires dismissal. Cancel or submission clears the
+  editor. Only a matching target can submit. Failures retry history.
+- Edits and confirmed deletions return the latest page without resetting
+  the composer. SQLite checks visibility, ownership and revision inside
+  the transaction. Repeating the same change against the preceding
+  revision has no effect. Deleted posts remain hidden until pruned.
 - Both clients advance only through the last displayed ID of the latest
   page. Automatic submission requires focus, the bottom in view and an
   unread message on that page. Explicit marks can cover older unread

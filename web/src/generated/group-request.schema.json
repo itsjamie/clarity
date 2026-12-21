@@ -37,6 +37,72 @@
         {
           "type": "object",
           "properties": {
+            "body": {
+              "type": "string"
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "editMessage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messageId",
+            "revision",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "deleteMessage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messageId",
+            "revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "channelId": {
               "type": "string"
             },

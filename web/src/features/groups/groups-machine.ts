@@ -1,5 +1,5 @@
 import type { GroupCommand, GroupError, GroupResponse, GroupSnapshot } from '@/generated/protocol';
-import { canRead, matchesPage } from './channel-machine';
+import { canRead, isChannelCommand, matchesPage } from './channel-machine';
 
 type Notice =
   | { kind: 'none' }
@@ -66,10 +66,10 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'loading', requestId };
       }
       if (state.kind !== 'ready') return state;
-      if ((command.type === 'history' || command.type === 'postMessage' || command.type === 'markRead') && !canRead(state.groups, command)) return state;
+      if (isChannelCommand(command) && !canRead(state.groups, command)) return state;
       return {
         kind: 'pending', requestId, command, groups: state.groups,
-        notice: ['list', 'refreshVoice', 'history', 'postMessage', 'markRead'].includes(command.type) ? state.notice : { kind: 'none' },
+        notice: isChannelCommand(command) || command.type === 'list' || command.type === 'refreshVoice' ? state.notice : { kind: 'none' },
       };
     }
     case 'response': {
@@ -99,7 +99,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
       const command = state.kind === 'pending' ? state.command.type : 'list';
-      if (state.kind === 'pending' && (state.command.type === 'history' || state.command.type === 'postMessage' || state.command.type === 'markRead')) {
+      if (state.kind === 'pending' && isChannelCommand(state.command)) {
         if (!matchesPage(state.command, result.reply)) return { kind: 'failed', error: 'connection' };
         return { kind: 'ready', groups: state.groups, notice: state.notice };
       }

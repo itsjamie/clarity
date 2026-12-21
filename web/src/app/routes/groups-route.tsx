@@ -7,7 +7,7 @@ import type { GroupCommand, GroupError, GroupSnapshot, IceConfiguration } from '
 import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { GroupsClient } from '@/features/groups/groups-client';
-import { validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
@@ -414,6 +414,46 @@ function ReadBoundary({ command, send }: { command: Extract<GroupCommand, { type
   return <span className="groups-read-boundary" ref={end} aria-hidden="true" />;
 }
 
+function OwnMessage({ groupId, channelId, messageId, revision, body, send, busy }: {
+  groupId: string; channelId: string; messageId: string; revision: number;
+  body: string; send: Send; busy: boolean;
+}) {
+  const [state, dispatch] = useReducer(editTransition, { kind: 'reading' });
+  const target = { groupId, channelId, messageId, revision };
+  if (state.kind === 'reading') return (
+    <>
+      <p dir="auto">{body}</p>
+      <div className="groups-row">
+        <button type="button" className={ghost} disabled={busy}
+          onClick={() => dispatch({ kind: 'edit', body })}>Edit message</button>
+        <button type="button" className={danger} disabled={busy} onClick={() => {
+          if (window.confirm('Delete this message for everyone in the channel?')) {
+            send({ type: 'deleteMessage', ...target });
+          }
+        }}>Delete message</button>
+      </div>
+    </>
+  );
+  const valid = state.body !== body && validMessage(state.body);
+  return (
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (!busy && valid) send({ type: 'editMessage', ...target, body: state.body });
+    }}>
+      <label className="shell-field">Edit message
+        <textarea rows={3} maxLength={1500} value={state.body}
+          onChange={event => dispatch({ kind: 'input', body: event.target.value })} />
+      </label>
+      <div className="groups-row">
+        <span>{new TextEncoder().encode(state.body).length} / 1,500 bytes</span>
+        <button type="submit" className={accent} disabled={busy || !valid}>Save changes</button>
+        <button type="button" className={ghost} disabled={busy}
+          onClick={() => dispatch({ kind: 'cancel' })}>Cancel edit</button>
+      </div>
+    </form>
+  );
+}
+
 function TextChannel({ groupId, channel, code, chat, send, closeChat, busy }: {
   busy: boolean;
   groupId: string; channel: GroupSnapshot['channels'][number]; code: string;
@@ -460,7 +500,11 @@ function TextChannel({ groupId, channel, code, chat, send, closeChat, busy }: {
               {index === firstUnread && <div className="groups-divider" role="separator" aria-label="New messages">New messages</div>}
               <strong>{message.author === code ? 'You' : contacts.find(person => person.code === message.author)?.name ?? message.author}</strong>
               {' '}<time>{new Date(message.sentAt * 1000).toLocaleString()}</time>
-              <p dir="auto">{message.body}</p>
+              {!!message.revision && <small> Edited</small>}
+              {message.author === code && message.revision !== undefined
+                ? <OwnMessage key={message.revision} groupId={groupId} channelId={channelId} messageId={message.id}
+                    revision={message.revision} body={message.body} send={send} busy={busy} />
+                : <p dir="auto">{message.body}</p>}
               {read.kind === 'available' && !busy && message.id === read.command.through &&
                 <ReadBoundary command={read.command} send={send} />}
             </li>

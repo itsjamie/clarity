@@ -5,6 +5,28 @@ type Post = Extract<GroupCommand, { type: 'postMessage' }>;
 type History = Extract<GroupCommand, { type: 'history' }>;
 type MarkRead = Extract<GroupCommand, { type: 'markRead' }>;
 type Messages = Extract<GroupReply, { type: 'messages' }>;
+type Change = Extract<GroupCommand, { type: 'editMessage' | 'deleteMessage' }>;
+type ChannelCommand = History | Post | MarkRead | Change;
+
+export function isChannelCommand(command: GroupCommand): command is ChannelCommand {
+  return command.type === 'history' || command.type === 'postMessage' || command.type === 'markRead' ||
+    command.type === 'editMessage' || command.type === 'deleteMessage';
+}
+
+/** Each own message revision starts in reading. Edit copies its body into
+ * an independent draft. Typing changes only that draft, and cancel discards
+ * it. Submission retains the draft until a fresh revision, deletion or
+ * departure retires the keyed editor. No draft is automatically replayed. */
+export type Editor = { kind: 'reading' } | { kind: 'editing'; body: string };
+type EditorEvent = { kind: 'edit' | 'input'; body: string } | { kind: 'cancel' };
+
+export function editTransition(state: Editor, event: EditorEvent): Editor {
+  switch (event.kind) {
+    case 'edit': return state.kind === 'reading' ? { kind: 'editing', body: event.body } : state;
+    case 'input': return state.kind === 'editing' ? { kind: 'editing', body: event.body } : state;
+    case 'cancel': return { kind: 'reading' };
+  }
+}
 
 /** Older, empty or fully read pages have no target. Latest unread pages
  * offer one automatic advance through the rendered tail. An attempt leaves
@@ -30,7 +52,8 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
 
 /**
  * Closed has no private data. A matching history or send reply opens one page.
- * A refresh replaces that page, and successful sends move to latest. Only the
+ * A refresh replaces that page. Successful sends, edits and deletes move
+ * to latest. Stale edits retain the composer until the new page arrives. Only the
  * last confirmed nonce resets the composer. Interrupted sends retain just the
  * original post for explicit retry on the same account after reauthorization.
  * Close, policy denial, removal and blocks discard the page and any retry.
@@ -41,12 +64,12 @@ export type ChannelState =
   | { kind: 'page'; page: Messages; query: History; lastSent?: string; read: ReadMarker }
   | { kind: 'retry'; post: Post };
 
-export function canRead(groups: GroupSnapshot[], target: History | Post | MarkRead) {
+export function canRead(groups: GroupSnapshot[], target: ChannelCommand) {
   return groups.some(group => group.id === target.groupId &&
     group.channels.some(channel => channel.id === target.channelId && channel.kind === 'text'));
 }
 
-export function matchesPage(command: History | Post | MarkRead, reply: GroupReply): reply is Messages {
+export function matchesPage(command: ChannelCommand, reply: GroupReply): reply is Messages {
   return reply.type === 'messages' && reply.channelId === command.channelId &&
     reply.groupId === command.groupId && reply.messages.length <= 30 &&
     (command.type === 'postMessage' ? reply.ack === command.nonce : reply.ack === undefined);
@@ -80,9 +103,11 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
   if (prior.kind === 'pending' && next.kind === 'ready' && response?.requestId === prior.requestId) {
     const { command } = prior;
     const { result } = response;
-    if (command.type === 'history' || command.type === 'postMessage' || command.type === 'markRead') {
+    if (isChannelCommand(command)) {
       if (!canRead(next.groups, command)) return closed;
       if (result.type === 'error') {
+        if ((command.type === 'editMessage' || command.type === 'deleteMessage') &&
+            result.error !== 'forbidden') return chat;
         if (result.error === 'unavailable' || result.error === 'rateLimited') {
           if (command.type === 'postMessage') return { kind: 'retry', post: command };
           if (command.type === 'markRead') return chat;

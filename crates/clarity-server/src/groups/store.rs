@@ -62,7 +62,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=8).contains(&version),
+            (0..=9).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -88,6 +88,9 @@ impl Store {
         }
         if version < 8 {
             tx.execute_batch(include_str!("read_positions.sql"))?;
+        }
+        if version < 9 {
+            tx.execute_batch(include_str!("message_changes.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db, 1000))
@@ -162,7 +165,9 @@ impl Store {
         let actor = account.as_str();
         if matches!(
             command,
-            GroupCommand::MarkRead { .. }
+            GroupCommand::EditMessage { .. }
+                | GroupCommand::DeleteMessage { .. }
+                | GroupCommand::MarkRead { .. }
                 | GroupCommand::History { .. }
                 | GroupCommand::PostMessage { .. }
         ) {
@@ -339,7 +344,9 @@ fn authorize_device(
         | ListBlocks => {
             return Ok(());
         }
-        MarkRead { group_id, .. }
+        EditMessage { group_id, .. }
+        | DeleteMessage { group_id, .. }
+        | MarkRead { group_id, .. }
         | History { group_id, .. }
         | PostMessage { group_id, .. }
         | JoinVoice { group_id, .. }
@@ -677,7 +684,9 @@ fn apply(
 ) -> DbResult<Option<(String, String)>> {
     use GroupCommand::*;
     match command {
-        MarkRead { .. }
+        EditMessage { .. }
+        | DeleteMessage { .. }
+        | MarkRead { .. }
         | History { .. }
         | PostMessage { .. }
         | JoinVoice { .. }
@@ -1688,7 +1697,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -2001,7 +2010,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=9").unwrap();
+        db.0.execute_batch("PRAGMA user_version=10").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

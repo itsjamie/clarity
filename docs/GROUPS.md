@@ -151,7 +151,21 @@ and timestamp, and readers can see it as unread again. The same applies
 if a restore lost the original. Check history before resending if the
 channel has turned over or a backup was restored. Drafts and unconfirmed
 sends are in memory only. Closing the view or changing account can discard
-them. No direct messages, editing or individual deletion yet.
+them. Direct messages are still pending.
+
+**Edit message** changes the text of your own post. **Delete message**
+asks for confirmation and removes the post from channel history for
+everyone. Group owners cannot rewrite or delete someone else's post.
+An authorized linked device can change posts by its selected account.
+Saving or deleting returns you to the latest page. Edits preserve the
+original ID, author, time and order, and do not reset anyone's read
+position. Block checks cover both the original and most recent signing
+devices. Clients fetch changes on the next page refresh.
+
+If another device has already changed a message, refresh and review the
+new version before trying again. After a connection loss, check history
+before repeating a change. The server rejects attempts to reuse the
+original send ID after a change while it still retains the record.
 
 Unread badges count visible, retained posts by other accounts, up to **99+**.
 Opening an older page leaves the count alone. A focused chat at the bottom
@@ -166,8 +180,11 @@ current end of the channel, with earlier history available to browse.
 The server operator can read message content, account and signing codes,
 timestamps and send IDs. The application does not encrypt SQLite or provide
 end-to-end encryption for these messages. Deleting a channel or group
-deletes its history. Retention and deletion remove live rows, without
-guaranteeing erasure from disk, WAL, devices or previous backups. Set an
+deletes its history. Individual deletion overwrites the live body and
+hides the row. Metadata including sender, signing codes, timestamp, revision
+and send ID still counts toward retention until the row ages out. Edits
+replace the previous body without keeping a version history. Neither
+operation guarantees erasure from disk, WAL, devices or previous backups. Set an
 encrypted backup expiry policy separately. Restoring an older copy can
 resurrect deleted content. Guest room chat stays ephemeral and separate.
 
@@ -226,6 +243,9 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 9 enables edits and deletion. Existing messages start at revision
+zero. Clients connected to older servers omit the change controls.
 
 Schema 8 adds per-account read positions. Members upgrading from schema 7
 start with visible retained posts from others marked unread, preserving

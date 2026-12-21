@@ -80,6 +80,7 @@ test('create a group, join from another profile and revoke live access', async (
 });
 
 test('channel history survives offline delivery and live access removal closes chat', async ({ page, browser, baseURL }) => {
+  test.setTimeout(60_000);
   await openCreator(page);
   const name = randomUUID();
   await page.getByLabel('Group name', { exact: true }).first().fill(name);
@@ -150,6 +151,23 @@ test('channel history survives offline delivery and live access removal closes c
     await expect(recipient.getByText(response)).toHaveCount(1);
     await expect(recipient.getByText(response)).toBeVisible();
     await expect(sender.getByText(response)).toBeVisible({ timeout: 12_000 });
+    const amended = 'Updated time ' + randomUUID();
+    const draft = sender.getByRole('textbox', { name: 'Message', exact: true });
+    await draft.fill('still writing');
+    await sender.getByRole('button', { name: 'Edit message' }).click();
+    await sender.getByRole('textbox', { name: 'Edit message' }).fill(amended);
+    await sender.getByRole('button', { name: 'Save changes' }).click();
+    await expect(sender.getByText(amended)).toBeVisible();
+    await expect(recipient.getByText(amended)).toBeVisible({ timeout: 12_000 });
+    await expect(recipient.getByText(text)).toHaveCount(0);
+    await expect(recipient.getByRole('listitem').filter({ hasText: amended }).getByRole('button')).toHaveCount(0);
+    await expect(badge).toHaveCount(0);
+    page.once('dialog', dialog => dialog.accept());
+    await sender.getByRole('button', { name: 'Delete message' }).click();
+    await expect(sender.getByText(amended)).toHaveCount(0);
+    await expect(draft).toHaveValue('still writing');
+    await expect(recipient.getByText(amended)).toHaveCount(0, { timeout: 12_000 });
+    await expect(recipient.getByText(response)).toBeVisible();
     page.once('dialog', dialog => dialog.accept());
     await group.getByRole('button', { name: 'Ban', exact: true }).click();
     await expect(recipient).toHaveCount(0);
@@ -583,6 +601,12 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     peer.stdin.write(invitation + '\n');
     await wait('Connected');
     await expect(chat.getByText('Native ready')).toBeVisible({ timeout: 12_000 });
+    peer.stdin.write('edit\n');
+    await expect(chat.getByText('Native updated')).toBeVisible({ timeout: 12_000 });
+    await expect(chat.getByText('Native ready')).toHaveCount(0);
+    peer.stdin.write('delete\n');
+    await expect(chat.getByText('Native updated')).toHaveCount(0, { timeout: 12_000 });
+    await expect(chat.getByText('Browser ready')).toBeVisible();
     await chat.getByRole('button', { name: 'Close chat' }).click();
     // Exceed both the first signaling heartbeat deadline and the lab's
     // initial TURN lifetime before starting native capture.

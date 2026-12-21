@@ -43,7 +43,7 @@ async fn main() {
         panic!("expected group")
     };
     let group = groups.first().unwrap();
-    if std::env::var_os("CLARITY_TEST_CHANNEL").is_some() {
+    let test_post = if std::env::var_os("CLARITY_TEST_CHANNEL").is_some() {
         let text = group
             .channels
             .iter()
@@ -68,8 +68,21 @@ async fn main() {
             body: "Native ready".into(),
         };
         let result = group_command(config(), post).await.expect("post");
-        assert!(matches!(result, GroupReply::Messages {ack:Some(id),..} if id==nonce));
-    }
+        let GroupReply::Messages {
+            ack: Some(id),
+            messages,
+            ..
+        } = result
+        else {
+            panic!("expected posted message")
+        };
+        assert_eq!(id, nonce);
+        let posted = messages.last().unwrap();
+        assert_eq!(posted.revision, Some(0));
+        Some((text.id.clone(), posted.id.clone()))
+    } else {
+        None
+    };
     let voice = group
         .channels
         .iter()
@@ -130,6 +143,22 @@ async fn main() {
                     peers.clear();
                     call = connect(&target.id,Some(call));
                     println!("Switching");
+                }
+                Some(action @ ("edit" | "delete"))=>{
+                    let (channel_id,message_id)=test_post.clone().expect("channel fixture");
+                    let group_id=group.id.clone();
+                    let command=if action=="edit" {
+                        GroupCommand::EditMessage {group_id,channel_id,message_id,revision:0,body:"Native updated".into()}
+                    } else {
+                        GroupCommand::DeleteMessage {group_id,channel_id,message_id,revision:1}
+                    };
+                    let reply=group_command(config(),command).await.expect("change");
+                    let GroupReply::Messages{messages,ack:None,..}=reply else {panic!("expected changed history")};
+                    if action=="edit" {
+                        assert!(matches!(messages.as_slice(),[_,last] if last.revision==Some(1) && last.body=="Native updated"));
+                    } else {
+                        assert!(matches!(messages.as_slice(),[first] if first.body=="Browser ready"));
+                    }
                 }
                 Some("disconnect")=>connections.shutdown().await,
                 Some("tap")=>{

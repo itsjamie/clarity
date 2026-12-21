@@ -225,6 +225,8 @@ impl Groups {
                             command,
                             GroupCommand::List
                                 | GroupCommand::History { .. }
+                                | GroupCommand::EditMessage { .. }
+                                | GroupCommand::DeleteMessage { .. }
                                 | GroupCommand::MarkRead { .. }
                                 | GroupCommand::PostMessage { .. }
                                 | GroupCommand::ListDevices
@@ -236,6 +238,8 @@ impl Groups {
                                 command,
                                 GroupCommand::SetPresence { .. }
                                     | GroupCommand::PostMessage { .. }
+                                    | GroupCommand::EditMessage { .. }
+                                    | GroupCommand::DeleteMessage { .. }
                                     | GroupCommand::MarkRead { .. }
                             );
                         let now = time::OffsetDateTime::now_utc().unix_timestamp();

@@ -37,6 +37,14 @@
         "id": {
           "type": "string"
         },
+        "revision": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "sentAt": {
           "type": "integer",
           "format": "uint64",

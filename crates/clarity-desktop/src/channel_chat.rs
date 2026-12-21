@@ -9,6 +9,9 @@ use clarity_protocol::{
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+#[path = "message_change.rs"]
+mod message_change;
+use message_change::{Change, Target};
 
 const REFRESH: Duration = Duration::from_secs(5);
 
@@ -27,6 +30,7 @@ pub(super) struct Conversation {
     channel: String,
     editor: Uuid,
     draft: String,
+    change: Change,
     binding: Binding<GroupSession>,
     state: State,
 }
@@ -68,7 +72,9 @@ pub(super) fn channel_label(name: &str, unread: Option<u32>) -> String {
 /// cover unread posts on earlier pages. Pending owns a unique receiver.
 /// Only a matching channel and ack enter Ready. Transient failure clears
 /// history and enters Retry, preserving an unconfirmed post's nonce and
-/// exact draft. Retry after a failed mark reads fresh history instead.
+/// exact draft. Edits and confirmed deletes require the current revision.
+/// A mutation success returns to latest without touching the draft.
+/// Retry after a failed mark, edit or delete reads fresh history instead.
 /// Only explicit retry resends. Denial or malformed replies
 /// enter terminal Denied, scrubbing the draft. Reopen to start over.
 #[derive(Default)]
@@ -93,6 +99,7 @@ enum State {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Request {
+    Apply(Target),
     Read(Option<String>),
     Mark(String),
     Send(String),
@@ -120,6 +127,7 @@ impl Chat {
                 channel: channel.into(),
                 editor: Uuid::new_v4(),
                 draft: String::new(),
+                change: Change::Idle,
                 binding: Binding::Detached,
                 state: State::Initial,
             }))
@@ -195,7 +203,9 @@ impl Chat {
 impl Conversation {
     fn auto_mark(&self, focused: bool, bottom_visible: bool) -> Option<Request> {
         match &self.state {
-            State::Ready { page, .. } if focused && bottom_visible => page.mark(false),
+            State::Ready { page, .. } if focused && bottom_visible && self.change.idle() => {
+                page.mark(false)
+            }
             _ => None,
         }
     }
@@ -210,6 +220,13 @@ impl Conversation {
         let group_id = self.group.clone();
         let channel_id = self.channel.clone();
         let command = match &request {
+            Request::Apply(target) => {
+                let State::Ready { page, .. } = &self.state else {
+                    return None;
+                };
+                self.change
+                    .submit(target, &group_id, &channel_id, &page.messages)?
+            }
             Request::Mark(through) if matches!(&self.state, State::Ready { page,.. } if page.mark(true).as_ref() == Some(&request)) => {
                 GroupCommand::MarkRead {
                     group_id,
@@ -222,12 +239,14 @@ impl Conversation {
                 channel_id,
                 before: before.clone(),
             },
-            Request::Send(nonce) if valid(&self.draft) => GroupCommand::PostMessage {
-                group_id,
-                channel_id,
-                body: self.draft.clone(),
-                nonce: nonce.clone(),
-            },
+            Request::Send(nonce) if self.change.idle() && valid(&self.draft) => {
+                GroupCommand::PostMessage {
+                    group_id,
+                    channel_id,
+                    body: self.draft.clone(),
+                    nonce: nonce.clone(),
+                }
+            }
             _ => return None,
         };
         let previous = match std::mem::take(&mut self.state) {
@@ -246,6 +265,7 @@ impl Conversation {
         if matches!(self.state, State::Pending { .. }) {
             self.finish(Err(GroupError::Unavailable), now);
         } else if matches!(self.state, State::Ready { .. }) {
+            self.change.cancel();
             self.state = State::Retry {
                 request: Request::Read(None),
                 error: GroupError::Unavailable,
@@ -262,7 +282,7 @@ impl Conversation {
         };
         let (before, expected) = match &request {
             Request::Read(before) => (before.clone(), None),
-            Request::Mark(_) => (None, None),
+            Request::Mark(_) | Request::Apply(_) => (None, None),
             Request::Send(nonce) => (None, Some(nonce)),
         };
         self.state = match reply {
@@ -284,6 +304,7 @@ impl Conversation {
                     has_older,
                     before,
                 };
+                self.change.reconcile(&page.messages);
                 // A malformed mark reply must not drive an automatic write loop.
                 if matches!(request, Request::Mark(_))
                     && page.mark(false).as_ref() == Some(&request)
@@ -299,14 +320,24 @@ impl Conversation {
                     due: now + REFRESH,
                 }
             }
+            Err(error @ (GroupError::Conflict | GroupError::NotFound))
+                if matches!(request, Request::Apply(_)) =>
+            {
+                State::Retry {
+                    request: Request::Read(None),
+                    error,
+                }
+            }
             Err(error @ (GroupError::Unavailable | GroupError::RateLimited)) => {
+                self.change.cancel();
                 let request = match request {
-                    Request::Mark(_) => Request::Read(None),
+                    Request::Mark(_) | Request::Apply(_) => Request::Read(None),
                     other => other,
                 };
                 State::Retry { request, error }
             }
             other => {
+                self.change.cancel();
                 self.draft.clear();
                 State::Denied(other.err().unwrap_or(GroupError::Invalid))
             }
@@ -337,33 +368,42 @@ impl Conversation {
                 return None;
             }
             State::Retry { request, error } => {
-                ui.label(explanation(*error));
+                if matches!(error, GroupError::Conflict | GroupError::NotFound) {
+                    ui.label("The message changed or is no longer available. Reload history before trying again.");
+                } else {
+                    ui.label(explanation(*error));
+                }
                 let label = match request {
                     Request::Send(_) => {
                         ui.label("Delivery unconfirmed. Retry reuses the send ID. If the original has expired, retry posts it again.");
                         ui.label(&self.draft);
                         "Retry send"
                     }
-                    Request::Read(_) | Request::Mark(_) => "Retry history",
+                    Request::Read(_) | Request::Mark(_) | Request::Apply(_) => "Retry history",
                 };
                 return ui.button(label).clicked().then(|| request.clone());
             }
         };
         let mut action = None;
+        self.change.notice(ui);
+        let navigate = idle && self.change.idle();
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(idle && page.has_older, egui::Button::new("Older"))
+                .add_enabled(navigate && page.has_older, egui::Button::new("Older"))
                 .clicked()
                 && let Some(first) = page.messages.first()
             {
                 action = Some(Request::Read(Some(first.id.clone())));
             }
-            if ui.add_enabled(idle, egui::Button::new("Latest")).clicked() {
+            if ui
+                .add_enabled(navigate, egui::Button::new("Latest"))
+                .clicked()
+            {
                 action = Some(Request::Read(None));
             }
             if let Some(mark) = page.mark(has_unread)
                 && ui
-                    .add_enabled(idle, egui::Button::new("Mark read"))
+                    .add_enabled(navigate, egui::Button::new("Mark read"))
                     .clicked()
             {
                 action = Some(mark);
@@ -395,6 +435,9 @@ impl Conversation {
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(author);
+                        if message.revision.is_some_and(|revision| revision > 0) {
+                            ui.small("edited");
+                        }
                         if let Ok(stamp) =
                             time::OffsetDateTime::from_unix_timestamp(message.sent_at as i64)
                         {
@@ -407,6 +450,14 @@ impl Conversation {
                         }
                     });
                     let body = ui.add(egui::Label::new(&message.body).wrap());
+                    if let Some(request) = ui
+                        .push_id((&message.id, message.revision), |ui| {
+                            self.change.row(ui, message, code, idle)
+                        })
+                        .inner
+                    {
+                        action = Some(request);
+                    }
                     if i + 1 == page.messages.len() {
                         last_visible = ui.is_rect_visible(body.rect)
                             && ui.clip_rect().contains(body.rect.center_bottom());
@@ -424,6 +475,7 @@ impl Conversation {
         ui.add_enabled(
             can_type,
             egui::TextEdit::multiline(&mut self.draft)
+                .id_salt("channel-composer")
                 .char_limit(1500)
                 .hint_text("Write a message")
                 .desired_width(f32::INFINITY)
@@ -431,7 +483,10 @@ impl Conversation {
         );
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(idle && valid(&self.draft), egui::Button::new("Send"))
+                .add_enabled(
+                    idle && self.change.idle() && valid(&self.draft),
+                    egui::Button::new("Send"),
+                )
                 .clicked()
             {
                 action = Some(Request::Send(Uuid::new_v4().to_string()));
@@ -467,7 +522,7 @@ impl Conversation {
 mod tests {
     use super::*;
 
-    fn reply(ack: Option<&str>) -> Reply {
+    pub(super) fn reply(ack: Option<&str>) -> Reply {
         Ok(GroupReply::Messages {
             group_id: "group".into(),
             channel_id: "text".into(),
@@ -477,13 +532,14 @@ mod tests {
                 body: "hello".into(),
                 sent_at: 42,
                 unread: Some(false),
+                revision: Some(0),
             }],
             ack: ack.map(str::to_owned),
             has_older: true,
         })
     }
 
-    fn open() -> Box<Conversation> {
+    pub(super) fn open() -> Box<Conversation> {
         let mut chat = Chat::Closed;
         chat.toggle("group", "text");
         let Chat::Open(mut c) = chat else { panic!() };

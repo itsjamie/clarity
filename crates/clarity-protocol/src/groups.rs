@@ -113,6 +113,10 @@ pub struct ChannelMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub unread: Option<bool>,
+    // Absent on pre-edit servers. Zero denotes an original post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<u32>,
 }
 
 impl std::fmt::Debug for ChannelMessage {
@@ -131,6 +135,19 @@ impl std::fmt::Debug for ChannelMessage {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    EditMessage {
+        group_id: String,
+        channel_id: String,
+        message_id: String,
+        revision: u32,
+        body: String,
+    },
+    DeleteMessage {
+        group_id: String,
+        channel_id: String,
+        message_id: String,
+        revision: u32,
+    },
     MarkRead {
         group_id: String,
         channel_id: String,

@@ -138,6 +138,53 @@ describe('Groups route', () => {
     unmount();
   });
 
+  it('edits and confirms deletion for the current revision only, preserving the channel draft', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+      ...group, channels: [{ id: 't', kind: 'text', name: 'general' }],
+    }] } } });
+    fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
+    const target = { groupId: 'g', channelId: 't' };
+    const original = { author: identity.friendCode, id: 'm', body: 'before', sentAt: 100, revision: 0 };
+    const others = [
+      { ...original, author: 'peer', id: 'other' },
+      { ...original, id: 'legacy', revision: undefined },
+    ];
+    const page = { type: 'messages', ...target, messages: [...others, original], hasOlder: false };
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: page } });
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Draft' } });
+    fireEvent.click(screen.getByText('Edit message'));
+    expect(screen.getByText('Save changes')).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Edit message'), { target: { value: 'after' } });
+    fireEvent.click(screen.getByText('Save changes'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: {
+      type: 'editMessage', ...target, messageId: 'm', revision: 0, body: 'after',
+    } });
+    const changed = { ...page, messages: [...others, { ...original, body: 'after', revision: 1 }] };
+    socket.receive({ requestId: 3, result: { type: 'ok', reply: changed } });
+    expect(screen.getByText('Edited')).toBeVisible();
+    expect(screen.getByText('after')).toBeVisible();
+    expect(screen.getByLabelText('Message')).toHaveValue('Draft');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(screen.getByText('Delete message'));
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 3 });
+    fireEvent.click(screen.getByText('Delete message'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: {
+      type: 'deleteMessage', ...target, messageId: 'm', revision: 1,
+    } });
+    confirm.mockRestore();
+    socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, messages: others } } });
+    expect(screen.queryByText('after')).toBeNull();
+    expect(screen.queryByText('Edit message')).toBeNull();
+    expect(screen.queryByText('Delete message')).toBeNull();
+    expect(screen.getByLabelText('Message')).toHaveValue('Draft');
+    unmount();
+  });
+
   const voiceSnapshot = { type: 'ok', reply: { type: 'snapshot', groups: [{
     ...group, voiceEnabled: true, channels: [{ id: 'c', kind: 'voice', name: 'Hangout' }, { id: 'd', kind: 'voice', name: 'Games' }],
   }] } };

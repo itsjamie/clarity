@@ -206,8 +206,16 @@ do not establish a public concurrency or bandwidth guarantee.
   after sending. Separate React keys fixed the regression and the lab passed.
   Desktop transitions passed on Windows. Linux desktop was cross-checked only.
   Manual retries after retention can post again. Both clients warn before retry.
-- [ ] Phase 3. Add DMs, editing and deletion, mentions and notification
-  preferences.
+- [x] Phase 3 channel edits and confirmed deletion. Schema 9 tests covered
+  ownership, linked devices, restart, stale revisions, send ID reuse,
+  device blocks, bans, retry after deletion and metadata pruning. Two
+  Chromium profiles verified edits, deletion and draft preservation.
+  The native test peer edited and deleted a post during a voice call and
+  Chromium observed both changes. All eight enabled Groups scenarios and
+  the separate native lab passed. Local checks passed 380 web tests and
+  351 Rust tests across client, protocol, server and desktop (14 ignored).
+  Workspace Clippy, Linux desktop cross-check, lint, types and build passed.
+- [ ] Phase 3. Add DMs, mentions and notification preferences.
   Exercise the desktop UI.
   Run the consenting friend trial and record feedback.
 - [ ] Phase 4. Two concurrent shares inside a ten-person call.

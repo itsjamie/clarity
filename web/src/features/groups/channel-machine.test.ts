@@ -1,4 +1,4 @@
-import { channelAfter, validMessage, type ChannelState } from './channel-machine';
+import { channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -17,6 +17,29 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('starts, changes and cancels an independent revision draft', () => {
+    const reading = { kind: 'reading' } as const;
+    const input = { kind: 'input', body: 'edited' } as const;
+    expect(editTransition(reading, input)).toBe(reading);
+    const editing = editTransition(reading, { kind: 'edit', body: 'original' });
+    expect(editing).toEqual({ kind: 'editing', body: 'original' });
+    expect(editTransition(editing, input)).toEqual({ kind: 'editing', body: 'edited' });
+    expect(editTransition(editing, { kind: 'edit', body: 'other' })).toBe(editing);
+    expect(editTransition(editing, { kind: 'cancel' })).toEqual(reading);
+  });
+
+  it('retains the composer across a revision conflict and rejects a send acknowledgement for an edit', () => {
+    const sent = channelAfter(closed, request(post), ready, reply(post.nonce));
+    const command = { ...history, type: 'editMessage', messageId: 'm', body: 'edit', revision: 0 } as const;
+    const pending = transition(ready, { kind: 'request', command, requestId: 2 });
+    const response = { requestId: 2, result: { type: 'error', error: 'conflict' } } as const;
+    const conflict = transition(pending, { kind: 'response', response });
+    expect(conflict).toMatchObject({ kind: 'ready', notice: { kind: 'error', error: 'conflict' } });
+    expect(channelAfter(sent, pending, conflict, response)).toBe(sent);
+    expect(transition(pending, { kind: 'response', response: reply(post.nonce) })).toMatchObject({ kind: 'failed' });
+    expect(channelAfter(sent, pending, ready, reply())).toMatchObject({ lastSent: post.nonce, query: history });
+  });
+
   it('advances through the latest rendered tail once, preserves drafts and rearms for new arrivals', () => {
     const incoming = { id: 'm', author: 'peer', body: 'new', sentAt: 1, unread: true };
     const unseen: GroupResponse = { requestId: 2, result: { type: 'ok', reply: {
