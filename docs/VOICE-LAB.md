@@ -291,10 +291,34 @@ window. It finds the visible shared screen on the test thread, sends
 a Windows close request and verifies that both textures still receive
 frames inline. It needs no account, network, microphone or capture grant.
 
-The Windows application exclusion test runs two real playback processes.
-It checks that the group picker offers the music process and excludes
-the simulated Clarity call. It separately measures decoded tones through
-the guest broadcast path. This does not exercise the group picker UI.
+The separate `audio_exclusion` integration test checks the Windows
+process list and measures the guest broadcast path. To exercise the
+desktop group picker through LiveKit, run the following on an unlocked
+Windows desktop in a fresh PowerShell session with the lab dependencies
+above. It opens a moving test window and plays two quiet tones on the
+default output. Leave the window visible. It requires Windows process
+loopback, `wasapi2sink`, `d3d11videosink` and the MSVC SDK.
+
+```powershell
+cargo build --locked -p clarity-desktop --example voice_picker_peer
+$env:CLARITY_VOICE_NATIVE = "1"
+$env:CLARITY_TEST_PICKER = "1"
+Set-Location web
+node scripts/test-voice.mjs
+```
+
+The lab launches two tagged playback processes. The picker peer sends
+pointer events to the desktop share controls in an offscreen egui
+context. It verifies that both apps are playing, the simulated call
+is excluded and the music app is offered. Before clicking, it filters
+the lists to the test app and its own window, identified by process ID.
+The normal capture and admission checks run again before publication.
+Chromium checks for 880 Hz music above -55 dB and at least 24 dB above
+the excluded 1520 Hz tone before pause and after resume. Muting the
+screen and pausing must each silence the music while preserving the
+440 Hz microphone. The test uses a synthetic microphone, two real
+WASAPI processes and Windows Graphics Capture. It does not exercise
+a physical microphone or arbitrary third-party apps.
 
 The initial credentials lived for 20 seconds. The browser
 observed silence on native mute and deafen, continued silence on

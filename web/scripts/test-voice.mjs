@@ -35,6 +35,10 @@ function microphoneWave() {
 
 const secret = randomBytes(32).toString('hex');
 const relay = process.env.CLARITY_VOICE_RELAY;
+if (process.env.CLARITY_TEST_PICKER === '1' &&
+    (process.platform !== 'win32' || process.env.CLARITY_VOICE_NATIVE !== '1')) {
+  throw new Error('The Windows picker check requires CLARITY_VOICE_NATIVE=1 on Windows');
+}
 if (relay && (!['udp', 'tcp', 'tls'].includes(relay) ||
     process.env.TURN_HOST !== '127.0.0.1' || !process.env.TURN_SHARED_SECRET)) {
   throw new Error('Voice relay tests require an isolated loopback TURN fixture');

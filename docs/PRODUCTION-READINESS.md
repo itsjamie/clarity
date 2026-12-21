@@ -309,9 +309,14 @@ do not establish a public concurrency or bandwidth guarantee.
   native pop-out, posted a close request and confirmed both synthetic
   screens consumed new frames inline with the same distinct textures.
   It starts with the window selected and bypasses the network.
+- [x] Phase 4. [Windows group picker](VOICE-LAB.md#native-interoperability)
+  with real WASAPI playback processes and a dedicated captured window.
+  Two local runs measured the excluded tone at least 54 dB below the
+  selected application before pause and after resume. Chromium verified
+  independent microphone and screen audio through LiveKit. The picker
+  used simulated pointer input and the microphone was synthetic.
 - [ ] Phase 4. Check Linux pop-outs and browser OS window controls
-  interactively. Verify audio isolation with real
-  applications in the Windows and Linux group pickers.
+  interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and constrained
   bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.

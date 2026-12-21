@@ -1,3 +1,4 @@
+import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, voicePath } from './voice-helper';
@@ -584,7 +585,7 @@ async function observeSinks(viewer: Page) {
         const bins = new Float32Array(analyser.frequencyBinCount);
         analyser.getFloatFrequencyData(bins);
         const index = Math.round(frequency * analyser.fftSize / context.sampleRate);
-        return { peak: bins[index]!, side: Math.max(bins[index - 5]!, bins[index + 5]!) };
+        return { excluded: bins[Math.round(1520 * analyser.fftSize / context.sampleRate)]!, peak: bins[index]!, side: Math.max(bins[index - 5]!, bins[index + 5]!) };
       });
     } finally {
       await context.close();
@@ -597,7 +598,17 @@ async function observeSinks(viewer: Page) {
     const levels = await measure(440);
     return levels.some(({ peak, side }) => peak > -55 && peak > side + 15) || levels;
   }, { message: 'Expected a distinct decoded microphone tone' }).toBe(true);
-  return { sinks, tone, expectMic };
+  const expectIsolated = async () => {
+    // Both fixture processes play at equal amplitude. Require a distinct
+    // music peak and at least 24 dB separation across every audible sink.
+    const readings = await measure(880);
+    const music = Math.max(...readings.map(row => row.peak));
+    const excluded = Math.max(...readings.map(row => row.excluded));
+    expect(music).toBeGreaterThan(-55);
+    expect(excluded).toBeLessThan(music - 24);
+    console.log('Windows picker decoded dB, music and excluded', music.toFixed(1), excluded.toFixed(1));
+  };
+  return { sinks, tone, expectMic, expectIsolated, measure };
 }
 
 async function watchNewShare(viewer: Page) {
@@ -838,7 +849,11 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   await chat.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(chat.getByText('Browser ready')).toBeVisible();
   const suffix = process.platform === 'win32' ? '.exe' : '';
-  const peer = spawn(resolve('../target/debug/examples/voice_peer' + suffix), [], { windowsHide: true, env: { ...process.env, CLARITY_TEST_CHANNEL: '1' } });
+  const tag = process.env.CLARITY_TEST_PICKER === '1' ? randomUUID().replaceAll('-', '').slice(0, 16) : '';
+  const executable = tag ? 'voice_picker_peer' : 'voice_peer';
+  const peer = spawn(resolve('../target/debug/examples', executable + suffix), [], {
+    windowsHide: true, env: { ...process.env, CLARITY_TEST_CHANNEL: '1', CLARITY_PICKER_TAG: tag },
+  });
   let output = '';
   let failure: Error | undefined;
   peer.on('error', (error) => { failure = error; });
@@ -846,6 +861,8 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   peer.stderr.setEncoding('utf8').on('data', (line: string) => {
     const reason = /reason[^"]*"([a-z ]+)"/u.exec(line)?.[1];
     if (reason) output += reason + '\n';
+    const at = /voice_picker_peer.rs:(\d+):/u.exec(line);
+    if (at) failure = new Error('Windows picker fixture failed on line ' + at[1]);
   });
   const read = () => {
     if (failure) throw failure;
@@ -857,8 +874,12 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await expect.poll(() => current().includes(event) || current().includes('Ended') || current().includes('Sharing(Failed)'), { timeout: 18_000, message: 'Expected ' + event }).toBe(true);
     expect(current()).toContain(event);
   };
-  const { tone, expectMic } = await observeSinks(page);
-  const nativeScreen = async (command: 'share' | 'motion' | 'sound') => {
+  const { tone, expectMic, expectIsolated, measure } = await observeSinks(page);
+  const nativeScreen = async (command: 'share' | 'motion' | 'sound' | 'picker') => {
+    const withAudio = command === 'sound' || command === 'picker';
+    const audible = async () => command === 'picker'
+      ? (await measure(880)).some(row => row.peak > -55)
+      : tone(880);
     const mark = read().length;
     peer.stdin.write(command + '\n');
     await wait('Sharing(Live(', mark);
@@ -886,40 +907,42 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
         }
       }
     })).toBe('video/' + codec);
-    if (command === 'sound') {
+    if (withAudio) {
       const volume = page.getByRole('slider', { name: 'Screen volume for ' + account });
       const speech = page.getByRole('slider', { name: 'Volume for ' + account, exact: true });
       const before = await speech.inputValue();
       // The synthetic microphone is 440 Hz and the selected app is 880 Hz.
-      await expect.poll(() => tone(880), { timeout: 10_000, message: 'Expected decoded native app audio' }).toBe(true);
+      await expect.poll(audible, { timeout: 10_000, message: 'Expected decoded native app audio' }).toBe(true);
+      if (command === 'picker') await expectIsolated();
       await volume.press('Home');
       await expect(volume).toHaveValue('0');
-      await expect.poll(() => tone(880)).toBe(false);
+      await expect.poll(audible).toBe(false);
       await expectMic();
       await expect(speech).toHaveValue(before);
       await volume.press('End');
-      await expect.poll(() => tone(880)).toBe(true);
+      await expect.poll(audible).toBe(true);
     }
     if (command !== 'motion') {
       if (command === 'share') expect(await receivedEnergy(page)).toBe(0);
       peer.stdin.write('pause-screen\n');
       await wait('Sharing(Paused(', mark);
       await expect(video).toHaveCount(0);
-      if (command === 'sound') {
-        await expect.poll(() => tone(880)).toBe(false);
+      if (withAudio) {
+        await expect.poll(audible).toBe(false);
         await expectMic();
       }
       peer.stdin.write('resume-screen\n');
       await expect(video).toBeVisible();
       await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
     }
-    if (command === 'sound') await expect.poll(() => tone(880)).toBe(true);
+    if (withAudio) await expect.poll(audible).toBe(true);
+    if (command === 'picker') await expectIsolated();
     peer.stdin.write('stop-screen\n');
     await wait('Sharing(Idle)', mark);
     await expect(video).toHaveCount(0);
     await expect(page.getByRole('button', { name: /^Watch / })).toHaveCount(0);
-    if (command === 'sound') {
-      await expect.poll(() => tone(880)).toBe(false);
+    if (withAudio) {
+      await expect.poll(audible).toBe(false);
       await expectMic();
     }
     expect(read().slice(mark)).not.toContain('Recovering');
@@ -1096,6 +1119,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
     const talking = await receivedEnergy(page);
+    if (tag) await withPickerApps(tag, () => nativeScreen('picker'));
     await nativeScreen('motion');
     await nativeScreen('sound');
     await nativeScreen('sound');
