@@ -131,10 +131,20 @@ do not establish a public concurrency or bandwidth guarantee.
   again after drop. Tests covered hidden frames, blur and held keys.
   The native peer test verified remote silence after release and
   rejected stale presses. No physical keyboard input was simulated.
-- [x] Linux GlobalShortcuts integration cross-checked with Clippy using
-  Windows GStreamer metadata. Unit tests on Windows exercised the portal
-  binding transitions, including early release, duplicate activation,
-  focus loss, timeout and closure. No Linux linking or live portal test.
+- [x] Linux GlobalShortcuts. The [private bus test](TESTING.md#desktop-acceptance)
+  ran seven times in a disposable Debian container on Hetzner. The native
+  driver handled denial and a simulated F9 grant while unfocused. Key-up,
+  binding changes, session closure and service loss retired held presses
+  without further UI polling. Unit tests also covered early release,
+  duplicate activation, focus loss and timeout. This uses a simulated
+  service and no physical keyboard or microphone.
+- [x] Linux native suites on 2026-12-21. In the isolated Debian 13
+  container with Rust 1.96 and GStreamer 1.26.2, 133 desktop, 97 client
+  and 128 media tests passed. Ten opt-in tests were excluded by default.
+  Separate runs covered both desktop tests and synthesized speech through
+  Opus. The receiver reported speech 16 times with gain and zero times
+  after local mute. Seven opt-in media or client tests remain outside
+  these results.
 - [ ] Test a real F8 hold during gaming and Linux global shortcuts,
   including denial, reassignment, background use and portal shutdown.
 - [x] Desktop per-person audio activity. The local Chromium and native
@@ -345,7 +355,12 @@ do not establish a public concurrency or bandwidth guarantee.
   for one interval and then reached 15 fps. Both streams were back at
   1080p with motion above 20 fps 26.2 seconds after the cap lifted.
   The text stream was still updating at about 5 fps at that point.
-- [ ] Phase 4. Check Linux pop-outs and browser OS window controls
+- [x] Phase 4. The [native pop-out check](TESTING.md#desktop-acceptance)
+  passed four times on private Xvfb displays in Debian with Rust 1.96.
+  The X11 client found its mapped viewport, requested a window-manager
+  close and observed both original textures consuming new frames inline.
+  Both Windows opt-in tests passed again, including the F8 conflict check.
+- [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
   links. Investigate motion stalls during an abrupt bandwidth drop.

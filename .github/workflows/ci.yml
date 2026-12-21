@@ -37,6 +37,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             coturn \
+            dbus-daemon \
+            espeak-ng \
             gstreamer1.0-nice \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-base \
@@ -48,6 +50,12 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             libgstreamer-plugins-bad1.0-dev \
             libwayland-dev \
+            libxkbcommon-x11-0 \
+            mesa-vulkan-drivers \
+            python3-dbus \
+            python3-gi \
+            xauth \
+            xvfb \
             pkg-config
 
       # timeoverlay (the pango plugin) draws the clock on the synthetic test
@@ -104,6 +112,27 @@ jobs:
 
       - name: Rust tests
         run: cargo test --workspace --all-features --locked
+
+      - name: Exercise native group screen pop-out and return under X11
+        run: bash scripts/test-linux-popout.sh
+
+      - name: Verify speech detection before and after local mute
+        run: |
+          set -euo pipefail
+          wav=$(mktemp --suffix=.wav)
+          trap 'rm -f "$wav"' EXIT
+          espeak-ng -s 145 -w "$wav" "Can you hear my voice in this channel? We are testing speech detection before and after local mute."
+          CLARITY_TEST_SPEECH_WAV="$wav" cargo test --locked --all-features -p clarity-media --lib \
+            speech_survives_opus_and_disappears_on_local_mute -- --ignored --nocapture | tee "$RUNNER_TEMP/voice-speech.log"
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/voice-speech.log"
+
+      - name: Exercise global shortcut cancellation on a private D-Bus
+        run: |
+          set -euo pipefail
+          binary=$(cargo test --locked --all-features -p clarity-desktop --bin clarity-gui --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "clarity-gui" and .profile.test) | .executable')
+          test -x "$binary"
+          /usr/bin/python3 scripts/test-shortcut-portal.py "$binary"
 
       - name: Exercise live group writes on a full filesystem
         run: |

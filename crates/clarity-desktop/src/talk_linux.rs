@@ -267,6 +267,72 @@ mod driver {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires the private D-Bus service in scripts/test-shortcut-portal.py"]
+    async fn private_portal_releases_held_presses_without_ui_polling() {
+        use ashpd::zbus;
+        let bus = zbus::Connection::session().await.unwrap();
+        let control = zbus::Proxy::new(
+            &bus,
+            "org.clarity.TestShortcuts",
+            "/org/freedesktop/portal/desktop",
+            "org.clarity.TestShortcuts",
+        )
+        .await
+        .unwrap();
+        let control = &control;
+        let step = |name: &'static str| async move {
+            control.call::<_, _, ()>("Step", &name).await.unwrap();
+        };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        output.textures_delta.clear();
+        let start = || GlobalTalk::start(ctx.clone(), &tokio::runtime::Handle::current());
+        let wait = || tokio::time::sleep(Duration::from_millis(10));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            step("deny").await;
+            let denied = start();
+            while let Ok(press) = denied.poll(&ctx) {
+                assert!(press.is_none());
+                wait().await;
+            }
+            assert!(denied.poll(&ctx).is_err());
+            drop(denied);
+            for stop in ["changed", "closed", "owner"] {
+                step("grant").await;
+                let listener = start();
+                while !listener.hint().contains("F9") {
+                    assert!(listener.poll(&ctx).unwrap().is_none());
+                    wait().await;
+                }
+                for action in ["release", stop] {
+                    step("press").await;
+                    let press = loop {
+                        if let Some(press) = listener.poll(&ctx).unwrap() {
+                            break press;
+                        }
+                        wait().await;
+                    };
+                    assert!(press.is_held());
+                    step(action).await;
+                    while press.is_held() {
+                        wait().await;
+                    }
+                }
+                assert!(listener.poll(&ctx).is_err());
+            }
+        })
+        .await
+        .expect("private shortcut portal did not retire a press");
+    }
+
     #[test]
     fn only_one_delivery_per_hold_and_close_retires_the_grant() {
         let now = Instant::now();

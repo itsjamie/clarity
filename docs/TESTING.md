@@ -93,10 +93,35 @@ Inspect growth after warm-up and require clean expiry at both endpoints.
 
 ## Desktop acceptance
 
+On Linux, install the native and test dependencies from the CI workflow.
+Run the following from the repository root. The first test opens the
+two-share gallery on a private Xvfb display and sends WM_DELETE_WINDOW
+to its own visible child viewport. It requires both textures to keep
+consuming new frames after returning inline.
+
+```bash
+bash scripts/test-linux-popout.sh
+set -euo pipefail
+binary=$(cargo test --locked --all-features -p clarity-desktop --bin clarity-gui --no-run --message-format=json |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "clarity-gui" and .profile.test) | .executable')
+test -x "$binary"
+/usr/bin/python3 scripts/test-shortcut-portal.py "$binary"
+```
+
+The Python harness creates a private session bus and simulates the
+GlobalShortcuts portal. The native driver must tolerate a denied request,
+display a reassigned trigger, and retire held presses on release, binding
+change, session close and loss of the service. It needs no microphone,
+physical keystrokes or existing desktop session. Also exercise the
+real portal, window manager, background shortcut and microphone during
+interactive acceptance.
+
 Run the following on an interactive Windows test machine. The process-mix
 test uses muted fixture applications and inserts known signals before mixing.
 
 ```sh
+cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
+cargo test --locked -p clarity-desktop --bin clarity-gui global_f8_detects_a_conflict -- --ignored --test-threads=1
 cargo test --locked -p clarity-media --test windows_capture -- --test-threads=1
 cargo test --locked -p clarity-client --test presenter edge_viewer_stays_connected_when_a_shared_window_closes -- --ignored --exact
 cargo test --locked -p clarity-media --lib broadcast::audio_quality -- --ignored --test-threads=1 --nocapture

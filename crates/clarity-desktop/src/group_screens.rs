@@ -310,7 +310,7 @@ pub(super) fn controls(ui: &mut egui::Ui, peer: &VoicePeer, space: bool) -> Opti
         })
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 #[path = "group_popout_test.rs"]
 mod popout;
 

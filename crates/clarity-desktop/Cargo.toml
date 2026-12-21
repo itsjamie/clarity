@@ -34,6 +34,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shel
 [target.'cfg(windows)'.dev-dependencies]
 winit = { version = "0.30", default-features = false }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+x11rb = "0.13"
+
 [[bin]]
 name = "clarity-gui"
 path = "src/main.rs"
