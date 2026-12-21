@@ -9,6 +9,7 @@ import type { VoiceEngine, VoicePreferences, VoiceSnapshot } from '@/features/vo
 import type { VoiceSession } from '@/features/groups/voice-session-machine';
 import type { ChannelMessage, Reaction, GroupCommand, GroupError, GroupSnapshot, IceConfiguration } from '@/generated/protocol';
 import { useSessionState } from '@/hooks/use-session-state';
+import { useInviteCopy } from '@/hooks/use-invite-copy';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { MessageFile, ShareFile } from '@/features/groups/channel-files';
 import { FileContext } from '@/features/groups/file-transfer';
@@ -343,7 +344,12 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   );
 }
 
-function CopyValue({ label, value }: { label: string; value: string }) {
+function CopyValue(props: { label: string; value: string }) {
+  return <CopyField key={props.value} {...props} />;
+}
+
+function CopyField({ label, value }: { label: string; value: string }) {
+  const { copy, write } = useInviteCopy();
   const input = useRef<HTMLInputElement>(null);
   return (
     <div className="groups-row">
@@ -351,10 +357,15 @@ function CopyValue({ label, value }: { label: string; value: string }) {
         {label}
         <input ref={input} readOnly value={value} onFocus={event => event.target.select()} />
       </label>
-      <button className={ghost} onClick={() => {
+      <button className={ghost} disabled={copy.kind === 'copying'} onClick={() => {
         input.current?.select();
-        void navigator.clipboard?.writeText(value).catch(() => input.current?.select());
+        void write(value);
       }}>Copy</button>
+      <span role="status">
+        {copy.kind === 'copying' && 'Copying…'}
+        {copy.kind === 'copied' && 'Copied'}
+        {copy.kind === 'manual' && 'Clipboard blocked. Select and copy the value manually before pasting.'}
+      </span>
     </div>
   );
 }

@@ -805,6 +805,23 @@ describe('Groups route', () => {
     expect(localStorage.getItem('clarity:groups:primary:' + identity.publicKeyBase64)).toBeNull();
   });
 
+  it('offers manual copying when the clipboard is unavailable and confirms only a successful retry', async () => {
+    vi.stubGlobal('navigator', { ...navigator, clipboard: undefined });
+    render(<GroupsRoute />);
+    fireEvent.click(screen.getByText('Server setup'));
+    const button = screen.getByRole('button', { name: 'Copy' });
+    fireEvent.click(button);
+    expect(await screen.findByText(/Clipboard blocked/)).toBeVisible();
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('Denied')).mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    fireEvent.click(button);
+    expect(writeText).toHaveBeenCalledWith(identity.publicKeyBase64);
+    expect(await screen.findByText(/Clipboard blocked/)).toBeVisible();
+    fireEvent.click(button);
+    expect(await screen.findByText('Copied')).toBeVisible();
+    expect(screen.queryByText(/Clipboard blocked/)).toBeNull();
+  });
+
   it('authenticates the device, creates a group, and hides controls after losing membership', async () => {
     render(<GroupsRoute />);
     const socket = Socket.current;
@@ -826,8 +843,21 @@ describe('Groups route', () => {
     expect(socket.sent[3]).toEqual({ requestId: 3, command: { type: 'createInvite', groupId: 'g', ttlSeconds: 86400 } });
     socket.receive({ requestId: 3, result: { type: 'ok', reply: { type: 'inviteCreated', groups: [group], token: 'secret', inviteId: 'aabbccdd' } } });
     expect(screen.getByDisplayValue('secret')).toBeVisible();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const writeText = vi.fn(() => pending);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    const copy = within(screen.getByText('Hide code').parentElement!).getByText('Copy');
+    fireEvent.click(copy);
+    expect(writeText).toHaveBeenCalledWith('secret');
+    expect(copy).toBeDisabled();
     fireEvent.click(screen.getByText('Refresh'));
     socket.receive({ requestId: 4, result: { type: 'ok', reply: { type: 'snapshot', groups: [] } } });
+    await act(async () => {
+      finish();
+      await pending;
+    });
+    expect(screen.queryByText('Copied')).toBeNull();
     expect(screen.queryByDisplayValue('secret')).toBeNull();
     expect(screen.queryByText('Create invitation')).toBeNull();
   });

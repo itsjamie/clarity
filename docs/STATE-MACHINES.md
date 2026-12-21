@@ -276,9 +276,9 @@ The same concept appears in several layers. A change to one machine usually mean
 
 Explicit already, and unchanged: `IceRestartScheduler`, `IceRefreshScheduler`, `QualityAdaptationController`, `ChatEntry`.
 
-**Browser invite copying: `InviteCopy`** (features/presenter/session/invite-copy-machine.ts)
+**Browser invite and key copying: `InviteCopy`** (hooks/invite-copy-machine.ts)
 
-- Idle starts copying. Success shows a timed confirmation, and a blocked clipboard offers manual copying until dismissed. Both controls share one request. Retries replace the request, so an old result or timer cannot change the new one.
+- Idle starts copying. Success shows a timed confirmation, and a blocked clipboard offers manual copying. Both presenter controls share one request. Each Groups field has its own instance, replaced when its value changes. Retry replaces the request so an old result or timer cannot change the new one.
 
 **Browser WebRTC stats collection** (`lib/webrtc/stats-collector.ts`)
 

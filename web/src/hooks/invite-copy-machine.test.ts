@@ -1,6 +1,6 @@
 import { inviteCopyTransition as step } from './invite-copy-machine';
 
-it('ignores stale writes and timers when copying another invite', () => {
+it('ignores stale writes and timers when copying another value', () => {
   const request = Symbol();
   const pending = step({ kind: 'idle' }, { kind: 'start', request });
   expect(pending.kind).toBe('copying');
