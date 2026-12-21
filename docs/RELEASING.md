@@ -2,6 +2,18 @@
 
 The [Release checks workflow](../.github/workflows/release.yml) builds candidates. It cannot publish a release, push an image, deploy, or access a publisher's signing key. The manual packaging job runs only on main and checks successful main push runs of **CI**, **Windows** and **Browser admission and TURN** for the selected commit. Pull requests, main pushes and a weekly schedule run the advisory and image checks.
 
+The image job sends Docker a Git archive of the selected commit's build
+inputs. Untracked files in the source tree cannot enter the image.
+It runs readiness, health and home page probes against the
+local image ID with networking disabled. After the scan it saves that
+image, compares the saved ID with the smoke-tested ID, removes the tag
+on the runner and reloads the archive. It checks the OCI identity chain,
+layer IDs and revision label before running the Compose migration and
+encrypted recovery drill using the verified ID. Only manual runs on
+main retain the archive for packaging. The drill uses synthetic records
+and disposable volumes. Operators still need to rehearse the actual
+upgrade and rollback with their previous release and backup.
+
 ## Candidate checklist
 
 1. Set the workspace version in Cargo.toml and update Cargo.lock and the frontend version as appropriate. Merge reviewed changes through the normal checks.

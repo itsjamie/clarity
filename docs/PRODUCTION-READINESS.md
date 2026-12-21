@@ -973,8 +973,24 @@ Keep the original timeouts and capture a native backtrace if it recurs.
 - [x] Release image verification passed seven isolated Linux tests.
   The saved `c88303a` archive also passed the builder check and both
   directions of configuration and manifest ID comparison using simulated
-  Docker inspection data. The current branch still needs a hosted build
-  and a real image load on the deployment host.
+  Docker inspection data.
+
+- [x] Isolated Hetzner production build on 2026-12-21 from committed
+  inputs at `b885296`. Docker 29.6.2 and Compose 5.3.1 ran the scratch
+  image as 10001:10001. All 438 web tests passed in the build. Initial
+  readiness, health and home probes passed without networking. Removing
+  the test tag and loading the saved archive returned the same manifest
+  ID, `sha256:9a1a66bcb3d7004f7c961315ced1d10a950fbca51b4c245ce5d5454535d7514e`.
+  OCI chain, layer and revision checks passed. Fresh volumes verified
+  schema 14 to 15 migration and encrypted recovery of a post, permissions,
+  ban and attachment with stale codes retired. Backup and both restore
+  modes failed safely at 64 KiB and passed at 8 MiB.
+- [x] A temporary Git checkout exercised the revised release script
+  and reload step with an invalid untracked TypeScript file. Using
+  the same builder cache, the reloaded executable matched the first
+  byte for byte. The two tags, temporary builder and test volumes
+  were removed. Staging remained healthy. Hosted CI, Trivy, publisher
+  signing and the operator's real backup remain separate gates.
 
 - [x] [Release CLI over UDP-only TURN](RELAY.md#release-cli-over-udp-only-turn)
   on 2026-12-21. The Windows presenter and viewer from `f162598` used

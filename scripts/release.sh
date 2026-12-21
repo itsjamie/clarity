@@ -63,15 +63,18 @@ archive="clarity-server-$release-linux-amd64.tar.gz"
 
 case "$1" in
   image)
-    docker build --pull -f deploy/Dockerfile -t "$image" \
-      --label "org.opencontainers.image.version=$version" \
-      --label "org.opencontainers.image.revision=$sha" .
-    container=$(docker run -d --read-only --cap-drop ALL --security-opt no-new-privileges \
+    # A clean diff still permits untracked files under web/ and crates/.
+    git archive --format=tar "$sha" -- Cargo.toml Cargo.lock crates web deploy/Dockerfile .dockerignore |
+      docker build --pull --load -f deploy/Dockerfile -t "$image" \
+        --label "org.opencontainers.image.version=$version" \
+        --label "org.opencontainers.image.revision=$sha" -
+    image_id=$(docker image inspect "$image" --format '{{.Id}}')
+    container=$(docker run -d --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
       -e APP_ENV=production -e APP_BIND_ADDRESS=0.0.0.0:8080 \
       -e PUBLIC_BASE_URL=https://smoke.invalid \
       -e ROOM_TOKEN_HMAC_KEY="$(openssl rand -hex 32)" \
       -e RESUME_TOKEN_HMAC_KEY="$(openssl rand -hex 32)" \
-      -e TURN_SHARED_SECRET="$(openssl rand -hex 32)" "$image")
+      -e TURN_SHARED_SECRET="$(openssl rand -hex 32)" "$image_id")
     trap 'docker rm -f "$container" >/dev/null' EXIT
     for path in /readyz /healthz /; do
       for attempt in {1..9}; do
@@ -82,7 +85,9 @@ case "$1" in
         sleep 1
       done
     done
-    if [[ -n ${GITHUB_OUTPUT:-} ]]; then echo "image=$image" >> "$GITHUB_OUTPUT"; fi
+    if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+      printf 'image=%s\nimage_id=%s\n' "$image" "$image_id" >> "$GITHUB_OUTPUT"
+    fi
     ;;
   save)
     mkdir -p "$candidate"
