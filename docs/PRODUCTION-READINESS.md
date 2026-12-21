@@ -139,7 +139,10 @@ do not establish a public concurrency or bandwidth guarantee.
   registration test reserved F8, detected a conflict and reserved it
   again after drop. Tests covered hidden frames, blur and held keys.
   The native peer test verified remote silence after release and
-  rejected stale presses. No physical keyboard input was simulated.
+  rejected stale presses. Additional egui event tests reproduced and
+  fixed a press during a dialog becoming live on refocus. They also
+  covered release and repress in one frame with and without focus loss.
+  These tests used synthetic UI events. Physical keyboard testing remains open.
 - [x] Linux GlobalShortcuts. The [private bus test](TESTING.md#desktop-acceptance)
   ran seven times in a disposable Debian container on Hetzner. The native
   driver handled denial and a simulated F9 grant while unfocused. Key-up,

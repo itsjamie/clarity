@@ -651,7 +651,13 @@ There is no automatic redial. The next user action can open a new socket.
 - [Desktop push-to-talk](../crates/clarity-desktop/src/talk.rs) starts
   Manual and can switch to Window while muted. F8 enters Holding until
   release. Hidden or unfocused frames cancel a hold and require an
-  observed release before a new press. Windows and Linux can request Global.
+  observed release before a new press. A down during a dialog or
+  unfocused frame also enters AwaitRelease, even from Idle. A release
+  followed by a press in one frame retires the old guard and waits for
+  another release. The last F8 event preserves evidence of a held key
+  when focus loss clears the framework's key state.
+  Windows and Linux can request Global. Disabling or losing an active
+  global listener requires a focused F8 release before window use.
   If registration fails, Unavailable keeps the window binding. The
   [Windows worker](../crates/clarity-desktop/src/talk_windows.rs)
   waits for key-up to arm Ready. A new press enters Held for the current

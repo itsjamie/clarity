@@ -180,8 +180,11 @@ you can keep listening or retry. The voice server can access call audio.
 While muted, select **Push to talk**. Hold **F8** to speak and release
 it to mute. The first press connects the publisher, so wait for
 **Microphone on** before speaking. Losing Clarity focus cancels a focused hold.
-If Clarity lost focus during a press, release F8 in Clarity and press
-again. Turning off push-to-talk also releases the microphone.
+If you held F8 during a dialog or focus change, release F8 in Clarity
+and press again. The same release prompt appears when you turn off a
+global shortcut or its listener stops. If you already released the key
+elsewhere, tap F8 once in Clarity to clear the prompt before holding
+it to speak. Turning off push-to-talk also releases the microphone.
 
 On Windows, **Reserve F8 across apps** lets you press F8 while a game
 has focus. Enabling this reserves the key system-wide until you disable

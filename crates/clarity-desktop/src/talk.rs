@@ -3,7 +3,8 @@ use clarity_client::voice::{VoicePress, VoiceRelease, voice_press};
 
 /// Idle accepts only a fresh F8 down while the app has focus. Holding
 /// owns the release guard until key-up, focus loss, a modal or shutdown.
-/// Losing focus while held enters AwaitRelease. Only an observed key-up
+/// Losing focus while held or seeing a suppressed down enters AwaitRelease,
+/// even if no capture started. Only an observed key-up
 /// rearms Idle because the first repeat after focus gain can look fresh.
 #[derive(Default)]
 pub(super) enum Key<T> {
@@ -17,6 +18,7 @@ enum Stroke<T> {
     Press(T),
     Release,
     Cancel,
+    Suppressed,
 }
 
 impl<T> Key<T> {
@@ -30,7 +32,7 @@ impl<T> Key<T> {
                 *self = Self::Idle;
                 false
             }
-            (Self::Holding(_), Stroke::Cancel) => {
+            (Self::Holding(_), Stroke::Cancel) | (_, Stroke::Suppressed) => {
                 *self = Self::AwaitRelease;
                 false
             }
@@ -49,7 +51,8 @@ use portal::GlobalTalk;
 
 /// Manual is the default for each session. Enabling selects Window.
 /// Global requires opt-in and a Windows registration or Linux portal grant.
-/// Failure or cancellation falls back to Window with a visible warning.
+/// A lost global listener falls back to a focused binding with a warning
+/// and requires key-up because a global press may still be held.
 /// Leaving or turning off drops all guards and registrations.
 #[derive(Default)]
 pub(super) enum Talk {
@@ -91,13 +94,22 @@ impl Talk {
                 {
                     return press;
                 }
-                *self = Self::Unavailable(Key::Idle);
+                *self = Self::Unavailable(Key::AwaitRelease);
                 return None;
             }
         };
         // eframe can run logic with the previous key batch while hidden.
         // Viewport information and raw focus still update in those frames.
-        let (focused, down, up, fresh) = ctx.input(|i| {
+        let (focused, down, up, last_down, fresh) = ctx.input(|i| {
+            let mut keys = i.events.iter().filter_map(|event| match event {
+                egui::Event::Key {
+                    key: egui::Key::F8,
+                    pressed,
+                    repeat,
+                    ..
+                } => Some((*pressed, *repeat)),
+                _ => None,
+            });
             (
                 i.raw.focused
                     && i.viewport().focused != Some(false)
@@ -105,23 +117,25 @@ impl Talk {
                     && !i.events.contains(&egui::Event::WindowFocused(false)),
                 i.key_down(egui::Key::F8),
                 i.key_released(egui::Key::F8),
-                i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key {
-                            key: egui::Key::F8,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        }
-                    )
-                }),
+                matches!(keys.clone().next_back(), Some((true, _))),
+                keys.any(|key| key == (true, false)),
             )
         });
+        // Focus loss clears egui's down set, even when this batch also
+        // contains the start of a press. A repeat may then look fresh.
         if !allowed || !focused {
-            key.transition(Stroke::Cancel);
+            key.transition(if down || last_down {
+                Stroke::Suppressed
+            } else {
+                Stroke::Cancel
+            });
         } else if up {
-            key.transition(Stroke::Release);
+            // A second press after release in this batch is still held.
+            key.transition(if down {
+                Stroke::Suppressed
+            } else {
+                Stroke::Release
+            });
         } else if !down {
             key.transition(Stroke::Cancel);
         } else if fresh {
@@ -150,9 +164,6 @@ impl Talk {
             if !enabled {
                 return;
             }
-            if matches!(self, Self::Window(Key::AwaitRelease)) {
-                ui.small("Release F8 here before talking again.");
-            }
             #[cfg(any(windows, target_os = "linux"))]
             {
                 let mut global = matches!(self, Self::Global(_));
@@ -170,7 +181,7 @@ impl Talk {
                             Err(_) => Self::Unavailable(Key::Idle),
                         }
                     } else {
-                        Self::Window(Key::Idle)
+                        Self::Window(Key::AwaitRelease)
                     };
                 }
                 #[cfg(target_os = "linux")]
@@ -187,6 +198,15 @@ impl Talk {
                     ui.small("Global shortcut unavailable. Check permissions or conflicts and try again.");
                 }
             }
+            let key = match self {
+                Self::Window(key) => key,
+                #[cfg(any(windows, target_os = "linux"))]
+                Self::Unavailable(key) => key,
+                _ => return,
+            };
+            if matches!(key, Key::AwaitRelease) {
+                ui.small("Release F8 here before talking again.");
+            }
             ui.small("Hold F8 while Clarity has focus.");
         });
     }
@@ -197,22 +217,81 @@ mod tests {
     use super::*;
 
     fn frame(ctx: &egui::Context, talk: &mut Talk, down: bool) -> Option<VoicePress> {
+        key_frame(ctx, talk, down, true)
+    }
+
+    fn key_frame(
+        ctx: &egui::Context,
+        talk: &mut Talk,
+        down: bool,
+        allowed: bool,
+    ) -> Option<VoicePress> {
         let mut input = egui::RawInput::default();
-        input.events.push(egui::Event::Key {
-            key: egui::Key::F8,
-            physical_key: None,
-            pressed: down,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
+        input.events.push(f8(down));
         let mut press = None;
         let mut output = ctx.run_ui(input, |ui| {
-            if let Some(p) = talk.poll(ui.ctx(), true) {
+            if let Some(p) = talk.poll(ui.ctx(), allowed) {
                 press = Some(p)
             }
         });
         output.textures_delta.clear();
         press
+    }
+
+    fn f8(down: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::F8,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn release_then_repress_in_one_frame_cannot_rearm_a_held_key() {
+        for blur in [true, false] {
+            let ctx = egui::Context::default();
+            let mut talk = Talk::Window(Key::Idle);
+            let press = frame(&ctx, &mut talk, true).unwrap();
+            let mut input = egui::RawInput::default();
+            input.events.extend([f8(false), f8(true)]);
+            if blur {
+                input.events.push(egui::Event::WindowFocused(false));
+            }
+            let _ = ctx.run_ui(input, |ui| assert!(talk.poll(ui.ctx(), true).is_none()));
+            assert!(!press.is_held());
+            assert!(matches!(talk, Talk::Window(Key::AwaitRelease)));
+            assert!(frame(&ctx, &mut talk, false).is_none());
+            assert!(frame(&ctx, &mut talk, true).unwrap().is_held());
+        }
+    }
+
+    #[test]
+    fn a_press_during_a_dialog_cannot_start_talking_after_focus_returns() {
+        let ctx = egui::Context::default();
+        let mut talk = Talk::Window(Key::Idle);
+        assert!(key_frame(&ctx, &mut talk, true, false).is_none());
+        let lost = egui::RawInput {
+            focused: false,
+            events: vec![egui::Event::WindowFocused(false)],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(lost, |ui| assert!(talk.poll(ui.ctx(), false).is_none()));
+        assert!(frame(&ctx, &mut talk, true).is_none());
+        assert!(frame(&ctx, &mut talk, false).is_none());
+        assert!(frame(&ctx, &mut talk, true).unwrap().is_held());
+    }
+
+    #[test]
+    fn suppressed_down_retires_any_guard_and_waits_for_release() {
+        for mut key in [Key::Idle, Key::Holding(1), Key::AwaitRelease] {
+            assert!(!key.transition(Stroke::Suppressed));
+            assert!(matches!(key, Key::AwaitRelease));
+            assert!(!key.transition(Stroke::Press(2)));
+            assert!(!key.transition(Stroke::Release));
+            assert!(key.transition(Stroke::Press(3)));
+        }
     }
 
     #[test]
