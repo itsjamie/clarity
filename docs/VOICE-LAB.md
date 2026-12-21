@@ -306,6 +306,14 @@ browser redirects the lab's media candidates through loopback UDP
 sockets in [voice-link.ts](../web/tests/voice-link.ts). The test checks
 selected candidate pairs against the current set of proxy ports.
 
+For a local comparison, set `CLARITY_VOICE_PROBE=padding` or
+`CLARITY_VOICE_PROBE=media` in that command's environment. Leave it
+unset to match the overlay's media probes. This option changes only the local
+lab relay. LiveKit 1.14.1 defaults to padding probes. Its
+[media probe](https://github.com/livekit/livekit/blob/v1.14.1/pkg/sfu/streamallocator/streamallocator.go#L1320-L1387)
+tries a higher layer on a track below its desired quality. Check audio
+concealment and capped playback as well as recovery when comparing modes.
+
 While the viewer is speaking and watching both screens, the proxy
 permanently discards traffic in both directions on the original ports.
 Only new peer connections get replacement ports. The test requires an
@@ -385,7 +393,11 @@ frame, decoded keyframe and picture loss indication (PLI) deltas.
 Each snapshot reads both publishers and the viewer concurrently.
 `sender` reports Text and `motionSender` reports Motion. Compare the
 cumulative encoded frames in each layer with the interval's received
-and decoded counts. `motionBufferMs` divides the change in jitter buffer
+and decoded counts. Each layer's `kbps` uses the change in outbound
+RTP bytes sent over the sampling interval. `cap` is the configured
+ceiling in bits per second. The two ceilings must be distinct and
+stable for each publisher. These uplink rates cannot establish what
+the relay forwarded. `motionBufferMs` divides the change in jitter buffer
 delay by the number of frames emitted in that interval. It is null when
 no frames emerge. This average excludes frames still waiting for delivery.
 `motionFreezeMs` counts completed freezes. A freeze spanning two
@@ -456,8 +468,32 @@ uncapping. Both ended at 960 × 540 and 23 fps with no client quality
 limit, no new Motion packet loss and Text at 1080p and 10 fps. In the
 first call the high encoder continued at about 30 fps. A client request
 for high quality does not establish which layer the relay forwarded.
-Compare relay bandwidth estimates and forwarding decisions with the
-actual encoded bitrates before attributing this to the sender or viewer.
+
+Two more striped calls used the original padding probes with temporary
+filtered relay diagnostics. In the failed call the last reported probe
+capacity was 454 kbps while the high Motion sender continued at about
+920 kbps. These are different paths. In the passing call the relay
+selected the high spatial layer after congestion and playback recovered
+in 8.08 seconds. A low probe result alone cannot explain the failure.
+
+The following Windows loopback comparison kept both the pixel checks
+and the 1.2 Mbps queue. The first three calls used filtered diagnostics.
+The final call used the new lab default without a probe override.
+
+| Probe | Passing capped intervals | Motion freezes during cap | Worst mic concealment | Full playback after uncapping |
+| --- | ---: | ---: | ---: | ---: |
+| Padding | 3 | 1.88 s | 5.5% | Still 540p after 60 s |
+| Padding | 3 | 1.66 s | 4.0% | 8.08 s |
+| Media | 3 | 1.93 s | 3.6% | 12.13 s |
+| Media | 5 | 2.61 s | 5.5% | 10.12 s |
+| Media | 4 | 1.08 s | 3.8% | 12.13 s |
+| Media | 4 | 1.41 s | 3.8% | 14.15 s |
+
+All nine microphones advanced throughout. The media runs kept Text
+fidelity at or above 0.935. These results support trying media probes
+on staging. They do not establish reliable recovery on real networks.
+Repeat with sustained congestion to check for repeated losses when
+the relay tries a higher layer before capacity returns.
 
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example

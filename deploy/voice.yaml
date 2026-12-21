@@ -39,6 +39,8 @@ services:
         rtc:
           congestion_control:
             use_send_side_bwe: true
+            stream_allocator:
+              probe_mode: media
           node_ip: "${VOICE_MEDIA_IP:?Set the public IPv4 assigned to this host}"
           use_external_ip: false
           tcp_port: 0

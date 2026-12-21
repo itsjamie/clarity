@@ -30,11 +30,13 @@ Keep coturn configured for clients that cannot use direct UDP.
 
 The optional voice overlay and the local call lab enable LiveKit's
 [send-side bandwidth estimation](https://github.com/livekit/livekit/blob/v1.14.1/config-sample.yaml#L125-L141).
-This improved [recovery after congestion](VOICE-LAB.md#constrained-viewer)
-in local tests. Apply the overlay during a planned call drain. Confirm
-playback and microphone continuity on the target networks. To revert
-this tuning alone, remove the `rtc.congestion_control` block from the
-voice configuration and recreate the voice service after draining calls.
+They also set `rtc.congestion_control.stream_allocator.probe_mode` to
+`media` for [recovery after congestion](VOICE-LAB.md#constrained-viewer).
+Apply the overlay during a planned call drain. Confirm playback and
+microphone continuity on the target networks. If higher-layer probes
+cause dropouts on a constrained link, restore `probe_mode: padding` and
+recreate the voice service after draining calls. Removing the whole
+`rtc.congestion_control` block also reverts send-side estimation.
 
 From the repository root on a new host, after configuring the base stack,
 build the separate checksum-pinned LiveKit 1.14.1 image and start both

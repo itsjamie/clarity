@@ -108,12 +108,26 @@ async function videoLayers(presenter: Page) {
             if (row.type === 'outbound-rtp' && row.rid === encoding.rid) stats = row;
           });
           layers.push({ max: encoding.maxFramerate, cap: encoding.maxBitrate, active: encoding.active, fps: stats?.framesPerSecond,
-            frames: stats?.framesEncoded, keys: stats?.keyFramesEncoded, limit: stats?.qualityLimitationReason });
+            frames: stats?.framesEncoded, keys: stats?.keyFramesEncoded, bytes: stats?.bytesSent,
+            limit: stats?.qualityLimitationReason });
         }
       }
     }
     return { availableKbps, layers };
   });
+}
+
+// Both presenters keep a fixed pair of encodings throughout the cap and
+// recovery. Match by configured ceiling, independent of report order.
+type Sender = Awaited<ReturnType<typeof videoLayers>>;
+function layerRates(next: Sender, before: Sender, elapsed: number) {
+  const layers = next.layers.map(layer => {
+    const previous = before.layers.find(other => other.cap === layer.cap);
+    if (!layer.cap || layer.bytes === undefined || previous?.bytes === undefined ||
+        layer.bytes < previous.bytes || elapsed <= 0) throw new Error('Invalid screen sender counters');
+    return { ...layer, kbps: Math.round((layer.bytes - previous.bytes) * 8 / elapsed) };
+  });
+  return { ...next, layers };
 }
 
 // Record both ends of a switch. The viewer readout averages two seconds
@@ -271,8 +285,11 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
     const [receiver, textVideo, motionVideo, sender, motionSender] = await Promise.all([
       sample(link, motion), video(text), video(motion), videoLayers(textPresenter), videoLayers(motionPresenter),
     ]);
-    expect(motionSender.layers).toHaveLength(2);
-    for (const layer of motionSender.layers) expect(layer.frames).toBeDefined();
+    for (const publisher of [sender, motionSender]) {
+      expect(publisher.layers).toHaveLength(2);
+      expect(new Set(publisher.layers.map(layer => layer.cap)).size).toBe(2);
+      for (const layer of publisher.layers) expect(layer.frames).toBeDefined();
+    }
     return { ...receiver, text: textVideo, motion: motionVideo, sender, motionSender };
   };
   let previous = await snapshot();
@@ -305,7 +322,8 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
       text: next.text.width, motion: next.motion.width,
       textHeight: next.text.height, motionHeight: next.motion.height,
       textFps: Math.round((next.text.frames - previous.text.frames) * 1000 / elapsed),
-      sender: next.sender, motionSender: next.motionSender,
+      sender: layerRates(next.sender, previous.sender, elapsed),
+      motionSender: layerRates(next.motionSender, previous.motionSender, elapsed),
       moving: movingDetail(samples),
       pattern: samples.map(s => s && [s.left, Math.round(s.contrast * 100)]),
       motionBufferMs: emitted > 0 ? Math.round(1000 * (next.delay - previous.delay) / emitted) : null,

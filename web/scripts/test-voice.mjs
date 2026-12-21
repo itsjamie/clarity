@@ -86,11 +86,17 @@ if (remoteLab) {
   await page.body?.cancel();
 }
 const port = duration ? 17980 : 17880;
+const probe = process.env.CLARITY_VOICE_PROBE;
+if (probe !== undefined && (remote || restart || process.env.CLARITY_VOICE_LINK !== '1' ||
+    !['media', 'padding'].includes(probe))) {
+  throw new Error('CLARITY_VOICE_PROBE requires media or padding and a local constrained viewer');
+}
+if (!remote && process.env.CLARITY_VOICE_LINK === '1') console.log('Local viewer probe mode', probe ?? 'media');
 const config = {
   port, bind_addresses: ['127.0.0.1'], keys: { localtest: secret },
   rtc: {
     // Match the optional voice overlay's congestion control.
-    congestion_control: { use_send_side_bwe: true },
+    congestion_control: { use_send_side_bwe: true, stream_allocator: { probe_mode: probe ?? 'media' } },
     ...(process.env.CLARITY_VOICE_LINK === '1' ? { use_ice_lite: true } : {}),
     node_ip: '127.0.0.1', use_external_ip: false, enable_loopback_candidate: true,
     ips: { includes: ['127.0.0.1/32'] }, tcp_port: 0, udp_port: port + 2 },

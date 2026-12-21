@@ -507,10 +507,14 @@ do not establish a public concurrency or bandwidth guarantee.
   passed the capped playback check with a 200 kbps HD Motion fallback.
   Both shares recovered in 10.09 to 14.13 seconds. Motion still recorded
   up to 5.20 seconds of freezes during the 12-second cap.
-- [ ] Phase 4. Restore 1080p Motion after bandwidth recovers in the
-  [striped marker test](VOICE-LAB.md#constrained-viewer). Two ten-profile
-  Windows calls stayed at 540p for the entire minute after uncapping
-  despite returning to Auto. Earlier passes used a plain rectangle.
+- [x] Phase 4. Four ten-profile Windows [striped marker tests](VOICE-LAB.md#constrained-viewer)
+  recovered both 1080p shares in 10.12 to 14.15 seconds with media probes.
+  Three of four earlier calls using padding probes stayed at 540p for
+  a minute. The optional overlay now uses media probes. Its embedded
+  configuration passed a local LiveKit startup check with loopback
+  addresses and disposable credentials.
+- [ ] Phase 4. Verify media probing in the Linux overlay with sustained
+  congestion. Compare voice concealment and freezes during repeated probes.
 - [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
