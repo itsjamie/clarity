@@ -264,9 +264,11 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
                 if let VoiceEvent::Roster(list) = event {
                     for remote in &list {
                         println!("RemoteMic {:?}", remote.microphone);
-                        if let RemoteScreen::Watching{stats:Some(sample),audio:Some(_),..}=&remote.screen
-                            && sample.fps>0 && sample.kbps>0 {
-                            println!("Measured {}x{}",sample.width,sample.height);
+                        if let RemoteScreen::Watching{stats:Some(sample),audio:Some(_),..}=&remote.screen {
+                            println!("Display {} kbps {} decoded", sample.kbps, sample.decoded_frames);
+                            if sample.fps>0 && sample.kbps>0 {
+                                println!("Measured {}x{}",sample.width,sample.height);
+                            }
                         }
                         println!("{}",match remote.screen {
                             RemoteScreen::None => "Screen absent",

@@ -1263,7 +1263,7 @@ test('private voice forced relay rotates credentials in place and reauthorizes a
 
 const qualityLab = process.env.CLARITY_VOICE_QUALITY === '1';
 
-type DisplayWindow = Window & { displays: MediaStreamTrack[] };
+type DisplayWindow = Window & { displays: MediaStreamTrack[]; displayFill?: string };
 
 // Substitute only the OS picker. The encoder, SFU, subscriptions and decoders
 // are real. A moving counter keeps frames flowing even on a static background.
@@ -1295,7 +1295,7 @@ async function installDisplay(user: Page, color: string) {
           void audio?.close();
           return;
         }
-        ctx.fillStyle = fill;
+        ctx.fillStyle = w.displayFill ?? fill;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.fillStyle = 'white';
         ctx.font = '32px sans-serif';
@@ -1779,7 +1779,7 @@ async function enterSwitchLab(page: Page) {
 
 async function switchAndRemove(page: Page, group: ReturnType<Page['getByRole']>,
   native: ReturnType<typeof startVoicePeer>, initial: 'Study' | 'Lounge', switches: number) {
-  const { peer, read, wait, finish } = native;
+  const { peer, read, wait } = native;
   const remoteVolume = page.getByRole('slider', { name: /Volume for/ });
   // Exercise overlapping teardown and rejoin with live audio in both
   // directions. Each switch must retire the old seat and microphone.
@@ -1807,14 +1807,99 @@ async function switchAndRemove(page: Page, group: ReturnType<Page['getByRole']>,
       await wait('Audio', listening);
     });
   }
+  await removeNative(page, group, native);
+}
+
+async function removeNative(page: Page, group: ReturnType<Page['getByRole']>, native: ReturnType<typeof startVoicePeer>) {
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   page.once('dialog', dialog => dialog.accept());
   await group.getByRole('button', { name: 'Ban', exact: true }).click();
   await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
-  await wait('Ended');
-  await finish();
+  await native.wait('Ended');
+  await native.finish();
   await expect(page.getByRole('slider', { name: /Volume for/ })).toHaveCount(0);
 }
+
+async function sentScreenFrames(page: Page) {
+  return page.evaluate(async () => {
+    let frames = 0;
+    for (const peer of (window as unknown as { peers: RTCPeerConnection[] }).peers) {
+      if (peer.connectionState !== 'connected') continue;
+      (await peer.getStats()).forEach((row: { type: string; kind?: string; framesSent?: number }) => {
+        if (row.type === 'outbound-rtp' && row.kind === 'video') frames += row.framesSent ?? 0;
+      });
+    }
+    return frames;
+  });
+}
+
+for (const profile of ['text', 'motion'] as const) test('isolated native screen resume with ' + profile, async ({ page }) => {
+  test.skip(process.env.CLARITY_TEST_RESUME_ONLY !== '1', 'Requires the isolated --resume-only lab');
+  test.setTimeout(120_000);
+  const { group, invitation } = await enterSwitchLab(page);
+  const native = startVoicePeer('', false);
+  const { peer, read, wait } = native;
+  try {
+    peer.stdin.write(invitation + '\n');
+    await wait('Connected');
+    await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    await wait('Audio');
+    const motion = profile === 'motion';
+    await installDisplay(page, motion ? 'lime' : 'red');
+    await page.getByRole('combobox', { name: 'Next capture' }).selectOption(profile);
+    await page.getByRole('checkbox', { name: 'Include computer audio' }).check();
+    await page.getByRole('button', { name: 'Share screen', exact: true }).click();
+    await wait('Screen available');
+    peer.stdin.write('watch\n');
+    await Promise.all([wait(motion ? 'Green frame' : 'Red frame'), wait('ScreenSound')]);
+    const cycles = process.env.CLARITY_VOICE_RESUME_STRESS === '1' ? 24 : 8;
+    for (let cycle = 1; cycle <= cycles; cycle++) {
+      await test.step('Resume ' + cycle, async () => {
+        const pause = read().length;
+        await page.getByRole('button', { name: 'Pause share' }).click();
+        await wait('Screen paused', pause);
+        // Change the capture while paused so a retained frame cannot pass.
+        const green = cycle % 2 === (motion ? 0 : 1);
+        const enabled = () => page.evaluate(() => (window as unknown as DisplayWindow).displays
+          .filter(track => track.readyState === 'live').map(track => track.enabled));
+        expect(await enabled()).toEqual([false, false]);
+        await page.evaluate(color => { (window as unknown as DisplayWindow).displayFill = color; }, green ? 'lime' : 'red');
+        await page.waitForTimeout(500);
+        const quiet = read().length;
+        await wait('Audio', quiet);
+        await page.waitForTimeout(600);
+        expect(read().slice(quiet)).not.toMatch(/ScreenSound|Red frame|Green frame/u);
+        const sent = await sentScreenFrames(page);
+        const resume = read().length;
+        const start = Date.now();
+        await page.getByRole('button', { name: 'Resume share' }).click();
+        const frame = green ? 'Green frame' : 'Red frame';
+        try {
+          await Promise.all([wait('Watching screen', resume), wait(frame, resume), wait('ScreenSound', resume), wait('Audio', resume)]);
+        } catch (error) {
+          const output = read().slice(resume);
+          console.log('Resume signals', {
+            sent: (await sentScreenFrames(page)) - sent, enabled: await enabled(),
+            watching: output.includes('Watching screen'), audio: output.includes('Audio'),
+            sound: output.includes('ScreenSound'), frames: output.match(/(?:Red|Green) frame/gu)?.length ?? 0,
+            samples: output.match(/Display \d+ kbps \d+ decoded/gu)?.slice(-10),
+          });
+          throw error;
+        }
+        expect(await enabled()).toEqual([true, true]);
+        console.log(profile, 'resume', cycle, 'verified after', Date.now() - start, 'ms');
+        const fresh = read().length;
+        await Promise.all([wait(frame, fresh), wait('ScreenSound', fresh)]);
+        expect(read().slice(resume)).not.toContain('Recovering');
+      });
+    }
+    await page.getByRole('button', { name: 'Stop sharing' }).click();
+    await expect.poll(() => liveDisplayTracks(page)).toBe(0);
+    await removeNative(page, group, native);
+  } finally {
+    native.close();
+  }
+});
 
 test('isolated native channel switches with live audio', async ({ page }) => {
   test.skip(process.env.CLARITY_TEST_SWITCH_ONLY !== '1', 'Requires the isolated --switch-only lab');

@@ -211,6 +211,7 @@ fn readout(stats: &ScreenStats) -> String {
 fn quality_controls(ui: &mut egui::Ui, member: &VoicePeer) -> Option<VoiceCommand> {
     let RemoteScreen::Watching {
         quality,
+        startup,
         stats,
         paused,
         frames,
@@ -238,6 +239,9 @@ fn quality_controls(ui: &mut egui::Ui, member: &VoicePeer) -> Option<VoiceComman
         })
         .inner;
     if !paused {
+        if matches!(startup, clarity_client::voice::FirstFrame::Refreshing) {
+            ui.small("Restarting video…");
+        }
         if let ScreenQuality::Limited { speech, .. } = quality {
             ui.small(if *speech {
                 "Reduced to protect voice"
@@ -346,6 +350,7 @@ mod tests {
             code: "friend".into(),
             microphone: RemoteMic::Open,
             screen: RemoteScreen::Watching {
+                startup: Default::default(),
                 sid: "video".into(),
                 quality: ScreenQuality::Auto,
                 stats: None,
@@ -399,6 +404,7 @@ mod tests {
             code: sid.into(),
             microphone: RemoteMic::Silent,
             screen: RemoteScreen::Watching {
+                startup: Default::default(),
                 sid: format!("video-{sid}"),
                 quality: ScreenQuality::Auto,
                 stats: None,
@@ -471,6 +477,7 @@ mod tests {
             code: "friend".into(),
             microphone: RemoteMic::Silent,
             screen: RemoteScreen::Watching {
+                startup: Default::default(),
                 sid: "video".into(),
                 quality: ScreenQuality::Auto,
                 stats: None,

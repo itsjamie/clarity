@@ -86,8 +86,10 @@ if (process.env.CLARITY_SOAK_REMOTE === '1' && (!duration || !process.env.CLARIT
 const remote = !!remoteLab || process.env.CLARITY_SOAK_REMOTE === '1';
 const restart = process.argv.includes('--restart');
 const switchOnly = process.argv.includes('--switch-only');
-if (switchOnly && (restart || relay || process.env.CLARITY_VOICE_NATIVE !== '1' || process.env.CLARITY_TEST_PICKER === '1')) {
-  throw new Error('Use --switch-only with the local synthetic native peer');
+const resumeOnly = process.argv.includes('--resume-only');
+if ((switchOnly || resumeOnly) && (restart || relay || (switchOnly && resumeOnly) ||
+    process.env.CLARITY_VOICE_NATIVE !== '1' || process.env.CLARITY_TEST_PICKER === '1')) {
+  throw new Error('Use --switch-only or --resume-only separately with the local synthetic native peer');
 }
 const eviction = process.argv.includes('--eviction-outage');
 if (eviction && (restart || process.env.CLARITY_VOICE_NATIVE === '1')) {
@@ -157,6 +159,7 @@ try {
   const calls = 'private voice|voice reauthorizes|switching channel|touch viewer|native voice peer';
   const ten = 'ten profiles exchange audio';
   const runs = switchOnly ? [['--grep', 'isolated native channel switches', '--retries=0']] :
+    resumeOnly ? [['--grep', 'isolated native screen resume', '--retries=0']] :
     eviction ? [['--grep', 'voice eviction outage']] :
     restart ? [['--grep', 'voice relay process restart']] :
     process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
@@ -167,6 +170,7 @@ try {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
         CLARITY_TEST_SWITCH_ONLY: switchOnly ? '1' : '',
+        CLARITY_TEST_RESUME_ONLY: resumeOnly ? '1' : '',
         CLARITY_RESTART_CONFIG: restart ? JSON.stringify(config) : '',
         CLARITY_EVICTION_OUTAGE: eviction ? '1' : '0',
         CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: duration && !remote ? '3190' : '3187',

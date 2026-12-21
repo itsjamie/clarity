@@ -247,6 +247,7 @@ pub(super) fn append_codecs(caps: &mut gst::CapsRef) {
                     .field("media", "video")
                     .field("encoding-name", name)
                     .field("clock-rate", 90000i32)
+                    .field("rtcp-fb-nack-pli", true)
                     .build(),
             );
         }
@@ -367,35 +368,45 @@ impl Decoder {
             .ok_or(())?
             .set_sync_handler(|_, _| gst::BusSyncReply::Drop);
         branch.pipe.set_state(gst::State::Playing).map_err(|_| ())?;
-        // A fresh decoder can join a continuous RTP sequence mid-GOP
-        // after pause. No packet gap means the depayloader may never
-        // request the reference frame it needs to start decoding.
-        branch.request_if_due(upstream);
         Ok(branch)
     }
 
-    fn request_frame(upstream: &gst::Pad) {
+    fn request_frame(upstream: &gst::Pad, packet: &gst::BufferRef) {
+        // A resumed decoder can join mid-GOP without a sequence gap.
+        // Name the current RTP source and payload for rtpsession's PLI
+        // handler, even when the pad has survived a subscription change.
+        let Ok(map) = packet.map_readable() else {
+            return;
+        };
+        let [first, pt, _, _, _, _, _, _, a, b, c, d, ..] = *map.as_slice() else {
+            return;
+        };
+        if first >> 6 != 2 {
+            return;
+        }
         let request = gst::Structure::builder("GstForceKeyUnit")
+            .field("ssrc", u32::from_be_bytes([a, b, c, d]))
+            .field("payload", u32::from(pt & 0x7f))
             .field("running-time", gst::ClockTime::NONE)
-            .field("all-headers", true)
+            .field("all-headers", false)
             .field("count", 0u32)
             .build();
         let _ = upstream.push_event(gst::event::CustomUpstream::new(request));
     }
 
-    fn request_if_due(&self, upstream: &gst::Pad) {
+    fn request_if_due(&self, upstream: &gst::Pad, packet: &gst::BufferRef) {
         if self
             .startup
             .lock()
             .expect("decoder startup")
             .packet(Instant::now())
         {
-            Self::request_frame(upstream);
+            Self::request_frame(upstream, packet);
         }
     }
 
     fn push(&self, upstream: &gst::Pad, caps: &gst::Caps, buffer: &gst::Buffer) {
-        self.request_if_due(upstream);
+        self.request_if_due(upstream, buffer);
         let sample = gst::Sample::builder().caps(caps).buffer(buffer).build();
         let _ = self
             .feed
@@ -590,24 +601,37 @@ mod tests {
         source.link(&upstream).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         source.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
-            if info
+            if let Some(request) = info
                 .event()
                 .and_then(|event| event.structure())
-                .is_some_and(|s| s.name() == "GstForceKeyUnit")
+                .filter(|s| s.name() == "GstForceKeyUnit")
             {
-                let _ = tx.try_send(());
+                let _ = tx.try_send((
+                    request.get::<u32>("ssrc").ok(),
+                    request.get::<u32>("payload").ok(),
+                    request.get::<bool>("all-headers").ok(),
+                ));
             }
             gst::PadProbeReturn::Ok
         });
         let decoder = Decoder::new("VP8", &upstream, |_| {}).unwrap();
-        // Ask on startup even before the depayloader detects packet loss.
-        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Ask on the first packet even before the depayloader detects loss.
+        let packet = gst::Buffer::from_slice([128u8, 224, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
+        decoder.request_if_due(&upstream, &packet);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (Some(0x01020304), Some(96), Some(false))
+        );
         // Simulate no response to the initial request, then a decoded frame.
         *decoder.startup.lock().unwrap() = Startup::new(Instant::now() - Duration::from_secs(2));
-        decoder.request_if_due(&upstream);
-        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let packet = gst::Buffer::from_slice([128u8, 98, 0, 0, 0, 0, 0, 0, 4, 3, 2, 1]);
+        decoder.request_if_due(&upstream, &packet);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (Some(0x04030201), Some(98), Some(false))
+        );
         decoder.startup.lock().unwrap().decoded();
-        decoder.request_if_due(&upstream);
+        decoder.request_if_due(&upstream, &packet);
         assert!(rx.try_recv().is_err());
         let request = gst::event::CustomUpstream::new(gst::Structure::new_empty("GstForceKeyUnit"));
         let _ = decoder.feed.static_pad("src").unwrap().send_event(request);

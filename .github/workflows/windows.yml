@@ -99,7 +99,7 @@ jobs:
           $cert = Get-FileHash "target/windows-package/ClarityShare-$version-x64-development.cer" -Algorithm SHA256
           "version=$version" >> $env:GITHUB_OUTPUT
           "certificate=$($cert.Hash)" >> $env:GITHUB_OUTPUT
-      - name: Nightly release peer channel switching with Chromium
+      - name: Nightly release peer channel switching and screen resume with Chromium
         if: github.event_name == 'schedule'
         timeout-minutes: 12
         env:
@@ -120,6 +120,9 @@ jobs:
           pnpm exec playwright install chromium
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/test-voice.mjs --switch-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CLARITY_VOICE_QUALITY = '1'
+          node scripts/test-voice.mjs --resume-only
       - uses: actions/upload-artifact@v4
         with:
           name: clarity-windows-x64-test

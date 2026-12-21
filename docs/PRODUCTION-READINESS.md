@@ -7,7 +7,7 @@
 ## Reliability
 
 - [ ] Confirm the [Windows channel-switch fix](PRODUCTION-EVIDENCE.md#windows-release-peer) in nightly CI and with installed clients. Check for access violations during rapid switches, reconnects and immediate leave/rejoin.
-- [ ] Investigate the [screen resume timeout](PRODUCTION-EVIDENCE.md#windows-release-peer). Verify that the native viewer consistently receives fresh video and audio after the browser resumes sharing.
+- [ ] Confirm [screen resume](PRODUCTION-EVIDENCE.md#screen-resume) in nightly CI and on installed Windows and Linux viewers. Check for fresh Text and Motion frames, display audio and uninterrupted speech after repeated pauses.
 - [ ] Resolve the [Linux media test allocator abort](PRODUCTION-EVIDENCE.md#linux-allocator-investigation) and verify parallel runs on Linux CI.
 - [ ] Reduce [screen freezes under sustained congestion](VOICE-LAB.md#constrained-viewer). Verify Auto restores quality within 15 seconds on real displays without sacrificing voice, text clarity or full-rate motion.
 

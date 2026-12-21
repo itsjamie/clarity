@@ -4,6 +4,32 @@ use std::sync::Arc;
 
 pub const WATCH_LIMIT: usize = 2;
 
+/// Waiting starts on watch or pause. Two consecutive feedback samples
+/// with packets but no decoded frames move through Missing to Refreshing.
+/// Empty samples reset the streak. Refreshing removes video for one tick,
+/// then Done restores it. A decoded frame also enters Done. Only a new
+/// selection or pause can rearm this one-shot recovery.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum FirstFrame {
+    #[default]
+    Waiting,
+    Missing,
+    Refreshing,
+    Done,
+}
+
+impl FirstFrame {
+    pub(super) fn sample(self, reading: Option<ScreenStats>) -> Self {
+        match (self, reading) {
+            (Self::Refreshing | Self::Done, _) => Self::Done,
+            (_, Some(s)) if s.decoded_frames > 0 => Self::Done,
+            (_, None | Some(ScreenStats { kbps: 0, .. })) => Self::Waiting,
+            (Self::Waiting, _) => Self::Missing,
+            (Self::Missing, _) => Self::Refreshing,
+        }
+    }
+}
+
 /// A participant starts with None. A screen publication becomes Available.
 /// A matching Watch allocates one latest-frame slot. Participant updates
 /// retain it across SFU mute changes only for the same account and track.
@@ -23,6 +49,7 @@ pub enum RemoteScreen {
         audio: Option<String>,
     },
     Watching {
+        startup: FirstFrame,
         sid: String,
         paused: bool,
         audio: Option<String>,
@@ -47,6 +74,7 @@ impl PartialEq for RemoteScreen {
             ) => sid == other && paused == mute && audio == sound,
             (
                 Self::Watching {
+                    startup,
                     sid,
                     paused,
                     frames,
@@ -56,6 +84,7 @@ impl PartialEq for RemoteScreen {
                     stats,
                 },
                 Self::Watching {
+                    startup: other_startup,
                     sid: other,
                     paused: mute,
                     audio: sound,
@@ -66,6 +95,7 @@ impl PartialEq for RemoteScreen {
                 },
             ) => {
                 sid == other
+                    && startup == other_startup
                     && paused == mute
                     && audio == sound
                     && quality == mode
@@ -105,6 +135,7 @@ impl RemoteScreen {
         if let Some(peer) = previous
             && peer.code == code
             && let Self::Watching {
+                startup,
                 sid,
                 frames,
                 volume,
@@ -115,6 +146,11 @@ impl RemoteScreen {
             && sid == &track.sid
         {
             return Self::Watching {
+                startup: if track.muted {
+                    FirstFrame::Waiting
+                } else {
+                    *startup
+                },
                 sid: sid.clone(),
                 paused: track.muted,
                 frames: frames.clone(),
@@ -141,12 +177,16 @@ impl Roster {
         let mut tracks = Vec::new();
         for (peer, _) in self.peers.values() {
             if let RemoteScreen::Watching {
-                sid, audio, paused, ..
+                sid,
+                audio,
+                paused,
+                startup,
+                ..
             } = &peer.screen
             {
                 // A fresh SFU subscription supplies a keyframe when the
                 // decoder rejoins a screen already in progress.
-                if !paused {
+                if !paused && *startup != FirstFrame::Refreshing {
                     tracks.push(sid.clone());
                 }
                 tracks.extend(audio.iter().cloned());
@@ -211,9 +251,12 @@ impl Roster {
                 RemoteScreen::Watching {
                     sid,
                     frames,
+                    startup,
                     paused: false,
                     ..
-                } => Some((peer.sid.clone(), sid.clone(), frames.clone())),
+                } if *startup != FirstFrame::Refreshing => {
+                    Some((peer.sid.clone(), sid.clone(), frames.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -241,6 +284,7 @@ impl Roster {
             {
                 (
                     Watching {
+                        startup: FirstFrame::Waiting,
                         sid: sid.clone(),
                         paused: *paused,
                         frames: FrameSink::default(),
@@ -293,6 +337,85 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_consecutive_traffic_without_a_first_frame_refreshes_once() {
+        use FirstFrame::*;
+        let stalled = Some(ScreenStats {
+            kbps: 60,
+            ..Default::default()
+        });
+        let playing = Some(ScreenStats {
+            decoded_frames: 1,
+            ..Default::default()
+        });
+        for state in [Waiting, Missing] {
+            assert_eq!(state.sample(None), Waiting);
+            assert_eq!(state.sample(Some(ScreenStats::default())), Waiting);
+            assert_eq!(state.sample(playing), Done);
+        }
+        assert_eq!(Waiting.sample(stalled), Missing);
+        assert_eq!(Missing.sample(stalled), Refreshing);
+        assert_eq!(Refreshing.sample(None), Done);
+        assert_eq!(Done.sample(stalled), Done);
+    }
+
+    #[test]
+    fn stalled_start_refreshes_only_video_and_pause_cancels_the_pending_return() {
+        let mut roster = Roster {
+            local: "local".into(),
+            peers: Default::default(),
+        };
+        let mut alice = participant("alice", "a");
+        alice.tracks.push(lk::TrackInfo {
+            sid: "sound".into(),
+            source: lk::TrackSource::ScreenShareAudio.into(),
+            r#type: lk::TrackType::Audio.into(),
+            ..Default::default()
+        });
+        roster.update(vec![alice.clone(), participant("bob", "b")]);
+        for name in ["alice", "bob"] {
+            let peer = roster.peer(name).unwrap().clone();
+            roster.watch(&peer, true).unwrap();
+        }
+        let active = roster.peer("alice").unwrap().clone();
+        roster.quality(&active, true).unwrap();
+        let stalled = [(
+            "a".into(),
+            ScreenStats {
+                kbps: 80,
+                ..Default::default()
+            },
+        )];
+        for _ in 0..2 {
+            roster.sample_screens(false, &stalled);
+        }
+        let prior = roster.screen_tracks();
+        assert_eq!(roster.screens().len(), 1);
+        assert!(prior.contains(&"b".to_string()) && prior.contains(&"sound".to_string()));
+        assert!(!prior.contains(&"a".to_string()));
+        roster.update(vec![alice.clone()]);
+        assert_eq!(roster.screen_tracks(), prior);
+        roster.sample_screens(false, &[]);
+        assert_eq!(roster.screens().len(), 2);
+        assert_eq!(roster.restored_layers(&prior).len(), 1);
+        for _ in 0..3 {
+            roster.sample_screens(false, &stalled);
+            assert_eq!(roster.screens().len(), 2);
+        }
+        alice.tracks[0].muted = true;
+        roster.update(vec![alice.clone()]);
+        alice.tracks[0].muted = false;
+        roster.update(vec![alice.clone()]);
+        for _ in 0..2 {
+            roster.sample_screens(false, &stalled);
+        }
+        assert_eq!(roster.screens().len(), 1);
+        alice.tracks[0].muted = true;
+        roster.update(vec![alice]);
+        roster.sample_screens(false, &[]);
+        assert!(!roster.screen_tracks().contains(&"a".to_string()));
     }
 
     #[test]

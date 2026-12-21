@@ -46,7 +46,7 @@ mod quality;
 pub use clarity_media::{PacketLoss, ScreenStats};
 pub use quality::ScreenQuality;
 mod screens;
-pub use screens::{RemoteScreen, WATCH_LIMIT};
+pub use screens::{FirstFrame, RemoteScreen, WATCH_LIMIT};
 mod press;
 use press::Transmission;
 pub use press::{VoicePress, VoiceRelease, voice_press};
@@ -1122,7 +1122,11 @@ async fn drive(
                     events.emit(VoiceEvent::Sharing(share.status()));
                 }
                 let (speech, readings) = receiver.screen_stats();
+                let prior = roster.screen_tracks();
                 let (changed, requests) = roster.sample_screens(speech, &readings);
+                if prior != roster.screen_tracks() {
+                    roster.reconcile_screens(socket, &receiver, prior).await?;
+                }
                 for request in requests {
                     send(socket, request).await?;
                 }

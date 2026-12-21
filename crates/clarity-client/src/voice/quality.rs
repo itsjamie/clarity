@@ -70,9 +70,13 @@ impl Roster {
                 RemoteScreen::Watching {
                     sid,
                     quality,
+                    startup,
                     paused: false,
                     ..
-                } if *quality != ScreenQuality::Auto && !prior.contains(sid) => {
+                } if *startup != super::FirstFrame::Refreshing
+                    && *quality != ScreenQuality::Auto
+                    && !prior.contains(sid) =>
+                {
                     Some(quality.request(sid.clone()))
                 }
                 _ => None,
@@ -113,6 +117,7 @@ impl Roster {
         for (peer, _) in self.peers.values_mut() {
             let RemoteScreen::Watching {
                 sid,
+                startup,
                 quality,
                 stats,
                 paused,
@@ -125,6 +130,9 @@ impl Roster {
                 .iter()
                 .find_map(|(id, sample)| (!*paused && id == sid).then_some(*sample));
             let decision = quality.sample(speech, next);
+            let progress = startup.sample(next);
+            changed |= progress != *startup;
+            *startup = progress;
             if decision.layer() != quality.layer() {
                 requests.push(decision.request(sid.clone()));
             }

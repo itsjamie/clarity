@@ -917,6 +917,30 @@ fault. A fresh single-switch run and a three-switch run passed. If it
 recurs, record the faulting module and native stack on the synthetic
 test host. Keep crash dumps private because they may contain credentials.
 
+### Repeating browser screen resumes
+
+Build the optimized synthetic peer as described below. From `web/`, set
+`CLARITY_VOICE_NATIVE=1` and `CLARITY_VOICE_RELEASE=1` and run
+`node scripts/test-voice.mjs --resume-only`. Add `CLARITY_VOICE_QUALITY=1`
+for a 1920×1080 canvas instead of 640×360. These are source dimensions.
+The relay can forward a lower layer.
+
+Text and Motion each run eight pause and resume cycles without test
+retries. Windows nightly uses the 1080p source. For a longer local
+check set `CLARITY_VOICE_RESUME_STRESS=1` to run 24 cycles per profile.
+The browser changes the canvas color while both display tracks
+are disabled. The native peer must keep receiving the microphone, with
+no display sound or colored frames during the paused sample. Resume
+must restore both tracks and deliver the new color and display audio
+twice without reconnecting. The logged time runs from the resume action
+through the first successful checks, including Playwright polling.
+It is not a glass-to-glass latency measurement. Stop must release the
+browser capture tracks. Removing the native viewer must end its process
+cleanly. A timeout waiting for resumed media logs the number of frames
+the publisher sent, whether the microphone and display audio were heard,
+and available native bitrate and decoded frame samples. Samples are
+reported on roster changes, so unchanged readings may appear only once.
+
 ### Repeating native voice switches
 
 With the synthetic peer built, set both `CLARITY_VOICE_NATIVE=1` and

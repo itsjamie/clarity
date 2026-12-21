@@ -375,6 +375,47 @@ The Windows client voice tests passed 36 cases and the desktop Groups
 suite passed 102, with three ignored across the two suites. The release
 desktop and CLI built and the offline Opus/RTP check passed.
 
+#### Screen resume
+
+The [repeated resume lab](VOICE-LAB.md#repeating-browser-screen-resumes)
+reproduced an 18-second Text timeout on the sixth resume. Two diagnostic
+runs then passed 32 cycles. In a longer run Text failed on the second
+resume. Chromium sent 256 frames and both capture tracks were enabled.
+The Windows viewer reported Watching and received microphone and display
+audio. Native video samples showed 47–131 kbps and zero decoded frames.
+
+The native viewer now advertises picture loss indication (PLI) feedback.
+It uses the current RTP packet's source identifier and payload type on
+each startup keyframe request. The receiver tests verify those fields
+across a source change, including masking the RTP marker bit. All nine
+screen receiver tests passed.
+
+With the change, the optimized Windows peer and Chromium passed 24 Text
+and 24 Motion resumes on a local relay with synthetic 1920×1080 sources.
+The checks confirmed the changed color, watching state and both kinds
+of audio in 372–916 ms for Text and 371–898 ms for Motion, including
+polling. Each cycle also required another matching frame and display
+sound. Both runs released capture tracks and exited cleanly. These
+results did not hold in the next run with local CI settings. Motion
+stalled on resume three despite 916 outbound frames, 763–901 kbps at
+the receiver and working audio. No video frame decoded in 18 seconds.
+
+Replacing the decoder alone after two consecutive intervals of traffic
+without a first frame failed on Text resume 13 with 271 outbound frames.
+The viewer now drops the affected video subscription for one feedback
+interval and restores it with its selected layer. This happens once per
+watch or resume. Tests cover continued display audio and a second video,
+restoring the bandwidth cap and cancelling the return on pause.
+
+The final local CI-style run passed 24 Text and 24 Motion resumes with
+the optimized Windows peer and 1080p synthetic browser sources. Of 48
+first checks, 45 completed within one second. The remaining checks took
+1.914, 5.931 and 6.955 seconds including polling. Each resume produced
+two matching frames and display audio without a voice reconnect.
+The lab did not count subscription refreshes, so the timings alone
+cannot identify which resumes used recovery. Hosted Windows CI and
+installed viewers on independent networks remain unverified.
+
 ### Browser recovery
 
 - [x] Phase 2. [UDP path loss in a ten-profile browser call](VOICE-LAB.md#constrained-viewer).
