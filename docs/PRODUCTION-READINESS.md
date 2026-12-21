@@ -448,10 +448,14 @@ do not establish a public concurrency or bandwidth guarantee.
   disposable Debian container on Hetzner. Selection from an XDG path with
   spaces preserved the file bytes. Cancel and Escape both dismissed the
   chooser. A separate test rejected a missing or empty response.
+- [x] Phase 5. Windows accessibility invoked the real tray menu commands.
+  Pause and Resume persisted across settings reloads in a disposable
+  profile. Off hid both commands. Windows sent NIN_BALLOONSHOW for a
+  silent test notice while a minimized eframe window remained minimized.
 - [ ] Phase 5. Verify file dialog parenting, focus and sandboxed document
-  access on a Wayland desktop. Verify actual notification
-  delivery while minimized, OS suppression, Windows tray controls and
-  Linux portal behavior. Check duplicate delivery with multiple subscribed
+  access on a Wayland desktop. Verify installed desktop notification
+  delivery from a real message, OS suppression and Linux portal behavior.
+  Check duplicate delivery with multiple subscribed
   desktops. Run the physical iOS and Android trial for permission prompts,
   keyboard overlap, audio routing, lock, sleep and network changes.
 - [x] Phase 6. [Snapshot and restore commands](GROUP-RECOVERY.md).

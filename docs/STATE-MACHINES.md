@@ -384,7 +384,9 @@ There is no automatic redial. The next user action can open a new socket.
 - [GroupAlerts](../crates/clarity-identity/src/settings.rs) defaults to Off.
   Settings can opt in, pause, resume or turn alerts off. The Windows
   tray can only pause Enabled or resume Quiet. Repeated or stale actions
-  cannot opt in. A save failure keeps the local choice and offers retry.
+  cannot opt in. The desktop processes the tray command before polling
+  unread activity so a Pause applied in that frame silences the update.
+  A save failure keeps the local choice and offers retry.
 - The desktop [Monitor](../crates/clarity-desktop/src/group_alerts.rs)
   starts Dormant. Enabled opens an independent GroupSession for List.
   Opening establishes the baseline, then Following compares the latest

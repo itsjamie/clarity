@@ -9,6 +9,10 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
+#[cfg(test)]
+#[path = "tray_windows_test.rs"]
+mod interactive;
+
 const CALLBACK: u32 = WM_APP + 42;
 #[derive(Clone, PartialEq, Eq)]
 enum Snapshot {
@@ -327,6 +331,8 @@ impl Drop for Owner {
 }
 
 enum Update {
+    #[cfg(test)]
+    Observe(std::sync::mpsc::Sender<interactive::Event>),
     Alerts(GroupAlerts),
     Room(Snapshot),
     Notify(String),
@@ -377,6 +383,10 @@ impl Worker {
                         } else if msg.message == UPDATE {
                             while let Ok(update) = rx.try_recv() {
                                 match update {
+                                    #[cfg(test)]
+                                    Update::Observe(events) => {
+                                        interactive::observe(owner.owner, events)
+                                    }
                                     Update::Alerts(mode) => ALERTS.set(mode),
                                     Update::Room(snapshot) => owner.sync(&ctx, snapshot),
                                     Update::Notify(message) => owner.notify(&message),

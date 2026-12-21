@@ -461,6 +461,25 @@ impl eframe::App for ClarityApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drive_presence(ctx);
+        if !matches!(
+            self.state.mode,
+            Mode::Main {
+                screen: Screen::Groups
+            }
+        ) {
+            self.groups.hide();
+        } else {
+            self.groups.logic(
+                ctx,
+                matches!(self.state.overlay, Overlay::None)
+                    && matches!(self.state.session, Session::None)
+                    && !self.offline_mode(),
+            );
+        }
+        self.drive_session(ctx, frame);
+        // Apply a queued Pause before polling unread changes on this frame.
+        #[cfg(windows)]
+        tray::pump(&mut self.state, ctx);
         if !self.offline_mode()
             && let Some(rt) = self.runtime.as_ref()
             && self
@@ -485,25 +504,8 @@ impl eframe::App for ClarityApp {
                 .await;
             });
         }
-        if !matches!(
-            self.state.mode,
-            Mode::Main {
-                screen: Screen::Groups
-            }
-        ) {
-            self.groups.hide();
-        } else {
-            self.groups.logic(
-                ctx,
-                matches!(self.state.overlay, Overlay::None)
-                    && matches!(self.state.session, Session::None)
-                    && !self.offline_mode(),
-            );
-        }
-        self.drive_session(ctx, frame);
         #[cfg(windows)]
         {
-            tray::pump(&mut self.state, ctx);
             let enabled = self.state.store.settings.quick_share
                 && !self.offline_mode()
                 && matches!(self.state.mode, Mode::Main { .. });
