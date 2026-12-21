@@ -75,7 +75,11 @@ async fn group_exchange(
     command: GroupCommand,
 ) -> Option<Result<GroupReply, GroupError>> {
     let mut socket = authenticate_groups(config).await?;
-    group_reply(&mut socket, primary, 1, command).await
+    Some(
+        group_reply(&mut socket, primary, 1, command)
+            .await
+            .unwrap_or_else(Err),
+    )
 }
 
 async fn authenticate_groups(config: PresenceConfig) -> Option<Socket> {
@@ -119,35 +123,48 @@ async fn authenticate_groups(config: PresenceConfig) -> Option<Socket> {
     Some(socket)
 }
 
+fn group_close(message: Message) -> GroupError {
+    match message {
+        Message::Close(Some(frame)) if matches!(u16::from(frame.code), 4003 | 1008) => {
+            GroupError::Forbidden
+        }
+        _ => GroupError::Unavailable,
+    }
+}
+
+// An outer error ends the socket. An ordinary command denial does not.
 async fn group_reply(
     socket: &mut Socket,
     primary: Option<[u8; 32]>,
     request_id: u32,
     command: GroupCommand,
-) -> Option<Result<GroupReply, GroupError>> {
+) -> Result<Result<GroupReply, GroupError>, GroupError> {
+    let lost = GroupError::Unavailable;
     let request = GroupRequest {
         request_id,
         acting_for: primary.map(group_creator_key),
         command,
     };
     socket
-        .send(Message::text(serde_json::to_string(&request).ok()?))
+        .send(Message::text(
+            serde_json::to_string(&request).map_err(|_| lost)?,
+        ))
         .await
-        .ok()?;
+        .map_err(|_| lost)?;
     loop {
-        match socket.next().await?.ok()? {
+        match socket.next().await.ok_or(lost)?.map_err(|_| lost)? {
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Text(text) => {
-                let response: GroupResponse = serde_json::from_str(&text).ok()?;
+                let response: GroupResponse = serde_json::from_str(&text).map_err(|_| lost)?;
                 if response.request_id != request.request_id {
-                    return None;
+                    return Err(lost);
                 }
-                return Some(match response.result {
+                return Ok(match response.result {
                     GroupResult::Ok { reply } => Ok(reply),
                     GroupResult::Error { error } => Err(error),
                 });
             }
-            _ => return None,
+            other => return Err(group_close(other)),
         }
     }
 }
@@ -195,6 +212,7 @@ pub enum PresenceEvent {
     Requests(Vec<String>),
 }
 
+#[derive(Clone)]
 pub struct PresenceConfig {
     /// WebSocket URL of the presence endpoint, e.g. `ws://host/api/v1/presence`.
     pub url: String,

@@ -113,9 +113,17 @@ The picker lists WASAPI endpoints on Windows and PulseAudio endpoints
 on Linux. If your headset changes, leave voice, select **Find devices**
 again and choose the new endpoints. A missing selection after a scan
 blocks joining until you choose an available device or the system
-default. A lost connection or media failure can end the call. Rejoin
-manually and unmute again. Use headphones to avoid feeding speaker
-output into the microphone. Automatic recovery is still pending.
+default. A device failure can end the call. Check the device and rejoin
+manually. Use headphones to avoid feeding speaker output into the microphone.
+
+If an established call loses its connection, Clarity tries to rejoin
+for up to one minute. **Leave voice** cancels retries. Each attempt
+requests fresh access. Successful recovery keeps the microphone muted,
+restores deafen and preserves local volume for the same participants
+who stayed connected. Press **Unmute microphone** to speak again.
+Push-to-talk stays enabled but returns to focused F8. Release F8 in
+Clarity before pressing it again, or re-enable your global shortcut.
+An initial join failure or denied access ends the attempt.
 
 ## Personal blocks
 

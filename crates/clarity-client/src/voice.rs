@@ -29,9 +29,12 @@ use tokio_tungstenite::{
 use tracing::instrument::WithSubscriber;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type Result<T> = std::result::Result<T, &'static str>;
-const LOST: &str = "voice signaling ended";
-const INVALID: &str = "unexpected voice signal";
+mod recovery;
+use crate::session_guard::Sample;
+use recovery::{Failure, Recovery};
+type Result<T> = std::result::Result<T, Failure>;
+const LOST: Failure = Failure::Transport;
+const INVALID: Failure = Failure::Stop("unexpected voice signal");
 const WAIT: Duration = Duration::from_secs(15);
 
 mod press;
@@ -43,7 +46,7 @@ pub enum VoiceCommand {
     Unmute(VoiceInput),
     Mute,
     Deafen(bool),
-    Volume { sid: String, level: f64 },
+    Volume { peer: VoicePeer, level: f64 },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -88,6 +91,8 @@ impl Roster {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
+    Recovering,
+    RestoredDeafened,
     Connected,
     Publishing,
     Muted,
@@ -121,13 +126,64 @@ impl MicGate {
     }
 }
 
+// The command port is handed to the UI only with the matching ICE event.
+// A queued unmute or key press cannot cross a transport generation.
+enum Delivery {
+    Event(VoiceEvent),
+    Ready(mpsc::Sender<VoiceCommand>, Hearing),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Hearing {
+    #[default]
+    Listening,
+    Deafened,
+}
+
+#[derive(Default)]
+struct Playback {
+    hearing: Hearing,
+    levels: std::collections::BTreeMap<String, (String, f64)>,
+}
+
+impl Playback {
+    fn remember(&mut self, command: &VoiceCommand) {
+        match command {
+            VoiceCommand::Deafen(value) => {
+                self.hearing = if *value {
+                    Hearing::Deafened
+                } else {
+                    Hearing::Listening
+                }
+            }
+            VoiceCommand::Volume { peer, level }
+                if self.levels.len() < 128 || self.levels.contains_key(&peer.sid) =>
+            {
+                self.levels
+                    .insert(peer.sid.clone(), (peer.code.clone(), *level));
+            }
+            _ => {}
+        }
+    }
+
+    fn reconcile(&mut self, roster: &Roster) {
+        self.levels
+            .retain(|sid, (code, _)| roster.peers.get(sid).is_some_and(|peer| peer.code == *code));
+    }
+}
+
 struct Events<F> {
+    recovery: Mutex<Recovery>,
+    playback: Arc<Mutex<Playback>>,
     gate: MicGate,
-    tx: mpsc::UnboundedSender<VoiceEvent>,
+    tx: mpsc::UnboundedSender<Delivery>,
     wake: F,
 }
 impl<F: Fn()> Events<F> {
     fn emit(&self, event: VoiceEvent) {
+        self.deliver(Delivery::Event(event));
+    }
+    fn deliver(&self, event: Delivery) {
         if self.tx.send(event).is_ok() {
             (self.wake)();
         }
@@ -137,7 +193,9 @@ impl<F: Fn()> Events<F> {
 /// One handle per call. Its private event stream cannot feed a later call.
 pub struct VoiceCall {
     gate: MicGate,
-    commands: mpsc::Sender<VoiceCommand>,
+    playback: Arc<Mutex<Playback>>,
+    commands: Option<mpsc::Sender<VoiceCommand>>,
+    events: mpsc::UnboundedReceiver<Delivery>,
     task: JoinHandle<()>,
 }
 
@@ -157,35 +215,71 @@ impl VoiceCall {
         channel_id: String,
         output: VoiceOutput,
         wake: impl Fn() + Send + Sync + 'static,
-    ) -> (Self, mpsc::UnboundedReceiver<VoiceEvent>) {
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (commands, mut input) = mpsc::channel(4);
         let gate = MicGate::default();
+        let playback = Arc::new(Mutex::new(Playback::default()));
         let events = Events {
             tx,
             wake,
             gate: gate.clone(),
+            playback: playback.clone(),
+            recovery: Mutex::default(),
         };
         let task = rt.spawn(async move {
             // Tungstenite trace can include complete requests and SDP.
-            let result = run(
-                config, primary, group_id, channel_id, output, &mut input, &events,
-            )
-            .with_subscriber(tracing::subscriber::NoSubscriber::default())
-            .await;
-            if let Err(reason) = result {
-                tracing::debug!(reason, "voice ended");
-            }
+            let reason = supervise(config, primary, group_id, channel_id, output, &events)
+                .with_subscriber(tracing::subscriber::NoSubscriber::default())
+                .await;
+            tracing::debug!(reason = reason.reason(), "voice ended");
             events.emit(VoiceEvent::Ended);
         });
-        (
-            Self {
-                gate,
-                commands,
-                task,
-            },
-            rx,
-        )
+        Self {
+            gate,
+            commands: None,
+            events: rx,
+            playback,
+            task,
+        }
+    }
+
+    fn accept(&mut self, delivery: Delivery) -> VoiceEvent {
+        match delivery {
+            Delivery::Ready(port, hearing) => {
+                self.commands = Some(port);
+                match hearing {
+                    Hearing::Listening => VoiceEvent::Connected,
+                    Hearing::Deafened => VoiceEvent::RestoredDeafened,
+                }
+            }
+            Delivery::Event(event) => {
+                if matches!(event, VoiceEvent::Recovering | VoiceEvent::Ended) {
+                    self.commands = None;
+                }
+                event
+            }
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<VoiceEvent> {
+        let delivery = self.events.recv().await?;
+        Some(self.accept(delivery))
+    }
+
+    pub fn try_recv(&mut self) -> std::result::Result<VoiceEvent, mpsc::error::TryRecvError> {
+        let delivery = self.events.try_recv()?;
+        Ok(self.accept(delivery))
+    }
+
+    /// Last accepted setting for this exact participant, including local mute.
+    pub fn level(&self, peer: &VoicePeer) -> f64 {
+        self.playback
+            .lock()
+            .expect("voice playback")
+            .levels
+            .get(&peer.sid)
+            .filter(|(code, _)| *code == peer.code)
+            .map_or(1.0, |(_, level)| *level)
     }
 
     /// An undeliverable mute must terminate the call.
@@ -193,12 +287,76 @@ impl VoiceCall {
         if matches!(command, VoiceCommand::Mute | VoiceCommand::Deafen(true)) {
             self.gate.silence();
         }
-        if self.commands.try_send(command).is_ok() {
+        if let Some(port) = &self.commands
+            && let Ok(permit) = port.try_reserve()
+        {
+            self.playback
+                .lock()
+                .expect("voice playback")
+                .remember(&command);
+            permit.send(command);
+            true
+        } else if self.commands.as_ref().is_some_and(mpsc::Sender::is_closed)
+            && !matches!(
+                command,
+                VoiceCommand::Mute
+                    | VoiceCommand::Deafen(true)
+                    | VoiceCommand::Volume { level: 0.0, .. }
+            )
+        {
+            // The UI has not drained Recovering yet. Never replay a stale
+            // press or slider gesture on the replacement connection.
             true
         } else {
             self.gate.silence();
             self.task.abort();
             false
+        }
+    }
+}
+
+async fn supervise(
+    config: PresenceConfig,
+    primary: Option<[u8; 32]>,
+    group_id: String,
+    channel_id: String,
+    output: VoiceOutput,
+    events: &Events<impl Fn() + Sync>,
+) -> Failure {
+    loop {
+        let expire = async {
+            loop {
+                let Some(left) = events.recovery.lock().expect("recovery").budget() else {
+                    return std::future::pending::<()>().await;
+                };
+                if left.is_zero() {
+                    return;
+                }
+                tokio::time::sleep(left.min(Duration::from_secs(1))).await;
+            }
+        };
+        let failure = tokio::select! {
+            biased;
+            _ = expire => Failure::Stop("voice recovery expired"),
+            result = run(config.clone(), primary, group_id.clone(), channel_id.clone(), output.clone(), events) =>
+                result.err().unwrap_or(INVALID),
+        };
+        events.gate.silence();
+        let delay = events
+            .recovery
+            .lock()
+            .expect("recovery")
+            .interrupted(failure, Sample::now());
+        let Some(delay) = delay else { return failure };
+        events.emit(VoiceEvent::Recovering);
+        tokio::time::sleep(delay).await;
+        if !events
+            .recovery
+            .lock()
+            .expect("recovery")
+            .begin(Sample::now())
+        {
+            return Failure::Stop("voice recovery expired");
         }
     }
 }
@@ -209,7 +367,6 @@ async fn run(
     group_id: String,
     channel_id: String,
     output: VoiceOutput,
-    commands: &mut mpsc::Receiver<VoiceCommand>,
     events: &Events<impl Fn() + Sync>,
 ) -> Result<()> {
     let mut url = url::Url::parse(&config.url).map_err(|_| INVALID)?;
@@ -225,15 +382,19 @@ async fn run(
             tx,
         )
         .map_err(|_| LOST)?;
-    let Ok(Ok(Ok(GroupReply::VoiceJoined {
+    let GroupReply::VoiceJoined {
         token,
         ice: Some(ice),
         group_id: g,
         channel_id: c,
         ..
-    }))) = timeout(WAIT, rx).await
+    } = timeout(WAIT, rx)
+        .await
+        .map_err(|_| LOST)?
+        .map_err(|_| LOST)?
+        .map_err(Failure::admission)?
     else {
-        return Err("voice admission failed");
+        return Err(Failure::Stop("voice admission failed"));
     };
     if g != group_id || c != channel_id {
         return Err(INVALID);
@@ -251,12 +412,19 @@ async fn run(
         let (mut socket, _) = timeout(WAIT, tokio_tungstenite::connect_async(req))
             .await
             .map_err(|_| LOST)?
-            .map_err(|_| "voice proxy refused connection")?;
+            .map_err(|err| match err {
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if response.status().is_client_error() && response.status().as_u16() != 429 =>
+                {
+                    Failure::Stop("voice proxy refused connection")
+                }
+                _ => LOST,
+            })?;
         let In::Join(join) = timeout(WAIT, receive(&mut socket))
             .await
             .map_err(|_| LOST)??
         else {
-            return Err("voice join rejected");
+            return Err(Failure::Stop("voice join rejected"));
         };
         if !join.subscriber_primary
             || join.participant.is_none()
@@ -264,20 +432,29 @@ async fn run(
                 .client_configuration
                 .is_some_and(|c| c.force_relay() == lk::ClientConfigSetting::Enabled)
         {
-            return Err("unsupported voice transport");
+            return Err(Failure::Stop("unsupported voice transport"));
         }
         let mut roster = Roster {
             local: join.participant.ok_or(INVALID)?.sid,
             peers: Default::default(),
         };
         events.emit(VoiceEvent::Roster(roster.update(join.other_participants)));
-        drive(&mut socket, ice, output, commands, events, roster, &groups).await
+        drive(&mut socket, ice, output, events, roster, &groups).await
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = groups.closed() => Err("voice authorization ended"),
+        reason = groups.closed() => return Err(Failure::admission(reason)),
         result = connected => result,
+    };
+    if result == Err(LOST) {
+        // Eviction closes both sockets. Drop media first, then allow a
+        // concurrent Groups policy close to win over RTC transport loss.
+        events.gate.silence();
+        if let Ok(reason) = timeout(Duration::from_millis(500), groups.closed()).await {
+            return Err(Failure::admission(reason));
+        }
     }
+    result
 }
 
 async fn receive(socket: &mut Socket) -> Result<In> {
@@ -489,7 +666,7 @@ impl Call<Box<Sender>> {
             Self::Sending(sender) | Self::Paused(sender) => sender.next().await,
             Self::Joining(at) => {
                 tokio::time::sleep_until(*at).await;
-                Err("subscriber timeout")
+                Err(LOST)
             }
             Self::Listening | Self::Deafened => std::future::pending().await,
         }
@@ -521,7 +698,7 @@ impl Heartbeat {
                     rtt: 0,
                 })))
             }
-            Self::Waiting { deadline, .. } if now >= *deadline => Err("voice heartbeat timeout"),
+            Self::Waiting { deadline, .. } if now >= *deadline => Err(LOST),
             _ => Ok(None),
         }
     }
@@ -545,13 +722,15 @@ async fn drive(
     socket: &mut Socket,
     ice: IceConfiguration,
     output: VoiceOutput,
-    commands: &mut mpsc::Receiver<VoiceCommand>,
     events: &Events<impl Fn() + Sync>,
     mut roster: Roster,
     groups: &GroupSession,
 ) -> Result<()> {
     let (receiver, mut incoming) =
         VoiceReceiver::new(&ice, output).map_err(|_| "receiver unavailable")?;
+    // Do not play a single frame before restored preferences are installed.
+    receiver.set_deafened(true);
+    let (port, mut commands) = mpsc::channel(4);
     let mut call = Call::Joining(Instant::now() + WAIT);
     let mut heartbeat = Heartbeat::default();
     let mut ping = tokio::time::interval(Duration::from_secs(5));
@@ -584,7 +763,7 @@ async fn drive(
                     }
                     if let Call::Sending(sender) = &mut call {
                         if !sender.media.resume_silent() {
-                            return Err("microphone failed");
+                            return Err(Failure::Stop("microphone failed"));
                         }
                         if !mode.open(&sender.media) {
                             sender.media.set_muted(true);
@@ -610,10 +789,13 @@ async fn drive(
                     groups
                         .submit(GroupCommand::RefreshVoice, tx)
                         .map_err(|_| LOST)?;
-                    let Ok(Ok(Ok(GroupReply::VoiceRefreshed { ice, .. }))) =
-                        timeout(WAIT, rx).await
+                    let GroupReply::VoiceRefreshed { ice, .. } = timeout(WAIT, rx)
+                        .await
+                        .map_err(|_| LOST)?
+                        .map_err(|_| LOST)?
+                        .map_err(Failure::admission)?
                     else {
-                        return Err("voice renewal denied");
+                        return Err(Failure::Stop("voice renewal denied"));
                     };
                     if !mode.allowed() {
                         events.emit(VoiceEvent::Muted);
@@ -665,9 +847,9 @@ async fn drive(
                         },
                     }));
                 }
-                VoiceCommand::Volume { sid, level } => {
-                    if roster.peers.contains_key(&sid) {
-                        receiver.set_volume(&sid, level)
+                VoiceCommand::Volume { peer, level } => {
+                    if roster.peers.get(&peer.sid) == Some(&peer) {
+                        receiver.set_volume(&peer.sid, level)
                     }
                 }
                 VoiceCommand::Deafen(value) => {
@@ -716,7 +898,8 @@ async fn drive(
                         events.emit(VoiceEvent::Muted);
                     }
                 }
-                VoiceTxEvent::Failed => return Err("publisher failed"),
+                VoiceTxEvent::TransportLost => return Err(LOST),
+                VoiceTxEvent::Failed => return Err(Failure::Stop("publisher failed")),
             },
             Input::Subscriber(event) => match event {
                 VoiceRxEvent::Candidate { line, value } => {
@@ -724,7 +907,24 @@ async fn drive(
                 }
                 VoiceRxEvent::Connected => {
                     if call.connected() {
-                        events.emit(VoiceEvent::Connected)
+                        events
+                            .recovery
+                            .lock()
+                            .expect("recovery")
+                            .connected(Sample::now())?;
+                        let hearing = {
+                            let mut playback = events.playback.lock().expect("voice playback");
+                            playback.reconcile(&roster);
+                            for (sid, (_, level)) in &playback.levels {
+                                receiver.set_volume(sid, *level);
+                            }
+                            playback.hearing
+                        };
+                        if hearing == Hearing::Deafened {
+                            call.deafen(true)?;
+                        }
+                        receiver.set_deafened(hearing == Hearing::Deafened);
+                        events.deliver(Delivery::Ready(port.clone(), hearing));
                     }
                 }
                 VoiceRxEvent::Speech { track, at } => {
@@ -743,7 +943,8 @@ async fn drive(
                         });
                     }
                 }
-                VoiceRxEvent::Failed => return Err("receiver failed"),
+                VoiceRxEvent::TransportLost => return Err(LOST),
+                VoiceRxEvent::Failed => return Err(Failure::Stop("receiver failed")),
             },
             Input::Signal(signal) => match *signal {
                 In::PongResp(response) => {
@@ -755,7 +956,13 @@ async fn drive(
                             receiver.set_volume(&p.sid, 1.0);
                         }
                     }
-                    events.emit(VoiceEvent::Roster(roster.update(update.participants)));
+                    let peers = roster.update(update.participants);
+                    events
+                        .playback
+                        .lock()
+                        .expect("voice playback")
+                        .reconcile(&roster);
+                    events.emit(VoiceEvent::Roster(peers));
                 }
                 In::Offer(offer) => {
                     let sdp = receiver
@@ -811,7 +1018,7 @@ async fn drive(
                     }
                 }
                 In::Leave(_) | In::TrackUnpublished(_) | In::Mute(_) => {
-                    return Err("voice policy changed");
+                    return Err(Failure::Stop("voice policy changed"));
                 }
                 _ => {}
             },
@@ -822,6 +1029,85 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn old_commands_cannot_reach_a_new_transport_and_leave_cancels_redial() {
+        let (tx, events) = mpsc::unbounded_channel();
+        let (redial, result) = oneshot::channel();
+        let mut call = VoiceCall {
+            gate: MicGate::default(),
+            playback: Default::default(),
+            commands: None,
+            events,
+            task: tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = redial.send(());
+            }),
+        };
+        let (old, old_rx) = mpsc::channel(4);
+        tx.send(Delivery::Ready(old, Hearing::Listening)).unwrap();
+        assert_eq!(call.recv().await, Some(VoiceEvent::Connected));
+        assert!(call.send(VoiceCommand::Unmute(VoiceInput::TEST)));
+        drop(old_rx);
+        assert!(call.send(VoiceCommand::Unmute(VoiceInput::TEST)));
+        let peer = VoicePeer {
+            sid: "sid".into(),
+            code: "member".into(),
+        };
+        assert!(call.send(VoiceCommand::Volume {
+            peer: peer.clone(),
+            level: 1.5
+        }));
+        assert_eq!(call.level(&peer), 1.0);
+        tx.send(Delivery::Event(VoiceEvent::Recovering)).unwrap();
+        let (new, mut new_rx) = mpsc::channel(4);
+        tx.send(Delivery::Ready(new, Hearing::Deafened)).unwrap();
+        assert_eq!(call.try_recv(), Ok(VoiceEvent::Recovering));
+        assert!(call.commands.is_none());
+        assert_eq!(call.try_recv(), Ok(VoiceEvent::RestoredDeafened));
+        assert!(matches!(
+            new_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(call.send(VoiceCommand::Deafen(false)));
+        assert!(matches!(
+            new_rx.recv().await,
+            Some(VoiceCommand::Deafen(false))
+        ));
+        drop(call);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(result.await.is_err());
+    }
+
+    #[test]
+    fn only_unchanged_participants_keep_their_levels_across_recovery() {
+        let mut playback = Playback::default();
+        let peer = |sid: &str, code: &str| VoicePeer {
+            sid: sid.into(),
+            code: code.into(),
+        };
+        let alice = peer("a", "alice");
+        for member in [alice.clone(), peer("b", "bob"), peer("c", "cara")] {
+            playback.remember(&VoiceCommand::Volume {
+                peer: member,
+                level: 0.0,
+            });
+        }
+        playback.remember(&VoiceCommand::Deafen(true));
+        let roster = Roster {
+            local: "me".into(),
+            peers: [alice, peer("b", "dan"), peer("d", "cara")]
+                .into_iter()
+                .map(|p| (p.sid.clone(), p))
+                .collect(),
+        };
+        playback.reconcile(&roster);
+        assert_eq!(playback.levels.len(), 1);
+        assert_eq!(playback.levels["a"].1, 0.0);
+        assert!(matches!(playback.hearing, Hearing::Deafened));
+        playback.remember(&VoiceCommand::Deafen(false));
+        assert!(matches!(playback.hearing, Hearing::Listening));
+    }
+
     #[test]
     fn only_matching_voice_pongs_before_deadline_rearm_the_heartbeat() {
         let mut pulse = Heartbeat::default();

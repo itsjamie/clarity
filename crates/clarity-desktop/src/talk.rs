@@ -63,6 +63,14 @@ pub(super) enum Talk {
 }
 
 impl Talk {
+    /// Release any live key, including queued global presses. Re-arming
+    /// after transport loss requires a focused release or explicit opt-in.
+    pub(super) fn interrupt(&mut self) {
+        if self.enabled() {
+            *self = Self::Window(Key::AwaitRelease);
+        }
+    }
+
     pub(super) fn enabled(&self) -> bool {
         !matches!(self, Self::Manual)
     }
@@ -257,6 +265,18 @@ mod tests {
         assert!(!key.transition(Stroke::Release));
         assert!(!key.transition(Stroke::Release));
         assert!(key.transition(Stroke::Press(3)));
+    }
+
+    #[test]
+    fn transport_loss_retires_a_held_key_until_release() {
+        let mut manual = Talk::Manual;
+        manual.interrupt();
+        assert!(!manual.enabled());
+        let (release, press) = voice_press();
+        let mut talk = Talk::Window(Key::Holding(release));
+        talk.interrupt();
+        assert!(!press.is_held());
+        assert!(matches!(talk, Talk::Window(Key::AwaitRelease)));
     }
 
     #[test]

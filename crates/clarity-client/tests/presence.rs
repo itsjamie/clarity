@@ -611,3 +611,43 @@ async fn leaving_groups_cancels_an_outstanding_command_and_releases_the_socket()
         None | Some(Err(_) | Ok(Message::Close(_)))
     ));
 }
+
+#[tokio::test]
+async fn voice_policy_close_survives_idle_and_pending_requests() {
+    use clarity_protocol::{GroupCommand, GroupError};
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    for (code, expected) in [
+        (4003, GroupError::Forbidden),
+        (1008, GroupError::Forbidden),
+        (1001, GroupError::Unavailable),
+    ] {
+        for pending in [false, true] {
+            let (session, mut socket) = scripted_groups().await;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if pending {
+                session.submit(GroupCommand::RefreshVoice, tx).unwrap();
+                assert!(matches!(
+                    tokio::time::timeout(TIMEOUT, socket.next()).await.unwrap(),
+                    Some(Ok(Message::Text(_)))
+                ));
+            }
+            socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: code.into(),
+                    reason: "".into(),
+                })))
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, session.closed())
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(session.closed().await, expected);
+            if pending && expected == GroupError::Forbidden {
+                assert!(matches!(rx.await, Ok(Err(GroupError::Forbidden))));
+            }
+        }
+    }
+}

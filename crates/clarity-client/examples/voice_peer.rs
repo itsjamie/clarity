@@ -5,8 +5,12 @@ use clarity_client::{
     voice::*,
 };
 use clarity_protocol::{ChannelKind, GroupCommand, GroupReply};
-use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::{net::Ipv4Addr, sync::Arc};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader, copy_bidirectional},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+};
 
 #[tokio::main]
 async fn main() {
@@ -44,9 +48,19 @@ async fn main() {
         .iter()
         .find(|c| c.kind == ChannelKind::Voice)
         .unwrap();
-    let (call, mut events) = VoiceCall::start(
+    // Keep the original Origin. Playwright also authorizes the forwarder's
+    // loopback authority for the native Groups challenge. Never inspect or
+    // log the forwarded bytes, which include admission credentials.
+    let forward_port = port.checked_add(1).expect("lab port");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, forward_port))
+        .await
+        .expect("bind lab forwarder");
+    let mut connections = JoinSet::new();
+    let mut voice_config = config();
+    voice_config.url = format!("ws://127.0.0.1:{forward_port}/api/v1/groups");
+    let mut call = VoiceCall::start(
         &tokio::runtime::Handle::current(),
-        config(),
+        voice_config,
         None,
         group.id.clone(),
         voice.id.clone(),
@@ -67,7 +81,17 @@ async fn main() {
     let mut held = None;
     loop {
         tokio::select! {
+            accepted=listener.accept()=>{
+                let (mut peer, _) = accepted.expect("accept local socket");
+                connections.spawn(async move {
+                    if let Ok(mut server) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+                        let _ = copy_bidirectional(&mut peer, &mut server).await;
+                    }
+                });
+            }
+            _=connections.join_next(), if !connections.is_empty()=>{}
             line=lines.next_line()=>match line.unwrap().as_deref(){
+                Some("disconnect")=>connections.shutdown().await,
                 Some("tap")=>{
                     let (release, press) = voice_press();
                     drop(release);
@@ -80,14 +104,14 @@ async fn main() {
                 }
                 Some("release")=>drop(held.take().expect("active key")),
                 Some("speak")=>assert!(call.send(VoiceCommand::Unmute(VoiceInput::Test(processing)))),
-                Some("quiet")=>assert!(call.send(VoiceCommand::Volume{sid:peers[0].sid.clone(),level:0.0})),
-                Some("restore")=>assert!(call.send(VoiceCommand::Volume{sid:peers[0].sid.clone(),level:1.0})),
+                Some("quiet")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:0.0})),
+                Some("restore")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:1.0})),
                 Some("deafen")=>assert!(call.send(VoiceCommand::Deafen(true))),
                 Some("listen")=>assert!(call.send(VoiceCommand::Deafen(false))),
                 Some("mute")=>assert!(call.send(VoiceCommand::Mute)),
                 _=>break,
             },
-            event=events.recv()=>{
+            event=call.recv()=>{
                 let event=event.expect("event");
                 if let VoiceEvent::Roster(list)=event {peers=list;continue;}
                 if let VoiceEvent::Audio {peer, ..} = event {

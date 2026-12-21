@@ -85,6 +85,12 @@ do not establish a public concurrency or bandwidth guarantee.
   Seven browser scenarios and one native interoperability scenario passed
   on separate fresh servers. Combining them hit the default 60 Groups
   connections per IP per minute from loopback. The limit remains unchanged.
+- [x] Native voice recovery on Windows loopback. The Chromium and native
+  peer lab dropped both native signaling sockets twice. Reauthorization
+  preserved local mute and deafen, left the microphone closed, allowed
+  fresh unmute and ended on a ban. Unit tests cover bounded backoff,
+  cancellation, stale commands and late ICE. Real network changes and
+  forced-relay recovery still require testing.
 - [x] [Desktop push-to-talk](NATIVE-GROUPS.md#voice). On Windows the
   registration test reserved F8, detected a conflict and reserved it
   again after drop. Tests covered hidden frames, blur and held keys.
@@ -125,7 +131,7 @@ do not establish a public concurrency or bandwidth guarantee.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,
-  automatic recovery, forced TURN and Linux playback.
+  recovery across real network changes, forced TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure

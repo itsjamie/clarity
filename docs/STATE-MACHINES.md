@@ -324,6 +324,10 @@ key and account. Its bounded queue serializes commands. The worker answers
 idle pings and accepts only the matching increasing request ID. Handshake
 and individual commands each have a 15-second deadline. Socket loss,
 unexpected data or expiry detaches the binding and fails the view.
+The worker reports policy closes (4003 or 1008) as terminal access denials
+both while idle and during a command. If RTC drops first, native voice
+stops media and waits up to 500 ms for this denial before scheduling a
+retry. Every retry still requires fresh authorization.
 Hiding or changing accounts drops the worker and its reply channels.
 There is no automatic redial. The next user action can open a new socket.
 
@@ -363,7 +367,9 @@ There is no automatic redial. The next user action can open a new socket.
   accept a new session from Idle or Ended. Joining becomes Muted on
   connection. Explicit unmute enters Opening, then Live on publication or
   InputFailed for listen-only retry. Muting waits for the worker to
-  confirm mute. A lost worker or failed command submission ends the call.
+  confirm mute. Recovering hides controls except Leave and releases any
+  held or global shortcut. Fresh ICE restores only Muted or Deafened.
+  A lost worker or failed command submission ends the call.
   Leaving, changing identities or closing Groups drops the session and
   its private event receiver. A new join always starts muted.
   Deafen waits in Deafening for Deafened. Undeafen waits in Restoring
@@ -412,8 +418,20 @@ There is no automatic redial. The next user action can open a new socket.
   Deafen moves Listening to Deafened or Sending to Paused with a silent
   sender. Undeafen restores only listening. A new call never reuses media.
   Heartbeat moves Ready to Waiting on ping and returns only for a matching
-  pong before expiry. Timeout, policy eviction and disconnection end the
-  call. Neither side silently retries microphone capture.
+  pong before expiry. Timeout and transport loss retire the media.
+  Neither side silently retries microphone capture.
+- [Native recovery](../crates/clarity-client/src/voice/recovery.rs)
+  begins Joining. Only an Online call can start a recovery window.
+  Signaling loss, missing pongs or lost WebRTC transport enter Waiting.
+  Delays start at 1.5 seconds and double to a maximum of 10 seconds.
+  Attempting uses a new Groups authentication, JoinVoice ticket and
+  media stack. The first loss starts a single 60-second deadline using
+  both monotonic and wall time. Expiry, denial, device failure or initial
+  join failure enters Ended. Dropping the call cancels the worker.
+  Successful subscriber ICE returns to Online with a fresh command
+  channel. The receiver starts deafened and restores per-person volume
+  only for matching session IDs and friend codes before enabling sound.
+  A prior deafen stays in effect. Capture requires a new user action.
 - [Native mix](../crates/clarity-media/src/voice_rx.rs) starts Listening
   at unity gain. Deafened silences present and incoming tracks while
   retaining changes to individual volumes. With echo cancellation, the

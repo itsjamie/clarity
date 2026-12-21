@@ -427,9 +427,9 @@ test('switching channel releases the microphone and requires a fresh unmute', as
   await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
 });
 
-test('native voice peer and browser exchange audio, mute, resume and enforce removal', async ({ page }) => {
+test('native voice peer and browser exchange audio, recover muted and enforce removal', async ({ page }) => {
   test.skip(process.env.CLARITY_VOICE_NATIVE !== '1', 'Requires the synthetic GStreamer voice peer');
-  test.setTimeout(60_000);
+  test.setTimeout(100_000);
   await observeVoice(page);
   await openCreator(page);
   const name = randomUUID();
@@ -455,9 +455,10 @@ test('native voice peer and browser exchange audio, mute, resume and enforce rem
     if (peer.exitCode) throw new Error('Voice peer exited with code ' + peer.exitCode);
     return output;
   };
-  const wait = async (event: string) => {
-    await expect.poll(() => read().includes(event) || read().includes('Ended'), { timeout: 18_000 }).toBe(true);
-    expect(read()).toContain(event);
+  const wait = async (event: string, from = 0) => {
+    const current = () => read().slice(from);
+    await expect.poll(() => current().includes(event) || current().includes('Ended'), { timeout: 18_000 }).toBe(true);
+    expect(current()).toContain(event);
   };
   try {
     peer.stdin.write(invitation + '\n');
@@ -515,6 +516,46 @@ test('native voice peer and browser exchange audio, mute, resume and enforce rem
     const stillLive = await receivedEnergy(page);
     await expect.poll(() => receivedEnergy(page)).toBeGreaterThan(stillLive + 0.0001);
     expect(mutes()).toBe(3);
+
+    // Cut both signaling sockets while publishing. Only a fresh signal
+    // after this cut can satisfy the reconnect and receive assertions.
+    peer.stdin.write('quiet\n');
+    const firstLoss = read().length;
+    peer.stdin.write('disconnect\n');
+    await wait('Recovering', firstLoss);
+    await wait('Connected', firstLoss);
+    const mutedPlayback = read().length;
+    await page.waitForTimeout(900);
+    expect(read().slice(mutedPlayback)).not.toContain('Audio');
+    peer.stdin.write('restore\n');
+    await wait('Audio', read().length);
+    const recovered = await receivedEnergy(page);
+    await page.waitForTimeout(900);
+    expect(await receivedEnergy(page)).toBeLessThanOrEqual(recovered + 0.00001);
+    expect(read().slice(firstLoss)).not.toContain('Publishing');
+
+    const deafenAgain = read().length;
+    peer.stdin.write('deafen\n');
+    await wait('Deafened', deafenAgain);
+    const secondLoss = read().length;
+    peer.stdin.write('disconnect\n');
+    await wait('Recovering', secondLoss);
+    await wait('RestoredDeafened', secondLoss);
+    await page.waitForTimeout(900);
+    expect(read().slice(secondLoss)).not.toContain('Audio');
+    const resume = read().length;
+    peer.stdin.write('listen\n');
+    await wait('Listening', resume);
+    await wait('Audio', resume);
+    expect(read().slice(secondLoss)).not.toContain('Publishing');
+
+    // Restore a live publisher before the ban so removal still exercises
+    // active media and authorization together.
+    const beforeRestart = await receivedEnergy(page);
+    const restart = read().length;
+    peer.stdin.write('speak\n');
+    await wait('Publishing', restart);
+    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(beforeRestart + 0.0001);
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     page.once('dialog', dialog => dialog.accept());
     await group.getByRole('button', { name: 'Ban', exact: true }).click();

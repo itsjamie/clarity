@@ -7,6 +7,11 @@ const testWebPort = process.env.CLARITY_TEST_WEB_PORT ?? '5173';
 const testWebOrigin = `http://127.0.0.1:${testWebPort}`;
 const groupTest = process.env.CLARITY_TEST_GROUPS === '1';
 const voiceTest = groupTest && process.env.CLARITY_TEST_VOICE === '1';
+const allowedOrigins = [testWebOrigin, testServerOrigin];
+if (voiceTest && process.env.CLARITY_VOICE_NATIVE === '1') {
+  // The native identity challenge includes the loopback forwarder's port.
+  allowedOrigins.push(`http://127.0.0.1:${Number(testServerPort) + 1}`);
+}
 const isolated = groupTest || process.env.CLARITY_FORCE_RELAY === '1' || process.env.CLARITY_TEST_ROTATION === '1';
 // Generate a disposable signing identity once for this isolated run. Workers
 // inherit it so the browser can import it into its test-only IndexedDB.
@@ -48,7 +53,7 @@ export default defineConfig({
         APP_ENV: 'development',
         APP_BIND_ADDRESS: `127.0.0.1:${testServerPort}`,
         PUBLIC_BASE_URL: testServerOrigin,
-        ALLOWED_ORIGINS: [testWebOrigin, testServerOrigin].join(','),
+        ALLOWED_ORIGINS: allowedOrigins.join(','),
         AUTH_RATE_LIMIT: '100',
         VOICE_ADDRESS: voiceTest ? '127.0.0.1:17880' : '',
         VOICE_API_KEY: 'localtest',

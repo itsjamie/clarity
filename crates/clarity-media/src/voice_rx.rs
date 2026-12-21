@@ -77,6 +77,7 @@ impl VoiceOutput {
 
 pub enum VoiceRxEvent {
     Connected,
+    TransportLost,
     Candidate {
         line: u32,
         value: String,
@@ -363,7 +364,7 @@ fn wire(
                 | WebRTCPeerConnectionState::Failed
                 | WebRTCPeerConnectionState::Closed
         ) {
-            let _ = tx.send(VoiceRxEvent::Failed);
+            let _ = tx.send(VoiceRxEvent::TransportLost);
         }
     });
     peer.connect("on-new-transceiver", false, move |args| {
@@ -657,13 +658,13 @@ mod tests {
                     event = incoming.recv() => match event.unwrap() {
                         VoiceRxEvent::Candidate { line, value } => publisher.candidate(line, &value),
                         VoiceRxEvent::Connected | VoiceRxEvent::Speech { .. } => {},
-                        VoiceRxEvent::Failed => panic!("subscriber failed"),
+                        VoiceRxEvent::Failed | VoiceRxEvent::TransportLost => panic!("subscriber failed"),
                         VoiceRxEvent::Audio { track, .. } => break track,
                     },
                     event = outgoing.recv() => match event.unwrap() {
                         VoiceTxEvent::Candidate {line,value}=>subscriber.candidate(line,&value),
                         VoiceTxEvent::Connected=>{},
-                        VoiceTxEvent::Failed=>panic!("publisher failed"),
+                        VoiceTxEvent::Failed | VoiceTxEvent::TransportLost=>panic!("publisher failed"),
                     }
                 }
             }
@@ -673,7 +674,9 @@ mod tests {
             loop {
                 match rx.recv().await.unwrap() {
                     VoiceRxEvent::Audio { .. } => return,
-                    VoiceRxEvent::Failed => panic!("subscriber failed"),
+                    VoiceRxEvent::Failed | VoiceRxEvent::TransportLost => {
+                        panic!("subscriber failed")
+                    }
                     _ => {}
                 }
             }

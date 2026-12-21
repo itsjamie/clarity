@@ -188,8 +188,14 @@ initial credentials lived for 20 seconds. This exercised renewal on a
 direct path. It did not test a native TURN allocation. The browser
 observed silence on native mute and deafen, continued silence on
 undeafen and new audio after explicit unmute. Native sample checks
-verified local volume zero and restoration. Banning the participant
-ended its worker and removed the peer from the browser.
+verified local volume zero and restoration. A loopback TCP forwarder
+on port 3188 cut both native sockets while publishing, then again while
+deafened. The Windows run verified muted recovery, retained individual
+mute, explicit playback restoration, retained deafen and fresh unmute.
+Banning the participant ended its worker and removed the peer from the
+browser. The lab adds the forwarder's authority only during the native
+scenario because the Groups signature binds the server port. The
+forwarder copies opaque bytes and closes with the test process.
 
 Push-to-talk uses the same release handle as the desktop. The test
 discards an expired press, checks remote audio during a hold and silence

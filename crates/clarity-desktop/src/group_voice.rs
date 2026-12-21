@@ -6,7 +6,7 @@ use clarity_client::{
 };
 use clarity_protocol::{GroupChannel, GroupSnapshot};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError};
+use tokio::sync::mpsc::error::TryRecvError;
 #[path = "talk.rs"]
 mod talk;
 
@@ -14,7 +14,6 @@ pub(super) struct Session {
     label: String,
     call: VoiceCall,
     input: VoiceInput,
-    events: UnboundedReceiver<VoiceEvent>,
     peers: Vec<Peer>,
     #[cfg(target_os = "linux")]
     runtime: tokio::runtime::Handle,
@@ -100,6 +99,13 @@ impl Volume {
         Some(f64::from(value) / 100.0)
     }
 
+    fn restore(&mut self, level: f64) {
+        if level == 0.0 && matches!(self, Self::Muted(_)) {
+            return;
+        }
+        *self = Self::Playing((level * 100.0).round() as u16);
+    }
+
     fn toggle(&mut self) -> f64 {
         match *self {
             Self::Muted(n) => {
@@ -151,7 +157,7 @@ impl Peer {
             return None;
         };
         Some(VoiceCommand::Volume {
-            sid: self.member.sid.clone(),
+            peer: self.member.clone(),
             level,
         })
     }
@@ -165,7 +171,8 @@ pub(super) type Panel = Call<Session>;
 /// Muting until acknowledged. InputFailed allows listening and retry.
 /// Deafen moves Muted, Live or InputFailed through Deafening to Deafened.
 /// Undeafen waits in Restoring for Listening and always returns Muted.
-/// Failure or socket closure drops the session into Ended. Leave always
+/// Transport loss enters Recovering. Only a fresh connection can restore
+/// Muted or Deafened. Failure or denial enters Ended. Leave always
 /// returns to Idle. Each session owns its receiver, so late events from
 /// a retired worker cannot affect a later join. No terminal states.
 #[derive(Default)]
@@ -173,6 +180,7 @@ pub(super) enum Call<T> {
     #[default]
     Idle,
     Joining(T),
+    Recovering(T),
     Muted(T),
     Opening(T),
     Live(T),
@@ -204,6 +212,7 @@ impl<T> Call<T> {
         match self {
             Self::Idle | Self::Ended => None,
             Self::Joining(s)
+            | Self::Recovering(s)
             | Self::Muted(s)
             | Self::Opening(s)
             | Self::Live(s)
@@ -222,7 +231,19 @@ impl<T> Call<T> {
         *self = match (std::mem::take(self), action) {
             (_, Leave) => Self::Idle,
             (Self::Idle | Self::Ended, Join(s)) => Self::Joining(s),
-            (Self::Joining(s), Event(E::Connected)) => Self::Muted(s),
+            (Self::Joining(s) | Self::Recovering(s), Event(E::Connected)) => Self::Muted(s),
+            (Self::Recovering(s), Event(E::RestoredDeafened)) => Self::Deafened(s),
+            (
+                Self::Muted(s)
+                | Self::Opening(s)
+                | Self::Live(s)
+                | Self::Muting(s)
+                | Self::Deafening(s)
+                | Self::Deafened(s)
+                | Self::Restoring(s)
+                | Self::InputFailed(s),
+                Event(E::Recovering),
+            ) => Self::Recovering(s),
             (Self::Muted(s) | Self::InputFailed(s), Press(input, press)) if press.is_held() => {
                 command = Some(VoiceCommand::Hold(input, press));
                 Self::Opening(s)
@@ -275,7 +296,7 @@ impl Panel {
             return;
         }
         let wake = ctx.clone();
-        let (call, events) = VoiceCall::start(
+        let call = VoiceCall::start(
             rt,
             config,
             primary,
@@ -288,7 +309,6 @@ impl Panel {
             label: format!("{} · {}", group.name, channel.name),
             call,
             input,
-            events,
             peers: Vec::new(),
             #[cfg(target_os = "linux")]
             runtime: rt.clone(),
@@ -299,7 +319,14 @@ impl Panel {
 
     pub(super) fn logic(&mut self, ctx: &egui::Context, allowed: bool) {
         while let Some(session) = self.session() {
-            let event = match session.events.try_recv() {
+            let event = match session.call.try_recv() {
+                Ok(VoiceEvent::Recovering) => {
+                    session.talk.interrupt();
+                    for peer in &mut session.peers {
+                        peer.volume.restore(session.call.level(&peer.member));
+                    }
+                    VoiceEvent::Recovering
+                }
                 Ok(VoiceEvent::Roster(peers)) => {
                     session.peers = roster(&session.peers, peers);
                     continue;
@@ -342,6 +369,7 @@ impl Panel {
                 });
                 return;
             }
+            Self::Recovering(_) => ("Reconnecting voice with microphone muted...", None),
             Self::Joining(_) => ("Joining voice…", None),
             Self::Muted(session) => (
                 "Microphone muted",
@@ -364,9 +392,10 @@ impl Panel {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong(&self.session().expect("active call").label);
             let selectable = matches!(self, Self::Muted(_) | Self::InputFailed(_));
+            let pending = matches!(self, Self::Joining(_) | Self::Recovering(_));
             let session = self.session().expect("active call");
             let talk = &mut session.talk;
-            if selectable || talk.enabled() {
+            if !pending && (selectable || talk.enabled()) {
                 talk.controls(
                     ui,
                     #[cfg(target_os = "linux")]
@@ -397,6 +426,9 @@ impl Panel {
                     self.leave();
                 }
             });
+            if pending {
+                return;
+            }
             let listening = !matches!(
                 self,
                 Self::Deafening(_) | Self::Deafened(_) | Self::Restoring(_)
@@ -437,6 +469,48 @@ impl Panel {
 mod tests {
     use super::{Action::*, *};
     use VoiceEvent as E;
+
+    #[test]
+    fn reconnect_discards_uncommitted_slider_changes_and_retains_mute() {
+        let mut volume = Volume::Dragging(155);
+        volume.restore(0.57);
+        assert_eq!(volume, Volume::Playing(57));
+        volume.toggle();
+        volume.restore(0.0);
+        assert_eq!(volume, Volume::Muted(57));
+    }
+
+    #[test]
+    fn interrupted_calls_only_resume_muted_and_a_cancelled_retry_cannot_return() {
+        for mut call in [
+            Call::Muted(1),
+            Call::Opening(1),
+            Call::Live(1),
+            Call::Muting(1),
+            Call::Deafening(1),
+            Call::Deafened(1),
+            Call::Restoring(1),
+            Call::InputFailed(1),
+        ] {
+            call.transition(Event(E::Recovering));
+            assert!(call.transition(Unmute(VoiceInput::TEST)).is_none());
+            call.transition(Event(E::Publishing));
+            call.transition(Event(E::Recovering));
+            assert!(matches!(call, Call::Recovering(1)));
+            call.transition(Event(E::Connected));
+            assert!(matches!(call, Call::Muted(1)));
+        }
+        let mut call = Call::Recovering(2);
+        call.transition(Event(E::RestoredDeafened));
+        assert!(matches!(call, Call::Deafened(2)));
+        call.transition(Event(E::Recovering));
+        call.leave();
+        call.transition(Event(E::Connected));
+        assert!(matches!(call, Call::Idle));
+        let mut call = Call::Recovering(3);
+        call.transition(Event(E::Ended));
+        assert!(matches!(call, Call::Ended));
+    }
 
     #[test]
     fn a_hold_requires_a_live_key_and_an_available_microphone() {

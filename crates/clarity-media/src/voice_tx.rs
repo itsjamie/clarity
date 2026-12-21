@@ -54,6 +54,7 @@ impl VoiceInput {
 
 pub enum VoiceTxEvent {
     Connected,
+    TransportLost,
     Candidate { line: u32, value: String },
     Failed,
 }
@@ -209,7 +210,7 @@ impl VoicePublisher {
             use rtc::WebRTCPeerConnectionState::*;
             let event = match peer.property::<rtc::WebRTCPeerConnectionState>("connection-state") {
                 Connected => VoiceTxEvent::Connected,
-                Disconnected | Failed | Closed => VoiceTxEvent::Failed,
+                Disconnected | Failed | Closed => VoiceTxEvent::TransportLost,
                 _ => return,
             };
             let _ = states.send(event);
