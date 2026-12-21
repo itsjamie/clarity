@@ -5,12 +5,18 @@ attributes change. Deploy from a fresh checkout or use
 `git archive --format=tar -o deploy.tar HEAD deploy scripts .env.example`
 and extract on Linux. Keep the host's private environment file separate.
 
+Compose binds the app to `0.0.0.0:8080` inside its container so Caddy
+can reach it at `app:8080`. The `APP_BIND_ADDRESS` setting in the sample
+environment applies to standalone runs only.
+
 ## Optional private groups
 
 Follow [Groups setup and recovery](GROUPS.md) to configure the creator's
 public key and protect the persistent `groups_data` volume. The default
 configuration leaves group access disabled. Set up [group backups and restore drills](GROUP-RECOVERY.md) before inviting members. Never use `down -v` on a host
-with persistent data.
+with persistent data. Record the actual volume name after provisioning
+or recovery. [Reviewed releases](RELEASING.md#running-the-reviewed-server-image)
+require it as `CLARITY_GROUPS_VOLUME`, including on guest-only deployments.
 
 ## Optional group voice
 

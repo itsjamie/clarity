@@ -132,19 +132,15 @@ restored=$(docker run --rm --network none --read-only --cap-drop ALL \
 test "$restored" = "$digest"
 ```
 
-3. Point the isolated project's Compose configuration at the new
-   volume. Keep this override alongside the release image override for
-   every subsequent Compose invocation. Review the resolved mounts
-   privately before starting. An example override follows.
+3. Export `CLARITY_GROUPS_VOLUME="$fresh"` and use the checked-in
+   [release override](../deploy/release.yaml) with the verified image ID
+   for every Compose invocation. Remove any older custom volume override.
+   Review the resolved mounts privately before starting. Record this
+   volume name for all [future replacements](RELEASING.md). A deliberate
+   recovery to new storage uses an isolated project, so the existing
+   container check applies only to subsequent upgrades and rollback.
 
-```yaml
-volumes:
-  groups_data:
-    external: true
-    name: ${CLARITY_RESTORED_VOLUME:?Set this to the new volume name}
-```
-
-4. Export `CLARITY_RESTORED_VOLUME="$fresh"`. Start only the app in
+4. Start only the app in
    isolation with the desired verified release and original history
    limit. A lower limit prunes messages on startup. Confirm readiness,
    restart, then verify membership, moderator rights, DM visibility,

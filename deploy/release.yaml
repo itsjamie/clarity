@@ -3,3 +3,9 @@ services:
     build: !reset null
     image: ${CLARITY_IMAGE:?Set CLARITY_IMAGE to the verified local Docker image ID}
     pull_policy: never
+
+# Never create an empty database or fall back to a pre-restore project volume.
+volumes:
+  groups_data:
+    external: true
+    name: ${CLARITY_GROUPS_VOLUME:?Set CLARITY_GROUPS_VOLUME to the verified existing data volume}

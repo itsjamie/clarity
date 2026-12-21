@@ -15,6 +15,8 @@ services:
     restart: "no"
 EOF
 export APP_ENV=development VOICE_MEDIA_IP=127.0.0.1 DRAIN_SECONDS=1
+# Required during interpolation, replaced by the isolated tmpfs above.
+export CLARITY_GROUPS_VOLUME="$project-unused"
 export CLARITY_VOICE_IMAGE
 CLARITY_VOICE_IMAGE=${1:-$(docker image inspect --format '{{.Id}}' clarity-voice:1.14.1)}
 export CLARITY_IMAGE

@@ -59,9 +59,13 @@ rooms run until empty or DRAIN_SECONDS elapses. Allow five more seconds
 for cleanup and additional stop margin. Keep the reverse proxy and relay
 available while draining. A forced kill bypasses close notifications.
 
-Start the verified replacement using the release procedure. Check readiness,
+Verify a [pre-upgrade snapshot](GROUP-RECOVERY.md) and the existing data
+mount using the [release procedure](RELEASING.md). Keep the stopped app
+container for that check. Start the verified replacement. Check readiness,
 new admission and a decoded frame before reopening access. On failure,
-restore the previous image and compatible settings, recreate the monitoring
+check schema and retention compatibility before rolling back. If incompatible,
+recover the previous snapshot in isolation and reconcile access changes.
+Restore the previous image and compatible settings, recreate the monitoring
 sidecars with the app and repeat the checks. A single host has a service gap
 during replacement. Multiple independent replicas cannot share room state.
 

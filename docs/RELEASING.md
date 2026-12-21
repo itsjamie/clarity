@@ -58,23 +58,46 @@ shell or reverting to an older bundle, repeat verification before use.
 Do not substitute the builder's ID or a tag. Retagging a local image must
 not change the selected bytes.
 
-On a provisioned host, drain activity first, then use the override to run the verified image.
+On a provisioned host, drain activity and stop the app without removing
+its container. [Back up and verify](GROUP-RECOVERY.md#take-a-snapshot-with-compose)
+the current database before replacement, even if group creation is now
+disabled. The server can still open it to load blocks. Record the exact
+volume name, image ID, history limit and snapshot digest together.
+Lowering the history limit can prune messages at startup.
+
+Export `CLARITY_GROUPS_VOLUME` with the existing volume name from the
+deployment record. After recovery use the **restored** volume. The release
+override treats it as external and cannot create an empty replacement.
+The guard below checks both the existing container and the next resolved
+mount. Stop on a mismatch. For an intentional change of volume or a host
+without a prior app container follow [isolated recovery](GROUP-RECOVERY.md)
+first. Keep the volume selection with the deployment configuration.
 
 ```bash
+stack=(--env-file .env -f deploy/compose.yaml -f deploy/release.yaml)
 [[ ${CLARITY_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]] &&
-  docker compose --env-file .env -f deploy/compose.yaml -f deploy/release.yaml up -d --no-build --no-deps app &&
+  bash scripts/check-release-volume.sh "${stack[@]}" &&
+  docker compose "${stack[@]}" up -d --no-build --no-deps app &&
   curl --fail --retry 8 --retry-delay 2 "https://$APP_DOMAIN/readyz"
 ```
 
 For a monitored host, replace the command above with the following command for both upgrades and rollback. The monitoring containers share the app network namespace and must be recreated with it.
 
 ```bash
+stack=(--env-file .env -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/release.yaml)
 [[ ${CLARITY_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]] &&
-  docker compose --env-file .env -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/release.yaml up -d --no-build --force-recreate app prometheus grafana &&
+  bash scripts/check-release-volume.sh "${stack[@]}" &&
+  docker compose "${stack[@]}" up -d --no-build --force-recreate app prometheus grafana &&
   curl --fail --retry 8 --retry-delay 2 "https://$APP_DOMAIN/readyz"
 ```
 
-Check a real join and video delivery. To roll back, repeat the verification, load and deployment with the previous bundle and compatible configuration. Restarting discards in-memory rooms. Rebuilding a tag can change bytes because upstream base images and OS packages move. Rollback should reuse the archived bytes.
+Check a real join and video delivery. Restarting discards in-memory rooms.
+For rollback verify and load the archived bundle with compatible settings.
+Reuse the current volume only if the previous server supports its schema
+and retention. An older server rejects newer schemas. Otherwise keep
+access closed, preserve the current volume and follow isolated recovery
+with the pre-upgrade snapshot. Account for lost writes and reconcile
+permissions, bans and revocations before reopening.
 
 ### Preserving and restoring group voice
 

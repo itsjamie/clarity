@@ -590,6 +590,14 @@ do not establish a public concurrency or bandwidth guarantee.
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and
   alert delivery, physical storage latency and sustained mixed WAN load.
+- [x] Phase 6. [Release volume selection](RELEASING.md#running-the-reviewed-server-image).
+  An isolated Hetzner rehearsal with Compose 5.3.1 created containers
+  from two disposable images and rolled back to the first. Each selected
+  the same external data volume. The guard rejected a stale deployment
+  record and a conflicting Compose override at every step. A missing
+  volume setting failed configuration. A standalone bind override left
+  the Compose upstream at port 8080. No app process ran in this rehearsal.
+  Restoring real operator data and checking schema compatibility remain open.
 - [x] Phase 6. [Optional voice overlay](DEPLOYMENT.md#optional-group-voice).
   In a disposable Hetzner project on 2026-12-21, ten Chromium profiles
   on one Windows host exchanged synthetic audio and watched two shares

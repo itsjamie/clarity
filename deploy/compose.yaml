@@ -14,7 +14,8 @@ services:
       GROUPS_HISTORY_LIMIT: "${GROUPS_HISTORY_LIMIT:-1000}"
       GROUPS_DB_PATH: /data/groups.sqlite3
       GROUPS_CREATOR_KEY: "${GROUPS_CREATOR_KEY:-}"
-      APP_BIND_ADDRESS: "${APP_BIND_ADDRESS:-0.0.0.0:8080}"
+      # Caddy and the internal readiness probes use this container port.
+      APP_BIND_ADDRESS: "0.0.0.0:8080"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}"
       ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:?Set ALLOWED_ORIGINS in .env}"
       LOG_LEVEL: "${LOG_LEVEL:-info,clarity_server}"
