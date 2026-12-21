@@ -513,8 +513,11 @@ do not establish a public concurrency or bandwidth guarantee.
   a minute. The optional overlay now uses media probes. Its embedded
   configuration passed a local LiveKit startup check with loopback
   addresses and disposable credentials.
-- [ ] Phase 4. Verify media probing in the Linux overlay with sustained
-  congestion. Compare voice concealment and freezes during repeated probes.
+- [ ] Phase 4. Resolve the [sustained congestion failure](VOICE-LAB.md#sustained-congestion-on-hetzner).
+  On Hetzner the media configuration passed four of five windows and
+  recovered in 14.18 seconds. Padding passed all five but lost more
+  microphone packets. Repeat both modes and investigate the missing
+  tenth invitation that stopped a subsequent call during setup.
 - [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN

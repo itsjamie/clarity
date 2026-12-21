@@ -337,6 +337,15 @@ Cutting a route discards its backlog. The limit counts UDP payload
 bytes, including encrypted media and control traffic. The uplink,
 signaling and the other nine browsers remain unrestricted.
 
+Add `CLARITY_VOICE_LONG_CAP=1` to the constrained viewer command for a
+continuous minute at 1.2 Mbps. This works with either a local or a
+disposable remote relay. The proxy never opens between the five
+12-second windows. Each must independently meet the two-interval
+playback requirement below. The log reports passing intervals, completed
+Motion freeze time, worst microphone concealment and lost microphone
+packets per window. The recovery clock starts after the final window.
+Use the same relay, clients and proxy settings when comparing runs.
+
 The test identifies all nine incoming microphones before subscribing
 to shared audio. Every two seconds it requires fresh decoded energy and
 samples from each and reports microphone packet loss, worst jitter and
@@ -494,6 +503,36 @@ fidelity at or above 0.935. These results support trying media probes
 on staging. They do not establish reliable recovery on real networks.
 Repeat with sustained congestion to check for repeated losses when
 the relay tries a higher layer before capacity returns.
+
+### Sustained congestion on Hetzner
+
+At `c3ebc8a`, ten synthetic profiles on one Windows machine used an
+isolated Linux Compose project on staging. The app was a cross-compiled
+release build with embedded production web assets. Both binaries were
+mounted read-only in temporary Debian containers. LiveKit 1.14.1 used
+the voice overlay, with only the probe mode changed for the comparison.
+Signaling used an SSH tunnel. The viewer's replacement UDP path stayed
+at 1.2 Mbps for thirty two-second intervals. Each group of six needed
+at least two passing intervals.
+
+| Probe | Passes per window | Motion freeze time | Intervals without new Text | Mic packets lost | Peak concealment | Recovery |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Media | 3, 1, 4, 4, 3 | 7.89 s | 6 | 71 | 4.6% | 14.18 s |
+| Padding | 5, 5, 6, 6, 5 | 7.28 s | 1 | 237 | 3.8% | 10.12 s |
+
+**Media failed window two.** The initial 12 seconds alone would have
+passed. Both calls kept nine microphones active and Text at 1080p with
+glyph fidelity at least 0.936. Peak microphone jitter reached 10 ms
+with media and 8 ms with padding. Padding saw higher total packet loss
+on microphones despite lower peak concealment. One completed call per
+mode cannot establish a preferred setting across networks.
+
+A repeat with media probes timed out waiting for the tenth participant's
+invitation, before the cap started. The cause is unresolved. The lab now
+reports the participant number after a 12-second wait for the code and
+does not automatically retry a mutation. Each project rejected an invalid
+voice credential and kept guest readiness during relay shutdown. The
+temporary projects were removed and the existing app passed readiness.
 
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example

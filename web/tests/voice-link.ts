@@ -276,7 +276,7 @@ async function readPattern(motion: Locator) {
 }
 
 export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator,
-  textPresenter: Page, motionPresenter: Page) {
+  textPresenter: Page, motionPresenter: Page, windows: 1 | 5) {
   const video = (locator: Locator) => locator.evaluate((v: HTMLVideoElement) => {
     const { totalVideoFrames, droppedVideoFrames } = v.getVideoPlaybackQuality();
     return { width: v.videoWidth, height: v.videoHeight, frames: totalVideoFrames - droppedVideoFrames };
@@ -345,15 +345,24 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
   expect(baseline.moving).toBe(true);
   link.limit(1200);
   const limited = [];
-  for (let i = 0; i < 6; i++) limited.push(await interval());
+  for (let i = 0; i < 6 * windows; i++) limited.push(await interval());
   link.limit(0);
   // Keep collecting recovery evidence even when the capped phase fails.
   expect.soft(limited.some(p => p.dropped > 0)).toBe(true);
   expect.soft(limited.some(p => p.limited > 0)).toBe(true);
   expect.soft(limited.every(p => p.kbps <= 1260)).toBe(true);
   expect.soft(limited.every(p => p.text === 1920 && p.textHeight === 1080 && p.fidelity > 0.8)).toBe(true);
-  expect.soft(limited.filter(p => p.motion === 960 && p.motionHeight === 540 && p.moving &&
-    p.motionFps >= 10 && p.textFrames > 0).length).toBeGreaterThanOrEqual(2);
+  for (let i = 0; i < windows; i++) {
+    const samples = limited.slice(i * 6, (i + 1) * 6);
+    const passing = samples.filter(p => p.motion === 960 && p.motionHeight === 540 && p.moving &&
+      p.motionFps >= 10 && p.textFrames > 0).length;
+    console.log('Capped viewer window', i + 1, JSON.stringify({
+      passing, freezeMs: samples.reduce((sum, p) => sum + p.motionFreezeMs, 0),
+      peakConcealPct: Math.max(...samples.map(p => p.maxConcealPct)),
+      lostMicPackets: samples.reduce((sum, p) => sum + p.lost, 0),
+    }));
+    expect.soft(passing, 'Capped playback in window ' + (i + 1)).toBeGreaterThanOrEqual(2);
+  }
   const start = performance.now();
   let consecutive = 0;
   while (performance.now() - start < 60_000) {

@@ -52,6 +52,10 @@ if (process.env.CLARITY_VOICE_LINK === '1' && (relay || process.env.CLARITY_VOIC
     process.env.CLARITY_VOICE_TEN !== '1' || process.env.CLARITY_VOICE_QUALITY !== '1')) {
   throw new Error('The viewer link requires the isolated ten-profile 1080p test');
 }
+if (process.env.CLARITY_VOICE_LONG_CAP !== undefined &&
+    (process.env.CLARITY_VOICE_LONG_CAP !== '1' || process.env.CLARITY_VOICE_LINK !== '1')) {
+  throw new Error('Set CLARITY_VOICE_LONG_CAP=1 only with the constrained viewer');
+}
 const duration = Number(process.env.CLARITY_VOICE_SOAK_SECONDS ?? 0);
 if (process.env.CLARITY_VOICE_SOAK_SECONDS !== undefined &&
     (!Number.isInteger(duration) || duration < 30 || duration > 28800 || relay ||

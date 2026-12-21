@@ -1229,7 +1229,8 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
   const duration = process.env.CLARITY_SOAK_ID ? Number(process.env.CLARITY_VOICE_SOAK_SECONDS) : 0;
   const peers = [page];
   const link = process.env.CLARITY_VOICE_LINK === '1' ? await viewerLink() : undefined;
-  test.setTimeout(150_000 + duration * 1000 + (link ? 90_000 : 0));
+  const windows = process.env.CLARITY_VOICE_LONG_CAP === '1' ? 5 : 1;
+  test.setTimeout(150_000 + duration * 1000 + (link ? 90_000 + (windows - 1) * 12_000 : 0));
   let replacement: Awaited<ReturnType<typeof viewerLink>> | undefined;
   try {
     if (link) replacement = await viewerLink();
@@ -1248,7 +1249,9 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
           await observeVoice(user, undefined, link.ports);
         } else await observeVoice(user);
         await group.getByRole('button', { name: 'Create invitation' }).click();
-        const token = await page.locator('[role=status] input[readonly]').inputValue();
+        const code = page.locator('[role=status] input[readonly]');
+        await expect(code, 'Invitation issued for participant ' + (i + 1)).toBeVisible({ timeout: 12_000 });
+        const token = await code.inputValue({ timeout: 2000 });
         await user.goto('/onboarding');
         await user.getByRole('button', { name: 'Create my identity' }).click();
         await expect(user).toHaveURL('/');
@@ -1431,7 +1434,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       await expect(volume).toHaveValue('100');
       await sustainCall(peers, name, duration);
     }
-    if (replacement) await exerciseLink(viewer, replacement, text, motion, page, second);
+    if (replacement) await exerciseLink(viewer, replacement, text, motion, page, second, windows);
     await expect(listener.getByRole('button', { name: /^Watch / })).toHaveCount(2);
     const videoBytes = await listener.evaluate(async () => {
       let bytes = 0;
