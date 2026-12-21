@@ -155,22 +155,51 @@ async fn native_groups_prove_identity_and_redeem_a_single_use_invitation() {
         group_command(config(&device), GroupCommand::List).await,
         Ok(GroupReply::Snapshot { groups: vec![] })
     );
-    let session = clarity_client::presence::GroupSession::start(
+    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = wake.clone();
+    let mut session = clarity_client::presence::GroupSession::start(
         &tokio::runtime::Handle::current(),
         config(&device),
         primary,
-        || {},
+        move || signal.notify_one(),
     );
-    let fetch = || async {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        session.submit(GroupCommand::List, tx).unwrap();
-        tokio::time::timeout(TIMEOUT, rx).await.unwrap().unwrap()
-    };
-    assert!(matches!(fetch().await, Ok(GroupReply::Snapshot { groups }) if groups.len()==1));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    session.submit(GroupCommand::List, tx).unwrap();
+    let first = tokio::time::timeout(TIMEOUT, rx).await.unwrap().unwrap();
+    assert!(matches!(first, Ok(GroupReply::Snapshot { groups }) if groups.len()==1));
+    group_command(
+        config(&owner),
+        GroupCommand::Block {
+            code: guest.friend_code(),
+        },
+    )
+    .await
+    .unwrap();
+    let updated = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            wake.notified().await;
+            if let Some(groups) = session.take_roster() {
+                break groups;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        updated[0]
+            .members
+            .iter()
+            .any(|member| member.code == guest.friend_code() && member.blocked)
+    );
     group_command(config(&owner), GroupCommand::RevokeDevice { public_key })
         .await
         .unwrap();
-    assert_eq!(fetch().await, Err(GroupError::Forbidden));
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, session.closed())
+            .await
+            .unwrap(),
+        GroupError::Forbidden
+    );
     assert_eq!(list().await, Err(GroupError::Forbidden));
 }
 
@@ -589,6 +618,47 @@ async fn scripted_groups() -> (
     .await;
 
     (session, socket)
+}
+
+#[tokio::test]
+async fn roster_pushes_do_not_claim_pending_replies_or_survive_a_new_list() {
+    use clarity_protocol::{GroupCommand, GroupReply, GroupResponse, GroupResult};
+    let (mut session, mut socket) = scripted_groups().await;
+    let snapshot = |request_id| {
+        Message::text(
+            serde_json::to_string(&GroupResponse {
+                request_id,
+                result: GroupResult::Ok {
+                    reply: GroupReply::Snapshot { groups: vec![] },
+                },
+            })
+            .unwrap(),
+        )
+    };
+    for id in 1..=2 {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        session.submit(GroupCommand::List, tx).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(TIMEOUT, socket.next()).await.unwrap(),
+            Some(Ok(Message::Text(_)))
+        ));
+        socket.send(snapshot(0)).await.unwrap();
+        socket.send(snapshot(id)).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(TIMEOUT, rx).await.unwrap().unwrap(),
+            Ok(GroupReply::Snapshot { .. })
+        ));
+        assert!(session.take_roster().is_none());
+        socket.send(snapshot(0)).await.unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            while session.take_roster().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(session.take_roster().is_none());
+    }
 }
 
 #[tokio::test]

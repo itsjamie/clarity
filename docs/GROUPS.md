@@ -102,10 +102,15 @@ The list can omit other callers. Joining a channel reveals participants
 to each other regardless of this setting. No voice location is stored
 in SQLite. Turning off online status also clears voice visibility.
 
-Group lists refresh every 30 seconds on the web and desktop. Select
-**Refresh** for a newer snapshot. A previous snapshot may still show
-a caller until refreshed. Desktop automatic refresh is limited to ordinary
-group lists so it cannot dismiss an invitation or recovery secret.
+While Groups is open, current clients request live updates on the authenticated
+socket with `?watch=roster`. The server batches activity once per second and
+checks membership and visibility again before sending a changed list.
+An update uses a snapshot with request ID zero. Ordinary requests start at
+one. Older clients receive only solicited replies.
+
+Both clients also refresh every 30 seconds to cover older servers and missed
+updates. Select **Refresh** to check immediately. Desktop updates apply
+only to ordinary lists, so they cannot dismiss invitations or recovery codes.
 
 ## Personal blocks
 

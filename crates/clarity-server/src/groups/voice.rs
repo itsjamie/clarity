@@ -106,6 +106,7 @@ impl Seat {
 #[derive(Clone)]
 pub(crate) struct Voice(Arc<Inner>);
 struct Inner {
+    changes: super::Changes,
     addr: SocketAddr,
     key: String,
     secret: SecretString,
@@ -117,6 +118,9 @@ struct Inner {
 }
 
 impl Voice {
+    pub(super) fn changes(&self) -> super::Changes {
+        self.0.changes.clone()
+    }
     pub(super) fn roster(&self) -> HashMap<String, Location> {
         self.0
             .seats
@@ -155,6 +159,7 @@ impl Voice {
             "Invalid voice credentials"
         );
         Ok(Self(Arc::new(Inner {
+            changes: Default::default(),
             addr,
             key,
             secret: secret.into(),
@@ -192,7 +197,10 @@ impl Voice {
             (!s.session.end.is_cancelled()
                 && !s.stop.is_cancelled()
                 && s.ticket.claim(&hash, Instant::now()))
-            .then(|| s.stop.clone())
+            .then(|| {
+                self.0.changes.notify();
+                s.stop.clone()
+            })
         })
     }
     fn credentials(&self, id: Uuid) -> Result<clarity_protocol::IceConfiguration, GroupError> {
@@ -383,6 +391,9 @@ impl Voice {
                 .expect("voice seats")
                 .get(&id)
                 .is_some_and(|s| matches!(s.ticket, Admission::Connected));
+            if claimed {
+                voice.0.changes.notify();
+            }
             let removed = !claimed || voice.remove(&room, id).await;
             let mut seats = voice.0.seats.lock().expect("voice seats");
             seats.remove(&id);

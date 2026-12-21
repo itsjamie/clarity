@@ -76,7 +76,7 @@ async fn group_exchange(
 ) -> Option<Result<GroupReply, GroupError>> {
     let mut socket = authenticate_groups(config).await?;
     Some(
-        group_reply(&mut socket, primary, 1, command)
+        group_reply(&mut socket, primary, 1, command, false)
             .await
             .unwrap_or_else(Err),
     )
@@ -138,6 +138,7 @@ async fn group_reply(
     primary: Option<[u8; 32]>,
     request_id: u32,
     command: GroupCommand,
+    watching: bool,
 ) -> Result<Result<GroupReply, GroupError>, GroupError> {
     let lost = GroupError::Unavailable;
     let request = GroupRequest {
@@ -156,6 +157,19 @@ async fn group_reply(
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Text(text) => {
                 let response: GroupResponse = serde_json::from_str(&text).map_err(|_| lost)?;
+                // The desktop only renders pushes while idle. Its next
+                // solicited snapshot supersedes any preceding pushes.
+                if watching
+                    && response.request_id == 0
+                    && matches!(
+                        response.result,
+                        GroupResult::Ok {
+                            reply: GroupReply::Snapshot { .. }
+                        }
+                    )
+                {
+                    continue;
+                }
                 if response.request_id != request.request_id {
                     return Err(lost);
                 }

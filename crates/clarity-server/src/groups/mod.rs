@@ -1,8 +1,10 @@
 //! Membership is checked inside each transaction. A socket proves a key once
 //! but carries no role or cached group grants across requests.
+mod roster;
 mod store;
 mod voice;
 pub(crate) mod voice_proxy;
+use roster::{Changes, Watch};
 use voice::{Session, Voice};
 
 use crate::{
@@ -46,6 +48,7 @@ pub(crate) struct Groups {
 /// separate leases. No status or last-seen timestamp is written to disk.
 #[derive(Clone, Default)]
 pub(super) struct Online {
+    changes: Changes,
     keys: Arc<Mutex<HashMap<[u8; 32], usize>>>,
     // Only the SQLite worker's per-command view carries voice locations.
     voice: HashMap<String, voice::Location>,
@@ -58,12 +61,12 @@ struct Connection {
 
 impl Online {
     fn enter(&self, key: [u8; 32]) -> impl Drop + use<> {
-        *self
-            .keys
-            .lock()
-            .expect("online keys")
-            .entry(key)
-            .or_default() += 1;
+        let mut keys = self.keys.lock().expect("online keys");
+        let count = keys.entry(key).or_default();
+        *count += 1;
+        if *count == 1 {
+            self.changes.notify();
+        }
         Connection {
             online: self.clone(),
             key,
@@ -82,6 +85,7 @@ impl Drop for Connection {
             *count -= 1;
             if *count == 0 {
                 keys.remove(&self.key);
+                self.online.changes.notify();
             }
         }
     }
@@ -163,7 +167,10 @@ impl Groups {
             .initialize_blocks(store.blocks()?)
             .map_err(|_| anyhow::anyhow!("Cannot initialize presence blocks"))?;
         let runtime = tokio::runtime::Handle::current();
-        let online = Online::default();
+        let online = Online {
+            changes: hub.as_ref().map(Voice::changes).unwrap_or_default(),
+            ..Online::default()
+        };
         let active = online.clone();
         let (queue, mut jobs) = mpsc::channel(64);
         std::thread::Builder::new()
@@ -210,6 +217,7 @@ impl Groups {
                                 | GroupCommand::ListBlocks
                                 | GroupCommand::SetPresence { .. }
                         );
+                        let notify = check || matches!(command, GroupCommand::SetPresence { .. });
                         let now = time::OffsetDateTime::now_utc().unix_timestamp();
                         let result = store.execute_as(
                             &code,
@@ -218,6 +226,7 @@ impl Groups {
                             command,
                             now,
                             &Online {
+                                changes: active.changes.clone(),
                                 keys: active.keys.clone(),
                                 voice: hub.as_ref().map(Voice::roster).unwrap_or_default(),
                             },
@@ -225,6 +234,9 @@ impl Groups {
                         // Serialize policy changes with writes. A successful response
                         // means live sessions have also had their visibility updated.
                         let result = result.and_then(|mut commit| {
+                            if notify {
+                                active.changes.notify();
+                            }
                             if hub.is_some()
                                 && let GroupReply::Snapshot { groups }
                                 | GroupReply::InviteCreated { groups, .. } = &mut commit.reply
@@ -312,6 +324,7 @@ fn deployment_requires_a_file_backed_database() {
 pub(crate) async fn upgrade(
     State(state): State<AppState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
@@ -328,6 +341,11 @@ pub(crate) async fn upgrade(
             "Too many group connections.",
         ));
     }
+    let watch = if query.as_deref() == Some("watch=roster") {
+        Watch::Waiting
+    } else {
+        Watch::Disabled
+    };
     let handshake = state.sockets.reserve(true)?;
     let size = state.config.websocket_max_message_bytes.min(4096);
     Ok(websocket
@@ -336,7 +354,7 @@ pub(crate) async fn upgrade(
         .on_upgrade(move |socket| async move {
             tokio::select! {
                 _ = state.lifecycle.stopping() => {},
-                _ = serve(socket, &state, handshake, ip) => {},
+                _ = serve(socket, &state, handshake, ip, watch) => {},
             }
         })
         .into_response())
@@ -359,6 +377,7 @@ async fn serve(
     state: &AppState,
     handshake: crate::limits::Handshake,
     ip: String,
+    mut watch: Watch,
 ) -> Option<()> {
     let groups = state.groups.as_ref()?;
     let config = &state.config;
@@ -402,6 +421,9 @@ async fn serve(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heartbeat = Heartbeat::Idle;
+    let changes = &groups.online.changes;
+    let mut refresh = tokio::time::interval(std::time::Duration::from_secs(1));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let deadline = match &heartbeat {
             Heartbeat::Idle => None,
@@ -439,6 +461,27 @@ async fn serve(
                 continue;
             },
             next = socket.recv() => next?.ok()?,
+            _ = refresh.tick(), if matches!(watch, Watch::Following{..}) => {
+                let current = changes.revision();
+                let Watch::Following { ref account, revision, .. } = watch else { continue };
+                if revision == current { continue }
+                let until = deadline.map(tokio::time::Instant::from_std)
+                    .unwrap_or_else(|| tokio::time::Instant::now() + timeout);
+                let read = groups.execute(&session, &code, key, account.clone(), GroupCommand::List);
+                let reply = tokio::time::timeout_at(until, read).await.ok()?;
+                match reply {
+                    Ok(GroupReply::Snapshot { groups }) => {
+                        if watch.changed(&groups, current) && !session.end.is_cancelled() {
+                            let result = GroupResult::Ok { reply: GroupReply::Snapshot { groups } };
+                            let frame = GroupResponse { request_id: 0, result };
+                            tokio::time::timeout_at(until, send(&mut socket, frame, timeout)).await.ok()??;
+                        }
+                    }
+                    Err(GroupError::Unavailable) => {} // retry on the next tick
+                    _ => session.end.cancel(),
+                }
+                continue;
+            }
         };
         let text = match frame {
             Message::Text(text) => text,
@@ -458,7 +501,12 @@ async fn serve(
         let command_deadline = deadline
             .map(tokio::time::Instant::from_std)
             .unwrap_or_else(|| tokio::time::Instant::now() + timeout);
+        if request.request_id == 0 && !matches!(watch, Watch::Disabled) {
+            return None;
+        }
         let respond = async {
+            let revision = changes.revision();
+            let selected = request.acting_for.clone();
             let result = if state
                 .rate_limits
                 .check("group-commands", &ip, config.signal_rate_limit)
@@ -473,6 +521,7 @@ async fn serve(
             } else {
                 Err(GroupError::RateLimited)
             };
+            watch.observe(selected, result.as_ref().ok(), revision);
             let result = match result {
                 Ok(reply) => GroupResult::Ok { reply },
                 Err(error) => GroupResult::Error { error },

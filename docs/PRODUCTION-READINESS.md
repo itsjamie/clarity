@@ -36,8 +36,15 @@ do not establish a public concurrency or bandwidth guarantee.
   verified migration from online-only consent, exact signer and group,
   revocation, unclaimed grants, account and signer blocks in both directions,
   desktop refresh and stale replies. Two Chromium profiles checked visibility
-  before joining, opt-in and withdrawal. Lists are periodic snapshots.
-- [ ] Live voice and sharing indicators, sidebar integration, desktop
+  before joining, opt-in and withdrawal.
+- [x] Live group rosters. Two Chromium profiles verified opt-in, departure,
+  rejoin and withdrawal without manual refresh. Scripted native WebSockets
+  exercised idle and in-flight updates. A linked native client received a
+  block change and policy close on revocation from the local server.
+  Desktop view transitions were unit tested. Interactive desktop and staging
+  checks remain open. One browser recovery run timed out during edits.
+  All seven enabled Chromium scenarios passed on a clean rerun.
+- [ ] Speaking, mute and sharing indicators, sidebar integration, desktop
   interaction, production volume and restore verification.
 - [x] Phase 2 [local ten-peer comparison](VOICE-LAB.md). One upstream
   per speaker reduced measured ICE upload from 470 to 48 kbps per person.

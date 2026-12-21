@@ -29,6 +29,7 @@ type Reply = Result<GroupReply, GroupError>;
 
 /// Initial opens with List. Start moves any idle view to Waiting, which
 /// accepts its own receiver's completion into Roster, Loaded or Failed.
+/// Only Roster accepts socket updates, preserving its fallback deadline.
 /// Roster schedules a read after 30 seconds. Refreshing retains the
 /// last snapshot read-only until the matching list settles or fails.
 /// Other replies (including secrets) never schedule a refresh.
@@ -60,6 +61,12 @@ impl View {
         }
         *self = Self::Waiting(rx);
         true
+    }
+
+    fn update_roster(&mut self, next: Vec<GroupSnapshot>) {
+        if let Self::Roster { groups, .. } = self {
+            *groups = next;
+        }
     }
 
     fn refresh(&mut self, now: Instant, rx: oneshot::Receiver<Reply>) -> bool {
@@ -200,6 +207,12 @@ impl Groups {
                     self.view.finish(Err(GroupError::Unavailable))
                 }
             }
+        }
+        if matches!(self.view, View::Roster { .. })
+            && let Binding::Attached(session) = &mut self.binding
+            && let Some(groups) = session.take_roster()
+        {
+            self.view.update_roster(groups);
         }
         let Some(identity) = store.identity.as_ref() else {
             return;
@@ -960,7 +973,11 @@ mod tests {
         let snapshot = || Ok(GroupReply::Snapshot { groups: vec![] });
         assert!(!view.refresh(later, oneshot::channel().1));
         view.start(oneshot::channel().1);
+        view.update_roster(vec![]);
+        assert!(matches!(view, View::Waiting(_)));
         view.finish_at(snapshot(), now);
+        view.update_roster(vec![]);
+        assert!(matches!(view,View::Roster{due,..} if due==later));
         assert!(!view.refresh(now, oneshot::channel().1));
         assert!(view.refresh(later, oneshot::channel().1));
         assert!(!view.start(oneshot::channel().1));

@@ -309,11 +309,25 @@ appear. Disabling online status deletes both choices. A new block hides
 cached availability immediately. Removing a block waits for a fresh
 snapshot because the clients cannot identify other people's signing keys.
 
+**Server roster, `Watch`** (`crates/clarity-server/src/groups/roster.rs`)
+
+Legacy sockets stay Disabled. An explicit watch enters Waiting. A solicited
+snapshot or invitation with a list enters Following for the selected account.
+Changing accounts without a new list returns to Waiting. Presence leases,
+voice claims and cancellations, and policy commits advance a local revision.
+Once per second a changed revision triggers at most one authorized List per
+following socket through the ordinary bounded queue and heartbeat deadline.
+A busy queue retries next tick. Access denial closes the socket. Only a
+changed recipient roster produces a snapshot with request ID zero.
+The comparison excludes invitation metadata so expiry alone cannot reveal
+the timing of unrelated activity. No revision or source identity is sent.
+
 **Private groups, `View`** (`crates/clarity-desktop/src/groups.rs`)
 
 Opening sends List. Initial, Roster, Loaded and Failed accept a single
 request and move to Waiting. Only the matching reply channel can move
 the view to Roster for a snapshot, Loaded for other replies or Failed.
+Roster alone consumes the latest socket update without moving its deadline.
 After 30 seconds Roster can enter Refreshing if no user command is pending.
 Refreshing retains the prior list read-only. A matching snapshot schedules
 the next refresh. An unexpected reply or failure clears the old list.
@@ -329,7 +343,9 @@ public key, then requests a fresh list. Unit tests cover selection and retry.
 Detached starts a [GroupSession](../crates/clarity-client/src/presence/group_session.rs)
 on the first command. Attached retains that worker for this view, signing
 key and account. Its bounded queue serializes commands. The worker answers
-idle pings and accepts only the matching increasing request ID. Handshake
+idle pings. Only a matching increasing ID completes a command. Idle snapshot
+zero replaces a single socket-local mailbox entry. A command clears the
+mailbox and ignores pushes preceding its reply. Handshake
 and individual commands each have a 15-second deadline. Socket loss,
 unexpected data or expiry detaches the binding and fails the view.
 The worker reports policy closes (4003 or 1008) as terminal access denials
@@ -347,6 +363,7 @@ There is no automatic redial. The next user action can open a new socket.
 - Choosing a primary key remounts the client for that account and site. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
 - A matching issue request displays the recovery secret only in memory until dismissal, a mutation, loss of membership or disconnect. A matching own-account recovery reply enters terminal `recovered`, closes the socket and mounts a new session under the original account public key. The server checks controller authority independently of the selected UI mode.
 - Only matching block, unblock or list-blocks replies show the selected account's private block list. The list survives ordinary refresh and membership loss until dismissal, another command, disconnect or account switch.
+- Only `ready` and `pending` apply snapshot zero. It retires invalidated secrets without completing a command or extending its deadline.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
 

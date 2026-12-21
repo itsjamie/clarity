@@ -24,6 +24,19 @@ const invited = reply(pending, {
 });
 
 describe('private group state', () => {
+  it('applies only snapshot pushes without completing requests and retires invalidated secrets', () => {
+    const empty: GroupResult = { type: 'ok', reply: { type: 'snapshot', groups: [] } };
+    for (const state of [loading, auth, connecting, transition(ready, { kind: 'disconnect' })]) {
+      expect(reply(state, empty, 0)).toBe(state);
+    }
+    for (const state of [pending, invited]) {
+      expect(reply(state, snapshot, 0)).toEqual(state);
+      expect(reply(state, empty, 0)).toEqual({ ...state, groups: [], notice: { kind: 'none' } });
+      expect(reply(state, error, 0)).toBe(state);
+      expect(reply(state, { type: 'ok', reply: { type: 'recoveryIssued', token: 'bad' } }, 0)).toBe(state);
+    }
+  });
+
   it('clears cached voice locations on a signer block until a new snapshot', () => {
     const member = { code: 'account', role: 'member' as const, blocked: false, online: true, voiceChannelId: 'lounge' };
     const known = reply(loading, { type: 'ok', reply: { type: 'snapshot', groups: [{ ...group, members: [member] }] } });

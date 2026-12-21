@@ -8,6 +8,19 @@ type Notice =
   | { kind: 'error'; error: GroupError }
   | { kind: 'invite'; token: string; groupId: string; inviteId: string };
 
+function retainedNotice(prior: Notice, groups: GroupSnapshot[]): Notice {
+  switch (prior.kind) {
+    case 'devices':
+    case 'recovery':
+      return groups.length > 0 ? prior : { kind: 'none' };
+    case 'invite':
+      return groups.some(group => group.id === prior.groupId &&
+        group.invites.some(invite => invite.id === prior.inviteId)) ? prior : { kind: 'none' };
+    default:
+      return prior;
+  }
+}
+
 interface View {
   groups: GroupSnapshot[];
   notice: Notice;
@@ -18,6 +31,8 @@ interface View {
  * Only the matching initial response reveals the view. Ready allows one request
  * at a time. Refresh keeps the previous view and never replays a mutation.
  * Only matching block, device and issuance commands reveal private lists or codes.
+ * Socket-local snapshot zero updates ready or pending groups only. It never
+ * resolves a request or reveals a new notice.
  * Dismiss clears a notice. Recovered is terminal and requests an account switch.
  * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. Failed is terminal for this socket. Retry starts a new one.
@@ -56,6 +71,11 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
     }
     case 'response': {
       const { requestId, result } = event.response;
+      if (requestId === 0) {
+        return (state.kind === 'ready' || state.kind === 'pending') &&
+          result.type === 'ok' && result.reply.type === 'snapshot'
+          ? { ...state, groups: result.reply.groups, notice: retainedNotice(state.notice, result.reply.groups) } : state;
+      }
       if ((state.kind !== 'loading' && state.kind !== 'pending') || state.requestId !== requestId) {
         return state;
       }
@@ -129,10 +149,8 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
             kind: 'invite', token: result.reply.token,
             groupId: state.command.groupId, inviteId: result.reply.inviteId,
           };
-        } else if (prior.kind === 'error' || prior.kind === 'blocks' || ((prior.kind === 'devices' || prior.kind === 'recovery') && groups.length > 0) || (prior.kind === 'invite' &&
-          groups.some(group => group.id === prior.groupId &&
-            group.invites.some(invite => invite.id === prior.inviteId)))) {
-          notice = prior;
+        } else {
+          notice = retainedNotice(prior, groups);
         }
       }
       return { kind: 'ready', groups, notice };

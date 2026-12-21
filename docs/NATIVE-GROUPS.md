@@ -33,7 +33,7 @@ lets others see you beside that channel before they join. It starts off.
 Turning off online status clears this choice. Other callers in the same
 channel can always see you. The list may omit people who chose privacy.
 
-Ordinary group lists refresh every 30 seconds. **Refresh** requests the
+Ordinary group lists follow live updates with a 30-second fallback. **Refresh** requests the
 latest channel lists, online count and **Online** labels immediately.
 An absent label can mean offline, private or blocked. A personal block hides
 online status in both directions.

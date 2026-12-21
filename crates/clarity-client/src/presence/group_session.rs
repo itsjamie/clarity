@@ -1,11 +1,13 @@
 //! One authenticated socket per selected device and group account.
 use super::{PresenceConfig, authenticate_groups, group_reply};
-use clarity_protocol::{GroupCommand, GroupError, GroupReply};
+use clarity_protocol::{
+    GroupCommand, GroupError, GroupReply, GroupResponse, GroupResult, GroupSnapshot,
+};
 use futures_util::{FutureExt, StreamExt, future::Shared};
 use std::time::Duration;
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -20,6 +22,7 @@ type Request = (GroupCommand, oneshot::Sender<Reply>);
 /// socket. Dropping the handle cancels even a pending dial or write.
 /// Notifications only wake the owner, never publish data from a prior socket.
 pub struct GroupSession {
+    roster: watch::Receiver<Option<Vec<GroupSnapshot>>>,
     sender: mpsc::Sender<Request>,
     worker: JoinHandle<()>,
     ended: Shared<oneshot::Receiver<GroupError>>,
@@ -39,17 +42,19 @@ impl GroupSession {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(1);
+        let (updates, roster) = watch::channel(None);
         let (finish, ended) = oneshot::channel();
         let worker = rt.spawn(async move {
             // Spawned workers do not inherit the caller's trace suppression.
             // Group frames contain invitation, recovery and voice credentials.
-            let reason = serve(config, primary, receiver, &wake)
+            let reason = serve(config, primary, receiver, updates, &wake)
                 .with_subscriber(tracing::subscriber::NoSubscriber::default())
                 .await;
             let _ = finish.send(reason);
             wake();
         });
         Self {
+            roster,
             sender,
             worker,
             ended: ended.shared(),
@@ -66,6 +71,15 @@ impl GroupSession {
             .map_err(|_| GroupError::Unavailable)
     }
 
+    /// Consume at most the latest update from this socket.
+    pub fn take_roster(&mut self) -> Option<Vec<GroupSnapshot>> {
+        if self.roster.has_changed().ok()? {
+            self.roster.borrow_and_update().clone()
+        } else {
+            None
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
     }
@@ -76,11 +90,13 @@ impl GroupSession {
 }
 
 async fn serve(
-    config: PresenceConfig,
+    mut config: PresenceConfig,
     primary: Option<[u8; 32]>,
     mut requests: mpsc::Receiver<Request>,
+    updates: watch::Sender<Option<Vec<GroupSnapshot>>>,
     wake: &(impl Fn() + Sync),
 ) -> GroupError {
+    config.url.push_str("?watch=roster");
     let Ok(Some(mut socket)) = timeout(DEADLINE, authenticate_groups(config)).await else {
         return GroupError::Unavailable;
     };
@@ -90,6 +106,16 @@ async fn serve(
                 frame = socket.next() => match frame {
                     // Tungstenite automatically queues the matching pong.
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(GroupResponse {
+                            request_id: 0,
+                            result: GroupResult::Ok { reply: GroupReply::Snapshot { groups } },
+                        }) = serde_json::from_str(&text) else {
+                            return GroupError::Unavailable;
+                        };
+                        updates.send_replace(Some(groups));
+                        wake();
+                    }
                     Some(Ok(message)) => return super::group_close(message),
                     _ => return GroupError::Unavailable,
                 },
@@ -99,10 +125,11 @@ async fn serve(
                 }
             }
         };
+        updates.send_replace(None);
         let result = tokio::select! {
             biased;
             _ = reply.closed() => return GroupError::Unavailable,
-            result = timeout(DEADLINE, group_reply(&mut socket, primary, id, command)) => result,
+            result = timeout(DEADLINE, group_reply(&mut socket, primary, id, command,true)) => result,
         };
         let result = match result {
             Ok(Ok(reply)) => reply,

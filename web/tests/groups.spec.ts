@@ -195,11 +195,13 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect(listed).toHaveCount(0);
     await shareChannel.click();
     await expect(shareChannel).toBeChecked();
-    await refresh.click();
+    await expect(listed).toHaveCount(1);
+    await friend.getByRole('button', { name: 'Leave voice' }).click();
+    await expect(listed).toHaveCount(0);
+    await otherGroup.getByRole('button', { name: /Join voice.*Lounge/ }).click();
     await expect(listed).toHaveCount(1);
     await shareChannel.click();
     await expect(shareChannel).not.toBeChecked();
-    await refresh.click();
     await expect(listed).toHaveCount(0);
     await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
     for (const user of [page, friend]) {

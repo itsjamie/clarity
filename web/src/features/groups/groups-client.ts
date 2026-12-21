@@ -131,7 +131,7 @@ export class GroupsClient {
     const url = groupsUrl();
     let socket: WebSocket;
     try {
-      socket = new WebSocket(url);
+      socket = new WebSocket(url + '?watch=roster');
     } catch {
       this.#fail();
       return;
@@ -182,6 +182,7 @@ export class GroupsClient {
     const response = message as GroupResponse;
     const next = transition(this.#state, { kind: 'response', response, linked: !!this.actingFor });
     if (next === this.#state) return;
+    if (response.requestId === 0) return this.#update(next);
     window.clearTimeout(this.#timeout);
     if (next.kind === 'failed' || next.kind === 'recovered') this.close();
     if (next.kind === 'ready' && this.#state.kind === 'pending' && this.#state.command.type === 'refreshVoice' &&
@@ -254,7 +255,8 @@ export class GroupsClient {
     window.clearTimeout(this.#timeout);
     const state = this.#state;
     this.#timeout = window.setTimeout(() => {
-      if (socket === this.#socket && (this.#state === state || this.#state.kind === 'authenticating')) {
+      if (socket === this.#socket && (this.#state === state || this.#state.kind === 'authenticating' ||
+          (state.kind === 'pending' && this.#state.kind === 'pending' && state.requestId === this.#state.requestId))) {
         this.#transportLost();
       }
     }, 15_000);
