@@ -96,8 +96,12 @@ do not establish a public concurrency or bandwidth guarantee.
   focus loss, timeout and closure. No Linux linking or live portal test.
 - [ ] Test a real F8 hold during gaming and Linux global shortcuts,
   including denial, reassignment, background use and portal shutdown.
-- [ ] Check native device selection and processing,
-  speaking indicators, automatic recovery, forced TURN and Linux playback.
+- [x] Desktop per-person audio activity. The local Chromium and native
+  test matched decoded samples to a current peer, stopped reporting
+  after local mute and resumed after restore. Unit tests covered expiry
+  and participant replacement. The meter includes non-speech audio.
+- [ ] Check native device selection and processing, speech detection,
+  automatic recovery, forced TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure

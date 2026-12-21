@@ -89,7 +89,10 @@ pub enum VoiceEvent {
     Connected,
     Publishing,
     Muted,
-    Audio,
+    Audio {
+        peer: VoicePeer,
+        at: std::time::Instant,
+    },
     Deafened,
     Listening,
     Roster(Vec<VoicePeer>),
@@ -718,7 +721,14 @@ async fn drive(
                         events.emit(VoiceEvent::Connected)
                     }
                 }
-                VoiceRxEvent::Audio { .. } => events.emit(VoiceEvent::Audio),
+                VoiceRxEvent::Audio { track, at } => {
+                    if let Some(peer) = roster.peers.get(&track) {
+                        events.emit(VoiceEvent::Audio {
+                            peer: peer.clone(),
+                            at,
+                        });
+                    }
+                }
                 VoiceRxEvent::Failed => return Err("receiver failed"),
             },
             Input::Signal(signal) => match *signal {

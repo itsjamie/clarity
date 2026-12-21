@@ -80,6 +80,11 @@ async fn main() {
             event=events.recv()=>{
                 let event=event.expect("event");
                 if let VoiceEvent::Roster(list)=event {peers=list;continue;}
+                if let VoiceEvent::Audio {peer, ..} = event {
+                    assert!(peers.contains(&peer));
+                    println!("Audio");
+                    continue;
+                }
                 println!("{event:?}");
                 if event==VoiceEvent::Ended {break;}
             }

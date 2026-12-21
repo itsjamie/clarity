@@ -352,6 +352,10 @@ There is no automatic redial. The next user action can open a new socket.
   separate Volume. Dragging previews the value until release. Muted
   retains the previous percentage and restores it on local unmute.
   The mix applies only to the current participant session.
+- Desktop participant activity starts Quiet. An audible post-gain sample
+  marks that participant Audible for 600 ms from decoding. A newer
+  timestamp extends the deadline. The UI derives silence at expiry,
+  retains activity across roster refreshes and discards it on departure.
 
 - [Desktop push-to-talk](../crates/clarity-desktop/src/talk.rs) starts
   Manual and can switch to Window while muted. F8 enters Holding until

@@ -5,6 +5,7 @@ use clarity_client::{
     voice::{VoiceCall, VoiceCommand, VoiceEvent, VoiceInput, VoiceOutput, VoicePeer},
 };
 use clarity_protocol::{GroupChannel, GroupSnapshot};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError};
 #[path = "talk.rs"]
 mod talk;
@@ -22,6 +23,33 @@ pub(super) struct Session {
 struct Peer {
     member: VoicePeer,
     volume: Volume,
+    activity: Activity,
+}
+
+/// Quiet becomes Audible for 600 ms after a post-gain audio sample.
+/// A newer sample extends the deadline. Late samples cannot bring back
+/// expired activity. Disconnect discards this participant incarnation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Activity {
+    #[default]
+    Quiet,
+    Audible(Instant),
+}
+
+impl Activity {
+    fn sample(&mut self, at: Instant) {
+        let until = at + Duration::from_millis(600);
+        if !matches!(*self, Self::Audible(deadline) if deadline >= until) {
+            *self = Self::Audible(until);
+        }
+    }
+
+    fn remaining(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Audible(until) if until > now => Some(until - now),
+            _ => None,
+        }
+    }
 }
 
 // A new participant incarnation gets fresh local controls, even if it
@@ -30,11 +58,12 @@ fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
     incoming
         .into_iter()
         .map(|member| {
-            let volume = previous
-                .iter()
-                .find(|p| p.member.sid == member.sid && p.member.code == member.code)
-                .map_or(Volume::Playing(100), |p| p.volume);
-            Peer { member, volume }
+            let prior = previous.iter().find(|p| p.member == member);
+            Peer {
+                member,
+                volume: prior.map_or(Volume::Playing(100), |p| p.volume),
+                activity: prior.map_or(Activity::Quiet, |p| p.activity),
+            }
         })
         .collect()
 }
@@ -89,6 +118,10 @@ impl Peer {
         let muted = matches!(self.volume, Volume::Muted(_));
         let mut value = self.volume.percent();
         ui.monospace(&self.member.code);
+        if let Some(left) = self.activity.remaining(Instant::now()) {
+            ui.ctx().request_repaint_after(left);
+            ui.strong("Audio active");
+        }
         let response = ui.add_enabled(
             !muted,
             egui::Slider::new(&mut value, 0..=200).show_value(false),
@@ -259,6 +292,12 @@ impl Panel {
             let event = match session.events.try_recv() {
                 Ok(VoiceEvent::Roster(peers)) => {
                     session.peers = roster(&session.peers, peers);
+                    continue;
+                }
+                Ok(VoiceEvent::Audio { peer, at }) => {
+                    if let Some(row) = session.peers.iter_mut().find(|row| row.member == peer) {
+                        row.activity.sample(at);
+                    }
                     continue;
                 }
                 Ok(event) => event,
@@ -446,6 +485,21 @@ mod tests {
     }
 
     #[test]
+    fn activity_expires_from_capture_time_and_old_reports_cannot_shorten_it() {
+        let now = Instant::now();
+        let mut activity = Activity::Quiet;
+        assert_eq!(activity.remaining(now), None);
+        activity.sample(now);
+        activity.sample(now + Duration::from_millis(250));
+        activity.sample(now);
+        assert_eq!(
+            activity.remaining(now + Duration::from_millis(600)),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(activity.remaining(now + Duration::from_millis(850)), None);
+    }
+
+    #[test]
     fn roster_changes_keep_local_mix_only_for_the_same_participant() {
         let peer = |sid: &str, code: &str| VoicePeer {
             sid: sid.into(),
@@ -453,12 +507,18 @@ mod tests {
         };
         let mut initial = roster(&[], vec![peer("a", "alice"), peer("b", "bob")]);
         initial[0].volume = Volume::Muted(80);
+        initial[0].activity.sample(Instant::now());
         initial[1].volume = Volume::Playing(160);
         let refreshed = roster(&initial, vec![peer("b", "bob"), peer("a", "alice")]);
         assert_eq!(refreshed[0].volume, Volume::Playing(160));
         assert_eq!(refreshed[1].volume, Volume::Muted(80));
+        assert_eq!(refreshed[1].activity, initial[0].activity);
         let replaced = roster(&refreshed, vec![peer("a", "cara"), peer("c", "bob")]);
-        assert!(replaced.iter().all(|p| p.volume == Volume::Playing(100)));
+        assert!(
+            replaced
+                .iter()
+                .all(|p| p.volume == Volume::Playing(100) && p.activity == Activity::Quiet)
+        );
         assert!(roster(&replaced, vec![]).is_empty());
     }
 
@@ -480,7 +540,13 @@ mod tests {
         assert!(matches!(call, Call::Opening(1)));
         assert!(call.transition(Unmute).is_none());
         call.transition(Event(E::Publishing));
-        call.transition(Event(E::Audio));
+        call.transition(Event(E::Audio {
+            peer: VoicePeer {
+                sid: "a".into(),
+                code: "alice".into(),
+            },
+            at: Instant::now(),
+        }));
         call.transition(Join(2));
         assert!(matches!(call, Call::Live(1)));
         assert!(matches!(call.transition(Mute), Some(VoiceCommand::Mute)));

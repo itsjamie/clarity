@@ -28,7 +28,7 @@ pub enum VoiceOutput {
 pub enum VoiceRxEvent {
     Connected,
     Candidate { line: u32, value: String },
-    Audio { track: String },
+    Audio { track: String, at: Instant },
     Failed,
 }
 
@@ -342,13 +342,11 @@ fn attach(
     ),true).map_err(|_|())?;
     branch.set_property("name", branch_name(pad));
     let gain = branch.by_name("gain").ok_or(())?;
-    if matches!(output, VoiceOutput::Test) {
+    // Meter after the local gain so mute and deafen also suppress activity.
+    {
         let track = owner(pad);
         let reports = Mutex::new(None);
-        branch
-            .by_name("gain")
-            .ok_or(())?
-            .static_pad("src")
+        gain.static_pad("src")
             .ok_or(())?
             .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 let now = Instant::now();
@@ -360,6 +358,7 @@ fn attach(
                 {
                     let _ = events.send(VoiceRxEvent::Audio {
                         track: track.clone(),
+                        at: now,
                     });
                     *last = Some(now);
                 }
@@ -422,7 +421,7 @@ mod tests {
                         VoiceRxEvent::Candidate { line, value } => publisher.candidate(line, &value),
                         VoiceRxEvent::Connected => {},
                         VoiceRxEvent::Failed => panic!("subscriber failed"),
-                        VoiceRxEvent::Audio { track } => break track,
+                        VoiceRxEvent::Audio { track, .. } => break track,
                     },
                     event = outgoing.recv() => match event.unwrap() {
                         VoiceTxEvent::Candidate {line,value}=>subscriber.candidate(line,&value),
