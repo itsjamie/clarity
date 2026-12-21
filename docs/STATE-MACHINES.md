@@ -808,7 +808,10 @@ There is no automatic redial. The next user action can open a new socket.
   the microphone. The capture gate starts Silent, opens on consent and
   returns to Silent on mute. Failed permanently rejects further opens. A weak reference
   routes capture errors to that sender and excludes another publisher
-  until teardown removes its bin. Leaving removes the session
+  until teardown removes its bin. For a shared echo pipeline, the two
+  background workers serialize capture bin removal and the parent
+  transition to Null. Each call has its own lock. Capture is silenced
+  before the worker starts. Leaving removes the session
   settings. The [publisher](../crates/clarity-media/src/voice_tx.rs)
   gates audio before suspending capture. The input queue answers allocation
   queries locally so stopping the source never needs a remote answer.

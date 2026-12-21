@@ -289,6 +289,31 @@ groups, voice or combined traffic. Local tests used synthetic content.
   released all 120 echo pipelines. The Windows CI test also passed
   locally with 20 more pipelines alternating echo alone and additional
   noise suppression and automatic gain. None reproduced the crash.
+
+### Windows release peer
+
+The optimized synthetic Windows peer completed nine live channel
+switches with Chromium and exited cleanly after removal. The browser
+used synthetic capture and a local relay. This run used the new exit
+drain before the change to serialize shared echo pipeline teardown.
+
+With teardown serialized, the isolated test released all 20 pipelines
+across both shutdown orders. The Windows media suite passed 149 tests
+with nine ignored. The release desktop and CLI built, and the CLI
+decoded the offline Opus/RTP tone.
+
+Two fresh [release peer runs](VOICE-LAB.md#repeating-native-voice-switches)
+failed at different stages.
+
+- The first timed out after 18 seconds waiting for a fresh red video
+  frame after the browser resumed sharing. It never reached the switches.
+- The second reached the second live switch, back to Study. After the
+  browser rejoined, the peer exited with code 3221225477 (`0xC0000005`).
+  No faulting module or crash dump was available. Serializing echo
+  teardown was insufficient to prevent the access violation.
+
+### Browser recovery
+
 - [x] Phase 2. [UDP path loss in a ten-profile browser call](VOICE-LAB.md#constrained-viewer).
   The viewer showed an interruption at 7.4 seconds, stopped capture by
   16.3 seconds and received nine voices muted by 17.3 seconds. Both

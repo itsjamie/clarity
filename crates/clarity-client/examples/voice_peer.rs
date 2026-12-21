@@ -2,8 +2,15 @@
 #[path = "support/voice_lab.rs"]
 mod voice_lab;
 
+fn main() {
+    run();
+    assert!(clarity_media::drain_teardowns(
+        std::time::Duration::from_secs(10)
+    ));
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)
         .with_target(true)

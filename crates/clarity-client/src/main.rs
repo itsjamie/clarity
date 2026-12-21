@@ -157,8 +157,17 @@ enum Command {
     AudioApps,
 }
 
+fn main() -> anyhow::Result<()> {
+    // Dropping the runtime retires the remaining session tasks first.
+    let result = run();
+    if !clarity_media::drain_teardowns(std::time::Duration::from_secs(10)) {
+        eprintln!("Clarity timed out waiting for media shutdown");
+    }
+    result
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

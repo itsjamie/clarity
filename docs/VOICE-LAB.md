@@ -926,6 +926,15 @@ screen, recovery and deafen checks. Each move requires a fresh unmute
 on both sides. The ban check still runs at the end. Start a fresh lab
 for each run to keep the existing admission budgets.
 
+For the optimized synthetic peer, build from the repository root with
+`cargo build --locked --release -p clarity-client --example voice_peer`.
+Set `CLARITY_VOICE_RELEASE=1` alongside both variables above. The lab
+then uses `target/release/examples/voice_peer` and never falls back to
+the debug binary. The browser still uses the test build for synthetic
+capture. After the ban ends the call, the harness closes stdin and
+requires a clean process exit within 15 seconds. The synthetic peer
+fails if its media cleanup takes longer than ten seconds.
+
 To isolate GStreamer playback and capture teardown, run this separately
 from the repository root on a host with the echo plugin installed.
 
@@ -934,7 +943,8 @@ from the repository root on a host with the echo plugin installed.
 Each of 20 calls sends a synthetic Opus stream through a local WebRTC
 connection into its own echo reference mix. Odd calls use echo cancellation
 alone. Even calls also use noise suppression and automatic gain. The test
-waits for decoded audio before dropping the publisher and receiver. Only
+waits for decoded audio before dropping the publisher and receiver in
+both orders for each processing configuration. Only
 after the last call does it drain teardown workers and check that no
 playback pipeline is still referenced. The Windows workflow runs this
 in its own process. It excludes the browser, relay and real audio devices.

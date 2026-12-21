@@ -66,6 +66,7 @@ pub enum VoiceTxEvent {
 /// One publisher created on explicit unmute or share. Each has its own ICE queue and event
 /// stream so a retired microphone cannot report candidates into a new call.
 pub struct VoicePublisher {
+    shared_teardown: Option<Arc<Mutex<()>>>,
     rate: rate::Controller,
     capture: Arc<Capture>,
     peer: gst::Element,
@@ -185,6 +186,9 @@ impl Capture {
 #[derive(Clone)]
 pub(crate) struct Echo {
     pub(crate) name: String,
+    // Only background workers take this lock. Removing the capture bin
+    // must not race the parent pipeline's transition to Null.
+    pub(crate) teardown: Arc<Mutex<()>>,
     publisher: Arc<Mutex<Weak<Capture>>>,
 }
 
@@ -194,6 +198,7 @@ impl Echo {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             name: format!("clarity_echo_{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            teardown: Default::default(),
             publisher: Default::default(),
         }
     }
@@ -374,6 +379,7 @@ impl VoicePublisher {
             None
         });
         let publisher = Self {
+            shared_teardown: shared.map(|(_, echo)| echo.teardown.clone()),
             rate,
             capture,
             peer,
@@ -675,6 +681,7 @@ impl Drop for VoicePublisher {
         self.set_muted(true);
         let capture = self.capture.clone();
         let peer = self.peer.clone();
+        let shared = self.shared_teardown.take();
         crate::teardown::spawn_teardown("clarity-voice-publisher", move || {
             let deadline = Instant::now() + Duration::from_secs(3);
             while peer.property::<rtc::WebRTCICEGatheringState>("ice-gathering-state")
@@ -683,6 +690,9 @@ impl Drop for VoicePublisher {
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
+            let _guard = shared
+                .as_ref()
+                .map(|lock| lock.lock().expect("echo teardown"));
             capture.bin.set_locked_state(true);
             let _ = capture.bin.set_state(gst::State::Null);
             if let Some(parent) = capture

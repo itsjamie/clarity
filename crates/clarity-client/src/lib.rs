@@ -27,4 +27,4 @@ pub use clarity_media::{
 /// Windows has no system capture picker; the GUI lists these itself.
 #[cfg(windows)]
 pub use clarity_media::{CaptureSource, CaptureTarget, capture_sources, supports_process_loopback};
-pub use clarity_media::{OutgoingAudio, check_audio_inputs, ensure_gstreamer};
+pub use clarity_media::{OutgoingAudio, check_audio_inputs, drain_teardowns, ensure_gstreamer};

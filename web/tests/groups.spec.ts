@@ -966,7 +966,8 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
 function startVoicePeer(tag: string, chat: boolean) {
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const executable = tag ? 'voice_picker_peer' : 'voice_peer';
-  const peer = spawn(resolve('../target/debug/examples', executable + suffix), [], {
+  const profile = process.env.CLARITY_VOICE_RELEASE === '1' ? 'release' : 'debug';
+  const peer = spawn(resolve('../target', profile, 'examples', executable + suffix), [], {
     windowsHide: true, env: { ...process.env, CLARITY_TEST_CHANNEL: chat ? '1' : undefined, CLARITY_PICKER_TAG: tag },
   });
   let output = '';
@@ -983,6 +984,7 @@ function startVoicePeer(tag: string, chat: boolean) {
   });
   const read = () => {
     if (failure) throw failure;
+    if (peer.signalCode) throw new Error('Voice peer terminated by ' + peer.signalCode);
     if (peer.exitCode) throw new Error('Voice peer exited with code ' + peer.exitCode);
     return output;
   };
@@ -991,11 +993,20 @@ function startVoicePeer(tag: string, chat: boolean) {
     await expect.poll(() => current().includes(event) || current().includes('Ended') || current().includes('Sharing(Failed)'), { timeout: 18_000, message: 'Expected ' + event }).toBe(true);
     expect(current()).toContain(event);
   };
-  const close = () => {
+  const finish = async () => {
+    // Tokio may be waiting for EOF on its blocking stdin reader. Let the
+    // worker drop its runtime and drain media before accepting success.
     peer.stdin.end();
+    await expect.poll(() => {
+      read();
+      return peer.exitCode;
+    }, { timeout: 15_000, message: 'Native peer must exit cleanly after removal' }).toBe(0);
+  };
+  const close = () => {
+    if (!peer.stdin.writableEnded) peer.stdin.end();
     if (peer.pid && peer.exitCode === null && peer.signalCode === null) peer.kill();
   };
-  return { peer, read, wait, close };
+  return { peer, read, wait, finish, close };
 }
 
 test('voice relay process restart releases both microphones until explicit unmute', async ({ page, browser, baseURL }) => {
@@ -1771,7 +1782,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   await chat.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(chat.getByText('Browser ready')).toBeVisible();
   const tag = process.env.CLARITY_TEST_PICKER === '1' ? randomUUID().replaceAll('-', '').slice(0, 16) : '';
-  const { peer, read, wait, close } = startVoicePeer(tag, true);
+  const { peer, read, wait, finish, close } = startVoicePeer(tag, true);
   const { tone, expectMic, expectIsolated, measure } = await observeSinks(page);
   const nativeScreen = async (command: 'share' | 'motion' | 'sound' | 'picker') => {
     const withAudio = command === 'sound' || command === 'picker';
@@ -2178,6 +2189,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await group.getByRole('button', { name: 'Ban', exact: true }).click();
     await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
     await wait('Ended');
+    await finish();
     await expect(page.getByRole('slider', { name: /Volume for/ })).toHaveCount(0);
   } finally {
     close();

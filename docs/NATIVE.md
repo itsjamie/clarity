@@ -11,6 +11,14 @@ tone. It exits nonzero for missing elements, pipeline failure, timeout or
 an unexpected signal. A pass leaves real audio routing, optional speech
 processing, relay connectivity and microphone permissions untested.
 
+## Process shutdown
+
+The CLI and desktop app drop their session runtime before waiting up to
+ten seconds for background media cleanup. The wait includes decoder
+cleanup started by a retiring receiver. A timeout writes a warning to
+standard error. During normal calls, channel changes and window closures
+do not wait for this process-wide drain.
+
 ## Expiry and recovery
 
 The presenter and viewer use the room's remaining lifetime from the server.

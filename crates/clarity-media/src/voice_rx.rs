@@ -460,6 +460,7 @@ impl Drop for VoiceReceiver {
         self.set_deafened(true);
         let pipeline = self.pipeline.clone();
         let peer = self.peer.clone();
+        let shared = self.echo.as_ref().map(|echo| echo.teardown.clone());
         spawn_teardown("voice-subscription", move || {
             let deadline = Instant::now() + Duration::from_secs(3);
             while peer.property::<gstreamer_webrtc::WebRTCICEGatheringState>("ice-gathering-state")
@@ -468,6 +469,9 @@ impl Drop for VoiceReceiver {
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
+            let _guard = shared
+                .as_ref()
+                .map(|lock| lock.lock().expect("echo teardown"));
             let _ = pipeline.set_state(gst::State::Null);
         });
     }
@@ -865,8 +869,14 @@ mod tests {
             }).await.expect("decoded live audio before replacement");
             retired.push(receiver.pipeline.downgrade());
             // Start the next call while asynchronous teardown is still in progress.
-            drop(publisher);
-            drop(receiver);
+            // Exercise both orders with each processing configuration.
+            if round % 4 < 2 {
+                drop(publisher);
+                drop(receiver);
+            } else {
+                drop(receiver);
+                drop(publisher);
+            }
             println!("Retired live echo call {}", round + 1);
         }
         assert!(crate::drain_teardowns(Duration::from_secs(10)));

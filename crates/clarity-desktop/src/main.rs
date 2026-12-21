@@ -107,7 +107,7 @@ fn main() -> eframe::Result<()> {
             .with_title("Clarity"),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Clarity",
         options,
         Box::new(move |cc| {
@@ -149,7 +149,12 @@ fn main() -> eframe::Result<()> {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    // Once the app and its runtime are gone, no call can start new media.
+    if !clarity_client::drain_teardowns(std::time::Duration::from_secs(10)) {
+        eprintln!("Clarity timed out waiting for media shutdown");
+    }
+    result
 }
 
 struct ClarityApp {

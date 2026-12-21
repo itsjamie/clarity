@@ -36,6 +36,11 @@ function microphoneWave(continuous) {
 
 const secret = randomBytes(32).toString('hex');
 const relay = process.env.CLARITY_VOICE_RELAY;
+if (process.env.CLARITY_VOICE_RELEASE !== undefined &&
+    (process.env.CLARITY_VOICE_RELEASE !== '1' || process.env.CLARITY_VOICE_NATIVE !== '1' ||
+     process.env.CLARITY_TEST_PICKER === '1')) {
+  throw new Error('Set CLARITY_VOICE_RELEASE=1 only for the synthetic native voice test');
+}
 if (process.env.CLARITY_VOICE_SWITCH_STRESS !== undefined &&
     (process.env.CLARITY_VOICE_SWITCH_STRESS !== '1' || process.env.CLARITY_VOICE_NATIVE !== '1')) {
   throw new Error('Set CLARITY_VOICE_SWITCH_STRESS=1 only for the native voice test');
