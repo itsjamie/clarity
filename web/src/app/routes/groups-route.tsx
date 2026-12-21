@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { micTestTransition } from '@/features/groups/mic-test-machine';
 import { measureMicrophone } from '@/features/groups/mic-test';
-import type { VoiceEngine, VoiceSnapshot } from '@/features/voice/voice-engine';
+import type { VoiceEngine, VoicePreferences, VoiceSnapshot } from '@/features/voice/voice-engine';
 import type { VoiceSession } from '@/features/groups/voice-session-machine';
 import type { GroupCommand, GroupError, GroupSnapshot } from '@/generated/protocol';
 import { useSessionState } from '@/hooks/use-session-state';
@@ -10,7 +10,7 @@ import { GroupsClient } from '@/features/groups/groups-client';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
-const errors: Record<GroupError | 'connection', string> = {
+const errors: Record<GroupError | 'connection' | 'accessChanged', string> = {
   invalid: 'Check the name or invitation and try again.',
   forbidden: 'You do not have permission to make this change. Check your access with the group owner.',
   notFound: 'This item is no longer available. Refresh your groups.',
@@ -19,6 +19,7 @@ const errors: Record<GroupError | 'connection', string> = {
   invalidInvite: 'This invitation is invalid, expired or revoked.',
   unavailable: 'The group service is unavailable. Try again later.',
   rateLimited: 'Too many requests. Wait a moment before retrying.',
+  accessChanged: 'Your access changed. Voice stopped. Reconnect to refresh your groups.',
   connection: 'Could not connect to Groups. Check your connection and whether the server has Groups enabled. Reconnect to check any pending changes.',
 };
 
@@ -98,6 +99,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const [media] = useState(() => new GroupMedia());
   const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary, media));
   const state = useSessionState(client);
+  const recovery = useSyncExternalStore(listener => client.subscribe(listener), () => client.recovery);
   const voice = useSyncExternalStore(listener => client.subscribe(listener), () => client.voice);
   useEffect(() => {
     if (state.kind === 'recovered' && account.kind === 'local') account.select(state.publicKey, true);
@@ -107,7 +109,15 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   }), [client, publicKey, code]);
   useEffect(() => {
     connect();
-    return () => client.close();
+    const hide = () => client.close();
+    const restore = (event: PageTransitionEvent) => { if (event.persisted) connect(); };
+    window.addEventListener('pagehide', hide);
+    window.addEventListener('pageshow', restore);
+    return () => {
+      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pageshow', restore);
+      client.close();
+    };
   }, [client, connect]);
 
   return (
@@ -123,7 +133,13 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
         <p>To enable groups, the server operator sets GROUPS_CREATOR_KEY to the public key of the person who can create groups.</p>
         <CopyValue label="Your public key" value={publicKey} />
       </details>
-      {state.kind === 'failed' ? (
+      {recovery.kind !== 'inactive' ? (
+        <section className="shell-panel groups-voice" aria-label="Voice recovery">
+          <strong role="status">Reconnecting voice…</strong>
+          <p>Microphone off. Retrying for up to one minute. You will rejoin muted.</p>
+          <button className={danger} onClick={client.leaveVoice}>Leave voice</button>
+        </section>
+      ) : state.kind === 'failed' ? (
         <section className="shell-panel">
           <p role="alert">{errors[state.error]}</p>
           <button className={accent} onClick={connect}>Reconnect</button>
@@ -472,6 +488,7 @@ function Group({ group, send, code, busy, children, voice }: {
 class GroupMedia {
   #current: { engine: VoiceEngine; snapshot: VoiceSnapshot } | null = null;
   #ticket?: symbol;
+  #preferences?: VoicePreferences;
   readonly #listeners = new Set<() => void>();
 
   getSnapshot() { return this.#current; }
@@ -489,7 +506,7 @@ class GroupMedia {
 
   async #load(ticket: symbol, url: string, token: string, update: (kind: 'connected' | 'failure') => void) {
     // Keep the voice SDK out of the guest and screen-sharing startup paths.
-    const { VoiceEngine } = await import('@/features/voice/voice-engine');
+    const { VoiceEngine, VoicePreferences } = await import('@/features/voice/voice-engine');
     if (this.#ticket !== ticket) return;
     const engine = new VoiceEngine(snapshot => {
       if (this.#current?.engine !== engine) return;
@@ -497,7 +514,7 @@ class GroupMedia {
       if (snapshot.kind === 'failed' || snapshot.kind === 'idle') update('failure');
       else if (snapshot.kind === 'connected') update('connected');
       this.#listeners.forEach(listener => listener());
-    });
+    }, this.#preferences ??= new VoicePreferences());
     this.#current = { engine, snapshot: engine.snapshot };
     this.#listeners.forEach(listener => listener());
     await engine.join(url, token);

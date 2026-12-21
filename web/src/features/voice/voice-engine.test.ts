@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RoomEvent, Track } from 'livekit-client';
 import type * as LiveKit from 'livekit-client';
-import { VoiceEngine } from './voice-engine';
+import { VoiceEngine, VoicePreferences } from './voice-engine';
 
 const sdk = vi.hoisted(() => ({
   connect: vi.fn<() => Promise<void>>(),
@@ -58,6 +58,66 @@ afterEach(async () => {
 });
 
 describe('voice engine', () => {
+  it('restores saved routing and controls before the first incoming track can play', async () => {
+    const preferences = new VoicePreferences();
+    const route = vi.fn<() => Promise<void>>().mockResolvedValue();
+    const played: boolean[] = [];
+    class Sink {
+      muted = false;
+      setSinkId = route;
+      play() { played.push(this.muted); return Promise.resolve(); }
+      pause() {}
+    }
+    vi.stubGlobal('HTMLAudioElement', class { setSinkId() {} });
+    vi.stubGlobal('Audio', Sink);
+    vi.stubGlobal('MediaStream', class {});
+    engine = new VoiceEngine(() => {}, preferences);
+    await engine.join('wss://voice', 'first');
+    engine.selectOutput('headset');
+    engine.selectInput('usb');
+    engine.setProcessing({ ...engine.snapshot.processing, noiseSuppression: false });
+    engine.localMute('peer', true);
+    engine.volume('peer', 20);
+    engine.pushToTalk(true);
+    engine.deafen(true);
+    const peer = sdk.peers.get('peer')!;
+    sdk.peers.clear();
+    sdk.events.get(RoomEvent.SignalReconnecting)?.();
+    await engine.leave();
+    engine = new VoiceEngine(() => {}, preferences);
+    const joining = engine.join('wss://voice', 'second');
+    sdk.events.get(RoomEvent.TrackSubscribed)?.({ kind: Track.Kind.Audio, source: Track.Source.Microphone }, {}, { identity: 'other' });
+    await joining;
+    expect(route).toHaveBeenCalledWith('headset');
+    expect(played).toEqual([true]);
+    expect(engine.snapshot).toMatchObject({ kind: 'connected', input: 'usb', output: 'headset',
+      pushToTalk: true, muted: true, deafened: true, processing: { noiseSuppression: false } });
+    sdk.peers.set('peer', peer);
+    expect(engine.snapshot.participants[1]).toMatchObject({ locallyMuted: true, volume: 20 });
+    engine.deafen(false);
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('does not restore a held microphone or share controls with another account', async () => {
+    const preferences = new VoicePreferences();
+    engine = new VoiceEngine(() => {}, preferences);
+    capture.mockResolvedValue(microphone().stream);
+    await engine.join('wss://voice', 'first');
+    engine.pushToTalk(true);
+    engine.keyDown();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot.muted).toBe(false);
+    await engine.leave();
+    engine = new VoiceEngine(() => {}, preferences);
+    await engine.join('wss://voice', 'second');
+    expect(engine.snapshot).toMatchObject({ muted: true, requesting: false, pushToTalk: true });
+    expect(capture).toHaveBeenCalledOnce();
+    await engine.leave();
+    engine = new VoiceEngine(() => {});
+    await engine.join('wss://voice', 'another');
+    expect(engine.snapshot.pushToTalk).toBe(false);
+  });
+
   it('listens without requesting permission, including after a denial', async () => {
     await engine.join('wss://voice', 'private');
     expect(sdk.connect).toHaveBeenCalledWith('wss://voice', 'private', { autoSubscribe: false, maxRetries: 0 });

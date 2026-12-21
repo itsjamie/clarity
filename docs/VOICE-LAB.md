@@ -127,8 +127,10 @@ A microphone source restriction cannot establish what a modified client
 actually captures. There is no end-to-end encryption.
 
 One account can occupy one active seat. Limits are ten per channel and
-64 across the process. Leaving Groups or losing either socket ends the
-call. Join again explicitly after network loss. A block prevents sharing
+64 across the process. Leaving Groups ends the call. Losing either
+socket stops capture and releases the media connection. For an established
+call the browser retries with fresh authorization for up to 60 seconds
+and always rejoins muted. A block prevents sharing
 a channel and ends both affected sessions if already together. Removal
 from a group or loss of device authority closes affected group sockets.
 Clarity requests participant removal and isolates future joins if it

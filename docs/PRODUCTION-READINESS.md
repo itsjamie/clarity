@@ -55,6 +55,15 @@ do not establish a public concurrency or bandwidth guarantee.
   ten synthetic peers over UDP. With browser redundancy enabled, the SFU
   used 0.136 cores and the whole host sent 8.59 Mbps. The median synthetic
   pulse took 197 ms. The isolated server was removed and readiness verified.
+- [x] Browser voice recovery on Windows. Two Chromium profiles exercised
+  independent group and media socket interruptions. Fresh connections
+  kept the microphone closed, restored deafen and push-to-talk mode and
+  carried audio again after unmute. Leave cancelled a pending retry.
+  Tests covered late grants after wake and policy eviction. A real group
+  WebSocket timed out despite stale pongs and a separate test held the
+  SQLite write lock across the heartbeat deadline. The server suite
+  passed 79 tests with one ignored. All 361 frontend tests, lint,
+  type checks, production build, Rust formatting and server Clippy passed.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
   forced TURN, sustained WAN quality, headroom and actual plan costs.

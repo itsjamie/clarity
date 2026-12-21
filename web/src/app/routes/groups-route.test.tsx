@@ -11,6 +11,7 @@ const audio = vi.hoisted(() => ({
 }));
 
 vi.mock('@/features/voice/voice-engine', () => ({
+  VoicePreferences: class {},
   VoiceEngine: class {
     snapshot = {
       kind: 'connected', muted: true, inputs: [], outputs: [], participants: [],
@@ -40,7 +41,7 @@ class Socket {
   readyState = Socket.OPEN;
   sent: unknown[] = [];
   onmessage?: (event: { data: string }) => void;
-  onclose?: () => void;
+  onclose?: (event?: { code: number }) => void;
   constructor(readonly url: string) { Socket.current = this; }
   close() { this.onclose?.(); }
   send(text: string) { this.sent.push(JSON.parse(text)); }
@@ -187,6 +188,38 @@ describe('Groups route', () => {
     expect(socket.sent[4]).toMatchObject({ command: { type: 'leaveVoice' } });
   });
 
+  it('treats a server policy close as terminal even after media has gone away', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    vi.useFakeTimers();
+    act(() => audio.changed({ kind: 'failed' }));
+    act(() => socket.onclose?.({ code: 4003 }));
+    act(() => { vi.advanceTimersByTime(61_000); });
+    expect(screen.getByText('Reconnect')).toBeVisible();
+    expect(screen.getByText(/Your access changed/)).toBeVisible();
+    expect(Socket.current).toBe(socket);
+    expect(audio.start).toHaveBeenCalledOnce();
+  });
+
+  it('discards a late recovery grant after waking past the deadline', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    vi.useFakeTimers();
+    act(() => audio.changed({ kind: 'failed' }));
+    socket.receive({ requestId: 3, result: voiceSnapshot });
+    act(() => { vi.advanceTimersByTime(1500); });
+    expect(socket.sent[4]).toMatchObject({ command: { type: 'list' } });
+    socket.receive({ requestId: 4, result: voiceSnapshot });
+    expect(socket.sent[5]).toMatchObject({ command: { type: 'joinVoice' } });
+    vi.setSystemTime(Date.now() + 61_000);
+    socket.receive({ requestId: 5, result: grant() });
+    await vi.dynamicImportSettled();
+    expect(audio.start).toHaveBeenCalledOnce();
+    expect(screen.getByText('Reconnect')).toBeVisible();
+  });
+
   it('stops on media failure, membership loss and unmount', async () => {
     const { socket, unmount } = await join();
     socket.receive({ requestId: 2, result: grant() });
@@ -195,6 +228,8 @@ describe('Groups route', () => {
     expect(audio.stop).toHaveBeenCalledOnce();
     expect(socket.sent[3]).toMatchObject({ command: { type: 'leaveVoice' } });
     socket.receive({ requestId: 3, result: voiceSnapshot });
+    expect(screen.getByText('Reconnecting voice…')).toBeVisible();
+    fireEvent.click(screen.getByText('Leave voice'));
     fireEvent.click(screen.getByText('Join voice · Hangout'));
     socket.receive({ requestId: 4, result: grant() });
     await screen.findByText('Voice connected');
@@ -209,6 +244,7 @@ describe('Groups route', () => {
     expect(audio.stop).toHaveBeenCalledTimes(3);
   });
   afterEach(() => {
+    vi.useRealTimers();
     localStorage.removeItem('clarity:groups:primary:' + identity.publicKeyBase64);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();

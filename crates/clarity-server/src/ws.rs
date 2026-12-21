@@ -261,21 +261,21 @@ async fn handle_socket(
 /// configured timeout is longer than the ping interval; a stale pong changes
 /// nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Heartbeat {
+pub(crate) enum Heartbeat {
     Idle,
     AwaitingPong { nonce: String, deadline: Instant },
 }
 
 /// What a heartbeat tick asks of the socket loop.
 #[derive(Debug, PartialEq, Eq)]
-enum HeartbeatTick {
+pub(crate) enum HeartbeatTick {
     Ping(String),
     Waiting,
     TimedOut,
 }
 
 impl Heartbeat {
-    fn on_tick(&mut self, now: Instant, timeout: std::time::Duration) -> HeartbeatTick {
+    pub(crate) fn on_tick(&mut self, now: Instant, timeout: std::time::Duration) -> HeartbeatTick {
         match self {
             Self::Idle => {
                 let nonce = Uuid::new_v4().to_string();
@@ -290,7 +290,7 @@ impl Heartbeat {
         }
     }
 
-    fn on_pong(&mut self, nonce: &str) {
+    pub(crate) fn on_pong(&mut self, nonce: &str) {
         if matches!(self, Self::AwaitingPong { nonce: expected, .. } if expected == nonce) {
             *self = Self::Idle;
         }

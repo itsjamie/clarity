@@ -10,6 +10,7 @@ use crate::{
     app::{AppError, validate_origin},
     client_ip::client_ip,
     presence_ws::{authenticate, now_string},
+    ws::{Heartbeat, HeartbeatTick},
 };
 use anyhow::Context;
 use axum::{
@@ -379,50 +380,100 @@ async fn serve(
     let interval = config.websocket_heartbeat_interval;
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut deadline = tokio::time::Instant::now() + interval + timeout;
+    let mut heartbeat = Heartbeat::Idle;
     loop {
+        let deadline = match &heartbeat {
+            Heartbeat::Idle => None,
+            Heartbeat::AwaitingPong { deadline, .. } => Some(*deadline),
+        };
         let frame = tokio::select! {
-            _=session.end.cancelled()=>return None,
-            _ = tokio::time::sleep_until(deadline) => return None,
+            biased;
+            _ = session.end.cancelled() => {
+                // A policy eviction is terminal, unlike a dropped transport.
+                let frame = axum::extract::ws::CloseFrame {
+                    code: 4003,
+                    reason: "Access changed".into(),
+                };
+                let _ = tokio::time::timeout(timeout, socket.send(Message::Close(Some(frame)))).await;
+                return None;
+            }
+            _ = async {
+                if let Some(at) = deadline {tokio::time::sleep_until(at.into()).await}
+                else { std::future::pending::<()>().await }
+            } => {
+                state.metrics.heartbeat_timeout();
+                return None;
+            },
             _ = ping.tick() => {
-                tokio::time::timeout(timeout, socket.send(Message::Ping(Vec::new().into()))).await.ok()?.ok()?;
+                match heartbeat.on_tick(std::time::Instant::now(), timeout) {
+                    HeartbeatTick::Ping(nonce) => {
+                        tokio::time::timeout(timeout, socket.send(Message::Ping(nonce.into()))).await.ok()?.ok()?;
+                    }
+                    HeartbeatTick::Waiting => {}
+                    HeartbeatTick::TimedOut => {
+                        state.metrics.heartbeat_timeout();
+                        return None;
+                    }
+                }
                 continue;
             },
             next = socket.recv() => next?.ok()?,
         };
-        deadline = tokio::time::Instant::now() + interval + timeout;
         let text = match frame {
             Message::Text(text) => text,
-            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Ping(_) => continue,
+            Message::Pong(bytes) => {
+                if let Ok(nonce) = std::str::from_utf8(&bytes) {
+                    heartbeat.on_pong(nonce);
+                }
+                continue;
+            }
             _ => return None,
         };
         let request: GroupRequest = serde_json::from_str(&text).ok()?;
-        let result = if state
-            .rate_limits
-            .check("group-commands", &ip, config.signal_rate_limit)
-            && (!matches!(request.command, GroupCommand::Recover { .. })
-                || state
-                    .rate_limits
-                    .check("group-recovery", &ip, config.auth_rate_limit))
-        {
-            groups
-                .execute(&session, &code, key, request.acting_for, request.command)
-                .await
-        } else {
-            Err(GroupError::RateLimited)
+        // A queued database command and a backpressured response share
+        // the outstanding pong deadline. Dropping the future also closes
+        // its oneshot so the worker can skip commands still in the queue.
+        let command_deadline = deadline
+            .map(tokio::time::Instant::from_std)
+            .unwrap_or_else(|| tokio::time::Instant::now() + timeout);
+        let respond = async {
+            let result = if state
+                .rate_limits
+                .check("group-commands", &ip, config.signal_rate_limit)
+                && (!matches!(request.command, GroupCommand::Recover { .. })
+                    || state
+                        .rate_limits
+                        .check("group-recovery", &ip, config.auth_rate_limit))
+            {
+                groups
+                    .execute(&session, &code, key, request.acting_for, request.command)
+                    .await
+            } else {
+                Err(GroupError::RateLimited)
+            };
+            let result = match result {
+                Ok(reply) => GroupResult::Ok { reply },
+                Err(error) => GroupResult::Error { error },
+            };
+            send(
+                &mut socket,
+                GroupResponse {
+                    request_id: request.request_id,
+                    result,
+                },
+                timeout,
+            )
+            .await
         };
-        let result = match result {
-            Ok(reply) => GroupResult::Ok { reply },
-            Err(error) => GroupResult::Error { error },
+        tokio::select! {
+            biased;
+            _ = session.end.cancelled() => continue,
+            _ = tokio::time::sleep_until(command_deadline) => {
+                if deadline.is_some() {state.metrics.heartbeat_timeout();}
+                return None;
+            }
+            sent = respond => sent?,
         };
-        send(
-            &mut socket,
-            GroupResponse {
-                request_id: request.request_id,
-                result,
-            },
-            timeout,
-        )
-        .await?;
     }
 }

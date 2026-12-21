@@ -175,7 +175,15 @@ Supported processing options depend on the browser and hardware.
   request still lets you listen. **Deafen** mutes your input and output.
 - Adjust each person's volume or use **Mute for me** to silence only
   that participant. A personal block prevents joining the same channel.
-- Switching channels starts muted. Leaving Groups or losing the connection
-  ends the call. Rejoin explicitly. Other members can continue talking.
+- Switching channels starts muted. If an established connection drops,
+  Clarity retries for up to one minute. Each retry checks access and
+  obtains a new ticket. Rejoining never starts your microphone. Deafen,
+  push-to-talk mode, devices, processing options, individual mute and
+  volumes stay in memory for this Groups view. Press the talk key again
+  or unmute explicitly after recovery.
+- **Leave voice** cancels recovery. Leaving Groups ends the call.
+  A server policy eviction ends automatic retries. Other members can
+  continue talking. If a group change was interrupted, check the refreshed
+  snapshot before retrying it. Clarity never replays that change.
 - The SFU operator can access the audio. Avoid sharing system audio in
   another tab or application during calls. It may capture other speakers.

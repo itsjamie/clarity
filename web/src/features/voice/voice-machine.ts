@@ -4,7 +4,9 @@
  * join. Leave always returns to idle. Each new attempt and mic request owns
  * a unique object, so delayed results cannot revive cancelled capture.
  *
- * Connected starts muted. Unmute or a held PTT key requests the microphone.
+ * Connected starts muted or deafened, preserving the chosen talk mode.
+ * A previous press or permission request can never start capture on rejoin.
+ * Unmute or a held PTT key requests the microphone.
  * Grant opens it, failure, cancellation and device changes close it. Key up
  * closes PTT only. Changing mode, deafening and undeafening always close
  * capture. Only open can transmit, and deafened cannot request capture.
@@ -22,9 +24,12 @@ export type VoiceState =
   | { kind: 'failed' }
   | { kind: 'connected'; session: symbol; mic: Mic };
 
+export type RestingMic = Extract<Mic, { kind: 'deafened' | 'muted' }>;
+
 export type VoiceEvent =
   | { kind: 'join'; session: symbol }
-  | { kind: 'connected' | 'failed'; session: symbol }
+  | { kind: 'connected'; session: symbol; initial?: RestingMic }
+  | { kind: 'failed'; session: symbol }
   | { kind: 'leave' | 'mute' | 'unmute' | 'down' | 'up' | 'deafen' | 'undeafen' }
   | { kind: 'mode'; mode: Mode }
   | { kind: 'granted' | 'lost'; mic: Mic };
@@ -37,7 +42,7 @@ export function transition(state: VoiceState, event: VoiceEvent): VoiceState {
   if (event.kind === 'failed') return { kind: 'failed' };
   if (state.kind === 'joining') {
     return event.kind === 'connected'
-      ? { ...state, kind: 'connected', mic: { kind: 'muted', mode: 'manual' } }
+      ? { ...state, kind: 'connected', mic: event.initial ?? { kind: 'muted', mode: 'manual' } }
       : state;
   }
   const { mic } = state;

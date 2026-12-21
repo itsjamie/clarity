@@ -54,6 +54,9 @@ The same concept appears in several layers. A change to one machine usually mean
 **WebSocket heartbeat: `Heartbeat`** (`crates/clarity-server/src/ws.rs`)
 - States: `Idle` → `AwaitingPong { nonce, deadline }` → `Idle`, or the connection times out.
 - An outstanding ping is never replaced, so its deadline always holds.
+- Group sockets use WebSocket control frames with the same nonce check.
+  Other frames cannot postpone the deadline. Policy eviction closes the
+  authenticated group socket with code 4003 and stops browser recovery.
 
 **Friend-request edge: `Edge`** (`crates/clarity-core/src/presence.rs`)
 
@@ -337,6 +340,16 @@ public key, then requests a fresh list. Unit tests cover selection and retry.
   group request ID ties the grant to one media instance. Cancellation or
   failure stops media immediately. Releasing waits for the group command
   slot before returning to idle or failed. Socket loss resets to idle.
+- [Voice recovery](../web/src/features/groups/voice-recovery-machine.ts)
+  retains only the channel target and timing when an established call
+  drops. Waiting advances to attempting on a matching timer. Authentication,
+  membership refresh and a new single-use ticket precede media. Transport
+  loss or transient admission failure retries with backoff. Success,
+  cancellation, denial and expiry clear the target. The deadline is one
+  minute from first interruption, checked against wall and monotonic time.
+  A retired socket, timer or engine cannot authorize a replacement.
+  Account-scoped controls stay in memory across attempts. Deafen and
+  push-to-talk mode are restored, but capture always starts off.
 - [Browser media](../web/src/features/voice/voice-machine.ts) joins muted.
   A manual action or push-to-talk press requests capture. Only the current
   request can open the microphone. Release, loss of focus in push-to-talk,

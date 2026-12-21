@@ -5,9 +5,19 @@ use clarity_protocol::{
 };
 
 async fn start(path: &std::path::Path, creator: &Identity) -> (TestServer, AppState) {
+    start_configured(path, creator, |_| {}).await
+}
+
+async fn start_configured(
+    path: &std::path::Path,
+    creator: &Identity,
+    configure: impl FnOnce(&mut AppConfig),
+) -> (TestServer, AppState) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let state = AppState::new(test_config(address))
+    let mut config = test_config(address);
+    configure(&mut config);
+    let state = AppState::new(config)
         .with_groups(
             path,
             creator.key_pair.public_key().as_ref().try_into().unwrap(),
@@ -92,6 +102,94 @@ async fn list(socket: &mut ClientWebSocket) -> Vec<GroupSnapshot> {
         panic!()
     };
     groups
+}
+
+#[tokio::test]
+async fn stale_group_pongs_and_other_frames_cannot_extend_the_voice_lease() {
+    use std::time::Duration;
+    let owner = Identity::new();
+    let (server, _state) = start_configured(std::path::Path::new(":memory:"), &owner, |config| {
+        config.websocket_heartbeat_interval = Duration::from_millis(90);
+        config.websocket_heartbeat_timeout = Duration::from_millis(330);
+    })
+    .await;
+    let mut socket = login(&server, &owner).await;
+    let ping = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Ping(first) = ping else {
+        panic!("missing ping")
+    };
+    assert!(!first.is_empty());
+    // Replace tungstenite's queued automatic reply with the wrong payload.
+    socket
+        .send(Message::Pong(b"stale".to_vec().into()))
+        .await
+        .unwrap();
+    let mut tick = tokio::time::interval(Duration::from_millis(40));
+    tokio::time::timeout(Duration::from_secs(2),async {
+        loop {
+            tokio::select! {
+                _=tick.tick()=>if socket.send(Message::Ping(Vec::new().into())).await.is_err(){break},
+                incoming=socket.next()=>match incoming {
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Ping(_))) =>panic!("outstanding probe was replaced"),
+                    Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
+                    _=>panic!("unexpected data"),
+                }
+            }
+        }
+    }).await.expect("unrelated traffic kept the connection alive");
+}
+
+#[tokio::test]
+async fn a_busy_database_cannot_delay_group_heartbeat_expiry() {
+    use std::time::Duration;
+    let path = std::env::temp_dir().join(format!("clarity-{}.sqlite3", uuid::Uuid::new_v4()));
+    let owner = Identity::new();
+    let (server, state) = start_configured(&path, &owner, |config| {
+        config.websocket_heartbeat_interval = Duration::from_millis(120);
+        config.websocket_heartbeat_timeout = Duration::from_millis(350);
+    })
+    .await;
+    let mut socket = login(&server, &owner).await;
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let ping = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ping, Message::Ping(_)));
+    socket
+        .send(Message::Pong(b"wrong".to_vec().into()))
+        .await
+        .unwrap();
+    send(
+        &mut socket,
+        serde_json::to_value(GroupRequest {
+            acting_for: None,
+            request_id: 1,
+            command: Cmd::List,
+        })
+        .unwrap(),
+    )
+    .await;
+    let response = tokio::time::timeout(Duration::from_millis(1300), socket.next()).await;
+    db.execute_batch("ROLLBACK").unwrap();
+    drop(db);
+    drop(server);
+    state.shutdown_presence().await;
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        matches!(
+            response,
+            Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_))))
+        ),
+        "queued work kept a dead session alive"
+    );
 }
 
 #[tokio::test]

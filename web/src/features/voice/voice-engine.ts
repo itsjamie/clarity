@@ -2,8 +2,8 @@ import {
   LogLevel, Room, RoomEvent, Track, setLogLevel,
   type Participant, type RemoteParticipant, type RemoteTrackPublication,
 } from 'livekit-client';
-import { transition, type VoiceEvent, type VoiceState } from './voice-machine';
-import { VoicePlayback } from './voice-playback';
+import { transition, type RestingMic, type VoiceEvent, type VoiceState } from './voice-machine';
+import { VoicePlayback, type Settings } from './voice-playback';
 
 type Device = { id: string; label: string };
 export type VoiceSnapshot = {
@@ -28,6 +28,15 @@ export type VoiceSnapshot = {
 
 type Session = { id: symbol; room: Room; cancel: AbortController };
 
+/** Owned by one signed-in Groups view. Never includes live tracks or permission requests. */
+export class VoicePreferences {
+  input = '';
+  output = '';
+  processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  initial: RestingMic = { kind: 'muted', mode: 'manual' };
+  readonly listeners = new Map<string, Settings>();
+}
+
 // The server signs the account code as name and denies metadata changes.
 // LiveKit identity is a fresh UUID for each grant, including rejoins.
 function account(participant: Participant) {
@@ -36,19 +45,21 @@ function account(participant: Participant) {
 
 export class VoiceEngine {
   readonly #changed: (snapshot: VoiceSnapshot) => void;
-  readonly #playback = new VoicePlayback(() => this.#emit());
+  readonly #playback: VoicePlayback;
+  readonly #preferences: VoicePreferences;
   #state: VoiceState = { kind: 'idle' };
   #session?: Session;
   #track?: MediaStreamTrack;
   #requestTimer?: ReturnType<typeof setTimeout>;
-  #input = '';
-  #processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
   #devices: MediaDeviceInfo[] = [];
   #enumeration?: symbol;
   #error?: string;
 
-  constructor(onChange: (snapshot: VoiceSnapshot) => void) {
+  constructor(onChange: (snapshot: VoiceSnapshot) => void, preferences = new VoicePreferences()) {
     this.#changed = onChange;
+    this.#preferences = preferences;
+    this.#playback = new VoicePlayback(() => this.#emit(), preferences.listeners);
+    this.#playback.selectOutput(preferences.output);
   }
 
   get snapshot(): VoiceSnapshot {
@@ -65,7 +76,7 @@ export class VoiceEngine {
       pushToTalk: mic?.mode === 'ptt',
       requesting: mic?.kind === 'requesting',
       playbackBlocked: this.#playback.blocked,
-      processing: { ...this.#processing },
+      processing: { ...this.#preferences.processing },
       error: this.#error,
       participants: participants.map((participant: Participant) => {
         const local = participant === room?.localParticipant;
@@ -77,7 +88,7 @@ export class VoiceEngine {
           ...this.#playback.settings(account(participant)),
         };
       }),
-      input: this.#input,
+      input: this.#preferences.input,
       output: this.#playback.output,
       inputs: devices('audioinput'),
       outputs: devices('audiooutput'),
@@ -87,7 +98,8 @@ export class VoiceEngine {
 
   #emit() {
     const snapshot = this.snapshot;
-    this.#playback.sync(snapshot.deafened);
+    // TrackSubscribed may arrive before connect resolves. Keep early sinks silent.
+    this.#playback.sync(snapshot.kind !== 'connected' || snapshot.deafened);
     this.#changed(snapshot);
   }
 
@@ -113,7 +125,7 @@ export class VoiceEngine {
         });
       await Promise.race([connect, cancelled]);
       if (this.#session !== session) return;
-      this.#state = transition(this.#state, { kind: 'connected', session: session.id });
+      this.#state = transition(this.#state, { kind: 'connected', session: session.id, initial: this.#preferences.initial });
       room.remoteParticipants.forEach((participant) => participant.trackPublications.forEach(subscribe));
       this.#emit();
       void this.#devicesChanged();
@@ -164,15 +176,23 @@ export class VoiceEngine {
 
   #fail(session: Session) {
     if (this.#session !== session) return;
+    this.#rememberMic();
     this.#state = transition(this.#state, { kind: 'failed', session: session.id });
     this.#error = 'Voice disconnected. Join again to retry.';
     void this.#dispose();
   }
 
   leave(): Promise<void> {
+    this.#rememberMic();
     this.#state = transition(this.#state, { kind: 'leave' });
     this.#error = undefined;
     return this.#dispose();
+  }
+
+  #rememberMic() {
+    if (this.#state.kind !== 'connected') return;
+    const { mic } = this.#state;
+    this.#preferences.initial = { kind: mic.kind === 'deafened' ? 'deafened' : 'muted', mode: mic.mode };
   }
 
   async #dispose() {
@@ -229,8 +249,8 @@ export class VoiceEngine {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          deviceId: this.#input ? { exact: this.#input } : undefined,
-          ...this.#processing, channelCount: 1,
+          deviceId: this.#preferences.input ? { exact: this.#preferences.input } : undefined,
+          ...this.#preferences.processing, channelCount: 1,
         },
         video: false,
       });
@@ -273,7 +293,7 @@ export class VoiceEngine {
       const devices = await navigator.mediaDevices.enumerateDevices();
       if (ticket !== this.#enumeration) return;
       this.#devices = devices;
-      if (this.#input && !devices.some((d) => d.deviceId === this.#input)) {
+      if (this.#preferences.input && !devices.some((d) => d.deviceId === this.#preferences.input)) {
         this.#error = 'Selected microphone unavailable. Choose a new input.';
         this.mute(true);
       }
@@ -291,23 +311,25 @@ export class VoiceEngine {
 
   setProcessing(next: VoiceSnapshot['processing']) {
     const { echoCancellation, noiseSuppression, autoGainControl } = next;
-    if (echoCancellation === this.#processing.echoCancellation &&
-        noiseSuppression === this.#processing.noiseSuppression &&
-        autoGainControl === this.#processing.autoGainControl) return;
-    this.#processing = { echoCancellation, noiseSuppression, autoGainControl };
+    const prior = this.#preferences.processing;
+    if (echoCancellation === prior.echoCancellation &&
+        noiseSuppression === prior.noiseSuppression &&
+        autoGainControl === prior.autoGainControl) return;
+    this.#preferences.processing = { echoCancellation, noiseSuppression, autoGainControl };
     this.mute(true);
     this.#emit();
   }
 
   selectInput(id: string) {
-    if (id === this.#input) return;
-    this.#input = id;
+    if (id === this.#preferences.input) return;
+    this.#preferences.input = id;
     this.mute(true);
     this.#emit();
   }
 
   selectOutput(id: string) {
     if (!this.snapshot.supportsOutput) return;
+    this.#preferences.output = id;
     this.#playback.selectOutput(id);
     this.#emit();
   }

@@ -18,6 +18,12 @@ const open = grant(pending);
 const talking = grant(held);
 
 describe('voice session', () => {
+  it('restores deafen and push to talk with no outstanding press', () => {
+    const restored = step(joining, { kind: 'connected', session, initial: { kind: 'deafened', mode: 'ptt' } });
+    expect(step(restored, { kind: 'down' })).toBe(restored);
+    expect(step(restored, { kind: 'undeafen' }).mic).toEqual({ kind: 'muted', mode: 'ptt' });
+  });
+
   it('only joins explicitly and rejects stale connection events', () => {
     expect(joining.kind).toBe('joining');
     expect(transition(idle, { kind: 'connected', session })).toBe(idle);

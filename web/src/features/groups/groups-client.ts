@@ -4,7 +4,10 @@ import type { GroupCommand, GroupRequest, GroupResponse, PresenceClientMessage, 
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState } from './groups-machine';
+import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
 import { voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
+
+const clock = () => ({ wall: Date.now(), monotonic: performance.now() });
 
 interface VoiceMedia {
   start(url: string, token: string, update: (kind: 'connected' | 'failure') => void): void;
@@ -23,10 +26,68 @@ export class GroupsClient {
   #voice: VoiceSession = { kind: 'idle' };
   get voice() { return this.#voice; }
 
-  leaveVoice = () => this.#voiceEvent({ kind: 'leave' });
+  #identity?: Identity;
+  #recovery: VoiceRecovery = { kind: 'inactive' };
+  #alarm?: number;
+  get recovery() { return this.#recovery; }
+
+  leaveVoice = () => {
+    this.#recover({ kind: 'stop' });
+    this.#voiceEvent({ kind: 'leave' });
+    this.#notify();
+  };
+
+  #notify() { this.#listeners.forEach(listener => listener()); }
+
+  #recover(event: RecoveryEvent) {
+    const next = recover(this.#recovery, event);
+    if (next === this.#recovery) return;
+    this.#recovery = next;
+    window.clearTimeout(this.#alarm);
+    if (next.kind === 'inactive') return;
+    const budget = remaining(next, clock());
+    this.#alarm = window.setTimeout(() => {
+      if (this.#recovery !== next) return;
+      if (next.kind === 'attempting') {
+        this.#fail();
+        return;
+      }
+      if (this.#expired()) return;
+      this.#recover({ kind: 'retry', now: clock() });
+      if (!this.#socket && this.#identity) this.#dial(this.#identity);
+      else if (this.#state.kind === 'ready') this.send({ type: 'list' });
+      // A pending command owns the socket until its response arrives.
+    }, Math.ceil(next.kind === 'waiting' ? Math.min(next.delay, budget) : budget));
+  }
+
+  #expired() {
+    if (this.#recovery.kind === 'inactive' || remaining(this.#recovery, clock()) > 0) return false;
+    this.#fail();
+    return true;
+  }
+
+  #interrupted() {
+    if (this.#voice.kind === 'connected') {
+      this.#recover({ kind: 'interrupted', target: this.#voice, now: clock() });
+    } else {
+      this.#recover({ kind: 'transient', now: clock() });
+    }
+  }
+
+  #transportLost() {
+    this.#interrupted();
+    this.#dropSocket();
+    this.#update(transition(this.#state, { kind: 'disconnect' }));
+  }
 
   #voiceEvent(event: VoiceEvent) {
     const prior = this.#voice;
+    if ((event.kind === 'failure' || event.kind === 'connected') &&
+        (prior.kind === 'connecting' || prior.kind === 'connected') && prior.id === event.id) {
+      if (this.#expired()) return;
+      if (event.kind === 'failure') this.#interrupted();
+      else this.#recover({ kind: 'stop' });
+    }
     this.#voice = voiceTransition(prior, event);
     if (prior === this.#voice) return;
     if ((prior.kind === 'connecting' || prior.kind === 'connected') && event.kind !== 'connected') {
@@ -52,6 +113,11 @@ export class GroupsClient {
 
   connect(identity: Identity) {
     this.close();
+    this.#identity = identity;
+    this.#dial(identity);
+  }
+
+  #dial(identity: Identity) {
     this.#update({ kind: 'connecting' });
     const url = groupsUrl();
     let socket: WebSocket;
@@ -63,8 +129,10 @@ export class GroupsClient {
     }
     this.#socket = socket;
     this.#deadline(socket);
-    socket.onclose = () => {
-      if (socket === this.#socket) this.#fail();
+    socket.onclose = event => {
+      if (socket !== this.#socket) return;
+      if (event?.code === 4003 || event?.code === 1008) this.#fail('accessChanged');
+      else this.#transportLost();
     };
     socket.onmessage = (event: MessageEvent<unknown>) => {
       if (socket !== this.#socket) return;
@@ -78,6 +146,7 @@ export class GroupsClient {
   }
 
   async #receive(socket: WebSocket, url: string, identity: Identity, data: unknown) {
+    if (this.#expired()) return;
     if (typeof data !== 'string') return this.#fail();
     const message: unknown = JSON.parse(data);
     if (this.#state.kind === 'connecting' || this.#state.kind === 'authenticating') {
@@ -109,6 +178,9 @@ export class GroupsClient {
     if (next.kind === 'ready' && this.#state.kind === 'pending' && this.#state.command.type === 'joinVoice') {
       const { result, requestId: id } = response;
       if (result.type === 'error') {
+        if (result.error === 'unavailable' || result.error === 'conflict' || result.error === 'rateLimited') {
+          this.#recover({ kind: 'transient', now: clock() });
+        } else this.#recover({ kind: 'stop' });
         const message = result.error === 'unavailable' ? 'Voice is unavailable. Ask the server operator to enable voice.'
           : result.error === 'rateLimited' ? 'Too many voice requests. Wait a moment and try again.'
           : 'Could not join voice. Refresh your groups and check channel access.';
@@ -146,6 +218,12 @@ export class GroupsClient {
   dismiss = () => this.#update(transition(this.#state, { kind: 'dismiss' }));
 
   close() {
+    this.#recover({ kind: 'stop' });
+    this.#identity = undefined;
+    this.#dropSocket();
+  }
+
+  #dropSocket() {
     const socket = this.#socket;
     this.#socket = undefined;
     this.#voiceEvent({ kind: 'disconnect' });
@@ -159,20 +237,33 @@ export class GroupsClient {
     const state = this.#state;
     this.#timeout = window.setTimeout(() => {
       if (socket === this.#socket && (this.#state === state || this.#state.kind === 'authenticating')) {
-        this.#fail();
+        this.#transportLost();
       }
     }, 15_000);
   }
 
-  #fail() {
+  #fail(kind: 'disconnect' | 'accessChanged' = 'disconnect') {
     this.close();
-    this.#update(transition(this.#state, { kind: 'disconnect' }));
+    this.#update(transition(this.#state, { kind }));
   }
 
   #update(state: GroupsState) {
     this.#state = state;
     if (state.kind === 'ready') {
       const voice = this.#voice;
+      const recovery = this.#recovery;
+      if (recovery.kind !== 'inactive') {
+        const { groupId, channelId } = recovery.target;
+        if (!state.groups.some(group => group.id === groupId && group.voiceEnabled &&
+            group.channels.some(channel => channel.kind === 'voice' && channel.id === channelId))) {
+          this.leaveVoice();
+          return;
+        }
+        if (recovery.kind === 'attempting' && (voice.kind === 'idle' || voice.kind === 'failed')) {
+          this.send({ type: 'joinVoice', groupId, channelId });
+          return;
+        }
+      }
       if ('channelId' in voice && !state.groups.some(group => group.id === voice.groupId &&
           group.channels.some(channel => channel.kind === 'voice' && channel.id === voice.channelId))) {
         this.leaveVoice();
@@ -184,6 +275,6 @@ export class GroupsClient {
         return;
       }
     }
-    this.#listeners.forEach(listener => listener());
+    this.#notify();
   }
 }

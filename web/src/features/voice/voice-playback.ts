@@ -1,19 +1,20 @@
 import { Track, type RemoteTrack } from 'livekit-client';
 
-type Settings = { volume: number; locallyMuted: boolean };
+export type Settings = { volume: number; locallyMuted: boolean };
 // Groups hold at most 32 members. Keep spare room for membership churn.
 const MAX_SETTINGS = 64;
 type Sink = { audio: HTMLAudioElement; identity: string; attempt?: symbol; blocked: boolean };
 
 /** Only microphone audio is attached. Sinks stay silent until routed to the chosen output. */
 export class VoicePlayback {
-  readonly #settings = new Map<string, Settings>();
+  readonly #settings: Map<string, Settings>;
   readonly #sinks = new Map<RemoteTrack, Sink>();
   readonly #changed: () => void;
   output = '';
 
-  constructor(changed: () => void) {
+  constructor(changed: () => void, settings = new Map<string, Settings>()) {
     this.#changed = changed;
+    this.#settings = settings;
   }
 
   settings(identity: string): Settings {
@@ -68,7 +69,6 @@ export class VoicePlayback {
 
   clear() {
     for (const track of this.#sinks.keys()) this.detach(track);
-    this.#settings.clear();
   }
 
   resume() {

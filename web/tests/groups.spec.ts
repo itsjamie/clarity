@@ -1,4 +1,4 @@
-import { liveMics, observeVoice, receivedEnergy } from './voice-helper';
+import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts } from './voice-helper';
 import { expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 
@@ -212,10 +212,83 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
     await expect.poll(() => liveMics(friend)).toBe(0);
     await expect(friend.getByText('Voice connected', { exact: true })).toHaveCount(0);
+    await expect(friend.getByText(/Your access changed/)).toBeVisible();
+    await expect(friend.getByRole('button', { name: 'Reconnect', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Leave voice' }).click();
     await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
   } finally {
     await friend.close();
+  }
+});
+
+test('voice reauthorizes after signaling loss, stays muted and lets the caller cancel retries', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(75_000);
+  await observeVoice(page);
+  await observeSignaling(page);
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const invite = await group.locator('[role=status] input[readonly]').inputValue();
+  const listener = await browser.newPage({ baseURL });
+  const retry = page.getByText('Reconnecting voice…', { exact: true });
+  const connected = page.getByText('Voice connected', { exact: true });
+  const unmute = page.getByRole('button', { name: 'Unmute microphone', exact: true });
+  const ptt = page.getByRole('checkbox', { name: 'Push to talk' });
+  async function recover(mediaOnly = false) {
+    const before = await dropSignaling(page, mediaOnly);
+    await expect(retry).toBeVisible();
+    await expect.poll(() => liveMics(page)).toBe(0);
+    await expect(connected).toBeVisible({ timeout: 20_000 });
+    const after = await recoveryCounts(page);
+    if (mediaOnly) expect(after.sockets).toBe(before.sockets);
+    else expect(after.sockets).toBeGreaterThan(before.sockets);
+    expect(after.peers).toBeGreaterThan(before.peers);
+    // Even a short-lived automatic microphone request would leave a new track.
+    expect(after.captures).toBe(before.captures);
+    expect(await liveMics(page)).toBe(0);
+    await expect(listener.getByText('Voice connected', { exact: true })).toBeVisible();
+  }
+  try {
+    await observeVoice(listener);
+    await listener.goto('/onboarding');
+    await listener.getByRole('button', { name: 'Create my identity' }).click();
+    await expect(listener).toHaveURL('/');
+    await listener.goto('/groups');
+    await listener.getByLabel('Invitation code', { exact: true }).fill(invite);
+    await listener.getByRole('button', { name: 'Join group' }).click();
+    for (const user of [listener, page]) {
+      await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
+      await expect(user.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+    }
+    await unmute.click();
+    await expect.poll(() => receivedEnergy(listener)).toBeGreaterThan(0);
+    await recover();
+    const baseline = await receivedEnergy(listener);
+    await unmute.click();
+    await expect.poll(() => receivedEnergy(listener), { timeout: 10_000 }).toBeGreaterThan(baseline);
+    await recover(true);
+    await ptt.check();
+    await page.getByRole('button', { name: 'Deafen', exact: true }).click();
+    await recover();
+    await expect(ptt).toBeChecked();
+    await expect(ptt).toBeDisabled();
+    await page.getByRole('button', { name: 'Undeafen' }).click();
+    await expect(ptt).toBeEnabled();
+    const cancelled = await dropSignaling(page);
+    await expect(retry).toBeVisible();
+    await page.getByRole('button', { name: 'Leave voice' }).click();
+    const reconnect = page.getByRole('button', { name: 'Reconnect', exact: true });
+    await expect(reconnect).toBeVisible();
+    // Observe past the 1.5-second first redial to catch uncancelled timers.
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 2300)));
+    expect(await recoveryCounts(page)).toEqual(cancelled);
+    await expect(reconnect).toBeVisible();
+  } finally {
+    await listener.close();
   }
 });
 

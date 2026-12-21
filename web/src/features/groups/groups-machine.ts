@@ -29,14 +29,14 @@ export type GroupsState =
   | { kind: 'recovered'; publicKey: string }
   | ({ kind: 'ready' } & View)
   | ({ kind: 'pending'; requestId: number; command: GroupCommand } & View)
-  | { kind: 'failed'; error: GroupError | 'connection' };
+  | { kind: 'failed'; error: GroupError | 'connection' | 'accessChanged' };
 
 export type GroupsEvent =
   | { kind: 'challenge' }
   | { kind: 'request'; requestId: number; command: GroupCommand }
   | { kind: 'response'; response: GroupResponse; linked?: boolean }
   | { kind: 'dismiss' }
-  | { kind: 'disconnect' };
+  | { kind: 'disconnect' | 'accessChanged' };
 
 export function transition(state: GroupsState, event: GroupsEvent): GroupsState {
   if (state.kind === 'failed' || state.kind === 'recovered') return state;
@@ -126,6 +126,8 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
     }
     case 'dismiss':
       return state.kind === 'ready' ? { ...state, notice: { kind: 'none' } } : state;
+    case 'accessChanged':
+      return { kind: 'failed', error: 'accessChanged' };
     case 'disconnect':
       return { kind: 'failed', error: 'connection' };
   }
