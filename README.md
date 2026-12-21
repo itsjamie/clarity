@@ -234,7 +234,7 @@ Contributions and bug reports are welcome. Keep protocol changes in `clarity-pro
 
 - [Operations](docs/OPERATIONS.md), [monitoring](docs/MONITORING.md) and [capacity](docs/CAPACITY.md)
 - [Native media](docs/NATIVE.md), [device identities](docs/IDENTITY.md) and [relay verification](docs/RELAY.md)
-- [Testing](docs/TESTING.md), [troubleshooting](docs/TROUBLESHOOTING.md), [releasing](docs/RELEASING.md) and [readiness](docs/PRODUCTION-READINESS.md)
+- [Testing](docs/TESTING.md), [troubleshooting](docs/TROUBLESHOOTING.md), [releasing](docs/RELEASING.md), [readiness checklist](docs/PRODUCTION-READINESS.md) and [verification history](docs/PRODUCTION-EVIDENCE.md)
 
 - [Architecture](docs/ARCHITECTURE.md) - runtime topology, room actors, frontend boundaries, media lifecycle, and recovery
 - [State machines](docs/STATE-MACHINES.md) - every session, link, admission, capture, recovery, and UI-flow machine, and how the layers' machines correspond
