@@ -327,6 +327,30 @@ frame and display audio. All nine live switches, removal and clean exit
 passed. The earlier timeout did not identify which packets arrived, so
 this run does not establish its cause or rule out the intermittent crash.
 
+The [focused switch test](VOICE-LAB.md#repeating-native-voice-switches)
+reproduced the access violation on the first move to Study in 3.3 seconds
+without prior sharing or recovery. A local exception logger recorded
+`gstsctp.dll+0x1200e` with three more SCTP frames followed by
+`gstwebrtc.dll` on Windows GStreamer 1.28.9. Waiting for all background
+media cleanup passed nine moves in 59.2 seconds but also delayed calls
+behind unrelated work.
+
+The client now waits only for the previous subscriber in the same call
+to shut down before negotiating its replacement. A regression test
+blocked pipeline shutdown and verified that dropping the worker's
+receiver did not release the subscription early. The Windows client and
+receiver suites passed 35 and 29 tests respectively, with three ignored.
+
+The optimized synthetic peer passed six fresh nine-switch runs with
+the change. One focused run used the logger. The ordinary binary passed
+three focused runs (26.9–27.1 seconds each), the full Chromium call with
+screen resume and recovery, and a local run with CI settings and a debug
+app server. All 54 moves required explicit unmute and restored audio in
+both directions. All six processes exited cleanly after removal. The
+nightly workflow now runs the focused test without retries. These local
+results do not cover hosted CI, installed devices or a fresh call
+started immediately after leaving.
+
 ### Browser recovery
 
 - [x] Phase 2. [UDP path loss in a ten-profile browser call](VOICE-LAB.md#constrained-viewer).

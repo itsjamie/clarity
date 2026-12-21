@@ -926,6 +926,16 @@ screen, recovery and deafen checks. Each move requires a fresh unmute
 on both sides. The ban check still runs at the end. Start a fresh lab
 for each run to keep the existing admission budgets.
 
+For a shorter reproduction, set `CLARITY_VOICE_NATIVE=1` and run
+`node scripts/test-voice.mjs --switch-only` in `web/`. This starts in
+Lounge and makes nine moves with live audio in both directions. Each
+move checks that the previous seat disappears, capture requires fresh
+consent and both sides can hear again. Removal must end the native
+process cleanly. This mode omits chat, sharing, relay restart and device
+checks. The nightly Windows job runs this mode with the release peer
+and no Playwright retries. Run the full stress test as well before
+accepting a fix.
+
 For the optimized synthetic peer, build from the repository root with
 `cargo build --locked --release -p clarity-client --example voice_peer`.
 Set `CLARITY_VOICE_RELEASE=1` alongside both variables above. The lab

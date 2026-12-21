@@ -1759,9 +1759,7 @@ test('switching channel releases the microphone and requires a fresh unmute', as
   await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
 });
 
-test('native voice peer and browser exchange audio, recover muted and enforce removal', async ({ page, browser, baseURL }) => {
-  test.skip(process.env.CLARITY_VOICE_NATIVE !== '1', 'Requires the synthetic GStreamer voice peer');
-  test.setTimeout(170_000);
+async function enterSwitchLab(page: Page) {
   await observeVoice(page);
   await openCreator(page);
   const name = randomUUID();
@@ -1776,13 +1774,79 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   const invitation = await page.locator('[role=status] input[readonly]').inputValue();
   await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
   await expect(page.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+  return { group, invitation, name };
+}
+
+async function switchAndRemove(page: Page, group: ReturnType<Page['getByRole']>,
+  native: ReturnType<typeof startVoicePeer>, initial: 'Study' | 'Lounge', switches: number) {
+  const { peer, read, wait, finish } = native;
+  const remoteVolume = page.getByRole('slider', { name: /Volume for/ });
+  // Exercise overlapping teardown and rejoin with live audio in both
+  // directions. Each switch must retire the old seat and microphone.
+  const destinations = initial === 'Study' ? ['Lounge', 'Study'] : ['Study', 'Lounge'];
+  for (let index = 0; index < switches; index++) {
+    const destination = destinations[index % 2];
+    await test.step('Live switch ' + (index + 1) + ' to ' + destination, async () => {
+      const moving = read().length;
+      peer.stdin.write(destination + '\n');
+      await wait('Switching', moving);
+      await wait('Connected', moving);
+      await expect(remoteVolume).toHaveCount(0);
+      await group.getByRole('button', { name: new RegExp('Switch voice.*' + destination) }).click();
+      await expect(remoteVolume).toHaveCount(1, { timeout: 12_000 });
+      await page.waitForTimeout(900);
+      expect(read().slice(moving)).not.toContain('Publishing');
+      expect(await liveMics(page)).toBe(0);
+      expect(await receivedEnergy(page)).toBe(0);
+      const fresh = read().length;
+      peer.stdin.write('speak\n');
+      await wait('Publishing', fresh);
+      await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+      const listening = read().length;
+      await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+      await wait('Audio', listening);
+    });
+  }
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  page.once('dialog', dialog => dialog.accept());
+  await group.getByRole('button', { name: 'Ban', exact: true }).click();
+  await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
+  await wait('Ended');
+  await finish();
+  await expect(page.getByRole('slider', { name: /Volume for/ })).toHaveCount(0);
+}
+
+test('isolated native channel switches with live audio', async ({ page }) => {
+  test.skip(process.env.CLARITY_TEST_SWITCH_ONLY !== '1', 'Requires the isolated --switch-only lab');
+  test.setTimeout(100_000);
+  const { group, invitation } = await enterSwitchLab(page);
+  const native = startVoicePeer('', false);
+  try {
+    native.peer.stdin.write(invitation + '\n');
+    await native.wait('Connected');
+    await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    await native.wait('Audio');
+    native.peer.stdin.write('speak\n');
+    await native.wait('Publishing');
+    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    await switchAndRemove(page, group, native, 'Lounge', 9);
+  } finally {
+    native.close();
+  }
+});
+
+test('native voice peer and browser exchange audio, recover muted and enforce removal', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_VOICE_NATIVE !== '1', 'Requires the synthetic GStreamer voice peer');
+  test.setTimeout(170_000);
+  const { group, invitation, name } = await enterSwitchLab(page);
   await group.getByRole('button', { name: 'Open general' }).click();
   const chat = group.getByRole('region', { name: 'Messages in general' });
   await chat.getByRole('textbox').fill('Browser ready');
   await chat.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(chat.getByText('Browser ready')).toBeVisible();
   const tag = process.env.CLARITY_TEST_PICKER === '1' ? randomUUID().replaceAll('-', '').slice(0, 16) : '';
-  const { peer, read, wait, finish, close } = startVoicePeer(tag, true);
+  const native = startVoicePeer(tag, true);
+  const { peer, read, wait, close } = native;
   const { tone, expectMic, expectIsolated, measure } = await observeSinks(page);
   const nativeScreen = async (command: 'share' | 'motion' | 'sound' | 'picker') => {
     const withAudio = command === 'sound' || command === 'picker';
@@ -2163,38 +2227,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
       await wait('SubscriberRelay', secondLoss);
     }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(beforeRestart + 0.0001);
-    // Exercise overlapping teardown and rejoin with live audio in both
-    // directions. Each switch must retire the old seat and microphone.
-    const switches = process.env.CLARITY_VOICE_SWITCH_STRESS === '1' ? 9 : 3;
-    for (let index = 0; index < switches; index++) {
-      const destination = index % 2 === 0 ? 'Lounge' : 'Study';
-      await test.step('Live switch ' + (index + 1) + ' to ' + destination, async () => {
-        const moving = read().length;
-        peer.stdin.write(destination + '\n');
-        await wait('Switching', moving);
-        await wait('Connected', moving);
-        await expect(remoteVolume).toHaveCount(0);
-        await group.getByRole('button', { name: new RegExp('Switch voice.*' + destination) }).click();
-        await expect(remoteVolume).toHaveCount(1, { timeout: 12_000 });
-        await page.waitForTimeout(900);
-        expect(read().slice(moving)).not.toContain('Publishing');
-        expect(await receivedEnergy(page)).toBe(0);
-        const fresh = read().length;
-        peer.stdin.write('speak\n');
-        await wait('Publishing', fresh);
-        await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
-        const listening = read().length;
-        await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
-        await wait('Audio', listening);
-      });
-    }
-    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-    page.once('dialog', dialog => dialog.accept());
-    await group.getByRole('button', { name: 'Ban', exact: true }).click();
-    await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
-    await wait('Ended');
-    await finish();
-    await expect(page.getByRole('slider', { name: /Volume for/ })).toHaveCount(0);
+    await switchAndRemove(page, group, native, 'Study', process.env.CLARITY_VOICE_SWITCH_STRESS === '1' ? 9 : 3);
   } finally {
     close();
   }

@@ -184,6 +184,7 @@ fn owner(pad: &gst::Pad) -> String {
 }
 
 pub struct VoiceReceiver {
+    subscription: Option<tokio::sync::OwnedMutexGuard<()>>,
     force_relay: bool,
     echo: Option<Echo>,
     pipeline: gst::Pipeline,
@@ -207,6 +208,26 @@ impl VoiceReceiver {
         ice: &IceConfiguration,
         output: VoiceOutput,
         force_relay: bool,
+    ) -> Result<(Self, UnboundedReceiver<VoiceRxEvent>), String> {
+        Self::build(ice, output, force_relay, None)
+    }
+
+    /// Keep the call's subscriber lease until background teardown completes.
+    /// Independent calls can still receive concurrently.
+    pub fn with_subscription(
+        ice: &IceConfiguration,
+        output: VoiceOutput,
+        force_relay: bool,
+        lease: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(Self, UnboundedReceiver<VoiceRxEvent>), String> {
+        Self::build(ice, output, force_relay, Some(lease))
+    }
+
+    fn build(
+        ice: &IceConfiguration,
+        output: VoiceOutput,
+        force_relay: bool,
+        subscription: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(Self, UnboundedReceiver<VoiceRxEvent>), String> {
         ensure_gstreamer().map_err(|_| "Voice media is unavailable")?;
         let echo = output.echo().then(Echo::new);
@@ -249,6 +270,7 @@ impl VoiceReceiver {
             screens.clone(),
         );
         let receiver = Self {
+            subscription,
             force_relay,
             echo,
             pipeline,
@@ -461,6 +483,7 @@ impl Drop for VoiceReceiver {
         let pipeline = self.pipeline.clone();
         let peer = self.peer.clone();
         let shared = self.echo.as_ref().map(|echo| echo.teardown.clone());
+        let subscription = self.subscription.take();
         spawn_teardown("voice-subscription", move || {
             let deadline = Instant::now() + Duration::from_secs(3);
             while peer.property::<gstreamer_webrtc::WebRTCICEGatheringState>("ice-gathering-state")
@@ -473,6 +496,9 @@ impl Drop for VoiceReceiver {
                 .as_ref()
                 .map(|lock| lock.lock().expect("echo teardown"));
             let _ = pipeline.set_state(gst::State::Null);
+            drop(peer);
+            drop(pipeline);
+            drop(subscription);
         });
     }
 }
@@ -812,6 +838,36 @@ mod tests {
         pipe.set_state(gst::State::Null).unwrap();
         assert!(heard_all, "ten frequencies present in one output frame");
         assert!(pipe.by_name("mix").unwrap().sink_pads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_waits_for_subscriber_teardown_after_the_worker_drops_its_receiver() {
+        if !crate::VoiceProcessing::echo_supported() {
+            return;
+        }
+        let subscription = Arc::new(tokio::sync::Mutex::new(()));
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let (receiver, _) = VoiceReceiver::with_subscription(
+            &ice,
+            VoiceOutput::Test { echo_cancel: true },
+            false,
+            subscription.clone().lock_owned().await,
+        )
+        .unwrap();
+        let pipeline = receiver.pipeline.clone();
+        let teardown = receiver.echo.as_ref().unwrap().teardown.clone();
+        {
+            let _blocked = teardown.lock().unwrap();
+            drop(receiver);
+            assert!(subscription.try_lock().is_err());
+        }
+        let _next = tokio::time::timeout(Duration::from_secs(5), subscription.lock())
+            .await
+            .expect("subscriber lease released");
+        assert_eq!(pipeline.current_state(), gst::State::Null);
     }
 
     #[tokio::test]

@@ -99,6 +99,27 @@ jobs:
           $cert = Get-FileHash "target/windows-package/ClarityShare-$version-x64-development.cer" -Algorithm SHA256
           "version=$version" >> $env:GITHUB_OUTPUT
           "certificate=$($cert.Hash)" >> $env:GITHUB_OUTPUT
+      - name: Nightly release peer channel switching with Chromium
+        if: github.event_name == 'schedule'
+        timeout-minutes: 12
+        env:
+          CLARITY_VOICE_NATIVE: '1'
+          CLARITY_VOICE_RELEASE: '1'
+          CLARITY_TEST_SERVER_BINARY: 'target\debug\clarity-server.exe'
+        run: |
+          $lab = New-Item -Force -ItemType Directory -Path target/voice-lab
+          $archive = Join-Path $lab.FullName 'server.zip'
+          Invoke-WebRequest 'https://github.com/livekit/livekit/releases/download/v1.14.1/livekit_1.14.1_windows_amd64.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne 'e97e314cde8907ed0a99aebca43f569f9e1ddb0a04e995c37bd04c4acf202734') {
+            throw 'LiveKit checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $lab.FullName -Force
+          cargo build --locked --release -p clarity-client --example voice_peer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location web
+          pnpm exec playwright install chromium
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/test-voice.mjs --switch-only
       - uses: actions/upload-artifact@v4
         with:
           name: clarity-windows-x64-test

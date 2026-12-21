@@ -784,7 +784,12 @@ There is no automatic redial. The next user action can open a new socket.
   Vacant. Each new gated publisher replaces the Bound weak reference.
   Drop or switch enters terminal Retired and permanently closes the
   current publisher's gain. Late setup cannot bind. Switching waits for
-  worker shutdown before fresh authentication. An initial switch request
+  worker shutdown before fresh authentication. Switches and reconnects
+  share a subscriber lease for that call. The new worker can authenticate
+  while the previous pipeline shuts down, but waits up to 15 seconds for
+  the subscriber to reach Null before creating another WebRTC receiver.
+  Cancelling an intermediate switch does not release an earlier worker's
+  lease. Independent calls do not wait for one another. An initial switch request
   can retry a conflicting seat once after 500 ms inside the original
   admission deadline. Denial never restores the previous call.
 - [Native recovery](../crates/clarity-client/src/voice/recovery.rs)

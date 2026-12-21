@@ -378,6 +378,7 @@ impl Admission {
 }
 
 struct Events<F> {
+    subscriber: Arc<tokio::sync::Mutex<()>>,
     admission: Admission,
     input: VoiceInput,
     recovery: Mutex<Recovery>,
@@ -399,6 +400,7 @@ impl<F: Fn()> Events<F> {
 
 /// One handle per call. Its private event stream cannot feed a later call.
 pub struct VoiceCall {
+    subscriber: Arc<tokio::sync::Mutex<()>>,
     gate: MicGate,
     playback: Arc<Mutex<Playback>>,
     commands: Option<mpsc::Sender<VoiceCommand>>,
@@ -463,7 +465,14 @@ impl VoiceCall {
             hearing,
             ..Default::default()
         }));
+        // Carry the same lease through rapid switches, including an aborted
+        // intermediate worker that never managed to create its own receiver.
+        let subscriber = previous
+            .as_ref()
+            .map(|old| old.subscriber.clone())
+            .unwrap_or_default();
         let events = Events {
+            subscriber: subscriber.clone(),
             admission,
             input,
             tx,
@@ -503,6 +512,7 @@ impl VoiceCall {
             });
         });
         Self {
+            subscriber,
             gate,
             commands: None,
             events: rx,
@@ -1037,8 +1047,14 @@ async fn drive(
     groups: &GroupSession,
     force_relay: bool,
 ) -> Result<()> {
+    // Signaling can overlap cleanup. Negotiating a new SCTP association
+    // while the previous subscriber is shutting down can crash gstsctp.
+    let lease = timeout(WAIT, events.subscriber.clone().lock_owned())
+        .await
+        .map_err(|_| LOST)?;
     let (receiver, mut incoming) =
-        VoiceReceiver::with_relay_policy(&ice, output, force_relay).map_err(|_| Failure::Audio)?;
+        VoiceReceiver::with_subscription(&ice, output, force_relay, lease)
+            .map_err(|_| Failure::Audio)?;
     // Do not play a single frame before restored preferences are installed.
     receiver.set_deafened(true);
     roster.routes(&receiver);
@@ -1523,6 +1539,7 @@ mod tests {
         let (tx, events) = mpsc::unbounded_channel();
         let (redial, result) = oneshot::channel();
         let mut call = VoiceCall {
+            subscriber: Default::default(),
             gate: MicGate::default(),
             playback: Default::default(),
             commands: None,
