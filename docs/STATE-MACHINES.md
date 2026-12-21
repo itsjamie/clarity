@@ -868,9 +868,11 @@ There is no automatic redial. The next user action can open a new socket.
   cannot change the controls of a replacement stream.
 - [Screen quality](../web/src/features/voice/share-quality-machine.ts)
   starts automatic for each subscription. Five percent packet loss in a
-  video interval limits that screen. The same loss on any active microphone
-  limits all automatic screens. Three consecutive video samples with at
-  most one percent loss lift the cap. A sample needs at least ten packets.
+  video interval limits that screen. The same loss on any audible microphone
+  limits all automatic screens. The browser checks playback before and after
+  reading stats. A skipped microphone needs a fresh baseline when heard again.
+  Three consecutive video samples with at most one percent loss lift the
+  cap. A sample needs at least ten packets.
   Manual saving keeps the low layer until Auto. Removing the subscription
   discards the monitor and its counters, even if another screen stays
   open. Samples compare the same track object across reads. Reusing a

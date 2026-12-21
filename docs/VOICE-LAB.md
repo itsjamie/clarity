@@ -387,6 +387,20 @@ microphone had 8.9% concealed samples in that interval. The runs varied
 in packet loss, so the shorter freeze cannot be attributed to the
 subscription change.
 
+With microphone loss restricted to audible playback, a Windows loopback
+run kept all nine microphones active and recovered full playback in
+10.12 seconds. During the cap, Motion recorded 5.08 seconds of freezes.
+Only one two-second interval met both the 540p Motion target of at least
+10 fps and the requirement for an advancing Text frame. Two are required.
+
+An experiment polling every second on Auto kept the two-second recovery
+windows. One run passed and one missed the same capped playback target.
+Motion freezes totaled 3.82 and 4.21 seconds respectively. Full playback
+returned in 10.12 and 12.14 seconds. Both runs had intervals without a
+new Text frame. All nine microphones advanced, with up to 4.9% concealed
+samples in one interval. Loss varied across runs. The browser retains
+two-second polling because the faster checks showed no consistent benefit.
+
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example
 `127.0.0.1:17880`), `VOICE_API_KEY` to the issuer and

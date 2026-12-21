@@ -30,6 +30,23 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('voice playback', () => {
+  it('prioritizes only microphones playing through the local mix', () => {
+    playback.attach(mic, 'alice');
+    expect(playback.audible(mic)).toBe(true);
+    playback.update('alice', { locallyMuted: true }, false);
+    expect(playback.audible(mic)).toBe(false);
+    playback.update('alice', { locallyMuted: false, volume: 0 }, false);
+    expect(playback.audible(mic)).toBe(false);
+    playback.update('alice', { volume: 100 }, true);
+    expect(playback.audible(mic)).toBe(false);
+    playback.sync(false);
+    expect(playback.audible(mic)).toBe(true);
+    Sink.instances[0]!.paused = true;
+    expect(playback.audible(mic)).toBe(false);
+    playback.detach(mic);
+    expect(playback.audible(mic)).toBe(false);
+  });
+
   it('holds new tracks and discards late routes during speaker loss, preserving local mute', async () => {
     let finish!: () => void;
     Sink.route.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));

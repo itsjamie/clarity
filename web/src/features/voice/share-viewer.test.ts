@@ -27,7 +27,7 @@ function watchingBoth() {
   const viewer = new ShareViewer(room, vi.fn());
   viewer.watch('a', true);
   viewer.watch('b', true);
-  viewer.sampler()!(report(1, [0, 0, 0]));
+  viewer.sampler(() => true)!(report(1, [0, 0, 0]));
   return { viewer, a, b, mic };
 }
 
@@ -35,38 +35,38 @@ it('starts a fresh loss interval when rewatching one of two screens', () => {
   const { viewer, a, b } = watchingBoth();
   viewer.watch('b', false);
   viewer.watch('b', true);
-  viewer.sampler()!(report(2, [10, 10, 0]));
+  viewer.sampler(() => true)!(report(2, [10, 10, 0]));
   expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
-  viewer.sampler()!(report(3, [10, 20, 0]));
+  viewer.sampler(() => true)!(report(3, [10, 20, 0]));
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
 });
 
 it('ignores counters from replaced tracks even when the browser reuses IDs and SSRCs', () => {
   const { viewer, a, b, mic } = watchingBoth();
-  const late = viewer.sampler()!;
+  const late = viewer.sampler(() => true)!;
   b.track = screen('b').track;
   mic.track = screen('mic').track;
   late(report(2, [0, 10, 10]));
   expect(viewer.snapshot.find(s => s.id === 'b')?.stats).toBeUndefined();
   expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
-  viewer.sampler()!(report(3, [0, 20, 20]));
+  viewer.sampler(() => true)!(report(3, [0, 20, 20]));
   expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
 });
 
 it('caps just the affected publication for video loss and both for microphone loss', () => {
   const { viewer, a, b } = watchingBoth();
-  viewer.sampler()!(report(2, [10, 0, 0]));
+  viewer.sampler(() => true)!(report(2, [10, 0, 0]));
   expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
-  viewer.sampler()!(report(3, [10, 0, 10]));
+  viewer.sampler(() => true)!(report(3, [10, 0, 10]));
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
-  for (const step of [4,5,6]) viewer.sampler()!(report(step, [10, 0, 10]));
+  for (const step of [4,5,6]) viewer.sampler(() => true)!(report(step, [10, 0, 10]));
   expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
-  const late = viewer.sampler()!;
+  const late = viewer.sampler(() => true)!;
   viewer.watch('b', false);
   viewer.watch('b', true);
   late(report(7, [10, 50, 10]));
@@ -74,5 +74,17 @@ it('caps just the affected publication for video loss and both for microphone lo
   viewer.quality('b', 'saving');
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
   viewer.dispose();
-  expect(viewer.sampler()).toBeUndefined();
+  expect(viewer.sampler(() => true)).toBeUndefined();
+});
+
+it.each([true, false])('ignores speech loss across a playback change (initially audible %s)', initial => {
+  const { viewer, a, b } = watchingBoth();
+  let audible = initial;
+  const late = viewer.sampler(() => audible)!;
+  audible = !initial;
+  late(report(2, [0, 0, 10]));
+  viewer.sampler(() => true)!(report(3, [0, 0, 20]));
+  for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  viewer.sampler(() => true)!(report(4, [0, 0, 30]));
+  for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
 });

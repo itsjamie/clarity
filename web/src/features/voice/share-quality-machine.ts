@@ -1,4 +1,4 @@
-/** One selected publication starts in auto. Incoming microphone loss
+/** One selected publication starts in auto. Audible microphone loss
  * limits all automatic views, video loss limits only its own view.
  * Three healthy windows release the cap. A manual low selection persists
  * until Auto is chosen. Removing the subscription discards this machine. */

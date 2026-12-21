@@ -193,7 +193,7 @@ export class VoiceEngine {
   async #measurePath(session: Session) {
     const manager = session.room.engine.pcManager;
     if (!manager) return;
-    const sample = session.viewer.sampler();
+    const sample = session.viewer.sampler(track => this.#playback.audible(track));
     let reports: RTCStatsReport[] = [];
     try {
       const results = await Promise.all([manager.publisher.getStats(), manager.subscriber?.getStats()]);

@@ -1,4 +1,4 @@
-import { Track, VideoQuality, type Room, type RemoteTrackPublication } from 'livekit-client';
+import { Track, VideoQuality, type Room, type RemoteTrack, type RemoteTrackPublication } from 'livekit-client';
 import { adapt, interval, type Counters, type ShareQuality } from './share-quality-machine';
 import { viewing, type Viewing } from './share-view-machine';
 import { VoicePlayback } from './voice-playback';
@@ -61,11 +61,13 @@ export class ShareViewer {
   }
 
   // Snapshot the subscription identities before the asynchronous stats read.
-  sampler() {
+  sampler(audible: (track: RemoteTrack) => boolean) {
     if (!this.#monitors.size) return;
     const microphones = new Set<MediaStreamTrack>();
     this.#room.remoteParticipants.forEach(person => person.trackPublications.forEach(p => {
-      if (p.source === Track.Source.Microphone && p.track && !p.isMuted) microphones.add(p.track.mediaStreamTrack);
+      if (p.source === Track.Source.Microphone && p.track && !p.isMuted && audible(p.track)) {
+        microphones.add(p.track.mediaStreamTrack);
+      }
     }));
     const selected = [...this.#monitors].map(([publication, monitor]) => ({
       publication, monitor, track: publication.track?.mediaStreamTrack,
@@ -83,7 +85,7 @@ export class ShareViewer {
       const next = new Map<MediaStreamTrack, Counters>();
       let speech = false;
       this.#room.remoteParticipants.forEach(person => person.trackPublications.forEach(p => {
-        if (p.source !== Track.Source.Microphone || !p.track || p.isMuted) return;
+        if (p.source !== Track.Source.Microphone || !p.track || p.isMuted || !audible(p.track)) return;
         const track = p.track.mediaStreamTrack;
         if (!microphones.has(track)) return;
         const row = rows.get(track.id);

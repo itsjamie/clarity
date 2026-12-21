@@ -30,6 +30,12 @@ export class VoicePlayback {
     return [...this.#sinks.values()].some((sink) => sink.state.kind === 'blocked');
   }
 
+  audible(track: RemoteTrack) {
+    const sink = this.#sinks.get(track);
+    return !!sink && !sink.audio.muted && !sink.audio.paused &&
+      this.settings(sink.identity).volume > 0;
+  }
+
   update(identity: string, change: Partial<Settings>, deafened: boolean) {
     const next = { ...this.settings(identity), ...change };
     this.#settings.delete(identity);
