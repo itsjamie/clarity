@@ -424,7 +424,9 @@ There is no automatic redial. The next user action can open a new socket.
 
 - [DirectState](../crates/clarity-protocol/src/groups.rs) projects a pending
   request as Outgoing for its sender and Incoming for its recipient. Only
-  the recipient can accept. Either can dismiss the exact request. A new
+  the recipient can accept. Either can dismiss the exact request while
+  it remains visible to the signing device. A cached ID grants no access
+  after a device-specific block or ban. A new
   request has a new ID. A block, loss of source membership, ban on the
   issuing signer, revocation or controller replacement retires a request.
 - [SQLite](../crates/clarity-server/src/groups/store/direct.rs) atomically

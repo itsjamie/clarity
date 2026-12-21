@@ -720,7 +720,7 @@ fn apply(
         AcceptDirect { id } => direct::accept(db, actor, key, &id)?,
         EndDirect { id } => direct::end(db, actor, &code::encode(key), &id, now)?,
         EraseArchive { id } => direct::erase(db, actor, &code::encode(key), &id)?,
-        DismissDirect { id } => direct::dismiss(db, actor, &id)?,
+        DismissDirect { id } => direct::dismiss(db, actor, &code::encode(key), &id)?,
         List => (),
         SetPresence {
             group_id,

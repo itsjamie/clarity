@@ -185,6 +185,37 @@ fn direct_offline_delivery_linked_read_and_blocks_survive_restart() {
 }
 
 #[test]
+fn linked_signer_cannot_dismiss_hidden_incoming_or_outgoing_requests() {
+    for (sender, recipient) in [(1, 2), (2, 1)] {
+        for ban in [false, true] {
+            let mut db = Store::memory();
+            let group = db.create();
+            db.add(2, &group);
+            db.add(3, &group);
+            db.act(2, link(3)).unwrap();
+            db.act(sender, request(&group, recipient)).unwrap();
+            let id = db.groups(2).pop().unwrap().id;
+            let dismiss = DismissDirect { id };
+            let restrict = if ban {
+                Ban {
+                    group_id: group,
+                    code: identity(3),
+                }
+            } else {
+                Block { code: identity(3) }
+            };
+            db.act(1, restrict).unwrap();
+            assert_eq!(
+                db.delegated(3, 2, dismiss.clone()),
+                Err(GroupError::NotFound)
+            );
+            db.act(2, dismiss).unwrap();
+            assert_eq!(db.groups(2).len(), 1);
+        }
+    }
+}
+
+#[test]
 fn revoked_banned_and_blocked_signers_lose_pending_requests() {
     let mut db = Store::memory();
     let g = db.create();

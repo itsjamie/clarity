@@ -68,7 +68,16 @@ pub(super) fn request(
     Ok(())
 }
 
-pub(super) fn dismiss(db: &Connection, actor: &str, id: &str) -> DbResult<()> {
+pub(super) fn dismiss(db: &Connection, actor: &str, signer: &str, id: &str) -> DbResult<()> {
+    // Recheck the signing device's visibility in this write transaction.
+    // A cached ID can predate a block or a ban on just that device.
+    if visible_requests(db, actor, signer, Some(id))?.is_empty() {
+        return Err(GroupError::NotFound.into());
+    }
+    remove_request(db, actor, id)
+}
+
+fn remove_request(db: &Connection, actor: &str, id: &str) -> DbResult<()> {
     require_found(db.execute(
         "DELETE FROM direct_requests WHERE id=?1 AND ?2 IN (sender,recipient)",
         [id, actor],
@@ -108,7 +117,7 @@ pub(super) fn accept(db: &Connection, actor: &str, key: &[u8], id: &str) -> DbRe
             64,
         )?;
     }
-    dismiss(db, actor, id)?;
+    remove_request(db, actor, id)?;
     db.execute(
         "INSERT INTO groups(id,name,owner) VALUES(?1,'Direct messages',?2)",
         [id, actor],
@@ -221,19 +230,20 @@ fn entry(
     }
 }
 
-pub(super) fn append(
+fn visible_requests(
     db: &Connection,
     actor: &str,
     signer: &str,
-    out: &mut Vec<GroupSnapshot>,
-) -> DbResult<()> {
+    id: Option<&str>,
+) -> DbResult<Vec<GroupSnapshot>> {
+    let mut out = Vec::new();
     let mut pending = db.prepare_cached(
         "SELECT id,sender,recipient,signer FROM direct_requests r
-        WHERE (sender=?1 OR recipient=?1)
+        WHERE (sender=?1 OR recipient=?1) AND (?3 IS NULL OR id=?3)
         AND NOT EXISTS(SELECT 1 FROM bans WHERE group_id=r.source AND code IN (?2,r.signer))
         ORDER BY rowid",
     )?;
-    let mut rows = pending.query([actor, signer])?;
+    let mut rows = pending.query(params![actor, signer, id])?;
     while let Some(row) = rows.next()? {
         let sender: String = row.get(1)?;
         let recipient: String = row.get(2)?;
@@ -247,6 +257,16 @@ pub(super) fn append(
             out.push(entry(row.get(0)?, peer, state, vec![]));
         }
     }
+    Ok(out)
+}
+
+pub(super) fn append(
+    db: &Connection,
+    actor: &str,
+    signer: &str,
+    out: &mut Vec<GroupSnapshot>,
+) -> DbResult<()> {
+    out.extend(visible_requests(db, actor, signer, None)?);
     let mut active = db.prepare_cached(
         "SELECT d.id,CASE WHEN first_code=?1 THEN second_code ELSE first_code END,c.id
         FROM direct_pairs d JOIN channels c ON c.group_id=d.id
