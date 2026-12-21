@@ -3,6 +3,8 @@ use super::*;
 mod changes;
 #[path = "direct.rs"]
 mod direct;
+#[path = "mentions.rs"]
+mod mentions;
 #[path = "read_positions.rs"]
 mod read_positions;
 use clarity_protocol::ChannelMessage;

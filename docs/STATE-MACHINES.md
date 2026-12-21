@@ -367,6 +367,20 @@ There is no automatic redial. The next user action can open a new socket.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
 
+## Conversation notification settings
+
+- The selected account's text channel projection includes an acknowledged
+  mode and unread mention count. The browser's GroupsState enters pending
+  and desktop View enters Refreshing when changing a mode. The previous
+  selection stays visible until a matching reply. Neither client retries
+  writes on a disconnect. An older server with no mode hides the controls.
+- [Browser](../web/src/features/groups/notifications.ts) and
+  [desktop](../crates/clarity-desktop/src/channel_notifications.rs) derive
+  the activity summary from the latest snapshot, with one entry per
+  conversation and no event queue. All uses unread posts, Mentions uses
+  unread mentions, and Muted suppresses the entry. The composer inserts
+  plain text. The server alone resolves mention targets and visibility.
+
 ## Direct conversations
 
 - [DirectState](../crates/clarity-protocol/src/groups.rs) projects a pending

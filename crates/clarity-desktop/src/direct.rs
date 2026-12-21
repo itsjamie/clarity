@@ -101,7 +101,7 @@ pub(super) fn show(
                             if ui
                                 .selectable_label(
                                     selected,
-                                    channel_label("messages", channel.unread),
+                                    channel_label("messages", channel.unread, channel.mentions),
                                 )
                                 .clicked()
                             {
@@ -122,14 +122,7 @@ pub(super) fn show(
             if let Some(channel) = active
                 && chat.selected(&channel.id)
             {
-                chat.show(
-                    ui,
-                    store,
-                    runtime,
-                    primary,
-                    actor,
-                    channel.unread.unwrap_or_default() > 0,
-                );
+                chat.show(ui, store, runtime, primary, actor, (group, channel));
             }
         });
     }
@@ -173,6 +166,8 @@ mod tests {
                 name: "messages".into(),
                 kind: ChannelKind::Text,
                 unread: Some(3),
+                mentions: Some(1),
+                notification_mode: Some(clarity_protocol::NotificationMode::All),
             });
         }
         g

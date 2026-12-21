@@ -8,9 +8,10 @@ use clarity_protocol::{
     ApiError, ChannelKind, ChannelMessage, ChatMessage, ClientMessage, CreateRoomRequest,
     CreateRoomResponse, DirectConversation, DirectState, ErrorCode, FriendPresence, GroupChannel,
     GroupCommand, GroupError, GroupInvite, GroupMember, GroupReply, GroupRequest, GroupResponse,
-    GroupResult, GroupRole, GroupSnapshot, HostedRoom, IceConfiguration, IceServer, PeerRole,
-    PeerSnapshot, PresenceClientMessage, PresenceServerMessage, ProtocolInfo, RoomAccessPolicy,
-    RoomLifecycle, RoomSnapshot, ServerMessage, SharingState, ViewerState,
+    GroupResult, GroupRole, GroupSnapshot, HostedRoom, IceConfiguration, IceServer,
+    NotificationMode, PeerRole, PeerSnapshot, PresenceClientMessage, PresenceServerMessage,
+    ProtocolInfo, RoomAccessPolicy, RoomLifecycle, RoomSnapshot, ServerMessage, SharingState,
+    ViewerState,
 };
 use schemars::schema_for;
 use ts_rs::TS;
@@ -62,6 +63,7 @@ fn export_protocol() -> Result<()> {
         PresenceClientMessage::decl(),
         PresenceServerMessage::decl(),
         GroupRole::decl(),
+        NotificationMode::decl(),
         ChannelKind::decl(),
         GroupChannel::decl(),
         GroupMember::decl(),

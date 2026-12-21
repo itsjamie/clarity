@@ -10,6 +10,8 @@ use tokio::sync::oneshot;
 
 #[path = "channel_chat.rs"]
 mod channel_chat;
+#[path = "channel_notifications.rs"]
+mod channel_notifications;
 #[path = "direct.rs"]
 mod direct;
 #[path = "group_voice.rs"]
@@ -36,6 +38,8 @@ type Reply = Result<GroupReply, GroupError>;
 /// Only Roster accepts socket updates, preserving its fallback deadline.
 /// Roster schedules a read after 30 seconds. Refreshing retains the
 /// last snapshot read-only until the matching list settles or fails.
+/// Notification changes also enter Refreshing, preserving the channel
+/// and composer without optimistically changing the selected mode.
 /// Other replies (including secrets) never schedule a refresh.
 /// There is no terminal state. Server or key changes drop the whole view,
 /// including the receiver, so an old response cannot enter the new view.
@@ -74,12 +78,16 @@ impl View {
     }
 
     fn refresh(&mut self, now: Instant, rx: oneshot::Receiver<Reply>) -> bool {
-        let Self::Roster { groups, due } = self else {
-            return false;
-        };
-        if now < *due {
+        if !matches!(self, Self::Roster{due,..} if now >= *due) {
             return false;
         }
+        self.await_snapshot(rx)
+    }
+
+    fn await_snapshot(&mut self, rx: oneshot::Receiver<Reply>) -> bool {
+        let Self::Roster { groups, .. } = self else {
+            return false;
+        };
         *self = Self::Refreshing {
             groups: std::mem::take(groups),
             rx,
@@ -473,6 +481,14 @@ impl Groups {
                 }
             };
             self.chat.reconcile(groups);
+            if let Some(command) = channel_notifications::show(
+                ui,
+                groups,
+                store,
+                matches!(self.view, View::Roster { .. }),
+            ) {
+                action = Some(command);
+            }
             if let Some(command) = direct::show(
                 ui,
                 groups,
@@ -519,12 +535,12 @@ impl Groups {
                     for channel in &group.channels {
                         if channel.kind == ChannelKind::Text {
                             ui.push_id(&channel.id, |ui| {
-                                if ui.selectable_label(self.chat.selected(&channel.id), channel_chat::channel_label(&channel.name, channel.unread)).clicked() {
+                                if ui.selectable_label(self.chat.selected(&channel.id), channel_chat::channel_label(&channel.name, channel.unread,channel.mentions)).clicked() {
                                     self.chat.toggle(&group.id, &channel.id);
                                     ui.ctx().request_repaint();
                                 }
                                 if self.chat.selected(&channel.id) {
-                                    self.chat.show(ui, store, runtime, self.primary, &code, channel.unread.unwrap_or_default() > 0);
+                                    self.chat.show(ui, store, runtime, self.primary, &code, (group,channel));
                                 }
                             });
                             continue;
@@ -588,6 +604,12 @@ impl Groups {
         }
         let (tx, rx) = oneshot::channel();
         let command = match action {
+            Some(command @ GroupCommand::SetNotifications { .. }) => {
+                if !self.view.await_snapshot(rx) {
+                    return;
+                }
+                command
+            }
             Some(command) => {
                 if !self.view.start(rx) {
                     return;

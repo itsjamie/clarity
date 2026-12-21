@@ -37,6 +37,12 @@
         "id": {
           "type": "string"
         },
+        "mentioned": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "revision": {
           "type": [
             "integer",
@@ -96,8 +102,26 @@
         "kind": {
           "$ref": "#/$defs/ChannelKind"
         },
+        "mentions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "name": {
           "type": "string"
+        },
+        "notificationMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotificationMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "unread": {
           "type": [
@@ -546,6 +570,14 @@
       },
       "required": [
         "urls"
+      ]
+    },
+    "NotificationMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "mentions",
+        "muted"
       ]
     }
   }

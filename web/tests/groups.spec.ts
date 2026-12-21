@@ -307,7 +307,7 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
       expect(await liveMics(user)).toBe(0);
     }
     // The friend opted out of group-wide listing but is visible to callers.
-    const mutedRows = group.getByText('Muted', { exact: true });
+    const mutedRows = group.locator('span').filter({ hasText: /^Muted$/u });
     await expect(mutedRows).toHaveCount(2);
     await friend.getByText('Audio devices', { exact: true }).click();
     await friend.getByRole('button', { name: 'Test microphone' }).click();
@@ -612,10 +612,12 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await inbox.getByRole('button', { name: 'Accept DM' }).click();
     await inbox.getByRole('button', { name: 'Open DM' }).click();
     await inbox.getByRole('textbox').fill('Private browser note');
+    await inbox.getByRole('combobox', { name: 'Mention', exact: true }).selectOption({ index: 1 });
     await inbox.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(inbox.getByText('Private browser note')).toBeVisible();
     peer.stdin.write('direct\n');
     await expect(inbox.getByText('Private native reply')).toBeVisible({ timeout: 12_000 });
+    await expect(inbox.getByText('Mentioned you')).toBeVisible();
     await inbox.getByRole('button', { name: 'Close chat' }).click();
     // Exceed both the first signaling heartbeat deadline and the lab's
     // initial TURN lifetime before starting native capture.
@@ -655,7 +657,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
       await wait('SubscriberRelay');
     }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
-    const remoteMuted = group.getByText('Muted', { exact: true });
+    const remoteMuted = group.locator('span').filter({ hasText: /^Muted$/u });
     await expect(remoteMuted).toHaveCount(0);
     peer.stdin.write('release\n');
     await expect(remoteMuted).toHaveCount(1);
@@ -802,16 +804,31 @@ test('direct chat needs consent, survives offline delivery and closes on either 
     await group.getByRole('button', { name: 'Request DM' }).click();
     await recipient.getByRole('button', { name: 'Accept DM' }).click();
     await expect(recipient.getByRole('button', { name: 'Open DM' })).toBeVisible();
+    const preference = recipient.getByRole('combobox', { name: 'Notifications' });
+    await preference.selectOption('mentions');
+    await expect(preference).toHaveValue('mentions');
     await friend.goto('about:blank');
     await sender.getByRole('button', { name: 'Open DM' }).click();
-    const body = 'Just us ' + randomUUID();
-    await sender.getByRole('textbox').fill(body);
+    const draft = sender.getByRole('textbox');
+    await draft.fill('Just us ' + randomUUID());
+    await sender.getByRole('combobox', { name: 'Mention', exact: true }).selectOption({ index: 1 });
+    await expect(draft).toHaveValue(/@clr-/u);
+    const body = (await draft.inputValue()).trim();
     await sender.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(sender.getByText(body)).toBeVisible();
     await friend.goto('/groups');
     await expect(recipient.getByText('1 unread')).toBeVisible();
+    await expect(preference).toHaveValue('mentions');
+    await expect(recipient.getByText('1 mention', { exact: true })).toBeVisible();
+    const notices = friend.getByRole('navigation', { name: 'Conversation notifications' });
+    await expect(notices.getByRole('link')).toHaveCount(1);
+    await expect(notices).not.toContainText(body);
+    await preference.selectOption('muted');
+    await expect(notices.getByRole('link')).toHaveCount(0);
+    await expect(recipient.getByText('1 unread')).toBeVisible();
     await recipient.getByRole('button', { name: 'Open DM' }).click();
     await expect(recipient.getByText(body)).toBeVisible();
+    await expect(recipient.getByText('Mentioned you')).toBeVisible();
     friend.once('dialog', dialog => dialog.accept());
     await recipient.getByRole('button', { name: 'Block', exact: true }).click();
     await expect(recipient.getByText(body)).toHaveCount(0);

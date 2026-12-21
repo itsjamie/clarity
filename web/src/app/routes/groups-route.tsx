@@ -8,6 +8,7 @@ import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { GroupsClient } from '@/features/groups/groups-client';
 import { hasMembership } from '@/features/groups/groups-machine';
+import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
@@ -106,6 +107,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const directs = snapshots.filter(group => group.direct);
   const peers = new Set(directs.flatMap(group => group.direct ? [group.direct.peer] : []));
   const member = hasMembership(snapshots);
+  const notifications = attention(snapshots);
   const accountCode = account.kind === 'local' ? code : account.resolved;
   const chat = useSyncExternalStore(listener => client.subscribe(listener), () => client.chat);
   const recovery = useSyncExternalStore(listener => client.subscribe(listener), () => client.recovery);
@@ -156,6 +158,14 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
       ) : state.kind === 'ready' || state.kind === 'pending' ? (
         <>
         <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />
+        {notifications.length > 0 && (
+          <nav className="shell-panel groups-attention" aria-label="Conversation notifications">
+            <strong>New activity</strong>
+            {notifications.map(item => (
+              <a key={item.anchor} href={'#' + item.anchor}>{item.label} · {item.badge}</a>
+            ))}
+          </nav>
+        )}
         <fieldset
           disabled={state.kind === 'pending' && !['list', 'history', 'markRead'].includes(state.command.type)}
           aria-busy={state.kind === 'pending'}
@@ -286,7 +296,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             <h2>Direct messages</h2>
             {directs.length === 0 && <p>Choose Request DM next to someone in a shared group. They must accept before you can chat.</p>}
             {directs.map(group => (
-              <Direct key={group.id} group={group} chat={chat} closeChat={client.closeChat}
+              <Direct key={group.id} index={snapshots.indexOf(group)} group={group} chat={chat} closeChat={client.closeChat}
                 busy={state.kind === 'pending'} code={accountCode} send={client.send} />
             ))}
           </section>
@@ -301,7 +311,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </div>
           )}
           {groups.map(group => (
-            <Group key={group.id} peers={peers} media={media} group={group} voice={voice} chat={chat} closeChat={client.closeChat}
+            <Group key={group.id} index={snapshots.indexOf(group)} peers={peers} media={media} group={group} voice={voice} chat={chat} closeChat={client.closeChat}
               busy={state.kind === 'pending'} code={accountCode} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
@@ -377,9 +387,12 @@ function JoinedRoster({ media }: { media: GroupMedia }) {
   });
 }
 
-function Composer({ groupId, channelId, send, busy, direct }: {
+function Composer({ groupId, channelId, send, busy, direct, choices }: {
+  choices: string[];
   groupId: string; channelId: string; send: Send; busy: boolean; direct: boolean;
 }) {
+  const { contacts } = useSessionState(contactsStore);
+  const input = useRef<HTMLTextAreaElement>(null);
   const [body, setBody] = useState('');
   const valid = validMessage(body);
   return (
@@ -388,9 +401,34 @@ function Composer({ groupId, channelId, send, busy, direct }: {
       if (valid && !busy) send({ type: 'postMessage', groupId, channelId, body, nonce: crypto.randomUUID() });
     }}>
       <label className="shell-field">Message
-        <textarea rows={3} maxLength={1500} value={body} onChange={event => setBody(event.target.value)} />
+        <textarea ref={input} rows={3} maxLength={1500} value={body} onChange={event => setBody(event.target.value)} />
       </label>
       <div className="groups-row">
+        {choices.length > 0 && (
+          <label className="shell-field">Mention
+            <select value="" aria-label="Mention" onChange={event => {
+              const code = event.target.value;
+              const field = input.current;
+              if (!field || !choices.includes(code)) return;
+              const { selectionStart, selectionEnd } = field;
+              const token = mentionToken(body, selectionStart, selectionEnd, code);
+              if (body.length - (selectionEnd - selectionStart) + token.length > field.maxLength) {
+                field.focus();
+                window.alert('Shorten your message to add this mention.');
+                return;
+              }
+              field.setRangeText(token, selectionStart, selectionEnd, 'end');
+              setBody(field.value);
+              field.focus();
+            }}>
+              <option value="">Choose a person</option>
+              {choices.map(code => {
+                const name = contacts.find(contact => contact.code === code)?.name;
+                return <option key={code} value={code}>{name ? name + ' · ' : ''}{code}</option>;
+              })}
+            </select>
+          </label>
+        )}
         <span>{new TextEncoder().encode(body).length} / 1,500 bytes</span>
         <button type="submit" className={accent} disabled={busy || !valid}>Send</button>
       </div>
@@ -473,13 +511,37 @@ function OwnMessage({ groupId, channelId, messageId, revision, body, send, busy 
   );
 }
 
-function TextChannel({ groupId, channel, code, chat, send, closeChat, busy, peer }: {
-  peer?: string;
+function NotificationControls({ groupId, channel, send, busy }: {
+  groupId: string; channel: GroupSnapshot['channels'][number]; send: Send; busy: boolean;
+}) {
+  return <>
+    {!!channel.unread && <span className="groups-unread">{countLabel(channel.unread, 'unread')}</span>}
+    {!!channel.mentions && <span className="groups-unread">{countLabel(channel.mentions, 'mention')}</span>}
+    {channel.notificationMode && (
+      <label className="shell-field">Notifications
+        <select aria-label="Notifications" disabled={busy} value={channel.notificationMode} onChange={event => {
+          const mode = event.target.value;
+          if (mode === 'all' || mode === 'mentions' || mode === 'muted') {
+            send({ type: 'setNotifications', groupId, channelId: channel.id, mode });
+          }
+        }}>
+          <option value="all">All messages</option>
+          <option value="mentions">Mentions only</option>
+          <option value="muted">Muted</option>
+        </select>
+      </label>
+    )}
+  </>;
+}
+
+function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
   busy: boolean;
-  groupId: string; channel: GroupSnapshot['channels'][number]; code: string;
+  group: GroupSnapshot; channel: GroupSnapshot['channels'][number]; code: string;
   chat: ChannelState; send: Send; closeChat: () => void;
 }) {
   const { contacts } = useSessionState(contactsStore);
+  const groupId = group.id;
+  const peer = group.direct?.peer;
   const channelId = channel.id;
   const latest = () => send({ type: 'history', groupId, channelId });
   const active = chat.kind === 'page' ? chat.query : chat.kind === 'retry' ? chat.post : null;
@@ -517,11 +579,12 @@ function TextChannel({ groupId, channel, code, chat, send, closeChat, busy, peer
         {chat.page.messages.length === 0 && <p>No messages on this page.</p>}
         <ol ref={position} key={'history-' + (lastSent ?? 'initial')} aria-label="Channel history">
           {chat.page.messages.map((message, index) => (
-            <li key={message.id}>
+            <li key={message.id} className={message.mentioned ? 'groups-mentioned' : undefined}>
               {index === firstUnread && <div className="groups-divider" role="separator" aria-label="New messages">New messages</div>}
               <strong>{message.author === code ? 'You' : contacts.find(person => person.code === message.author)?.name ?? message.author}</strong>
               {' '}<time>{new Date(message.sentAt * 1000).toLocaleString()}</time>
               {!!message.revision && <small> Edited</small>}
+              {message.mentioned && <small className="groups-mention-label">Mentioned you</small>}
               {message.author === code && message.revision !== undefined
                 ? <OwnMessage key={message.revision} groupId={groupId} channelId={channelId} messageId={message.id}
                     revision={message.revision} body={message.body} send={send} busy={busy} />
@@ -531,13 +594,15 @@ function TextChannel({ groupId, channel, code, chat, send, closeChat, busy, peer
             </li>
           ))}
         </ol>
-        <Composer direct={!!peer} busy={busy} key={'composer-' + (lastSent ?? 'initial')} groupId={groupId} channelId={channelId} send={send} />
+        <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
+          key={'composer-' + (lastSent ?? 'initial')} groupId={groupId} channelId={channelId} send={send} />
       </>}
     </section>
   );
 }
 
-function Direct({ group, send, code, busy, chat, closeChat }: {
+function Direct({ group, send, code, busy, chat, closeChat, index }: {
+  index: number;
   group: GroupSnapshot; send: Send; code: string; busy: boolean; chat: ChannelState; closeChat: () => void;
 }) {
   const { contacts } = useSessionState(contactsStore);
@@ -546,16 +611,16 @@ function Direct({ group, send, code, busy, chat, closeChat }: {
   const channel = group.channels.find(item => item.kind === 'text');
   const name = contacts.find(contact => contact.code === peer)?.name;
   return (
-    <section aria-label={'DM with ' + peer} className="groups-row">
+    <section aria-label={'DM with ' + peer} className="groups-row" id={channel && anchor(index, group.channels.indexOf(channel))}>
       <strong>{name} {peer}</strong>
       {state === 'active' ? <>
-        {!!channel?.unread && <span className="groups-unread">{channel.unread >= 100 ? '99+' : channel.unread} unread</span>}
+        {channel && <NotificationControls groupId={group.id} channel={channel} send={send} busy={busy} />}
         <button className={danger} disabled={busy} onClick={() => {
           if (window.confirm('Block ' + peer + '? This hides the conversation for both people and disconnects shared voice.')) {
             send({ type: 'block', code: peer });
           }
         }}>Block</button>
-        {channel && <TextChannel groupId={group.id} channel={channel} peer={peer} code={code} chat={chat}
+        {channel && <TextChannel group={group} channel={channel} code={code} chat={chat}
           busy={busy} send={send} closeChat={closeChat} />}
       </> : <>
         {state === 'incoming'
@@ -569,7 +634,8 @@ function Direct({ group, send, code, busy, chat, closeChat }: {
   );
 }
 
-function Group({ group, send, code, busy, children, voice, media, chat, closeChat, peers }: {
+function Group({ group, send, code, busy, children, voice, media, chat, closeChat, peers, index }: {
+  index: number;
   peers: ReadonlySet<string>;
   chat: ChannelState; closeChat: () => void;
   media: GroupMedia;
@@ -630,12 +696,11 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
         : <p className="shell-panel__note">Voice calling is disabled on this server.</p>
       )}
       {group.channels.length === 0 && <p>No channels yet.</p>}
-      {group.channels.map(channel => (
-        <div key={channel.id} className="groups-row">
+      {group.channels.map((channel, offset) => (
+        <div key={channel.id} className="groups-row" id={anchor(index, offset)}>
           <strong>{channel.name}</strong> {channel.kind}
-          {channel.kind === 'text' && !!channel.unread &&
-            <span className="groups-unread">{channel.unread >= 100 ? '99+' : channel.unread} unread</span>}
-          {channel.kind === 'text' && <TextChannel busy={busy} groupId={groupId} channel={channel} code={code}
+          {channel.kind === 'text' && <NotificationControls groupId={groupId} channel={channel} send={send} busy={busy} />}
+          {channel.kind === 'text' && <TextChannel busy={busy} group={group} channel={channel} code={code}
             chat={chat} send={send} closeChat={closeChat} />}
           {group.voiceEnabled && channel.kind === 'voice' && (
             'channelId' in voice && voice.channelId === channel.id && voice.groupId === groupId

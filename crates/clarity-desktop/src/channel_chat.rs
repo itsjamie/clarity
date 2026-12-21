@@ -57,11 +57,17 @@ impl Page {
     }
 }
 
-pub(super) fn channel_label(name: &str, unread: Option<u32>) -> String {
-    match unread {
+pub(super) fn channel_label(name: &str, unread: Option<u32>, mentions: Option<u32>) -> String {
+    let label = match unread {
         None | Some(0) => format!("# {name}"),
         Some(100..) => format!("# {name}  ·  99+ unread"),
         Some(count) => format!("# {name}  ·  {count} unread"),
+    };
+    match mentions {
+        None | Some(0) => label,
+        Some(1) => format!("{label}  ·  1 mention"),
+        Some(100..) => format!("{label}  ·  99+ mentions"),
+        Some(count) => format!("{label}  ·  {count} mentions"),
     }
 }
 
@@ -155,7 +161,7 @@ impl Chat {
         runtime: Option<&tokio::runtime::Handle>,
         primary: Option<[u8; 32]>,
         code: &str,
-        has_unread: bool,
+        source: (&GroupSnapshot, &clarity_protocol::GroupChannel),
     ) {
         let Self::Open(chat) = self else { return };
         let now = Instant::now();
@@ -173,9 +179,7 @@ impl Chat {
             chat.lost(now);
         }
         let action = ui
-            .push_id(chat.editor, |ui| {
-                chat.panel(ui, store, code, now, has_unread)
-            })
+            .push_id(chat.editor, |ui| chat.panel(ui, store, code, now, source))
             .inner;
         if let Some(request) = action {
             let (tx, rx) = oneshot::channel();
@@ -351,7 +355,7 @@ impl Conversation {
         store: &Store,
         code: &str,
         now: Instant,
-        has_unread: bool,
+        (group, channel): (&GroupSnapshot, &clarity_protocol::GroupChannel),
     ) -> Option<Request> {
         let (page, idle) = match &self.state {
             State::Initial => return Some(Request::Read(None)),
@@ -402,7 +406,7 @@ impl Conversation {
             {
                 action = Some(Request::Read(None));
             }
-            if let Some(mark) = page.mark(has_unread)
+            if let Some(mark) = page.mark(channel.unread.unwrap_or_default() > 0)
                 && ui
                     .add_enabled(navigate, egui::Button::new("Mark read"))
                     .clicked()
@@ -436,6 +440,9 @@ impl Conversation {
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(author);
+                        if message.mentioned == Some(true) {
+                            ui.strong("Mentioned you");
+                        }
                         if message.revision.is_some_and(|revision| revision > 0) {
                             ui.small("edited");
                         }
@@ -473,7 +480,7 @@ impl Conversation {
                 ..
             }
         );
-        ui.add_enabled(
+        let composer = ui.add_enabled(
             can_type,
             egui::TextEdit::multiline(&mut self.draft)
                 .id_salt("channel-composer")
@@ -482,7 +489,17 @@ impl Conversation {
                 .desired_width(f32::INFINITY)
                 .desired_rows(2),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if can_type && channel.notification_mode.is_some() {
+                super::channel_notifications::picker(
+                    ui,
+                    group,
+                    code,
+                    store,
+                    &mut self.draft,
+                    &composer,
+                );
+            }
             if ui
                 .add_enabled(
                     idle && self.change.idle() && valid(&self.draft),
@@ -534,6 +551,7 @@ mod tests {
                 sent_at: 42,
                 unread: Some(false),
                 revision: Some(0),
+                mentioned: Some(false),
             }],
             ack: ack.map(str::to_owned),
             has_older: true,
@@ -553,6 +571,64 @@ mod tests {
     }
 
     #[test]
+    fn preference_refresh_keeps_the_conversation_and_its_draft() {
+        use super::super::View;
+        use clarity_protocol::{GroupChannel, NotificationMode};
+        let groups = |mode| {
+            vec![GroupSnapshot {
+                id: "group".into(),
+                name: "channel".into(),
+                direct: None,
+                voice_enabled: None,
+                show_voice: None,
+                show_presence: false,
+                bans: vec![],
+                invites: vec![],
+                members: vec![],
+                channels: vec![GroupChannel {
+                    id: "text".into(),
+                    name: "chat".into(),
+                    kind: ChannelKind::Text,
+                    unread: Some(2),
+                    mentions: Some(1),
+                    notification_mode: Some(mode),
+                }],
+            }]
+        };
+        let mut conversation = open();
+        conversation.draft = "still typing".into();
+        let mut chat = Chat::Open(conversation);
+        let mut view = View::Roster {
+            groups: groups(NotificationMode::All),
+            due: Instant::now() + REFRESH,
+        };
+        assert!(view.await_snapshot(oneshot::channel().1));
+        let View::Refreshing { groups: old, .. } = &view else {
+            panic!()
+        };
+        assert_eq!(
+            old[0].channels[0].notification_mode,
+            Some(NotificationMode::All)
+        );
+        chat.reconcile(old);
+        view.finish(Ok(GroupReply::Snapshot {
+            groups: groups(NotificationMode::Muted),
+        }));
+        let View::Roster {
+            groups: updated, ..
+        } = &view
+        else {
+            panic!()
+        };
+        chat.reconcile(updated);
+        assert_eq!(
+            updated[0].channels[0].notification_mode,
+            Some(NotificationMode::Muted)
+        );
+        assert!(matches!(chat,Chat::Open(c) if c.draft=="still typing"));
+    }
+
+    #[test]
     fn unread_before_latest_page_requires_an_explicit_mark() {
         let mut c = open();
         assert!(c.auto_mark(true, true).is_none());
@@ -569,10 +645,20 @@ mod tests {
     #[test]
     fn badge_omits_zero_or_unsupported_and_caps_counts() {
         for n in [None, Some(0)] {
-            assert_eq!(channel_label("chat", n), "# chat");
+            assert_eq!(channel_label("chat", n, None), "# chat");
         }
-        assert_eq!(channel_label("chat", Some(99)), "# chat  ·  99 unread");
-        assert_eq!(channel_label("chat", Some(100)), "# chat  ·  99+ unread");
+        assert_eq!(
+            channel_label("chat", Some(99), Some(0)),
+            "# chat  ·  99 unread"
+        );
+        assert_eq!(
+            channel_label("chat", Some(100), Some(1)),
+            "# chat  ·  99+ unread  ·  1 mention"
+        );
+        assert_eq!(
+            channel_label("chat", Some(100), Some(100)),
+            "# chat  ·  99+ unread  ·  99+ mentions"
+        );
     }
 
     fn unread() -> Box<Conversation> {

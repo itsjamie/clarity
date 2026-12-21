@@ -214,6 +214,30 @@ operation guarantees erasure from disk, WAL, devices or previous backups. Set an
 encrypted backup expiry policy separately. Restoring an older copy can
 resurrect deleted content. Guest room chat stays ephemeral and separate.
 
+## Mentions and notifications
+
+Choose **Mention** in a channel or direct message to insert someone's
+full friend code. You can also type it, for example `@clr-ABCD-EFGH`.
+Use a space before and after the code. Case does not matter. A local
+contact name helps you select a person and stays on this device. The code
+in the message is visible to everyone who can read it. There is no mass
+mention. Mentioning someone never grants access to a conversation.
+
+Each conversation has a **Notifications** setting shared across the
+selected account's devices. **All messages** lists the conversation in
+Groups whenever it has visible unread posts. **Mentions only** lists it
+when at least one of those posts mentions you. **Muted** leaves it out.
+All modes keep unread and mention badges and highlight posts mentioning
+you. The in-app summary has one entry per conversation, without message
+previews. A refresh replaces the summary. Reading on another device clears
+matching activity after synchronization. This feature sends no OS alerts.
+
+The server resolves mentions on send or edit for other current members.
+Repeating a code in a post counts once. Blocked posts do not count.
+Editing an already read message does not make it unread. Leaving a group
+removes your settings and mention records for that membership. The server
+operator can read preferences and mention metadata.
+
 ## Personal blocks
 
 Select **Block** beside another member or enter a friend code in Groups.
@@ -269,6 +293,10 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 11 adds per-channel notification modes and a mention index. The
+default is **All messages**. Earlier posts are not scanned for mentions
+on upgrade. Editing a retained post indexes the new body.
 
 Schema 10 adds direct conversations. Each account may have 16 outgoing
 and 32 incoming requests and 64 accepted conversations. The server

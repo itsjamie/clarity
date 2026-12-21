@@ -42,6 +42,21 @@
   overflow-y: auto;
 }
 .groups-chat li { padding-block: 6px; }
+.groups-attention {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 16px;
+  max-height: 10rem;
+  overflow: auto;
+}
+.groups-attention a { color: var(--sh-text-strong); text-underline-offset: 3px; }
+.groups-row:target { outline: 1px solid var(--sh-accent); scroll-margin-top: 24px; }
+.groups-mentioned {
+  border-inline-start: 3px solid var(--sh-accent);
+  padding-inline-start: 10px;
+}
+.groups-mention-label { margin-inline-start: 8px; color: var(--sh-text-strong); }
 .groups-read-boundary { display: block; height: 1px; }
 .groups-unread {
   color: var(--sh-text-strong);

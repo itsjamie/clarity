@@ -63,7 +63,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=10).contains(&version),
+            (0..=11).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -95,6 +95,9 @@ impl Store {
         }
         if version < 10 {
             tx.execute_batch(include_str!("direct.sql"))?;
+        }
+        if version < 11 {
+            tx.execute_batch(include_str!("mentions.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db, 1000))
@@ -350,7 +353,8 @@ fn authorize_device(
         | ListBlocks => {
             return Ok(());
         }
-        RequestDirect { group_id, .. }
+        SetNotifications { group_id, .. }
+        | RequestDirect { group_id, .. }
         | EditMessage { group_id, .. }
         | DeleteMessage { group_id, .. }
         | MarkRead { group_id, .. }
@@ -702,6 +706,18 @@ fn apply(
         | LeaveVoice => {
             return Err(GroupError::Invalid.into());
         }
+        SetNotifications {
+            group_id,
+            channel_id,
+            mode,
+        } => messages::set_notifications(
+            db,
+            &group_id,
+            &channel_id,
+            actor,
+            &code::encode(key),
+            mode,
+        )?,
         RequestDirect { group_id, code } => direct::request(db, actor, key, &group_id, &code)?,
         AcceptDirect { id } => direct::accept(db, actor, key, &id)?,
         DismissDirect { id } => direct::dismiss(db, actor, &id)?,
@@ -1000,12 +1016,14 @@ fn snapshot(
                     name: r.get(1)?,
                     kind,
                     unread: None,
+                    mentions: None,
+                    notification_mode: None,
                 })
             },
         )?;
         for channel in &mut channels {
             if channel.kind == ChannelKind::Text {
-                channel.unread = Some(messages::unread(db, &channel.id, actor, signer)?);
+                messages::decorate(db, channel, actor, signer)?;
             }
         }
         let mut members = rows(
@@ -1716,7 +1734,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            10
+            11
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -2029,7 +2047,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=11").unwrap();
+        db.0.execute_batch("PRAGMA user_version=12").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

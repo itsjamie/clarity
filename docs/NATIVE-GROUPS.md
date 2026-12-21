@@ -64,6 +64,15 @@ another device. A successful change returns to the latest page and leaves
 your separate outgoing draft intact.
 Review [who can read stored messages](GROUPS.md#text-channels) before posting.
 
+## Conversation notifications
+
+In **Private groups**, expand **Conversation notifications** to select
+**All messages**, **Mentions only** or **Muted** for each text channel
+and DM. The activity count includes each matching conversation once.
+Unread counts remain visible in all modes. Use **@ Mention** in the
+composer to append a member's friend code. See [how mentions and
+notifications work](GROUPS.md#mentions-and-notifications).
+
 ## Managing a group
 
 Under **Members**, use the controls for your role to manage membership,

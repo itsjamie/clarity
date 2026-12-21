@@ -231,12 +231,14 @@ impl Groups {
                                 | GroupCommand::PostMessage { .. }
                                 | GroupCommand::ListDevices
                                 | GroupCommand::ListBlocks
+                                | GroupCommand::SetNotifications { .. }
                                 | GroupCommand::SetPresence { .. }
                         );
                         let notify = check
                             || matches!(
                                 command,
-                                GroupCommand::SetPresence { .. }
+                                GroupCommand::SetNotifications { .. }
+                                    | GroupCommand::SetPresence { .. }
                                     | GroupCommand::PostMessage { .. }
                                     | GroupCommand::EditMessage { .. }
                                     | GroupCommand::DeleteMessage { .. }

@@ -37,6 +37,31 @@
         {
           "type": "object",
           "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "mode": {
+              "$ref": "#/$defs/NotificationMode"
+            },
+            "type": {
+              "type": "string",
+              "const": "setNotifications"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "code": {
               "type": "string"
             },
@@ -768,6 +793,14 @@
         "owner",
         "moderator",
         "member"
+      ]
+    },
+    "NotificationMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "mentions",
+        "muted"
       ]
     }
   }

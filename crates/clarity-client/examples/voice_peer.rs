@@ -157,11 +157,13 @@ async fn main() {
                     let GroupReply::Snapshot{groups}=group_command(config(),GroupCommand::List).await.unwrap() else {panic!("snapshot")};
                     let dm=groups.iter().find(|g| g.direct.is_some()).expect("direct conversation");
                     let [channel]=dm.channels.as_slice() else {panic!("expected one active channel")};
+                    assert_eq!(channel.mentions, Some(1));
+                    let reply=format!("Private native reply @{}",dm.direct.as_ref().unwrap().peer);
                     let response=group_command(config(),GroupCommand::PostMessage {
                         group_id:dm.id.clone(), channel_id:channel.id.clone(),
-                        nonce:uuid::Uuid::new_v4().to_string(), body:"Private native reply".into()
+                        nonce:uuid::Uuid::new_v4().to_string(), body:reply.clone()
                     }).await.expect("send direct");
-                    assert!(matches!(response, GroupReply::Messages{messages,..} if matches!(messages.as_slice(),[first,last] if first.body=="Private browser note" && last.body=="Private native reply")));
+                    assert!(matches!(response, GroupReply::Messages{messages,..} if matches!(messages.as_slice(),[first,last] if first.body.starts_with("Private browser note @") && first.mentioned==Some(true) && last.body==reply && last.mentioned==Some(false))));
                 }
                 Some(action @ ("edit" | "delete"))=>{
                     let (channel_id,message_id)=test_post.clone().expect("channel fixture");

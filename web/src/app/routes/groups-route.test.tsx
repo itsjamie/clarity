@@ -243,6 +243,43 @@ describe('Groups route', () => {
     unmount();
   });
 
+  it('inserts a mention, labels mentions and keeps drafts and raw unread badges after muting', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const peer = 'clr-CCCC-DDDD';
+    const snapshot = (requestId: number, notificationMode: string) => socket.receive({
+      requestId, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+        ...group, channels: [{ id: 't', kind: 'text', name: 'general', unread: 2, mentions: 1, notificationMode }],
+        members: [...group.members, { code: peer, role: 'member', online: false, blocked: false }],
+      }] } },
+    });
+    snapshot(1, 'mentions');
+    snapshot(0, 'mentions');
+    expect(screen.getByRole('link', { name: /Friends \/ general.*1 mention/ })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
+    const target = { groupId: 'g', channelId: 't' };
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: {
+      type: 'messages', ...target, hasOlder: false, messages: [
+        { id: 'm', author: peer, body: '@' + identity.friendCode, sentAt: 100, mentioned: true },
+      ],
+    } } });
+    expect(screen.getByText('Mentioned you')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Hi' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Mention' }), { target: { value: peer } });
+    expect(screen.getByLabelText('Message')).toHaveValue('Hi @' + peer + ' ');
+    fireEvent.change(screen.getByRole('combobox', { name: 'Notifications' }), { target: { value: 'muted' } });
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'setNotifications', ...target, mode: 'muted' } });
+    snapshot(3, 'muted');
+    expect(screen.queryByRole('navigation', { name: 'Conversation notifications' })).toBeNull();
+    expect(screen.getByText('2 unread')).toBeVisible();
+    expect(screen.getByText('1 mention')).toBeVisible();
+    expect(screen.getByLabelText('Message')).toHaveValue('Hi @' + peer + ' ');
+    unmount();
+  });
+
   const voiceSnapshot = { type: 'ok', reply: { type: 'snapshot', groups: [{
     ...group, voiceEnabled: true, channels: [{ id: 'c', kind: 'voice', name: 'Hangout' }, { id: 'd', kind: 'voice', name: 'Games' }],
   }] } };

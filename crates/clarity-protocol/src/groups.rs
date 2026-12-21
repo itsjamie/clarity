@@ -21,6 +21,14 @@ pub enum GroupRole {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
+pub enum NotificationMode {
+    All,
+    Mentions,
+    Muted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
 pub enum ChannelKind {
     Text,
     Voice,
@@ -35,6 +43,16 @@ pub struct GroupChannel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub unread: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mentions: Option<u32>,
+    #[serde(
+        default,
+        rename = "notificationMode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub notification_mode: Option<NotificationMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -130,6 +148,9 @@ pub struct ChannelMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub unread: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mentioned: Option<bool>,
     // Absent on pre-edit servers. Zero denotes an original post.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -152,6 +173,11 @@ impl std::fmt::Debug for ChannelMessage {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    SetNotifications {
+        group_id: String,
+        channel_id: String,
+        mode: NotificationMode,
+    },
     RequestDirect {
         group_id: String,
         code: String,

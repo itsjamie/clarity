@@ -58,6 +58,8 @@ interface View {
  * DM requests require a shared group and no existing pair. Only an incoming
  * request can be accepted. Dismiss applies only to pending pairs. The server
  * snapshot owns these transitions. Block replies immediately remove matching DMs.
+ * Only text channels with a server preference may change notification mode.
+ * Matching snapshots replace preferences and counts without queuing alerts.
  * Dismiss clears a notice. Recovered is terminal and requests an account switch.
  * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. Failed is terminal for this socket. Retry starts a new one.
@@ -90,10 +92,14 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
       }
       if (state.kind !== 'ready') return state;
       if (!permitsDirect(state.groups, command)) return state;
+      if (command.type === 'setNotifications' && !state.groups.some(group =>
+        group.id === command.groupId && (!group.direct || group.direct.state === 'active') &&
+        group.channels.some(channel => channel.id === command.channelId && channel.kind === 'text' &&
+          channel.notificationMode !== undefined && channel.notificationMode !== command.mode))) return state;
       if (isChannelCommand(command) && !canRead(state.groups, command)) return state;
       return {
         kind: 'pending', requestId, command, groups: state.groups,
-        notice: isChannelCommand(command) || command.type === 'list' || command.type === 'refreshVoice' ? state.notice : { kind: 'none' },
+        notice: isChannelCommand(command) || ['list', 'refreshVoice', 'setNotifications'].includes(command.type) ? state.notice : { kind: 'none' },
       };
     }
     case 'response': {
@@ -123,7 +129,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
       const command = state.kind === 'pending' ? state.command.type : 'list';
-      if (['requestDirect', 'acceptDirect', 'dismissDirect'].includes(command) && result.reply.type !== 'snapshot') {
+      if (['requestDirect', 'acceptDirect', 'dismissDirect', 'setNotifications'].includes(command) && result.reply.type !== 'snapshot') {
         return { kind: 'failed', error: 'connection' };
       }
       if (state.kind === 'pending' && isChannelCommand(state.command)) {

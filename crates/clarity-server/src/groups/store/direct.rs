@@ -198,18 +198,16 @@ pub(super) fn append(
             continue;
         }
         let channel: String = row.get(2)?;
-        let unread = messages::unread(db, &channel, actor, signer)?;
-        out.push(entry(
-            id,
-            peer,
-            DirectState::Active,
-            vec![GroupChannel {
-                id: channel,
-                name: "messages".into(),
-                kind: ChannelKind::Text,
-                unread: Some(unread),
-            }],
-        ));
+        let mut channel = GroupChannel {
+            id: channel,
+            name: "messages".into(),
+            kind: ChannelKind::Text,
+            unread: None,
+            mentions: None,
+            notification_mode: None,
+        };
+        messages::decorate(db, &mut channel, actor, signer)?;
+        out.push(entry(id, peer, DirectState::Active, vec![channel]));
     }
     Ok(())
 }

@@ -226,8 +226,17 @@ do not establish a public concurrency or bandwidth guarantee.
   Chromium scenarios passed plus the native lab. Workspace Clippy, Linux
   desktop cross-check, lint, types and the production browser build passed.
   Interactive desktop verification remains open.
-- [ ] Phase 3. Add mentions and notification preferences. Define how to
-  retire accepted DMs and free their slots without losing others' history.
+- [x] Phase 3 [mentions and notification preferences](GROUPS.md#mentions-and-notifications).
+  Schema 11 tests covered linked settings, restart, duplicate tags, edits,
+  deletion, retention, blocks and membership turnover. Chromium verified
+  an offline mention, one summary entry without previews and muting with
+  the unread badge preserved. The native peer and Chromium exchanged DM
+  mentions during a call. These are in-app indicators only. Local checks
+  passed 386 web tests, 366 Rust tests (five ignored), nine Chromium
+  scenarios, the native lab, Clippy, Linux desktop cross-check, lint,
+  types and production browser build.
+- [ ] Phase 3. Define how to retire accepted DMs and free their slots
+  without losing others' history.
   Exercise the desktop UI.
   Run the consenting friend trial and record feedback.
 - [ ] Phase 4. Two concurrent shares inside a ten-person call.

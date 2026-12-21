@@ -1,7 +1,9 @@
 //! The caller holds the same transaction from principal verification through
 //! commit. Never expose sequence numbers, physical signers or other nonces.
 use super::{DbResult, direct, exists, rows};
-use clarity_protocol::{ChannelMessage, GroupCommand, GroupError, GroupReply};
+use clarity_protocol::{
+    ChannelMessage, GroupChannel, GroupCommand, GroupError, GroupReply, NotificationMode, code,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -23,29 +25,108 @@ macro_rules! visible {
     };
 }
 
-fn position(db: &Connection, channel: &str, actor: &str) -> rusqlite::Result<i64> {
-    Ok(db
-        .prepare_cached(
-            "SELECT through_sequence FROM channel_reads WHERE channel=?1 AND account=?2",
-        )?
-        .query_row([channel, actor], |r| r.get(0))
-        .optional()?
-        .unwrap_or(0))
-}
-
-pub(super) fn unread(
+fn reader(
     db: &Connection,
     channel: &str,
     actor: &str,
+) -> rusqlite::Result<(i64, NotificationMode)> {
+    let mut query = db.prepare_cached(
+        "SELECT through_sequence, notification_mode FROM channel_reads
+         WHERE channel=?1 AND account=?2",
+    )?;
+    let result = query
+        .query_row([channel, actor], |row| {
+            let mode = match row.get::<_, String>(1)?.as_str() {
+                "all" => NotificationMode::All,
+                "mentions" => NotificationMode::Mentions,
+                "muted" => NotificationMode::Muted,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok((row.get(0)?, mode))
+        })
+        .optional()?;
+    Ok(result.unwrap_or((0, NotificationMode::All)))
+}
+
+pub(super) fn set_notifications(
+    db: &Connection,
+    group: &str,
+    channel: &str,
+    actor: &str,
     signer: &str,
-) -> rusqlite::Result<u32> {
-    let through = position(db, channel, actor)?;
-    db.prepare_cached(visible!(
-        "SELECT count(*) FROM (SELECT 1 FROM channel_messages m
+    mode: NotificationMode,
+) -> DbResult<()> {
+    authorize(db, group, channel, actor, signer)?;
+    let value = match mode {
+        NotificationMode::All => "all",
+        NotificationMode::Mentions => "mentions",
+        NotificationMode::Muted => "muted",
+    };
+    db.execute(
+        "INSERT INTO channel_reads(channel,group_id,account,through_sequence,notification_mode)
+         VALUES(?1,?2,?3,0,?4) ON CONFLICT(channel,account) DO UPDATE
+         SET notification_mode=excluded.notification_mode",
+        [channel, group, actor, value],
+    )?;
+    Ok(())
+}
+
+// Restrict syntax to a full standalone friend code. Normalizing arbitrary
+// fragments could turn URLs, email addresses or prose into notifications.
+fn targets(body: &str) -> impl Iterator<Item = String> + '_ {
+    body.split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '@' | '-' | '_' | '/' | '#'))
+        .filter_map(|token| {
+            let raw = token.strip_prefix('@')?;
+            if raw.len() != 13 {
+                return None;
+            }
+            let normalized = code::normalize(raw)?;
+            raw.eq_ignore_ascii_case(&normalized).then_some(normalized)
+        })
+}
+
+fn index_mentions(db: &Connection, sequence: i64, body: &str) -> rusqlite::Result<()> {
+    let mut insert = db.prepare_cached(
+        "INSERT INTO mentions(sequence,account,group_id,channel)
+        SELECT m.sequence,p.code,c.group_id,c.id FROM channel_messages m
+        JOIN channels c ON c.id=m.channel JOIN members p ON p.group_id=c.group_id
+        WHERE m.sequence=?1 AND p.code=?2 AND p.code<>m.author
+        ON CONFLICT(sequence,account) DO NOTHING",
+    )?;
+    for target in targets(body) {
+        insert.execute(params![sequence, target])?;
+    }
+    Ok(())
+}
+
+pub(super) fn decorate(
+    db: &Connection,
+    item: &mut GroupChannel,
+    actor: &str,
+    signer: &str,
+) -> rusqlite::Result<()> {
+    let channel = &item.id;
+    let (through, mode) = reader(db, channel, actor)?;
+    item.notification_mode = Some(mode);
+    item.unread = Some(
+        db.prepare_cached(visible!(
+            "SELECT count(*) FROM (SELECT 1 FROM channel_messages m
          WHERE channel=?1 AND sequence>?2 AND deleted=0 AND author<>?3",
+            "LIMIT 100)"
+        ))?
+        .query_row(params![channel, through, actor, signer], |r| r.get(0))?,
+    );
+    // A mention can be older than the first 100 unread posts. Count it
+    // independently via the per-reader index, using the same block filter.
+    let mut mentions = db.prepare_cached(visible!(
+        "SELECT count(*) FROM (SELECT 1 FROM mentions t
+         JOIN channel_messages m ON m.sequence=t.sequence
+         WHERE t.channel=?1 AND t.sequence>?2 AND t.account=?3 AND m.deleted=0",
         "LIMIT 100)"
-    ))?
-    .query_row(params![channel, through, actor, signer], |r| r.get(0))
+    ))?;
+    item.mentions =
+        Some(mentions.query_row(params![channel, through, actor, signer], |r| r.get(0))?);
+    Ok(())
 }
 
 fn cursor(db: &Connection, channel: &str, id: &str, actor: &str, signer: &str) -> DbResult<i64> {
@@ -126,6 +207,8 @@ fn change_message(
                             WHERE sequence=?3",
                     params![body, signer, sequence],
                 )?;
+                db.execute("DELETE FROM mentions WHERE sequence=?1", [sequence])?;
+                index_mentions(db, sequence, body)?;
             }
         }
         Change::Delete => {
@@ -137,6 +220,7 @@ fn change_message(
                         WHERE sequence=?1",
                 [sequence],
             )?;
+            db.execute("DELETE FROM mentions WHERE sequence=?1", [sequence])?;
         }
     }
     Ok(())
@@ -157,6 +241,24 @@ pub(super) fn prune(db: &Connection, channel: &str, keep: usize) -> rusqlite::Re
          )",
         params![channel, keep],
     )?;
+    Ok(())
+}
+
+fn authorize(
+    db: &Connection,
+    group: &str,
+    channel: &str,
+    actor: &str,
+    signer: &str,
+) -> DbResult<()> {
+    direct::authorize_history(db, group, actor, signer)?;
+    if !exists(
+        db,
+        "SELECT 1 FROM channels WHERE id=?1 AND group_id=?2 AND kind='text'",
+        [channel, group],
+    )? {
+        return Err(GroupError::NotFound.into());
+    }
     Ok(())
 }
 
@@ -208,14 +310,7 @@ pub(super) fn execute(
         } => (group_id, channel_id, Action::Post(nonce, body)),
         _ => return Err(GroupError::Invalid.into()),
     };
-    direct::authorize_history(db, &group_id, actor, signer)?;
-    if !exists(
-        db,
-        "SELECT 1 FROM channels WHERE id=?1 AND group_id=?2 AND kind='text'",
-        [&channel_id, &group_id],
-    )? {
-        return Err(GroupError::NotFound.into());
-    }
+    authorize(db, &group_id, &channel_id, actor, signer)?;
     let upper = match &action {
         Action::Change(id, revision, change) => {
             change_message(db, &channel_id, actor, signer, id, *revision, change)?;
@@ -268,6 +363,7 @@ pub(super) fn execute(
             return Err(GroupError::Conflict.into());
         }
         if inserted != 0 {
+            index_mentions(db, db.last_insert_rowid(), &body)?;
             prune(db, &channel_id, keep)?;
         }
         Some(nonce)
@@ -275,11 +371,12 @@ pub(super) fn execute(
         None
     };
 
-    let through = position(db, &channel_id, actor)?;
+    let (through, _) = reader(db, &channel_id, actor)?;
     let mut messages = rows(
         db,
         visible!(
-            "SELECT id,author,body,sent_at,sequence>?6 AND author<>?3,revision
+            "SELECT id,author,body,sent_at,sequence>?6 AND author<>?3,revision,
+                   EXISTS (SELECT 1 FROM mentions t WHERE t.sequence=m.sequence AND t.account=?3)
                   FROM channel_messages AS m WHERE channel=?1 AND sequence<?2 AND deleted=0",
             "ORDER BY sequence DESC LIMIT ?5"
         ),
@@ -292,6 +389,7 @@ pub(super) fn execute(
                 sent_at: row.get(3)?,
                 unread: Some(row.get(4)?),
                 revision: Some(row.get(5)?),
+                mentioned: Some(row.get(6)?),
             })
         },
     )?;
