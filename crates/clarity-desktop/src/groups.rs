@@ -193,7 +193,10 @@ impl Groups {
     }
 
     fn complete(&mut self, reply: Reply) {
-        if matches!(self.view, View::Refreshing { .. }) {
+        if let View::Refreshing { groups, .. } = &self.view {
+            if let Ok(GroupReply::Snapshot { groups: next }) = &reply {
+                self.chat.roster_changed(groups, next, Instant::now());
+            }
             self.view.finish(reply);
             return;
         }
@@ -235,10 +238,11 @@ impl Groups {
                 }
             }
         }
-        if matches!(self.view, View::Roster { .. })
+        if let View::Roster { groups: old, .. } = &self.view
             && let Binding::Attached(session) = &mut self.binding
             && let Some(groups) = session.take_roster()
         {
+            self.chat.roster_changed(old, &groups, Instant::now());
             self.view.update_roster(groups);
         }
         let Some(identity) = store.identity.as_ref() else {

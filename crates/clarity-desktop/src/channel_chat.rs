@@ -28,7 +28,8 @@ const REFRESH: Duration = Duration::from_secs(5);
 /// Closed opens one channel on selection. Selecting again closes it.
 /// Switching replaces the worker, draft and reply receiver. Disappearing
 /// membership, channel or account also closes. A change to or from archive
-/// access closes even if the IDs match. Reopening requires a new selection.
+/// access closes even if the IDs match. A newly visible block in this
+/// group drops the page and receiver. Reopening requires a new selection.
 /// No terminal states.
 #[derive(Default)]
 pub(super) enum Chat {
@@ -131,6 +132,18 @@ impl Page {
         self.messages.iter().position(|m| m.unread == Some(true))
     }
 
+    fn missing_unread(&self, count: u32) -> bool {
+        count > 0
+            && self.before.is_none()
+            && matches!(self.filter, Filter::All)
+            && self
+                .messages
+                .iter()
+                .filter(|m| m.unread == Some(true))
+                .count()
+                < count as usize
+    }
+
     fn mark(&self, include_older: bool) -> Option<Request> {
         if !matches!(self.filter, Filter::All) || self.before.is_some() {
             return None;
@@ -171,6 +184,9 @@ pub(super) fn channel_label(name: &str, unread: Option<u32>, mentions: Option<u3
 /// Reactions require a visible revision. Success refreshes the same page
 /// without resetting the composer. Failure retries history, never a write.
 /// Searches keep their filter on refresh and older pages and never mark read.
+/// A rising roster count brings the next latest-page read forward. Pending
+/// coalesces the count until the reply and schedules at most one follow-up
+/// if that reply still lacks unread messages. No hint replays a mutation.
 /// Archives allow only latest, search and older reads. All failures there are
 /// terminal and the view has no automatic refresh or retry.
 #[derive(Default)]
@@ -184,6 +200,7 @@ enum State {
     Pending {
         request: Request,
         previous: Option<Page>,
+        unread_hint: u32,
         rx: oneshot::Receiver<Reply>,
     },
     Retry {
@@ -284,6 +301,54 @@ impl Chat {
         };
     }
 
+    pub(super) fn roster_changed(
+        &mut self,
+        old: &[GroupSnapshot],
+        new: &[GroupSnapshot],
+        now: Instant,
+    ) {
+        self.reconcile(new);
+        let Self::Open(chat) = self else { return };
+        let Some(group) = new.iter().find(|g| g.id == chat.group) else {
+            return;
+        };
+        let previous_group = old.iter().find(|g| g.id == chat.group);
+        if group.members.iter().any(|member| {
+            member.blocked
+                && !previous_group.is_some_and(|prior| {
+                    prior
+                        .members
+                        .iter()
+                        .any(|m| m.blocked && m.code == member.code)
+                })
+        }) {
+            *self = Self::Closed;
+            return;
+        }
+        if chat.access != Access::Writable {
+            return;
+        }
+        let unread = |group: &GroupSnapshot| {
+            group
+                .channels
+                .iter()
+                .find(|c| c.id == chat.channel && c.kind == ChannelKind::Text)
+                .and_then(|c| c.unread)
+                .unwrap_or_default()
+        };
+        let count = unread(group);
+        let previous = previous_group.map_or(0, unread);
+        match &mut chat.state {
+            State::Ready { page, due } if count > previous && page.missing_unread(count) => {
+                *due = now;
+            }
+            State::Pending { unread_hint, .. } if count > previous || *unread_hint > 0 => {
+                *unread_hint = count;
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn reconcile(&mut self, groups: &[GroupSnapshot]) {
         if let Self::Open(chat) = self
             && !groups.iter().any(|g| {
@@ -331,7 +396,7 @@ impl Chat {
         let mut transfer = None;
         let action = ui
             .push_id(chat.editor, |ui| {
-                chat.panel(ui, store, code, now, source, &mut transfer)
+                chat.panel(ui, &store.contacts, code, now, source, &mut transfer)
             })
             .inner;
         if let Some(job) = transfer {
@@ -478,6 +543,7 @@ impl Conversation {
         self.state = State::Pending {
             request,
             previous,
+            unread_hint: 0,
             rx,
         };
         Some(command)
@@ -504,7 +570,10 @@ impl Conversation {
             return;
         }
         let State::Pending {
-            request, previous, ..
+            request,
+            previous,
+            unread_hint,
+            ..
         } = std::mem::take(&mut self.state)
         else {
             unreachable!()
@@ -553,8 +622,12 @@ impl Conversation {
                     return;
                 }
                 State::Ready {
+                    due: if page.missing_unread(unread_hint) {
+                        now
+                    } else {
+                        now + REFRESH
+                    },
                     page,
-                    due: now + REFRESH,
                 }
             }
             Err(error @ (GroupError::Conflict | GroupError::NotFound))
@@ -590,7 +663,7 @@ impl Conversation {
     fn panel(
         &mut self,
         ui: &mut egui::Ui,
-        store: &Store,
+        contacts: &clarity_identity::Contacts,
         code: &str,
         now: Instant,
         (group, channel): (&GroupSnapshot, &clarity_protocol::GroupChannel),
@@ -704,10 +777,7 @@ impl Conversation {
                     let author = if message.author == code {
                         "You"
                     } else {
-                        store
-                            .contacts
-                            .name_of(&message.author)
-                            .unwrap_or(&message.author)
+                        contacts.name_of(&message.author).unwrap_or(&message.author)
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(author);
@@ -818,7 +888,7 @@ impl Conversation {
                     ui,
                     group,
                     code,
-                    store,
+                    contacts,
                     &mut self.draft,
                     &composer,
                 );
@@ -1070,31 +1140,189 @@ mod tests {
         assert!(c.begin(Request::Read(None), oneshot::channel().1).is_none());
     }
 
+    fn roster(unread: u32, mode: clarity_protocol::NotificationMode) -> Vec<GroupSnapshot> {
+        use clarity_protocol::GroupChannel;
+        vec![GroupSnapshot {
+            id: "group".into(),
+            name: "channel".into(),
+            direct: None,
+            voice_enabled: None,
+            show_voice: None,
+            show_presence: false,
+            bans: vec![],
+            invites: vec![],
+            members: vec![],
+            channels: vec![GroupChannel {
+                id: "text".into(),
+                name: "chat".into(),
+                kind: ChannelKind::Text,
+                unread: Some(unread),
+                mentions: Some(1),
+                notification_mode: Some(mode),
+            }],
+        }]
+    }
+
+    fn counts(unread: u32) -> Vec<GroupSnapshot> {
+        roster(unread, clarity_protocol::NotificationMode::All)
+    }
+
+    #[test]
+    fn desktop_panel_requests_latest_on_the_first_frame_after_a_roster_refresh() {
+        use super::super::{Groups, View};
+        let mut conversation = open();
+        conversation.draft = "still typing".into();
+        let mut desktop = Groups {
+            view: View::Refreshing {
+                groups: counts(0),
+                rx: oneshot::channel().1,
+            },
+            chat: Chat::Open(conversation),
+            ..Default::default()
+        };
+        desktop.complete(Ok(GroupReply::Snapshot { groups: counts(1) }));
+        let View::Roster { groups, .. } = &desktop.view else {
+            panic!()
+        };
+        let Chat::Open(c) = &mut desktop.chat else {
+            panic!()
+        };
+        let ctx = egui::Context::default();
+        let contacts = clarity_identity::Contacts::default();
+        let mut action = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            action = c.panel(
+                ui,
+                &contacts,
+                "me",
+                Instant::now(),
+                (&groups[0], &groups[0].channels[0]),
+                &mut None,
+            );
+        });
+        output.textures_delta.clear();
+        assert!(matches!(action, Some(Request::Read(None))));
+        assert_eq!(c.draft, "still typing");
+    }
+
+    #[test]
+    fn a_new_visible_block_or_loss_of_membership_retires_pending_history() {
+        let now = Instant::now();
+        let mut blocked = counts(1);
+        blocked[0].members.push(clarity_protocol::GroupMember {
+            code: "clr-ABCD-EFGH".into(),
+            role: clarity_protocol::GroupRole::Member,
+            online: false,
+            voice_channel_id: None,
+            blocked: true,
+        });
+        for next in [&blocked[..], &[][..]] {
+            let mut c = open();
+            let (tx, rx) = oneshot::channel();
+            c.begin(Request::Read(None), rx).unwrap();
+            let mut chat = Chat::Open(c);
+            chat.roster_changed(&counts(0), next, now);
+            assert!(matches!(chat, Chat::Closed));
+            assert!(tx.send(reply(None)).is_err());
+        }
+        let mut chat = Chat::Open(open());
+        chat.roster_changed(&blocked, &blocked, now);
+        assert!(matches!(chat, Chat::Open(_)));
+    }
+
+    #[test]
+    fn rising_unread_advances_latest_read_once_and_preserves_the_draft() {
+        let mut c = open();
+        c.draft = "unsent".into();
+        let mut chat = Chat::Open(c);
+        let now = Instant::now();
+        chat.roster_changed(&counts(0), &counts(1), now);
+        let Chat::Open(c) = &mut chat else { panic!() };
+        assert!(matches!(c.state, State::Ready { due, .. } if due == now));
+        assert!(matches!(
+            c.begin(Request::Read(None), oneshot::channel().1),
+            Some(GroupCommand::History { before: None, .. })
+        ));
+        c.finish(reply(None), now);
+        chat.roster_changed(&counts(1), &counts(1), now);
+        chat.roster_changed(&counts(1), &counts(0), now);
+        let Chat::Open(c) = chat else { panic!() };
+        assert!(matches!(c.state, State::Ready { due, .. } if due == now + REFRESH));
+        assert_eq!(c.draft, "unsent");
+    }
+
+    #[test]
+    fn pending_post_consumes_coalesced_hints_only_after_its_ack() {
+        for count in [0, 1, 2] {
+            let mut c = open();
+            c.draft = "post".into();
+            c.begin(Request::Send("nonce".into()), oneshot::channel().1)
+                .unwrap();
+            let mut chat = Chat::Open(c);
+            let now = Instant::now();
+            chat.roster_changed(&counts(0), &counts(1), now);
+            chat.roster_changed(&counts(1), &counts(count), now);
+            let Chat::Open(mut c) = chat else { panic!() };
+            assert!(matches!(
+                c.state,
+                State::Pending {
+                    request: Request::Send(_),
+                    ..
+                }
+            ));
+            assert_eq!(c.draft, "post");
+            let mut response = reply(Some("nonce"));
+            let Ok(GroupReply::Messages { messages, .. }) = &mut response else {
+                panic!()
+            };
+            messages[0].unread = Some(true);
+            c.finish(response, now);
+            assert!(c.draft.is_empty());
+            let expected = if count > 1 { now } else { now + REFRESH };
+            assert!(matches!(c.state, State::Ready { due, .. } if due == expected));
+        }
+    }
+
+    #[test]
+    fn roster_hints_leave_archives_older_pages_and_searches_alone() {
+        for request in [
+            Request::Read(Some("old".into())),
+            Request::Search("game".into(), None),
+            Request::Read(None),
+        ] {
+            let mut c = open();
+            let archive = matches!(request, Request::Read(None));
+            let groups = |n| {
+                let mut groups = counts(n);
+                if archive {
+                    groups[0].direct = Some(clarity_protocol::DirectConversation {
+                        peer: "friend".into(),
+                        state: clarity_protocol::DirectState::Archived,
+                        ended_at: Some(42),
+                    });
+                }
+                groups
+            };
+            if archive {
+                c.access = Access::Archive;
+            }
+            c.begin(request, oneshot::channel().1).unwrap();
+            let mut chat = Chat::Open(c);
+            let now = Instant::now();
+            chat.roster_changed(&groups(0), &groups(1), now);
+            let Chat::Open(c) = &mut chat else { panic!() };
+            c.finish(reply(None), now);
+            chat.roster_changed(&groups(1), &groups(2), now);
+            let Chat::Open(c) = chat else { panic!() };
+            assert!(matches!(c.state, State::Ready { due, .. } if due == now + REFRESH));
+        }
+    }
+
     #[test]
     fn preference_refresh_keeps_the_conversation_and_its_draft() {
         use super::super::View;
-        use clarity_protocol::{GroupChannel, NotificationMode};
-        let groups = |mode| {
-            vec![GroupSnapshot {
-                id: "group".into(),
-                name: "channel".into(),
-                direct: None,
-                voice_enabled: None,
-                show_voice: None,
-                show_presence: false,
-                bans: vec![],
-                invites: vec![],
-                members: vec![],
-                channels: vec![GroupChannel {
-                    id: "text".into(),
-                    name: "chat".into(),
-                    kind: ChannelKind::Text,
-                    unread: Some(2),
-                    mentions: Some(1),
-                    notification_mode: Some(mode),
-                }],
-            }]
-        };
+        use clarity_protocol::NotificationMode;
+        let groups = |mode| roster(2, mode);
         let mut conversation = open();
         conversation.draft = "still typing".into();
         let mut chat = Chat::Open(conversation);

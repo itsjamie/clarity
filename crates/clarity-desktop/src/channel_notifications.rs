@@ -138,7 +138,7 @@ pub(super) fn picker(
     ui: &mut egui::Ui,
     group: &GroupSnapshot,
     actor: &str,
-    store: &Store,
+    contacts: &clarity_identity::Contacts,
     draft: &mut String,
     composer: &egui::Response,
 ) {
@@ -148,8 +148,7 @@ pub(super) fn picker(
     }
     ui.menu_button("@ Mention", |ui| {
         for code in peers {
-            let name = store
-                .contacts
+            let name = contacts
                 .name_of(code)
                 .map_or_else(|| code.to_owned(), |name| format!("{name} ({code})"));
             let text = suffix(draft, code);

@@ -257,7 +257,13 @@ do not establish a public concurrency or bandwidth guarantee.
   passed, including a ten-profile call. Local checks passed
   388 web tests, 373 Rust tests (five ignored), workspace Clippy, Linux
   desktop cross-check, lint, types and the production browser build.
-- [ ] Phase 3. Exercise the desktop UI.
+- [x] Phase 3 desktop chat refresh. A headless egui frame requested
+  latest history immediately after a higher unread count arrived on a
+  requested roster. Tests covered draft preservation, updates during a
+  post, older pages, searches, archives and late replies after a visible
+  block or removal. Windows passed 144 desktop tests, desktop Clippy
+  and workspace formatting. The two interactive tests were skipped.
+- [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
   Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).
   Ten local Chromium profiles exchanged voice on LiveKit. One viewer

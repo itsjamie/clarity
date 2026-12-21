@@ -511,7 +511,12 @@ There is no automatic redial. The next user action can open a new socket.
   hiding, changing accounts or losing access closes it. Initial requests
   latest. Pending owns one reply receiver. Only the correct channel and
   acknowledgement enter Ready. Ready accepts older, latest, a five-second
-  refresh or a post. Failed transport and throttling enter Retry with the
+  refresh or a post. A pushed or requested roster with a rising unread
+  count moves the latest page's deadline forward if messages are missing.
+  Pending coalesces the count and checks the matching reply before
+  scheduling one follow-up read. Older pages, searches and archives
+  ignore this hint. New visible blocks retire the page and outstanding
+  receiver before rendering. Failed transport and throttling enter Retry with the
   original request. A denial or malformed reply clears the draft and enters
   terminal Denied until a new conversation opens.
 - [Browser Editor](../web/src/features/groups/channel-machine.ts) starts
