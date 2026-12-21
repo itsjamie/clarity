@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { webcrypto } from 'node:crypto';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import { identityStore } from '@/lib/presence/presence-service';
@@ -643,6 +643,7 @@ describe('Groups route', () => {
     await screen.findByText(/Primary identity/);
     expect(localStorage.getItem('clarity:groups:primary:' + identity.publicKeyBase64)).toBe(writable ? 'recovered:' + primary : null);
     expect(warning).toHaveBeenCalledTimes(writable ? 0 : 1);
+    await waitFor(() => expect(Socket.current).not.toBe(socket));
     const current = Socket.current;
     current.receive(challenge);
     await screen.findByText(/Connecting/);
@@ -686,9 +687,14 @@ describe('Groups route', () => {
     vi.stubGlobal('crypto', webcrypto);
     const primary = btoa('a'.repeat(32));
     localStorage.setItem('clarity:groups:primary:' + identity.publicKeyBase64, primary);
+    const previous = Socket.current;
     render(<GroupsRoute />);
     await screen.findByText(/Primary identity/);
+    // Resolving the primary renders the label before the session effect
+    // necessarily creates its socket. Never replay an earlier test's frames.
+    await waitFor(() => expect(Socket.current).not.toBe(previous));
     const socket = Socket.current;
+    expect(socket.sent).toHaveLength(0);
     socket.receive(challenge);
     await screen.findByText(/Connecting/);
     expect(socket.sent[0]).toMatchObject({ publicKey: identity.publicKeyBase64 });
