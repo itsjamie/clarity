@@ -5,11 +5,15 @@ The [Release checks workflow](../.github/workflows/release.yml) builds candidate
 The image job sends Docker a Git archive of the selected commit's build
 inputs. Untracked files in the source tree cannot enter the image.
 It runs readiness, health and home page probes against the
-local image ID with networking disabled. After the scan it saves that
-image, compares the saved ID with the smoke-tested ID, removes the tag
-on the runner and reloads the archive. It checks the OCI identity chain,
-layer IDs and revision label before running the Compose migration and
-encrypted recovery drill using the verified ID. Only manual runs on
+local image ID with networking disabled. It saves that image and checks
+the saved ID against the smoke-tested ID. Trivy scans the decompressed
+archive. The runner removes the tag and reloads the archive. The
+verifier checks the OCI identity chain, layer IDs and revision label.
+With `--trivy-report` it also compares the scan's configuration digest
+and ordered layer IDs to the archive and requires the server binary's
+axum, rusqlite and libsqlite3-sys versions to match Cargo.lock.
+This CI comparison uses Python 3.11 or newer. The verified ID then
+drives the Compose migration and encrypted recovery drill. Only manual runs on
 main retain the archive for packaging. The drill uses synthetic records
 and disposable volumes. Operators still need to rehearse the actual
 upgrade and rollback with their previous release and backup.

@@ -53,6 +53,40 @@ class ImageCheck(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Wrong platform"):
             verify(self.path, image, self.config)
 
+    def scan(self):
+        names = ("axum", "rusqlite", "libsqlite3-sys")
+        lock = {"package": [{"name": name, "version": "1.0.0"} for name in names]}
+        result = {"Target": "usr/local/bin/clarity-server", "Type": "rustbinary",
+                  "Packages": [{"Name": name, "Version": "1.0.0"} for name in names]}
+        return {"Metadata": {"ImageID": self.config, "DiffIDs": self.layers},
+                "Results": [result]}, lock
+
+    def test_scan_matches_configuration_even_on_manifest_store(self):
+        self.save(self.manifest)
+        for loaded in (self.config, self.manifest):
+            verify(self.path, self.image(loaded), loaded, scan=self.scan())
+        for field, value in (("ImageID", self.other), ("DiffIDs", self.layers[::-1])):
+            report, lock = self.scan()
+            report["Metadata"][field] = value
+            with self.assertRaisesRegex(SystemExit, "Scan .* mismatch"):
+                verify(self.path, self.image(self.config), self.config, scan=(report, lock))
+
+    def test_scan_requires_locked_versions_in_the_server_binary(self):
+        self.save(self.manifest)
+        for index in range(3):
+            report, lock = self.scan()
+            packages = report["Results"][0]["Packages"]
+            packages[index]["Version"] = "0.1.0"
+            with self.assertRaisesRegex(SystemExit, "unexpected .* version"):
+                verify(self.path, self.image(self.config), self.config, scan=(report, lock))
+            packages.pop(index)
+            with self.assertRaisesRegex(SystemExit, "unexpected .* version"):
+                verify(self.path, self.image(self.config), self.config, scan=(report, lock))
+        report, lock = self.scan()
+        report["Results"][0]["Target"] = "other-binary"
+        with self.assertRaisesRegex(SystemExit, "server dependency inventory"):
+            verify(self.path, self.image(self.config), self.config, scan=(report, lock))
+
     def test_classic_and_containerd_in_both_directions(self):
         self.save(self.manifest)
         for loaded, expected in itertools.permutations([self.manifest, self.config]):

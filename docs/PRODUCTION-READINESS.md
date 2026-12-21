@@ -1020,8 +1020,25 @@ servers passed the [CLI recovery drill](GROUP-RECOVERY.md#reproducible-checks).
 A separate WAL fixture created using SQLite 3.54.1 retained its committed
 post and 294,912 attachment bytes through both restore modes, even with
 an uncommitted deletion during backup. Only the service restore removed
-the invitation and recovery code. Repeat Linux image verification,
-including the Trivy scan, on the updated dependency set.
+the invitation and recovery code.
+
+On isolated Hetzner staging, the production Dockerfile built `82c8651`
+with 438 web tests passing. The reloaded Linux amd64 image retained
+manifest ID `sha256:fdda11448cb849b3c3eae6e5e220ae15d9d93e2b2a8b2210258a6fa299e181f6`.
+Trivy 0.70.0 scanned the saved archive offline with the 2026-12-21
+11:02 UTC database. It found 198 Rust packages and reported zero high
+or critical vulnerabilities. The report matched the image configuration
+digest, both layer IDs and the locked versions of axum, rusqlite and
+libsqlite3-sys. This does not cover statically linked musl.
+
+The executable restored a SQLite 3.46.1 fixture and wrote the SQLite
+3.55.0 version into the database header. The Linux CLI passed exact
+restore, code retirement and disk-full retries. Two Compose runs passed
+migration and encrypted recovery on fresh volumes. Nine verifier tests
+passed on Windows and Linux. The revised workflow commands were exercised
+directly, outside GitHub Actions. The test image was removed. The live
+staging stack was neither upgraded nor restarted. Hosted checks and
+publisher verification of the final candidate remain open.
 
 The Windows release build ran the [shared address workload](CAPACITY.md#shared-address-workload)
 on loopback for 175 seconds with the 600-command allowance. All 1,170
