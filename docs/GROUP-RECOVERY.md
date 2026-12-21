@@ -186,10 +186,16 @@ a new name. Never delete live SQLite sidecars to clear an error.
 
 ## Reproducible checks
 
-Run `cargo test --locked -p clarity-server`. On Linux, build the server
-and run `python3 scripts/test-groups-recovery.py target/debug/clarity-server`
-with Python 3 and SQLite 3.37 or newer. The CLI rehearsal uses temporary
-synthetic data and a child process file size limit. Pass
+Run `cargo test --locked -p clarity-server` and
+`cargo build --locked -p clarity-server`. Use Python 3 with SQLite 3.37
+or newer for the CLI rehearsal. On Windows run
+`python scripts/test-groups-recovery.py target/debug/clarity-server.exe`.
+On Linux run `python3 scripts/test-groups-recovery.py target/debug/clarity-server`.
+The drill snapshots synthetic data during an open write, compares an
+exact restore byte for byte and checks that a service restore removes
+invitation and recovery codes while preserving history and attachments.
+Linux additionally checks file permissions and child process file size
+limits. On Linux pass
 `--docker-image clarity-share:ci` to also run each command with a 64 KiB
 private tmpfs destination and retry with 8 MiB. Use a locally built Linux
 image matching the tool. Docker must be local and allow bind mounts from

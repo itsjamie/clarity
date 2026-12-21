@@ -1004,6 +1004,31 @@ Keep the original timeouts and capture a native backtrace if it recurs.
   path with synthetic video on one Windows machine. It excludes the
   signed installer, physical capture, relay rotation and independent peers.
 
+## SQLite dependency follow-up, 2026-12-21
+
+The earlier Hetzner image used `libsqlite3-sys` 0.35.0, subsequently
+flagged by RustSec as RUSTSEC-2026-0459. Rebuild before use. The new
+lockfile uses `rusqlite` 0.44.0 and `libsqlite3-sys` 0.41.0 with bundled
+SQLite 3.55.0. No schema change is required. Cargo audit 0.23.0 reported
+zero vulnerabilities with advisory database revision `6fe4086`. Five
+unmaintained dependency warnings remain for chrono, ttf-parser, zbus_names,
+zvariant and zvariant_derive in native client dependency trees. The pnpm
+11.9.0 audit reported zero advisories.
+
+On Windows, 138 standard server tests passed. Both debug and release
+servers passed the [CLI recovery drill](GROUP-RECOVERY.md#reproducible-checks).
+A separate WAL fixture created using SQLite 3.54.1 retained its committed
+post and 294,912 attachment bytes through both restore modes, even with
+an uncommitted deletion during backup. Only the service restore removed
+the invitation and recovery code. Repeat Linux image verification,
+including the Trivy scan, on the updated dependency set.
+
+The Windows release build ran the [shared address workload](CAPACITY.md#shared-address-workload)
+on loopback for 175 seconds with the 600-command allowance. All 1,170
+commands succeeded and 15 users recorded 504 of 504 reader deliveries.
+Median latency was 2.59 ms, p95 was 6.02 ms and maximum was 29.12 ms.
+These local timings do not establish WAN or VPS capacity.
+
 ## External release gates
 
 - [ ] Repeat CI and candidate verification for a changed commit. Exercise

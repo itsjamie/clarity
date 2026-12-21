@@ -557,7 +557,7 @@ impl From<GroupError> for Failure {
 }
 impl From<rusqlite::Error> for Failure {
     fn from(error: rusqlite::Error) -> Self {
-        match error.sqlite_error().map(|e| e.extended_code) {
+        match error.sqlite_error().map(|e| e.extended_code.get()) {
             Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE) => Self(GroupError::Conflict),
             _ => Self(GroupError::Unavailable),
         }

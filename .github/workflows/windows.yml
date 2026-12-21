@@ -50,6 +50,11 @@ jobs:
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm build
+      - name: Verify live SQLite backup and both restore modes
+        run: |
+          cargo build --locked -p clarity-server
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-groups-recovery.py target/debug/clarity-server.exe
       - run: cargo check --locked --all-targets -p clarity-client -p clarity-desktop -p clarity-media
       - name: Verify stable Windows test paths
         shell: pwsh

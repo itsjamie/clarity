@@ -1,14 +1,17 @@
-"""Linux CLI rehearsal with synthetic data, no listeners or deployment configuration."""
+"""CLI rehearsal with synthetic data, no listeners or deployment configuration."""
 import argparse
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
 import re
-import resource
 import signal
 import sqlite3
 import subprocess
 import tempfile
+
+if os.name == "posix":
+    import resource
 
 
 def limit_file():
@@ -142,10 +145,15 @@ def drill(binary, root, image=None):
     db = sqlite3.connect(live)
     db.executescript("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA foreign_keys=ON;")
     payload = seed(db)
+    db.execute("""INSERT INTO invites(id,group_id,issuer,digest,expires_at)
+        VALUES('pending','group','clr-AAAA-AAAA',?,4102444800)""", (os.urandom(32),))
+    db.execute("INSERT INTO recovery_tokens VALUES('clr-AAAA-AAAA',?)", (os.urandom(32),))
+    db.commit()
     db.execute("DELETE FROM attachments")
-    run(binary, "--groups-backup", live, archive, limited=True)
-    if archive.exists() or list(root.glob(".clarity-*")):
-        raise RuntimeError("partial backup survived")
+    if os.name == "posix":
+        run(binary, "--groups-backup", live, archive, limited=True)
+        if archive.exists() or list(root.glob(".clarity-*")):
+            raise RuntimeError("partial backup survived")
     digest = run(binary, "--groups-backup", live, archive)
     if digest != hashlib.sha256(archive.read_bytes()).hexdigest():
         raise RuntimeError("unexpected digest")
@@ -155,21 +163,39 @@ def drill(binary, root, image=None):
     verify_contents(binary, archive, digest)
     if image:
         disk_full(image, archive, digest)
-    run(binary, "--groups-restore", archive, target, digest, limited=True)
-    if list(fresh.iterdir()):
-        raise RuntimeError("partial restore survived")
-    if run(binary, "--groups-restore", archive, target, digest) != digest:
+    if os.name == "posix":
+        run(binary, "--groups-restore", archive, target, digest, limited=True)
+        if list(fresh.iterdir()):
+            raise RuntimeError("partial restore survived")
+    if (run(binary, "--groups-restore", archive, target, digest) != digest or
+            target.read_bytes() != archive.read_bytes()):
         raise RuntimeError("restored digest mismatch")
-    if target.stat().st_mode & 0o077:
+    if os.name == "posix":
+        print("Passed limited writes, cleanup and retry")
+    service = fresh / "service.db"
+    retired = run(binary, "--groups-restore-retire-codes", archive, service, digest)
+    if run(binary, "--groups-verify", service, retired) != retired:
+        raise RuntimeError("service restore digest mismatch")
+    check_restore(target, payload, 1)
+    check_restore(service, payload, 0)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+        raise RuntimeError("restore modified the archive")
+    print("Passed WAL snapshot, checksum, exact restore and service code retirement")
+
+
+def check_restore(target, payload, expected_codes):
+    if os.name == "posix" and target.stat().st_mode & 0o077:
         raise RuntimeError("restore permissions too broad")
-    restored = sqlite3.connect(target)
-    row = restored.execute("""SELECT body, payload FROM channel_messages
-        JOIN attachments USING(sequence) JOIN channels ON channels.id=channel
-        JOIN members ON members.group_id=channels.group_id AND members.code=author""").fetchone()
-    if row != ("synthetic post", payload):
-        raise RuntimeError("lost history, membership or bytes")
-    restored.close()
-    print("Passed WAL snapshot, limited writes, retry, checksum, permissions and restore")
+    with closing(sqlite3.connect(target)) as restored:
+        counts = restored.execute("""SELECT (SELECT count(*) FROM invites),
+            (SELECT count(*) FROM recovery_tokens)""").fetchone()
+        if counts != (expected_codes, expected_codes):
+            raise RuntimeError("wrong invitation or recovery code count")
+        row = restored.execute("""SELECT body, payload FROM channel_messages
+            JOIN attachments USING(sequence) JOIN channels ON channels.id=channel
+            JOIN members ON members.group_id=channels.group_id AND members.code=author""").fetchone()
+        if row != ("synthetic post", payload):
+            raise RuntimeError("lost history, membership or bytes")
 
 
 if __name__ == "__main__":
