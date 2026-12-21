@@ -70,6 +70,56 @@ afterEach(async () => {
 });
 
 describe('voice engine', () => {
+  it.each(['mute', 'deafen', 'zero volume', 'remote mute', 'reattach', 'positive gain'])(
+    'uses only continuous microphone playback to limit screens across %s', async change => {
+      vi.stubGlobal('Audio', class { paused = false; async play() {} pause() {} });
+      vi.stubGlobal('MediaStream', class {});
+      const peer = sdk.peers.get('peer')!;
+      const track = { source: Track.Source.Microphone, kind: Track.Kind.Audio, mediaStreamTrack: { id: 'mic' } };
+      const mic = { ...track, track, isMuted: false, isEnabled: true, setEnabled: vi.fn(), setSubscribed: vi.fn() };
+      peer.trackPublications.set('mic', mic);
+      peer.trackPublications.set('video', {
+        source: Track.Source.ScreenShare, kind: Track.Kind.Video, trackSid: 'video',
+        setVideoQuality: vi.fn(), setSubscribed: vi.fn(),
+      });
+      const report = (n: number) => new Map([['mic', {
+        type: 'inbound-rtp', trackIdentifier: 'mic', ssrc: 1, timestamp: n * 2000,
+        packetsReceived: n * 90, packetsLost: n * 10, bytesReceived: n * 1000,
+      }]]);
+      await engine.join('wss://voice', 'ticket');
+      const attach = () => sdk.events.get(RoomEvent.TrackSubscribed)?.(track, mic, peer);
+      attach();
+      engine.watch('video', true);
+      sdk.subscriber.getStats.mockResolvedValueOnce(report(1));
+      await vi.advanceTimersByTimeAsync(5000);
+      let resolve!: (value: ReturnType<typeof report>) => void;
+      sdk.subscriber.getStats.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+      await vi.advanceTimersByTimeAsync(2000);
+      switch (change) {
+        case 'mute': engine.localMute('peer', true); engine.localMute('peer', false); break;
+        case 'deafen': engine.deafen(true); engine.deafen(false); break;
+        case 'zero volume': engine.volume('peer', 0); engine.volume('peer', 45); break;
+        case 'remote mute':
+          mic.isMuted = true;
+          sdk.events.get(RoomEvent.TrackMuted)?.(mic, peer);
+          mic.isMuted = false;
+          sdk.events.get(RoomEvent.TrackUnmuted)?.(mic, peer);
+          break;
+        case 'reattach': sdk.events.get(RoomEvent.TrackUnsubscribed)?.(track); attach(); break;
+        case 'positive gain': engine.volume('peer', 45); break;
+      }
+      resolve(report(2));
+      await vi.advanceTimersByTimeAsync(0);
+      const quality = () => engine.snapshot.screens[0]?.quality.kind;
+      expect(quality()).toBe(change === 'positive gain' ? 'limited' : 'auto');
+      sdk.subscriber.getStats.mockResolvedValueOnce(report(3)).mockResolvedValueOnce(report(4));
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(quality()).toBe(change === 'positive gain' ? 'limited' : 'auto');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(quality()).toBe('limited');
+    },
+  );
+
   const ice = (username: string) => ({
     expiresAt: '2030-01-01T00:00:00Z',
     iceServers: [{ urls: ['turn:relay.test:3478?transport=udp'], username, credential: 'fixture' }],

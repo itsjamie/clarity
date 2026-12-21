@@ -602,6 +602,15 @@ do not establish a public concurrency or bandwidth guarantee.
   1.0%. Seven deterministic RTP tests passed, along with the Windows
   native and Chromium loopback call covering independent screen quality,
   audio, muted recovery and removal. This does not measure WAN freezes.
+- [x] Phase 4. Browser quality decisions now require continuous microphone
+  playback across stats reads. Tests reproduced false limits when local
+  mute, deafen, zero volume, remote mute or reattachment interrupted a
+  pending read. A positive gain change still preserves genuine loss.
+  In a ten-profile Chromium loopback call the viewer recovered nine
+  incoming microphones while muted 18.30 s after UDP loss. Four of
+  six capped intervals passed with 1.40 s of completed Motion freezes.
+  Both screens regained full resolution and frame rate 12.14 s after
+  the cap lifted. This was a single 12-second cap on one machine.
 - [ ] Phase 4. Make sustained congestion handling reliable. An earlier
   media run missed a window. The latest minute-long caps still recorded
   9.18 seconds of Motion freezes with media and 5.65 with padding.

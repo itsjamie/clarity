@@ -8,6 +8,7 @@ class Sink {
   static route = vi.fn<(id: string) => Promise<void>>();
   srcObject: unknown;
   paused = false;
+  onpause?: (() => void) | null;
   muted = false;
   volume = 1;
   play = Sink.play;
@@ -30,21 +31,40 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('voice playback', () => {
+  it('invalidates only the paused sink and isolates a replacement from old pause events', () => {
+    const other = { ...mic } as RemoteTrack;
+    playback.attach(mic, 'alice');
+    playback.attach(other, 'bob');
+    const before = playback.audiblePeriod(mic);
+    const continuous = playback.audiblePeriod(other);
+    const pause = Sink.instances[0]!.onpause!;
+    pause();
+    expect(playback.audiblePeriod(mic)).not.toBe(before);
+    expect(playback.audiblePeriod(other)).toBe(continuous);
+    playback.detach(mic);
+    playback.attach(mic, 'alice');
+    const replacement = playback.audiblePeriod(mic);
+    pause();
+    expect(playback.audiblePeriod(mic)).toBe(replacement);
+  });
+
   it('prioritizes only microphones playing through the local mix', () => {
     playback.attach(mic, 'alice');
-    expect(playback.audible(mic)).toBe(true);
+    const initial = playback.audiblePeriod(mic);
+    expect(initial).toBeDefined();
     playback.update('alice', { locallyMuted: true }, false);
-    expect(playback.audible(mic)).toBe(false);
+    expect(playback.audiblePeriod(mic)).toBeUndefined();
     playback.update('alice', { locallyMuted: false, volume: 0 }, false);
-    expect(playback.audible(mic)).toBe(false);
+    expect(playback.audiblePeriod(mic)).toBeUndefined();
     playback.update('alice', { volume: 100 }, true);
-    expect(playback.audible(mic)).toBe(false);
+    expect(playback.audiblePeriod(mic)).toBeUndefined();
     playback.sync(false);
-    expect(playback.audible(mic)).toBe(true);
+    expect(playback.audiblePeriod(mic)).toBeDefined();
+    expect(playback.audiblePeriod(mic)).not.toBe(initial);
     Sink.instances[0]!.paused = true;
-    expect(playback.audible(mic)).toBe(false);
+    expect(playback.audiblePeriod(mic)).toBeUndefined();
     playback.detach(mic);
-    expect(playback.audible(mic)).toBe(false);
+    expect(playback.audiblePeriod(mic)).toBeUndefined();
   });
 
   it('holds new tracks and discards late routes during speaker loss, preserving local mute', async () => {

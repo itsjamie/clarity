@@ -24,7 +24,7 @@ export class ShareViewer {
   readonly audio: VoicePlayback;
   readonly #room: Room;
   readonly #monitors = new Map<RemoteTrackPublication, Monitor>();
-  #microphones = new Map<MediaStreamTrack, Counters>();
+  #microphones = new Map<MediaStreamTrack, { period: symbol; counters: Counters }>();
   #state: Viewing = { kind: 'empty' };
   #requested = new Map<RemoteTrackPublication, string>();
 
@@ -76,13 +76,13 @@ export class ShareViewer {
   }
 
   // Snapshot the subscription identities before the asynchronous stats read.
-  sampler(audible: (track: RemoteTrack) => boolean) {
+  sampler(audiblePeriod: (track: RemoteTrack) => symbol | undefined) {
     if (!this.#monitors.size) return;
-    const microphones = new Set<MediaStreamTrack>();
+    const microphones = new Map<MediaStreamTrack, symbol>();
     this.#room.remoteParticipants.forEach(person => person.trackPublications.forEach(p => {
-      if (p.source === Track.Source.Microphone && p.track && !p.isMuted && audible(p.track)) {
-        microphones.add(p.track.mediaStreamTrack);
-      }
+      if (p.source !== Track.Source.Microphone || !p.track || p.isMuted) return;
+      const period = audiblePeriod(p.track);
+      if (period) microphones.set(p.track.mediaStreamTrack, period);
     }));
     const selected = [...this.#monitors].map(([publication, monitor]) => ({
       publication, monitor, track: publication.track?.mediaStreamTrack,
@@ -97,17 +97,19 @@ export class ShareViewer {
         const { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, framesDecoded } = row;
         return { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, framesDecoded };
       };
-      const next = new Map<MediaStreamTrack, Counters>();
+      const next = new Map<MediaStreamTrack, { period: symbol; counters: Counters }>();
       let speech = false;
       this.#room.remoteParticipants.forEach(person => person.trackPublications.forEach(p => {
-        if (p.source !== Track.Source.Microphone || !p.track || p.isMuted || !audible(p.track)) return;
+        if (p.source !== Track.Source.Microphone || !p.track || p.isMuted) return;
         const track = p.track.mediaStreamTrack;
-        if (!microphones.has(track)) return;
+        const period = audiblePeriod(p.track);
+        if (!period || microphones.get(track) !== period) return;
         const row = rows.get(track.id);
         if (!row) return;
         const current = counters(row);
-        next.set(track, current);
-        if ((interval(current, this.#microphones.get(track)).loss ?? 0) >= 0.05) speech = true;
+        next.set(track, { period, counters: current });
+        const prior = this.#microphones.get(track);
+        if (prior?.period === period && (interval(current, prior.counters).loss ?? 0) >= 0.05) speech = true;
       }));
       this.#microphones = next;
       for (const { publication, monitor, track } of selected) {

@@ -4,7 +4,7 @@ import { outputRoute, transition, type Playback } from './voice-playback-machine
 export type Settings = { volume: number; locallyMuted: boolean };
 // Groups hold at most 32 members. Keep spare room for membership churn.
 const MAX_SETTINGS = 64;
-type Sink = { audio: HTMLAudioElement; identity: string; state: Playback };
+type Sink = { audio: HTMLAudioElement; identity: string; state: Playback; period: symbol };
 
 /** Each mixer accepts one audio source. Sinks stay silent until routed to the chosen output. */
 export class VoicePlayback {
@@ -30,10 +30,17 @@ export class VoicePlayback {
     return [...this.#sinks.values()].some((sink) => sink.state.kind === 'blocked');
   }
 
-  audible(track: RemoteTrack) {
+  /** Identify uninterrupted playback even if a mute and resume both
+   * happen between stats reads. A new sink always owns a new period. */
+  audiblePeriod(track: RemoteTrack) {
     const sink = this.#sinks.get(track);
-    return !!sink && !sink.audio.muted && !sink.audio.paused &&
-      this.settings(sink.identity).volume > 0;
+    return sink && !sink.audio.muted && !sink.audio.paused && this.settings(sink.identity).volume > 0
+      ? sink.period : undefined;
+  }
+
+  interrupt(track: RemoteTrack) {
+    const sink = this.#sinks.get(track);
+    if (sink) sink.period = Symbol();
   }
 
   update(identity: string, change: Partial<Settings>, deafened: boolean) {
@@ -50,11 +57,14 @@ export class VoicePlayback {
   }
 
   sync(deafened: boolean) {
-    for (const { audio, identity, state } of this.#sinks.values()) {
+    for (const sink of this.#sinks.values()) {
+      const { audio, identity, state } = sink;
       const { locallyMuted, volume } = this.settings(identity);
       audio.volume = volume / 100;
-      audio.muted = deafened || locallyMuted || !volume ||
+      const muted = deafened || locallyMuted || !volume ||
         (state.kind !== 'starting' && state.kind !== 'playing');
+      if (muted && !audio.muted) sink.period = Symbol();
+      audio.muted = muted;
     }
   }
 
@@ -64,12 +74,13 @@ export class VoicePlayback {
     const audio = new Audio();
     audio.muted = true;
     if (this.#route.kind === 'missing') {
-      this.#sinks.set(track, { audio, identity, state: { kind: 'waiting' } });
+      this.#sinks.set(track, { audio, identity, state: { kind: 'waiting' }, period: Symbol() });
       return;
     }
     audio.srcObject = new MediaStream([track.mediaStreamTrack]);
     const ticket = Symbol();
-    const sink: Sink = { audio, identity, state: { kind: 'routing', ticket } };
+    const sink: Sink = { audio, identity, state: { kind: 'routing', ticket }, period: ticket };
+    audio.onpause = () => { sink.period = Symbol(); };
     this.#sinks.set(track, sink);
     void this.#play(sink, ticket);
   }
@@ -79,6 +90,7 @@ export class VoicePlayback {
     if (!sink) return;
     sink.state = transition(sink.state, { kind: 'detach' });
     sink.audio.muted = true;
+    sink.audio.onpause = null;
     sink.audio.pause();
     sink.audio.srcObject = null;
     this.#sinks.delete(track);
@@ -103,6 +115,7 @@ export class VoicePlayback {
     const next = transition(sink.state, { kind, ticket });
     if (next === sink.state) return;
     sink.state = next;
+    sink.period = ticket;
     void this.#play(sink, ticket);
     if (kind === 'retry' && sink.state === next) this.#changed();
   }

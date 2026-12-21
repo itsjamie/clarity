@@ -1,6 +1,6 @@
 import { ClientConfigSetting } from '@livekit/protocol';
 import {
-  LogLevel, Room, RoomEvent, Track, setLogLevel,
+  LogLevel, Room, RoomEvent, Track, isRemoteTrack, setLogLevel,
   type LocalTrackPublication, type Participant, type RemoteParticipant, type RemoteTrackPublication,
 } from 'livekit-client';
 import type { IceConfiguration } from '@/generated/protocol';
@@ -193,7 +193,7 @@ export class VoiceEngine {
   async #measurePath(session: Session) {
     const manager = session.room.engine.pcManager;
     if (!manager) return;
-    const sample = session.viewer.sampler(track => this.#playback.audible(track));
+    const sample = session.viewer.sampler(track => this.#playback.audiblePeriod(track));
     let reports: RTCStatsReport[] = [];
     try {
       const results = await Promise.all([manager.publisher.getStats(), manager.subscriber?.getStats()]);
@@ -252,7 +252,11 @@ export class VoiceEngine {
         changed();
       })
       .on(RoomEvent.TrackUnpublished, changed)
-      .on(RoomEvent.TrackMuted, changed)
+      .on(RoomEvent.TrackMuted, publication => {
+        if (this.#session !== session) return;
+        if (isRemoteTrack(publication.track)) this.#playback.interrupt(publication.track);
+        changed();
+      })
       .on(RoomEvent.TrackUnmuted, changed)
       .on(RoomEvent.ActiveSpeakersChanged, changed)
       .on(RoomEvent.TrackSubscribed, (track, publication, participant) => {

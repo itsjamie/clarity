@@ -927,8 +927,10 @@ There is no automatic redial. The next user action can open a new socket.
 - [Screen quality](../web/src/features/voice/share-quality-machine.ts)
   starts automatic for each subscription. Five percent packet loss in a
   video interval limits that screen. The same loss on any audible microphone
-  limits all automatic screens. The browser checks playback before and after
-  reading stats. A skipped microphone needs a fresh baseline when heard again.
+  limits all automatic screens. Before reading stats, the browser records
+  the current playback period for each audible microphone. A result from
+  a retired period cannot set a baseline or reduce quality. Only samples
+  from the same uninterrupted period can contribute a loss estimate.
   Three consecutive video samples with at most one percent loss lift the
   cap. A sample needs at least ten packets.
   Manual saving keeps the low layer until Auto. Removing the subscription
@@ -966,6 +968,9 @@ There is no automatic redial. The next user action can open a new socket.
   this listener. The mixer silences playback before requesting the pause.
   A new subscription uses the same account settings, even on a fresh grant.
   Forwarding resumes only when local mute is off and volume is positive.
+  Each sink owns a playback period. Local or remote mute, zero volume,
+  deafen, pause, retry and sink replacement invalidate it. A positive
+  gain change preserves it. Late pause events affect only their own sink.
   The speaker's display sound has independent controls.
   A failed route or play requires an explicit retry. Wake resumes only
   previously playing elements that paused. Retry leaves healthy streams
