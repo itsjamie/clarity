@@ -140,3 +140,27 @@
 
 .groups-files { margin-block: 8px; min-width: 0; overflow-wrap: anywhere; }
 .groups-files canvas { display: block; max-width: 100%; height: auto; margin-block: 6px; }
+
+.groups-expanded[open] {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  justify-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  margin: 0;
+  width: 100%;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  padding: max(6px, env(safe-area-inset-top)) env(safe-area-inset-right)
+    max(6px, env(safe-area-inset-bottom)) env(safe-area-inset-left);
+  border: 0;
+  background: #111;
+}
+.groups-expanded::backdrop { background: #111; }
+.groups-expanded video { height: 100%; min-height: 0; min-width: 0; }
+.groups-expanded .shell-button { min-height: 44px; }
+@media (pointer: coarse) {
+  .groups .shell-button, .groups .shell-field :is(select, input), .groups-volume input { min-height: 44px; }
+  .groups .shell-field :is(select, input) { font-size: 16px; }
+}

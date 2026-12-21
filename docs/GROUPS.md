@@ -478,6 +478,30 @@ Supported processing options depend on the browser and hardware.
   and receiving can take different paths. The indicator can take a few
   seconds to update.
 
+### Using a phone or tablet
+
+On iPhone or iPad and on Android, open Groups in the browser and
+**Join voice** to listen. Choose **Watch** beside a presenter, turn
+the phone sideways and tap **Expand screen**. **Back to call** returns
+to chat and voice controls. The view uses the same subscription.
+If the browser has no screen capture API, you can watch but must
+present from a supported browser or desktop app. If **Speakers** is
+absent, use the device's audio controls to choose an output.
+
+Use **Hold to talk** or explicitly unmute. Hiding the page cancels a
+pending microphone request and releases push to talk. **An already
+open manual microphone can keep sending in the background.** Mute or
+leave before switching apps if you want privacy. If you deny access,
+you can keep listening. Allow microphone access for the site and try
+unmuting again to speak.
+
+Keep the call visible when possible. Background audio and capture
+during screen lock are unverified on iOS and Android. After returning,
+look for **Enable voice playback** or the video's play control if the
+browser requires another tap. A recovered connection starts muted.
+Select **Watch** again to resume video. If the OS discarded the page
+or recovery timed out, reopen Groups and rejoin.
+
 ### Share a screen inside a call
 
 Choose **Text** for detail or **Motion** for movement before selecting

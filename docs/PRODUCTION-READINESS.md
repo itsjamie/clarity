@@ -367,11 +367,18 @@ do not establish a public concurrency or bandwidth guarantee.
   denial, disconnect and stale menu commands. A linked native subscription
   against the local server received a mention, a mute and a read from the
   primary device. Linux desktop targets passed a cross-check.
+- [x] Phase 5. [Touch browser lab](VOICE-LAB.md#opt-in-clarity-integration).
+  A 360 by 800 Chromium viewer received a post sent during a JavaScript
+  pause, searched it, joined muted, watched moving video and expanded it
+  in landscape. Simulated permission denial, hidden late grant and blocked
+  playback recovered. A media interruption closed the expanded view and
+  rejoined muted. Cancelling a touch released push to talk.
 - [ ] Phase 5. Exercise the native file dialogs and save locations on
   interactive Windows and Linux desktops. Verify actual notification
   delivery while minimized, OS suppression, Windows tray controls and
-  Linux portal behavior. Check mobile usability and duplicate delivery
-  with multiple subscribed desktops.
+  Linux portal behavior. Check duplicate delivery with multiple subscribed
+  desktops. Run the physical iOS and Android trial for permission prompts,
+  keyboard overlap, audio routing, lock, sleep and network changes.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a

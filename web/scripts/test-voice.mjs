@@ -35,6 +35,10 @@ function microphoneWave() {
 
 const secret = randomBytes(32).toString('hex');
 const relay = process.env.CLARITY_VOICE_RELAY;
+if (process.env.CLARITY_VOICE_MOBILE === '1' &&
+    (relay || process.env.CLARITY_VOICE_NATIVE === '1' || process.env.CLARITY_VOICE_TEN === '1')) {
+  throw new Error('Run the touch check separately from relay, native and ten-profile checks');
+}
 if (process.env.CLARITY_TEST_PICKER === '1' &&
     (process.platform !== 'win32' || process.env.CLARITY_VOICE_NATIVE !== '1')) {
   throw new Error('The Windows picker check requires CLARITY_VOICE_NATIVE=1 on Windows');
@@ -70,6 +74,7 @@ try {
   // loopback connection budget. Keep production rate limits in both runs.
   const ten = 'ten profiles exchange audio';
   const runs = process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
+    process.env.CLARITY_VOICE_MOBILE === '1' ? [['--grep', 'touch viewer']] :
     relay ? [['--grep', 'private voice forced relay']] : process.env.CLARITY_VOICE_TEN === '1' ? [['--grep', ten]] : [['--grep-invert', ten], ['--grep', ten]];
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {

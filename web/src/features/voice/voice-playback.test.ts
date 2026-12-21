@@ -7,6 +7,7 @@ class Sink {
   static play = vi.fn<() => Promise<void>>();
   static route = vi.fn<(id: string) => Promise<void>>();
   srcObject: unknown;
+  paused = false;
   muted = false;
   volume = 1;
   play = Sink.play;
@@ -29,6 +30,21 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('voice playback', () => {
+  it('resumes interrupted audio once and leaves blocked playback for a user gesture', async () => {
+    playback.attach(mic, 'peer');
+    playback.resumePaused();
+    expect(Sink.play).toHaveBeenCalledOnce();
+    Sink.instances[0]!.paused = true;
+    Sink.play.mockRejectedValueOnce(Error('gesture required'));
+    playback.resumePaused();
+    await Promise.resolve();
+    expect(playback.blocked).toBe(true);
+    playback.resumePaused();
+    expect(Sink.play).toHaveBeenCalledTimes(2);
+    playback.resume();
+    expect(Sink.play).toHaveBeenCalledTimes(3);
+  });
+
   it('bounds inactive settings without ever evicting a playing muted peer', () => {
     playback.attach(mic, 'playing');
     playback.update('playing', { locallyMuted: true }, false);

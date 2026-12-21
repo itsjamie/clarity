@@ -73,6 +73,12 @@ export class VoicePlayback {
     for (const track of this.#sinks.keys()) this.detach(track);
   }
 
+  resumePaused() {
+    for (const sink of this.#sinks.values()) {
+      if (sink.audio.paused && !sink.blocked) void this.#play(sink);
+    }
+  }
+
   resume() {
     for (const sink of this.#sinks.values()) void this.#play(sink);
   }

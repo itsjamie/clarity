@@ -118,6 +118,36 @@ tests. Both runs launch a fresh Clarity server, so a burst of loopback
 sign-ins in earlier scenarios does not count against the ten callers.
 The benchmark's standalone SDK download is unnecessary for this test.
 
+Set `CLARITY_VOICE_MOBILE=1` to isolate the Chromium touch check.
+Run the same command without other lab switches. The viewer starts at
+360 by 800 and rotates to 800 by 360. A separate desktop profile sends
+chat, audio and moving video. The test pauses the viewer's JavaScript
+during a post, searches after resuming, checks screen pixels and frame
+progress, and verifies expanded playback and return to the call. It
+simulates missing capture and output selection APIs, a denied microphone,
+a late grant while hidden and a blocked audio restart. It disconnects
+media while expanded and checks muted recovery and touch cancellation.
+
+This lab cannot establish phone behavior during actual OS suspension.
+A Chromium lifecycle freeze command did not produce a freeze event in
+the local headless browser. For a physical trial use a private HTTPS
+origin with a voice server. Repeat on iOS Safari and Android Chrome.
+Record device, OS, browser, network, permissions and audio route without
+recording friend codes, URLs, screenshots of private chat or raw audio.
+
+1. Join muted, deny the mic, verify listening and retry with permission.
+   Switch between speaker and headphones. Check that mute and deafen
+   remain effective across the switch.
+2. Search chat and preview an image. Watch a desktop share in both
+   orientations, expand it and return. Check on-screen keyboard overlap
+   and that the leave button remains reachable.
+3. Hold to talk and switch apps. Confirm the other participant hears no
+   further speech. Return, lock the device briefly and reopen. Repeat
+   with a lock longer than a minute. Record interruption, playback and
+   recovery behavior. Verify no automatic unmute after reconnection.
+4. Repeat while changing from Wi-Fi to cellular. Check the selected
+   route, resume playback and leave. Verify microphone release.
+
 Set `CLARITY_VOICE_TEN=1` to isolate the ten-profile test. Two synthetic
 640 × 360 canvas sources send changing frames through the SFU. The test
 checks decoded colors and advancing frames, independent volume controls,

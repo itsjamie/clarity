@@ -1172,6 +1172,8 @@ function ShareControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
           <button className={danger} onClick={() => engine.stopShare()}>Stop sharing</button>}
         {error && <span role="alert">{error}</span>}
       </div>}
+      {typeof navigator.mediaDevices?.getDisplayMedia !== 'function' &&
+        <p className="shell-panel__note">Screen capture is unavailable here. You can still watch shared screens.</p>}
       {snapshot.screens.length > 0 && <p className="shell-panel__note">Watching {watching.length} of {WATCH_LIMIT} possible screens. Choose a presenter below.</p>}
       <div className="groups-screens">
         {watching.map(screen => {
@@ -1209,18 +1211,54 @@ function ShareControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
   );
 }
 
+function resumeVideo(video: HTMLVideoElement) {
+  const stream = video.srcObject;
+  if (!document.hidden && stream && video.paused) void video.play().catch(() => {
+    // Some browsers require a gesture even for a muted stream.
+    if (video.srcObject === stream && video.paused) video.controls = true;
+  });
+}
+
 function SharedScreen({ track, name }: { track: MediaStreamTrack; name: string }) {
   const ref = useRef<HTMLVideoElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const expanded = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const video = ref.current!;
+    const large = expanded.current!;
+    const modal = dialog.current!;
     video.srcObject = new MediaStream([track]);
+    const resume = () => resumeVideo(modal.open ? large : video);
+    document.addEventListener('visibilitychange', resume);
+    resume();
     return () => {
+      document.removeEventListener('visibilitychange', resume);
+      if (modal.open) modal.close();
       if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => {});
-      video.srcObject = null;
+      for (const element of [large, video]) {
+        element.controls = false;
+        element.srcObject = null;
+      }
     };
   }, [track]);
   return <>
     <video ref={ref} muted autoPlay playsInline aria-label={'Screen from ' + name} />
+    <button className={ghost} aria-haspopup="dialog" aria-label={'Expand screen from ' + name} onClick={() => {
+      const video = ref.current!;
+      if (!video.srcObject || dialog.current!.open) return;
+      dialog.current!.showModal();
+      expanded.current!.srcObject = video.srcObject;
+      resumeVideo(expanded.current!);
+    }}>Expand screen</button>
+    <dialog ref={dialog} className="groups-expanded" aria-label={'Watching ' + name} onClose={event => {
+      if (event.currentTarget.open || !expanded.current || !ref.current) return;
+      expanded.current.srcObject = null;
+      expanded.current.controls = false;
+      resumeVideo(ref.current);
+    }}>
+      <video ref={expanded} muted autoPlay playsInline disablePictureInPicture aria-label={'Expanded screen from ' + name} />
+      <button className={ghost} onClick={() => dialog.current?.close()}>Back to call</button>
+    </dialog>
     {document.pictureInPictureEnabled &&
       <button className={ghost} onClick={() => void ref.current?.requestPictureInPicture().catch(() => {})}>Pop out {name}</button>}
   </>;

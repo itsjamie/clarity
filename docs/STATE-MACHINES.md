@@ -786,6 +786,12 @@ There is no automatic redial. The next user action can open a new socket.
   Watch selects up to two current video publication IDs and their display
   audio. Stop, departure and publication loss remove selections. A new
   publication requires a fresh choice. Leaving closes the viewer permanently.
+  The native browser dialog owns expanded viewing. Opening reuses the
+  selected video stream. Closing detaches the expanded player. Replacing
+  or removing the track retires both players and closes the dialog.
+  Returning to a visible page retries paused video and previously active
+  audio. A rejected play exposes a gesture control. A late failure
+  cannot change the controls of a replacement stream.
 - [Screen quality](../web/src/features/voice/share-quality-machine.ts)
   starts automatic for each subscription. Five percent packet loss in a
   video interval limits that screen. The same loss on any active microphone
@@ -795,7 +801,9 @@ There is no automatic redial. The next user action can open a new socket.
   discards the monitor. A delayed sample cannot affect a replacement.
 - [Browser media](../web/src/features/voice/voice-machine.ts) joins muted.
   A manual action or push-to-talk press requests capture. Only the current
-  request can open the microphone. Release, loss of focus in push-to-talk,
+  request can open the microphone. Hiding the page cancels pending
+  requests and held push-to-talk capture. It preserves an established
+  manual microphone. Release, loss of focus in push-to-talk,
   device loss or deafen stops capture. A failed or interrupted connection
   requires a new join. Session identities reject late callbacks.
   The first successful publication stays with the session. Each mute stops

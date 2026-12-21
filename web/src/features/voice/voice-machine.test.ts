@@ -18,6 +18,17 @@ const open = grant(pending);
 const talking = grant(held);
 
 describe('voice session', () => {
+  it('hiding retires pending grants and PTT without interrupting an established manual call', () => {
+    for (const state of [pending, held, talking]) {
+      const hidden = step(state, { kind: 'hidden' });
+      expect(hidden.mic).toEqual({ kind: 'muted', mode: state.mic.mode });
+      expect(step(hidden, { kind: 'granted', mic: state.mic })).toBe(hidden);
+    }
+    for (const state of [muted, ptt, open, step(open, { kind: 'deafen' })]) {
+      expect(step(state, { kind: 'hidden' })).toBe(state);
+    }
+  });
+
   it('restores deafen and push to talk with no outstanding press', () => {
     const restored = step(joining, { kind: 'connected', session, initial: { kind: 'deafened', mode: 'ptt' } });
     expect(step(restored, { kind: 'down' })).toBe(restored);

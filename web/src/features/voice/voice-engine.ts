@@ -111,7 +111,7 @@ export class VoiceEngine {
       output: this.#playback.output,
       inputs: devices('audioinput'),
       outputs: devices('audiooutput'),
-      supportsOutput: typeof HTMLAudioElement !== 'undefined' && 'setSinkId' in HTMLAudioElement.prototype,
+      supportsOutput: typeof HTMLAudioElement !== 'undefined' && typeof HTMLAudioElement.prototype.setSinkId === 'function',
     };
   }
 
@@ -219,7 +219,16 @@ export class VoiceEngine {
     const release = () => this.keyUp();
     window.addEventListener('blur', release, options);
     window.addEventListener('pointercancel', release, options);
-    document.addEventListener('visibilitychange', release, options);
+    document.addEventListener('visibilitychange', () => {
+      if (this.#session !== session) return;
+      if (document.hidden) {
+        this.#control({ kind: 'hidden' });
+      } else {
+        this.#playback.resumePaused();
+        session.viewer.audio.resumePaused();
+        void this.#devicesChanged();
+      }
+    }, options);
     window.addEventListener('pagehide', () => { if (this.#session === session) void this.leave(); }, options);
     navigator.mediaDevices?.addEventListener('devicechange', () => { void this.#devicesChanged(); }, options);
     const changed = () => {
@@ -344,7 +353,7 @@ export class VoiceEngine {
         video: false,
       });
       const [track] = stream.getAudioTracks();
-      if (this.#state !== request || !track || track.readyState === 'ended') {
+      if (document.hidden || this.#state !== request || !track || track.readyState === 'ended') {
         stream.getTracks().forEach((item) => item.stop());
         lost();
         return;

@@ -8,7 +8,8 @@
  * A previous press or permission request can never start capture on rejoin.
  * Unmute or a held PTT key requests the microphone.
  * Grant opens it, failure, cancellation and device changes close it. Key up
- * closes PTT only. Changing mode, deafening and undeafening always close
+ * closes PTT only. Hiding cancels pending requests and held PTT,
+ * preserving an already open manual microphone. Changing mode, deafening and undeafening always close
  * capture. Only open can transmit, and deafened cannot request capture.
  * A fresh grant may replace the stopped input on the same publication.
  * Only the current open state may unmute after a delayed replacement.
@@ -32,7 +33,7 @@ export type VoiceEvent =
   | { kind: 'join'; session: symbol }
   | { kind: 'connected'; session: symbol; initial?: RestingMic }
   | { kind: 'failed'; session: symbol }
-  | { kind: 'leave' | 'mute' | 'unmute' | 'down' | 'up' | 'deafen' | 'undeafen' }
+  | { kind: 'leave' | 'hidden' | 'mute' | 'unmute' | 'down' | 'up' | 'deafen' | 'undeafen' }
   | { kind: 'mode'; mode: Mode }
   | { kind: 'granted' | 'lost'; mic: Mic };
 
@@ -62,6 +63,7 @@ export function transition(state: VoiceState, event: VoiceEvent): VoiceState {
     case 'lost': return mic === event.mic ? muted() : state;
     case 'granted': return mic.kind === 'requesting' && mic === event.mic
       ? { ...state, mic: { kind: 'open', mode } } : state;
+    case 'hidden': return mic.kind === 'requesting' || (mode === 'ptt' && mic.kind === 'open') ? muted() : state;
     case 'mute': return muted();
     case 'up': return mode === 'ptt' ? muted() : state;
     case 'down':

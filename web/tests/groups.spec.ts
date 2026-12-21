@@ -805,9 +805,9 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await decodedScreen(viewer, secondAccount, 1);
     await decodedScreen(viewer, firstAccount, 0);
     const quality = viewer.getByLabel('Screen quality for ' + firstAccount);
-    const text = viewer.getByLabel('Screen from ' + firstAccount);
-    const motion = viewer.getByLabel('Screen from ' + secondAccount);
-    const resolution = (name: string) => viewer.getByLabel('Screen from ' + name)
+    const text = viewer.getByLabel('Screen from ' + firstAccount, { exact: true });
+    const motion = viewer.getByLabel('Screen from ' + secondAccount, { exact: true });
+    const resolution = (name: string) => viewer.getByLabel('Screen from ' + name, { exact: true })
       .evaluate((video: HTMLVideoElement) => [video.videoWidth, video.videoHeight]);
     await expect.poll(() => resolution(firstAccount)).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
     if (qualityLab) {
@@ -888,7 +888,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       console.log('Picture-in-picture opened and closed with both shares and voice active');
     }
     await page.getByRole('button', { name: 'Pause share' }).click();
-    await expect(viewer.getByLabel('Screen from ' + firstAccount)).toHaveCount(0);
+    await expect(viewer.getByLabel('Screen from ' + firstAccount, { exact: true })).toHaveCount(0);
     await decodedScreen(viewer, secondAccount, 1);
     await page.getByRole('button', { name: 'Resume share' }).click();
     await decodedScreen(viewer, firstAccount, 0);
@@ -898,7 +898,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     expect(await watchNewShare(viewer)).toBe(firstAccount);
     await decodedScreen(viewer, firstAccount, 2);
     await viewer.getByRole('button', { name: 'Stop watching ' + secondAccount }).click();
-    await expect(viewer.getByLabel('Screen from ' + secondAccount)).toHaveCount(0);
+    await expect(viewer.getByLabel('Screen from ' + secondAccount, { exact: true })).toHaveCount(0);
     expect(await watchNewShare(viewer)).toBe(secondAccount);
     await decodedScreen(viewer, secondAccount, 1);
     if (pip) await popOutFirst();
@@ -906,11 +906,11 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await expect.poll(() => liveMics(page)).toBe(0);
     await expect.poll(() => liveDisplayTracks(page)).toBe(0);
     if (pip) await expectInline();
-    await expect(viewer.getByLabel('Screen from ' + firstAccount)).toHaveCount(0);
+    await expect(viewer.getByLabel('Screen from ' + firstAccount, { exact: true })).toHaveCount(0);
     await decodedScreen(viewer, secondAccount, 1);
     await second.getByRole('button', { name: 'Stop sharing' }).click();
     await expect.poll(() => liveDisplayTracks(second)).toBe(0);
-    await expect(viewer.getByLabel('Screen from ' + secondAccount)).toHaveCount(0);
+    await expect(viewer.getByLabel('Screen from ' + secondAccount, { exact: true })).toHaveCount(0);
     await expect(second.getByText('Microphone on', { exact: true })).toBeVisible();
     await Promise.all(peers.slice(1).map(async user => {
       await expect(user.getByRole('slider', { name: /Volume for/ })).toHaveCount(8);
@@ -1009,7 +1009,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     if (command === 'share') expect(codec).toBe('VP8');
     else if (process.env.CLARITY_EXPECT_H264 === '1') expect(codec).toBe('H264');
     const account = await watchNewShare(page);
-    const video = page.getByLabel('Screen from ' + account);
+    const video = page.getByLabel('Screen from ' + account, { exact: true });
     const frames = () => video.evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);
     await expect(video).toBeVisible();
     await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
@@ -1487,5 +1487,179 @@ test('direct chat needs consent, survives offline delivery and closes on either 
     await expect(recipient.getByRole('button', { name: 'Open archive' })).toHaveCount(0);
   } finally {
     await friend.close();
+  }
+});
+
+test('touch viewer searches chat, joins voice and recovers playback after backgrounding', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(80_000);
+  await observeVoice(page);
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const token = await page.locator('[role=status] input[readonly]').inputValue();
+  const phone = await browser.newPage({ baseURL, isMobile: true, hasTouch: true, viewport: { width: 360, height: 800 } });
+  try {
+    await observeVoice(phone);
+    await observeSignaling(phone);
+    await phone.addInitScript(() => {
+      Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: undefined });
+      Object.defineProperty(HTMLMediaElement.prototype, 'setSinkId', { value: undefined });
+    });
+    await phone.goto('/onboarding');
+    await phone.getByRole('button', { name: 'Create my identity' }).tap();
+    await expect(phone).toHaveURL('/');
+    await phone.goto('/groups');
+    await phone.getByLabel('Invitation code', { exact: true }).fill(token);
+    await phone.getByRole('button', { name: 'Join group' }).tap();
+    const { sinks } = await observeSinks(phone);
+    const member = phone.getByRole('region', { name });
+    await member.getByRole('button', { name: 'Open general' }).tap();
+    await group.getByRole('button', { name: 'Open general' }).click();
+    const chat = group.getByRole('region', { name: 'Messages in general' });
+    // Suspend only this renderer's JavaScript while the other device posts.
+    // Playwright keeps foreground pages active even during simulated tab changes.
+    const lifecycle = await phone.context().newCDPSession(phone);
+    try {
+      await lifecycle.send('Debugger.enable');
+      const paused = new Promise<void>(resolve => lifecycle.once('Debugger.paused', () => resolve()));
+      await lifecycle.send('Debugger.pause');
+      await paused;
+      await chat.getByRole('textbox').fill('Game starts at seven');
+      await chat.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(chat.getByText('Game starts at seven')).toBeVisible();
+      await lifecycle.send('Debugger.resume');
+    } finally {
+      await lifecycle.detach();
+    }
+    const messages = member.getByRole('region', { name: 'Messages in general' });
+    await expect(messages.getByText('Game starts at seven')).toBeVisible({ timeout: 12_000 });
+    await messages.getByRole('searchbox').fill('starts');
+    await messages.getByRole('button', { name: 'Search', exact: true }).tap();
+    await expect(messages.getByText('Results for', { exact: false })).toBeVisible();
+    await expect(messages.getByText('Game starts at seven')).toBeVisible();
+    await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
+    await member.getByRole('button', { name: /Join voice.*Lounge/ }).tap();
+    await expect(phone.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+    expect(await liveMics(phone)).toBe(0);
+    await expect(phone.getByRole('button', { name: 'Share screen' })).toHaveCount(0);
+    await phone.getByText('Audio devices', { exact: true }).tap();
+    await expect(phone.getByText('This browser uses the system audio output.')).toBeVisible();
+    await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    await expect.poll(() => receivedEnergy(phone), { timeout: 10_000 }).toBeGreaterThan(0);
+    await installDisplay(page, 'red');
+    await page.getByRole('button', { name: 'Share screen', exact: true }).click();
+    const watch = phone.getByRole('button', { name: /^Watch / });
+    const presenter = (await watch.innerText()).slice('Watch '.length);
+    await watch.tap();
+    await decodedScreen(phone, presenter, 0);
+    const video = phone.locator('video[aria-label^="Screen from"]');
+    const fits = async () => {
+      await video.scrollIntoViewIfNeeded();
+      expect(await video.evaluate(v => {
+        const rect = v.getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= innerWidth && rect.width >= innerWidth * 0.65;
+      })).toBe(true);
+      expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(phone.viewportSize()!.width);
+    };
+    await fits();
+    await phone.setViewportSize({ width: 800, height: 360 });
+    await fits();
+    const expand = phone.getByRole('button', { name: 'Expand screen from ' + presenter });
+    await expand.tap();
+    const modal = phone.getByRole('dialog', { name: 'Watching ' + presenter });
+    const large = modal.locator('video');
+    await expect.poll(() => large.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThan(1);
+    expect(await large.evaluate(v => v.getBoundingClientRect().width)).toBeGreaterThanOrEqual(780);
+    await expect(modal.getByRole('button', { name: 'Back to call' })).toBeInViewport();
+    await modal.getByRole('button', { name: 'Back to call' }).tap();
+    await expect(modal).toHaveCount(0);
+    await expect.poll(() => phone.locator('.groups-expanded video').evaluate((v: HTMLVideoElement) => v.srcObject === null)).toBe(true);
+    await phone.setViewportSize({ width: 360, height: 800 });
+    const unmute = phone.getByRole('button', { name: 'Unmute microphone', exact: true });
+    await phone.evaluate(() => {
+      const devices = navigator.mediaDevices;
+      const get = devices.getUserMedia.bind(devices);
+      devices.getUserMedia = () => {
+        devices.getUserMedia = get;
+        return Promise.reject(new DOMException('Denied', 'NotAllowedError'));
+      };
+    });
+    await unmute.tap();
+    await expect(phone.getByText(/Microphone unavailable/)).toBeVisible();
+    expect(await liveMics(phone)).toBe(0);
+    await phone.evaluate(() => {
+      const devices = navigator.mediaDevices;
+      const get = devices.getUserMedia.bind(devices);
+      devices.getUserMedia = async constraints => {
+        devices.getUserMedia = get;
+        await new Promise<void>(resolve => window.addEventListener('grant-test', () => resolve(), { once: true }));
+        return get(constraints);
+      };
+    });
+    await unmute.tap();
+    await expect(phone.getByRole('button', { name: 'Cancel microphone' })).toBeVisible();
+    await phone.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('grant-test'));
+    });
+    await expect(unmute).toBeVisible();
+    await expect.poll(() => recoveryCounts(phone).then(count => count.captures)).toBe(1);
+    await expect.poll(() => liveMics(phone)).toBe(0);
+    await sinks.evaluate(elements => {
+      const speaker = elements.find(element => element.srcObject && !element.muted && !element.paused);
+      if (!speaker) throw Error('Expected playing microphone audio');
+      speaker.pause();
+      const play = speaker.play.bind(speaker);
+      speaker.play = () => {
+        speaker.play = play;
+        return Promise.reject(new DOMException('Gesture required', 'NotAllowedError'));
+      };
+    });
+    await video.evaluate((v: HTMLVideoElement) => {
+      v.pause();
+      Reflect.deleteProperty(document, 'hidden');
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await phone.getByRole('button', { name: 'Enable voice playback' }).tap();
+    await expect.poll(() => sinks.evaluate(elements => elements.some(el => el.srcObject && !el.paused && !el.muted))).toBe(true);
+    await decodedScreen(phone, presenter, 0);
+    await unmute.tap();
+    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    await expand.tap();
+    await expect(modal).toBeVisible();
+    const before = await dropSignaling(phone, true);
+    await expect.poll(() => liveMics(phone)).toBe(0);
+    await expect(modal).toHaveCount(0);
+    await expect.poll(async () => (await recoveryCounts(phone)).peers, { timeout: 20_000 }).toBeGreaterThan(before.peers);
+    await expect(phone.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+    await expect(unmute).toBeVisible();
+    expect((await recoveryCounts(phone)).captures).toBe(before.captures);
+    await expect(video).toHaveCount(0);
+    await phone.getByRole('checkbox', { name: 'Push to talk' }).tap();
+    const hold = phone.getByRole('button', { name: 'Hold to talk' });
+    await hold.scrollIntoViewIfNeeded();
+    const point = await hold.evaluate(button => {
+      const box = button.getBoundingClientRect();
+      return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+    });
+    const finger = await phone.context().newCDPSession(phone);
+    try {
+      await finger.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await expect.poll(() => liveMics(phone)).toBe(1);
+      await finger.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+      await expect.poll(() => liveMics(phone)).toBe(0);
+    } finally {
+      await finger.detach();
+    }
+    await phone.getByRole('button', { name: 'Leave voice' }).tap();
+    await expect.poll(() => liveMics(phone)).toBe(0);
+    await expect(video).toHaveCount(0);
+  } finally {
+    await phone.close();
   }
 });
