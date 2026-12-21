@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Outlet, Route, Routes } from 'react-router-dom';
 import { webcrypto } from 'node:crypto';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import { identityStore } from '@/lib/presence/presence-service';
@@ -344,6 +345,47 @@ describe('Groups route', () => {
   const grant = (channelId = 'c') => ({
     type: 'ok', reply: { type: 'voiceJoined', token: 'test-token', channelId, groupId: 'g' },
   });
+  it('limits sidebar activity to opted-in members until joined and clears it on disconnect', async () => {
+    const sidebar = document.createElement('div');
+    render(<MemoryRouter><Routes>
+      <Route element={<Outlet context={{ sidebar }} />}>
+        <Route index element={<GroupsRoute />} />
+      </Route>
+    </Routes></MemoryRouter>);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const member = { role: 'member', online: true, blocked: false, voiceChannelId: 'c' };
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+      ...voiceSnapshot.reply.groups[0], members: [...group.members,
+        { ...member, code: 'clr-AAAA-CCCC' }, { ...member, code: 'clr-AAAA-DDDD', blocked: true },
+        { ...member, code: 'clr-AAAA-EEEE', online: false }],
+    }] } } });
+    const nav = within(sidebar);
+    expect(nav.getByText('Online (1)')).toBeTruthy();
+    expect(sidebar.textContent).toContain('clr-AAAA-CCCC');
+    expect(sidebar.textContent).not.toMatch(/DDDD|EEEE|Muted|Speaking/u);
+    const row = screen.getByText('Join voice · Hangout').parentElement!;
+    row.scrollIntoView = vi.fn();
+    fireEvent.click(nav.getByText('Voice · Hangout'));
+    expect(row).toHaveFocus();
+    expect(socket.sent).toHaveLength(2);
+    fireEvent.click(screen.getByText('Join voice · Hangout'));
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    const local = { identity: 'me', name: identity.friendCode, local: true, muted: true,
+      speaking: false, volume: 100, locallyMuted: false };
+    act(() => audio.changed({ participants: [local], sharing: { kind: 'paused' } }));
+    expect(sidebar.textContent).toContain('Muted');
+    expect(sidebar.textContent).toContain('Screen paused');
+    act(() => audio.changed({ participants: [{ ...local, muted: false, speaking: true }], sharing: { kind: 'live' } }));
+    expect(sidebar.textContent).toContain('Speaking');
+    expect(sidebar.textContent).toContain('Sharing screen');
+    act(() => socket.close());
+    expect(sidebar).toBeEmptyDOMElement();
+  });
+
   async function join() {
     const { unmount } = render(<GroupsRoute />);
     const socket = Socket.current;

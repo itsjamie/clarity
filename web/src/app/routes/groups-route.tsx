@@ -1,4 +1,7 @@
 import { WATCH_LIMIT } from '@/features/voice/share-view-machine';
+import { createPortal } from 'react-dom';
+import { useOutletContext } from 'react-router-dom';
+import type { ShellOutletContext } from './shell-route';
 import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { micTestTransition } from '@/features/groups/mic-test-machine';
 import { measureMicrophone } from '@/features/groups/mic-test';
@@ -102,6 +105,7 @@ type Account =
   | { kind: 'linked' | 'recovered'; primary: string; resolved: string };
 
 function GroupSession({ publicKey, code, account }: LocalIdentity & { account: Account }) {
+  const sidebar = useOutletContext<ShellOutletContext | null>()?.sidebar;
   const [media] = useState(() => new GroupMedia());
   const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary, media));
   const state = useSessionState(client);
@@ -161,6 +165,9 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
       ) : state.kind === 'ready' || state.kind === 'pending' ? (
         <FileContext.Provider value={{ publicKey, code, primary: account.kind === 'local' ? undefined : account.primary,
           sign: payload => identityStore.sign(payload) }}>
+        {sidebar && snapshots.length > 0 && createPortal(
+          <GroupShortcuts groups={snapshots} media={media} voice={voice} code={accountCode}
+            chat={chat} busy={state.kind === 'pending'} send={client.send} />, sidebar)}
         <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />
         {notifications.length > 0 && (
           <nav className="shell-panel groups-attention" aria-label="Conversation notifications">
@@ -378,17 +385,88 @@ function Entry({ label, action, onSubmit, secret = false, initial = '', children
 
 // Only the joined channel subscribes to media activity. Other channels
 // render the consent-filtered server list, even for a shared contact.
+function GroupShortcuts({ groups, media, voice, code, chat, busy, send }: {
+  groups: GroupSnapshot[]; media: GroupMedia; voice: VoiceSession; code: string;
+  chat: ChannelState; busy: boolean; send: Send;
+}) {
+  const { contacts } = useSessionState(contactsStore);
+  const name = (peer: string) => peer === code ? 'You' : contacts.find(c => c.code === peer)?.name ?? peer;
+  const active = chat.kind === 'page' ? chat.query : chat.kind === 'retry' ? chat.post : null;
+  function jump(id: string) {
+    const row = document.getElementById(id);
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: 'start' });
+  }
+  function conversation(group: GroupSnapshot, index: number, channel: GroupSnapshot['channels'][number], label: string) {
+    const selected = active?.groupId === group.id && active.channelId === channel.id;
+    return (
+      <button key={channel.id} disabled={busy} aria-current={selected} onClick={() => {
+        jump(anchor(index, group.channels.indexOf(channel)));
+        if (!selected) send({ type: 'history', groupId: group.id, channelId: channel.id });
+      }}>
+        {label}
+        {!!channel.unread && <small> · {countLabel(channel.unread, 'unread')}</small>}
+        {!!channel.mentions && <small> · {countLabel(channel.mentions, 'mention')}</small>}
+      </button>
+    );
+  }
+  const directs = groups.filter(g => g.direct && !g.members.some(m => m.blocked));
+  return (
+    <nav className="group-shortcuts" aria-label="Group shortcuts">
+      {directs.length > 0 && <div className="shell-sidebar__heading">Direct messages</div>}
+      {directs.map(group => {
+        const { peer, state } = group.direct!;
+        const index = groups.indexOf(group);
+        const channel = group.channels.find(c => c.kind === 'text');
+        if (state === 'active' && channel) return conversation(group, index, channel, name(peer));
+        return <button key={group.id} onClick={() => jump(channel
+          ? anchor(index, group.channels.indexOf(channel)) : 'direct-' + index)}>
+          {name(peer)} · {state === 'incoming' ? 'Request' : state === 'outgoing' ? 'Pending' : 'Archive'}
+        </button>;
+      })}
+      {groups.map((group, index) => {
+        if (group.direct) return null;
+        const online = group.members.filter(m => m.online && !m.blocked);
+        return <div key={group.id} role="group" aria-label={group.name}>
+          <button className="group-shortcuts__title" onClick={() => jump('group-' + index)}>{group.name}</button>
+          {group.channels.map((channel, offset) => {
+            if (channel.kind === 'text') return conversation(group, index, channel, '# ' + channel.name);
+            if (!group.voiceEnabled) return null;
+            const joined = voice.kind === 'connected' && voice.groupId === group.id && voice.channelId === channel.id;
+            return <div key={channel.id}>
+              <button aria-current={joined} onClick={() => jump(anchor(index, offset))}>Voice · {channel.name}</button>
+              <div className="group-shortcuts__people">
+                {joined ? <JoinedRoster media={media} /> : online.filter(m => m.voiceChannelId === channel.id)
+                  .map(m => <div key={m.code}>{name(m.code)}</div>)}
+              </div>
+            </div>;
+          })}
+          {online.length > 0 && <details className="group-shortcuts__people">
+            <summary>Online ({online.length})</summary>
+            {online.map(m => <div key={m.code}>{name(m.code)}</div>)}
+          </details>}
+        </div>;
+      })}
+    </nav>
+  );
+}
+
 function JoinedRoster({ media }: { media: GroupMedia }) {
   const current = useSessionState(media);
   const { contacts } = useSessionState(contactsStore);
   if (current?.snapshot.kind !== 'connected') return null;
-  return current.snapshot.participants.map(person => {
+  const snapshot = current.snapshot;
+  return snapshot.participants.map(person => {
+    const screen = person.local
+      ? ['live', 'paused', 'switching'].includes(snapshot.sharing.kind) && { paused: snapshot.sharing.kind === 'paused' }
+      : snapshot.screens.find(item => item.identity === person.identity);
     const name = person.local ? 'You' : contacts.find(contact => contact.code === person.name)?.name ?? person.name;
     const status = person.muted ? 'Muted' : person.speaking ? 'Speaking' : 'Mic on';
     return (
       <span key={person.identity} className="groups-row">
         <strong>{name}</strong>
         <span className={status === 'Speaking' ? 'groups-online' : undefined}>{status}</span>
+        {screen && <span>{screen.paused ? 'Screen paused' : 'Sharing screen'}</span>}
       </span>
     );
   });
@@ -698,7 +776,7 @@ function Direct({ group, send, code, busy, chat, closeChat, index }: {
   const name = contacts.find(contact => contact.code === peer)?.name;
   return (
     <section aria-label={(state === 'archived' ? 'Archive with ' : 'DM with ') + peer}
-      className="groups-row" id={channel && anchor(index, group.channels.indexOf(channel))}>
+      className="groups-row" tabIndex={-1} id={channel ? anchor(index, group.channels.indexOf(channel)) : 'direct-' + index}>
       <strong>{name} {peer}</strong>
       {state === 'archived' ? <>
         <span>Read-only archive</span>
@@ -755,7 +833,7 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
     if (window.confirm(message)) send(command);
   }
   return (
-    <section className="shell-panel" aria-label={group.name}>
+    <section className="shell-panel" aria-label={group.name} tabIndex={-1} id={'group-' + index}>
       <div className="groups-row">
         <h2>{group.name}</h2>
         <span className={online.length ? 'groups-online' : undefined}>{online.length} online</span>
@@ -800,7 +878,7 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
       )}
       {group.channels.length === 0 && <p>No channels yet.</p>}
       {group.channels.map((channel, offset) => (
-        <div key={channel.id} className="groups-row" id={anchor(index, offset)}>
+        <div key={channel.id} className="groups-row" tabIndex={-1} id={anchor(index, offset)}>
           <strong>{channel.name}</strong> {channel.kind}
           {channel.kind === 'text' && <NotificationControls groupId={groupId} channel={channel} send={send} busy={busy} />}
           {channel.kind === 'text' && <TextChannel busy={busy} group={group} channel={channel} code={code}

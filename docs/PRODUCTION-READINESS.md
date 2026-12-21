@@ -59,8 +59,14 @@ do not establish a public concurrency or bandwidth guarantee.
 - [x] Desktop Groups sidebar with conversation shortcuts, unread counts,
   visible members and voice rosters. Headless tests cover navigation,
   draft preservation, blocked members and sharing or pause labels.
-- [ ] Browser sidebar integration, installed desktop interaction across
-  devices, production volume and restore verification.
+- [x] Browser Groups sidebar. Seven Chromium scenarios passed, including
+  draft preservation, DM consent, unread mentions, blocking and loss of
+  access. A separate two-profile loopback LiveKit run with synthetic audio
+  verified muted and speaking labels. The web suite passed 419 tests,
+  including simulated sharing and pause updates. Lint, types and the
+  production bundle checks passed.
+- [ ] Installed desktop interaction across devices, production volume
+  and restore verification.
 - [x] Phase 2 [local ten-peer comparison](VOICE-LAB.md). One upstream
   per speaker reduced measured ICE upload from 470 to 48 kbps per person.
 - [x] Opt-in [browser voice](VOICE-LAB.md#opt-in-clarity-integration).

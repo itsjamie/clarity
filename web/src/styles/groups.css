@@ -1,3 +1,46 @@
+.group-shortcuts {
+  border-bottom: 1px solid var(--sh-accent-line);
+  padding-bottom: 10px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.group-shortcuts button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: inherit;
+  color: var(--sh-text-mid);
+  background: transparent;
+  cursor: pointer;
+}
+
+.group-shortcuts .group-shortcuts__title {
+  margin-top: 8px;
+  font-weight: 650;
+  color: var(--sh-text-strong);
+}
+
+.group-shortcuts button:is(:hover, :focus-visible, [aria-current="true"]) {
+  color: var(--sh-text-strong);
+  background: var(--sh-accent-soft);
+}
+
+.group-shortcuts button:disabled { cursor: wait; opacity: .7; }
+.group-shortcuts small { color: var(--sh-accent-avatar-ink); }
+.group-shortcuts__people {
+  padding-inline: 18px 6px;
+  color: var(--sh-online);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.group-shortcuts__people summary { cursor: pointer; color: var(--sh-text-mid); }
+.group-shortcuts__people .groups-row { display: flex; flex-wrap: wrap; gap: 0 6px; }
+
 .groups {
   overflow-wrap: anywhere;
   color: var(--sh-text-mid);

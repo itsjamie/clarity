@@ -77,6 +77,7 @@ test('create a group, join from another profile and revoke live access', async (
     await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
     await friend.getByRole('button', { name: 'Refresh' }).click();
     await expect(friend.getByText('Your groups (0)')).toBeVisible();
+    await expect(friend.getByRole('navigation', { name: 'Group shortcuts' })).toHaveCount(0);
   } finally {
     await friend.close();
   }
@@ -100,10 +101,19 @@ test('attachment transfer checks content, preserves drafts and retires deleted p
     await friend.getByLabel('Invitation code', { exact: true }).fill(token);
     await friend.getByRole('button', { name: 'Join group' }).click();
     await friend.getByRole('region', { name }).getByRole('button', { name: 'Open general' }).tap();
-    await group.getByRole('button', { name: 'Open general' }).click();
+    const shortcuts = page.getByRole('navigation', { name: 'Group shortcuts' });
+    await shortcuts.getByRole('button', { name }).click();
+    await expect(group).toBeFocused();
+    const general = shortcuts.getByRole('group', { name })
+      .getByRole('button', { name: '# general' });
+    await general.click();
     const chat = group.getByRole('region', { name: 'Messages in general' });
     const recipient = friend.getByRole('region', { name: 'Messages in general' });
     await chat.getByRole('textbox', { name: 'Message', exact: true }).fill('Draft stays here');
+    await expect(general).toHaveAttribute('aria-current', 'true');
+    await general.click();
+    await expect(chat.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Draft stays here');
+    await expect(chat).toBeInViewport();
     const input = chat.getByLabel('Choose attachment');
     await input.setInputFiles({ name: 'bad.png', mimeType: 'image/png', buffer: Buffer.from('not an image') });
     await chat.getByRole('button', { name: 'Send file' }).click();
@@ -465,6 +475,11 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect(friend.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
     const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
     const listed = group.getByText(/^In voice:/u);
+    const sidebar = page.getByRole('navigation', { name: 'Group shortcuts' }).getByRole('group', { name });
+    const lounge = sidebar.getByRole('button', { name: 'Voice · Lounge' });
+    await lounge.click();
+    await expect(group.getByRole('button', { name: /Join voice.*Lounge/ })).toBeVisible();
+    await expect(sidebar.getByText('Muted')).toHaveCount(0);
     await refresh.click();
     await expect(group.getByRole('button', { name: 'Ban', exact: true })).toBeVisible();
     await expect(listed).toHaveCount(0);
@@ -486,6 +501,8 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     // The friend opted out of group-wide listing but is visible to callers.
     const mutedRows = group.locator('span').filter({ hasText: /^Muted$/u });
     await expect(mutedRows).toHaveCount(2);
+    await expect(lounge).toHaveAttribute('aria-current', 'true');
+    await expect(sidebar.getByText('Muted', { exact: true })).toHaveCount(2);
     await friend.getByText('Audio devices', { exact: true }).click();
     await friend.getByRole('button', { name: 'Test microphone' }).click();
     await expect(friend.getByRole('meter', { name: 'Microphone level' })).toBeVisible();
@@ -497,6 +514,7 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect.poll(() => liveMics(friend)).toBe(1);
     await expect(mutedRows).toHaveCount(1);
     await expect(group.getByText('Speaking', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(sidebar.getByText('Speaking', { exact: true })).toBeVisible({ timeout: 10_000 });
     await friend.getByRole('button', { name: 'Deafen', exact: true }).click();
     await expect(mutedRows).toHaveCount(2);
     await expect.poll(() => liveMics(friend)).toBe(0);
@@ -1544,6 +1562,9 @@ test('direct chat needs consent, survives offline delivery and closes on either 
     await friend.getByRole('button', { name: 'Join group' }).click();
     await group.getByRole('button', { name: 'Request DM' }).click();
     await expect(sender.getByText('Request sent')).toBeVisible();
+    const shortcuts = friend.getByRole('navigation', { name: 'Group shortcuts' });
+    await shortcuts.getByRole('button', { name: / · Request$/u }).click();
+    await expect(recipient.getByRole('button', { name: 'Accept DM' })).toBeVisible();
     await expect(sender.getByRole('textbox')).toHaveCount(0);
     await recipient.getByRole('button', { name: 'Decline DM' }).click();
     await group.getByRole('button', { name: 'Request DM' }).click();
@@ -1571,12 +1592,13 @@ test('direct chat needs consent, survives offline delivery and closes on either 
     await preference.selectOption('muted');
     await expect(notices.getByRole('link')).toHaveCount(0);
     await expect(recipient.getByText('1 unread')).toBeVisible();
-    await recipient.getByRole('button', { name: 'Open DM' }).click();
+    await shortcuts.getByRole('button', { name: /1 unread · 1 mention/u }).click();
     await expect(recipient.getByText(body)).toBeVisible();
     await expect(recipient.getByText('Mentioned you')).toBeVisible();
     friend.once('dialog', dialog => dialog.accept());
     await recipient.getByRole('button', { name: 'Block', exact: true }).click();
     await expect(recipient.getByText(body)).toHaveCount(0);
+    await expect(shortcuts.getByText('Direct messages')).toHaveCount(0);
     await expect(sender.getByText(body)).toHaveCount(0);
     await expect(group.getByRole('button', { name: 'Open general' })).toBeVisible();
     await page.reload();

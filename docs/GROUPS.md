@@ -111,8 +111,9 @@ listen-only participants. **Mic on** indicates an open microphone and
 Your personal playback volume and mute controls remain separate. Leaving
 returns you to the group-wide list. No speech updates go over Groups.
 
-On desktop, open **Private groups** to see conversations, groups and
-channels in the sidebar. Expand **Online** to see visible members.
+Open **Private groups** on desktop or **Groups** in a wide browser window
+to see conversations, groups and channels in the sidebar. Narrow browsers
+keep the controls on the Groups page. Expand **Online** to see visible members.
 Selecting an active DM or text channel opens its history. Selecting it
 again in the sidebar keeps your draft. Switching conversations clears it.
 Requests and archives link to their controls. Selecting a voice channel

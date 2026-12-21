@@ -370,6 +370,12 @@ There is no automatic redial. The next user action can open a new socket.
 - A matching issue request displays the recovery secret only in memory until dismissal, a mutation, loss of membership or disconnect. A matching own-account recovery reply enters terminal `recovered`, closes the socket and mounts a new session under the original account public key. The server checks controller authority independently of the selected UI mode.
 - Only matching block, unblock or list-blocks replies show the selected account's private block list. The list survives ordinary refresh and membership loss until dismissal, another command, disconnect or account switch.
 - Only `ready` and `pending` apply snapshot zero. It retires invalidated secrets without completing a command or extending its deadline.
+- While Groups is mounted, the shell sidebar renders a portal from the
+  same roster, chat and voice session. Pending disables history requests.
+  A text or active DM shortcut requests history only when switching.
+  Other targets move focus to their controls. Only a connected matching
+  call replaces the opt-in list with live speech, mute and sharing status.
+  Recovery, failure and unmount remove the shortcuts.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
 
