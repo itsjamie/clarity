@@ -209,8 +209,16 @@ do not establish a public concurrency or bandwidth guarantee.
   Chromium runs delivered two posts apiece in 0.87 to 1.39 seconds without
   losing the recipient's draft. The server refreshes the reading socket's
   projection after a read even if a new post keeps the count unchanged.
-  Busy, filtered and older views still depend on normal refresh. This test
-  covers loopback visibility, not a WAN delivery guarantee.
+  Filtered and older views still depend on normal refresh.
+- [x] Phase 3 browser catch-up. With polling and roster pushes suppressed,
+  Refresh left a new message missing before the fix.
+  The corrected client checks latest history after a requested snapshot
+  or a push during a successful non-channel command. The isolated test
+  passed three consecutive times with the draft intact. The combined
+  push and refresh test passed alongside the other six non-voice group
+  scenarios. All 414 web unit tests passed. This covers one
+  cause of a missed update. The cause of the 5.98-second WAN observation
+  remains unconfirmed.
 - [x] Phase 3 channel edits and confirmed deletion. Schema 9 tests covered
   ownership, linked devices, restart, stale revisions, send ID reuse,
   device blocks, bans, retry after deletion and metadata pruning. Two

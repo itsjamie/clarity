@@ -184,7 +184,16 @@ test('a roster push refreshes the latest page without polling or losing a draft'
     await friend.goto('/onboarding');
     await friend.getByRole('button', { name: 'Create my identity' }).click();
     await expect(friend).toHaveURL('/');
-    // Keep WebSocket delivery and deadlines, suppress the fallback intervals.
+    // First allow pushes, then isolate a solicited refresh on the same
+    // socket. Fallback intervals cannot deliver messages in either case.
+    let pushes = true;
+    await friend.routeWebSocket(/\/api\/v1\/groups\?/, socket => {
+      const server = socket.connectToServer();
+      server.onMessage(data => {
+        if (!pushes && typeof data === 'string' && (JSON.parse(data) as { requestId?: number }).requestId === 0) return;
+        socket.send(data);
+      });
+    });
     await friend.addInitScript(() => { Object.defineProperty(window, 'setInterval', { value: () => 0 }); });
     await friend.goto('/groups');
     await friend.getByLabel('Invitation code', { exact: true }).fill(token);
@@ -203,6 +212,16 @@ test('a roster push refreshes the latest page without polling or losing a draft'
       console.log('Push to visible ms', Math.round(performance.now() - started));
       await expect(draft).toHaveValue('Still typing');
     }
+    pushes = false;
+    await expect(draft).toBeEnabled();
+    await sender.getByRole('textbox', { name: 'Message', exact: true }).fill('Requested refresh');
+    await sender.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(sender.getByText('Requested refresh', { exact: true })).toBeVisible();
+    const message = recipient.getByText('Requested refresh', { exact: true });
+    await expect(message).toHaveCount(0);
+    await friend.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(message).toBeVisible();
+    await expect(draft).toHaveValue('Still typing');
   } finally {
     await friend.close();
   }

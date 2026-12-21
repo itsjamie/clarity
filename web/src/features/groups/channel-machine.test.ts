@@ -34,6 +34,39 @@ describe('channel messages', () => {
     expect(unreadRefresh({ ...chat, query: { ...history, type: 'searchMessages', query: 'game' } }, ready, pushed)).toBeUndefined();
   });
 
+  it('catches unread changes on a solicited list without chaining more history reads', () => {
+    const chat = channelAfter(closed, request(history), ready, reply());
+    if (chat.kind !== 'page') throw Error('Expected open history');
+    const listing = transition(ready, { kind: 'request', requestId: 7, command: { type: 'list' } });
+    const groups = [{ ...group, channels: [{ ...group.channels[0]!, unread: 1 }] }];
+    const next = transition(listing, { kind: 'response', response: {
+      requestId: 7, result: { type: 'ok', reply: { type: 'snapshot', groups } },
+    } });
+    expect(unreadRefresh(chat, listing, next)).toBe(chat.query);
+    expect(unreadRefresh(chat, listing, ready)).toBeUndefined();
+    expect(unreadRefresh(chat, request(history), next)).toBeUndefined();
+    expect(unreadRefresh(chat, listing, { ...ready, groups: [] })).toBeUndefined();
+    expect(unreadRefresh({ ...chat, query: { ...history, before: 'older' } }, listing, next)).toBeUndefined();
+  });
+
+  it('rechecks a push held behind another command without chasing older unread history', () => {
+    const chat = channelAfter(closed, request(history), ready, reply());
+    if (chat.kind !== 'page') throw Error('Expected open history');
+    const pending = transition(ready, { kind: 'request', requestId: 8, command: { type: 'listBlocks' } });
+    const groups = [{ ...group, channels: [{ ...group.channels[0]!, unread: 2 }] }];
+    const pushed = transition(pending, { kind: 'response', response: {
+      requestId: 0, result: { type: 'ok', reply: { type: 'snapshot', groups } },
+    } });
+    const next = transition(pushed, { kind: 'response', response: {
+      requestId: 8, result: { type: 'ok', reply: { type: 'blocks', codes: [] } },
+    } });
+    const message = { id: 'm', body: 'one', author: 'other', sentAt: 1, unread: true };
+    const visible = { ...chat, page: { ...chat.page, messages: [message] } };
+    expect(unreadRefresh(visible, pending, pushed)).toBeUndefined();
+    expect(unreadRefresh(visible, pushed, next)).toBe(chat.query);
+    expect(unreadRefresh({ ...visible, page: { ...visible.page, hasOlder: true } }, pushed, next)).toBeUndefined();
+  });
+
   it('retains search on refresh and never marks a filtered page read', () => {
     const command = { ...history, type: 'searchMessages', query: 'game' } as const;
     const pending = transition(ready, { kind: 'request', command, requestId: 2 });

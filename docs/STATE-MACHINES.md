@@ -493,10 +493,13 @@ There is no automatic redial. The next user action can open a new socket.
 - [Browser ChannelState](../web/src/features/groups/channel-machine.ts)
   starts closed. A matching history, read, post, edit or delete response with the right
   channel, group and acknowledgement opens one page. GroupsState serializes
-  all commands. A roster push that raises the unread count or reports
-  unread messages on a fully read latest page while idle requests fresh
-  history and restarts the five-second
-  poll. Closed, retired, retry, older and filtered views ignore that hint.
+  all commands. An idle roster push or a successful non-channel reply
+  checks for a rising unread count or unread messages missing from the
+  latest page. This includes a push received while the socket was busy.
+  A gap on a partially unread page with older history can belong to that
+  history. A fresh history request restarts the five-second poll.
+  Channel replies never chain another history request. Closed, retired,
+  retry, older and filtered views ignore that hint.
   The fallback refresh replaces the same page. Sending
   returns to latest. On a transport loss or transient post failure Retry
   retains the unconfirmed post for an explicit retry after authorization.

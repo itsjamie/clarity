@@ -319,7 +319,7 @@ export class GroupsClient {
         this.send({ type: 'leaveVoice' });
         return;
       }
-      const query = response?.requestId === 0 && unreadRefresh(this.#chat, prior, state);
+      const query = response?.result.type === 'ok' && unreadRefresh(this.#chat, prior, state);
       if (query && this.#socket) {
         this.#schedulePoll(this.#socket);
         this.send(query);

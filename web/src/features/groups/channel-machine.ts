@@ -64,7 +64,9 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * A reaction refreshes its source page without consuming a draft or changing filters.
  * Search pages retain the filter during refresh and pagination and never mark read.
  * Only an explicit history request can open the read-only archive.
- * An idle latest page requests history on new or unaccounted unread messages.
+ * An idle latest page requests history on new or unaccounted unread messages
+ * after a roster push or a completed non-channel command. A channel reply
+ * never triggers another read. Pending requests keep exclusive socket use.
  * The parent socket machine owns request serialization and expiry.
  */
 export type ChannelState =
@@ -74,16 +76,19 @@ export type ChannelState =
   | { kind: 'retry'; post: Post };
 
 // Called after channelAfter has applied access changes. Never replace an
-// older page, interrupt a command or replay a draft in response to a push.
+// older page, interrupt a command or replay a draft to catch up on unread.
 export function unreadRefresh(chat: ChannelState, prior: GroupsState, next: GroupsState) {
   if (chat.kind !== 'page' || chat.query.type !== 'history' || chat.query.before !== undefined ||
-      prior.kind !== 'ready' || next.kind !== 'ready' || !canRead(next.groups, chat.query)) return;
+      next.kind !== 'ready' || !canRead(next.groups, chat.query)) return;
+  if (prior.kind !== 'ready' && (prior.kind !== 'pending' || isChannelCommand(prior.command))) return;
   const { groupId, channelId } = chat.query;
   const unread = (groups: GroupSnapshot[]) => groups.find(group => group.id === groupId)
     ?.channels.find(channel => channel.id === channelId)?.unread ?? 0;
   const count = unread(next.groups);
-  // A just-acknowledged read and a new post can leave the badge unchanged.
-  if (count > unread(prior.groups) || (count > 0 && !chat.page.messages.some(m => m.unread))) return chat.query;
+  // A push during a command already updated prior.groups. Compare with
+  // the page too, but don't chase unread messages on older pages.
+  const visible = chat.page.messages.filter(m => m.unread).length;
+  if (count > unread(prior.groups) || (count > visible && (!visible || !chat.page.hasOlder))) return chat.query;
 }
 
 export function canRead(groups: GroupSnapshot[], target: ChannelCommand) {
