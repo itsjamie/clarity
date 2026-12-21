@@ -328,6 +328,7 @@ mod tests {
         let mut stats = ScreenStats {
             width: 640,
             height: 360,
+            decoded_frames: 52,
             fps: 26,
             kbps: 980,
             loss: None,
@@ -373,6 +374,7 @@ mod tests {
         *stats = Some(ScreenStats {
             width: 320,
             height: 180,
+            decoded_frames: 20,
             fps: 10,
             kbps: 400,
             loss: clarity_client::voice::PacketLoss::new(65, 1000),

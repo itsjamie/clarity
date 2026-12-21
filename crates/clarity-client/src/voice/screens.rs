@@ -261,6 +261,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_decoder_cannot_upgrade_on_lossless_packets_alone() {
+        let mut roster = Roster {
+            local: "local".into(),
+            peers: Default::default(),
+        };
+        roster.update(vec![participant("alice", "a")]);
+        let alice = roster.peer("alice").unwrap().clone();
+        roster.watch(&alice, true).unwrap();
+        assert_eq!(roster.sample_screens(true, &[]).1.len(), 1);
+        let readings = [(
+            "a".into(),
+            ScreenStats {
+                loss: clarity_media::PacketLoss::new(0, 66),
+                ..Default::default()
+            },
+        )];
+        for _ in 0..3 {
+            assert!(roster.sample_screens(false, &readings).1.is_empty());
+        }
+    }
+
+    #[test]
     fn automatic_layer_requests_are_scoped_to_each_current_publication() {
         use super::super::Out;
         let mut roster = Roster {

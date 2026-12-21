@@ -9,10 +9,11 @@ function screen(id: string) {
   };
 }
 
-function report(step: number, losses: number[]) {
+function report(step: number, losses: number[], decoded?: number) {
   return [new Map(['a','b','mic'].map((id, index) => [id, {
     type: 'inbound-rtp', trackIdentifier: id, ssrc: index, timestamp: step * 2000,
     bytesReceived: 10000 * step, packetsReceived: 90 * step, packetsLost: losses[index],
+    framesDecoded: id === 'a' ? decoded : undefined,
   }])) as unknown as RTCStatsReport];
 }
 
@@ -63,6 +64,24 @@ it('pauses only silent display audio and applies the volume to a replacement pub
   viewer.watch('a', false);
   viewer.volume('a', 0, false);
   expect(replacement.setEnabled).toHaveBeenCalledTimes(2);
+});
+
+it('does not upgrade a stalled decoder when RTP keeps arriving without loss', () => {
+  const { viewer, a, b } = watchingBoth();
+  const sample = (step: number, frames: number) =>
+    viewer.sampler(audiblePeriod)!(report(step, [10, 10, 0], frames));
+  sample(2, 100);
+  sample(3, 101);
+  sample(4, 102);
+  sample(5, 102);
+  expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+  expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  expect(viewer.snapshot[0]?.stats).toMatchObject({ loss: 0, fps: 0 });
+  sample(6, 103);
+  sample(7, 104);
+  expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+  sample(8, 105);
+  expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
 });
 
 it('starts a fresh loss interval when rewatching one of two screens', () => {

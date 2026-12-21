@@ -4,7 +4,8 @@ use std::sync::Arc;
 /// Each subscription starts Auto. Saving requests the lowest layer until
 /// the user chooses Auto. Five percent loss limits one video, or both for
 /// microphone loss. Three consecutive samples at <=1% video loss lift the
-/// automatic cap. Missing samples break the streak. Unwatch discards it.
+/// automatic cap. Missing samples or intervals without a decoded frame
+/// break the streak. Unwatch discards it.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum ScreenQuality {
     #[default]
@@ -17,13 +18,16 @@ pub enum ScreenQuality {
 }
 
 impl ScreenQuality {
-    fn sample(self, speech: bool, loss: Option<f64>) -> Self {
+    fn sample(self, speech: bool, reading: Option<ScreenStats>) -> Self {
+        let loss = reading
+            .and_then(|sample| sample.loss)
+            .map(super::PacketLoss::fraction);
         match self {
             Self::Saving => self,
             _ if speech || loss.is_some_and(|n| n >= 0.05) => Self::Limited { speech, healthy: 0 },
             Self::Auto => self,
             Self::Limited { speech, healthy } => {
-                if loss.is_none_or(|n| n > 0.01) {
+                if loss.is_none_or(|n| n > 0.01) || reading.is_none_or(|s| s.decoded_frames == 0) {
                     Self::Limited { speech, healthy: 0 }
                 } else if healthy >= 2 {
                     Self::Auto
@@ -98,10 +102,7 @@ impl Roster {
             let next = readings
                 .iter()
                 .find_map(|(id, sample)| (!*paused && id == sid).then_some(*sample));
-            let decision = quality.sample(
-                speech,
-                next.and_then(|sample| sample.loss.map(super::PacketLoss::fraction)),
-            );
+            let decision = quality.sample(speech, next);
             if decision.layer() != quality.layer() {
                 requests.push(decision.request(sid.clone()));
             }
@@ -115,11 +116,19 @@ impl Roster {
 
 #[cfg(test)]
 mod tests {
-    use super::ScreenQuality::*;
+    use super::{ScreenQuality::*, ScreenStats};
+
+    fn reading(lost: u64, expected: u64) -> Option<ScreenStats> {
+        Some(ScreenStats {
+            loss: clarity_media::PacketLoss::new(lost, expected),
+            decoded_frames: 1,
+            ..Default::default()
+        })
+    }
 
     #[test]
     fn speech_overrides_video_and_recovery_requires_three_consecutive_healthy_samples() {
-        let video = Auto.sample(false, Some(0.050));
+        let video = Auto.sample(false, reading(5, 100));
         assert_eq!(
             video,
             Limited {
@@ -135,10 +144,10 @@ mod tests {
                 healthy: 0
             }
         );
-        assert_eq!(Auto.sample(true, Some(0.000)), limited);
+        assert_eq!(Auto.sample(true, reading(0, 100)), limited);
         let almost = limited
-            .sample(false, Some(0.010))
-            .sample(false, Some(0.000));
+            .sample(false, reading(1, 100))
+            .sample(false, reading(0, 100));
         assert_eq!(
             almost,
             Limited {
@@ -147,10 +156,10 @@ mod tests {
             }
         );
         assert_eq!(almost.sample(false, None), limited);
-        assert_eq!(almost.sample(false, Some(1.0 / 99.0)), limited);
-        assert_eq!(almost.sample(false, Some(0.010)), Auto);
-        assert_eq!(Auto.sample(false, Some(0.049)), Auto);
-        assert_eq!(Saving.sample(true, Some(0.090)), Saving);
-        assert_eq!(Saving.sample(false, Some(0.000)), Saving);
+        assert_eq!(almost.sample(false, reading(1, 99)), limited);
+        assert_eq!(almost.sample(false, reading(1, 100)), Auto);
+        assert_eq!(Auto.sample(false, reading(49, 1000)), Auto);
+        assert_eq!(Saving.sample(true, reading(9, 100)), Saving);
+        assert_eq!(Saving.sample(false, reading(0, 100)), Saving);
     }
 }

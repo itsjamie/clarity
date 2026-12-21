@@ -7,6 +7,9 @@ use gst::prelude::*;
 pub struct ScreenStats {
     pub width: u32,
     pub height: u32,
+    /// Use the actual count for recovery. A slow screen can advance
+    /// even when its displayed frame rate rounds to zero.
+    pub decoded_frames: u64,
     pub fps: u32,
     pub kbps: u32,
     pub loss: Option<PacketLoss>,
@@ -172,6 +175,7 @@ impl Interval {
         let stats = ScreenStats {
             width: self.width,
             height: self.height,
+            decoded_frames: self.frames,
             fps: (self.frames as f64 / seconds).round() as u32,
             kbps: (self.bytes as f64 * 0.008 / seconds).round() as u32,
             loss: PacketLoss::new(self.lost, self.expected),
@@ -204,6 +208,16 @@ mod tests {
     }
 
     #[test]
+    fn slow_text_progress_is_distinct_from_an_interval_without_frames() {
+        let mut window = Interval::default();
+        window.frame(960, 540);
+        let slow = window.sample_at(window.since + Duration::from_secs(3));
+        assert_eq!((slow.fps, slow.decoded_frames), (0, 1));
+        let stalled = window.sample_at(window.since + Duration::from_secs(3));
+        assert_eq!((stalled.fps, stalled.decoded_frames), (0, 0));
+    }
+
+    #[test]
     fn wrap_reordering_and_duplicates_are_not_loss() {
         let mut window = Interval::default();
         for seq in [65533, 65535, 65534, 65534, 0, 1, 1, 2, 3, 4, 5, 6] {
@@ -218,6 +232,7 @@ mod tests {
             ScreenStats {
                 width: 640,
                 height: 360,
+                decoded_frames: 48,
                 fps: 24,
                 kbps: 40,
                 loss: PacketLoss::new(0, 10)

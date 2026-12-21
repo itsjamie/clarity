@@ -611,6 +611,15 @@ do not establish a public concurrency or bandwidth guarantee.
   six capped intervals passed with 1.40 s of completed Motion freezes.
   Both screens regained full resolution and frame rate 12.14 s after
   the cap lifted. This was a single 12-second cap on one machine.
+- [x] Phase 4. Regression tests in both clients reproduced automatic
+  upgrades during decoder stalls. Recovery now requires frame progress
+  when measured. A ten-profile [loopback test](VOICE-LAB.md#constrained-viewer)
+  with continuous synthetic audio and a one-minute 1.2 Mbps cap passed
+  4, 2, 4, 5 and 6 intervals per window. Peak microphone silence was
+  8 ms. Full playback returned after 14.20 s. Motion freezes totaled
+  5.44 s during the cap. No capped Motion interval with ten or more
+  received packets and at most 1% loss had zero decoded frames in this
+  run, so the run cannot establish a reduction in freezes from this fix.
 - [ ] Phase 4. Make sustained congestion handling reliable. An earlier
   media run missed a window. The latest minute-long caps still recorded
   9.18 seconds of Motion freezes with media and 5.65 with padding.

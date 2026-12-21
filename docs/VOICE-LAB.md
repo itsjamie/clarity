@@ -479,6 +479,17 @@ positive, intermediate frames reached the compositor, so the full span
 cannot be attributed to a stall. These events supplement Chromium's
 freeze counter. A low-rate Text stream can legitimately have long gaps.
 
+A recorded two-second Motion interval received 66 packets with zero
+reported packet loss and no decoded frames. The next interval reported
+3,124 ms of completed freezes. A packet-only check would count that
+first interval toward a quality upgrade. Both viewers now require a
+decoded frame in each of three consecutive low-loss recovery intervals
+when frame counts are available. They use frame counts before rounding
+fps so a single Text update still counts. A browser that never supplies
+decoded frame counts uses loss alone. A stalled interval breaks recovery
+without forcing a new downgrade. These rules cannot detect a stall
+that begins and ends between two advancing frame counts.
+
 In a Windows ten-profile continuous-input run with the minute-long cap,
 Motion returned to Auto 20.64 s after the baseline reading. Its first
 1920-wide frame appeared at 26.25 s. A 2.52 s gap began at 26.75 s

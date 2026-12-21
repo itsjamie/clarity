@@ -126,7 +126,9 @@ export class ShareViewer {
           monitor.previous = undefined;
           monitor.stats = undefined;
         }
-        this.#apply(publication, monitor, { kind: 'sample', speech, loss: monitor.stats?.loss });
+        this.#apply(publication, monitor, {
+          kind: 'sample', speech, loss: monitor.stats?.loss, decoded: monitor.stats?.decoded,
+        });
       }
     };
   }

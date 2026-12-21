@@ -886,7 +886,9 @@ There is no automatic redial. The next user action can open a new socket.
   starts Auto for each new subscription. A loss estimate of at least 5%
   limits that screen, or all automatic screens for audible microphone
   loss. Three consecutive video samples at or below 1% lift the limit.
-  Missing samples break recovery. Saving keeps the low layer until Auto.
+  Missing samples or zero decoded frames break recovery. Use actual
+  frame counts so slow Text updates count even at a rounded zero fps.
+  Saving keeps the low layer until Auto.
   Only commands matching the participant and live frame slot apply.
   Stop, replacement and recovery discard quality and measurements.
 - [Native RTP intervals](../crates/clarity-media/src/voice_rx/metrics.rs)
@@ -932,7 +934,10 @@ There is no automatic redial. The next user action can open a new socket.
   a retired period cannot set a baseline or reduce quality. Only samples
   from the same uninterrupted period can contribute a loss estimate.
   Three consecutive video samples with at most one percent loss lift the
-  cap. A sample needs at least ten packets.
+  cap. A sample needs at least ten packets. If the browser reports
+  decoded frames, that counter must advance in each recovery interval.
+  No progress, a reset or a change in counter availability breaks the
+  streak. When both readings omit the counter, use packet loss alone.
   Manual saving keeps the low layer until Auto. Removing the subscription
   discards the monitor and its counters, even if another screen stays
   open. Samples compare the same track object across reads. Reusing a

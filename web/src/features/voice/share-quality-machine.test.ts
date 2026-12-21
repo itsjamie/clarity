@@ -11,6 +11,9 @@ it('limits a lossy screen and waits for three consecutive healthy windows', () =
   expect(recovering).toMatchObject({ kind: 'limited', healthy: 2 });
   expect(adapt(recovering, { ...good, loss: undefined })).toEqual(limited);
   expect(adapt(recovering, { ...good, loss: 0.02 })).toEqual(limited);
+  expect(adapt(recovering, { ...good, decoded: 0 })).toEqual(limited);
+  expect(adapt(recovering, { ...good, decoded: 1 })).toEqual(auto);
+  expect(adapt(auto, { ...good, decoded: 0, loss: 0.05 })).toEqual(limited);
   expect(adapt(recovering, good)).toEqual(auto);
   expect(adapt(auto, good)).toBe(auto);
 });
@@ -30,7 +33,10 @@ it('protects speech even without video samples and preserves manual savings', ()
 it('reports interval rates without attributing counter resets or tiny samples to loss', () => {
   const before = { timestamp: 100, ssrc: 1, packetsReceived: 20, packetsLost: 1, bytesReceived: 10, framesDecoded: 4 };
   const now = { timestamp: 2100, ssrc: 1, packetsReceived: 115, packetsLost: 6, bytesReceived: 250010, framesDecoded: 64 };
-  expect(interval(now, before)).toEqual({ fps: 30, kbps: 1000, loss: 0.05 });
+  expect(interval(now, before)).toEqual({ fps: 30, decoded: 60, kbps: 1000, loss: 0.05 });
+  expect(interval({ ...now, timestamp: 2200, framesDecoded: 5 }, before)).toMatchObject({ fps: 0, decoded: 1 });
+  expect(interval({ ...now, framesDecoded: 0 }, before)).toMatchObject({ fps: undefined, decoded: 0 });
+  expect(interval({ ...now, framesDecoded: undefined }, before).decoded).toBe(0);
   expect(interval(now)).toEqual({});
   for (const change of [{ timestamp: 50 }, { timestamp: 15000 }, { ssrc: 2 }, { packetsReceived: 0 }, { bytesReceived: 0 }]) {
     expect(interval({ ...now, ...change }, before)).toEqual({});
