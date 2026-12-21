@@ -105,6 +105,15 @@ jobs:
       - name: Rust tests
         run: cargo test --workspace --all-features --locked
 
+      - name: Exercise live group writes on a full filesystem
+        run: |
+          set -euo pipefail
+          test_binary=$(cargo test --locked -p clarity-server --test presence --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "presence" and .profile.test) | .executable')
+          image=$(tar -cf - --files-from /dev/null | docker import -)
+          trap 'docker image rm "$image" >/dev/null' EXIT
+          bash scripts/test-group-workload.sh "$test_binary" "$image"
+
       - name: Verify native TURN rotation over TCP
         run: bash deploy/coturn/test-relay.sh native
 

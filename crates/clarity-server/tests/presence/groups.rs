@@ -97,11 +97,18 @@ async fn run_as(
         .unwrap(),
     )
     .await;
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            if frame.is_ping() {
+                socket.flush().await.unwrap();
+                continue;
+            }
+            break frame;
+        }
+    })
+    .await
+    .unwrap();
     let response: GroupResponse = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert_eq!(response.request_id, 42);
     match response.result {
@@ -115,6 +122,42 @@ async fn list(socket: &mut ClientWebSocket) -> Vec<GroupSnapshot> {
         panic!()
     };
     groups
+}
+
+#[tokio::test]
+async fn shared_group_budget_does_not_raise_the_per_socket_limit() {
+    use tower::ServiceExt;
+    let owner = Identity::new();
+    let (server, state) = start_configured(":memory:".as_ref(), &owner, |config| {
+        config.signal_rate_limit = 2;
+        config.group_command_rate_limit = 3;
+    })
+    .await;
+    let mut a = login(&server, &owner).await;
+    let mut b = login(&server, &Identity::new()).await;
+    for _ in 0..2 {
+        assert!(list(&mut a).await.is_empty());
+    }
+    assert_eq!(run(&mut a, Cmd::List).await, Err(GroupError::RateLimited));
+    assert!(list(&mut b).await.is_empty());
+    assert_eq!(run(&mut b, Cmd::List).await, Err(GroupError::RateLimited));
+    let response = clarity_server::metrics::router(state)
+        .oneshot(
+            http::Request::get("/metrics")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .any(|l| l == "clarity_group_rate_limited_total 2")
+    );
 }
 
 #[tokio::test]

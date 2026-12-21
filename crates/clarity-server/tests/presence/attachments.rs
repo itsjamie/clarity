@@ -144,3 +144,127 @@ async fn file_socket_commits_only_complete_authorized_uploads_and_checks_each_do
     state.shutdown_presence().await;
     std::fs::remove_file(path).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an isolated 8 MiB tmpfs, see docs/GROUP-RECOVERY.md"]
+async fn live_writes_recover_after_enospc() {
+    use std::{fs, io::Write, path::Path};
+    // Only write to an empty, dedicated mount. Cap even a misconfigured
+    // drill at 8 MiB of padding. Never fill the runner's temporary directory.
+    let root = Path::new("/clarity-drill");
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
+    assert!(mounts.lines().any(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        fields.next() == Some("/clarity-drill")
+            && fields.next() == Some("tmpfs")
+            && fields
+                .next()
+                .unwrap()
+                .split(',')
+                .any(|item| item == "size=8192k")
+    }));
+    assert!(fs::read_dir(root).unwrap().next().is_none());
+    let path = root.join("groups.db");
+    let owner = Identity::new();
+    let (server, state) = start(&path, &owner).await;
+    let mut chat = login(&server, &owner).await;
+    run(&mut chat, Cmd::Create { name: "Lab".into() })
+        .await
+        .unwrap();
+    let group = list(&mut chat).await.remove(0);
+    let group_id = group.id;
+    let channel_id = group
+        .channels
+        .into_iter()
+        .find(|c| c.kind == clarity_protocol::ChannelKind::Text)
+        .unwrap()
+        .id;
+    let post = |body: &str| Cmd::PostMessage {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        body: body.into(),
+        nonce: uuid::Uuid::new_v4().to_string(),
+        reply_to: None,
+    };
+    let history = Cmd::History {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        before: None,
+    };
+    run(&mut chat, post("retained")).await.unwrap();
+    let initial = run(&mut chat, history.clone()).await.unwrap();
+    let upload = FileRequest {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        acting_for: None,
+        action: FileAction::Upload {
+            name: "drill.txt".into(),
+            body: "file".into(),
+            size: 8192,
+            nonce: uuid::Uuid::new_v4().to_string(),
+        },
+    };
+    let chunk = Message::Binary(vec![b'x'; 4096].into());
+    let mut transfer = open(&server, &owner, &upload).await;
+    assert!(matches!(reply(&mut transfer).await, FileResponse::Ready));
+    transfer.send(chunk.clone()).await.unwrap();
+
+    let pad = root.join("padding");
+    let mut filler = fs::File::create_new(&pad).unwrap();
+    let error = filler.write_all(&vec![0u8; 8 * 1024 * 1024]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    drop(filler);
+    transfer.send(chunk.clone()).await.unwrap();
+    assert!(matches!(
+        reply(&mut transfer).await,
+        FileResponse::Error {
+            error: GroupError::Unavailable
+        }
+    ));
+    let retry = post("retry");
+    assert_eq!(
+        run(&mut chat, retry.clone()).await,
+        Err(GroupError::Unavailable)
+    );
+    fs::remove_file(pad).unwrap();
+    assert_eq!(run(&mut chat, history.clone()).await.unwrap(), initial);
+    run(&mut chat, retry).await.unwrap();
+    let mut second = open(&server, &owner, &upload).await;
+    assert!(matches!(reply(&mut second).await, FileResponse::Ready));
+    second.send(chunk.clone()).await.unwrap();
+    second.send(chunk.clone()).await.unwrap();
+    assert!(matches!(
+        reply(&mut second).await,
+        FileResponse::Stored { .. }
+    ));
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
+    drop((state, server, chat, transfer, second));
+
+    let (server, state) = start(&path, &owner).await;
+    let mut chat = login(&server, &owner).await;
+    let GroupReply::Messages { messages, .. } = run(&mut chat, history).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        messages.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+        ["retained", "retry", "file"]
+    );
+    let fetch = FileRequest {
+        action: FileAction::Fetch {
+            message_id: messages[2].id.clone(),
+            preview: false,
+        },
+        ..upload
+    };
+    let mut download = open(&server, &owner, &fetch).await;
+    assert!(matches!(
+        reply(&mut download).await,
+        FileResponse::Content { size: 8192, .. }
+    ));
+    assert_eq!(frame(&mut download).await, chunk);
+    assert_eq!(frame(&mut download).await, chunk);
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
+}

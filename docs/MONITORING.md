@@ -47,6 +47,11 @@ the intended instance is serving groups before interpreting a quiet graph.
   (`clarity_group_expiry_errors_total`) triggers the storage alert after
   one minute. Check disk space, permissions and voice configuration.
   Preserve the database and WAL together when investigating failed writes.
+- `clarity_group_rate_limited_total` counts group commands refused by
+  the socket, shared source or recovery budget. Check for synchronized
+  polling behind one address and repeated recovery attempts. Consult
+  [shared address sizing](CAPACITY.md#shared-address-workload) before
+  changing the source allowance.
 - `clarity_group_file_transfers` counts occupied slots out of four.
   `clarity_group_file_busy_total` counts attempts denied a slot. Check for
   slow transfers and retry with backoff.

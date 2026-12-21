@@ -23,6 +23,46 @@ membership every thirty seconds can consume about 210 commands per minute
 before user actions. Leave headroom for joins, refresh and retries.
 The write trial uses the default command budget without background polls.
 
+## Shared address workload
+
+Use the [Linux test binary and isolated container](GROUP-RECOVERY.md#live-writes-when-disk-space-runs-out)
+and run the following from the repository root.
+
+```sh
+bash scripts/test-group-workload.sh "$test_binary" clarity-share:ci 240
+bash scripts/test-group-workload.sh "$test_binary" clarity-share:ci 600
+```
+
+Fifteen authenticated WebSocket clients share a source address. Every
+five seconds one posts and all fifteen request history. Fourteen readers
+acknowledge the new post. All clients request their groups every thirty
+seconds. Each run has 36 rounds over 175 seconds. Setup shares the same
+rolling window but is excluded from the latency and command counts.
+Clients keep trying on schedule after rate limiting. Rejected posts
+produce no read acknowledgements. Deliveries count readers that fetched
+the matching post, even if the subsequent read marker was rate limited.
+
+On Hetzner, the default 240-command budget admitted 690 commands after
+setup and limited 256. It accepted 21 of 36 posts and delivered 280 of 504
+possible reader copies. Posting resumed on the original connections after
+older charges expired. Accepted commands had 53.6 ms p95 latency.
+
+With a 600-command shared allowance and a 240-command socket limit, the
+same workload completed 1,170 measured commands without rate limiting.
+All 36 posts reached all 14 other readers (504 deliveries). Median
+request latency was 30.3 ms, p95 was 69.2 ms and maximum was 109.6 ms.
+The separate 150-write burst took 1.19 seconds on this host during a
+two-thread test run. Its p95 was 130.6 ms.
+
+For a private group expecting 15 active chat clients behind one address,
+trial `GROUP_COMMAND_RATE_LIMIT=600` while keeping `SIGNAL_RATE_LIMIT=240`.
+The override only changes the shared command allowance. A single socket
+remains capped and recovery, file and connection limits remain separate.
+Check queue pressure and rate-limit counters before increasing exposure.
+These debug measurements used container loopback, a tmpfs database,
+a one-CPU quota and 128 MiB memory limit. They do not include network
+delay, physical disk latency, UI rendering, voice or retransmission.
+
 ## Admission limits
 
 All budgets are per server process. Rate limits use an IPv4 address or

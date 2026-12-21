@@ -310,6 +310,11 @@
           "expr": "increase(clarity_group_expiry_errors_total[5m])",
           "refId": "D",
           "legendFormat": "Expiry failures"
+        },
+        {
+          "expr": "increase(clarity_group_rate_limited_total[5m])",
+          "refId": "E",
+          "legendFormat": "Rate limited commands"
         }
       ]
     }

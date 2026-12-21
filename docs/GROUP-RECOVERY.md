@@ -158,3 +158,27 @@ The Rust tests also
 exercise SQLite's page limit, an open write transaction, schema conflict,
 migration retry, rollback and access checks. These checks do not verify
 the operator's off-host keys or replace an actual release rehearsal.
+
+### Live writes when disk space runs out
+
+On Linux with local Docker, run the following from the repository root.
+The second argument is a local scratch-based image, such as the production
+image built by the container job. The test replaces its entry point with
+the trusted presence test binary. The runner binds the executable and
+its shared libraries read-only and disables external networking.
+
+```sh
+set -euo pipefail
+test_binary=$(cargo test --locked -p clarity-server --test presence --no-run --message-format=json |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "presence" and .profile.test) | .executable')
+bash scripts/test-group-workload.sh "$test_binary" clarity-share:ci
+```
+
+The server and authenticated clients communicate over container loopback.
+The fixture requires an empty 8 MiB tmpfs at /clarity-drill. It fills
+that mount halfway through an upload, checks that both file and message
+writes return Unavailable, releases the padding and verifies prior history.
+The clients retry both writes with their original nonces. A fresh server
+must see each message once and return the complete attachment. This
+measures recovery on one filesystem with healthy storage after cleanup.
+It cannot establish behavior after corruption or a failed physical disk.

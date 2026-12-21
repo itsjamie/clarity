@@ -38,6 +38,7 @@ pub struct AppConfig {
     pub websocket_connection_rate_limit: u32,
     pub auth_rate_limit: u32,
     pub signal_rate_limit: u32,
+    pub group_command_rate_limit: u32,
     pub turn: TurnConfig,
 }
 
@@ -139,6 +140,7 @@ impl AppConfig {
             turn_urls.push(format!("turns:{turn_host}:{turns_port}?transport=tcp"));
         }
 
+        let signal_rate_limit = env_parse("SIGNAL_RATE_LIMIT", 240_u32)?;
         let config = Self {
             environment,
             bind_address,
@@ -194,7 +196,11 @@ impl AppConfig {
             room_creation_rate_limit: env_parse("ROOM_CREATION_RATE_LIMIT", 10_u32)?,
             websocket_connection_rate_limit: env_parse("JOIN_RATE_LIMIT", 60_u32)?,
             auth_rate_limit: env_parse("AUTH_RATE_LIMIT", DEFAULT_AUTH_RATE_LIMIT)?,
-            signal_rate_limit: env_parse("SIGNAL_RATE_LIMIT", 240_u32)?,
+            signal_rate_limit,
+            group_command_rate_limit: group_budget(
+                &env_string("GROUP_COMMAND_RATE_LIMIT", ""),
+                signal_rate_limit,
+            )?,
             turn: TurnConfig {
                 urls: turn_urls,
                 shared_secret: turn_secret,
@@ -236,10 +242,11 @@ impl AppConfig {
             self.websocket_connection_rate_limit,
             self.auth_rate_limit,
             self.signal_rate_limit,
+            self.group_command_rate_limit,
         ]
         .contains(&0)
         {
-            bail!("Room, join, authentication and signal rate limits must be positive");
+            bail!("Room, join, authentication, group and signal rate limits must be positive");
         }
         if !self.room_actor.presenter_resume_grace.is_positive()
             || !self.room_actor.viewer_resume_grace.is_positive()
@@ -329,6 +336,15 @@ fn url_authority(url: &Url) -> Option<String> {
     })
 }
 
+fn group_budget(raw: &str, fallback: u32) -> Result<u32> {
+    if raw.is_empty() {
+        return Ok(fallback);
+    }
+    raw.parse::<std::num::NonZeroU32>()
+        .map(std::num::NonZeroU32::get)
+        .context("GROUP_COMMAND_RATE_LIMIT must be a positive integer")
+}
+
 fn env_string(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.to_owned())
 }
@@ -377,6 +393,15 @@ fn tls_enabled(cert: &str, key: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_budget_defaults_to_existing_signal_limit_and_rejects_invalid_overrides() {
+        assert_eq!(group_budget("", 121).unwrap(), 121);
+        assert_eq!(group_budget("600", 240).unwrap(), 600);
+        for value in ["0", "-1", "x", "4294967296"] {
+            assert!(group_budget(value, 240).is_err());
+        }
+    }
+
     #[test]
     fn advertise_turns_only_with_complete_certificate_configuration() {
         assert!(!tls_enabled("", "").unwrap());

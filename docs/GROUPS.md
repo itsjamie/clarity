@@ -366,8 +366,12 @@ and associates invitations with the issuing device until removed.
 ## Limits and recovery
 
 The database worker has 64 queue slots and a two-second busy timeout.
-Requests are limited to 4 KiB and share the configured per-IP group command
-budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
+Group command frames are limited to 4 KiB. Each socket is capped at
+`SIGNAL_RATE_LIMIT` commands per minute. The combined limit for all group
+sockets on one IPv4 address or IPv6 /64 is `GROUP_COMMAND_RATE_LIMIT`.
+Unset or empty inherits `SIGNAL_RATE_LIMIT` (default 240). See the
+[shared-address workload](CAPACITY.md#shared-address-workload) before
+changing it. The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.

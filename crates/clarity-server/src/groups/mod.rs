@@ -49,6 +49,7 @@ struct Counters {
     unavailable: AtomicU64,
     expiry_errors: AtomicU64,
     transfers_full: AtomicU64,
+    rate_limited: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -185,9 +186,13 @@ enum Job {
 
 impl Groups {
     // Never enqueue a database read to diagnose a blocked worker.
-    pub(crate) fn metrics(&self) -> [(&'static str, u64); 10] {
+    pub(crate) fn metrics(&self) -> [(&'static str, u64); 11] {
         let limit = self.queue.max_capacity();
         [
+            (
+                "group_rate_limited_total",
+                self.counters.rate_limited.load(Relaxed),
+            ),
             ("group_worker_up", u64::from(!self.queue.is_closed())),
             ("group_queue_capacity", limit as u64),
             ("group_queue_depth", (limit - self.queue.capacity()) as u64),
@@ -634,6 +639,7 @@ async fn serve(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heartbeat = Heartbeat::Idle;
+    let mut commands = crate::rate_limit::SessionRateLimiter::per_minute(config.signal_rate_limit);
     let changes = &groups.online.changes;
     let mut refresh = tokio::time::interval(std::time::Duration::from_secs(1));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -722,21 +728,22 @@ async fn serve(
             let revision = changes.revision();
             let selected = request.acting_for.clone();
             let marking = matches!(request.command, GroupCommand::MarkRead { .. });
-            let mut result =
-                if state
+            let mut result = if commands.check()
+                && state
                     .rate_limits
-                    .check("group-commands", &ip, config.signal_rate_limit)
-                    && (!matches!(request.command, GroupCommand::Recover { .. })
-                        || state
-                            .rate_limits
-                            .check("group-recovery", &ip, config.auth_rate_limit))
-                {
-                    groups
-                        .execute(&session, &code, key, request.acting_for, request.command)
-                        .await
-                } else {
-                    Err(GroupError::RateLimited)
-                };
+                    .check("group-commands", &ip, config.group_command_rate_limit)
+                && (!matches!(request.command, GroupCommand::Recover { .. })
+                    || state
+                        .rate_limits
+                        .check("group-recovery", &ip, config.auth_rate_limit))
+            {
+                groups
+                    .execute(&session, &code, key, request.acting_for, request.command)
+                    .await
+            } else {
+                groups.counters.rate_limited.fetch_add(1, Relaxed);
+                Err(GroupError::RateLimited)
+            };
             if let Ok(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) =
                 &mut result
             {

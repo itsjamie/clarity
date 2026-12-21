@@ -406,10 +406,20 @@ do not establish a public concurrency or bandwidth guarantee.
   and the separately recorded SHA-256. Schema 15, foreign keys, membership,
   message text and all 294,912 attachment bytes matched. Temporary keys
   and staging files were removed. All five services retained their uptime.
+- [x] Phase 6. [Live disk exhaustion](GROUP-RECOVERY.md#live-writes-when-disk-space-runs-out).
+  An isolated Hetzner Linux test filled an 8 MiB tmpfs during an upload.
+  The upload and chat post both returned Unavailable. After space returned,
+  history was unchanged. Both retries succeeded on the same running server.
+  A restart preserved exactly three posts and all 8,192 attachment bytes.
+- [x] Phase 6. [Shared-address pressure and recovery](CAPACITY.md#shared-address-workload).
+  Fifteen Linux clients sharing the default allowance hit rate limits,
+  then resumed posting on the same sockets. At 600 commands per source
+  and 240 per socket all 504 expected deliveries succeeded in 36 rounds.
+  The isolated run left staging configuration and service uptime intact.
 - [ ] Phase 6. Rehearse a clean host with the operator's encrypted backup and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and
-  alert delivery, live write exhaustion and sustained concurrent load limits.
+  alert delivery, physical storage latency and sustained mixed WAN load.
 - [x] Phase 6. [Mixed-media trial](VOICE-LAB.md#mixed-voice-screen-and-chat-endurance).
   A 30-second Windows loopback pilot delivered all 91 audio paths, two
   1080p shares (median 10.0 and 29.5 fps) and two chat probes (1.90 and

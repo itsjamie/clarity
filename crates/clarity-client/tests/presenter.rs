@@ -87,6 +87,7 @@ fn test_config(address: SocketAddr) -> AppConfig {
         websocket_connection_rate_limit: 100,
         auth_rate_limit: 100,
         signal_rate_limit: 10_000,
+        group_command_rate_limit: 10_000,
         turn: TurnConfig {
             urls: vec!["stun:turn.example.test:3478".into()],
             shared_secret: SecretString::from(
