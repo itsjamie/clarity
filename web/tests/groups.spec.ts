@@ -544,6 +544,41 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
   }
 });
 
+function startVoicePeer(tag: string, chat: boolean) {
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const executable = tag ? 'voice_picker_peer' : 'voice_peer';
+  const peer = spawn(resolve('../target/debug/examples', executable + suffix), [], {
+    windowsHide: true, env: { ...process.env, CLARITY_TEST_CHANNEL: chat ? '1' : undefined, CLARITY_PICKER_TAG: tag },
+  });
+  let output = '';
+  let failure: Error | undefined;
+  peer.on('error', (error) => { failure = error; });
+  peer.stdout.setEncoding('utf8').on('data', (text: string) => { output += text; });
+  peer.stderr.setEncoding('utf8').on('data', (line: string) => {
+    const reason = /reason[^"]*"([a-z ]+)"/u.exec(line)?.[1];
+    if (reason) output += reason + '\n';
+    const lab = /voice_lab.rs:(\d+):/u.exec(line);
+    if (lab) failure = new Error('Native voice fixture failed on line ' + lab[1]);
+    const at = /voice_picker_peer.rs:(\d+):/u.exec(line);
+    if (at) failure = new Error('Windows picker fixture failed on line ' + at[1]);
+  });
+  const read = () => {
+    if (failure) throw failure;
+    if (peer.exitCode) throw new Error('Voice peer exited with code ' + peer.exitCode);
+    return output;
+  };
+  const wait = async (event: string, from = 0) => {
+    const current = () => read().slice(from);
+    await expect.poll(() => current().includes(event) || current().includes('Ended') || current().includes('Sharing(Failed)'), { timeout: 18_000, message: 'Expected ' + event }).toBe(true);
+    expect(current()).toContain(event);
+  };
+  const close = () => {
+    peer.stdin.end();
+    if (peer.pid && peer.exitCode === null && peer.signalCode === null) peer.kill();
+  };
+  return { peer, read, wait, close };
+}
+
 test('voice relay process restart releases both microphones until explicit unmute', async ({ page, browser, baseURL }) => {
   const config = process.env.CLARITY_RESTART_CONFIG;
   test.skip(!config, 'Requires the isolated --restart lab');
@@ -552,8 +587,9 @@ test('voice relay process restart releases both microphones until explicit unmut
   const start = () => spawn(binary, ['--bind', '127.0.0.1'], {
     windowsHide: true, stdio: 'ignore', env: { ...process.env, LIVEKIT_CONFIG: config },
   });
-  const other = await browser.newPage({ baseURL });
-  const users = [page, other];
+  const other = process.env.CLARITY_VOICE_NATIVE === '1' ? undefined : await browser.newPage({ baseURL });
+  const users = other ? [page, other] : [page];
+  let native: ReturnType<typeof startVoicePeer> | undefined;
   let relay = start();
   async function ready() {
     await once(relay, 'spawn');
@@ -571,8 +607,17 @@ test('voice relay process restart releases both microphones until explicit unmut
   }
   const connected = (user: Page) => user.getByText('Voice connected', { exact: true });
   async function talk() {
+    const mark = native?.read().length;
     for (const user of users) {
       await user.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    }
+    if (native) {
+      // Keep the native mic muted while verifying playback after rejoin.
+      await native.wait('\nAudio\n', mark);
+      expect(native.read().slice(mark)).not.toContain('Publishing');
+      expect(await receivedEnergy(page)).toBe(0);
+      native.peer.stdin.write('speak\n');
+      await native.wait('Publishing', mark);
     }
     await Promise.all(users.map(async user => {
       const baseline = await receivedEnergy(user);
@@ -593,27 +638,36 @@ test('voice relay process restart releases both microphones until explicit unmut
     const group = page.getByRole('region', { name });
     await group.getByRole('button', { name: 'Create invitation' }).click();
     const invite = await group.locator('[role=status] input[readonly]').inputValue();
-    await other.goto('/onboarding');
-    await other.getByRole('button', { name: 'Create my identity' }).click();
-    await expect(other).toHaveURL('/');
-    await other.goto('/groups');
-    await other.getByLabel('Invitation code', { exact: true }).fill(invite);
-    await other.getByRole('button', { name: 'Join group' }).click();
+    if (other) {
+      await other.goto('/onboarding');
+      await other.getByRole('button', { name: 'Create my identity' }).click();
+      await expect(other).toHaveURL('/');
+      await other.goto('/groups');
+      await other.getByLabel('Invitation code', { exact: true }).fill(invite);
+      await other.getByRole('button', { name: 'Join group' }).click();
+    } else {
+      native = startVoicePeer('', false);
+      native.peer.stdin.write(invite + '\n');
+      await native.wait('Connected');
+    }
     for (const user of users) {
       await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
       await expect(connected(user)).toBeVisible({ timeout: 12_000 });
     }
     await talk();
     const snapshots = await Promise.all(users.map(async user => ({ user, before: await recoveryCounts(user) })));
+    const loss = native?.read().length;
     const cut = performance.now();
     await stop();
     await Promise.all(users.map(async user => {
       await expect.poll(() => liveMics(user), { timeout: 15_000 }).toBe(0);
       await expect(connected(user)).toHaveCount(0);
     }));
+    await native?.wait('Recovering', loss);
     const muted = performance.now();
     // Keep the process down through the first 1.5 second recovery attempt.
     await new Promise(resolve => setTimeout(resolve, 3000));
+    const restart = native?.read().length;
     relay = start();
     await ready();
     await Promise.all(snapshots.map(async ({ user, before }) => {
@@ -625,14 +679,20 @@ test('voice relay process restart releases both microphones until explicit unmut
       expect(await liveMics(user)).toBe(0);
       await expect(user.getByRole('button', { name: 'Unmute microphone', exact: true })).toBeVisible();
     }));
+    if (native) {
+      await native.wait('Connected', restart);
+      expect(native.read().slice(loss)).not.toContain('Publishing');
+      expect(await receivedEnergy(page)).toBe(0);
+    }
     const restored = performance.now();
     expect(restored - cut).toBeLessThan(60_000);
     await talk();
     console.log('Relay restart ms', { muted: Math.round(muted - cut), rejoined: Math.round(restored - cut),
       unmuteAndAudio: Math.round(performance.now() - restored) });
   } finally {
+    native?.close();
     await stop();
-    await other.close();
+    await other?.close();
   }
 });
 
@@ -1197,34 +1257,8 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   await chat.getByRole('textbox').fill('Browser ready');
   await chat.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(chat.getByText('Browser ready')).toBeVisible();
-  const suffix = process.platform === 'win32' ? '.exe' : '';
   const tag = process.env.CLARITY_TEST_PICKER === '1' ? randomUUID().replaceAll('-', '').slice(0, 16) : '';
-  const executable = tag ? 'voice_picker_peer' : 'voice_peer';
-  const peer = spawn(resolve('../target/debug/examples', executable + suffix), [], {
-    windowsHide: true, env: { ...process.env, CLARITY_TEST_CHANNEL: '1', CLARITY_PICKER_TAG: tag },
-  });
-  let output = '';
-  let failure: Error | undefined;
-  peer.on('error', (error) => { failure = error; });
-  peer.stdout.setEncoding('utf8').on('data', (text: string) => { output += text; });
-  peer.stderr.setEncoding('utf8').on('data', (line: string) => {
-    const reason = /reason[^"]*"([a-z ]+)"/u.exec(line)?.[1];
-    if (reason) output += reason + '\n';
-    const lab = /voice_lab.rs:(\d+):/u.exec(line);
-    if (lab) failure = new Error('Native voice fixture failed on line ' + lab[1]);
-    const at = /voice_picker_peer.rs:(\d+):/u.exec(line);
-    if (at) failure = new Error('Windows picker fixture failed on line ' + at[1]);
-  });
-  const read = () => {
-    if (failure) throw failure;
-    if (peer.exitCode) throw new Error('Voice peer exited with code ' + peer.exitCode);
-    return output;
-  };
-  const wait = async (event: string, from = 0) => {
-    const current = () => read().slice(from);
-    await expect.poll(() => current().includes(event) || current().includes('Ended') || current().includes('Sharing(Failed)'), { timeout: 18_000, message: 'Expected ' + event }).toBe(true);
-    expect(current()).toContain(event);
-  };
+  const { peer, read, wait, close } = startVoicePeer(tag, true);
   const { tone, expectMic, expectIsolated, measure } = await observeSinks(page);
   const nativeScreen = async (command: 'share' | 'motion' | 'sound' | 'picker') => {
     const withAudio = command === 'sound' || command === 'picker';
@@ -1621,8 +1655,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await wait('Ended');
     await expect(page.getByRole('slider', { name: /Volume for/ })).toHaveCount(0);
   } finally {
-    peer.stdin.end();
-    if (peer.pid && peer.exitCode === null && peer.signalCode === null) peer.kill();
+    close();
   }
 });
 

@@ -68,9 +68,9 @@ if (process.env.CLARITY_SOAK_REMOTE === '1' && (!duration || !process.env.CLARIT
 }
 const remote = !!remoteLab || process.env.CLARITY_SOAK_REMOTE === '1';
 const restart = process.argv.includes('--restart');
-if (restart && (remote || duration || relay || process.env.CLARITY_VOICE_NATIVE === '1' ||
+if (restart && (remote || duration || relay || process.env.CLARITY_TEST_PICKER === '1' ||
     process.env.CLARITY_VOICE_MOBILE === '1' || process.env.CLARITY_VOICE_TEN === '1')) {
-  throw new Error('Run the restart test separately with a local browser lab');
+  throw new Error('Run the restart test separately with a local browser or native lab');
 }
 if (remoteLab) {
   const page = await fetch('http://127.0.0.1:3187/onboarding', {

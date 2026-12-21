@@ -133,10 +133,19 @@ keep the original group sockets and remain muted without acquiring any
 new microphone tracks. The final check unmutes both profiles and requires
 increasing audio energy in both directions.
 
-The reported times start at the request to kill the relay. The last
-interval starts when both profiles have rejoined and includes the two
-unmute clicks and polling for audio. These are browser observations on
-one host. They exclude physical microphone, output and WAN behavior.
+For the mixed case, build the [native peer](#native-interoperability),
+set `CLARITY_VOICE_NATIVE=1` and repeat the restart command. Leave port
+3188 free for the native loopback forwarder. One browser and the native
+peer start with two-way audio. After relay loss the browser must release
+capture and the peer must report recovery. After both rejoin, the browser
+unmutes first. The peer must receive fresh decoded audio while it remains
+muted. The test checks for no native publication and zero incoming browser
+audio energy before explicitly unmuting the peer and checking for energy.
+
+The first two times start at the request to kill the relay. The last
+interval starts when both participants have rejoined and includes both
+unmute actions and polling for audio. These measurements on one host
+exclude physical microphone, output and WAN behavior.
 
 ### Touch viewer
 
@@ -347,8 +356,8 @@ actually captures. There is no end-to-end encryption.
 One account can occupy one active seat. Limits are ten per channel and
 64 across the process. Leaving Groups ends the call. Losing either
 socket stops capture and releases the media connection. For an established
-call the browser retries with fresh authorization for up to 60 seconds
-and always rejoins muted. A block prevents sharing
+call the browser and native client retry transient failures with fresh
+authorization for up to 60 seconds and rejoin muted. A block prevents sharing
 a channel and ends both affected sessions if already together. Removal
 from a group or loss of device authority closes affected group sockets.
 Clarity requests participant removal and isolates future joins if it
@@ -356,10 +365,12 @@ cannot confirm cleanup. Loss of the SFU control plane can delay removal
 of existing media transports. Keep voice experimental until failure and
 recovery tests establish the cutoff on the intended host.
 
-The default Compose deployment has no SFU. A separate container's
-loopback interface is unreachable from the app without a shared network
-namespace. Public media ports, WAN TURN, host firewall policy, monitoring,
-native clients and Internet reliability remain unverified.
+The default Compose deployment has no SFU. The [optional voice overlay](DEPLOYMENT.md#optional-group-voice)
+shares the app's network namespace so Clarity can reach the relay on
+loopback. Before opening access, verify the public media path, WAN TURN,
+firewall policy, alerts and real devices on the intended networks.
+The local restart tests cover loss of the whole relay process. They do
+not establish how long existing media continues during a control-only outage.
 
 ## Native interoperability
 

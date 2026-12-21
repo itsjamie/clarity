@@ -200,6 +200,13 @@ do not establish a public concurrency or bandwidth guarantee.
   Group sockets stayed open. No fresh capture occurred before manual
   unmute. Both unmute actions and detection of rising received audio
   energy in both directions took another 442–460 ms.
+- [x] Phase 2. Three Windows loopback [mixed relay restarts](VOICE-LAB.md#relay-process-restart)
+  paired Chromium with the native GStreamer peer. Browser capture stopped
+  and native recovery was observed within 879 ms. Both rejoined muted
+  in 6,903–6,912 ms including the three-second hold. The native peer
+  received audio while muted and Chromium reported zero incoming energy
+  before native unmute. The two unmute actions and audio checks took
+  877–891 ms. These timings include polling and use synthetic devices.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,
