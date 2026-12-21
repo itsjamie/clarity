@@ -1,4 +1,4 @@
-use super::{Roster, VoicePeer, lk};
+use super::{Roster, ScreenQuality, ScreenStats, VoicePeer, lk};
 use clarity_media::FrameSink;
 use std::sync::Arc;
 
@@ -26,6 +26,8 @@ pub enum RemoteScreen {
         audio: Option<String>,
         frames: FrameSink,
         volume: u16,
+        quality: ScreenQuality,
+        stats: Option<ScreenStats>,
     },
 }
 
@@ -48,6 +50,8 @@ impl PartialEq for RemoteScreen {
                     frames,
                     audio,
                     volume,
+                    quality,
+                    stats,
                 },
                 Self::Watching {
                     sid: other,
@@ -55,11 +59,15 @@ impl PartialEq for RemoteScreen {
                     audio: sound,
                     frames: slot,
                     volume: level,
+                    quality: mode,
+                    stats: reading,
                 },
             ) => {
                 sid == other
                     && paused == mute
                     && audio == sound
+                    && quality == mode
+                    && stats == reading
                     && volume == level
                     && Arc::ptr_eq(frames, slot)
             }
@@ -98,6 +106,8 @@ impl RemoteScreen {
                 sid,
                 frames,
                 volume,
+                quality,
+                stats,
                 ..
             } = &peer.screen
             && sid == &track.sid
@@ -108,6 +118,8 @@ impl RemoteScreen {
                 frames: frames.clone(),
                 audio,
                 volume: *volume,
+                quality: *quality,
+                stats: if track.muted { None } else { *stats },
             };
         }
         Self::Available {
@@ -199,6 +211,8 @@ impl Roster {
                         frames: FrameSink::default(),
                         audio: audio.clone(),
                         volume: 100,
+                        quality: ScreenQuality::default(),
+                        stats: None,
                     },
                     sid.clone(),
                 )
@@ -244,6 +258,67 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn automatic_layer_requests_are_scoped_to_each_current_publication() {
+        use super::super::Out;
+        let mut roster = Roster {
+            local: "local".into(),
+            peers: Default::default(),
+        };
+        roster.update(vec![participant("alice", "a"), participant("bob", "b")]);
+        let alice = roster.peer("alice").unwrap().clone();
+        let bob = roster.peer("bob").unwrap().clone();
+        assert!(roster.quality(&alice, true).is_none());
+        roster.watch(&alice, true).unwrap();
+        roster.watch(&bob, true).unwrap();
+        let active = roster.peer("alice").unwrap().clone();
+        let check = |message: Out, id: &str, layer: lk::VideoQuality| {
+            let Out::TrackSetting(setting) = message else {
+                panic!("expected layer request")
+            };
+            assert_eq!(setting.track_sids, [id]);
+            assert_eq!(setting.quality(), layer);
+            assert!(!setting.disabled);
+        };
+        let readings = [(
+            "a".into(),
+            ScreenStats {
+                loss_permille: Some(55),
+                ..Default::default()
+            },
+        )];
+        let (changed, mut requests) = roster.sample_screens(false, &readings);
+        assert!(changed);
+        assert_eq!(requests.len(), 1);
+        check(requests.pop().unwrap(), "a", lk::VideoQuality::Low);
+        assert!(roster.sample_screens(false, &readings).1.is_empty());
+        let (_, mut requests) = roster.sample_screens(true, &readings);
+        assert_eq!(requests.len(), 1);
+        check(requests.pop().unwrap(), "b", lk::VideoQuality::Low);
+        check(
+            roster.quality(&active, true).unwrap(),
+            "a",
+            lk::VideoQuality::Low,
+        );
+        assert!(roster.quality(&active, true).is_none());
+        check(
+            roster.quality(&active, false).unwrap(),
+            "a",
+            lk::VideoQuality::High,
+        );
+        roster.watch(&active, false).unwrap();
+        roster.watch(&alice, true).unwrap();
+        assert!(roster.quality(&active, true).is_none());
+        assert!(matches!(
+            roster.peer("alice").unwrap().screen,
+            RemoteScreen::Watching {
+                quality: ScreenQuality::Auto,
+                stats: None,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::{Peer, RemoteScreen, VoiceCommand, VoicePeer, Volume, WATCH_LIMIT};
+use clarity_client::voice::{ScreenQuality, ScreenStats};
 use std::{sync::Arc, time::Duration};
 
 /// Each subscription starts inline. Pop out opens an immediate viewport.
@@ -196,6 +197,64 @@ impl Display {
     }
 }
 
+fn readout(stats: &ScreenStats) -> String {
+    let mut text = format!(
+        "{}×{} · {} fps · {} kbps",
+        stats.width, stats.height, stats.fps, stats.kbps
+    );
+    if let Some(loss) = stats.loss_permille {
+        text.push_str(&format!(" · {:.1}% loss", f64::from(loss) / 10.0));
+    }
+    text
+}
+
+fn quality_controls(ui: &mut egui::Ui, member: &VoicePeer) -> Option<VoiceCommand> {
+    let RemoteScreen::Watching {
+        quality,
+        stats,
+        paused,
+        frames,
+        ..
+    } = &member.screen
+    else {
+        return None;
+    };
+    let saving = matches!(quality, ScreenQuality::Saving);
+    let change = ui
+        .push_id(("quality", Arc::as_ptr(frames)), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let auto = ui.selectable_label(!saving, "Auto");
+                let low = ui
+                    .selectable_label(saving, "Save bandwidth")
+                    .on_hover_text("Request a smaller video layer when available");
+                ((saving && auto.clicked()) || (!saving && low.clicked())).then(|| {
+                    VoiceCommand::ScreenQuality {
+                        peer: member.clone(),
+                        save: !saving,
+                    }
+                })
+            })
+            .inner
+        })
+        .inner;
+    if !paused {
+        if let ScreenQuality::Limited { speech, .. } = quality {
+            ui.small(if *speech {
+                "Reduced to protect voice"
+            } else {
+                "Reduced after video loss"
+            });
+        }
+        if let Some(stats) = stats
+            && stats.width > 0
+            && stats.height > 0
+        {
+            ui.small(readout(stats));
+        }
+    }
+    change
+}
+
 pub(super) fn gallery(
     ui: &mut egui::Ui,
     peers: &mut [Peer],
@@ -214,6 +273,11 @@ pub(super) fn gallery(
         ui.columns(count, |columns| {
             for (column, peer) in columns.iter_mut().zip(&mut screens) {
                 peer.display.show(column, &peer.member);
+                if let Some(command) = quality_controls(column, &peer.member)
+                    && !send(command)
+                {
+                    return None;
+                }
                 if let Some(command) = peer.display.audio_controls(column, &peer.member)
                     && !send(command)
                 {
@@ -252,6 +316,20 @@ mod tests {
     use crate::groups::group_voice::{RemoteMic, roster};
 
     #[test]
+    fn readout_omits_unknown_loss_and_keeps_small_percentages() {
+        let mut stats = ScreenStats {
+            width: 640,
+            height: 360,
+            fps: 26,
+            kbps: 980,
+            loss_permille: None,
+        };
+        assert_eq!(readout(&stats), "640×360 · 26 fps · 980 kbps");
+        stats.loss_permille = Some(7);
+        assert_eq!(readout(&stats), "640×360 · 26 fps · 980 kbps · 0.7% loss");
+    }
+
+    #[test]
     fn late_audio_preserves_mic_activity_and_replacement_cancels_only_the_screen_drag() {
         let frames = clarity_client::FrameSink::default();
         let peer = |audio: Option<&str>, volume| VoicePeer {
@@ -260,6 +338,8 @@ mod tests {
             microphone: RemoteMic::Open,
             screen: RemoteScreen::Watching {
                 sid: "video".into(),
+                quality: ScreenQuality::Auto,
+                stats: None,
                 paused: false,
                 frames: frames.clone(),
                 audio: audio.map(str::to_owned),
@@ -273,7 +353,25 @@ mod tests {
         assert_eq!(first[0].activity, rows[0].activity);
         assert_eq!(first[0].display.sound, Volume::Playing(60));
         assert_eq!(first[0].display.sound.set(23, true), None);
-        let during = roster(&first, vec![peer(Some("one"), 60)]);
+        first[0].display.placement = Placement::Window;
+        let mut update = peer(Some("one"), 60);
+        let RemoteScreen::Watching { quality, stats, .. } = &mut update.screen else {
+            unreachable!()
+        };
+        *quality = ScreenQuality::Limited {
+            speech: true,
+            healthy: 0,
+        };
+        *stats = Some(ScreenStats {
+            width: 320,
+            height: 180,
+            fps: 10,
+            kbps: 400,
+            loss_permille: Some(65),
+        });
+        let during = roster(&first, vec![update]);
+        assert!(during[0].display.placement == Placement::Window);
+        assert_eq!(during[0].activity, first[0].activity);
         assert_eq!(during[0].display.sound, Volume::Dragging(23));
         let mut next = roster(&during, vec![peer(Some("two"), 60)]);
         assert_eq!(next[0].display.sound, Volume::Playing(60));
@@ -293,6 +391,8 @@ mod tests {
             microphone: RemoteMic::Silent,
             screen: RemoteScreen::Watching {
                 sid: format!("video-{sid}"),
+                quality: ScreenQuality::Auto,
+                stats: None,
                 audio: Some(format!("audio-{sid}")),
                 volume: 100,
                 paused: false,
@@ -335,6 +435,8 @@ mod tests {
             microphone: RemoteMic::Silent,
             screen: RemoteScreen::Watching {
                 sid: "video".into(),
+                quality: ScreenQuality::Auto,
+                stats: None,
                 audio: None,
                 volume: 100,
                 paused,

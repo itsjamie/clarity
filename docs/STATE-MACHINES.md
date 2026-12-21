@@ -648,6 +648,19 @@ There is no automatic redial. The next user action can open a new socket.
   [Media routing](../crates/clarity-media/src/voice_rx/screens.rs) checks
   both the latest subscriber offer and the selected participant and
   publication before delivering a decoded frame.
+- [Native screen quality](../crates/clarity-client/src/voice/quality.rs)
+  starts Auto for each new subscription. A loss estimate of at least 5%
+  limits that screen, or all automatic screens for audible microphone
+  loss. Three consecutive video samples at or below 1% lift the limit.
+  Missing samples break recovery. Saving keeps the low layer until Auto.
+  Only commands matching the participant and live frame slot apply.
+  Stop, replacement and recovery discard quality and measurements.
+- [Native RTP intervals](../crates/clarity-media/src/voice_rx/metrics.rs)
+  start empty. The first packet begins sequence tracking. A changed SSRC
+  or discontinuity resets sequence tracking. A 64-packet window corrects
+  late arrivals once. Sampling every two seconds drains counts and retains
+  the highest sequence. Loss requires at least ten expected packets.
+  Replacing a subscription discards its counters.
 - [Desktop screen placement](../crates/clarity-desktop/src/group_screens.rs)
   starts Inline for each subscription. Pop out opens Window. Return or
   window close restores Inline. Pause clears the texture but preserves

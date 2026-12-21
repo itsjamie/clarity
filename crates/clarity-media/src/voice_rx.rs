@@ -21,8 +21,10 @@ use std::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 mod audio;
+mod metrics;
 mod screens;
 use audio::{Binding, Routing};
+pub use metrics::ScreenStats;
 use screens::Screens;
 
 #[derive(Clone)]
@@ -116,6 +118,7 @@ struct Mix {
     routing: Routing,
     lines: HashMap<u32, (String, String)>,
     bindings: HashMap<String, Binding>,
+    microphones: HashMap<String, Arc<Mutex<metrics::Interval>>>,
 }
 
 impl Mix {
@@ -272,6 +275,21 @@ impl VoiceReceiver {
     /// their subscriptions. Removed publications can no longer deliver frames.
     pub fn set_screens(&self, screens: Vec<(String, String, crate::FrameSink)>) {
         self.screens.select(screens);
+    }
+
+    /// Drain interval diagnostics and flag any audible microphone with
+    /// at least five percent packet loss. Screens use publication IDs.
+    pub fn screen_stats(&self) -> (bool, Vec<(String, ScreenStats)>) {
+        let mut speech_loss = false;
+        let mix = self.mix.lock().expect("voice mix");
+        for (pad, metrics) in &mix.microphones {
+            let stats = metrics.lock().expect("microphone stats").sample();
+            if mix.branch_gain(pad) > 0.0 && stats.loss_permille.is_some_and(|loss| loss >= 50) {
+                speech_loss = true;
+            }
+        }
+        drop(mix);
+        (speech_loss, self.screens.stats())
     }
 
     /// Switch to exact LiveKit publication routing. Pass the complete
@@ -466,11 +484,11 @@ fn wire(
     let weak = pipeline.downgrade();
     peer.connect_pad_removed(move |_, pad| {
         let name = pad.name();
-        removed_mix
-            .lock()
-            .expect("voice mix")
-            .bindings
-            .remove(name.as_str());
+        {
+            let mut mix = removed_mix.lock().expect("voice mix");
+            mix.bindings.remove(name.as_str());
+            mix.microphones.remove(name.as_str());
+        }
         if let Some(pipe) = weak.upgrade()
             && let Some(branch) = pipe.by_name(&branch_name(pad))
         {
@@ -541,6 +559,17 @@ fn attach(
         .property::<u32>("mlineindex");
     let participant = owner(pad);
     let binding = mix.lock().expect("voice mix").binding(line, participant);
+    if matches!(binding, Binding::Microphone(..)) {
+        let counter = Arc::new(Mutex::new(metrics::Interval::default()));
+        let name = pad.name();
+        mix.lock()
+            .expect("voice mix")
+            .microphones
+            .insert(name.to_string(), counter.clone());
+        metrics::probe(pad, move |packet| {
+            counter.lock().expect("microphone stats").packet(packet)
+        });
+    }
     if let Some((sid, speech)) = binding.monitor() {
         if speech {
             crate::voice_speech::monitor(&branch, sid.to_owned(), events.clone())?;

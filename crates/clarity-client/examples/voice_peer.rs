@@ -144,8 +144,8 @@ async fn main() {
                         let mid = (frame.height as usize / 2 * frame.width as usize + frame.width as usize / 2) * 4;
                         let pixel = &frame.data[mid..mid+3];
                         if pixel[0]>180 && pixel[2]<60 {println!("Red frame");}
-                        if pixel[1]>180 && pixel[0]<60 {println!("Green frame");}
-                        if pixel[2]>180 && pixel[0]<60 {println!("Blue frame");}
+                        if pixel[1]>180 && pixel[0]<60 {println!("Green frame {}x{}",frame.width,frame.height);}
+                        if pixel[2]>180 && pixel[0]<60 {println!("Blue frame {}x{}",frame.width,frame.height);}
                     }
                 }
             }
@@ -220,6 +220,10 @@ async fn main() {
                     }).expect("selectable screen");
                     assert!(call.send(VoiceCommand::Watch {peer:target.clone(),enable}));
                 }
+                Some(mode @ ("save"|"auto"))=>{
+                    let target = peers.iter().find(|peer|matches!(peer.screen,RemoteScreen::Watching{audio:Some(_),..})).expect("screen with audio");
+                    assert!(call.send(VoiceCommand::ScreenQuality{peer:target.clone(), save:mode=="save"}));
+                }
                 Some(action @ ("silent-screen"|"restore-screen"))=>{
                     let target=peers.iter().find(|peer|matches!(peer.screen,RemoteScreen::Watching{audio:Some(_),..})).expect("display audio");
                     assert!(call.send(VoiceCommand::ScreenVolume{peer:target.clone(),percent:if action=="silent-screen" {0} else {100}}));
@@ -236,6 +240,10 @@ async fn main() {
                 if let VoiceEvent::Roster(list) = event {
                     for remote in &list {
                         println!("RemoteMic {:?}", remote.microphone);
+                        if let RemoteScreen::Watching{stats:Some(sample),audio:Some(_),..}=&remote.screen
+                            && sample.fps>0 && sample.kbps>0 {
+                            println!("Measured {}x{}",sample.width,sample.height);
+                        }
                         println!("{}",match remote.screen {
                             RemoteScreen::None => "Screen absent",
                             RemoteScreen::Available{..} => "Screen available",

@@ -177,6 +177,18 @@ only that screen. **Deafen** silences both screens and incoming voice.
 The screen level survives a pause or replacement of the audio track.
 Starting a new viewing session resets it to 100%.
 
+Choose **Save bandwidth** on either screen to request the smallest
+available video layer. **Auto** lets the relay choose up to full size.
+The desktop client can temporarily lower that ceiling for an individual
+screen after video loss, or for both automatic screens when an audible
+microphone loses packets. The controls show the reason. A source with
+only one layer may stay at the same size.
+
+The readout shows decoded dimensions, decoded frames per second and
+incoming video bitrate including RTP headers. Loss estimates use gaps
+after the jitter buffer. Short samples omit the percentage. These
+measurements stay on your device.
+
 **Pop out** moves a screen to its own window. Close that window or
 choose **Return** to bring it back into the call. **Stop watching**
 releases the video subscription. A pause keeps your selection.

@@ -11,7 +11,7 @@ pub(super) struct Screens(Arc<Mutex<Routes>>);
 
 #[derive(Default)]
 struct Routes {
-    selected: Vec<Selection>,
+    selected: Vec<(Selection, metrics::Interval)>,
     video: HashMap<u32, Option<(String, String)>>,
 }
 
@@ -41,7 +41,31 @@ pub(super) fn publication(media: &gstreamer_sdp::SDPMediaRef) -> Option<(String,
 impl Screens {
     pub(super) fn select(&self, mut selected: Vec<Selection>) {
         selected.truncate(2);
-        self.0.lock().expect("screen routes").selected = selected;
+        let mut routes = self.0.lock().expect("screen routes");
+        let mut old = std::mem::take(&mut routes.selected);
+        routes.selected = selected
+            .into_iter()
+            .map(|selection| {
+                let counter = old
+                    .iter()
+                    .position(|((p, t, sink), _)| {
+                        p == &selection.0 && t == &selection.1 && Arc::ptr_eq(sink, &selection.2)
+                    })
+                    .map(|index| old.swap_remove(index).1)
+                    .unwrap_or_default();
+                (selection, counter)
+            })
+            .collect();
+    }
+
+    pub(super) fn stats(&self) -> Vec<(String, ScreenStats)> {
+        self.0
+            .lock()
+            .expect("screen routes")
+            .selected
+            .iter_mut()
+            .map(|((_, sid, _), stats)| (sid.clone(), stats.sample()))
+            .collect()
     }
 
     pub(super) fn offer(&self, message: &SDPMessage) {
@@ -60,17 +84,19 @@ impl Screens {
     }
 
     fn deliver(&self, line: u32, key: &(String, String), frame: VideoFrame) {
-        let routes = self.0.lock().expect("screen routes");
+        let mut routes = self.0.lock().expect("screen routes");
         if routes.video.get(&line).and_then(Option::as_ref) != Some(key) {
             return;
         }
-        if let Some((_, _, sink)) = routes
+        if let Some(((_, _, sink), stats)) = routes
             .selected
-            .iter()
-            .find(|(p, t, _)| p == &key.0 && t == &key.1)
-            && let Ok(mut slot) = sink.try_lock()
+            .iter_mut()
+            .find(|((p, t, _), _)| p == &key.0 && t == &key.1)
         {
-            *slot = Some(frame);
+            stats.frame(frame.width, frame.height);
+            if let Ok(mut slot) = sink.try_lock() {
+                *slot = Some(frame);
+            }
         }
     }
 
@@ -85,6 +111,20 @@ impl Screens {
             .video
             .get(&line)?
             .clone();
+        if let Some(track) = key.clone() {
+            let monitor = self.clone();
+            metrics::probe(pad, move |packet| {
+                let mut routes = monitor.0.lock().expect("screen routes");
+                if routes.video.get(&line).and_then(Option::as_ref) == Some(&track)
+                    && let Some((_, stats)) = routes
+                        .selected
+                        .iter_mut()
+                        .find(|((p, t, _), _)| p == &track.0 && t == &track.1)
+                {
+                    stats.packet(packet);
+                }
+            });
+        }
         let routes = self.clone();
         let decoder =
             key.and_then(|key| video_decoder(move |frame| routes.deliver(line, &key, frame)).ok());
@@ -132,6 +172,20 @@ fn attach_video(pipe: &gst::Pipeline, pad: &gst::Pad, decoder: Option<gst::Bin>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_refresh_keeps_measurements_but_rewatch_starts_fresh() {
+        let screens = Screens::default();
+        let first = ("peer".into(), "track".into(), FrameSink::default());
+        screens.select(vec![first.clone()]);
+        screens.0.lock().unwrap().selected[0].1.frame(640, 360);
+        screens.select(vec![first]);
+        assert_eq!(screens.stats()[0].1.width, 640);
+        screens.select(vec![("peer".into(), "track".into(), FrameSink::default())]);
+        assert_eq!(screens.stats()[0].1, ScreenStats::default());
+        screens.select(vec![]);
+        assert!(screens.stats().is_empty());
+    }
 
     #[test]
     fn only_selected_video_publications_receive_frames_across_offer_changes() {

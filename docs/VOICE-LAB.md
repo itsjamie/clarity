@@ -233,6 +233,15 @@ replacement. Stopping the blue subscription silences its audio while
 speech and green video continue. This does not exercise real speakers
 or verify which applications an OS picker includes.
 
+While watching both screens, the native peer requests the lowest layer
+for blue. It checks that the decoded blue frames and the native interval
+readout change from 640 × 360 to 320 × 180. The green source must still
+decode at 640 × 360 alongside incoming microphone and display audio.
+Switching blue to Auto must restore 640 × 360. The test requires nonzero
+decoded frame rate and RTP bitrate for each measured size. Packet-loss
+responses are covered separately by deterministic sequence and layer
+selection tests.
+
 The native
 peer began listening with no publisher. After 21 seconds it requested
 fresh TURN credentials before starting the microphone pipeline. The

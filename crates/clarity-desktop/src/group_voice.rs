@@ -451,11 +451,11 @@ impl Panel {
                     continue;
                 }
                 Ok(VoiceEvent::Speech { peer, at }) => {
-                    if let Some(row) = session
-                        .peers
-                        .iter_mut()
-                        .find(|row| row.member == peer && peer.microphone == RemoteMic::Open)
-                    {
+                    if let Some(row) = session.peers.iter_mut().find(|row| {
+                        row.member.same_participant(&peer)
+                            && row.member.microphone == RemoteMic::Open
+                            && peer.microphone == RemoteMic::Open
+                    }) {
                         row.activity.sample(at);
                     }
                     continue;

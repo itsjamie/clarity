@@ -268,11 +268,15 @@ do not establish a public concurrency or bandwidth guarantee.
   unsubscribe using synthetic sound. The media, client and desktop suites
   passed 374 tests with 14 ignored. Workspace Clippy, the Linux desktop
   cross-check, browser type checking and test lint passed.
+- [x] Native viewer quality and diagnostics. The [interoperability lab](VOICE-LAB.md#native-interoperability)
+  verified independent layer changes from 640 × 360 to 320 × 180 and
+  back, with the second screen at full size and both audio sources active.
+  Tests covered RTP sequence wrap, reordering, gaps, microphone loss,
+  automatic recovery and stale controls.
 - [ ] Phase 4. Exercise desktop pop-out windows and browser
   picture-in-picture interactively. Verify real window audio isolation.
-  Add native group publishing, quality controls and diagnostics.
-  Measure text, motion and
-  voice under gaming load and constrained bandwidth.
+  Add native group publishing. Measure text, motion and voice under
+  gaming load and constrained bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 

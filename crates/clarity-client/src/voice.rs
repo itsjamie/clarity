@@ -38,6 +38,9 @@ const LOST: Failure = Failure::Transport;
 const INVALID: Failure = Failure::Stop("unexpected voice signal");
 const WAIT: Duration = Duration::from_secs(15);
 
+mod quality;
+pub use clarity_media::ScreenStats;
+pub use quality::ScreenQuality;
 mod screens;
 pub use screens::{RemoteScreen, WATCH_LIMIT};
 mod press;
@@ -46,6 +49,7 @@ pub use press::{VoicePress, VoiceRelease, voice_press};
 
 pub enum VoiceCommand {
     Watch { peer: VoicePeer, enable: bool },
+    ScreenQuality { peer: VoicePeer, save: bool },
     ScreenVolume { peer: VoicePeer, percent: u16 },
     Hold(VoicePress),
     Unmute,
@@ -1021,6 +1025,14 @@ async fn drive(
         };
         match input {
             Input::Feedback => {
+                let (speech, readings) = receiver.screen_stats();
+                let (changed, requests) = roster.sample_screens(speech, &readings);
+                for request in requests {
+                    send(socket, request).await?;
+                }
+                if changed {
+                    events.emit(VoiceEvent::Roster(roster.snapshot()));
+                }
                 if let Call::Sending(sender) = &call
                     && matches!(sender.state, Publication::Active { .. })
                 {
@@ -1134,8 +1146,18 @@ async fn drive(
                 }
                 VoiceCommand::Watch { peer, enable } => {
                     let prior = roster.screen_tracks();
-                    if roster.watch(&peer, enable).is_some() {
+                    if let Some(sid) = roster.watch(&peer, enable) {
                         roster.reconcile_screens(socket, &receiver, prior).await?;
+                        if enable {
+                            // The SFU can remember a cap after unsubscribing.
+                            send(socket, ScreenQuality::Auto.request(sid)).await?;
+                        }
+                        events.emit(VoiceEvent::Roster(roster.snapshot()));
+                    }
+                }
+                VoiceCommand::ScreenQuality { peer, save } => {
+                    if let Some(request) = roster.quality(&peer, save) {
+                        send(socket, request).await?;
                         events.emit(VoiceEvent::Roster(roster.snapshot()));
                     }
                 }
