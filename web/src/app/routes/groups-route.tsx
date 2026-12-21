@@ -7,6 +7,8 @@ import type { VoiceSession } from '@/features/groups/voice-session-machine';
 import type { ChannelMessage, Reaction, GroupCommand, GroupError, GroupSnapshot, IceConfiguration } from '@/generated/protocol';
 import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
+import { MessageFile, ShareFile } from '@/features/groups/channel-files';
+import { FileContext } from '@/features/groups/file-transfer';
 import { GroupsClient } from '@/features/groups/groups-client';
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
@@ -157,7 +159,8 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           <button className={accent} onClick={connect}>Reconnect</button>
         </section>
       ) : state.kind === 'ready' || state.kind === 'pending' ? (
-        <>
+        <FileContext.Provider value={{ publicKey, code, primary: account.kind === 'local' ? undefined : account.primary,
+          sign: payload => identityStore.sign(payload) }}>
         <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />
         {notifications.length > 0 && (
           <nav className="shell-panel groups-attention" aria-label="Conversation notifications">
@@ -323,7 +326,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </Group>
           ))}
         </fieldset>
-        </>
+        </FileContext.Provider>
       ) : <p role="status">Connecting to Groups…</p>}
     </div>
   );
@@ -600,6 +603,7 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         {chat.page.messages.length === 0 && <p>No messages on this page.</p>}
         <ChannelPosts key={channelId + '-' + (lastSent ?? 'initial')} chat={chat} group={group} channel={channel}
           code={code} send={send} busy={busy} position={position} />
+        {!archived && <ShareFile key={'file-' + channelId} target={{ groupId, channelId }} refresh={latest} />}
       </>}
     </section>
   );
@@ -665,6 +669,9 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
             ? <OwnMessage key={message.revision} groupId={groupId} channelId={channelId} messageId={message.id}
                 revision={message.revision} body={message.body} send={send} busy={busy} />
             : <p dir="auto">{message.body}</p>}
+          {message.attachment?.type === 'expired' && <small>Attachment expired</small>}
+          {message.attachment?.type === 'available' && <MessageFile target={{ groupId, channelId }}
+            messageId={message.id} file={message.attachment} />}
           <MessageReactions key={'reactions-' + (message.revision ?? 'archive')} message={message} query={chat.query} send={send} busy={busy} />
           {read.kind === 'available' && !busy && message.id === read.command.through &&
             <ReadBoundary command={read.command} send={send} />}

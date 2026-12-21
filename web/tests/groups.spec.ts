@@ -81,6 +81,87 @@ test('create a group, join from another profile and revoke live access', async (
   }
 });
 
+test('attachment transfer checks content, preserves drafts and retires deleted previews', async ({ page, browser, baseURL }) => {
+  test.setTimeout(65_000);
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const token = await page.locator('[role=status] input[readonly]').inputValue();
+  const friend = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 }, hasTouch: true });
+  try {
+    await friend.goto('/onboarding');
+    await friend.getByRole('button', { name: 'Create my identity' }).click();
+    await expect(friend).toHaveURL('/');
+    await friend.goto('/groups');
+    await friend.getByLabel('Invitation code', { exact: true }).fill(token);
+    await friend.getByRole('button', { name: 'Join group' }).click();
+    await friend.getByRole('region', { name }).getByRole('button', { name: 'Open general' }).tap();
+    await group.getByRole('button', { name: 'Open general' }).click();
+    const chat = group.getByRole('region', { name: 'Messages in general' });
+    const recipient = friend.getByRole('region', { name: 'Messages in general' });
+    await chat.getByRole('textbox', { name: 'Message', exact: true }).fill('Draft stays here');
+    const input = chat.getByLabel('Choose attachment');
+    await input.setInputFiles({ name: 'bad.png', mimeType: 'image/png', buffer: Buffer.from('not an image') });
+    await chat.getByRole('button', { name: 'Send file' }).click();
+    await expect(chat.getByText(/Check the file contents/u)).toBeVisible();
+    await chat.getByRole('button', { name: 'Cancel upload' }).click();
+    const data = await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 320;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = 'green';
+      ctx.fillRect(0, 0, 640, 320);
+      ctx.fillStyle = 'white';
+      for (let x = 0; x < 500; x += 16) ctx.fillText('Clarity', x, x / 2);
+      return canvas.toDataURL();
+    });
+    const png = Buffer.from(data.split(',')[1]!, 'base64');
+    expect(png.length).toBeGreaterThan(4096);
+    await input.setInputFiles({ name: 'game.png', mimeType: 'image/png', buffer: png });
+    await chat.getByRole('button', { name: 'Send file' }).click();
+    await expect(chat.getByText('File shared')).toBeVisible();
+    await expect(chat.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Draft stays here');
+    await recipient.getByRole('button', { name: 'Preview image' }).tap({ timeout: 12_000 });
+    const preview = recipient.getByRole('img', { name: 'Preview of game.png' });
+    await expect(preview).toBeVisible();
+    await expect(preview).toHaveAttribute('width', '384');
+    expect(await preview.evaluate(node => (node as HTMLCanvasElement).getContext('2d')!.getImageData(8, 128, 1, 1).data[1])).toBeGreaterThan(100);
+    expect(await preview.evaluate(node => node.getBoundingClientRect().right)).toBeLessThanOrEqual(390);
+    const downloading = friend.waitForEvent('download');
+    await recipient.getByRole('button', { name: 'Download' }).tap();
+    const download = await downloading;
+    expect(download.suggestedFilename()).toBe('game.png');
+    const stream = await download.createReadStream();
+    const output: Buffer[] = [];
+    for await (const chunk of stream) output.push(chunk as Buffer);
+    expect(Buffer.concat(output).equals(png)).toBe(true);
+    await download.delete();
+    await recipient.getByRole('button', { name: 'Preview image' }).tap();
+    await expect(preview).toBeVisible();
+    page.once('dialog', dialog => dialog.accept());
+    await chat.getByRole('button', { name: 'Delete message' }).click();
+    await expect(preview).toHaveCount(0, { timeout: 12_000 });
+    await expect(recipient.getByRole('button', { name: 'Download' })).toHaveCount(0);
+    await input.setInputFiles({ name: 'plans.txt', mimeType: 'text/plain', buffer: Buffer.from('Game night') });
+    await chat.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(chat.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('');
+    await expect(chat.getByText('plans.txt')).toBeVisible();
+    await chat.getByRole('button', { name: 'Send file' }).click();
+    await expect(recipient.getByText('plans.txt')).toBeVisible({ timeout: 12_000 });
+    await expect(recipient.getByRole('button', { name: 'Preview image' })).toHaveCount(0);
+    page.once('dialog', dialog => dialog.accept());
+    await group.getByRole('button', { name: 'Ban', exact: true }).click();
+    await expect(recipient).toHaveCount(0);
+    await expect(friend.getByText('plans.txt')).toHaveCount(0);
+  } finally {
+    await friend.close();
+  }
+});
+
 test('channel history survives offline delivery and live access removal closes chat', async ({ page, browser, baseURL }) => {
   test.setTimeout(60_000);
   await openCreator(page);

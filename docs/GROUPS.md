@@ -181,6 +181,21 @@ again. The currently displayed page refreshes about every five seconds.
 Another member's block may take that long to affect your view. A hidden
 browser tab or a busy connection can delay a refresh.
 
+In browser chat, choose **Attach file**, check the selected name and
+choose **Send file**. The attachment gets its own message. Your text
+draft is separate. PNG, JPEG and plain text are supported up to 4 MiB.
+Choose **Preview image** to fetch a thumbnail or **Download** to save
+the original. Previews disappear when you hide them, leave the page or
+refresh away a deleted or expired attachment. A saved copy remains on
+your device. Archives permit reads only.
+
+Closing chat discards a pending selection. Cancel stops waiting for an
+upload but cannot undo bytes already sent. If delivery is uncertain,
+check history. **Retry upload** reuses the same send ID while the file
+is selected. Choosing the file again creates a new ID. As with text
+messages, a retry after pruning or restoring an old backup may create
+a new post.
+
 Choose **React** on a message to like it, send love, laugh, celebrate or
 express surprise. Each account gets one reaction per message, shared
 across linked devices. Choosing a different reaction replaces the first.

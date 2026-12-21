@@ -349,7 +349,12 @@ do not establish a public concurrency or bandwidth guarantee.
 - [x] Phase 5. Attachment protocol and SQLite storage. Tests cover quota
   rollback, expiry, preview validation, linked-device blocks, deletion and
   an authenticated transfer interrupted by removal from the group.
-- [ ] Phase 5. Browser and desktop attachment controls, notifications and mobile usability.
+- [x] Phase 5. Browser file sharing. Two Chromium profiles including a
+  390-pixel touch viewport verified invalid image rejection, separate
+  text and file drafts, thumbnail pixels and width, byte-for-byte PNG
+  download, text upload, preview removal on deletion and access loss
+  after a ban. Actual mobile devices remain unverified.
+- [ ] Phase 5. Desktop attachment controls, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a
