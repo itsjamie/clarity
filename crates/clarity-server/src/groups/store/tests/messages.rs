@@ -1,6 +1,8 @@
 use super::*;
 #[path = "changes.rs"]
 mod changes;
+#[path = "direct.rs"]
+mod direct;
 #[path = "read_positions.rs"]
 mod read_positions;
 use clarity_protocol::ChannelMessage;

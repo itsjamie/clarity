@@ -38,6 +38,7 @@ fn fingerprint(groups: &[GroupSnapshot]) -> [u8; 32] {
     for group in groups {
         let roster = (
             &group.id,
+            &group.direct,
             &group.name,
             &group.members,
             &group.channels,
@@ -94,6 +95,7 @@ fn subscription_requires_a_snapshot_and_never_crosses_accounts() {
     watch.observe(Some("primary".into()), Some(&reply), 2);
     assert!(!watch.changed(&[], 3));
     let mut group = GroupSnapshot {
+        direct: None,
         id: "id".into(),
         name: "Friends".into(),
         channels: vec![],

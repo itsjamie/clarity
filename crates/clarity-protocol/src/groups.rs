@@ -66,7 +66,24 @@ pub struct GroupInvite {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectState {
+    Incoming,
+    Outgoing,
+    Active,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DirectConversation {
+    pub peer: String,
+    pub state: DirectState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct GroupSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub direct: Option<DirectConversation>,
     // Only present when the server has a private voice backend configured.
     #[serde(
         default,
@@ -135,6 +152,16 @@ impl std::fmt::Debug for ChannelMessage {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    RequestDirect {
+        group_id: String,
+        code: String,
+    },
+    AcceptDirect {
+        id: String,
+    },
+    DismissDirect {
+        id: String,
+    },
     EditMessage {
         group_id: String,
         channel_id: String,

@@ -38,6 +38,15 @@ latest channel lists, online count and **Online** labels immediately.
 An absent label can mean offline, private or blocked. A personal block hides
 online status in both directions.
 
+## Direct messages
+
+Select **Request DM** beside another group member. Under **Direct messages**,
+check the sender's code and select **Accept DM** or **Decline**. Open
+**# messages** under the person's code to chat. The same account on
+another authorized device can see and change your messages. **Block**
+hides the conversation for both participants. Leaving the group does
+not end an accepted conversation. See [DM privacy](GROUPS.md#direct-messages).
+
 ## Reading and sending messages
 
 Select a text channel marked **#**. Select it again to close. Open one

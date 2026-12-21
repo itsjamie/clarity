@@ -367,6 +367,23 @@ There is no automatic redial. The next user action can open a new socket.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
 
+## Direct conversations
+
+- [DirectState](../crates/clarity-protocol/src/groups.rs) projects a pending
+  request as Outgoing for its sender and Incoming for its recipient. Only
+  the recipient can accept. Either can dismiss the exact request. A new
+  request has a new ID. A block, loss of source membership, ban on the
+  issuing signer, revocation or controller replacement retires a request.
+- [SQLite](../crates/clarity-server/src/groups/store/direct.rs) atomically
+  replaces a pending request with one Active pair and a single text channel.
+  Active persists independently of the source group. There is no transition
+  back to pending. Blocks suppress visibility and access without changing
+  consent. Shared group commands cannot alter the pair.
+- Both clients derive controls from the projected state. A pending request
+  cannot open chat or confer account privileges. Active uses the ordinary
+  channel machine. Losing the projection closes the conversation. The
+  roster watch includes the peer and consent state in its comparison.
+
 ## Text channel history
 
 - [Browser ChannelState](../web/src/features/groups/channel-machine.ts)

@@ -37,6 +37,61 @@
         {
           "type": "object",
           "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "requestDirect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "acceptDirect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "dismissDirect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "body": {
               "type": "string"
             },

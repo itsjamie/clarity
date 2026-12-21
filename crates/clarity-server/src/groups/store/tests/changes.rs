@@ -1,7 +1,7 @@
 use super::*;
 
 impl Channel {
-    fn edit(&self, id: &str, revision: u32, body: &str) -> GroupCommand {
+    pub(super) fn edit(&self, id: &str, revision: u32, body: &str) -> GroupCommand {
         EditMessage {
             group_id: self.group.clone(),
             channel_id: self.id.clone(),
@@ -10,7 +10,7 @@ impl Channel {
             body: body.into(),
         }
     }
-    fn delete(&self, id: &str, revision: u32) -> GroupCommand {
+    pub(super) fn delete(&self, id: &str, revision: u32) -> GroupCommand {
         DeleteMessage {
             group_id: self.group.clone(),
             channel_id: self.id.clone(),

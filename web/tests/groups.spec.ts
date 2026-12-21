@@ -608,6 +608,15 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await expect(chat.getByText('Native updated')).toHaveCount(0, { timeout: 12_000 });
     await expect(chat.getByText('Browser ready')).toBeVisible();
     await chat.getByRole('button', { name: 'Close chat' }).click();
+    const inbox = page.getByRole('region', { name: 'Direct messages', exact: true });
+    await inbox.getByRole('button', { name: 'Accept DM' }).click();
+    await inbox.getByRole('button', { name: 'Open DM' }).click();
+    await inbox.getByRole('textbox').fill('Private browser note');
+    await inbox.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(inbox.getByText('Private browser note')).toBeVisible();
+    peer.stdin.write('direct\n');
+    await expect(inbox.getByText('Private native reply')).toBeVisible({ timeout: 12_000 });
+    await inbox.getByRole('button', { name: 'Close chat' }).click();
     // Exceed both the first signaling heartbeat deadline and the lab's
     // initial TURN lifetime before starting native capture.
     await page.waitForTimeout(21_000);
@@ -763,5 +772,55 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   } finally {
     peer.stdin.end();
     if (peer.pid && peer.exitCode === null && peer.signalCode === null) peer.kill();
+  }
+});
+
+test('direct chat needs consent, survives offline delivery and closes on either block', async ({ page, browser, baseURL }) => {
+  test.setTimeout(45_000);
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const token = await page.locator('[role=status] input[readonly]').inputValue();
+  const friend = await browser.newPage({ baseURL });
+  const inbox = (user: Page) => user.getByRole('region', { name: 'Direct messages', exact: true });
+  const sender = inbox(page);
+  const recipient = inbox(friend);
+  try {
+    await friend.goto('/onboarding');
+    await friend.getByRole('button', { name: 'Create my identity' }).click();
+    await expect(friend).toHaveURL('/');
+    await friend.goto('/groups');
+    await friend.getByLabel('Invitation code', { exact: true }).fill(token);
+    await friend.getByRole('button', { name: 'Join group' }).click();
+    await group.getByRole('button', { name: 'Request DM' }).click();
+    await expect(sender.getByText('Request sent')).toBeVisible();
+    await expect(sender.getByRole('textbox')).toHaveCount(0);
+    await recipient.getByRole('button', { name: 'Decline DM' }).click();
+    await group.getByRole('button', { name: 'Request DM' }).click();
+    await recipient.getByRole('button', { name: 'Accept DM' }).click();
+    await expect(recipient.getByRole('button', { name: 'Open DM' })).toBeVisible();
+    await friend.goto('about:blank');
+    await sender.getByRole('button', { name: 'Open DM' }).click();
+    const body = 'Just us ' + randomUUID();
+    await sender.getByRole('textbox').fill(body);
+    await sender.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(sender.getByText(body)).toBeVisible();
+    await friend.goto('/groups');
+    await expect(recipient.getByText('1 unread')).toBeVisible();
+    await recipient.getByRole('button', { name: 'Open DM' }).click();
+    await expect(recipient.getByText(body)).toBeVisible();
+    friend.once('dialog', dialog => dialog.accept());
+    await recipient.getByRole('button', { name: 'Block', exact: true }).click();
+    await expect(recipient.getByText(body)).toHaveCount(0);
+    await expect(sender.getByText(body)).toHaveCount(0);
+    await expect(group.getByRole('button', { name: 'Open general' })).toBeVisible();
+    await page.reload();
+    await expect(group).toBeVisible();
+    await expect(sender.getByRole('button', { name: 'Open DM' })).toHaveCount(0);
+  } finally {
+    await friend.close();
   }
 });

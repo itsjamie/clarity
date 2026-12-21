@@ -37,7 +37,7 @@ for this local signer and site. [Desktop instructions](NATIVE-GROUPS.md)
 cover desktop selection and review.
 
 Each account with a membership may authorize up to eight keys. They can
-exercise **all group roles**, including deleting a group and transferring
+read and send direct messages and exercise **all group roles**, including deleting a group and transferring
 ownership. Only the primary can administer devices. Group creation requires
 the configured creator acting directly. Signing keys stay local. Contacts,
 presence and guest room identity remain separate.
@@ -47,7 +47,8 @@ request, including on an existing connection. Revocation cancels unclaimed
 invitations issued through that grant. It cannot undo previous role changes,
 ownership transfers or independent memberships. Audit those separately.
 A group ban covers both the acting account and the signing key in that
-group. Losing the final membership clears all device grants. Keep the
+group. Losing the final membership clears all device grants. Accepted
+direct conversations count as memberships, including when hidden by a block. Keep the
 primary secure. A linked device cannot recover its signing key.
 
 ## Recover a group identity
@@ -120,6 +121,31 @@ Both clients also refresh every 30 seconds to cover older servers and missed
 updates. Select **Refresh** to check immediately. Desktop updates apply
 only to ordinary lists, so they cannot dismiss invitations or recovery codes.
 
+## Direct messages
+
+Under **Groups**, choose **Request DM** by a member of a shared group.
+Check their friend code first. The other person sees the requesting
+account's code and can accept or decline. The sender can cancel. Requests
+carry no message text and grant no access to history. Leaving the source
+group, blocking the other account or revoking the issuing device cancels
+a pending request. Recovery cancels requests sent by the old controller.
+
+After acceptance, choose **Open DM**. Both accounts and their authorized
+devices can use the same history, unread counts, editing and deletion as
+[text channels](#text-channels). This conversation has no group owner
+controls, invites, voice channel or online status. It survives removal
+from the original group, including a group ban or group deletion. Group
+administrators and other members cannot see the request or conversation.
+The server operator can read the pair, device and message data. Protect
+the database and backups as you would for channel messages.
+
+**Block** hides the conversation and denies reads and writes in both
+directions. Blocking a specific signing device restricts that identity.
+Unblocking may reveal retained history again. A block does not delete
+history or revoke your device grants. You can still review and revoke
+devices even if all your conversations are hidden. Accepted conversations
+currently have no end action and occupy a slot until removed from storage.
+
 ## Text channels
 
 Choose **Open chat** beside a text channel. Desktop users select **#**
@@ -151,7 +177,7 @@ and timestamp, and readers can see it as unread again. The same applies
 if a restore lost the original. Check history before resending if the
 channel has turned over or a backup was restored. Drafts and unconfirmed
 sends are in memory only. Closing the view or changing account can discard
-them. Direct messages are still pending.
+them.
 
 **Edit message** changes the text of your own post. **Delete message**
 asks for confirmation and removes the post from channel history for
@@ -198,7 +224,7 @@ membership, kick anyone or invalidate guest invitations. Existing contacts
 and subscriptions stay in place. Removing the last block between two people
 allows ordinary presence updates to resume.
 
-Adding a block requires a group membership. Blocks persist after leaving
+Adding a block requires a group membership or an accepted DM. Blocks persist after leaving
 the last group and retain the account pin. Review and remove them under
 **Review blocks** even after leaving. Up to 64 per account and 8,192 per
 server are stored. Keep the same database path when disabling group
@@ -243,6 +269,11 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 10 adds direct conversations. Each account may have 16 outgoing
+and 32 incoming requests and 64 accepted conversations. The server
+allows 1,024 requests and 1,024 accepted pairs, separate from ordinary
+group limits. The channel retention limit applies to each pair.
 
 Schema 9 enables edits and deletion. Existing messages start at revision
 zero. Clients connected to older servers omit the change controls.

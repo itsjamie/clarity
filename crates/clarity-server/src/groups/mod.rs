@@ -265,7 +265,7 @@ impl Groups {
                                 && let GroupReply::Snapshot { groups }
                                 | GroupReply::InviteCreated { groups, .. } = &mut commit.reply
                             {
-                                for group in groups {
+                                for group in groups.iter_mut().filter(|g| g.direct.is_none()) {
                                     group.voice_enabled = Some(true);
                                 }
                             }

@@ -64,6 +64,29 @@
         "sentAt"
       ]
     },
+    "DirectConversation": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/DirectState"
+        }
+      },
+      "required": [
+        "peer",
+        "state"
+      ]
+    },
+    "DirectState": {
+      "type": "string",
+      "enum": [
+        "incoming",
+        "outgoing",
+        "active"
+      ]
+    },
     "GroupChannel": {
       "type": "object",
       "properties": {
@@ -426,6 +449,16 @@
           "items": {
             "$ref": "#/$defs/GroupChannel"
           }
+        },
+        "direct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectConversation"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "id": {
           "type": "string"

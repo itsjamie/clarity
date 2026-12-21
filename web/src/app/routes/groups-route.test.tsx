@@ -185,6 +185,64 @@ describe('Groups route', () => {
     unmount();
   });
 
+  it('separates DM requests and conversations from management, and hides them immediately on block', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const peer = 'clr-CCCC-DDDD';
+    const shared = { ...group, members: [...group.members, { code: peer, role: 'member', blocked: false, online: false }] };
+    const request = { ...group, id: 'dm', name: 'Internal', members: [], direct: { peer, state: 'outgoing' } };
+    const snapshot = (requestId: number, ...groups: unknown[]) => socket.receive({
+      requestId, result: { type: 'ok', reply: { type: 'snapshot', groups } },
+    });
+    snapshot(1, shared);
+    fireEvent.click(screen.getByText('Request DM'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'requestDirect', groupId: 'g', code: peer } });
+    snapshot(2, request, shared);
+    expect(screen.queryByText('Request DM')).toBeNull();
+    expect(screen.queryByText('Open DM')).toBeNull();
+    expect(screen.getByText('Your groups (1)')).toBeVisible();
+    fireEvent.click(screen.getByText('Cancel request'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'dismissDirect', id: 'dm' } });
+    snapshot(3, { ...request, direct: { peer, state: 'incoming' } });
+    expect(screen.queryByText('Create recovery code')).toBeNull();
+    expect(screen.queryByText('Authorize device')).toBeNull();
+    expect(screen.getByText('Decline DM')).toBeVisible();
+    fireEvent.click(screen.getByText('Accept DM'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'acceptDirect', id: 'dm' } });
+    snapshot(4, { ...request, direct: { peer, state: 'active' },
+      channels: [{ id: 't', name: 'messages', kind: 'text', unread: 1 }] });
+    expect(screen.getByText('Your groups (0)')).toBeVisible();
+    expect(screen.getByText('1 unread')).toBeVisible();
+    expect(screen.queryByText('Group settings')).toBeNull();
+    expect(screen.queryByText('Create invitation')).toBeNull();
+    expect(screen.getByText('Authorize device')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Open DM'));
+    const target = { groupId: 'dm', channelId: 't' };
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'history', ...target } });
+    socket.receive({ requestId: 5, result: { type: 'ok', reply: {
+      type: 'messages', ...target, messages: [], hasOlder: false,
+    } } });
+    expect(screen.getByText(/Both participants/)).toBeVisible();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(screen.getByText('Block'));
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 5 });
+    fireEvent.click(screen.getByText('Block'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'block', code: peer } });
+    confirm.mockRestore();
+    socket.receive({ requestId: 6, result: { type: 'ok', reply: { type: 'blocks', codes: [peer] } } });
+    expect(screen.queryByText('Open DM')).toBeNull();
+    expect(screen.queryByLabelText('Message')).toBeNull();
+    // A hidden conversation can still retain grants after the last group is gone.
+    fireEvent.click(screen.getByText('Review devices'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'listDevices' } });
+    socket.receive({ requestId: 7, result: { type: 'ok', reply: { type: 'devices', publicKeys: ['device'] } } });
+    expect(screen.getByText('Revoke device')).toBeInTheDocument();
+    unmount();
+  });
+
   const voiceSnapshot = { type: 'ok', reply: { type: 'snapshot', groups: [{
     ...group, voiceEnabled: true, channels: [{ id: 'c', kind: 'voice', name: 'Hangout' }, { id: 'd', kind: 'voice', name: 'Games' }],
   }] } };

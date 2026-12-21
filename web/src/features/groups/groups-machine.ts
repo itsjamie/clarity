@@ -9,11 +9,31 @@ type Notice =
   | { kind: 'error'; error: GroupError }
   | { kind: 'invite'; token: string; groupId: string; inviteId: string };
 
+/** Pending DM requests do not confer group membership or account privileges. */
+export function hasMembership(groups: GroupSnapshot[]) {
+  return groups.some(group => !group.direct || group.direct.state === 'active');
+}
+
+function permitsDirect(groups: GroupSnapshot[], command: GroupCommand) {
+  switch (command.type) {
+    case 'requestDirect':
+      return !groups.some(group => group.direct?.peer === command.code) &&
+        groups.some(group => !group.direct && group.id === command.groupId &&
+          group.members.some(member => member.code === command.code && !member.blocked));
+    case 'acceptDirect':
+      return groups.some(group => group.id === command.id && group.direct?.state === 'incoming');
+    case 'dismissDirect':
+      return groups.some(group => group.id === command.id && group.direct && group.direct.state !== 'active');
+    default:
+      return true;
+  }
+}
+
 function retainedNotice(prior: Notice, groups: GroupSnapshot[]): Notice {
   switch (prior.kind) {
     case 'devices':
     case 'recovery':
-      return groups.length > 0 ? prior : { kind: 'none' };
+      return hasMembership(groups) ? prior : { kind: 'none' };
     case 'invite':
       return groups.some(group => group.id === prior.groupId &&
         group.invites.some(invite => invite.id === prior.inviteId)) ? prior : { kind: 'none' };
@@ -35,6 +55,9 @@ interface View {
  * Socket-local snapshot zero updates ready or pending groups only. It never
  * resolves a request or reveals a new notice. Channel commands preserve
  * notices and only accept pages for the requested channel and send nonce.
+ * DM requests require a shared group and no existing pair. Only an incoming
+ * request can be accepted. Dismiss applies only to pending pairs. The server
+ * snapshot owns these transitions. Block replies immediately remove matching DMs.
  * Dismiss clears a notice. Recovered is terminal and requests an account switch.
  * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. Failed is terminal for this socket. Retry starts a new one.
@@ -66,6 +89,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'loading', requestId };
       }
       if (state.kind !== 'ready') return state;
+      if (!permitsDirect(state.groups, command)) return state;
       if (isChannelCommand(command) && !canRead(state.groups, command)) return state;
       return {
         kind: 'pending', requestId, command, groups: state.groups,
@@ -99,6 +123,9 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
       const command = state.kind === 'pending' ? state.command.type : 'list';
+      if (['requestDirect', 'acceptDirect', 'dismissDirect'].includes(command) && result.reply.type !== 'snapshot') {
+        return { kind: 'failed', error: 'connection' };
+      }
       if (state.kind === 'pending' && isChannelCommand(state.command)) {
         if (!matchesPage(state.command, result.reply)) return { kind: 'failed', error: 'connection' };
         return { kind: 'ready', groups: state.groups, notice: state.notice };
@@ -127,7 +154,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
       if (result.reply.type === 'blocks') {
         if (!blockCommand) return { kind: 'failed', error: 'connection' };
         const { codes } = result.reply;
-        const groups = state.groups.map(group => ({
+        const groups = state.groups.filter(group => !group.direct || !codes.includes(group.direct.peer)).map(group => ({
           ...group,
           members: group.members.map(member => {
             const blocked = codes.includes(member.code);

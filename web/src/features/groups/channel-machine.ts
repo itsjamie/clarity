@@ -65,7 +65,7 @@ export type ChannelState =
   | { kind: 'retry'; post: Post };
 
 export function canRead(groups: GroupSnapshot[], target: ChannelCommand) {
-  return groups.some(group => group.id === target.groupId &&
+  return groups.some(group => group.id === target.groupId && (!group.direct || group.direct.state === 'active') &&
     group.channels.some(channel => channel.id === target.channelId && channel.kind === 'text'));
 }
 

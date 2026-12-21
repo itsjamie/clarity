@@ -2,6 +2,7 @@
 //! authorization and builds its caller's snapshot in the same transaction.
 use std::{path::Path, time::Duration};
 
+mod direct;
 mod messages;
 use super::Online;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -62,7 +63,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=9).contains(&version),
+            (0..=10).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -91,6 +92,9 @@ impl Store {
         }
         if version < 9 {
             tx.execute_batch(include_str!("message_changes.sql"))?;
+        }
+        if version < 10 {
+            tx.execute_batch(include_str!("direct.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db, 1000))
@@ -335,7 +339,9 @@ fn authorize_device(
             return Err(GroupError::Forbidden.into());
         }
         // List filters each row. Redemption checks the group after token lookup.
-        RefreshVoice
+        AcceptDirect { .. }
+        | DismissDirect { .. }
+        | RefreshVoice
         | LeaveVoice
         | List
         | Redeem { .. }
@@ -344,7 +350,8 @@ fn authorize_device(
         | ListBlocks => {
             return Ok(());
         }
-        EditMessage { group_id, .. }
+        RequestDirect { group_id, .. }
+        | EditMessage { group_id, .. }
         | DeleteMessage { group_id, .. }
         | MarkRead { group_id, .. }
         | History { group_id, .. }
@@ -464,6 +471,7 @@ fn recover(db: &Connection, key: &[u8], token: &str) -> DbResult<GroupReply> {
     db.execute("DELETE FROM recovery_tokens WHERE account=?1", [&account])?;
     db.execute("DELETE FROM device_grants WHERE account=?1", [&account])?;
     db.execute("DELETE FROM invites WHERE issuer=?1", [&account])?;
+    db.execute("DELETE FROM direct_requests WHERE sender=?1", [&account])?;
     db.execute(
         "INSERT INTO primary_replacements(account,signer) VALUES(?1,?2)
         ON CONFLICT(account) DO UPDATE SET signer=excluded.signer",
@@ -605,7 +613,7 @@ fn member(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
 fn role(db: &Connection, group: &str, actor: &str) -> DbResult<GroupRole> {
     db.query_row(
         "SELECT code,code=owner,moderator,0 FROM members JOIN groups ON id=group_id
-         WHERE group_id=?1 AND code=?2",
+         WHERE group_id=?1 AND code=?2 AND NOT EXISTS (SELECT 1 FROM direct_pairs WHERE id=?1)",
         [group, actor],
         member,
     )
@@ -631,7 +639,7 @@ fn manager(db: &Connection, group: &str, actor: &str) -> DbResult<GroupRole> {
 fn join(db: &Connection, group: &str, actor: &str) -> DbResult<()> {
     capacity(
         db,
-        "SELECT count(*) FROM members WHERE code=?1",
+        "SELECT count(*) FROM members WHERE code=?1 AND NOT EXISTS (SELECT 1 FROM direct_pairs WHERE id=members.group_id)",
         [actor],
         MAX_MEMBERSHIPS,
     )?;
@@ -694,6 +702,9 @@ fn apply(
         | LeaveVoice => {
             return Err(GroupError::Invalid.into());
         }
+        RequestDirect { group_id, code } => direct::request(db, actor, key, &group_id, &code)?,
+        AcceptDirect { id } => direct::accept(db, actor, key, &id)?,
+        DismissDirect { id } => direct::dismiss(db, actor, &id)?,
         List => (),
         SetPresence {
             group_id,
@@ -732,7 +743,12 @@ fn apply(
             return Err(GroupError::Invalid.into());
         }
         Create { name: title } => {
-            capacity(db, "SELECT count(*) FROM groups", [], MAX_GROUPS)?;
+            capacity(
+                db,
+                "SELECT count(*) FROM groups WHERE NOT EXISTS (SELECT 1 FROM direct_pairs WHERE id=groups.id)",
+                [],
+                MAX_GROUPS,
+            )?;
             let id = Uuid::new_v4().to_string();
             db.execute(
                 "INSERT INTO groups(id,name,owner) VALUES(?1,?2,?3)",
@@ -962,7 +978,7 @@ fn snapshot(
     let memberships = rows(
         db,
         "SELECT id,name,code=owner OR moderator FROM groups JOIN members ON id=group_id
-         WHERE code=?1 AND NOT EXISTS (SELECT 1 FROM bans WHERE bans.group_id=groups.id AND bans.code=?2)
+         WHERE code=?1 AND NOT EXISTS (SELECT 1 FROM direct_pairs WHERE id=groups.id) AND NOT EXISTS (SELECT 1 FROM bans WHERE bans.group_id=groups.id AND bans.code=?2)
          ORDER BY groups.rowid",
         [actor, signer],
         |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
@@ -1033,6 +1049,7 @@ fn snapshot(
             }
         }
         let mut group = GroupSnapshot {
+            direct: None,
             voice_enabled: None,
             show_presence: consent.is_some(),
             show_voice: consent,
@@ -1065,6 +1082,7 @@ fn snapshot(
         }
         groups.push(group);
     }
+    direct::append(db, actor, signer, &mut groups)?;
     Ok(groups)
 }
 
@@ -1675,6 +1693,7 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         let before = vec![GroupSnapshot {
+            direct: None,
             voice_enabled: None,
             id: id.clone(),
             name: "Existing".into(),
@@ -1697,7 +1716,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            9
+            10
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -2010,7 +2029,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=10").unwrap();
+        db.0.execute_batch("PRAGMA user_version=11").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

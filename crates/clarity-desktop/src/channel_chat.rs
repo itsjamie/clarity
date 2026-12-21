@@ -138,6 +138,7 @@ impl Chat {
         if let Self::Open(chat) = self
             && !groups.iter().any(|g| {
                 g.id == chat.group
+                    && (g.direct.is_none() || super::direct::channel(g).is_some())
                     && g.channels
                         .iter()
                         .any(|c| c.id == chat.channel && c.kind == ChannelKind::Text)

@@ -24,6 +24,31 @@ const invited = reply(pending, {
 });
 
 describe('private group state', () => {
+  it('rejects stale direct actions, malformed replies and pending channel access', () => {
+    const peer = 'friend';
+    const shared = { ...group, members: [{ code: peer, role: 'member' as const, blocked: false, online: false }] };
+    const direct = { ...group, id: 'pair', direct: { peer, state: 'outgoing' as const } };
+    const requestDm = { type: 'requestDirect', groupId: group.id, code: peer } as const;
+    const accept = { type: 'acceptDirect', id: direct.id } as const;
+    const dismiss = { type: 'dismissDirect', id: direct.id } as const;
+    const view = (...groups: GroupSnapshot[]) => reply(loading, { type: 'ok', reply: { type: 'snapshot', groups } });
+    const outgoing = view(shared, direct);
+    expect(request(outgoing, requestDm)).toBe(outgoing);
+    expect(request(outgoing, accept)).toBe(outgoing);
+    expect(request(outgoing, dismiss)).toMatchObject({ kind: 'pending' });
+    const incoming = view({ ...direct, direct: { peer, state: 'incoming' }, channels: [{ id: 'c', kind: 'text', name: 'messages' }] });
+    expect(request(incoming, dismiss)).toMatchObject({ kind: 'pending' });
+    expect(request(incoming, { type: 'history', groupId: direct.id, channelId: 'c' })).toBe(incoming);
+    expect(reply(request(incoming, accept), { type: 'ok', reply: { type: 'blocks', codes: [] } })).toMatchObject({ kind: 'failed' });
+    const active = view({ ...direct, direct: { peer, state: 'active' } });
+    expect(request(active, dismiss)).toBe(active);
+    expect(request(active, accept)).toBe(active);
+    const blocked = view({ ...shared, members: shared.members.map(member => ({ ...member, blocked: true })) });
+    expect(request(blocked, requestDm)).toBe(blocked);
+    const recovery = reply(request(ready, { type: 'issueRecovery' }), { type: 'ok', reply: { type: 'recoveryIssued', token: 'secret' } });
+    expect(reply(recovery, { type: 'ok', reply: { type: 'snapshot', groups: [direct] } }, 0)).toMatchObject({ notice: { kind: 'none' } });
+  });
+
   it('applies only snapshot pushes without completing requests and retires invalidated secrets', () => {
     const empty: GroupResult = { type: 'ok', reply: { type: 'snapshot', groups: [] } };
     for (const state of [loading, auth, connecting, transition(ready, { kind: 'disconnect' })]) {

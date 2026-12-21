@@ -1,6 +1,6 @@
 //! The caller holds the same transaction from principal verification through
 //! commit. Never expose sequence numbers, physical signers or other nonces.
-use super::{DbResult, exists, role, rows};
+use super::{DbResult, direct, exists, rows};
 use clarity_protocol::{ChannelMessage, GroupCommand, GroupError, GroupReply};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
@@ -208,7 +208,7 @@ pub(super) fn execute(
         } => (group_id, channel_id, Action::Post(nonce, body)),
         _ => return Err(GroupError::Invalid.into()),
     };
-    role(db, &group_id, actor)?;
+    direct::authorize_history(db, &group_id, actor, signer)?;
     if !exists(
         db,
         "SELECT 1 FROM channels WHERE id=?1 AND group_id=?2 AND kind='text'",

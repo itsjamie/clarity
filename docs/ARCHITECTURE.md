@@ -18,6 +18,11 @@ The [optional group service](GROUPS.md) uses a separate authenticated
 WebSocket and a single bounded worker thread for SQLite. Each request
 executes in an immediate transaction. The response snapshot reflects that
 transaction and is sent only after commit. No socket holds a cached role.
+A [DM request](GROUPS.md#direct-messages) references two current memberships
+in the same group. On acceptance, the worker creates a separate two-account
+membership with a single text channel. It excludes that pair from ordinary
+role checks, invitations, voice, presence and group management. A request
+or conversation appears only in that pair's authorized projections.
 Text channel history lives in the same database. The worker filters by
 membership, channel and blocks before paginating by insertion order.
 Each membership has a read position per text channel. Advances require

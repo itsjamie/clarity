@@ -194,8 +194,7 @@ do not establish a public concurrency or bandwidth guarantee.
   Two combined lab runs stalled before the tenth caller joined. The harness
   now gives the ten-profile scenario a fresh server and connection budget.
   All eight enabled browser scenarios passed across the separate runs.
-  Local Rust checks passed 334 tests across client, protocol, server and
-  desktop with 14 ignored. Workspace Clippy, Linux desktop cross-check,
+  Local Rust checks passed across client, protocol, server and desktop. Workspace Clippy, Linux desktop cross-check,
   375 web tests, frontend lint, types and the production build passed.
 - [x] Phase 3 read positions. Schema 8 tests covered upgrade from schema 7,
   linked devices, delayed updates, restart, blocks, retention, leaving
@@ -213,9 +212,22 @@ do not establish a public concurrency or bandwidth guarantee.
   The native test peer edited and deleted a post during a voice call and
   Chromium observed both changes. All eight enabled Groups scenarios and
   the separate native lab passed. Local checks passed 380 web tests and
-  351 Rust tests across client, protocol, server and desktop (14 ignored).
+  Rust tests across client, protocol, server and desktop.
   Workspace Clippy, Linux desktop cross-check, lint, types and build passed.
-- [ ] Phase 3. Add DMs, mentions and notification preferences.
+- [x] Phase 3 [direct messages](GROUPS.md#direct-messages). Schema 10
+  tests covered consent, stale requests, quota release, outsider denial,
+  recovery, device bans, restart, linked read positions, two-way blocks
+  and continued device revocation with only hidden conversations.
+  Chromium verified decline and re-request, acceptance, offline delivery
+  and live chat removal on block. A native test peer requested a DM
+  and exchanged private messages with Chromium during a voice call.
+  Local checks passed 382 web tests and 359 Rust tests (five ignored,
+  excluding the nested presenter subprocess from the pass count). Nine
+  Chromium scenarios passed plus the native lab. Workspace Clippy, Linux
+  desktop cross-check, lint, types and the production browser build passed.
+  Interactive desktop verification remains open.
+- [ ] Phase 3. Add mentions and notification preferences. Define how to
+  retire accepted DMs and free their slots without losing others' history.
   Exercise the desktop UI.
   Run the consenting friend trial and record feedback.
 - [ ] Phase 4. Two concurrent shares inside a ten-person call.

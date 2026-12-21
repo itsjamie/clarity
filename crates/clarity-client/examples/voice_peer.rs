@@ -60,6 +60,15 @@ async fn main() {
             panic!("expected history")
         };
         assert!(matches!(messages.as_slice(), [message] if message.body == "Browser ready"));
+        group_command(
+            config(),
+            GroupCommand::RequestDirect {
+                group_id: group.id.clone(),
+                code: messages[0].author.clone(),
+            },
+        )
+        .await
+        .expect("request direct chat");
         let nonce = uuid::Uuid::new_v4().to_string();
         let post = GroupCommand::PostMessage {
             group_id: group.id.clone(),
@@ -143,6 +152,16 @@ async fn main() {
                     peers.clear();
                     call = connect(&target.id,Some(call));
                     println!("Switching");
+                }
+                Some("direct")=>{
+                    let GroupReply::Snapshot{groups}=group_command(config(),GroupCommand::List).await.unwrap() else {panic!("snapshot")};
+                    let dm=groups.iter().find(|g| g.direct.is_some()).expect("direct conversation");
+                    let [channel]=dm.channels.as_slice() else {panic!("expected one active channel")};
+                    let response=group_command(config(),GroupCommand::PostMessage {
+                        group_id:dm.id.clone(), channel_id:channel.id.clone(),
+                        nonce:uuid::Uuid::new_v4().to_string(), body:"Private native reply".into()
+                    }).await.expect("send direct");
+                    assert!(matches!(response, GroupReply::Messages{messages,..} if matches!(messages.as_slice(),[first,last] if first.body=="Private browser note" && last.body=="Private native reply")));
                 }
                 Some(action @ ("edit" | "delete"))=>{
                     let (channel_id,message_id)=test_post.clone().expect("channel fixture");

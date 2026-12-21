@@ -10,6 +10,8 @@ use tokio::sync::oneshot;
 
 #[path = "channel_chat.rs"]
 mod channel_chat;
+#[path = "direct.rs"]
+mod direct;
 #[path = "group_voice.rs"]
 mod group_voice;
 #[path = "voice_setup.rs"]
@@ -279,12 +281,13 @@ impl Groups {
                     return;
                 }
             }
+            let has_membership = direct::has_membership(&self.view, &code);
             ui.collapsing("Personal blocks", |ui| {
-                ui.label("Hide presence, friend requests and shared room updates in both directions. Membership and guest links are unaffected. Blocks remain after leaving your last group.");
+                ui.label("Hide direct messages, presence, friend requests and shared room updates in both directions. Membership and guest links are unaffected. Blocks remain after leaving your last group.");
                 if ui.button("Review blocks").clicked() {
                     action = Some(GroupCommand::ListBlocks);
                 }
-                if matches!(&self.view, View::Roster{groups,..} | View::Refreshing{groups,..} | View::Loaded(GroupReply::InviteCreated { groups, .. }) if !groups.is_empty()) {
+                if has_membership {
                     ui.horizontal_wrapped(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.block_code).hint_text("Friend code").char_limit(48));
                         if let Some(target) = block_target(&code, &self.block_code) {
@@ -297,12 +300,12 @@ impl Groups {
                         }
                     });
                 } else {
-                    ui.label("To add a block, refresh your groups. Membership in at least one group is required.");
+                    ui.label("Refresh to check access. Adding a block requires a group or an accepted DM.");
                 }
             });
             ui.collapsing("Account recovery", |ui| {
                 ui.label("Only the primary or its recovered controller can replace the recovery code. The previous code stops working immediately.");
-                if confirmed(ui, "Issue recovery code", "Replace any existing code") {
+                if has_membership && confirmed(ui, "Issue recovery code", "Replace any existing code") {
                     action = Some(GroupCommand::IssueRecovery);
                 }
                 if self.primary.is_none() {
@@ -330,7 +333,7 @@ impl Groups {
                             selected = Some(key);
                         }
                         ui.push_id(key, |ui| {
-                            if confirmed(ui, "Grant this device access", "Confirm full membership access") {
+                            if has_membership && confirmed(ui, "Grant this device access", "Confirm access to groups and direct messages") {
                                 action = Some(GroupCommand::LinkDevice {public_key: group_creator_key(key)});
                                 self.device_key.clear();
                             }
@@ -469,13 +472,24 @@ impl Groups {
                     groups
                 }
             };
-            if groups.is_empty() {
-                ui.label("Ask a friend for an invite to get started.");
-            }
             self.chat.reconcile(groups);
+            if let Some(command) = direct::show(
+                ui,
+                groups,
+                store,
+                &mut self.chat,
+                runtime,
+                self.primary,
+                &code,
+            ) {
+                action = Some(command);
+            }
+            if !groups.iter().any(|g| g.direct.is_none()) {
+                ui.label("Ask a friend for an invite to join a group.");
+            }
             self.channels
-                .retain(|id, _| groups.iter().any(|g| &g.id == id));
-            for group in groups {
+                .retain(|id, _| groups.iter().any(|g| g.direct.is_none() && &g.id == id));
+            for group in groups.iter().filter(|g| g.direct.is_none()) {
                 ui.push_id(&group.id, |ui| {
                     ui.separator();
                     ui.label(heading(&group.name, 20.0, pal.text_bright));
@@ -548,7 +562,7 @@ impl Groups {
                             }
                         });
                     }
-                    members(ui, pal, store, group, role, &code, &mut action);
+                    members(ui, pal, store, group, groups, &code, &mut action);
                     if matches!(role, Some(GroupRole::Owner | GroupRole::Moderator)) {
                         manage(
                             ui,
@@ -643,10 +657,15 @@ fn members(
     pal: &Palette,
     store: &Store,
     group: &GroupSnapshot,
-    role: Option<GroupRole>,
+    groups: &[GroupSnapshot],
     actor: &str,
     action: &mut Option<GroupCommand>,
 ) {
+    let role = group
+        .members
+        .iter()
+        .find(|member| member.code == actor)
+        .map(|member| member.role);
     let owner = role == Some(GroupRole::Owner);
     let group_id = &group.id;
     let roster = egui::CollapsingHeader::new(roster_title(&group.members)).id_salt("members");
@@ -664,6 +683,14 @@ fn members(
                     }
                     if code == actor {
                         return;
+                    }
+                    if direct::can_request(groups, actor, member)
+                        && ui.button("Request DM").clicked()
+                    {
+                        *action = Some(GroupCommand::RequestDirect {
+                            group_id: group_id.clone(),
+                            code: code.clone(),
+                        });
                     }
                     if member.blocked {
                         ui.label("Blocked");
