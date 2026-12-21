@@ -258,6 +258,29 @@ impl VoiceReceiver {
             input,
             self.force_relay,
             self.echo.as_ref().map(|e| (&self.pipeline, e)),
+            false,
+        )
+    }
+
+    /// Negotiate the microphone track using synthetic silence so sharing
+    /// never opens a microphone. Explicit unmute can reuse the transport.
+    pub fn dormant_publisher(
+        &self,
+        ice: &IceConfiguration,
+        input: crate::VoiceInput,
+    ) -> Result<
+        (
+            crate::VoicePublisher,
+            UnboundedReceiver<crate::VoiceTxEvent>,
+        ),
+        String,
+    > {
+        crate::VoicePublisher::build(
+            ice,
+            input,
+            self.force_relay,
+            self.echo.as_ref().map(|e| (&self.pipeline, e)),
+            true,
         )
     }
 
@@ -667,7 +690,12 @@ mod tests {
     }
     #[tokio::test]
     async fn native_voice_decodes_opus_without_opening_audio_devices() {
-        loopback(false, false).await;
+        loopback(false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn screen_first_publisher_sends_voice_only_after_explicit_unmute() {
+        loopback(false, false, true).await;
     }
 
     #[test]
@@ -740,16 +768,16 @@ mod tests {
     #[tokio::test]
     async fn echo_playback_receives_mixed_opus_and_respects_local_mute() {
         if crate::VoiceProcessing::echo_supported() {
-            loopback(true, false).await;
+            loopback(true, false, false).await;
         }
     }
 
     #[tokio::test]
     async fn native_voice_adapts_to_packet_loss_and_recovers() {
-        loopback(false, true).await;
+        loopback(false, true, false).await;
     }
 
-    async fn loopback(echo_cancel: bool, loss: bool) {
+    async fn loopback(echo_cancel: bool, loss: bool, dormant: bool) {
         use crate::{VoiceInput, VoicePublisher, VoiceTxEvent};
         let ice = IceConfiguration {
             ice_servers: vec![],
@@ -776,11 +804,17 @@ mod tests {
                 })
                 .unwrap();
         }
-        let (publisher, mut outgoing) = VoicePublisher::new(&ice, VoiceInput::TEST).unwrap();
+        let (publisher, mut outgoing) = if dormant {
+            subscriber.dormant_publisher(&ice, VoiceInput::TEST)
+        } else {
+            VoicePublisher::new(&ice, VoiceInput::TEST)
+        }
+        .unwrap();
         let offer = publisher.offer().await.unwrap();
         let answer = subscriber.answer(&offer).await.unwrap();
         assert!(answer.contains("a=recvonly"));
         publisher.answer(&answer).await.unwrap();
+        let mut allowed = !dormant;
         let sid = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 tokio::select! {
@@ -788,11 +822,22 @@ mod tests {
                         VoiceRxEvent::Candidate { line, value } => publisher.candidate(line, &value),
                         VoiceRxEvent::Connected | VoiceRxEvent::Speech { .. } => {},
                         VoiceRxEvent::Failed | VoiceRxEvent::TransportLost => panic!("subscriber failed"),
-                        VoiceRxEvent::Audio { track, .. } => break track,
+                        VoiceRxEvent::Audio { track, .. } => {
+                            assert!(allowed);
+                            break track;
+                        },
                     },
                     event = outgoing.recv() => match event.unwrap() {
                         VoiceTxEvent::Candidate {line,value}=>subscriber.candidate(line,&value),
-                        VoiceTxEvent::Connected=>{},
+                        VoiceTxEvent::Connected => if !allowed {
+                            publisher.set_muted(true);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            assert!(!std::iter::from_fn(|| incoming.try_recv().ok())
+                                .any(|event| matches!(event, VoiceRxEvent::Audio { .. })));
+                            assert!(publisher.resume_silent());
+                            assert!(publisher.open_gain());
+                            allowed = true;
+                        },
                         VoiceTxEvent::Failed | VoiceTxEvent::TransportLost=>panic!("publisher failed"),
                     }
                 }

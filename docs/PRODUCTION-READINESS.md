@@ -273,9 +273,17 @@ do not establish a public concurrency or bandwidth guarantee.
   back, with the second screen at full size and both audio sources active.
   Tests covered RTP sequence wrap, reordering, gaps, microphone loss,
   automatic recovery and stale controls.
+- [x] Native group video publishing. Chromium decoded synthetic Text and
+  Motion shares through LiveKit. The first started after credential expiry
+  with a silent sender. Pause, resume and removal kept the call connected.
+  The second ran with microphone audio. Windows media, client and desktop
+  suites passed 390 tests with 14 ignored. Linux desktop cross-check,
+  workspace Clippy, browser type checking and test lint passed.
 - [ ] Phase 4. Exercise desktop pop-out windows and browser
   picture-in-picture interactively. Verify real window audio isolation.
-  Add native group publishing. Measure text, motion and voice under
+  Verify the Windows and Linux group pickers. Add native shared audio and
+  hardware encoding. Check repeated source switches for accumulating
+  inactive SDP entries. Measure text, motion and voice under
   gaming load and constrained bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.

@@ -21,8 +21,11 @@ signaling upgrade after checking a single-use ticket for the current
 membership and channel. The SFU terminates transport encryption and can
 access media content. No group credentials are issued by a guest room.
 
-Both clients request microphone audio explicitly. Browsers can publish a
-screen and optional display audio on the same connection. Each viewer
+Both clients request microphone audio explicitly. Both can publish a
+screen on the same connection. Browsers can include display audio.
+Desktop uses one software VP8 layer up to 1080p, targeting 30 fps
+for Text and 60 fps for Motion. A separate capture pipeline isolates
+source loss from the microphone. Each viewer
 selects up to two video publication IDs. Both clients pair audio by
 the presenter's call identity and mix it separately from speech. Native
 viewers request VP8 video and optional Opus sound only for watched

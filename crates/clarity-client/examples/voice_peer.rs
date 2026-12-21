@@ -210,6 +210,14 @@ async fn main() {
                     assert!(call.send(VoiceCommand::Hold(press)));
                 }
                 Some("release")=>drop(held.take().expect("active key")),
+                Some(action @ ("share"|"motion"))=>assert!(call.send(VoiceCommand::Share {
+                    source:Box::new(clarity_client::SourceConfig::Synthetic(clarity_client::SyntheticSource{
+                        width:640,height:360,frame_rate:15
+                    })),motion:action=="motion"
+                })),
+                Some("pause-screen")=>assert!(call.send(VoiceCommand::PauseShare(true))),
+                Some("resume-screen")=>assert!(call.send(VoiceCommand::PauseShare(false))),
+                Some("stop-screen")=>assert!(call.send(VoiceCommand::StopShare)),
                 Some("speak")=>assert!(call.send(VoiceCommand::Unmute)),
                 Some(action @ ("watch"|"unwatch"))=>{
                     let enable = action=="watch";

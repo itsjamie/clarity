@@ -242,9 +242,12 @@ decoded frame rate and RTP bitrate for each measured size. Packet-loss
 responses are covered separately by deterministic sequence and layer
 selection tests.
 
-The native
-peer began listening with no publisher. After 21 seconds it requested
-fresh TURN credentials before starting the microphone pipeline. The
+The native peer begins listening with no publisher. After 21 seconds
+it requests fresh TURN credentials for a screen-first publisher.
+Chromium checks decoded synthetic Text frames with zero audio energy,
+pause, resume and removal. A second Motion share exercises the same
+connection with an active microphone. Both stops must leave voice
+connected. These checks use software VP8 and bypass the system picker. The
 initial credentials lived for 20 seconds. The browser
 observed silence on native mute and deafen, continued silence on
 undeafen and new audio after explicit unmute. Native sample checks

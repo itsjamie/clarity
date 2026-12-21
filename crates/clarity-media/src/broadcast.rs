@@ -3715,7 +3715,7 @@ fn restore_source_head(
 /// returns it with the capture grant that backs it, if any. The elements are
 /// not yet part of a pipeline. `frame_rate` is the profile's target, which a
 /// screen source that paces itself (Windows) is asked to produce.
-fn build_source_head(
+pub(crate) fn build_source_head(
     source: SourceConfig,
     frame_rate: i32,
     events: &mpsc::UnboundedSender<BroadcastEvent>,
@@ -3857,7 +3857,7 @@ fn build_source_head(
 /// Pins the normalization capsfilter to the source's actual pixel dimensions
 /// as soon as — and whenever — they are known, so caps fixation never guesses
 /// a size and a mid-stream resolution change re-pins automatically.
-fn wire_caps_notify(
+pub(crate) fn wire_caps_notify(
     head: &[gst::Element],
     normalize: &gst::Element,
     raw_format: &'static str,

@@ -50,7 +50,7 @@ mod voice_test;
 mod voice_tx;
 pub use voice_rx::{ScreenStats, VoiceOutput, VoiceReceiver, VoiceRxEvent};
 pub use voice_test::MicTest;
-pub use voice_tx::{VoiceInput, VoicePublisher, VoiceTxEvent};
+pub use voice_tx::{ScreenSender, VoiceInput, VoicePublisher, VoiceTxEvent};
 
 #[cfg(windows)]
 pub use audio_sessions::{

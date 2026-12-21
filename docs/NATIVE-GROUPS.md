@@ -163,12 +163,25 @@ ends the call. Leave any active guest screen-sharing
 room before joining voice. Avoid capturing system audio from another app
 while in voice because it can include the call.
 
+#### Share a screen
+
+Choose **Text** or **Motion** and select **Share screen**. Pick a
+display or window on Windows or use the system picker on Linux.
+Everyone in the call can watch. The desktop sends video only.
+You can share without opening a microphone. Muting or deafening
+leaves the screen visible.
+
+**Pause share** stops sending frames while retaining capture.
+**Resume share** continues with the same source. **Switch source**
+stops the old share before opening the picker. Cancelling leaves
+sharing off. **Stop sharing** releases capture. After reconnecting,
+choose a source again.
+
 #### Watch a screen
 
 Choose **Watch** beside a participant sharing their screen. You can
 watch two screens at once. The desktop client receives VP8 video and
-optional shared sound alongside the call's microphone audio. Starting
-a group share currently requires the browser.
+optional shared sound alongside the call's microphone audio.
 
 When the presenter includes sound, adjust **Screen audio** between 0%
 and 100% or select **Mute screen**. Release the slider to apply changes.

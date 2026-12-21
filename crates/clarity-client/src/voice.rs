@@ -38,6 +38,9 @@ const LOST: Failure = Failure::Transport;
 const INVALID: Failure = Failure::Stop("unexpected voice signal");
 const WAIT: Duration = Duration::from_secs(15);
 
+mod share;
+use share::Share;
+pub use share::ShareStatus;
 mod quality;
 pub use clarity_media::ScreenStats;
 pub use quality::ScreenQuality;
@@ -48,14 +51,32 @@ use press::Transmission;
 pub use press::{VoicePress, VoiceRelease, voice_press};
 
 pub enum VoiceCommand {
-    Watch { peer: VoicePeer, enable: bool },
-    ScreenQuality { peer: VoicePeer, save: bool },
-    ScreenVolume { peer: VoicePeer, percent: u16 },
+    Share {
+        source: Box<crate::SourceConfig>,
+        motion: bool,
+    },
+    PauseShare(bool),
+    StopShare,
+    Watch {
+        peer: VoicePeer,
+        enable: bool,
+    },
+    ScreenQuality {
+        peer: VoicePeer,
+        save: bool,
+    },
+    ScreenVolume {
+        peer: VoicePeer,
+        percent: u16,
+    },
     Hold(VoicePress),
     Unmute,
     Mute,
     Deafen(bool),
-    Volume { peer: VoicePeer, level: f64 },
+    Volume {
+        peer: VoicePeer,
+        level: f64,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -206,6 +227,7 @@ async fn subscriptions(
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
+    Sharing(ShareStatus),
     /// A relay-only candidate was signaled. This does not imply ICE success.
     PublisherRelayCandidate,
     SubscriberRelayCandidate,
@@ -865,11 +887,17 @@ struct Sender {
 impl Sender {
     async fn mute(&mut self, socket: &mut Socket) -> Result<()> {
         // Disabling push-to-talk and clicking Mute can race key release.
-        if matches!(self.state, Publication::Silent { .. }) {
+        if matches!(self.state, Publication::Silent { .. })
+            || matches!(self.mode, Transmission::Dormant)
+        {
             return Ok(());
         }
         self.mode = Transmission::Cancelled;
         self.media.set_muted(true);
+        if !matches!(self.state, Publication::Active { .. }) {
+            // Finish pending negotiation silently, even after undeafen.
+            return Ok(());
+        }
         let sid = self.state.mute(true)?;
         send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await
     }
@@ -895,8 +923,9 @@ impl Sender {
     }
 }
 
-/// Joining waits for subscriber ICE. Connected starts Listening. Only
-/// unmute can create a sender. Leave, eviction and media errors terminate
+/// Joining waits for subscriber ICE. Connected starts Listening. Unmute or
+/// a screen share can create a sender. Screen-only starts silent.
+/// Leave, eviction and media errors terminate
 /// this instance. The next instance always starts with a new ticket.
 enum Call<T> {
     Joining(Instant),
@@ -931,7 +960,7 @@ impl<T> Call<T> {
 impl Call<Box<Sender>> {
     fn sender(&mut self) -> Result<&mut Sender> {
         match self {
-            Self::Sending(sender) => Ok(sender),
+            Self::Sending(sender) | Self::Paused(sender) => Ok(sender),
             _ => Err(INVALID),
         }
     }
@@ -1009,6 +1038,7 @@ async fn drive(
     roster.routes(&receiver);
     let (port, mut commands) = mpsc::channel(4);
     let mut call = Call::Joining(Instant::now() + WAIT);
+    let mut share = Share::Idle;
     let mut heartbeat = Heartbeat::default();
     let mut feedback = tokio::time::interval(Duration::from_secs(2));
     feedback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1025,6 +1055,13 @@ async fn drive(
         };
         match input {
             Input::Feedback => {
+                if share.expired(Instant::now()) {
+                    return Err(LOST);
+                }
+                if share.lost() {
+                    share.stop(socket, &mut call).await?;
+                    events.emit(VoiceEvent::Sharing(share.status()));
+                }
                 let (speech, readings) = receiver.screen_stats();
                 let (changed, requests) = roster.sample_screens(speech, &readings);
                 for request in requests {
@@ -1046,17 +1083,49 @@ async fn drive(
                 }
             }
             Input::Command(command) => match command {
-                command @ (VoiceCommand::Unmute | VoiceCommand::Hold(_)) => {
+                VoiceCommand::StopShare => {
+                    share.stop(socket, &mut call).await?;
+                    events.emit(VoiceEvent::Sharing(share.status()));
+                }
+                VoiceCommand::PauseShare(paused) => {
+                    if let Some((sid, track)) = share.pause(paused) {
+                        track.pause(paused);
+                        send(socket, Out::Mute(lk::MuteTrackRequest { sid: sid.into(), muted: paused })).await?;
+                    }
+                    events.emit(VoiceEvent::Sharing(share.status()));
+                }
+                command @ (VoiceCommand::Unmute | VoiceCommand::Hold(_) | VoiceCommand::Share { .. }) => {
+                    let dormant = matches!(command, VoiceCommand::Share { .. });
                     let mut mode = match command {
+                        VoiceCommand::Share { source, motion } => {
+                            if !matches!(share, Share::Idle) {
+                                events.emit(VoiceEvent::Sharing(share.status()));
+                                continue;
+                            }
+                            share = Share::Waiting(source, motion);
+                            events.emit(VoiceEvent::Sharing(ShareStatus::Starting));
+                            if let Ok(sender) = call.sender() {
+                                if matches!(sender.state, Publication::Active { .. } | Publication::Silent { .. }) {
+                                    let status = share.start(socket, &sender.media).await?;
+                                    events.emit(VoiceEvent::Sharing(status));
+                                }
+                                continue;
+                            }
+                            Transmission::Dormant
+                        }
                         VoiceCommand::Unmute => Transmission::Manual,
                         VoiceCommand::Hold(press) => Transmission::Held(press),
                         _ => unreachable!(),
                     };
-                    if !mode.allowed() {
+                    if !dormant && !mode.allowed() {
                         events.emit(VoiceEvent::Muted);
                         continue;
                     }
                     if let Call::Sending(sender) = &mut call {
+                        if !matches!(sender.state, Publication::Silent { .. }) {
+                            events.emit(VoiceEvent::Muted);
+                            continue;
+                        }
                         if !sender.media.resume_silent() {
                             return Err(Failure::Audio);
                         }
@@ -1075,7 +1144,7 @@ async fn drive(
                         events.emit(VoiceEvent::Publishing);
                         continue;
                     }
-                    if !matches!(call, Call::Listening) {
+                    if !(matches!(call, Call::Listening) || dormant && matches!(call, Call::Deafened)) {
                         return Err(INVALID);
                     }
                     // A listener can wait hours before first speaking. Recheck
@@ -1092,12 +1161,22 @@ async fn drive(
                     else {
                         return Err(Failure::Stop("voice renewal denied"));
                     };
-                    if !mode.allowed() {
+                    if !dormant && !mode.allowed() {
                         events.emit(VoiceEvent::Muted);
                         continue;
                     }
-                    let Ok((media, rx)) = receiver.publisher(&ice, events.input.clone()) else {
-                        events.emit(VoiceEvent::InputFailed);
+                    let publisher = if dormant {
+                        receiver.dormant_publisher(&ice, events.input.clone())
+                    } else {
+                        receiver.publisher(&ice, events.input.clone())
+                    };
+                    let Ok((media, rx)) = publisher else {
+                        if dormant {
+                            share = Share::Idle;
+                            events.emit(VoiceEvent::Sharing(ShareStatus::Failed));
+                        } else {
+                            events.emit(VoiceEvent::InputFailed);
+                        }
                         continue;
                     };
                     let media = Arc::new(media);
@@ -1113,10 +1192,15 @@ async fn drive(
                         result = media.offer() => result,
                     };
                     let Ok(offer) = offer else {
-                        events.emit(VoiceEvent::InputFailed);
+                        if dormant {
+                            share = Share::Idle;
+                            events.emit(VoiceEvent::Sharing(ShareStatus::Failed));
+                        } else {
+                            events.emit(VoiceEvent::InputFailed);
+                        }
                         continue;
                     };
-                    if !mode.allowed() {
+                    if !dormant && !mode.allowed() {
                         events.emit(VoiceEvent::Muted);
                         continue;
                     }
@@ -1126,6 +1210,7 @@ async fn drive(
                         Out::AddTrack(lk::AddTrackRequest {
                             cid: cid.clone(),
                             name: "microphone".into(),
+                            muted: dormant,
                             r#type: lk::TrackType::Audio.into(),
                             source: lk::TrackSource::Microphone.into(),
                             disable_red: true,
@@ -1133,7 +1218,7 @@ async fn drive(
                         }),
                     )
                     .await?;
-                    call = Call::Sending(Box::new(Sender {
+                    let sender = Box::new(Sender {
                         mode,
                         media,
                         events: rx,
@@ -1142,7 +1227,12 @@ async fn drive(
                             offer,
                             deadline: Instant::now() + WAIT,
                         },
-                    }));
+                    });
+                    call = if matches!(call, Call::Deafened) {
+                        Call::Paused(sender)
+                    } else {
+                        Call::Sending(sender)
+                    };
                 }
                 VoiceCommand::Watch { peer, enable } => {
                     let prior = roster.screen_tracks();
@@ -1178,7 +1268,6 @@ async fn drive(
                 VoiceCommand::Deafen(value) => {
                     if value
                         && let Call::Sending(sender) = &mut call
-                        && matches!(sender.state, Publication::Active { .. })
                     {
                         sender.mute(socket).await?;
                     }
@@ -1220,12 +1309,22 @@ async fn drive(
                 }
                 VoiceTxEvent::Connected => {
                     let sender = call.sender()?;
+                    if matches!(sender.state, Publication::Active { .. } | Publication::Silent { .. }) {
+                        continue;
+                    }
                     sender.state.activate()?;
-                    if sender.mode.open(&sender.media) {
+                    if matches!(sender.mode, Transmission::Dormant) {
+                        sender.media.set_muted(true);
+                        sender.state.mute(true)?;
+                    } else if sender.mode.open(&sender.media) {
                         events.emit(VoiceEvent::Publishing);
                     } else {
                         sender.mute(socket).await?;
                         events.emit(VoiceEvent::Muted);
+                    }
+                    if matches!(share, Share::Waiting(..)) {
+                        let status = share.start(socket, &sender.media).await?;
+                        events.emit(VoiceEvent::Sharing(status));
                     }
                 }
                 VoiceTxEvent::TransportLost => return Err(LOST),
@@ -1326,28 +1425,27 @@ async fn drive(
                     .await?;
                 }
                 In::TrackPublished(track) => {
-                    let sdp = call
-                        .sender()?
-                        .state
-                        .published(&track.cid, track.track.ok_or(INVALID)?.sid)?;
-                    send(
-                        socket,
-                        Out::Offer(lk::SessionDescription {
-                            r#type: "offer".into(),
-                            sdp,
-                            ..Default::default()
-                        }),
-                    )
-                    .await?;
+                    let sid = track.track.ok_or(INVALID)?.sid;
+                    let sdp = if matches!(share, Share::Announcing { .. }) {
+                        share.published(&track.cid, sid)?
+                    } else {
+                        call.sender()?.state.published(&track.cid, sid)?
+                    };
+                    share::send_offer(socket, sdp).await?;
                 }
                 In::Answer(answer) => {
                     let sender = call.sender()?;
-                    sender.state.answered()?;
-                    sender
-                        .media
-                        .answer(&answer.sdp)
-                        .await
-                        .map_err(|_| "publisher answer rejected")?;
+                    let screen = matches!(share, Share::Offered { .. } | Share::Removing { .. });
+                    if !screen {
+                        sender.state.answered()?;
+                    }
+                    sender.media.answer(&answer.sdp).await.map_err(|_| "publisher answer rejected")?;
+                    if screen {
+                        if let Some(tx) = share.answered()? {
+                            share.remove(socket, &sender.media, tx).await?;
+                        }
+                        events.emit(VoiceEvent::Sharing(share.status()));
+                    }
                 }
                 In::Trickle(t) if !t.candidate_init.is_empty() => {
                     let init: serde_json::Value =
@@ -1362,6 +1460,8 @@ async fn drive(
                         SignalTarget::Publisher => call.sender()?.media.candidate(line, value),
                     }
                 }
+                In::TrackUnpublished(track) if !track.track_sid.is_empty() && !share.owns(&track.track_sid) &&
+                    matches!(&call.sender()?.state, Publication::Active{sid}|Publication::Silent{sid} if sid != &track.track_sid) => {}
                 In::Leave(_) | In::TrackUnpublished(_) | In::Mute(_) => {
                     return Err(Failure::Stop("voice policy changed"));
                 }

@@ -1,4 +1,6 @@
-//! A voice-only upstream. No shared audio or video enters this pipeline.
+//! Group publisher with independently gated microphone and screen capture.
+mod screen;
+pub use screen::ScreenSender;
 mod rate;
 use crate::{VoiceProcessing, broadcast::CandidateQueue, ice::ice_endpoints};
 use clarity_protocol::IceConfiguration;
@@ -60,14 +62,51 @@ pub enum VoiceTxEvent {
     Failed,
 }
 
-/// One publisher created on explicit unmute. Each has its own ICE queue and event
+/// One publisher created on explicit unmute or share. Each has its own ICE queue and event
 /// stream so a retired microphone cannot report candidates into a new call.
 pub struct VoicePublisher {
     rate: rate::Controller,
     capture: Arc<Capture>,
     peer: gst::Element,
-    source: gst::Element,
+    source: Mutex<Source>,
     candidates: Mutex<CandidateQueue>,
+}
+
+/// A screen-first publisher negotiates with synthetic silence in Dormant.
+/// An explicit resume installs the requested microphone and becomes Configured.
+/// Muting stops the installed element without replacing the negotiated RTP
+/// sender. CaptureGate failure retires either state permanently.
+enum Source {
+    Dormant {
+        silence: gst::Element,
+        input: VoiceInput,
+    },
+    Configured(gst::Element),
+}
+
+impl Source {
+    fn element(&self) -> &gst::Element {
+        match self {
+            Self::Dormant { silence, .. } => silence,
+            Self::Configured(source) => source,
+        }
+    }
+
+    fn configure(&mut self, bin: &gst::Bin) -> Result<(), ()> {
+        if let Self::Dormant { silence, input } = self {
+            let source = gst::parse::launch(input.source()).map_err(|_| ())?;
+            input.configure(&source)?;
+            let queue = bin.by_name("input_queue").ok_or(())?;
+            silence.set_locked_state(true);
+            silence.set_state(gst::State::Null).map_err(|_| ())?;
+            silence.unlink(&queue);
+            bin.remove(silence).map_err(|_| ())?;
+            bin.add(&source).map_err(|_| ())?;
+            source.link(&queue).map_err(|_| ())?;
+            *self = Self::Configured(source);
+        }
+        Ok(())
+    }
 }
 
 /// Silent starts muted. Only an explicit open can enter Open. Silence
@@ -166,7 +205,7 @@ impl VoicePublisher {
         ice: &IceConfiguration,
         input: VoiceInput,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
-        Self::build(ice, input, false, None)
+        Self::build(ice, input, false, None, false)
     }
 
     pub(crate) fn build(
@@ -174,9 +213,14 @@ impl VoicePublisher {
         input: VoiceInput,
         force_relay: bool,
         shared: Option<(&gst::Pipeline, &Echo)>,
+        dormant: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
         crate::ensure_gstreamer().map_err(|_| START_ERROR)?;
-        let source = input.source();
+        let source = if dormant {
+            "audiotestsrc is-live=true wave=silence"
+        } else {
+            input.source()
+        };
         let chain = input
             .processing()
             .capture_chain(shared.map(|(_, echo)| echo.name.as_str()));
@@ -184,7 +228,7 @@ impl VoicePublisher {
         // Isolate source shutdown from a blocked WebRTC sink during negotiation.
         let description = format!(
             "webrtcbin name=peer bundle-policy=max-bundle \
-             {source} name=input ! queue max-size-buffers=2 leaky=downstream \
+             {source} name=input ! queue name=input_queue max-size-buffers=2 leaky=downstream \
              ! {chain} \
              ! volume name=gain ! opusenc name=voice_encoder audio-type=voice inband-fec=true packet-loss-percentage=10 dtx=true \
              ! rtpopuspay name=voice_pay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,payload=111 \
@@ -211,7 +255,15 @@ impl VoicePublisher {
         let gain = pipeline.by_name("gain").ok_or(START_ERROR)?;
         gain.set_property("mute", true);
         let source = pipeline.by_name("input").ok_or(START_ERROR)?;
-        input.configure(&source).map_err(|_| START_ERROR)?;
+        let source = Mutex::new(if dormant {
+            Source::Dormant {
+                silence: source,
+                input,
+            }
+        } else {
+            input.configure(&source).map_err(|_| START_ERROR)?;
+            Source::Configured(source)
+        });
         let pad = peer.static_pad("sink_0").ok_or(START_ERROR)?;
         pad.set_property("msid", "clarity-voice");
         pad.property::<rtc::WebRTCRTPTransceiver>("transceiver")
@@ -452,8 +504,13 @@ impl VoicePublisher {
         if !self.capture.change(CaptureGate::Silent) {
             return false;
         }
-        self.source.set_locked_state(false);
-        if self.source.sync_state_with_parent().is_err() {
+        let mut source = self.source.lock().expect("voice input");
+        if source.configure(&self.capture.bin).is_err() {
+            self.capture.fail();
+            return false;
+        }
+        source.element().set_locked_state(false);
+        if source.element().sync_state_with_parent().is_err() {
             self.capture.fail();
             return false;
         }
@@ -465,9 +522,10 @@ impl VoicePublisher {
     pub fn set_muted(&self, muted: bool) {
         if muted {
             self.silence();
-            self.source.set_locked_state(true);
-            if self.source.set_state(gst::State::Null).is_err() {
-                self.source.set_locked_state(false);
+            let source = self.source.lock().expect("voice input");
+            source.element().set_locked_state(true);
+            if source.element().set_state(gst::State::Null).is_err() {
+                source.element().set_locked_state(false);
                 self.capture.fail();
             }
         } else if self.resume_silent() {
@@ -527,6 +585,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sharing_before_unmute_does_not_construct_the_selected_input() {
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let (publisher, _) =
+            VoicePublisher::build(&ice, VoiceInput::DEFAULT, false, None, true).unwrap();
+        let offer = publisher.offer().await.unwrap();
+        assert!(offer.contains("msid:clarity-voice "));
+        publisher.set_muted(true);
+        publisher.retire();
+        assert!(!publisher.resume_silent());
+        let source = publisher.source.lock().unwrap();
+        assert!(matches!(*source, Source::Dormant { .. }));
+        assert_eq!(source.element().factory().unwrap().name(), "audiotestsrc");
+        assert_eq!(source.element().current_state(), gst::State::Null);
+    }
+
+    #[tokio::test]
+    async fn explicit_unmute_replaces_silence_once_and_retains_the_negotiated_sender() {
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let (publisher, _) =
+            VoicePublisher::build(&ice, VoiceInput::TEST, false, None, true).unwrap();
+        publisher.offer().await.unwrap();
+        publisher.set_muted(true);
+        let silence = publisher.source.lock().unwrap().element().clone();
+        let sender = publisher.peer.static_pad("sink_0").unwrap();
+        assert!(publisher.resume_silent());
+        let source = publisher.source.lock().unwrap().element().clone();
+        assert_ne!(source, silence);
+        assert!(silence.parent().is_none());
+        assert_eq!(source.current_state(), gst::State::Playing);
+        assert!(publisher.capture.gain.property::<bool>("mute"));
+        assert!(publisher.open_gain());
+        publisher.set_muted(true);
+        assert_eq!(source.current_state(), gst::State::Null);
+        assert!(publisher.resume_silent());
+        assert_eq!(source, *publisher.source.lock().unwrap().element());
+        assert_eq!(sender, publisher.peer.static_pad("sink_0").unwrap());
+    }
+
+    #[tokio::test]
     async fn synthetic_publisher_offers_one_named_send_only_opus_track() {
         let ice = IceConfiguration {
             ice_servers: vec![],
@@ -541,15 +644,12 @@ mod tests {
         assert!(offer.contains("msid:clarity-voice "));
         publisher.set_muted(true);
         assert!(publisher.capture.gain.property::<bool>("mute"));
-        assert_eq!(publisher.source.current_state(), gst::State::Null);
+        let source = publisher.source.lock().unwrap().element().clone();
+        assert_eq!(source.current_state(), gst::State::Null);
         publisher.set_muted(false);
         assert!(!publisher.capture.gain.property::<bool>("mute"));
-        assert_eq!(publisher.source.current_state(), gst::State::Playing);
-        gst::element_error!(
-            publisher.source,
-            gst::ResourceError::Read,
-            ("synthetic device loss")
-        );
+        assert_eq!(source.current_state(), gst::State::Playing);
+        gst::element_error!(source, gst::ResourceError::Read, ("synthetic device loss"));
         assert!(publisher.capture.gain.property::<bool>("mute"));
         assert!(!publisher.open_gain());
         assert!(!publisher.resume_silent());

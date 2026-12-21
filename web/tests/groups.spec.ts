@@ -788,7 +788,7 @@ test('switching channel releases the microphone and requires a fresh unmute', as
 
 test('native voice peer and browser exchange audio, recover muted and enforce removal', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_VOICE_NATIVE !== '1', 'Requires the synthetic GStreamer voice peer');
-  test.setTimeout(130_000);
+  test.setTimeout(170_000);
   await observeVoice(page);
   await openCreator(page);
   const name = randomUUID();
@@ -825,8 +825,32 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   };
   const wait = async (event: string, from = 0) => {
     const current = () => read().slice(from);
-    await expect.poll(() => current().includes(event) || current().includes('Ended'), { timeout: 18_000 }).toBe(true);
+    await expect.poll(() => current().includes(event) || current().includes('Ended') || current().includes('Sharing(Failed)'), { timeout: 18_000, message: 'Expected ' + event }).toBe(true);
     expect(current()).toContain(event);
+  };
+  const nativeScreen = async (command: 'share' | 'motion') => {
+    const mark = read().length;
+    peer.stdin.write(command + '\n');
+    await wait('Sharing(Live)', mark);
+    const account = await watchNewShare(page);
+    const video = page.getByLabel('Screen from ' + account);
+    const frames = () => video.evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);
+    await expect(video).toBeVisible();
+    await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
+    if (command === 'share') {
+      expect(await receivedEnergy(page)).toBe(0);
+      peer.stdin.write('pause-screen\n');
+      await wait('Sharing(Paused)', mark);
+      await expect(video).toHaveCount(0);
+      peer.stdin.write('resume-screen\n');
+      await expect(video).toBeVisible();
+      await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
+    }
+    peer.stdin.write('stop-screen\n');
+    await wait('Sharing(Idle)', mark);
+    await expect(video).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /^Watch / })).toHaveCount(0);
+    expect(read().slice(mark)).not.toContain('Recovering');
   };
   try {
     peer.stdin.write(invitation + '\n');
@@ -858,6 +882,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     // Exceed both the first signaling heartbeat deadline and the lab's
     // initial TURN lifetime before starting native capture.
     await page.waitForTimeout(21_000);
+    await nativeScreen('share');
     await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
     await wait('Audio');
     await wait('RemoteMic Open');
@@ -996,6 +1021,9 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
       await wait('SubscriberRelay');
     }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    const talking = await receivedEnergy(page);
+    await nativeScreen('motion');
+    await expect.poll(() => receivedEnergy(page)).toBeGreaterThan(talking);
     const remoteMuted = group.locator('span').filter({ hasText: /^Muted$/u });
     await expect(remoteMuted).toHaveCount(0);
     peer.stdin.write('release\n');

@@ -83,17 +83,19 @@ impl VoicePress {
 
 /// Manual capture persists until mute. Held observes one physical key.
 /// Cancelled keeps a pending negotiation silent until its answer arrives.
+/// Dormant reserves a silent sender for screen-only negotiation.
 pub(super) enum Transmission {
     Manual,
     Held(VoicePress),
     Cancelled,
+    Dormant,
 }
 impl Transmission {
     pub(super) fn allowed(&self) -> bool {
         match self {
             Self::Manual => true,
             Self::Held(press) => press.is_held(),
-            Self::Cancelled => false,
+            Self::Cancelled | Self::Dormant => false,
         }
     }
     pub(super) async fn released(&mut self) {
@@ -115,7 +117,7 @@ impl Transmission {
                 }
                 media.open_gain()
             }
-            Self::Cancelled => false,
+            Self::Cancelled | Self::Dormant => false,
         }
     }
 }

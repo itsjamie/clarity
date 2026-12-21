@@ -546,7 +546,7 @@ There is no automatic redial. The next user action can open a new socket.
 
 - [Native voice](../crates/clarity-client/src/voice.rs) owns a dedicated
   Groups socket, signaling socket and subscriber per call. Joining waits
-  for subscriber ICE before Listening. Unmute refreshes authorization
+  for subscriber ICE before Listening. Unmute or a first screen share refreshes authorization
   before creating a sender. Announcing waits for the matching track ID,
   Offered for an answer and Connecting for publisher ICE. The three
   stages share a 15-second deadline. Active can be muted to Silent.
@@ -558,6 +558,18 @@ There is no automatic redial. The next user action can open a new socket.
   applies to both GStreamer transports for the life of this connection.
   A direct local candidate ends the attempt. Relay candidate notifications
   are diagnostic only and never advance the ICE state.
+- [Native share](../crates/clarity-client/src/voice/share.rs) waits for
+  publisher ICE, announces the screen ID and sends its offer after the
+  matching acknowledgement. The answer makes it Live. Pause gates frames
+  and resume keeps the same track. Stop discards a waiting source or
+  silences a pending offer until its answer, then removes the track.
+  The removal answer returns to Idle. Negotiation timeout retires the
+  transport. Recovery never reopens the source.
+- [Desktop share](../crates/clarity-desktop/src/group_share.rs) moves
+  from Idle or Failed through a Windows source list or Linux portal to
+  Starting. Cancel discards the picker receiver. Only the current call
+  can report Live or Paused. Switch waits for Idle after stopping before
+  choosing again. Stop ignores late successful starts.
 - [Native voice rate](../crates/clarity-media/src/voice_tx/rate.rs)
   starts Initial at 32 kbps. Full keeps that target while recording the
   last receiver report. Loss of at least 13/256 lowers the target by
@@ -588,8 +600,10 @@ There is no automatic redial. The next user action can open a new socket.
   at unity gain. Deafened silences present and incoming tracks while
   retaining changes to individual volumes. With echo cancellation, the
   post-volume signals feed one 48 kHz mixer and a uniquely named playback
-  probe. Each departing decoder releases its mixer pad. Explicit unmute
-  adds the gated microphone bin to the same pipeline. A weak reference
+  probe. Each departing decoder releases its mixer pad. A screen-first publisher
+  negotiates with a Dormant silent source. Explicit unmute configures
+  the microphone. The capture gate starts Silent, opens on consent and
+  returns to Silent on mute. Failed permanently rejects further opens. A weak reference
   routes capture errors to that sender and excludes another publisher
   until teardown removes its bin. Leaving removes the session
   settings. The [publisher](../crates/clarity-media/src/voice_tx.rs)

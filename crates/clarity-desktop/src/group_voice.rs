@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TryRecvError;
 #[path = "group_screens.rs"]
 mod screens;
+#[path = "group_share.rs"]
+mod share;
 #[path = "talk.rs"]
 mod talk;
 
@@ -19,7 +21,7 @@ pub(super) struct Session {
     label: String,
     call: VoiceCall,
     peers: Vec<Peer>,
-    #[cfg(target_os = "linux")]
+    share: share::Controls,
     runtime: tokio::runtime::Handle,
     talk: talk::Talk,
 }
@@ -369,7 +371,7 @@ impl Panel {
             Self::Deafening(_) | Self::Deafened(_) | Self::Restoring(_)
         );
         let session = self.session().expect("connected session");
-        ui.label(format!("You  -  {local}"));
+        ui.label(format!("You  -  {local}{}", session.share.label()));
         for peer in &session.peers {
             let name = store
                 .contacts
@@ -427,7 +429,7 @@ impl Panel {
             label: format!("{} · {}", group.name, channel.name),
             call,
             peers: Vec::new(),
-            #[cfg(target_os = "linux")]
+            share: share::Controls::default(),
             runtime: rt.clone(),
             talk: talk::Talk::default(),
         }));
@@ -439,12 +441,17 @@ impl Panel {
             let event = match session.call.try_recv() {
                 Ok(VoiceEvent::Recovering) => {
                     session.talk.interrupt();
+                    session.share = share::Controls::default();
                     for peer in &mut session.peers {
                         peer.member.screen = RemoteScreen::None;
                         peer.display = screens::Display::restore(None, &peer.member.screen);
                         peer.volume.restore(session.call.level(&peer.member));
                     }
                     VoiceEvent::Recovering
+                }
+                Ok(VoiceEvent::Sharing(status)) => {
+                    session.share.update(status);
+                    continue;
                 }
                 Ok(VoiceEvent::Roster(peers)) => {
                     session.peers = roster(&session.peers, peers);
@@ -466,7 +473,9 @@ impl Panel {
             };
             self.transition(Action::Event(event));
         }
-        if let Some(press) = self.session().and_then(|s| s.talk.poll(ctx, allowed))
+        if let Some(press) = self
+            .session()
+            .and_then(|s| s.talk.poll(ctx, allowed).filter(|_| !s.share.starting()))
             && let Some(command) = self.transition(Action::Press(press))
             && !self.session().expect("active call").call.send(command)
         {
@@ -524,8 +533,10 @@ impl Panel {
                     &session.runtime,
                 );
             }
-            let button =
-                button.filter(|(_, action)| !talk.enabled() || matches!(action, Action::Undeafen));
+            let button = button.filter(|(_, action)| {
+                (!talk.enabled() || matches!(action, Action::Undeafen))
+                    && !(session.share.starting() && matches!(action, Action::Unmute))
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.label(status);
                 let action =
@@ -555,6 +566,17 @@ impl Panel {
                 self,
                 Self::Deafening(_) | Self::Deafened(_) | Self::Restoring(_)
             );
+            let stable = matches!(
+                self,
+                Self::Live(_) | Self::Muted(_) | Self::InputFailed(_) | Self::Deafened(_)
+            );
+            if let Some(session) = self.session()
+                && let Some(command) = session.share.show(ui, &session.runtime, stable)
+                && !session.call.send(command)
+            {
+                self.transition(Action::Event(VoiceEvent::Ended));
+                return;
+            }
             if let Some(session) = self.session()
                 && !session.peers.is_empty()
             {
