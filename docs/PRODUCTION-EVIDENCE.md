@@ -484,6 +484,17 @@ refresh. These delays remain visible even when recovery succeeds.
   order after an abrupt restart. Marking them read on one cleared the badge
   and stale divider on the other without losing its draft. The read position
   survived a second restart. Desktop coverage here is limited to unit tests.
+- [x] Phase 3 and 5 [linked desktop chat](TESTING.md#desktop-acceptance)
+  passed three consecutive runs on Windows. Two headless
+  Windows egui contexts used separate signing keys, real Groups sockets
+  and a disposable local server. Both received a third identity's post.
+  Focusing the primary cleared the linked unread divider. Both views
+  picked up the edit and deletion, preserving the linked draft. Pausing
+  the primary moved alerts to the linked reader. Revoking that key
+  closed its conversation. Resuming the primary with one unread post
+  established a silent baseline. The next post reached the primary.
+  This exercises alert requests in one process. Two installed clients,
+  OS delivery, suppression and lock-screen privacy remain unverified.
 - [x] Phase 3 browser chat refresh. With polling disabled, five consecutive
   Chromium runs delivered two posts apiece in 0.87 to 1.39 seconds without
   losing the recipient's draft. The server refreshes the reading socket's

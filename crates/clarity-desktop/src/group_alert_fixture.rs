@@ -4,6 +4,31 @@ use clarity_client::presence::group_command;
 use clarity_identity::{GroupAlerts, Identity};
 use std::process::{Child, Command};
 
+pub(crate) fn run_in_disposable_profile() -> bool {
+    const CHILD: &str = "CLARITY_LINKED_PROFILE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = std::env::temp_dir().join(format!("clarity-groups-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                std::thread::current().name().unwrap(),
+            ])
+            .env(CHILD, &dir)
+            .env("CLARITY_CONFIG_DIR", &dir)
+            .status();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.unwrap().success());
+        return true;
+    }
+    assert_eq!(
+        std::env::var_os(CHILD),
+        std::env::var_os("CLARITY_CONFIG_DIR")
+    );
+    false
+}
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -23,11 +48,11 @@ enum Step {
 
 pub(crate) struct Fixture {
     _server: Server,
-    runtime: tokio::runtime::Runtime,
-    readers: [(Groups, Store); 2],
-    sender: PresenceConfig,
-    group_id: String,
-    channel_id: String,
+    pub(super) runtime: tokio::runtime::Runtime,
+    pub(super) readers: [(Groups, Store); 2],
+    pub(super) sender: PresenceConfig,
+    pub(super) group_id: String,
+    pub(super) channel_id: String,
     step: Step,
 }
 

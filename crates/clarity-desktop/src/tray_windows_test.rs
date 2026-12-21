@@ -1,6 +1,7 @@
 //! Observe Windows callbacks on a disposable tray worker. No global input,
 //! personal identity or existing profile is needed.
 use super::*;
+use crate::groups::alert_fixture::run_in_disposable_profile;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 use windows::{
@@ -100,31 +101,6 @@ fn invoke(worker: &Worker, popup: isize, label: &str) {
         assert_eq!(menu.get_accName(&first).unwrap().to_string(), label);
         menu.accDoDefaultAction(&first).unwrap();
     }
-}
-
-fn run_in_disposable_profile() -> bool {
-    const CHILD: &str = "CLARITY_TRAY_TEST";
-    if std::env::var_os(CHILD).is_none() {
-        let dir = std::env::temp_dir().join(format!("clarity-tray-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                std::thread::current().name().unwrap(),
-            ])
-            .env(CHILD, &dir)
-            .env("CLARITY_CONFIG_DIR", &dir)
-            .status();
-        std::fs::remove_dir_all(dir).unwrap();
-        assert!(result.unwrap().success());
-        return true;
-    }
-    assert_eq!(
-        std::env::var_os(CHILD),
-        std::env::var_os("CLARITY_CONFIG_DIR")
-    );
-    false
 }
 
 #[test]

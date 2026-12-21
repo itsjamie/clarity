@@ -26,6 +26,10 @@ const REACTIONS: [(Reaction, &str); 5] = [
 const REFRESH: Duration = Duration::from_secs(5);
 const HISTORY_SCROLL: &str = "channel history";
 
+#[cfg(all(test, windows))]
+#[path = "linked_chat_test.rs"]
+mod linked;
+
 /// Closed opens one channel on selection. The inline toggle closes it
 /// on reselection. Sidebar focus on the same conversation keeps the draft.
 /// Switching replaces the worker, draft and reply receiver. Disappearing

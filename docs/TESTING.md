@@ -211,6 +211,21 @@ synthetic text file in Windows Downloads, selects it in the common dialog,
 cancels a second dialog and removes the file. Leave the dialogs alone
 while the test drives their filename and action controls.
 
+On Windows, exercise the Groups view and alert monitors in two headless
+egui contexts with separate signing keys and a fresh loopback database.
+The test runs in a temporary profile and sends no Windows notifications.
+
+```sh
+cargo build --locked -p clarity-server
+cargo test --locked -p clarity-desktop --bin clarity-gui linked_desktops_sync -- --ignored
+```
+
+Both readers must see the post, read marker, edit and deletion. The
+linked reader keeps its draft until revocation. Alert requests must
+move from the primary to the linked reader and back to the primary
+without replaying old activity. Check actual notification delivery,
+suppression and lock-screen visibility separately on installed clients.
+
 Use an unlocked Windows desktop with Explorer running and notifications
 allowed for the tray checks. The menu test invokes the real popup via
 Windows accessibility and verifies Pause and Resume in a temporary
