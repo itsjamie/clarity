@@ -62,7 +62,7 @@ try {
   // loopback connection budget. Keep production rate limits in both runs.
   const ten = 'ten profiles exchange audio';
   const runs = process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
-    relay ? [['--grep', 'private voice forced relay']] : [['--grep-invert', ten], ['--grep', ten]];
+    relay ? [['--grep', 'private voice forced relay']] : process.env.CLARITY_VOICE_TEN === '1' ? [['--grep', ten]] : [['--grep-invert', ten], ['--grep', ten]];
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,

@@ -245,7 +245,17 @@ do not establish a public concurrency or bandwidth guarantee.
   desktop cross-check, lint, types and the production browser build.
 - [ ] Phase 3. Exercise the desktop UI.
   Run the consenting friend trial and record feedback.
-- [ ] Phase 4. Two concurrent shares inside a ten-person call.
+- [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).
+  Ten local Chromium profiles exchanged voice on LiveKit. One viewer
+  decoded both synthetic screens and a 440 Hz display tone. Muting the
+  screen sink preserved voice volume. A non-viewer received zero video
+  bytes. The lab covered pause, resume, source change, unsubscribe,
+  presenter departure and stop. Native microphone subscription and
+  recovery passed the separate interoperability lab.
+- [ ] Phase 4. Verify picture-in-picture on a supported desktop and
+  real window audio isolation. Add native group publishing and viewing,
+  per-stream quality controls and diagnostics. Measure text, motion and
+  voice under gaming load and constrained bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 

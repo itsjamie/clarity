@@ -9,6 +9,9 @@ import { transition, type RestingMic, type VoiceEvent, type VoiceState } from '.
 import { voicePath, type VoicePath } from './voice-path';
 import { VoicePlayback, type Settings } from './voice-playback';
 
+import { SharePublisher, type ShareSnapshot } from './share-publisher';
+import { ShareViewer } from './share-viewer';
+
 type Device = { id: string; label: string };
 export type VoiceSnapshot = {
   kind: VoiceState['kind'];
@@ -19,6 +22,8 @@ export type VoiceSnapshot = {
   requesting: boolean;
   playbackBlocked: boolean;
   path: VoicePath;
+  sharing: ShareSnapshot;
+  screens: ShareViewer['snapshot'];
   processing: { echoCancellation: boolean; noiseSuppression: boolean; autoGainControl: boolean };
   participants: Array<{
     identity: string; name: string; local: boolean; speaking: boolean;
@@ -32,6 +37,7 @@ export type VoiceSnapshot = {
 };
 
 type Session = {
+  publisher: SharePublisher; viewer: ShareViewer;
   id: symbol; path: VoicePath; room: Room; cancel: AbortController;
   // A single SFU publication belongs to this grant. Capture tracks are
   // disposable and always stop synchronously when permission is withdrawn.
@@ -85,7 +91,9 @@ export class VoiceEngine {
       deafened: mic?.kind === 'deafened',
       pushToTalk: mic?.mode === 'ptt',
       requesting: mic?.kind === 'requesting',
-      playbackBlocked: this.#playback.blocked,
+      sharing: this.#session?.publisher.snapshot ?? { kind: 'idle' },
+      screens: this.#session?.viewer.snapshot ?? [],
+      playbackBlocked: this.#playback.blocked || !!this.#session?.viewer.audio.blocked,
       path: this.#session?.path ?? 'unknown',
       processing: { ...this.#preferences.processing },
       error: this.#error,
@@ -111,6 +119,7 @@ export class VoiceEngine {
     const snapshot = this.snapshot;
     // TrackSubscribed may arrive before connect resolves. Keep early sinks silent.
     this.#playback.sync(snapshot.kind !== 'connected' || snapshot.deafened);
+    this.#session?.viewer.audio.sync(snapshot.kind !== 'connected' || snapshot.deafened);
     this.#changed(snapshot);
   }
 
@@ -145,7 +154,10 @@ export class VoiceEngine {
     if (this.#session) void this.leave();
     setLogLevel(LogLevel.silent);
     const room = new Room({ reconnectPolicy: { nextRetryDelayInMs: () => null } });
-    const session: Session = { room, id: Symbol(), path: 'unknown', cancel: new AbortController() };
+    const changed = () => { if (this.#session?.room === room) this.#emit(); };
+    const viewer = new ShareViewer(room, changed);
+    viewer.audio.selectOutput(this.#preferences.output);
+    const session: Session = { viewer, publisher: new SharePublisher(room, changed), room, id: Symbol(), path: 'unknown', cancel: new AbortController() };
     this.#session = session;
     this.#error = undefined;
     this.#state = transition(this.#state, { kind: 'join', session: session.id });
@@ -206,7 +218,11 @@ export class VoiceEngine {
     document.addEventListener('visibilitychange', release, options);
     window.addEventListener('pagehide', () => { if (this.#session === session) void this.leave(); }, options);
     navigator.mediaDevices?.addEventListener('devicechange', () => { void this.#devicesChanged(); }, options);
-    const changed = () => { if (this.#session === session) this.#emit(); };
+    const changed = () => {
+      if (this.#session !== session) return;
+      session.viewer.sync();
+      this.#emit();
+    };
     const fail = () => this.#fail(session);
     room.on(RoomEvent.Disconnected, fail)
       .on(RoomEvent.SignalReconnecting, fail)
@@ -227,10 +243,12 @@ export class VoiceEngine {
       .on(RoomEvent.ActiveSpeakersChanged, changed)
       .on(RoomEvent.TrackSubscribed, (track, _, participant) => {
         if (this.#session === session) this.#playback.attach(track, account(participant));
+        changed();
       })
       .on(RoomEvent.TrackUnsubscribed, (track) => {
         if (this.#session !== session) return;
         this.#playback.detach(track);
+        session.viewer.audio.detach(track);
         changed();
       });
   }
@@ -261,6 +279,8 @@ export class VoiceEngine {
     this.#session = undefined;
     this.#enumeration = undefined;
     session?.cancel.abort();
+    session?.publisher.dispose();
+    session?.viewer.dispose();
     this.#stop(session);
     this.#playback.clear();
     this.#emit();
@@ -411,10 +431,33 @@ export class VoiceEngine {
     if (!this.snapshot.supportsOutput) return;
     this.#preferences.output = id;
     this.#playback.selectOutput(id);
+    this.#session?.viewer.audio.selectOutput(id);
     this.#emit();
   }
 
-  resumeAudio() { this.#playback.resume(); }
+  resumeAudio() {
+    this.#playback.resume();
+    this.#session?.viewer.audio.resume();
+  }
+
+  share(profile: 'text' | 'motion', audio: boolean) {
+    if (this.#state.kind === 'connected') void this.#session?.publisher.start(profile, audio);
+  }
+
+  pauseShare(paused: boolean) { void this.#session?.publisher.pause(paused); }
+  stopShare() { this.#session?.publisher.stop(); }
+
+  watch(id: string, enable: boolean) {
+    if (this.#state.kind !== 'connected') return;
+    this.#session?.viewer.watch(id, enable);
+    this.#emit();
+  }
+
+  screenVolume(id: string, percent: number) {
+    if (!Number.isFinite(percent)) return;
+    this.#session?.viewer.audio.update(id, { volume: Math.min(100, Math.max(0, percent)) }, this.snapshot.deafened);
+    this.#emit();
+  }
 
   volume(identity: string, percent: number) {
     const participant = this.#session?.room.remoteParticipants.get(identity);

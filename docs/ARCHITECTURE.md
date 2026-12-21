@@ -12,6 +12,23 @@ Presenter == encrypted WebRTC media ==> Viewer 1..10
 
 Caddy terminates application HTTPS and proxies HTTP and WebSocket traffic. `clarity-server` serves the embedded React build and owns all application policy. Coturn provides STUN and TURN only. Media flows directly between browsers when ICE permits, or as encrypted packets through coturn. It never passes through Axum.
 
+## Group calls
+
+The guest topology above stays independent of group calls. With
+[voice enabled](VOICE-LAB.md#opt-in-clarity-integration), group clients
+exchange WebRTC media with a self-hosted LiveKit SFU. Axum proxies the
+signaling upgrade after checking a single-use ticket for the current
+membership and channel. The SFU terminates transport encryption and can
+access media content. No group credentials are issued by a guest room.
+
+Both clients request microphone audio explicitly. Browsers can publish a
+screen and optional display audio on the same connection. Each viewer
+selects up to two video publication IDs. The client pairs audio by the
+presenter's call identity and mixes it separately from speech. The
+two-screen limit is a client resource policy. The SFU grant permits
+subscription to all media in that channel. Publishing a screen makes it
+available to every participant, including people who join later.
+
 ## Group storage
 
 The [optional group service](GROUPS.md) uses a separate authenticated

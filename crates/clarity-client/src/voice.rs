@@ -75,13 +75,13 @@ pub enum RemoteMic {
     Open,
 }
 
+fn microphone(track: &lk::TrackInfo) -> bool {
+    track.source() == lk::TrackSource::Microphone && track.r#type == i32::from(lk::TrackType::Audio)
+}
+
 impl RemoteMic {
     fn from_tracks(tracks: &[lk::TrackInfo]) -> Self {
-        if tracks.iter().any(|t| {
-            t.source() == lk::TrackSource::Microphone
-                && t.r#type() == lk::TrackType::Audio
-                && !t.muted
-        }) {
+        if tracks.iter().any(|t| microphone(t) && !t.muted) {
             Self::Open
         } else {
             Self::Silent
@@ -96,10 +96,19 @@ impl std::fmt::Debug for VoicePeer {
 
 struct Roster {
     local: String,
-    peers: std::collections::BTreeMap<String, VoicePeer>,
+    peers: std::collections::BTreeMap<String, (VoicePeer, Vec<String>)>,
 }
 impl Roster {
-    fn update(&mut self, participants: Vec<lk::ParticipantInfo>) -> Vec<VoicePeer> {
+    fn peer(&self, sid: &str) -> Option<&VoicePeer> {
+        self.peers.get(sid).map(|(peer, _)| peer)
+    }
+
+    /// A fresh connection starts empty. Join and participant updates replace
+    /// each listed peer's publications. Subscribe only to new microphone
+    /// SIDs, even when muted. LiveKit retires subscriptions on unpublish
+    /// or departure. A signaling failure discards the entire roster.
+    fn update(&mut self, participants: Vec<lk::ParticipantInfo>) -> Vec<String> {
+        let mut subscribe = Vec::new();
         for participant in participants {
             let sid = &participant.sid;
             if sid == &self.local || sid.is_empty() || sid.len() > 128 {
@@ -110,17 +119,55 @@ impl Roster {
             } else if let Some(code) = clarity_protocol::code::normalize(&participant.name)
                 && (self.peers.len() < 128 || self.peers.contains_key(sid))
             {
+                let tracks: Vec<_> = participant
+                    .tracks
+                    .iter()
+                    .filter(|t| microphone(t) && !t.sid.is_empty() && t.sid.len() <= 128)
+                    .map(|t| t.sid.clone())
+                    .collect();
+                for track in &tracks {
+                    if !self
+                        .peers
+                        .get(sid)
+                        .is_some_and(|(_, prior)| prior.contains(track))
+                    {
+                        subscribe.push(track.clone());
+                    }
+                }
                 self.peers.insert(
                     sid.clone(),
-                    VoicePeer {
-                        sid: sid.clone(),
-                        code,
-                        microphone: RemoteMic::from_tracks(&participant.tracks),
-                    },
+                    (
+                        VoicePeer {
+                            sid: sid.clone(),
+                            code,
+                            microphone: RemoteMic::from_tracks(&participant.tracks),
+                        },
+                        tracks,
+                    ),
                 );
             }
         }
-        self.peers.values().cloned().collect()
+        subscribe
+    }
+
+    async fn apply(
+        &mut self,
+        socket: &mut Socket,
+        participants: Vec<lk::ParticipantInfo>,
+    ) -> Result<Vec<VoicePeer>> {
+        let track_sids = self.update(participants);
+        if !track_sids.is_empty() {
+            send(
+                socket,
+                Out::Subscription(lk::UpdateSubscription {
+                    track_sids,
+                    subscribe: true,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        }
+        Ok(self.peers.values().map(|(peer, _)| peer.clone()).collect())
     }
 }
 
@@ -244,7 +291,7 @@ impl Playback {
 
     fn reconcile(&mut self, roster: &Roster) {
         self.levels
-            .retain(|sid, (code, _)| roster.peers.get(sid).is_some_and(|peer| peer.code == *code));
+            .retain(|sid, (code, _)| roster.peer(sid).is_some_and(|peer| peer.code == *code));
     }
 }
 
@@ -580,7 +627,7 @@ async fn run(
     url.query_pairs_mut()
         .append_pair("access_token", &token)
         .append_pair("protocol", "12")
-        .append_pair("auto_subscribe", "1");
+        .append_pair("auto_subscribe", "0");
     let mut req = url.as_str().into_client_request().map_err(|_| INVALID)?;
     req.headers_mut()
         .insert(ORIGIN, origin.parse().map_err(|_| INVALID)?);
@@ -614,7 +661,9 @@ async fn run(
             local: join.participant.ok_or(INVALID)?.sid,
             peers: Default::default(),
         };
-        events.emit(VoiceEvent::Roster(roster.update(join.other_participants)));
+        events.emit(VoiceEvent::Roster(
+            roster.apply(&mut socket, join.other_participants).await?,
+        ));
         drive(
             &mut socket,
             ice,
@@ -1054,8 +1103,7 @@ async fn drive(
                 }
                 VoiceCommand::Volume { peer, level } => {
                     if roster
-                        .peers
-                        .get(&peer.sid)
+                        .peer(&peer.sid)
                         .is_some_and(|current| current.same_participant(&peer))
                     {
                         receiver.set_volume(&peer.sid, level)
@@ -1151,7 +1199,7 @@ async fn drive(
                     }
                 }
                 VoiceRxEvent::Speech { track, at } => {
-                    if let Some(peer) = roster.peers.get(&track) {
+                    if let Some(peer) = roster.peer(&track) {
                         events.emit(VoiceEvent::Speech {
                             peer: peer.clone(),
                             at,
@@ -1159,7 +1207,7 @@ async fn drive(
                     }
                 }
                 VoiceRxEvent::Audio { track, at } => {
-                    if let Some(peer) = roster.peers.get(&track) {
+                    if let Some(peer) = roster.peer(&track) {
                         events.emit(VoiceEvent::Audio {
                             peer: peer.clone(),
                             at,
@@ -1179,7 +1227,7 @@ async fn drive(
                             receiver.set_volume(&p.sid, 1.0);
                         }
                     }
-                    let peers = roster.update(update.participants);
+                    let peers = roster.apply(socket, update.participants).await?;
                     events
                         .playback
                         .lock()
@@ -1337,6 +1385,50 @@ mod tests {
     }
 
     #[test]
+    fn new_and_reconnected_rosters_subscribe_only_to_remote_microphones() {
+        use lk::TrackSource::{Microphone, ScreenShare, ScreenShareAudio};
+        use lk::TrackType::{Audio, Video};
+        let fresh = || Roster {
+            local: "me".into(),
+            peers: Default::default(),
+        };
+        let track = |sid: &str, source: lk::TrackSource, kind: lk::TrackType| lk::TrackInfo {
+            sid: sid.into(),
+            source: source.into(),
+            r#type: kind.into(),
+            muted: true,
+            ..Default::default()
+        };
+        let mut participant = lk::ParticipantInfo {
+            sid: "remote".into(),
+            name: "clr-ABCD-EFGH".into(),
+            tracks: vec![
+                track("video", ScreenShare, Video),
+                track("system", ScreenShareAudio, Audio),
+                track("invalid", Microphone, Video),
+                track("mic", Microphone, Audio),
+            ],
+            ..Default::default()
+        };
+        let mut roster = fresh();
+        let local = lk::ParticipantInfo {
+            sid: "me".into(),
+            ..participant.clone()
+        };
+        assert_eq!(roster.update(vec![local, participant.clone()]), ["mic"]);
+        participant.tracks[3].muted = false;
+        assert!(roster.update(vec![participant.clone()]).is_empty());
+        assert_eq!(fresh().update(vec![participant.clone()]), ["mic"]);
+        participant.tracks.pop();
+        assert!(roster.update(vec![participant.clone()]).is_empty());
+        participant.tracks.push(track("late", Microphone, Audio));
+        assert_eq!(roster.update(vec![participant.clone()]), ["late"]);
+        participant.state = lk::participant_info::State::Disconnected.into();
+        assert!(roster.update(vec![participant]).is_empty());
+        assert!(roster.peer("remote").is_none());
+    }
+
+    #[test]
     fn only_live_microphone_publications_open_the_remote_indicator() {
         let mut track = lk::TrackInfo {
             source: lk::TrackSource::Microphone.into(),
@@ -1378,7 +1470,7 @@ mod tests {
             local: "me".into(),
             peers: [alice, peer("b", "dan"), peer("d", "cara")]
                 .into_iter()
-                .map(|p| (p.sid.clone(), p))
+                .map(|p| (p.sid.clone(), (p, Vec::new())))
                 .collect(),
         };
         playback.reconcile(&roster);

@@ -305,7 +305,7 @@ impl Voice {
             "sub": id.to_string(), "name": account,
             "video": {
                 "roomJoin": true, "room": room, "canSubscribe": true,
-                "canPublish": true, "canPublishSources": ["microphone"],
+                "canPublish": true, "canPublishSources": ["microphone", "screen_share", "screen_share_audio"],
                 "canPublishData": false, "canUpdateOwnMetadata": false
             }
         }));

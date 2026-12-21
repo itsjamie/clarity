@@ -1,3 +1,4 @@
+import { WATCH_LIMIT } from '@/features/voice/share-view-machine';
 import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { micTestTransition } from '@/features/groups/mic-test-machine';
 import { measureMicrophone } from '@/features/groups/mic-test';
@@ -1025,12 +1026,23 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
             : 'Check your level locally for 10 seconds without sending audio.'}</span>
         </div>}
       </details>
+      <ShareControls engine={engine} snapshot={snapshot} />
       {snapshot.participants.map(person => {
+        const screen = snapshot.screens.find(item => item.identity === person.identity);
         const name = person.local ? 'You' : person.name || person.identity;
         return (
           <div className="groups-row" key={person.identity}>
             <strong>{name}</strong>
             {person.muted ? <span>Muted</span> : person.speaking && <span className="groups-online">Speaking</span>}
+            {person.local && ['live','paused','switching'].includes(snapshot.sharing.kind) &&
+              <span>{snapshot.sharing.kind === 'paused' ? 'Screen paused' : 'Sharing screen'}</span>}
+            {screen && <>
+              <span>{screen.paused ? 'Screen paused' : 'Sharing screen'}</span>
+              <button className={ghost} disabled={!screen.watching && snapshot.screens.filter(item => item.watching).length >= WATCH_LIMIT}
+                onClick={() => engine.watch(screen.id, !screen.watching)}>
+                {screen.watching ? 'Stop watching ' : 'Watch '}{name}
+              </button>
+            </>}
             {!person.local && <>
               <button className={ghost} aria-label={(person.locallyMuted ? 'Unmute ' : 'Mute ') + name + ' for me'}
                 onClick={() => engine.localMute(person.identity, !person.locallyMuted)}>
@@ -1047,4 +1059,72 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
       })}
     </>
   );
+}
+
+
+function ShareControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: VoiceSnapshot }) {
+  const [profile, setProfile] = useState<'text' | 'motion'>('text');
+  const [audio, setAudio] = useState(false);
+  const { kind, error } = snapshot.sharing;
+  const watching = snapshot.screens.filter(item => item.watching);
+  const busy = kind === 'requesting' || kind === 'switching';
+  return (
+    <>
+      {typeof navigator.mediaDevices?.getDisplayMedia === 'function' && <div className="groups-row">
+        <label className="shell-field">Next capture
+          <select value={profile} disabled={busy} onChange={event => setProfile(event.target.value === 'motion' ? 'motion' : 'text')}>
+            <option value="text">Text</option><option value="motion">Motion</option>
+          </select>
+        </label>
+        <label className="groups-visibility">
+          <input type="checkbox" checked={audio} disabled={busy} onChange={event => setAudio(event.target.checked)} />
+          Include computer audio
+        </label>
+        {busy ? <span role="status">{kind === 'switching' ? 'Sharing until you choose a new source' : 'Starting share...'}</span>
+          : <button className={accent} disabled={kind === 'paused'} onClick={() => engine.share(profile, audio)}>
+            {kind === 'live' || kind === 'paused' ? 'Switch source' : 'Share screen'}
+          </button>}
+        {(kind === 'live' || kind === 'paused') &&
+          <button className={ghost} onClick={() => engine.pauseShare(kind === 'live')}>
+            {kind === 'live' ? 'Pause share' : 'Resume share'}
+          </button>}
+        {kind !== 'idle' && kind !== 'failed' &&
+          <button className={danger} onClick={() => engine.stopShare()}>Stop sharing</button>}
+        {error && <span role="alert">{error}</span>}
+      </div>}
+      {snapshot.screens.length > 0 && <p className="shell-panel__note">Watching {watching.length} of {WATCH_LIMIT} possible screens. Choose a presenter below.</p>}
+      <div className="groups-screens">
+        {watching.map(screen => {
+          const name = snapshot.participants.find(person => person.identity === screen.identity)?.name ?? screen.identity;
+          return <div key={screen.id}>
+            <strong>{name}</strong>
+            {screen.paused ? <p>Screen paused</p> : screen.track
+              ? <SharedScreen track={screen.track} name={name} /> : <p role="status">Connecting to screen...</p>}
+            {screen.hasAudio && <label className="groups-volume">Screen audio
+              <input type="range" aria-label={'Screen volume for ' + name} min="0" max="100" value={screen.volume}
+                onChange={event => engine.screenVolume(screen.id, event.target.valueAsNumber)} />
+              {screen.volume}%
+            </label>}
+          </div>;
+        })}
+      </div>
+    </>
+  );
+}
+
+function SharedScreen({ track, name }: { track: MediaStreamTrack; name: string }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = ref.current!;
+    video.srcObject = new MediaStream([track]);
+    return () => {
+      if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => {});
+      video.srcObject = null;
+    };
+  }, [track]);
+  return <>
+    <video ref={ref} muted autoPlay playsInline aria-label={'Screen from ' + name} />
+    {document.pictureInPictureEnabled &&
+      <button className={ghost} onClick={() => void ref.current?.requestPictureInPicture().catch(() => {})}>Pop out {name}</button>}
+  </>;
 }

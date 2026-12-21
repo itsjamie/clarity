@@ -5,14 +5,16 @@ export type Settings = { volume: number; locallyMuted: boolean };
 const MAX_SETTINGS = 64;
 type Sink = { audio: HTMLAudioElement; identity: string; attempt?: symbol; blocked: boolean };
 
-/** Only microphone audio is attached. Sinks stay silent until routed to the chosen output. */
+/** Each mixer accepts one audio source. Sinks stay silent until routed to the chosen output. */
 export class VoicePlayback {
+  readonly #source: Track.Source;
   readonly #settings: Map<string, Settings>;
   readonly #sinks = new Map<RemoteTrack, Sink>();
   readonly #changed: () => void;
   output = '';
 
-  constructor(changed: () => void, settings = new Map<string, Settings>()) {
+  constructor(changed: () => void, settings = new Map<string, Settings>(), source = Track.Source.Microphone) {
+    this.#source = source;
     this.#changed = changed;
     this.#settings = settings;
   }
@@ -47,7 +49,7 @@ export class VoicePlayback {
   }
 
   attach(track: RemoteTrack, identity: string) {
-    if (track.kind !== Track.Kind.Audio || track.source !== Track.Source.Microphone ||
+    if (track.kind !== Track.Kind.Audio || track.source !== this.#source ||
         this.#sinks.has(track)) return;
     const audio = new Audio();
     audio.muted = true;

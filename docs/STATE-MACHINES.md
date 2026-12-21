@@ -626,6 +626,21 @@ There is no automatic redial. The next user action can open a new socket.
   A retired socket, timer or engine cannot authorize a replacement.
   Account-scoped controls stay in memory across attempts. Deafen and
   push-to-talk mode are restored, but capture always starts off.
+- [Native roster](../crates/clarity-client/src/voice.rs) starts each
+  connection empty with automatic subscriptions disabled. Join and
+  participant updates request each new microphone audio SID once,
+  including muted microphones. Unpublish and departure retire those SIDs.
+- [Browser share](../web/src/features/voice/share-publisher-machine.ts)
+  starts idle. A user gesture requests a picker from idle or failed.
+  Publication success goes live. Pause and resume keep the source.
+  Switching retains the old capture until a choice succeeds. Cancellation
+  restores live. A new source starts a fresh publication. Stop or capture
+  end returns to idle. Only matching tickets can complete. Disposal is
+  terminal and stops capture even if publication is still pending.
+- [Viewing](../web/src/features/voice/share-view-machine.ts) starts empty.
+  Watch selects up to two current video publication IDs and their display
+  audio. Stop, departure and publication loss remove selections. A new
+  publication requires a fresh choice. Leaving closes the viewer permanently.
 - [Browser media](../web/src/features/voice/voice-machine.ts) joins muted.
   A manual action or push-to-talk press requests capture. Only the current
   request can open the microphone. Release, loss of focus in push-to-talk,

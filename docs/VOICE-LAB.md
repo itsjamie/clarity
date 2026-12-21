@@ -92,7 +92,8 @@ Joining a desktop room and joining voice are mutually exclusive pending call exc
 
 Clarity must authorize each join and reconnect for a specific voice
 channel, account, signing key and current membership. Keep SFU credentials
-server-side. Restrict publication to microphone audio. A ban, removal or
+server-side. Restrict publication to microphone, screen video and screen
+audio sources. A ban, removal or
 revocation must end affected live sessions and prevent stale rejoin.
 [LiveKit's self-hosted token rules](https://docs.livekit.io/frontends/reference/tokens-grants/)
 allow issued tokens to outlive participant removal. Short expiry alone
@@ -117,6 +118,13 @@ tests. Both runs launch a fresh Clarity server, so a burst of loopback
 sign-ins in earlier scenarios does not count against the ten callers.
 The benchmark's standalone SDK download is unnecessary for this test.
 
+Set `CLARITY_VOICE_TEN=1` to isolate the ten-profile test. Two synthetic
+640 × 360 canvas sources send changing frames through the SFU. The test
+checks decoded colors and advancing frames, independent volume controls,
+zero inbound video bytes for an unselected listener, source replacement,
+presenter departure and voice continuity. Picture-in-picture runs where
+Chromium exposes it. This does not measure desktop legibility or gaming load.
+
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example
 `127.0.0.1:17880`), `VOICE_API_KEY` to the issuer and
@@ -131,8 +139,8 @@ frames or credentials in proxy or SFU logs. Only Clarity's two signaling
 upgrade routes are exposed. Clarity checks the group socket's signing key,
 device grant, channel, blocks and membership before issuing a 30-second
 single-use ticket. The SFU sees the account code, transport addresses,
-a random room and participant ID, track activity and decrypted audio.
-A microphone source restriction cannot establish what a modified client
+a random room and participant ID, track activity and decrypted audio and
+video. A source restriction cannot establish what a modified client
 actually captures. There is no end-to-end encryption.
 
 One account can occupy one active seat. Limits are ten per channel and

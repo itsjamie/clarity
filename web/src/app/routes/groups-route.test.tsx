@@ -15,7 +15,7 @@ vi.mock('@/features/voice/voice-engine', () => ({
   VoicePreferences: class {},
   VoiceEngine: class {
     snapshot = {
-      kind: 'connected', muted: true, inputs: [], outputs: [], participants: [],
+      kind: 'connected', sharing: { kind: 'idle' }, screens: [], muted: true, inputs: [], outputs: [], participants: [],
       pushToTalk: false, deafened: false, input: '',
       processing: { echoCancellation: true, autoGainControl: true, noiseSuppression: true },
     };

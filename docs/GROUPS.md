@@ -384,5 +384,25 @@ Supported processing options depend on the browser and hardware.
   **Voice server via TURN** means an extra relay carries media. Sending
   and receiving can take different paths. The indicator can take a few
   seconds to update.
+
+### Share a screen inside a call
+
+Choose **Text** for detail or **Motion** for movement before selecting
+**Share screen**. Any participant in the call can watch. The voice server
+can access the media. No guest link is created. **Include computer audio**
+requests tab or window sound where available. The browser may omit audio.
+Microphone mute and deafen leave your outgoing share running. Use **Pause
+share** to pause both screen and shared sound, or **Stop sharing** to end
+capture. Resume before switching. **Switch source** keeps the current
+share live while the picker is open.
+
+Use **Watch** beside a presenter to select up to two screens. Set screen
+volume separately from microphone volume. Deafen silences both incoming
+mixes. **Pop out** uses browser picture-in-picture where available. Closing
+it returns to inline playback. **Stop watching** releases that subscription.
+Choose Watch again after the presenter changes sources. Leaving or losing
+the call stops sharing and clears selections. Recovery never resumes them.
+Native group calls currently support voice only. Upgrade older native
+clients before enabling shares to avoid automatic screen downloads.
 - The SFU operator can access the audio. Avoid sharing system audio in
   another tab or application during calls. It may capture other speakers.

@@ -122,3 +122,6 @@
 .groups-volume input { max-width: 34vw; accent-color: var(--sh-accent); }
 .groups-voice [role="alert"] { color: var(--sh-danger); }
 .groups-voice meter { flex: 1 1 160px; min-width: 0; height: 24px; }
+
+.groups-screens { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; }
+.groups-screens video { display: block; width: 100%; aspect-ratio: 16/9; background: #111; object-fit: contain; }

@@ -483,7 +483,74 @@ test('private voice forced relay rotates credentials in place and reauthorizes a
   }
 });
 
-test('ten profiles exchange audio after the first speaker leaves', async ({ page, browser, baseURL }) => {
+type DisplayWindow = Window & { displays: MediaStreamTrack[] };
+
+// Substitute only the OS picker. The encoder, SFU, subscriptions and decoders
+// are real. A moving counter keeps frames flowing even on a static background.
+async function installDisplay(user: Page, color: string) {
+  await user.evaluate(background => {
+    const w = window as unknown as DisplayWindow;
+    w.displays = [];
+    navigator.mediaDevices.getDisplayMedia = options => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d')!;
+      const stream = canvas.captureStream(10);
+      const audio = options?.audio ? new AudioContext() : undefined;
+      if (audio) {
+        const sink = audio.createMediaStreamDestination();
+        const tone = audio.createOscillator();
+        tone.connect(sink);
+        tone.start();
+        stream.addTrack(sink.stream.getAudioTracks()[0]!);
+      }
+      const fill = w.displays.length ? 'blue' : background;
+      w.displays.push(...stream.getTracks());
+      let frame = 0;
+      const timer = setInterval(() => {
+        if (!stream.active) {
+          clearInterval(timer);
+          void audio?.close();
+          return;
+        }
+        ctx.fillStyle = fill;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = 'white';
+        ctx.font = '32px sans-serif';
+        ctx.fillText('Frame ' + frame++, 20, 60);
+      }, 100);
+      return Promise.resolve(stream);
+    };
+  }, color);
+}
+
+function liveDisplayTracks(user: Page) {
+  return user.evaluate(() => (window as unknown as DisplayWindow).displays.filter(t => t.readyState === 'live').length);
+}
+
+async function decodedScreen(viewer: Page, account: string, channel: 0 | 1 | 2) {
+  const video = viewer.locator('video[aria-label="Screen from ' + account + '"]');
+  await expect(video).toBeVisible();
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement, index) => {
+    if (element.readyState < 2 || element.paused) return 0;
+    const ctx = document.createElement('canvas').getContext('2d')!;
+    ctx.drawImage(element, 0, 0, 1, 1);
+    return ctx.getImageData(0, 0, 1, 1).data[index];
+  }, channel), { timeout: 15_000, message: 'Expected decoded screen color for ' + account }).toBeGreaterThan(180);
+  const frames = () => video.evaluate((element: HTMLVideoElement) => element.getVideoPlaybackQuality().totalVideoFrames);
+  await expect.poll(frames).toBeGreaterThan(await frames());
+}
+
+async function watchNewShare(viewer: Page) {
+  const button = viewer.getByRole('button', { name: /^Watch / });
+  await expect(button).toHaveCount(1);
+  const label = await button.getAttribute('aria-label') ?? await button.innerText();
+  await button.click();
+  return label.slice('Watch '.length);
+}
+
+test('ten profiles exchange audio and watch simultaneous shares after the first speaker leaves', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
   test.setTimeout(150_000);
   const peers = [page];
@@ -520,8 +587,103 @@ test('ten profiles exchange audio after the first speaker leaves', async ({ page
       await expect(user.getByRole('slider', { name: /Volume for/ })).toHaveCount(9);
       await expect.poll(() => receivedEnergy(user), { timeout: 10_000 }).toBeGreaterThan(0);
     }));
+    const second = peers[1]!;
+    const viewer = peers[2]!;
+    const listener = peers[3]!;
+    // Observe the actual HTML sinks before requesting display audio.
+    const sinks = await viewer.evaluateHandle(() => {
+      const elements: HTMLAudioElement[] = [];
+      window.Audio = new Proxy(window.Audio, {
+        construct(target, args) {
+          const element = Reflect.construct(target, args) as HTMLAudioElement;
+          elements.push(element);
+          return element;
+        },
+      });
+      return elements;
+    });
+    await installDisplay(page, 'red');
+    await installDisplay(second, 'lime');
+    await page.getByRole('checkbox', { name: 'Include computer audio' }).check();
+    await page.getByRole('button', { name: 'Share screen', exact: true }).click();
+    const firstAccount = await watchNewShare(viewer);
+    await decodedScreen(viewer, firstAccount, 0);
+    await expect.poll(() => liveDisplayTracks(page)).toBe(2);
+    const volume = viewer.getByRole('slider', { name: 'Screen volume for ' + firstAccount });
+    const voiceVolume = viewer.getByRole('slider', { name: 'Volume for ' + firstAccount, exact: true });
+    const original = await voiceVolume.inputValue();
+    // The display oscillator is 440 Hz. Require decoded PCM at that
+    // frequency on a playing sink, independent of the speech tracks.
+    await expect.poll(() => sinks.evaluate(async elements => {
+      const context = new AudioContext();
+      try {
+        const analysers = elements.flatMap(element => {
+          if (element.muted || element.paused || !(element.srcObject instanceof MediaStream)) return [];
+          const analyser = context.createAnalyser();
+          analyser.smoothingTimeConstant = 0;
+          context.createMediaStreamSource(element.srcObject).connect(analyser);
+          return [analyser];
+        });
+        await new Promise(resolve => setTimeout(resolve, 180));
+        return analysers.some(analyser => {
+          const bins = new Float32Array(analyser.frequencyBinCount);
+          analyser.getFloatFrequencyData(bins);
+          return bins[Math.round(440 * analyser.fftSize / context.sampleRate)]! > -32;
+        });
+      } finally {
+        await context.close();
+      }
+    }), { timeout: 10_000, message: 'Expected a decoded 440 Hz display tone' }).toBe(true);
+    await volume.press('Home');
+    await expect(volume).toHaveValue('0');
+    await expect(voiceVolume).toHaveValue(original);
+    await expect.poll(() => sinks.evaluate(elements =>
+      elements.some(element => element.srcObject && element.volume === 0 && element.muted))).toBe(true);
+    await second.getByRole('button', { name: 'Share screen', exact: true }).click();
+    const secondAccount = await watchNewShare(viewer);
+    await decodedScreen(viewer, secondAccount, 1);
+    await decodedScreen(viewer, firstAccount, 0);
+    await expect(listener.getByRole('button', { name: /^Watch / })).toHaveCount(2);
+    const videoBytes = await listener.evaluate(async () => {
+      let bytes = 0;
+      for (const peer of (window as unknown as { peers: RTCPeerConnection[] }).peers) {
+        (await peer.getStats()).forEach((row: { type: string; kind?: string; bytesReceived?: number }) => {
+          if (row.type === 'inbound-rtp' && row.kind === 'video') bytes += row.bytesReceived ?? 0;
+        });
+      }
+      return bytes;
+    });
+    expect(videoBytes).toBe(0);
+    if (await viewer.evaluate(() => document.pictureInPictureEnabled)) {
+      await viewer.getByRole('button', { name: 'Pop out ' + firstAccount }).click();
+      await expect.poll(() => viewer.evaluate(() => document.pictureInPictureElement?.getAttribute('aria-label')))
+        .toBe('Screen from ' + firstAccount);
+      await viewer.evaluate(() => document.exitPictureInPicture());
+      await decodedScreen(viewer, firstAccount, 0);
+    }
+    await page.getByRole('button', { name: 'Pause share' }).click();
+    await expect(viewer.getByLabel('Screen from ' + firstAccount)).toHaveCount(0);
+    await decodedScreen(viewer, secondAccount, 1);
+    await page.getByRole('button', { name: 'Resume share' }).click();
+    await decodedScreen(viewer, firstAccount, 0);
+    await page.getByRole('button', { name: 'Switch source' }).click();
+    await expect.poll(() => liveDisplayTracks(page)).toBe(2);
+    await decodedScreen(viewer, secondAccount, 1);
+    expect(await watchNewShare(viewer)).toBe(firstAccount);
+    await decodedScreen(viewer, firstAccount, 2);
+    await viewer.getByRole('button', { name: 'Stop watching ' + secondAccount }).click();
+    await expect(viewer.getByLabel('Screen from ' + secondAccount)).toHaveCount(0);
+    expect(await watchNewShare(viewer)).toBe(secondAccount);
+    await decodedScreen(viewer, secondAccount, 1);
     await page.getByRole('button', { name: 'Leave voice' }).click();
     await expect.poll(() => liveMics(page)).toBe(0);
+    await expect.poll(() => liveDisplayTracks(page)).toBe(0);
+    await expect(viewer.getByLabel('Screen from ' + firstAccount)).toHaveCount(0);
+    await decodedScreen(viewer, secondAccount, 1);
+    await second.getByRole('button', { name: 'Stop sharing' }).click();
+    await expect.poll(() => liveDisplayTracks(second)).toBe(0);
+    await expect(viewer.getByLabel('Screen from ' + secondAccount)).toHaveCount(0);
+    await expect(second.getByText('Microphone on', { exact: true })).toBeVisible();
     await Promise.all(peers.slice(1).map(async user => {
       await expect(user.getByRole('slider', { name: /Volume for/ })).toHaveCount(8);
       const baseline = await receivedEnergy(user);
