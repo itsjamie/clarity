@@ -167,6 +167,13 @@ undeafen and new audio after explicit unmute. Native sample checks
 verified local volume zero and restoration. Banning the participant
 ended its worker and removed the peer from the browser.
 
+Push-to-talk uses the same release handle as the desktop. The test
+discards an expired press, checks remote audio during a hold and silence
+after release, then releases an old hold during a later publication and
+checks that audio continues. The isolated Windows registration test
+requires an available F8 key. Run it with
+`cargo test -p clarity-desktop global_f8_detects -- --ignored`.
+
 Only synthetic input and discarded test output bind loopback. Real
 capture and playback use normal network interfaces. The example uses
 the same client as the desktop controls. It does not exercise the GUI,

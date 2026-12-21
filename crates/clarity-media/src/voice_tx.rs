@@ -40,6 +40,17 @@ impl VoicePublisher {
         ice: &IceConfiguration,
         input: VoiceInput,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
+        let pair = Self::new_gated(ice, input)?;
+        pair.0.open_gain();
+        Ok(pair)
+    }
+
+    /// Negotiate with silent buffers until the caller confirms that the
+    /// original capture permission is still live.
+    pub fn new_gated(
+        ice: &IceConfiguration,
+        input: VoiceInput,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
         crate::ensure_gstreamer().map_err(|_| START_ERROR)?;
         let source = match input {
             #[cfg(windows)]
@@ -69,6 +80,7 @@ impl VoicePublisher {
             crate::ice::loopback_only(&peer)?;
         }
         let gain = pipeline.by_name("gain").ok_or(START_ERROR)?;
+        gain.set_property("mute", true);
         let source = pipeline.by_name("input").ok_or(START_ERROR)?;
         let pad = peer.static_pad("sink_0").ok_or(START_ERROR)?;
         pad.set_property("msid", "clarity-voice");
@@ -201,6 +213,20 @@ impl VoicePublisher {
         self.gain.set_property("mute", true);
     }
 
+    pub fn open_gain(&self) {
+        self.gain.set_property("mute", false);
+    }
+
+    pub fn resume_silent(&self) -> bool {
+        self.silence();
+        self.source.set_locked_state(false);
+        if self.source.sync_state_with_parent().is_err() {
+            let _ = self.failures.send(VoiceTxEvent::Failed);
+            return false;
+        }
+        true
+    }
+
     /// Gate any in-flight buffers before releasing the capture device. Only
     /// the source stops, so resuming keeps the negotiated RTP sender alive.
     pub fn set_muted(&self, muted: bool) {
@@ -211,13 +237,8 @@ impl VoicePublisher {
                 self.source.set_locked_state(false);
                 let _ = self.failures.send(VoiceTxEvent::Failed);
             }
-        } else {
-            self.source.set_locked_state(false);
-            if self.source.sync_state_with_parent().is_ok() {
-                self.gain.set_property("mute", false);
-            } else {
-                let _ = self.failures.send(VoiceTxEvent::Failed);
-            }
+        } else if self.resume_silent() {
+            self.open_gain();
         }
     }
 }

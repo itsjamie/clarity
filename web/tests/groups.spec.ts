@@ -475,12 +475,17 @@ test('native voice peer and browser exchange audio, mute, resume and enforce rem
     expect(samples()).toBe(before);
     peer.stdin.write('restore\n');
     await expect.poll(samples).toBeGreaterThan(before);
+    // A release that beats the async worker must not open a publisher.
+    peer.stdin.write('tap\n');
+    await wait('Muted');
+    expect(read()).not.toContain('Publishing');
     expect(await receivedEnergy(page)).toBe(0);
-    peer.stdin.write('speak\n');
+    peer.stdin.write('hold\n');
     await wait('Publishing');
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
-    peer.stdin.write('mute\n');
-    await wait('Muted');
+    peer.stdin.write('release\n');
+    const mutes = () => read().split('Muted').length - 1;
+    await expect.poll(mutes).toBe(2);
     // Allow jitter buffer playout before measuring a quiet interval.
     await page.waitForTimeout(500);
     const quiet = await receivedEnergy(page);
@@ -488,6 +493,11 @@ test('native voice peer and browser exchange audio, mute, resume and enforce rem
     expect(await receivedEnergy(page)).toBeLessThanOrEqual(quiet + 0.00001);
     peer.stdin.write('speak\n');
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(quiet + 0.0001);
+    peer.stdin.write('mute\n');
+    await expect.poll(mutes).toBe(3);
+    const manual = await receivedEnergy(page);
+    peer.stdin.write('hold\n');
+    await expect.poll(() => receivedEnergy(page)).toBeGreaterThan(manual + 0.0001);
     peer.stdin.write('deafen\n');
     await wait('Deafened');
     const deafened = samples();
@@ -500,6 +510,11 @@ test('native voice peer and browser exchange audio, mute, resume and enforce rem
     expect(await receivedEnergy(page)).toBeLessThanOrEqual(baseline + 0.00001);
     peer.stdin.write('speak\n');
     await expect.poll(() => receivedEnergy(page)).toBeGreaterThan(baseline + 0.0001);
+    // The key from the pre-deafen publication cannot silence a later one.
+    peer.stdin.write('release\n');
+    const stillLive = await receivedEnergy(page);
+    await expect.poll(() => receivedEnergy(page)).toBeGreaterThan(stillLive + 0.0001);
+    expect(mutes()).toBe(3);
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     page.once('dialog', dialog => dialog.accept());
     await group.getByRole('button', { name: 'Ban', exact: true }).click();

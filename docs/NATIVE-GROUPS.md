@@ -47,6 +47,18 @@ Use **Unmute microphone** to speak through the default microphone.
 **Mute microphone** stops sending your voice. If capture cannot start,
 you can keep listening or retry. The voice server can access call audio.
 
+While muted, select **Push to talk**. Hold **F8** to speak and release
+it to mute. The first press connects the publisher, so wait for
+**Microphone on** before speaking. Switching windows cancels the hold.
+If Clarity lost focus during a press, release F8 in Clarity and press
+again. Turning off push-to-talk also releases the microphone.
+
+On Windows, **Reserve F8 across apps** lets you press F8 while a game
+has focus. Enabling this reserves the key system-wide until you disable
+it or leave the call. Switch to the game before pressing the key. If
+registration fails or a Clarity dialog cancels the shortcut, the
+focused-window control remains available. Linux supports focused F8.
+
 **Deafen** silences incoming voice and mutes your microphone. **Undeafen**
 restores incoming voice and keeps your microphone muted. Adjust each
 participant's slider between 0% and 200% or choose **Mute for me**.
@@ -64,7 +76,7 @@ This experimental build uses the system defaults with WASAPI on
 Windows or PulseAudio on Linux. A lost connection ends the call.
 Rejoin manually and unmute again. Use headphones to avoid feeding
 speaker output into the microphone. Native echo cancellation, device
-selection, push-to-talk and automatic recovery are still pending.
+selection and automatic recovery are still pending.
 
 ## Personal blocks
 

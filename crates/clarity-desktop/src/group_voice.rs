@@ -6,12 +6,15 @@ use clarity_client::{
 };
 use clarity_protocol::{GroupChannel, GroupSnapshot};
 use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError};
+#[path = "talk.rs"]
+mod talk;
 
 pub(super) struct Session {
     label: String,
     call: VoiceCall,
     events: UnboundedReceiver<VoiceEvent>,
     peers: Vec<Peer>,
+    talk: talk::Talk,
 }
 
 struct Peer {
@@ -113,7 +116,7 @@ impl Peer {
 pub(super) type Panel = Call<Session>;
 
 /// Idle or Ended accepts a new session into Joining. Connected starts
-/// Muted. Only an explicit click enters Opening and sends Unmute. A
+/// Muted. An explicit click or authorized key press enters Opening. A
 /// publication acknowledgement enters Live. Mute requests wait in
 /// Muting until acknowledged. InputFailed allows listening and retry.
 /// Deafen moves Muted, Live or InputFailed through Deafening to Deafened.
@@ -139,6 +142,7 @@ pub(super) enum Call<T> {
 
 enum Action<T> {
     Join(T),
+    Press(clarity_client::voice::VoicePress),
     Unmute,
     Mute,
     Deafen,
@@ -175,6 +179,10 @@ impl<T> Call<T> {
             (_, Leave) => Self::Idle,
             (Self::Idle | Self::Ended, Join(s)) => Self::Joining(s),
             (Self::Joining(s), Event(E::Connected)) => Self::Muted(s),
+            (Self::Muted(s) | Self::InputFailed(s), Press(press)) if press.is_held() => {
+                command = Some(VoiceCommand::Hold(VoiceInput::Microphone, press));
+                Self::Opening(s)
+            }
             (Self::Muted(s) | Self::InputFailed(s), Unmute) => {
                 command = Some(VoiceCommand::Unmute(VoiceInput::Microphone));
                 Self::Opening(s)
@@ -237,11 +245,12 @@ impl Panel {
             call,
             events,
             peers: Vec::new(),
+            talk: talk::Talk::default(),
         }));
         ctx.request_repaint();
     }
 
-    pub(super) fn controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+    pub(super) fn logic(&mut self, ctx: &egui::Context, allowed: bool) {
         while let Some(session) = self.session() {
             let event = match session.events.try_recv() {
                 Ok(VoiceEvent::Roster(peers)) => {
@@ -254,7 +263,15 @@ impl Panel {
             };
             self.transition(Action::Event(event));
         }
+        if let Some(press) = self.session().and_then(|s| s.talk.poll(ctx, allowed))
+            && let Some(command) = self.transition(Action::Press(press))
+            && !self.session().expect("active call").call.send(command)
+        {
+            self.transition(Action::Event(VoiceEvent::Ended));
+        }
+    }
 
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let (status, button) = match self {
             Self::Idle => return,
             Self::Ended => {
@@ -290,6 +307,13 @@ impl Panel {
         };
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong(&self.session().expect("active call").label);
+            let selectable = matches!(self, Self::Muted(_) | Self::InputFailed(_));
+            let talk = &mut self.session().expect("active call").talk;
+            if selectable || talk.enabled() {
+                talk.controls(ui);
+            }
+            let button =
+                button.filter(|(_, action)| !talk.enabled() || matches!(action, Action::Undeafen));
             ui.horizontal_wrapped(|ui| {
                 ui.label(status);
                 let action =
@@ -347,6 +371,30 @@ impl Panel {
 mod tests {
     use super::{Action::*, *};
     use VoiceEvent as E;
+
+    #[test]
+    fn a_hold_requires_a_live_key_and_an_available_microphone() {
+        use clarity_client::voice::voice_press;
+        let mut call = Call::Muted(1);
+        let (release, press) = voice_press();
+        drop(release);
+        assert!(call.transition(Press(press)).is_none());
+        assert!(matches!(call, Call::Muted(1)));
+        let (release, press) = voice_press();
+        assert!(matches!(
+            call.transition(Press(press)),
+            Some(VoiceCommand::Hold(_, _))
+        ));
+        assert!(matches!(call, Call::Opening(1)));
+        drop(release);
+        call.transition(Event(E::Muted));
+        call.transition(Event(E::Publishing));
+        assert!(matches!(call, Call::Muted(1)));
+        let (_release, press) = voice_press();
+        call.transition(Deafen);
+        assert!(call.transition(Press(press)).is_none());
+        assert!(matches!(call, Call::Deafening(1)));
+    }
 
     #[test]
     fn deafen_suppresses_microphone_actions_and_restores_listen_only() {

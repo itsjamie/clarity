@@ -353,6 +353,22 @@ There is no automatic redial. The next user action can open a new socket.
   retains the previous percentage and restores it on local unmute.
   The mix applies only to the current participant session.
 
+- [Desktop push-to-talk](../crates/clarity-desktop/src/talk.rs) starts
+  Manual and can switch to Window while muted. F8 enters Holding until
+  release. Hidden or unfocused frames cancel a hold and require an
+  observed release before a new press. Windows can also request Global.
+  If registration fails, Unavailable keeps the window binding. The
+  [Windows worker](../crates/clarity-desktop/src/talk_windows.rs)
+  waits for key-up to arm Ready. A new press enters Held for the current
+  foreground window. Release returns to Ready. Foreground changes or
+  ambiguous repeated presses cancel the guard and wait for another up.
+- [Press permission](../crates/clarity-client/src/voice/press.rs)
+  moves from Pending to Bound at most once. Releasing either half
+  permanently retires it. The key listener cuts gain on release without
+  waiting for the UI or signaling. A release during setup cancels an
+  unannounced publisher or finishes the announced negotiation silently.
+  A deferred release cannot mute a later transmission.
+
 - [Native voice](../crates/clarity-client/src/voice.rs) owns a dedicated
   Groups socket, signaling socket and subscriber per call. Joining waits
   for subscriber ICE before Listening. Unmute refreshes authorization

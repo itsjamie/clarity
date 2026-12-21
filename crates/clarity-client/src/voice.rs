@@ -32,7 +32,12 @@ const LOST: &str = "voice signaling ended";
 const INVALID: &str = "unexpected voice signal";
 const WAIT: Duration = Duration::from_secs(15);
 
+mod press;
+use press::Transmission;
+pub use press::{VoicePress, VoiceRelease, voice_press};
+
 pub enum VoiceCommand {
+    Hold(VoiceInput, VoicePress),
     Unmute(VoiceInput),
     Mute,
     Deafen(bool),
@@ -391,9 +396,43 @@ impl Publication {
 }
 
 struct Sender {
+    mode: Transmission,
     media: Arc<VoicePublisher>,
     events: mpsc::UnboundedReceiver<VoiceTxEvent>,
     state: Publication,
+}
+
+impl Sender {
+    async fn mute(&mut self, socket: &mut Socket) -> Result<()> {
+        // Disabling push-to-talk and clicking Mute can race key release.
+        if matches!(self.state, Publication::Silent { .. }) {
+            return Ok(());
+        }
+        self.mode = Transmission::Cancelled;
+        self.media.set_muted(true);
+        let sid = self.state.mute(true)?;
+        send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await
+    }
+    async fn next(&mut self) -> Result<Input> {
+        let receive = async {
+            let event = match self.state {
+                Publication::Announcing { deadline, .. }
+                | Publication::Connecting { deadline, .. }
+                | Publication::Offered { deadline, .. } => {
+                    tokio::time::timeout_at(deadline, self.events.recv())
+                        .await
+                        .map_err(|_| "publisher timeout")?
+                }
+                _ => self.events.recv().await,
+            };
+            Ok(Input::Publisher(event.ok_or(LOST)?))
+        };
+        tokio::select! {
+            biased;
+            _ = self.mode.released() => Ok(Input::Release),
+            event = receive => event,
+        }
+    }
 }
 
 /// Joining waits for subscriber ICE. Connected starts Listening. Only
@@ -436,19 +475,9 @@ impl Call<Box<Sender>> {
             _ => Err(INVALID),
         }
     }
-    async fn next(&mut self) -> Result<VoiceTxEvent> {
+    async fn next(&mut self) -> Result<Input> {
         match self {
-            Self::Sending(sender) | Self::Paused(sender) => match sender.state {
-                Publication::Announcing { deadline, .. }
-                | Publication::Connecting { deadline, .. }
-                | Publication::Offered { deadline, .. } => {
-                    tokio::time::timeout_at(deadline, sender.events.recv())
-                        .await
-                        .map_err(|_| "publisher timeout")?
-                        .ok_or(LOST)
-                }
-                _ => sender.events.recv().await.ok_or(LOST),
-            },
+            Self::Sending(sender) | Self::Paused(sender) => sender.next().await,
             Self::Joining(at) => {
                 tokio::time::sleep_until(*at).await;
                 Err("subscriber timeout")
@@ -494,6 +523,15 @@ impl Heartbeat {
     }
 }
 
+enum Input {
+    Tick,
+    Release,
+    Command(VoiceCommand),
+    Publisher(VoiceTxEvent),
+    Subscriber(VoiceRxEvent),
+    Signal(Box<In>),
+}
+
 async fn drive(
     socket: &mut Socket,
     ice: IceConfiguration,
@@ -510,17 +548,10 @@ async fn drive(
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        enum Input {
-            Tick,
-            Command(VoiceCommand),
-            Publisher(VoiceTxEvent),
-            Subscriber(VoiceRxEvent),
-            Signal(Box<In>),
-        }
         let input = tokio::select! {
             _ = ping.tick() => Input::Tick,
             command = commands.recv() => Input::Command(command.ok_or(LOST)?),
-            event = call.next() => Input::Publisher(event?),
+            event = call.next() => event?,
             event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
             signal = receive(socket) => Input::Signal(Box::new(signal?)),
         };
@@ -532,7 +563,38 @@ async fn drive(
                 }
             }
             Input::Command(command) => match command {
-                VoiceCommand::Unmute(input) if matches!(call, Call::Listening) => {
+                command @ (VoiceCommand::Unmute(_) | VoiceCommand::Hold(_, _)) => {
+                    let (input, mut mode) = match command {
+                        VoiceCommand::Unmute(input) => (input, Transmission::Manual),
+                        VoiceCommand::Hold(input, press) => (input, Transmission::Held(press)),
+                        _ => unreachable!(),
+                    };
+                    if !mode.allowed() {
+                        events.emit(VoiceEvent::Muted);
+                        continue;
+                    }
+                    if let Call::Sending(sender) = &mut call {
+                        if !sender.media.resume_silent() {
+                            return Err("microphone failed");
+                        }
+                        if !mode.open(&sender.media) {
+                            sender.media.set_muted(true);
+                            events.emit(VoiceEvent::Muted);
+                            continue;
+                        }
+                        let sid = sender.state.mute(false)?;
+                        sender.mode = mode;
+                        send(
+                            socket,
+                            Out::Mute(lk::MuteTrackRequest { sid, muted: false }),
+                        )
+                        .await?;
+                        events.emit(VoiceEvent::Publishing);
+                        continue;
+                    }
+                    if !matches!(call, Call::Listening) {
+                        return Err(INVALID);
+                    }
                     // A listener can wait hours before first speaking. Recheck
                     // membership and request fresh TURN credentials before capture.
                     let (tx, rx) = oneshot::channel();
@@ -544,16 +606,32 @@ async fn drive(
                     else {
                         return Err("voice renewal denied");
                     };
-                    let Ok((media, rx)) = VoicePublisher::new(&ice, input) else {
+                    if !mode.allowed() {
+                        events.emit(VoiceEvent::Muted);
+                        continue;
+                    }
+                    let Ok((media, rx)) = VoicePublisher::new_gated(&ice, input) else {
                         events.emit(VoiceEvent::InputFailed);
                         continue;
                     };
                     let media = Arc::new(media);
                     events.gate.bind(&media);
-                    let Ok(offer) = media.offer().await else {
+                    let offer = tokio::select! {
+                        biased;
+                        _ = mode.released() => {
+                            events.emit(VoiceEvent::Muted);
+                            continue;
+                        }
+                        result = media.offer() => result,
+                    };
+                    let Ok(offer) = offer else {
                         events.emit(VoiceEvent::InputFailed);
                         continue;
                     };
+                    if !mode.allowed() {
+                        events.emit(VoiceEvent::Muted);
+                        continue;
+                    }
                     let cid = track_id(&offer).ok_or("missing microphone track")?;
                     send(
                         socket,
@@ -568,6 +646,7 @@ async fn drive(
                     )
                     .await?;
                     call = Call::Sending(Box::new(Sender {
+                        mode,
                         media,
                         events: rx,
                         state: Publication::Announcing {
@@ -587,9 +666,7 @@ async fn drive(
                         && let Call::Sending(sender) = &mut call
                         && matches!(sender.state, Publication::Active { .. })
                     {
-                        let sid = sender.state.mute(true)?;
-                        sender.media.set_muted(true);
-                        send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await?;
+                        sender.mute(socket).await?;
                     }
                     call.deafen(value)?;
                     receiver.set_deafened(value);
@@ -599,26 +676,36 @@ async fn drive(
                         VoiceEvent::Listening
                     });
                 }
-                command => {
-                    let muted = matches!(command, VoiceCommand::Mute);
-                    let sender = call.sender()?;
-                    let sid = sender.state.mute(muted)?;
-                    sender.media.set_muted(muted);
-                    send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted })).await?;
-                    events.emit(if muted {
-                        VoiceEvent::Muted
-                    } else {
-                        VoiceEvent::Publishing
-                    });
+                VoiceCommand::Mute => {
+                    call.sender()?.mute(socket).await?;
+                    events.emit(VoiceEvent::Muted);
                 }
             },
+            Input::Release => {
+                let sender = call.sender()?;
+                if matches!(sender.state, Publication::Active { .. }) {
+                    sender.mute(socket).await?;
+                    events.emit(VoiceEvent::Muted);
+                } else {
+                    // Finish the announced track silently. It may be reused
+                    // only after a fresh intentional key press.
+                    sender.mode = Transmission::Cancelled;
+                    sender.media.set_muted(true);
+                }
+            }
             Input::Publisher(event) => match event {
                 VoiceTxEvent::Candidate { line, value } => {
                     send(socket, trickle(SignalTarget::Publisher, line, value)).await?
                 }
                 VoiceTxEvent::Connected => {
-                    call.sender()?.state.activate()?;
-                    events.emit(VoiceEvent::Publishing);
+                    let sender = call.sender()?;
+                    sender.state.activate()?;
+                    if sender.mode.open(&sender.media) {
+                        events.emit(VoiceEvent::Publishing);
+                    } else {
+                        sender.mute(socket).await?;
+                        events.emit(VoiceEvent::Muted);
+                    }
                 }
                 VoiceTxEvent::Failed => return Err("publisher failed"),
             },

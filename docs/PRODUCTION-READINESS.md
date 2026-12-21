@@ -85,7 +85,13 @@ do not establish a public concurrency or bandwidth guarantee.
   Seven browser scenarios and one native interoperability scenario passed
   on separate fresh servers. Combining them hit the default 60 Groups
   connections per IP per minute from loopback. The limit remains unchanged.
-- [ ] Native device selection and processing, push-to-talk and shortcuts,
+- [x] [Desktop push-to-talk](NATIVE-GROUPS.md#voice). On Windows the
+  registration test reserved F8, detected a conflict and reserved it
+  again after drop. Tests covered hidden frames, blur and held keys.
+  The native peer test verified remote silence after release and
+  rejected stale presses. No physical keyboard input was simulated.
+- [ ] Test a real F8 hold during gaming and Linux global shortcuts.
+  Native device selection and processing,
   speaking indicators, automatic recovery, forced TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,

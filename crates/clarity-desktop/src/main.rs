@@ -23,6 +23,8 @@ mod source_picker;
 #[cfg(windows)]
 mod startup;
 mod state;
+#[cfg(windows)]
+mod talk_windows;
 mod theme;
 #[cfg(windows)]
 mod tray;
@@ -361,6 +363,7 @@ impl ClarityApp {
         if crate::development_env("CLARITY_PRESENT_SYNTHETIC").is_some() {
             config.initial_source = Some(presenter::Source::Synthetic);
         }
+        self.groups.hide();
         self.state.set_session(Session::None);
         let view = host::PresenterView::creating(presenter::bitrate_for(config.profile));
         let link = presenter::PresenterLink::start(&handle, ctx, config);
@@ -393,6 +396,7 @@ impl ClarityApp {
             identity: session_identity(&self.state.store),
             force_relay: self.state.store.settings.always_relay,
         };
+        self.groups.hide();
         self.state.set_session(Session::None);
         let view = watch::ViewerView::joining(url);
         let link = viewer::ViewerLink::start(&handle, ctx, url, config, native_handle(frame));
@@ -463,6 +467,13 @@ impl eframe::App for ClarityApp {
             }
         ) {
             self.groups.hide();
+        } else {
+            self.groups.voice_logic(
+                ctx,
+                matches!(self.state.overlay, Overlay::None)
+                    && matches!(self.state.session, Session::None)
+                    && !self.offline_mode(),
+            );
         }
         self.drive_session(ctx, frame);
         #[cfg(windows)]

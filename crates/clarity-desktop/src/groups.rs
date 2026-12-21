@@ -94,6 +94,10 @@ pub struct Groups {
 }
 
 impl Groups {
+    pub fn voice_logic(&mut self, ctx: &egui::Context, allowed: bool) {
+        self.voice.logic(ctx, allowed);
+    }
+
     /// Preserve only the account selection within this server and signer binding.
     pub fn hide(&mut self) {
         *self = Self {

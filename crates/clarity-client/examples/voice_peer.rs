@@ -54,9 +54,21 @@ async fn main() {
         || {},
     );
     let mut peers: Vec<VoicePeer> = vec![];
+    let mut held = None;
     loop {
         tokio::select! {
             line=lines.next_line()=>match line.unwrap().as_deref(){
+                Some("tap")=>{
+                    let (release, press) = voice_press();
+                    drop(release);
+                    assert!(call.send(VoiceCommand::Hold(VoiceInput::Test,press)));
+                }
+                Some("hold")=>{
+                    let (release,press)=voice_press();
+                    held=Some(release);
+                    assert!(call.send(VoiceCommand::Hold(VoiceInput::Test,press)));
+                }
+                Some("release")=>drop(held.take().expect("active key")),
                 Some("speak")=>assert!(call.send(VoiceCommand::Unmute(VoiceInput::Test))),
                 Some("quiet")=>assert!(call.send(VoiceCommand::Volume{sid:peers[0].sid.clone(),level:0.0})),
                 Some("restore")=>assert!(call.send(VoiceCommand::Volume{sid:peers[0].sid.clone(),level:1.0})),
