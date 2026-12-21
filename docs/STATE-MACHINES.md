@@ -370,6 +370,12 @@ There is no automatic redial. The next user action can open a new socket.
   confirm mute. Recovering hides controls except Leave and releases any
   held or global shortcut. Fresh ICE restores only Muted or Deafened.
   A lost worker or failed command submission ends the call.
+  AudioUnavailable drops the session, including any shortcut, on a
+  pipeline error or a missing named device. Invalidate the device list
+  once on entry. Preserve both choices so an explicit replacement or
+  successful rescan is necessary. Dismiss returns to Idle. Join starts
+  a new muted session. A rejected initial mic open can still enter
+  InputFailed and retain listening access.
   Leaving, changing identities or closing Groups drops the session and
   its private event receiver. A new join always starts muted.
   Deafen waits in Deafening for Deafened. Undeafen waits in Restoring
@@ -377,6 +383,14 @@ There is no automatic redial. The next user action can open a new socket.
   separate Volume. Dragging previews the value until release. Muted
   retains the previous percentage and restores it on local unmute.
   The mix applies only to the current participant session.
+- The [native route monitor](../crates/clarity-client/src/voice/audio.rs)
+  checks named devices before dialing and during the entire call, including
+  recovery. Only one monitor scan can run at once. A failed or timed-out
+  scan ends the owner. System defaults are not tied to a physical ID.
+- [CaptureGate](../crates/clarity-media/src/voice_tx.rs) starts Silent.
+  Explicit permission opens gain, mute returns to Silent. A capture
+  error moves either state to terminal Failed and silences gain before
+  notifying the worker. A late permission cannot reopen this publisher.
 - [Native speech detection](../crates/clarity-media/src/voice_speech.rs)
   runs separately on each post-volume track. Two consecutive voiced
   16 ms frames take Quiet through Confirming to Reported. A miss clears

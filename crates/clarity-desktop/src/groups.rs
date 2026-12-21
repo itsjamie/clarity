@@ -101,7 +101,11 @@ impl Groups {
         if !allowed {
             self.setup.cancel();
         }
+        let active = !self.voice.can_join();
         self.voice.logic(ctx, allowed);
+        if active && matches!(self.voice, group_voice::Call::AudioUnavailable) {
+            self.setup.invalidate_devices();
+        }
     }
 
     /// Preserve only the account selection within this server and signer binding.

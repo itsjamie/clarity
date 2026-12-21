@@ -58,18 +58,6 @@ async fn main() {
     let mut connections = JoinSet::new();
     let mut voice_config = config();
     voice_config.url = format!("ws://127.0.0.1:{forward_port}/api/v1/groups");
-    let mut call = VoiceCall::start(
-        &tokio::runtime::Handle::current(),
-        voice_config,
-        None,
-        group.id.clone(),
-        voice.id.clone(),
-        VoiceOutput::Test {
-            echo_cancel: VoiceProcessing::echo_supported(),
-        },
-        || {},
-    );
-    let mut peers: Vec<VoicePeer> = vec![];
     let processing = if VoiceProcessing::supported() {
         VoiceProcessing {
             noise_suppression: true,
@@ -78,6 +66,21 @@ async fn main() {
     } else {
         VoiceProcessing::OFF
     };
+    let mut call = VoiceCall::start(
+        &tokio::runtime::Handle::current(),
+        voice_config,
+        None,
+        group.id.clone(),
+        voice.id.clone(),
+        (
+            VoiceInput::Test(processing),
+            VoiceOutput::Test {
+                echo_cancel: VoiceProcessing::echo_supported(),
+            },
+        ),
+        || {},
+    );
+    let mut peers: Vec<VoicePeer> = vec![];
     let mut held = None;
     loop {
         tokio::select! {
@@ -95,15 +98,15 @@ async fn main() {
                 Some("tap")=>{
                     let (release, press) = voice_press();
                     drop(release);
-                    assert!(call.send(VoiceCommand::Hold(VoiceInput::Test(processing),press)));
+                    assert!(call.send(VoiceCommand::Hold(press)));
                 }
                 Some("hold")=>{
                     let (release,press)=voice_press();
                     held=Some(release);
-                    assert!(call.send(VoiceCommand::Hold(VoiceInput::Test(processing),press)));
+                    assert!(call.send(VoiceCommand::Hold(press)));
                 }
                 Some("release")=>drop(held.take().expect("active key")),
-                Some("speak")=>assert!(call.send(VoiceCommand::Unmute(VoiceInput::Test(processing)))),
+                Some("speak")=>assert!(call.send(VoiceCommand::Unmute)),
                 Some("quiet")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:0.0})),
                 Some("restore")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:1.0})),
                 Some("deafen")=>assert!(call.send(VoiceCommand::Deafen(true))),

@@ -227,6 +227,24 @@ capture and playback use normal network interfaces. The example uses
 the same client as the desktop controls. It does not exercise the GUI,
 physical devices, room acoustics, interacting applications or an Internet path.
 
+## Named audio device recovery
+
+On a desktop with at least one input and one output, run these local
+checks. Neither changes the endpoint state from NULL.
+
+    cargo test --locked -p clarity-media --lib enumerated_endpoints_round_trip_without_starting_capture -- --ignored --nocapture
+    cargo test --locked -p clarity-client --lib named_voice_routes -- --ignored --nocapture
+
+For a hardware check, select a headset by name, join a private test
+channel and have a consenting peer verify speech and silence. Unplug
+the headset during a held push-to-talk press and verify silence, release
+of the shortcut and the device warning. Reconnect it, refresh the picker
+and rejoin. Confirm the remote peer hears nothing before a new unmute.
+Repeat with the output removed while listening and with input removed
+during network recovery. Record the OS, driver, observed delay and
+whether any other microphone or speaker became active. System default
+routing is controlled by the OS and needs separate testing.
+
 ## Browser voice over TURN
 
 Voice uses the [deployment](DEPLOYMENT.md) TURN service. Match

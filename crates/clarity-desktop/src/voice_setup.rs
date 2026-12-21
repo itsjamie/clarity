@@ -151,6 +151,12 @@ impl Setup {
         })
     }
 
+    // Preserve explicit choices. The missing route now blocks rejoin until
+    // rediscovered or deliberately replaced, even after dismissing the error.
+    pub(super) fn invalidate_devices(&mut self) {
+        self.devices = VoiceDevices::default();
+    }
+
     pub(super) fn cancel(&mut self) {
         self.task.apply(Action::Cancel);
     }

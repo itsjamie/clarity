@@ -133,6 +133,12 @@ do not establish a public concurrency or bandwidth guarantee.
   A separate synthetic 40 ms reflection test reduced echo RMS from
   2373.9 to 123.0. Subsequent independent local noise measured 4534.7
   after processing versus 4716.5 before. These are synthetic PCM levels.
+- [x] Windows named device checks. With no capture, two inputs and three
+  outputs round-tripped through GStreamer. Two initial scans took 6.10 and
+  6.37 s. Six subsequent checks took 115 to 122 ms each. Simulated removal and stalled
+  scans retired the call. Synthetic GStreamer capture errors closed gain
+  before error delivery with and without the shared echo pipeline. A late
+  open could not restore gain. See [desktop routing](NATIVE-GROUPS.md#voice).
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

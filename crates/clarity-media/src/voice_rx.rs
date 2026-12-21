@@ -749,7 +749,16 @@ mod tests {
                 subscriber.echo.as_ref().unwrap().name
             );
             let mic = subscriber.pipeline.by_name("input").unwrap();
+            assert!(local.open_gain());
             gst::element_error!(mic, gst::ResourceError::Read, ("synthetic capture loss"));
+            assert!(!local.open_gain());
+            assert!(
+                subscriber
+                    .pipeline
+                    .by_name("gain")
+                    .unwrap()
+                    .property::<bool>("mute")
+            );
             assert!(
                 std::iter::from_fn(|| messages.try_recv().ok())
                     .any(|event| matches!(event, VoiceTxEvent::Failed))

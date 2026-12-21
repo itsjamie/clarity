@@ -29,6 +29,7 @@ use tokio_tungstenite::{
 use tracing::instrument::WithSubscriber;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+mod audio;
 mod recovery;
 use crate::session_guard::Sample;
 use recovery::{Failure, Recovery};
@@ -42,8 +43,8 @@ use press::Transmission;
 pub use press::{VoicePress, VoiceRelease, voice_press};
 
 pub enum VoiceCommand {
-    Hold(VoiceInput, VoicePress),
-    Unmute(VoiceInput),
+    Hold(VoicePress),
+    Unmute,
     Mute,
     Deafen(bool),
     Volume { peer: VoicePeer, level: f64 },
@@ -111,6 +112,7 @@ pub enum VoiceEvent {
     Listening,
     Roster(Vec<VoicePeer>),
     InputFailed,
+    AudioUnavailable,
     Ended,
 }
 
@@ -176,6 +178,7 @@ impl Playback {
 }
 
 struct Events<F> {
+    input: VoiceInput,
     recovery: Mutex<Recovery>,
     playback: Arc<Mutex<Playback>>,
     gate: MicGate,
@@ -216,13 +219,14 @@ impl VoiceCall {
         primary: Option<[u8; 32]>,
         group_id: String,
         channel_id: String,
-        output: VoiceOutput,
+        (input, output): (VoiceInput, VoiceOutput),
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let gate = MicGate::default();
         let playback = Arc::new(Mutex::new(Playback::default()));
         let events = Events {
+            input,
             tx,
             wake,
             gate: gate.clone(),
@@ -231,11 +235,27 @@ impl VoiceCall {
         };
         let task = rt.spawn(async move {
             // Tungstenite trace can include complete requests and SDP.
-            let reason = supervise(config, primary, group_id, channel_id, output, &events)
-                .with_subscriber(tracing::subscriber::NoSubscriber::default())
-                .await;
+            let reason = audio::guard(
+                &events.input,
+                &output,
+                supervise(
+                    config,
+                    primary,
+                    group_id,
+                    channel_id,
+                    output.clone(),
+                    &events,
+                ),
+            )
+            .with_subscriber(tracing::subscriber::NoSubscriber::default())
+            .await;
             tracing::debug!(reason = reason.reason(), "voice ended");
-            events.emit(VoiceEvent::Ended);
+            events.gate.silence();
+            events.emit(if reason == Failure::Audio {
+                VoiceEvent::AudioUnavailable
+            } else {
+                VoiceEvent::Ended
+            });
         });
         Self {
             gate,
@@ -256,7 +276,10 @@ impl VoiceCall {
                 }
             }
             Delivery::Event(event) => {
-                if matches!(event, VoiceEvent::Recovering | VoiceEvent::Ended) {
+                if matches!(
+                    event,
+                    VoiceEvent::Recovering | VoiceEvent::AudioUnavailable | VoiceEvent::Ended
+                ) {
                     self.commands = None;
                 }
                 event
@@ -745,8 +768,8 @@ async fn drive(
     groups: &GroupSession,
     force_relay: bool,
 ) -> Result<()> {
-    let (receiver, mut incoming) = VoiceReceiver::with_relay_policy(&ice, output, force_relay)
-        .map_err(|_| "receiver unavailable")?;
+    let (receiver, mut incoming) =
+        VoiceReceiver::with_relay_policy(&ice, output, force_relay).map_err(|_| Failure::Audio)?;
     // Do not play a single frame before restored preferences are installed.
     receiver.set_deafened(true);
     let (port, mut commands) = mpsc::channel(4);
@@ -770,10 +793,10 @@ async fn drive(
                 }
             }
             Input::Command(command) => match command {
-                command @ (VoiceCommand::Unmute(_) | VoiceCommand::Hold(_, _)) => {
-                    let (input, mut mode) = match command {
-                        VoiceCommand::Unmute(input) => (input, Transmission::Manual),
-                        VoiceCommand::Hold(input, press) => (input, Transmission::Held(press)),
+                command @ (VoiceCommand::Unmute | VoiceCommand::Hold(_)) => {
+                    let mut mode = match command {
+                        VoiceCommand::Unmute => Transmission::Manual,
+                        VoiceCommand::Hold(press) => Transmission::Held(press),
                         _ => unreachable!(),
                     };
                     if !mode.allowed() {
@@ -782,7 +805,7 @@ async fn drive(
                     }
                     if let Call::Sending(sender) = &mut call {
                         if !sender.media.resume_silent() {
-                            return Err(Failure::Stop("microphone failed"));
+                            return Err(Failure::Audio);
                         }
                         if !mode.open(&sender.media) {
                             sender.media.set_muted(true);
@@ -820,7 +843,7 @@ async fn drive(
                         events.emit(VoiceEvent::Muted);
                         continue;
                     }
-                    let Ok((media, rx)) = receiver.publisher(&ice, input) else {
+                    let Ok((media, rx)) = receiver.publisher(&ice, events.input.clone()) else {
                         events.emit(VoiceEvent::InputFailed);
                         continue;
                     };
@@ -925,7 +948,7 @@ async fn drive(
                     }
                 }
                 VoiceTxEvent::TransportLost => return Err(LOST),
-                VoiceTxEvent::Failed => return Err(Failure::Stop("publisher failed")),
+                VoiceTxEvent::Failed => return Err(Failure::Audio),
             },
             Input::Subscriber(event) => match event {
                 VoiceRxEvent::Candidate { line, value } => {
@@ -977,7 +1000,7 @@ async fn drive(
                     }
                 }
                 VoiceRxEvent::TransportLost => return Err(LOST),
-                VoiceRxEvent::Failed => return Err(Failure::Stop("receiver failed")),
+                VoiceRxEvent::Failed => return Err(Failure::Audio),
             },
             Input::Signal(signal) => match *signal {
                 In::PongResp(response) => {
@@ -1090,9 +1113,9 @@ mod tests {
         let (old, old_rx) = mpsc::channel(4);
         tx.send(Delivery::Ready(old, Hearing::Listening)).unwrap();
         assert_eq!(call.recv().await, Some(VoiceEvent::Connected));
-        assert!(call.send(VoiceCommand::Unmute(VoiceInput::TEST)));
+        assert!(call.send(VoiceCommand::Unmute));
         drop(old_rx);
-        assert!(call.send(VoiceCommand::Unmute(VoiceInput::TEST)));
+        assert!(call.send(VoiceCommand::Unmute));
         let peer = VoicePeer {
             sid: "sid".into(),
             code: "member".into(),

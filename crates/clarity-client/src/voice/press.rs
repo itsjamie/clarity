@@ -113,11 +113,10 @@ impl Transmission {
                 if !guard.bind(Arc::downgrade(media)) {
                     return false;
                 }
-                media.open_gain();
+                media.open_gain()
             }
-            Self::Cancelled => return false,
+            Self::Cancelled => false,
         }
-        true
     }
 }
 

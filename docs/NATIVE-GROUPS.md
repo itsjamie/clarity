@@ -110,11 +110,18 @@ room before joining voice. Avoid capturing system audio from another app
 while in voice because it can include the call.
 
 The picker lists WASAPI endpoints on Windows and PulseAudio endpoints
-on Linux. If your headset changes, leave voice, select **Find devices**
-again and choose the new endpoints. A missing selection after a scan
-blocks joining until you choose an available device or the system
-default. A device failure can end the call. Check the device and rejoin
-manually. Use headphones to avoid feeding speaker output into the microphone.
+on Linux. Select a named microphone and speakers to pin your choices.
+Clarity checks those endpoints before dialing and again two seconds
+after each successful scan, including during network recovery. If either
+disappears or the check fails, the call ends and the shortcut is released.
+Select **Find devices**, reconnect or replace the missing device and rejoin
+muted. A failed microphone open can still let you listen and retry.
+
+**System default** follows the operating system. Its physical endpoint
+may change without warning. Mute and leave before switching headsets.
+Use headphones to avoid feeding speaker output into the microphone.
+A brief disconnect between scans may go undetected if the audio driver
+does not report an error.
 
 If an established call loses its connection, Clarity tries to rejoin
 for up to one minute. **Leave voice** cancels retries. Each attempt

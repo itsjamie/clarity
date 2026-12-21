@@ -8,6 +8,7 @@ const FIRST: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Failure {
+    Audio,
     Transport,
     Stop(&'static str),
 }
@@ -21,6 +22,7 @@ impl From<&'static str> for Failure {
 impl Failure {
     pub(super) fn reason(self) -> &'static str {
         match self {
+            Self::Audio => "voice audio unavailable",
             Self::Transport => "voice transport unavailable",
             Self::Stop(reason) => reason,
         }

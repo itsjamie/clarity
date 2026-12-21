@@ -65,13 +65,52 @@ pub struct VoicePublisher {
     capture: Arc<Capture>,
     peer: gst::Element,
     source: gst::Element,
-    gain: gst::Element,
     candidates: Mutex<CandidateQueue>,
 }
 
+/// Silent starts muted. Only an explicit open can enter Open. Silence
+/// returns to Silent. Failure permanently closes this publisher and
+/// reports once, even when a delayed permission or ICE reply arrives.
+#[derive(Default, Debug, PartialEq, Eq)]
+enum CaptureGate {
+    #[default]
+    Silent,
+    Open,
+    Failed,
+}
+
+impl CaptureGate {
+    fn set(&mut self, next: Self) -> bool {
+        if *self == Self::Failed {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
 struct Capture {
+    gain: gst::Element,
+    gate: Mutex<CaptureGate>,
     bin: gst::Bin,
     failures: mpsc::UnboundedSender<VoiceTxEvent>,
+}
+
+impl Capture {
+    fn change(&self, next: CaptureGate) -> bool {
+        let mut gate = self.gate.lock().expect("microphone gate");
+        if !gate.set(next) {
+            return false;
+        }
+        self.gain.set_property("mute", *gate != CaptureGate::Open);
+        true
+    }
+
+    fn fail(&self) {
+        if self.change(CaptureGate::Failed) {
+            let _ = self.failures.send(VoiceTxEvent::Failed);
+        }
+    }
 }
 
 /// The shared bus belongs to playback. Forward capture failures only to
@@ -97,7 +136,7 @@ impl Echo {
             && let Some(src) = message.src()
             && (src == owner.bin.upcast_ref::<gst::Object>() || src.has_as_ancestor(&owner.bin))
         {
-            let _ = owner.failures.send(VoiceTxEvent::Failed);
+            owner.fail();
             return true;
         }
         false
@@ -113,7 +152,9 @@ impl VoicePublisher {
         input: VoiceInput,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
         let pair = Self::new_gated(ice, input)?;
-        pair.0.open_gain();
+        if !pair.0.open_gain() {
+            return Err(START_ERROR.into());
+        }
         Ok(pair)
     }
 
@@ -182,6 +223,8 @@ impl VoicePublisher {
         let (tx, rx) = mpsc::unbounded_channel();
         let capture = Arc::new(Capture {
             bin: pipeline.clone(),
+            gain,
+            gate: Mutex::default(),
             failures: tx.clone(),
         });
         if let Some((parent, echo)) = shared {
@@ -194,7 +237,7 @@ impl VoicePublisher {
             }
             parent.add(&pipeline).map_err(|_| START_ERROR)?;
         } else {
-            let failures = tx.clone();
+            let owner = Arc::downgrade(&capture);
             pipeline
                 .bus()
                 .ok_or(START_ERROR)?
@@ -202,8 +245,9 @@ impl VoicePublisher {
                     if matches!(
                         msg.view(),
                         gst::MessageView::Error(_) | gst::MessageView::Eos(_)
-                    ) {
-                        let _ = failures.send(VoiceTxEvent::Failed);
+                    ) && let Some(capture) = owner.upgrade()
+                    {
+                        capture.fail();
                     }
                     gst::BusSyncReply::Drop
                 });
@@ -231,7 +275,6 @@ impl VoicePublisher {
             capture,
             peer,
             source,
-            gain,
             candidates: Mutex::default(),
         };
         if shared.is_some() {
@@ -313,18 +356,20 @@ impl VoicePublisher {
 
     /// Silence immediately even if signaling is waiting on a reply.
     pub fn silence(&self) {
-        self.gain.set_property("mute", true);
+        self.capture.change(CaptureGate::Silent);
     }
 
-    pub fn open_gain(&self) {
-        self.gain.set_property("mute", false);
+    pub fn open_gain(&self) -> bool {
+        self.capture.change(CaptureGate::Open)
     }
 
     pub fn resume_silent(&self) -> bool {
-        self.silence();
+        if !self.capture.change(CaptureGate::Silent) {
+            return false;
+        }
         self.source.set_locked_state(false);
         if self.source.sync_state_with_parent().is_err() {
-            let _ = self.capture.failures.send(VoiceTxEvent::Failed);
+            self.capture.fail();
             return false;
         }
         true
@@ -338,7 +383,7 @@ impl VoicePublisher {
             self.source.set_locked_state(true);
             if self.source.set_state(gst::State::Null).is_err() {
                 self.source.set_locked_state(false);
-                let _ = self.capture.failures.send(VoiceTxEvent::Failed);
+                self.capture.fail();
             }
         } else if self.resume_silent() {
             self.open_gain();
@@ -376,13 +421,33 @@ impl Drop for VoicePublisher {
 mod tests {
     use super::*;
 
+    #[test]
+    fn device_loss_is_terminal_even_for_late_permissions() {
+        use CaptureGate::*;
+        let mut gate = CaptureGate::default();
+        assert_eq!(gate, Silent);
+        assert!(gate.set(Silent));
+        assert!(gate.set(Open));
+        assert_eq!(gate, Open);
+        assert!(gate.set(Open));
+        assert!(gate.set(Silent));
+        assert_eq!(gate, Silent);
+        for mut gate in [Open, Silent] {
+            assert!(gate.set(Failed));
+            for next in [Open, Silent, Failed] {
+                assert!(!gate.set(next));
+                assert_eq!(gate, Failed);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn synthetic_publisher_offers_one_named_send_only_opus_track() {
         let ice = IceConfiguration {
             ice_servers: vec![],
             expires_at: String::new(),
         };
-        let (publisher, _) = VoicePublisher::new(&ice, VoiceInput::TEST).unwrap();
+        let (publisher, mut events) = VoicePublisher::new(&ice, VoiceInput::TEST).unwrap();
         let offer = publisher.offer().await.unwrap();
         assert!(offer.contains("m=audio "));
         assert!(!offer.contains("m=video "));
@@ -390,11 +455,24 @@ mod tests {
         assert!(offer.to_lowercase().contains("opus/48000/2"));
         assert!(offer.contains("msid:clarity-voice "));
         publisher.set_muted(true);
-        assert!(publisher.gain.property::<bool>("mute"));
+        assert!(publisher.capture.gain.property::<bool>("mute"));
         assert_eq!(publisher.source.current_state(), gst::State::Null);
         publisher.set_muted(false);
-        assert!(!publisher.gain.property::<bool>("mute"));
+        assert!(!publisher.capture.gain.property::<bool>("mute"));
         assert_eq!(publisher.source.current_state(), gst::State::Playing);
+        gst::element_error!(
+            publisher.source,
+            gst::ResourceError::Read,
+            ("synthetic device loss")
+        );
+        assert!(publisher.capture.gain.property::<bool>("mute"));
+        assert!(!publisher.open_gain());
+        assert!(!publisher.resume_silent());
+        assert!(publisher.capture.gain.property::<bool>("mute"));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, VoiceTxEvent::Failed))
+        );
         drop(publisher);
         assert!(crate::drain_teardowns(Duration::from_secs(10)));
     }

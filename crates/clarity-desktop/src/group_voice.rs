@@ -13,7 +13,6 @@ mod talk;
 pub(super) struct Session {
     label: String,
     call: VoiceCall,
-    input: VoiceInput,
     peers: Vec<Peer>,
     #[cfg(target_os = "linux")]
     runtime: tokio::runtime::Handle,
@@ -172,7 +171,8 @@ pub(super) type Panel = Call<Session>;
 /// Deafen moves Muted, Live or InputFailed through Deafening to Deafened.
 /// Undeafen waits in Restoring for Listening and always returns Muted.
 /// Transport loss enters Recovering. Only a fresh connection can restore
-/// Muted or Deafened. Failure or denial enters Ended. Leave always
+/// Muted or Deafened. Audio loss retires the session in AudioUnavailable
+/// until dismissal or a new muted join. Other failure or denial enters Ended. Leave always
 /// returns to Idle. Each session owns its receiver, so late events from
 /// a retired worker cannot affect a later join. No terminal states.
 #[derive(Default)]
@@ -189,13 +189,14 @@ pub(super) enum Call<T> {
     Deafened(T),
     Restoring(T),
     InputFailed(T),
+    AudioUnavailable,
     Ended,
 }
 
 enum Action<T> {
     Join(T),
-    Press(VoiceInput, clarity_client::voice::VoicePress),
-    Unmute(VoiceInput),
+    Press(clarity_client::voice::VoicePress),
+    Unmute,
     Mute,
     Deafen,
     Undeafen,
@@ -205,12 +206,12 @@ enum Action<T> {
 
 impl<T> Call<T> {
     pub(super) fn can_join(&self) -> bool {
-        matches!(self, Self::Idle | Self::Ended)
+        matches!(self, Self::Idle | Self::AudioUnavailable | Self::Ended)
     }
 
     fn session(&mut self) -> Option<&mut T> {
         match self {
-            Self::Idle | Self::Ended => None,
+            Self::Idle | Self::AudioUnavailable | Self::Ended => None,
             Self::Joining(s)
             | Self::Recovering(s)
             | Self::Muted(s)
@@ -230,7 +231,7 @@ impl<T> Call<T> {
         let mut command = None;
         *self = match (std::mem::take(self), action) {
             (_, Leave) => Self::Idle,
-            (Self::Idle | Self::Ended, Join(s)) => Self::Joining(s),
+            (Self::Idle | Self::AudioUnavailable | Self::Ended, Join(s)) => Self::Joining(s),
             (Self::Joining(s) | Self::Recovering(s), Event(E::Connected)) => Self::Muted(s),
             (Self::Recovering(s), Event(E::RestoredDeafened)) => Self::Deafened(s),
             (
@@ -244,12 +245,12 @@ impl<T> Call<T> {
                 | Self::InputFailed(s),
                 Event(E::Recovering),
             ) => Self::Recovering(s),
-            (Self::Muted(s) | Self::InputFailed(s), Press(input, press)) if press.is_held() => {
-                command = Some(VoiceCommand::Hold(input, press));
+            (Self::Muted(s) | Self::InputFailed(s), Press(press)) if press.is_held() => {
+                command = Some(VoiceCommand::Hold(press));
                 Self::Opening(s)
             }
-            (Self::Muted(s) | Self::InputFailed(s), Unmute(input)) => {
-                command = Some(VoiceCommand::Unmute(input));
+            (Self::Muted(s) | Self::InputFailed(s), Unmute) => {
+                command = Some(VoiceCommand::Unmute);
                 Self::Opening(s)
             }
             (Self::Opening(s), Event(E::Publishing)) => Self::Live(s),
@@ -271,6 +272,7 @@ impl<T> Call<T> {
             (Self::Opening(s) | Self::Live(s) | Self::Muting(s), Event(E::InputFailed)) => {
                 Self::InputFailed(s)
             }
+            (state, Event(E::AudioUnavailable)) if !state.can_join() => Self::AudioUnavailable,
             (state, Event(E::Ended)) if !state.can_join() => Self::Ended,
             (state, _) => state,
         };
@@ -302,13 +304,12 @@ impl Panel {
             primary,
             group.id.clone(),
             channel.id.clone(),
-            output,
+            (input, output),
             move || wake.request_repaint(),
         );
         self.transition(Action::Join(Session {
             label: format!("{} · {}", group.name, channel.name),
             call,
-            input,
             peers: Vec::new(),
             #[cfg(target_os = "linux")]
             runtime: rt.clone(),
@@ -343,11 +344,8 @@ impl Panel {
             };
             self.transition(Action::Event(event));
         }
-        if let Some((input, press)) = self.session().and_then(|s| {
-            s.talk
-                .poll(ctx, allowed)
-                .map(|press| (s.input.clone(), press))
-        }) && let Some(command) = self.transition(Action::Press(input, press))
+        if let Some(press) = self.session().and_then(|s| s.talk.poll(ctx, allowed))
+            && let Some(command) = self.transition(Action::Press(press))
             && !self.session().expect("active call").call.send(command)
         {
             self.transition(Action::Event(VoiceEvent::Ended));
@@ -357,12 +355,14 @@ impl Panel {
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let (status, button) = match self {
             Self::Idle => return,
-            Self::Ended => {
+            Self::AudioUnavailable | Self::Ended => {
+                let message = if matches!(self, Self::AudioUnavailable) {
+                    "Voice stopped. Use Find devices to check your microphone and speakers, then rejoin muted."
+                } else {
+                    "Voice ended. Refresh Groups to check access and try again."
+                };
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(
-                        pal.amber,
-                        "Voice ended. Refresh Groups to check access and try again.",
-                    );
+                    ui.colored_label(pal.amber, message);
                     if ui.button("Dismiss").clicked() {
                         self.leave();
                     }
@@ -371,9 +371,9 @@ impl Panel {
             }
             Self::Recovering(_) => ("Reconnecting voice with microphone muted...", None),
             Self::Joining(_) => ("Joining voice…", None),
-            Self::Muted(session) => (
+            Self::Muted(_) => (
                 "Microphone muted",
-                Some(("Unmute microphone", Action::Unmute(session.input.clone()))),
+                Some(("Unmute microphone", Action::Unmute)),
             ),
             Self::Opening(_) => ("Starting microphone…", None),
             Self::Live(_) => ("Microphone on", Some(("Mute microphone", Action::Mute))),
@@ -384,9 +384,9 @@ impl Panel {
                 Some(("Undeafen", Action::Undeafen)),
             ),
             Self::Restoring(_) => ("Restoring voice playback…", None),
-            Self::InputFailed(session) => (
+            Self::InputFailed(_) => (
                 "Microphone unavailable. Listening only.",
-                Some(("Retry microphone", Action::Unmute(session.input.clone()))),
+                Some(("Retry microphone", Action::Unmute)),
             ),
         };
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -471,6 +471,35 @@ mod tests {
     use VoiceEvent as E;
 
     #[test]
+    fn device_loss_retires_the_session_and_rejoin_is_muted() {
+        for mut call in [
+            Call::Joining(1),
+            Call::Recovering(1),
+            Call::Muted(1),
+            Call::Opening(1),
+            Call::Live(1),
+            Call::Muting(1),
+            Call::Deafening(1),
+            Call::Deafened(1),
+            Call::Restoring(1),
+            Call::InputFailed(1),
+        ] {
+            call.transition(Event(E::AudioUnavailable));
+            assert!(call.session().is_none());
+            assert!(call.transition(Unmute).is_none());
+            call.transition(Event(E::Connected));
+            call.transition(Event(E::Publishing));
+            assert!(matches!(call, Call::AudioUnavailable));
+            call.transition(Join(2));
+            call.transition(Event(E::Connected));
+            assert!(matches!(call, Call::Muted(2)));
+        }
+        let mut call = Call::<()>::AudioUnavailable;
+        call.transition(Leave);
+        assert!(matches!(call, Call::Idle));
+    }
+
+    #[test]
     fn reconnect_discards_uncommitted_slider_changes_and_retains_mute() {
         let mut volume = Volume::Dragging(155);
         volume.restore(0.57);
@@ -493,7 +522,7 @@ mod tests {
             Call::InputFailed(1),
         ] {
             call.transition(Event(E::Recovering));
-            assert!(call.transition(Unmute(VoiceInput::TEST)).is_none());
+            assert!(call.transition(Unmute).is_none());
             call.transition(Event(E::Publishing));
             call.transition(Event(E::Recovering));
             assert!(matches!(call, Call::Recovering(1)));
@@ -518,12 +547,12 @@ mod tests {
         let mut call = Call::Muted(1);
         let (release, press) = voice_press();
         drop(release);
-        assert!(call.transition(Press(VoiceInput::DEFAULT, press)).is_none());
+        assert!(call.transition(Press(press)).is_none());
         assert!(matches!(call, Call::Muted(1)));
         let (release, press) = voice_press();
         assert!(matches!(
-            call.transition(Press(VoiceInput::TEST, press)),
-            Some(VoiceCommand::Hold(VoiceInput::TEST, _))
+            call.transition(Press(press)),
+            Some(VoiceCommand::Hold(_))
         ));
         assert!(matches!(call, Call::Opening(1)));
         drop(release);
@@ -532,7 +561,7 @@ mod tests {
         assert!(matches!(call, Call::Muted(1)));
         let (_release, press) = voice_press();
         call.transition(Deafen);
-        assert!(call.transition(Press(VoiceInput::DEFAULT, press)).is_none());
+        assert!(call.transition(Press(press)).is_none());
         assert!(matches!(call, Call::Deafening(1)));
     }
 
@@ -548,7 +577,7 @@ mod tests {
             assert!(call.transition(Undeafen).is_none());
             call.transition(Event(E::Deafened));
             assert!(matches!(call, Call::Deafened(1)));
-            assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
+            assert!(call.transition(Unmute).is_none());
             assert!(matches!(
                 call.transition(Undeafen),
                 Some(VoiceCommand::Deafen(false))
@@ -620,17 +649,17 @@ mod tests {
         assert!(call.can_join());
         assert!(call.transition(Join(1)).is_none());
         assert!(!call.can_join());
-        assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
+        assert!(call.transition(Unmute).is_none());
         call.transition(Event(E::Connected));
         assert!(matches!(call, Call::Muted(1)));
         call.transition(Event(E::Publishing));
         assert!(matches!(call, Call::Muted(1)));
         assert!(matches!(
-            call.transition(Unmute(VoiceInput::TEST)),
-            Some(VoiceCommand::Unmute(VoiceInput::TEST))
+            call.transition(Unmute),
+            Some(VoiceCommand::Unmute)
         ));
         assert!(matches!(call, Call::Opening(1)));
-        assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
+        assert!(call.transition(Unmute).is_none());
         call.transition(Event(E::Publishing));
         call.transition(Event(E::Speech {
             peer: VoicePeer {
@@ -643,7 +672,7 @@ mod tests {
         assert!(matches!(call, Call::Live(1)));
         assert!(matches!(call.transition(Mute), Some(VoiceCommand::Mute)));
         assert!(matches!(call, Call::Muting(1)));
-        assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
+        assert!(call.transition(Unmute).is_none());
         call.transition(Event(E::Muted));
         assert!(matches!(call, Call::Muted(1)));
     }
@@ -654,8 +683,8 @@ mod tests {
             call.transition(Event(E::InputFailed));
             assert!(matches!(call, Call::InputFailed(1)));
             assert!(matches!(
-                call.transition(Unmute(VoiceInput::DEFAULT)),
-                Some(VoiceCommand::Unmute(VoiceInput::DEFAULT))
+                call.transition(Unmute),
+                Some(VoiceCommand::Unmute)
             ));
             assert!(matches!(call, Call::Opening(1)));
         }
