@@ -213,6 +213,7 @@ async function sample(link: Link, motion: Locator) {
     const track = stream instanceof MediaStream && stream.getVideoTracks()[0];
     const screen = track && rows.get(track.id);
     if (!screen || screen.framesDecoded === undefined || screen.keyFramesDecoded === undefined ||
+        screen.framesReceived === undefined || screen.framesDropped === undefined || screen.nackCount === undefined ||
         screen.pliCount === undefined || screen.totalFreezesDuration === undefined ||
         screen.packetsLost === undefined || screen.packetsReceived === undefined ||
         screen.jitterBufferDelay === undefined || screen.jitterBufferEmittedCount === undefined) {
@@ -235,6 +236,8 @@ async function sample(link: Link, motion: Locator) {
     const others = [...rows.keys()].filter(id => rows.get(id)?.kind === 'audio' && !mics.includes(id));
     const shared = others.length === 1 ? audioCounters(others[0]!) : undefined;
     return { audio, shared, ssrc: screen.ssrc, decoded: screen.framesDecoded, keys: screen.keyFramesDecoded,
+      frames: screen.framesReceived, discarded: screen.framesDropped, nacks: screen.nackCount,
+      retries: screen.retransmittedPacketsReceived,
       delay: screen.jitterBufferDelay, emitted: screen.jitterBufferEmittedCount,
       pli: screen.pliCount, frozen: screen.totalFreezesDuration,
       lost: screen.packetsLost, received: screen.packetsReceived };
@@ -529,6 +532,10 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
         sentMarkers: next.traffic.sentMarkers - previous.traffic.sentMarkers,
       },
       motionReceived: next.received - previous.received, motionLost: next.lost - previous.lost,
+      motionFramesReceived: next.frames - previous.frames, motionFramesDropped: next.discarded - previous.discarded,
+      motionNacks: next.nacks - previous.nacks,
+      motionRetransmissions: next.retries === undefined || previous.retries === undefined
+        ? null : next.retries - previous.retries,
       motionDecoded: next.decoded - previous.decoded, motionKeys: next.keys - previous.keys,
       motionPli: next.pli - previous.pli, motionFreezeMs: Math.round(1000 * (next.frozen - previous.frozen)),
       fidelity: Math.round(await glyphFidelity(text) * 1000) / 1000,

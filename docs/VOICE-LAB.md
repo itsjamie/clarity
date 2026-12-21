@@ -539,6 +539,13 @@ no new Text frames. A legible crop alone can come from a frozen frame.
 
 For Motion, compare played fps with the receiver's packet, decoded
 frame, decoded keyframe and picture loss indication (PLI) deltas.
+The receiver also reports `motionFramesReceived`, `motionFramesDropped`,
+`motionNacks` and `motionRetransmissions` per interval. NACKs count
+feedback messages, which can cover more than one missing packet.
+Retransmissions count received packets and are null if the browser
+omitted the counter from either reading. A frame received in one
+interval can be decoded or dropped in another. Compare adjacent
+samples before attributing a stall to the decoder.
 The `timeline` in each viewer sample records Text and Motion separately
 on the browser's monotonic clock in milliseconds. Quality changes mark
 the displayed reason for limiting a screen or the return to Auto.
@@ -592,6 +599,30 @@ frames and no PLI. Interval eleven recorded one PLI, one decoded
 keyframe and 3.153 seconds of completed freezes. The video stayed at
 540p throughout these samples. Investigate the time to resume decoding
 after a loss burst independently of the layer selection.
+
+#### Early keyframe requests
+
+Three ten-profile Chromium 161 calls used the default sweep, media
+probes and a continuous minute at 1.2 Mbps on Windows loopback. An
+experimental receive worker passed Motion frames through unchanged.
+After 700 ms without a new presentation it called `sendKeyFrameRequest`
+once per uninterrupted gap, subject to the cooldown below.
+
+| Motion receiver | Requests resolved | Passing intervals | Completed freezes | Peak mic concealment | Recovery |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 0 extra | 14/30 | 9.684 s | 4.7% | 10.134 s |
+| Worker, 4 s cooldown | 3 | 20/30 | 7.370 s | 4.2% | 12.143 s |
+| Worker, 1 s cooldown | 5 | 21/30 | 12.282 s | 3.8% | 10.149 s |
+
+The four-second variant failed all six intervals in window two.
+One frame arrived 69 ms after a request resolved, followed by a
+3.116-second gap during cooldown. With the shorter cooldown, requests
+resolved during three gaps lasting 3.095–3.117 seconds, each with over
+two seconds remaining before presentation resumed. Resolution does
+not confirm delivery of a usable keyframe. The shorter variant passed
+each window but had the most freeze time. The worker was removed.
+These runs do not establish a consistent improvement or isolate relay
+feedback handling from losses on the return path.
 
 Each snapshot reads both publishers and the viewer concurrently.
 `sender` reports Text and `motionSender` reports Motion. Compare the
