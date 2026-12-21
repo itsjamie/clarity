@@ -111,8 +111,16 @@ do not establish a public concurrency or bandwidth guarantee.
   with suppression. Quiet sine RMS rose from 231 to 771 with gain control
   (signed 16-bit units). The processed native peer passed the local
   Chromium audio, mute, deafen, push-to-talk and removal checks.
+- [x] Optional desktop echo cancellation. On Windows the [voice lab](VOICE-LAB.md#native-interoperability)
+  verified processed Chromium interoperability and post-mix mute.
+  A mixer test detected all ten synthetic input frequencies in one
+  10 ms output frame and verified that removal released every mixer pad.
+  A separate synthetic 40 ms reflection test reduced echo RMS from
+  2373.9 to 123.0. Subsequent independent local noise measured 4534.7
+  after processing versus 4716.5 before. These are synthetic PCM levels.
 - [ ] Verify real microphone and speaker routing, device loss, denied
-  permissions and Linux discovery. Check speech quality, echo cancellation, speech detection,
+  permissions and Linux discovery. Check speech quality, acoustic echo with
+  real speakers, speech detection,
   automatic recovery, forced TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,

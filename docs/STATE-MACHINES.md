@@ -350,7 +350,9 @@ There is no automatic redial. The next user action can open a new socket.
   independently of device enumeration. The first successful probe enables
   the controls with both effects off. A refresh retains choices while the
   plugin stays available. Losing it clears the effects. The mic test and
-  call use the same settings, fixed before capture starts.
+  call use the same noise and gain settings, fixed before capture starts.
+  WithEcho also offers call-only cancellation, initially off. Losing the
+  probe or live mixer returns to Available and clears only the echo choice.
 - [Microphone test](../crates/clarity-media/src/voice_test.rs) creates a
   private Measuring meter at zero. Each S16LE buffer replaces the peak.
   Stop, failure, end of stream or timeout after ten seconds enters
@@ -409,7 +411,12 @@ There is no automatic redial. The next user action can open a new socket.
   call. Neither side silently retries microphone capture.
 - [Native mix](../crates/clarity-media/src/voice_rx.rs) starts Listening
   at unity gain. Deafened silences present and incoming tracks while
-  retaining changes to individual volumes. Leaving removes the session
+  retaining changes to individual volumes. With echo cancellation, the
+  post-volume signals feed one 48 kHz mixer and a uniquely named playback
+  probe. Each departing decoder releases its mixer pad. Explicit unmute
+  adds the gated microphone bin to the same pipeline. A weak reference
+  routes capture errors to that sender and excludes another publisher
+  until teardown removes its bin. Leaving removes the session
   settings. The [publisher](../crates/clarity-media/src/voice_tx.rs)
   gates audio before suspending capture. Both reuse CandidateQueue to
   hold early ICE candidates until the remote description is installed.

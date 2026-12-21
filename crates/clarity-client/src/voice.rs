@@ -615,7 +615,7 @@ async fn drive(
                         events.emit(VoiceEvent::Muted);
                         continue;
                     }
-                    let Ok((media, rx)) = VoicePublisher::new_gated(&ice, input) else {
+                    let Ok((media, rx)) = receiver.publisher(&ice, input) else {
                         events.emit(VoiceEvent::InputFailed);
                         continue;
                     };

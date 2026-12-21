@@ -57,6 +57,14 @@ microphone, including push-to-talk. They leave incoming audio and screen
 sharing alone. Leave the call to change them. If the plugin is missing,
 voice and the meter still work without these effects.
 
+If **Find devices** detects the WebRTC echo probe and live mixer,
+**Echo cancellation during calls** can reduce the sound of other
+participants coming back through your microphone. It starts off.
+Enable it before joining if you use speakers. Clarity uses the combined
+voice output after your volume and mute settings as the reference.
+The local microphone test has no playback, so it skips this effect.
+Use headphones if other people still hear themselves.
+
 When the server [enables voice](VOICE-LAB.md#opt-in-clarity-integration),
 select **Join voice** beside a channel. You start muted.
 Use **Unmute microphone** to speak through the chosen microphone.
@@ -105,8 +113,7 @@ again and choose the new endpoints. A missing selection after a scan
 blocks joining until you choose an available device or the system
 default. A lost connection or media failure can end the call. Rejoin
 manually and unmute again. Use headphones to avoid feeding speaker
-output into the microphone. Native echo cancellation and automatic
-recovery are still pending.
+output into the microphone. Automatic recovery is still pending.
 
 ## Personal blocks
 

@@ -50,7 +50,9 @@ async fn main() {
         None,
         group.id.clone(),
         voice.id.clone(),
-        VoiceOutput::Test,
+        VoiceOutput::Test {
+            echo_cancel: VoiceProcessing::echo_supported(),
+        },
         || {},
     );
     let mut peers: Vec<VoicePeer> = vec![];

@@ -18,31 +18,50 @@ pub(super) struct Setup {
 struct Scan {
     endpoints: Result<VoiceDevices, String>,
     dsp: bool,
+    echo: bool,
 }
 
 /// Unknown before the first scan. A scan can find the plugin even without
 /// an endpoint provider. Available retains user choices on refresh.
+/// WithEcho exposes an opt-in speaker reference for calls. Losing probe
+/// support resets that choice while retaining the other filters.
 /// Unavailable removes the controls. Rediscovery starts with effects off.
 #[derive(Default)]
 enum Processing {
     #[default]
     Unknown,
     Available(VoiceProcessing),
+    WithEcho {
+        filters: VoiceProcessing,
+        enabled: bool,
+    },
     Unavailable,
 }
 
 impl Processing {
-    fn discovered(&mut self, supported: bool) {
-        *self = if supported {
+    fn discovered(&mut self, supported: bool, echo: bool) {
+        *self = if supported && echo {
+            Self::WithEcho {
+                filters: self.settings(),
+                enabled: self.echo_enabled(),
+            }
+        } else if supported {
             Self::Available(self.settings())
         } else {
             Self::Unavailable
         };
     }
 
+    fn echo_enabled(&self) -> bool {
+        matches!(self, Self::WithEcho { enabled: true, .. })
+    }
+
     fn settings(&self) -> VoiceProcessing {
         match self {
-            Self::Available(settings) => *settings,
+            Self::Available(settings)
+            | Self::WithEcho {
+                filters: settings, ..
+            } => *settings,
             _ => VoiceProcessing::OFF,
         }
     }
@@ -124,9 +143,10 @@ impl Setup {
         .then(|| {
             (
                 self.input(),
-                self.output
-                    .clone()
-                    .map_or(VoiceOutput::System, VoiceOutput::Selected),
+                VoiceOutput::Speakers {
+                    device: self.output.clone(),
+                    echo_cancel: self.processing.echo_enabled(),
+                },
             )
         })
     }
@@ -139,7 +159,7 @@ impl Setup {
         if let Task::Scanning(rx) = &mut self.task {
             match rx.try_recv() {
                 Ok(scan) => {
-                    self.processing.discovered(scan.dsp);
+                    self.processing.discovered(scan.dsp, scan.echo);
                     match scan.endpoints {
                         Ok(devices) => {
                             self.devices = devices;
@@ -186,6 +206,7 @@ impl Setup {
                 rt.spawn_blocking(move || {
                     let _ = tx.send(Scan {
                         dsp: VoiceProcessing::supported(),
+                        echo: VoiceProcessing::echo_supported(),
                         endpoints: VoiceDevices::discover(),
                     });
                 });
@@ -205,7 +226,12 @@ impl Setup {
                 ui.ctx().request_repaint();
             }
         });
-        if let Processing::Available(processing) = &mut self.processing {
+        if let Processing::Available(processing)
+        | Processing::WithEcho {
+            filters: processing,
+            ..
+        } = &mut self.processing
+        {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut processing.noise_suppression, "Noise suppression");
                 ui.checkbox(&mut processing.automatic_gain, "Automatic microphone gain");
@@ -216,6 +242,12 @@ impl Setup {
             ui.small(
                 "Noise suppression and automatic gain require the GStreamer webrtcdsp plugin.",
             );
+        }
+        if let Processing::WithEcho { enabled, .. } = &mut self.processing {
+            ui.checkbox(enabled, "Echo cancellation during calls")
+                .on_hover_text("Use incoming voice playback to reduce speaker echo. The local microphone test has no playback.");
+        } else if matches!(self.processing, Processing::Available(_)) {
+            ui.small("Echo cancellation needs the WebRTC echo probe and live audio mixer.");
         }
         if matches!(self.task, Task::ScanFailed) {
             ui.label("Could not list devices. Retry or choose system defaults.");
@@ -237,20 +269,47 @@ mod tests {
     fn rediscovery_does_not_enable_processing_without_a_new_choice() {
         let mut setup = Setup::default();
         assert!(setup.input() == VoiceInput::DEFAULT);
-        setup.processing.discovered(true);
+        setup.processing.discovered(true, false);
         let Processing::Available(prefs) = &mut setup.processing else {
             panic!("missing controls")
         };
         prefs.noise_suppression = true;
         let chosen = setup.input();
         assert!(chosen != VoiceInput::DEFAULT);
-        setup.processing.discovered(true);
+        setup.processing.discovered(true, false);
         assert!(setup.routes().unwrap().0 == chosen);
-        setup.processing.discovered(false);
+        setup.processing.discovered(false, false);
         assert!(matches!(setup.processing, Processing::Unavailable));
         assert!(setup.input() == VoiceInput::DEFAULT);
-        setup.processing.discovered(true);
+        setup.processing.discovered(true, false);
         assert!(setup.input() == VoiceInput::DEFAULT);
+    }
+
+    #[test]
+    fn echo_is_opt_in_and_loss_of_probe_clears_only_echo() {
+        let mut setup = Setup::default();
+        setup.processing.discovered(true, true);
+        assert!(!setup.processing.echo_enabled());
+        let Processing::WithEcho { filters, enabled } = &mut setup.processing else {
+            panic!()
+        };
+        filters.automatic_gain = true;
+        *enabled = true;
+        setup.processing.discovered(true, true);
+        assert!(matches!(
+            setup.routes().unwrap().1,
+            VoiceOutput::Speakers {
+                echo_cancel: true,
+                ..
+            }
+        ));
+        setup.processing.discovered(true, false);
+        assert!(!setup.processing.echo_enabled());
+        assert!(setup.processing.settings().automatic_gain);
+        setup.processing.discovered(true, true);
+        assert!(!setup.processing.echo_enabled());
+        setup.processing.discovered(false, false);
+        assert!(matches!(setup.processing, Processing::Unavailable));
     }
 
     #[test]

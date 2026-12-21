@@ -163,6 +163,23 @@ measure generated noise and tone levels. The signal tests skip when the
 plugin is absent. Check for both printed RMS measurements before claiming
 processing coverage. These tests cannot assess real speech quality.
 
+When the live mixer and WebRTC echo probe are available, the native peer
+also enables echo cancellation. The production graph uses one 48 kHz
+mono playback mix and a named probe in the same pipeline as the gated
+microphone bin, following the [GStreamer webrtcdsp requirements](https://gstreamer.freedesktop.org/documentation/webrtcdsp/webrtcdsp.html).
+Run `cargo test -p clarity-media --lib echo_` for the synthetic
+Opus loopback, final sink silence, capture error routing and retry. The
+ten-source test checks ten tones on one local mixer and pad removal.
+The full gaming trial still requires ten separate clients.
+
+For a separate real-time signal measurement run
+`cargo test --locked -p clarity-media --test voice_echo -- --ignored --nocapture`.
+The fixture injects a delayed reflection and an independent local signal
+into a nested microphone bin. Check that the test prints RMS values,
+since it skips if the plugins are absent. This measures a simulated
+40 ms path. Test real speakers, changing latency and simultaneous
+speech separately.
+
 The Windows loopback run paired Chromium and a native GStreamer peer
 through the Clarity proxy. Both decoded synthetic audio. The native
 peer began listening with no publisher. After 21 seconds it requested
@@ -184,7 +201,7 @@ requires an available F8 key. Run it with
 Only synthetic input and discarded test output bind loopback. Real
 capture and playback use normal network interfaces. The example uses
 the same client as the desktop controls. It does not exercise the GUI,
-physical devices, echo, interacting applications or an Internet path.
+physical devices, room acoustics, interacting applications or an Internet path.
 
 ## Browser voice over TURN
 

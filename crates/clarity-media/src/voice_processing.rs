@@ -19,15 +19,33 @@ impl VoiceProcessing {
         crate::ensure_gstreamer().is_ok() && gst::ElementFactory::make("webrtcdsp").build().is_ok()
     }
 
+    pub fn echo_supported() -> bool {
+        use gst::prelude::*;
+        Self::supported()
+            && gst::ElementFactory::make("webrtcechoprobe").build().is_ok()
+            && gst::ElementFactory::make("audiomixer")
+                .build()
+                .is_ok_and(|mix| {
+                    mix.find_property("force-live").is_some()
+                        && mix.find_property("ignore-inactive-pads").is_some()
+                })
+    }
+
     pub(crate) fn chain(self) -> String {
+        self.capture_chain(None)
+    }
+
+    pub(crate) fn capture_chain(self, probe: Option<&str>) -> String {
         let pcm = "audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=1";
-        if self == Self::OFF {
+        if self == Self::OFF && probe.is_none() {
             return pcm.into();
         }
-        // The subscriber has no shared playback probe yet. Never ask the
-        // DSP to look up the process-wide default echo reference.
+        let echo = probe.map_or_else(
+            || "echo-cancel=false".into(),
+            |name| format!("echo-cancel=true probe={name}"),
+        );
         format!(
-            "{pcm} ! webrtcdsp name=processing echo-cancel=false high-pass-filter=false noise-suppression={} gain-control={}",
+            "{pcm} ! webrtcdsp name=processing {echo} high-pass-filter=false noise-suppression={} gain-control={}",
             self.noise_suppression, self.automatic_gain
         )
     }

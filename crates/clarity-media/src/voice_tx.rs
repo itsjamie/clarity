@@ -5,7 +5,7 @@ use gstreamer::{self as gst, prelude::*};
 use gstreamer_sdp::SDPMessage;
 use gstreamer_webrtc::{self as rtc, WebRTCSessionDescription};
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -61,12 +61,46 @@ pub enum VoiceTxEvent {
 /// One publisher created on explicit unmute. Each has its own ICE queue and event
 /// stream so a retired microphone cannot report candidates into a new call.
 pub struct VoicePublisher {
-    pipeline: gst::Pipeline,
+    capture: Arc<Capture>,
     peer: gst::Element,
     source: gst::Element,
-    failures: mpsc::UnboundedSender<VoiceTxEvent>,
     gain: gst::Element,
     candidates: Mutex<CandidateQueue>,
+}
+
+struct Capture {
+    bin: gst::Bin,
+    failures: mpsc::UnboundedSender<VoiceTxEvent>,
+}
+
+/// The shared bus belongs to playback. Forward capture failures only to
+/// the owner of this bin, even if an old sender is still tearing down.
+#[derive(Clone)]
+pub(crate) struct Echo {
+    pub(crate) name: String,
+    publisher: Arc<Mutex<Weak<Capture>>>,
+}
+
+impl Echo {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            name: format!("clarity_echo_{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            publisher: Default::default(),
+        }
+    }
+
+    pub(crate) fn forward(&self, message: &gst::MessageRef) -> bool {
+        if let Some(owner) = self.publisher.lock().expect("capture").upgrade()
+            && let Some(src) = message.src()
+            && (src == owner.bin.upcast_ref::<gst::Object>() || src.has_as_ancestor(&owner.bin))
+        {
+            let _ = owner.failures.send(VoiceTxEvent::Failed);
+            return true;
+        }
+        false
+    }
 }
 
 const START_ERROR: &str = "Voice capture unavailable";
@@ -88,9 +122,19 @@ impl VoicePublisher {
         ice: &IceConfiguration,
         input: VoiceInput,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
+        Self::build(ice, input, None)
+    }
+
+    pub(crate) fn build(
+        ice: &IceConfiguration,
+        input: VoiceInput,
+        shared: Option<(&gst::Pipeline, &Echo)>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
         crate::ensure_gstreamer().map_err(|_| START_ERROR)?;
         let source = input.source();
-        let chain = input.processing().chain();
+        let chain = input
+            .processing()
+            .capture_chain(shared.map(|(_, echo)| echo.name.as_str()));
         // RFC 7587 requires a two-channel rtpmap even for a mono input.
         // Isolate source shutdown from a blocked WebRTC sink during negotiation.
         let description = format!(
@@ -101,12 +145,16 @@ impl VoicePublisher {
              ! rtpopuspay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,payload=111 \
              ! peer.sink_0"
         );
-        let pipeline = gst::parse::launch(&description)
-            .map_err(|_| START_ERROR)?
-            .downcast::<gst::Pipeline>()
-            .map_err(|_| START_ERROR)?;
-        // The pipeline must keep time while the microphone clock is stopped.
-        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        let pipeline = if shared.is_some() {
+            gst::parse::bin_from_description(&description, false).map_err(|_| START_ERROR)?
+        } else {
+            let standalone = gst::parse::launch(&description)
+                .map_err(|_| START_ERROR)?
+                .downcast::<gst::Pipeline>()
+                .map_err(|_| START_ERROR)?;
+            standalone.use_clock(Some(&gst::SystemClock::obtain()));
+            standalone.upcast::<gst::Bin>()
+        };
         let peer = pipeline.by_name("peer").ok_or(START_ERROR)?;
         if matches!(input, VoiceInput::Test(_)) {
             crate::ice::loopback_only(&peer)?;
@@ -127,19 +175,34 @@ impl VoicePublisher {
             peer.emit_by_name::<bool>("add-turn-server", &[&turn]);
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        let failures = tx.clone();
-        pipeline
-            .bus()
-            .ok_or(START_ERROR)?
-            .set_sync_handler(move |_, msg| {
-                if matches!(
-                    msg.view(),
-                    gst::MessageView::Error(_) | gst::MessageView::Eos(_)
-                ) {
-                    let _ = failures.send(VoiceTxEvent::Failed);
+        let capture = Arc::new(Capture {
+            bin: pipeline.clone(),
+            failures: tx.clone(),
+        });
+        if let Some((parent, echo)) = shared {
+            {
+                let mut owner = echo.publisher.lock().expect("capture");
+                if owner.upgrade().is_some() {
+                    return Err(START_ERROR.into());
                 }
-                gst::BusSyncReply::Drop
-            });
+                *owner = Arc::downgrade(&capture);
+            }
+            parent.add(&pipeline).map_err(|_| START_ERROR)?;
+        } else {
+            let failures = tx.clone();
+            pipeline
+                .bus()
+                .ok_or(START_ERROR)?
+                .set_sync_handler(move |_, msg| {
+                    if matches!(
+                        msg.view(),
+                        gst::MessageView::Error(_) | gst::MessageView::Eos(_)
+                    ) {
+                        let _ = failures.send(VoiceTxEvent::Failed);
+                    }
+                    gst::BusSyncReply::Drop
+                });
+        }
         let candidates = tx.clone();
         let states = tx.clone();
         peer.connect_notify(Some("connection-state"), move |peer, _| {
@@ -160,17 +223,19 @@ impl VoicePublisher {
             None
         });
         let publisher = Self {
-            pipeline,
+            capture,
             peer,
             source,
-            failures: tx,
             gain,
             candidates: Mutex::default(),
         };
-        publisher
-            .pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| START_ERROR)?;
+        if shared.is_some() {
+            pipeline.sync_state_with_parent().map_err(|_| START_ERROR)?;
+        } else {
+            pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|_| START_ERROR)?;
+        }
         Ok((publisher, rx))
     }
 
@@ -254,7 +319,7 @@ impl VoicePublisher {
         self.silence();
         self.source.set_locked_state(false);
         if self.source.sync_state_with_parent().is_err() {
-            let _ = self.failures.send(VoiceTxEvent::Failed);
+            let _ = self.capture.failures.send(VoiceTxEvent::Failed);
             return false;
         }
         true
@@ -268,7 +333,7 @@ impl VoicePublisher {
             self.source.set_locked_state(true);
             if self.source.set_state(gst::State::Null).is_err() {
                 self.source.set_locked_state(false);
-                let _ = self.failures.send(VoiceTxEvent::Failed);
+                let _ = self.capture.failures.send(VoiceTxEvent::Failed);
             }
         } else if self.resume_silent() {
             self.open_gain();
@@ -279,7 +344,7 @@ impl VoicePublisher {
 impl Drop for VoicePublisher {
     fn drop(&mut self) {
         self.set_muted(true);
-        let pipeline = self.pipeline.clone();
+        let capture = self.capture.clone();
         let peer = self.peer.clone();
         crate::teardown::spawn_teardown("clarity-voice-publisher", move || {
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -289,7 +354,15 @@ impl Drop for VoicePublisher {
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = pipeline.set_state(gst::State::Null);
+            capture.bin.set_locked_state(true);
+            let _ = capture.bin.set_state(gst::State::Null);
+            if let Some(parent) = capture
+                .bin
+                .parent()
+                .and_then(|p| p.downcast::<gst::Pipeline>().ok())
+            {
+                let _ = parent.remove(&capture.bin);
+            }
         });
     }
 }
