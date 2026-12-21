@@ -146,18 +146,32 @@ verified=$(docker run --rm --network none --read-only --cap-drop ALL \
 test "$verified" = "$restored"
 ```
 
-3. Export `CLARITY_GROUPS_VOLUME="$fresh"` and use the checked-in
-   [release override](../deploy/release.yaml) with the verified image ID
-   for every Compose invocation. Remove any older custom volume override.
-   Review the resolved mounts privately before starting. Record this
-   volume name for all [future replacements](RELEASING.md). A deliberate
-   recovery to new storage uses an isolated project, so the existing
-   container check applies only to subsequent upgrades and rollback.
+3. Use Bash in the repository root. Export `CLARITY_IMAGE` with the
+   verified release image ID and set `recorded_limit` from the protected
+   backup record. Set `GROUPS_HISTORY_LIMIT` in the recovered configuration
+   to that value. A lower limit prunes messages on startup. Keep `fresh`
+   from the verified restore above. The guard compares the resolved
+   configuration to those records. It cannot verify snapshot contents.
+   The [recovery override](../deploy/recovery.yaml) disables networking
+   and automatic restarts. Use a fresh project and start only the app.
 
-4. Start only the app in
-   isolation with the desired verified release and original history
-   limit. A lower limit prunes messages on startup. Confirm readiness,
-   restart, then verify membership, moderator rights, DM visibility,
+```bash
+export CLARITY_GROUPS_VOLUME="$fresh"
+offline=(--project-name "$fresh" --env-file .env -f deploy/compose.yaml
+         -f deploy/release.yaml -f deploy/recovery.yaml)
+bash scripts/check-release-volume.sh --restore "$fresh" "${recorded_limit:?}" "${offline[@]}" &&
+  docker compose "${offline[@]}" up -d --no-build --no-deps --wait app &&
+  docker compose "${offline[@]}" exec -T app /usr/local/bin/clarity-server --probe /readyz
+```
+
+4. After successful offline checks, run
+   `docker compose "${offline[@]}" stop app`. Record the project and
+   volume names for [future replacements](RELEASING.md). Keep the same
+   project name and release override. Remove the recovery override for
+   private testing on a network restricted to operators. Run the standard
+   replacement guard against the stopped container before starting the
+   private service. Confirm readiness, restart,
+   then verify membership, moderator rights, DM visibility,
    message search, attachment download and a rejected unauthorized read
    with designated test identities. Check deletion and expiry. A snapshot
    predating a ban, block, revocation or recovery can restore old authority.

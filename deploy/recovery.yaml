@@ -1,0 +1,6 @@
+# Use last, with the release overlay, for offline recovery checks only.
+services:
+  app:
+    restart: "no"
+    networks: !reset []
+    network_mode: none

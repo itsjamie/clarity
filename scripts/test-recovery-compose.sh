@@ -10,7 +10,7 @@ fi
 work=$(mktemp -d)
 project="clarity-recovery-$(openssl rand -hex 10)"
 stack=(--project-name "$project" --env-file .env.example -f deploy/compose.yaml
-       -f deploy/release.yaml -f "$work/isolated.yaml")
+       -f deploy/release.yaml -f deploy/recovery.yaml -f "$work/isolated.yaml")
 export CLARITY_IMAGE="$current" CLARITY_GROUPS_VOLUME="$project-upgrade"
 export GNUPGHOME="$work/gpg"
 mkdir -m 700 "$GNUPGHOME"
@@ -27,9 +27,6 @@ cleanup() {
 cat > "$work/isolated.yaml" <<'EOF'
 services:
   app:
-    restart: "no"
-    networks: !reset []
-    network_mode: none
     mem_limit: 256m
     cpus: 1
 EOF
@@ -58,6 +55,7 @@ start() {
 }
 restore() {
   local digest restored checked
+  CLARITY_IMAGE=$3
   CLARITY_GROUPS_VOLUME="$project-$1"
   if docker volume inspect "$CLARITY_GROUPS_VOLUME" >/dev/null 2>&1; then exit 1; fi
   docker volume create "$CLARITY_GROUPS_VOLUME" >/dev/null
@@ -70,6 +68,7 @@ restore() {
   restored=$(tool --groups-restore-retire-codes /input.db /data/groups.sqlite3 "$digest")
   checked=$(tool --groups-verify /data/groups.sqlite3 "$restored")
   test "$checked" = "$restored"
+  bash scripts/check-release-volume.sh --restore "$project-$1" 1000 "${stack[@]}"
 }
 snapshot() {
   local digest
@@ -118,7 +117,7 @@ for version in (14, 15):
     path.with_suffix(".sha").write_text(hashlib.sha256(path.read_bytes()).hexdigest())
 PY
 
-restore upgrade 14
+restore upgrade 14 "${old:-$current}"
 if [[ -n $old ]]; then
   start "$old"
   snapshot before 14 empty
@@ -136,13 +135,15 @@ if [[ -n $old ]]; then
   test "$(timeout 20 docker wait "$(lab ps --all -q app)")" = 1
   lab logs --no-color app >"$work/rejected" 2>&1
   grep -q 'unsupported groups database version' "$work/rejected"
-  restore rollback before
+  lab down
+  restore rollback before "$old"
   start "$old"
   snapshot rolled-back 14 empty
   lab stop app
   echo 'Older server rejected upgraded data and recovered on a fresh volume'
 fi
-restore source 15
+lab down
+restore source 15 "$current"
 start "$current"
 snapshot full 15 file
 lab down
@@ -154,7 +155,7 @@ crypt --output "$work/archive.gpg" --symmetric "$work/full.db"
 rm -- "$work/full.db"
 crypt --output "$work/retrieved.db" --decrypt "$work/archive.gpg"
 cp "$work/full.sha" "$work/retrieved.sha"
-restore clean retrieved
+restore clean retrieved "$current"
 start "$current"
 snapshot recovered 15 file
 echo 'Verified migration and encrypted round trip with history, roles, ban and attachment'

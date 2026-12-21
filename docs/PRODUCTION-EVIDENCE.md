@@ -1014,6 +1014,13 @@ refresh. These delays remain visible even when recovery succeeds.
   the drop, stale confirmations, invalid limits and a changed database
   path. It accepted unchanged and higher limits and an exact confirmation
   of the reduction. The containers never started, so no history was pruned.
+- [x] Phase 6. [Offline restore](GROUP-RECOVERY.md#restore-and-rehearse-an-upgrade).
+  The preflight rejected networking, a different volume or database path,
+  changed retention and a project with an existing app. A separate Hetzner
+  drill used a local Linux server build in a temporary image with networking
+  disabled. Schema 14 migrated to 15. A synthetic encrypted schema 15
+  backup restored to a fresh volume with its message, attachment, owner,
+  moderator and ban intact. This used a temporary passphrase on one host.
 - [x] Phase 6. [Optional voice overlay](DEPLOYMENT.md#optional-group-voice).
   In a disposable Hetzner project on 2026-12-21, ten Chromium profiles
   on one Windows host exchanged synthetic audio and watched two shares

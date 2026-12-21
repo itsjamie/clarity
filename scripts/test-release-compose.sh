@@ -69,6 +69,21 @@ for version in first second first; do
   CLARITY_IMAGE=$(python3 scripts/check-loaded-image.py --require-oci "$work/image.tar.gz" "$tag" "$expected")
   export CLARITY_IMAGE
   test "$CLARITY_IMAGE" = "$expected"
+  base=(--project-name "$project" --env-file .env.example -f deploy/compose.yaml -f deploy/release.yaml)
+  offline=("${base[@]}" -f deploy/recovery.yaml)
+  guard=(bash scripts/check-release-volume.sh --restore "$project-restored" 3000)
+  if [[ -z $("${compose[@]}" ps --all --quiet app) ]]; then
+    "${guard[@]}" "${offline[@]}"
+    if "${guard[@]}" "${base[@]}" ||
+       CLARITY_GROUPS_VOLUME="$project-other" "${guard[@]}" "${offline[@]}" ||
+       GROUPS_HISTORY_LIMIT=4000 "${guard[@]}" "${offline[@]}" ||
+       GROUPS_HISTORY_LIMIT=1000 CLARITY_CONFIRM_HISTORY_REDUCTION=3000:1000 \
+         "${guard[@]}" "${offline[@]}" ||
+       "${guard[@]}" "${offline[@]}" -f "$work/wrong-path.yaml"; then
+      echo "Unsafe recovery settings accepted" >&2
+      exit 1
+    fi
+  fi
   APP_BIND_ADDRESS=127.0.0.1:3000 docker compose --project-name "$project" --env-file .env.example \
     -f deploy/compose.yaml -f deploy/release.yaml config --format json |
     python3 -c '
@@ -82,6 +97,10 @@ if app["environment"]["APP_BIND_ADDRESS"] != "0.0.0.0:8080":
   if [[ $version == first ]]; then docker tag "$second" "$tag"; else docker tag "$first" "$tag"; fi
   test "$(docker image inspect --format '{{.Id}}' "$tag")" != "$expected"
   "${compose[@]}" create --no-build app
+  if "${guard[@]}" "${offline[@]}"; then
+    echo "Recovery accepted an existing app container" >&2
+    exit 1
+  fi
   container=$("${compose[@]}" ps --all --quiet app)
   test "$(docker inspect --format '{{.Image}}' "$container")" = "$expected"
   bash scripts/check-release-volume.sh "${stack[@]}"
