@@ -11,6 +11,11 @@
 //! `PATH`. It skips silently otherwise. The fakes play quiet tones on the
 //! default output for the duration of the test.
 
+#![forbid(unsafe_code)]
+
+#[path = "../../test-support/headless.rs"]
+mod headless;
+
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -152,9 +157,9 @@ fn environment_ready() -> bool {
 /// decode.
 #[tokio::test]
 async fn excluded_application_audio_never_reaches_the_viewer() {
-    // SAFETY: set before the media stack spawns any env-reading threads;
-    // this test is alone in its process.
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("excluded_application_audio_never_reaches_the_viewer", &[]) {
+        return;
+    }
     if !environment_ready() {
         eprintln!("skipping: the audio tooling is unavailable here");
         return;

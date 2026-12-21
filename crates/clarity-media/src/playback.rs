@@ -980,8 +980,8 @@ fn frame_from_sample(sample: &gst::Sample) -> Option<VideoFrame> {
     })
 }
 
-/// `CLARITY_MEDIA_HEADLESS` decodes and consumes media without a window or
-/// audio device, for tests and displayless environments.
+/// Unit tests always use null sinks. Other builds can request the same
+/// behavior at startup with `CLARITY_MEDIA_HEADLESS`.
 fn headless() -> bool {
     // Parallel unit tests must not mutate the environment while GStreamer reads it.
     cfg!(test) || std::env::var_os("CLARITY_MEDIA_HEADLESS").is_some()

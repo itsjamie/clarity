@@ -3,6 +3,7 @@
 //! in-process WebRTC connection, and decoded. Windows only, and it needs an
 //! interactive desktop session with at least one display.
 #![cfg(windows)]
+#![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
@@ -81,8 +82,6 @@ async fn stream_one_frame(
     source: &CaptureSource,
     fixture: Option<&mut WindowFixture>,
 ) -> VideoFrame {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
-
     let capture = CaptureStream::open(CaptureRequest {
         show_cursor: true,
         target: Some(source.target),
@@ -118,6 +117,7 @@ async fn stream_one_frame(
 
     let frames: FrameSink = Arc::new(Mutex::new(None));
     let samples: AudioSampleSink = Arc::new(Mutex::new(Vec::new()));
+    // Both taps replace the device sinks, so no headless override is needed.
     let (playback, mut playback_events) = Playback::start(PlaybackConfig {
         frames: Some(frames.clone()),
         native: None,

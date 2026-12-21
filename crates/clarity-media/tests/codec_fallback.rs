@@ -4,6 +4,11 @@
 //! hook is process-wide: `CLARITY_DECODE_DENY` makes this process's
 //! `Playback` behave like a viewer without those decoders.
 
+#![forbid(unsafe_code)]
+
+#[path = "../../test-support/headless.rs"]
+mod headless;
+
 use std::time::Duration;
 
 use clarity_media::{
@@ -20,11 +25,11 @@ const VIEWER: &str = "viewer-1";
 /// to H264 on the same connection, and media flows.
 #[tokio::test]
 async fn falls_back_when_the_viewer_cannot_decode_the_top_codecs() {
-    // SAFETY: set before the media stack spawns any env-reading threads;
-    // this test is alone in its process.
-    unsafe {
-        std::env::set_var("CLARITY_MEDIA_HEADLESS", "1");
-        std::env::set_var("CLARITY_DECODE_DENY", "AV1,H265");
+    if headless::ran_in_child(
+        "falls_back_when_the_viewer_cannot_decode_the_top_codecs",
+        &[("CLARITY_DECODE_DENY", "AV1,H265")],
+    ) {
+        return;
     }
 
     // The fallback starts from AV1 and lands on H264, both NVENC encoders.

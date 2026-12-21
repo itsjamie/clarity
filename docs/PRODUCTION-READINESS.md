@@ -952,6 +952,18 @@ earlier revision also missed synthetic tone samples and the merged build
 missed the rebuilt peer's offer deadline. Neither reproduced the abort.
 Keep the original timeouts and capture a native backtrace if it recurs.
 
+The separate integration binaries also used to write process-wide playback
+settings while other tests could be running. Loopback, presenter, audio
+exclusion and codec fallback now start an isolated test process when their
+settings are missing. Windows capture already supplies both output sinks.
+All five suites forbid unsafe code. On Windows with four test threads,
+libtest reported 11 loopback, eight presenter and one codec fallback pass.
+With `CLARITY_MEDIA_HEADLESS=1` set before startup, all 11 loopback cases
+also passed in one process. libnice warned once that component 1 in stream
+1 was missing. The interactive Edge and endurance cases stayed ignored. Hardware-dependent
+tests can return early. This run did not exercise Windows capture or audio
+exclusion and does not establish the cause of the Linux unit-test abort.
+
 ## Staging relay monitoring
 
 - [x] Verified a local authenticated allocation and release against the
