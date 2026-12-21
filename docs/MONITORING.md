@@ -27,6 +27,27 @@ Prometheus evaluates the included rules locally. Add your own Alertmanager
 routing for notifications. A co-located monitor cannot alert during a total
 host outage. Use an independent HTTPS probe of /readyz for that case.
 
+### Check the provisioned stack
+
+Wait at least a minute for two scrapes and a rule evaluation. On the host
+or through a trusted loopback SSH forward, use the current Grafana admin
+password, which may have changed since provisioning. In Bash run
+
+```bash
+(
+  read -rs -p 'Grafana password: ' GRAFANA_ADMIN_PASSWORD && echo &&
+  export GRAFANA_ADMIN_PASSWORD &&
+  python3 scripts/check-monitoring.py --voice
+)
+```
+
+Use `--groups` for groups without voice, omit both flags for a guest-only
+host and set `--port` for a different local forward. The check compares
+the provisioned panel queries and alert names to the checkout, queries
+Prometheus through Grafana, and requires finite samples, healthy scrapes
+and inactive rules. A pending alert also fails the check. This exercises
+the data path. Verify visual layout and notification delivery separately.
+
 ## Private group workload
 
 The private listener emits the following fixed series only when groups

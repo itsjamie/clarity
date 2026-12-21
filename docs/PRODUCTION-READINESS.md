@@ -440,8 +440,18 @@ do not establish a public concurrency or bandwidth guarantee.
 - [x] Phase 6. [Group metrics and dashboard](MONITORING.md#private-group-workload).
   The worker test exercised full and closed queues and unavailable replies.
   Promtool 3.5.0 checked eight rules and synthetic alert firing and recovery.
-- [ ] Phase 6. Verify the dashboard and alerts during a live group workload.
-  Measure cost, network handoff and endurance.
+- [x] Phase 6. [Monitoring data path](MONITORING.md#check-the-provisioned-stack).
+  On 2026-12-21 a second isolated Hetzner run with Grafana and Prometheus
+  passed the ten-profile browser call in 57.3 seconds. All 29 panel
+  queries returned data through Grafana. Voice tasks peaked at ten in
+  sampled data. After the call, stopping LiveKit alone raised the voice
+  alert to pending at 32 seconds and firing at 93 seconds. The scrape
+  and SQLite worker remained healthy. After restart the gauge recovered
+  at eight seconds and the alert cleared at 28 seconds. The checker
+  rejected the outage and a wrong Grafana password, then verified all
+  eight rules inactive on the healthy stack.
+- [ ] Phase 6. Verify visual dashboard layout and external notification
+  delivery. Measure cost, network handoff and endurance.
 
 Earlier results below cover guest screen sharing. They do not establish a
 group voice capacity, trial outcome or cost.

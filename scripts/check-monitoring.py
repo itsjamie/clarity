@@ -1,0 +1,86 @@
+"""Read-only check of the provisioned Clarity Grafana and Prometheus stack."""
+
+import argparse
+import base64
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlencode
+
+
+def check(port, groups, voice):
+    password = os.environ["GRAFANA_ADMIN_PASSWORD"]
+    auth = base64.b64encode(("admin:" + password).encode()).decode()
+
+    def get(path):
+        # Never follow redirects or pass the local password through a proxy.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/api/" + path, headers={"Authorization": "Basic " + auth})
+            response = conn.getresponse()
+            if response.status != 200:
+                sys.exit(f"Grafana request failed (HTTP {response.status})")
+            return json.loads(response.read(2**20))
+        finally:
+            conn.close()
+
+    def prometheus(path):
+        return get("datasources/proxy/uid/clarity/api/v1/" + path)["data"]
+
+    def targets(dashboard):
+        return [(panel["id"], panel["datasource"]["uid"], target["expr"])
+                for panel in dashboard["panels"] for target in panel["targets"]]
+
+    source = Path(__file__).resolve().parents[1] / "deploy/monitoring/dashboard.json"
+    expected = targets(json.loads(source.read_text(encoding="utf-8")))
+    actual = targets(get("dashboards/uid/clarity-share")["dashboard"])
+    if not expected or actual != expected:
+        sys.exit("Provisioned panels differ from this checkout")
+
+    def values(expr):
+        result = prometheus("query?" + urlencode({"query": expr}))["result"]
+        return [float(series["value"][1]) for series in result]
+
+    required = ['up{job="clarity"}']
+    if groups or voice:
+        required.append("clarity_group_worker_up")
+    if voice:
+        required.append("clarity_voice_control_up")
+    for expr in required:
+        if values(expr) != [1]:
+            sys.exit(f"Missing or unhealthy: {expr}")
+    checked = 0
+    for panel, uid, expr in expected:
+        if "clarity_group_" in expr and not (groups or voice):
+            continue
+        if expr == "clarity_voice_control_up" and not voice:
+            continue
+        samples = values(expr)
+        if uid != "clarity" or not samples or not all(map(math.isfinite, samples)):
+            sys.exit(f"Missing or invalid samples in panel {panel}: {expr}")
+        checked += 1
+    rules = [rule for group in prometheus("rules")["groups"]
+             if group["name"] == "clarity" for rule in group["rules"]]
+    definitions = source.with_name("alerts.yml").read_text(encoding="utf-8")
+    names = re.findall(r"^\s*- alert: (\w+)$", definitions, re.MULTILINE)
+    if not names or sorted(names) != sorted(rule["name"] for rule in rules):
+        sys.exit("Loaded Clarity alert names differ from this checkout")
+    if any(r["health"] != "ok" or r["state"] != "inactive" for r in rules):
+        sys.exit("Check Clarity rule evaluation and pending or firing alerts")
+    print(f"Verified {checked} dashboard queries and {len(rules)} inactive rules")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=3030)
+    parser.add_argument("--groups", action="store_true")
+    parser.add_argument("--voice", action="store_true", help="also checks groups")
+    args = parser.parse_args()
+    try:
+        check(args.port, args.groups, args.voice)
+    except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+        sys.exit("Check Grafana credentials, port, provisioning and Prometheus responses")
