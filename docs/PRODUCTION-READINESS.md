@@ -833,6 +833,13 @@ Keep the original timeouts and capture a native backtrace if it recurs.
 
 ## Release image verification
 
+- [x] On isolated Hetzner staging, Docker 29.6.2 and Compose 5.3.1
+  saved and reloaded two synthetic images. After replacing the verified
+  tag each time, Compose created containers for the expected first,
+  second and first image IDs in order. The test inspected the merged
+  deployment configuration and used a network-disabled fixture for
+  container creation. It started no services.
+
 - [x] Release image verification passed seven isolated Linux tests.
   The saved `c88303a` archive also passed the builder check and both
   directions of configuration and manifest ID comparison using simulated

@@ -34,8 +34,8 @@ bash scripts/release.sh verify "$bundle" "$SIGNING_FINGERPRINT" &&
   tag=$(cat "$bundle/IMAGE") &&
   archive="$bundle/clarity-server-${tag#clarity-share:}-linux-amd64.tar.gz" &&
   docker load -i "$archive" &&
-  python3 scripts/check-loaded-image.py "$archive" "$tag" "$(cat "$bundle/IMAGE_ID")" &&
-  export CLARITY_IMAGE="$tag"
+  verified_id=$(python3 scripts/check-loaded-image.py "$archive" "$tag" "$(cat "$bundle/IMAGE_ID")") &&
+  export CLARITY_IMAGE="$verified_id"
 ```
 
 Stop on any error. Only a successful chain exports `CLARITY_IMAGE`.
@@ -48,28 +48,29 @@ attestations must identify exactly one Linux amd64 manifest. Older
 archives without an OCI index require matching Docker IDs.
 Never accept the tag alone or skip signature verification.
 
-Create a local Compose override named `deploy/release.local.yaml` with the following content.
-
-```yaml
-services:
-  app:
-    image: ${CLARITY_IMAGE:?Set CLARITY_IMAGE from the verified bundle}
-    pull_policy: never
-```
+Use the checked-in [release override](../deploy/release.yaml) on every
+subsequent Compose command for this deployment. It removes the build
+configuration with `!reset` and disables pulling. Use Compose with
+`!reset` support. Run `bash scripts/test-release-compose.sh` on a test host
+to check compatibility before maintenance. It uses disposable local images.
+Keep the host's verified ID in the deployment record. If starting a new
+shell or reverting to an older bundle, repeat verification before use.
+Do not substitute the builder's ID or a tag. Retagging a local image must
+not change the selected bytes.
 
 On a provisioned host, drain activity first, then use the override to run the verified image.
 
 ```bash
-test -n "${CLARITY_IMAGE:-}" &&
-  docker compose --env-file .env -f deploy/compose.yaml -f deploy/release.local.yaml up -d --no-build --no-deps app &&
+[[ ${CLARITY_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]] &&
+  docker compose --env-file .env -f deploy/compose.yaml -f deploy/release.yaml up -d --no-build --no-deps app &&
   curl --fail --retry 8 --retry-delay 2 "https://$APP_DOMAIN/readyz"
 ```
 
 For a monitored host, replace the command above with the following command for both upgrades and rollback. The monitoring containers share the app network namespace and must be recreated with it.
 
 ```bash
-test -n "${CLARITY_IMAGE:-}" &&
-  docker compose --env-file .env -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/release.local.yaml up -d --no-build --force-recreate app prometheus grafana &&
+[[ ${CLARITY_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]] &&
+  docker compose --env-file .env -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/release.yaml up -d --no-build --force-recreate app prometheus grafana &&
   curl --fail --retry 8 --retry-delay 2 "https://$APP_DOMAIN/readyz"
 ```
 

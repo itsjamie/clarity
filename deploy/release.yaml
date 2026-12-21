@@ -1,0 +1,5 @@
+services:
+  app:
+    build: !reset null
+    image: ${CLARITY_IMAGE:?Set CLARITY_IMAGE to the verified local Docker image ID}
+    pull_policy: never

@@ -63,6 +63,7 @@ if __name__ == "__main__":
     try:
         image, = json.loads(subprocess.check_output(["docker", "image", "inspect", args.tag]))
         verify(args.archive, image, args.expected, require_oci=args.require_oci)
+        print(image["Id"])
     except subprocess.CalledProcessError:
         parser.exit(1, "Docker image inspection failed\n")
     except (OSError, EOFError, tarfile.TarError, KeyError, ValueError, TypeError,
