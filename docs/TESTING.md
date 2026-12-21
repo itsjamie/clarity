@@ -18,6 +18,28 @@ and use the Rust, Node and pnpm versions in [CI](../.github/workflows/ci.yml).
 Commands are relative to the repository root. Windows needs the MSVC GStreamer
 bin directory on PATH and its lib/pkgconfig directory on PKG_CONFIG_PATH.
 
+### Repeated Windows Firewall prompts
+
+On Windows x64 MSVC, use the following optional command from the repo
+root with Node on PATH. It accepts the arguments after `cargo test --locked`.
+
+```powershell
+node scripts/test-windows.mjs -p clarity-media -p clarity-client
+```
+
+Windows Firewall remembers decisions by executable path. Cargo can change
+the filename hash after a dependency or build configuration change.
+The wrapper gives each known networked media test a predictable name in
+`target/debug/deps` or `target/release/deps` and removes its copy after
+the test. Other tests run directly. Use one invocation per profile at a
+time. If interrupted, check that the test process has exited before
+deleting a stale `clarity-test-*.exe` copy identified by the error.
+
+A first prompt is still possible for each path. Decline inbound network
+access for local-only tests. Any permission you grant for a path can apply
+to later builds at that path. The script never edits firewall rules or UAC.
+Use ordinary Cargo for custom runners and cross-target builds.
+
 ## Repeatable checks
 
 ```sh

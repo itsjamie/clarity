@@ -51,6 +51,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm build
       - run: cargo check --locked --all-targets -p clarity-client -p clarity-desktop -p clarity-media
+      - name: Verify stable Windows test paths
+        shell: pwsh
+        run: |
+          node scripts/test-windows.mjs -p clarity-media --lib voice_speech
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Test-Path target/debug/deps/clarity-test-clarity_media.exe) { throw 'Stale test executable' }
       - name: Desktop-independent Windows tests
         run: cargo test --locked -p clarity-client -p clarity-media -p clarity-desktop -p clarity-identity -p clarity-dpapi --lib --bins -- --test-threads=1
       - name: Nightly headless Edge and native interop
