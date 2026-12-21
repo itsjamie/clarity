@@ -1,20 +1,34 @@
 # Backing up and restoring private groups
 
-The server binary includes two offline commands. Neither starts the web
-server or needs service credentials. Use the binary from a verified release
+The server binary includes three offline commands. They run without a web
+server or service credentials. Use the binary from a verified release
 that includes these commands and supports the database version.
 
 - `clarity-server --groups-backup SOURCE NEW_FILE` takes one SQLite
   snapshot, including committed WAL frames. Uncommitted changes stay out.
   The source database opens read-only. SQLite may need to create WAL and
   shared-memory sidecars in its directory. Keep the live sidecars together.
+- `clarity-server --groups-verify SNAPSHOT SHA256` checks a private,
+  immutable snapshot read-only. It checks the digest before opening SQLite
+  and rejects simultaneous membership and ban records for the same group
+  and identity. From schema 15 it checks that files belong to undeleted
+  text posts, revalidates retained uploads and compares regenerated previews
+  byte for byte. It accepts cleared expiry markers and checks expired bytes
+  still awaiting cleanup. Budget CPU and memory for decoding one image at
+  a time. Use the same tool image on retrieval since encoders can change.
 - `clarity-server --groups-restore SNAPSHOT NEW_FILE SHA256` copies a
   standalone snapshot and checks its SHA-256 against the trusted backup
   record. A copy of a live main file can omit committed transactions.
   Only use output from the backup command.
-- Both commands verify the expected schema, SQLite integrity and foreign
-  keys before publishing. They print the file's lowercase SHA-256 on success.
+- All three check the expected schema, SQLite integrity and foreign
+  keys. They print the file's lowercase SHA-256 on success.
   Restore preserves the exact schema version. Normal app startup migrates it.
+
+Run verification separately after backup and before restore. This lets
+operators preserve a structurally sound copy even when content is damaged.
+If verification fails, keep the copy private, investigate and try an earlier
+verified backup before reopening access. Verification cannot detect every
+valid-looking substitution or any revocations made after the snapshot.
 
 A snapshot contains group membership, grants, bans, blocks, invitation
 digests, messages, reads, attachments and thumbnails. It may include old
@@ -27,7 +41,7 @@ for other files to protect.
 
 Use a private directory on an encrypted local filesystem with hard links.
 Only the operator and server UID should have access. Never use a shared
-writable directory. The commands stage a sibling file and publish with a
+writable directory. Backup and restore stage a sibling file and publish with a
 non-overwriting hard link. Use a unique destination each time. No other
 process may open the destination or create sidecars during publication.
 On Linux the file mode is 0600. On Windows restrict the parent ACL.
@@ -72,6 +86,10 @@ digest=$(docker run --rm --network none --read-only --cap-drop ALL \
 test "${#digest}" -eq 64
 printf '%s  groups.db\n' "$digest" > "$out/SHA256SUMS"
 (cd "$out" && sha256sum -c SHA256SUMS)
+checked=$(docker run --rm --network none --read-only --cap-drop ALL \
+  --mount "type=bind,src=$out,dst=/backup,readonly" \
+  "$image" --groups-verify /backup/groups.db "$digest")
+test "$checked" = "$digest"
 ```
 
 Keep the digest, UTC time, original image ID, tool image ID, schema
@@ -93,12 +111,17 @@ monthly. Never print credentials or database rows into CI logs.
    `image` to the tool image ID and `digest` to the separately recorded
    checksum. For a clean host, load and verify the matching release
    bundles using [the release guide](RELEASING.md).
-2. Restore to a new named volume. The runtime image supplies the private
+2. Verify the retrieved snapshot and restore to a new named volume.
+   The runtime image supplies the private
    /data directory owned by 10001. Verify ownership before proceeding
    if using another volume driver.
 
 ```sh
 set -eu
+checked=$(docker run --rm --network none --read-only --cap-drop ALL \
+  --mount "type=bind,src=$out,dst=/backup,readonly" \
+  "$image" --groups-verify /backup/groups.db "$digest")
+test "$checked" = "$digest"
 fresh="clarity-restore-$(date -u +%Y%m%dT%H%M%SZ)"
 if docker volume inspect "$fresh" >/dev/null 2>&1; then exit 1; fi
 docker volume create "$fresh"

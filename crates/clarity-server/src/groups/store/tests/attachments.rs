@@ -185,6 +185,46 @@ fn quota_rejection_rolls_back_the_message_and_delete_frees_space() {
 }
 
 #[test]
+fn valid_sqlite_snapshot_with_damaged_photo_or_preview_fails_content_verification() {
+    use crate::groups::snapshot::{backup, verify_archive};
+    let root = std::env::temp_dir().join(format!("clarity-{}", Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let live = root.join("live.db");
+    let mut db = Store::open(&live).unwrap();
+    let chat = Channel::create(&mut db);
+    let data = image(ImageFormat::Jpeg);
+    let request = upload(&chat, "private.jpg", &data);
+    db.transfer(publish(&request, &data), 100).unwrap();
+    let archive = root.join("snapshot.db");
+    let digest = backup(&live, &archive).unwrap();
+    assert_eq!(verify_archive(&archive, &digest).unwrap(), digest);
+    for (sql, reason) in [
+        (
+            "UPDATE attachments SET preview=NULL",
+            "attachment preview mismatch",
+        ),
+        (
+            "UPDATE attachments SET preview=x'00'",
+            "attachment preview mismatch",
+        ),
+        (
+            "UPDATE attachments SET payload=x'ffd8ff'",
+            "invalid attachment content or name",
+        ),
+    ] {
+        db.0.execute_batch(sql).unwrap();
+        std::fs::remove_file(&archive).unwrap();
+        let digest = backup(&live, &archive).unwrap();
+        assert_eq!(
+            verify_archive(&archive, &digest).unwrap_err().to_string(),
+            reason
+        );
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn live_snapshot_restores_committed_history_permissions_and_file_bytes_on_clean_storage() {
     use crate::groups::snapshot::{backup, restore};
     let root = std::env::temp_dir().join(format!("clarity-{}", Uuid::new_v4()));
@@ -229,6 +269,10 @@ fn live_snapshot_restores_committed_history_permissions_and_file_bytes_on_clean_
     drop(db);
     std::fs::remove_file(live).unwrap();
 
+    assert_eq!(
+        crate::groups::snapshot::verify_archive(&archive, &digest).unwrap(),
+        digest
+    );
     assert_eq!(restore(&archive, &restored, &digest).unwrap(), digest);
     let mut copy = Store::open(&restored).unwrap();
     assert_eq!(copy.groups(1), expected);

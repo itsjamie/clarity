@@ -16,17 +16,20 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Print only the SHA-256 of a successfully published standalone file.
+/// Print only the SHA-256 of a successfully published or verified standalone file.
 pub fn command(args: &[OsString]) -> Result<()> {
     let digest = match args {
         [flag, src, dst] if flag == "--groups-backup" => backup(src.as_ref(), dst.as_ref())?,
+        [flag, src, hash] if flag == "--groups-verify" => {
+            verify_archive(src.as_ref(), hash.to_str().context("invalid SHA-256")?)?
+        }
         [flag, src, dst, hash] if flag == "--groups-restore" => restore(
             src.as_ref(),
             dst.as_ref(),
             hash.to_str().context("invalid SHA-256")?,
         )?,
         _ => anyhow::bail!(
-            "expected --groups-backup SOURCE NEW_FILE or --groups-restore SNAPSHOT NEW_FILE SHA256"
+            "expected --groups-backup SOURCE NEW_FILE, --groups-verify SNAPSHOT SHA256 or --groups-restore SNAPSHOT NEW_FILE SHA256"
         ),
     };
     println!("{digest}");
@@ -47,7 +50,7 @@ fn schema(db: &Connection) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn verify(path: &Path) -> Result<()> {
+fn verified_snapshot(path: &Path) -> Result<(Connection, usize)> {
     let db = open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     ensure!(journal == "delete", "expected a standalone snapshot");
@@ -71,7 +74,47 @@ fn verify(path: &Path) -> Result<()> {
         !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
         "broken group references"
     );
+    Ok((db, version))
+}
+
+fn validate_digest(expected: &str) -> Result<()> {
+    ensure!(
+        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid SHA-256"
+    );
     Ok(())
+}
+
+fn checksum(mut file: File, expected: Option<&str>) -> Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    let digest = format!("{:x}", hash.finalize());
+    if let Some(expected) = expected {
+        ensure!(
+            digest.eq_ignore_ascii_case(expected),
+            "snapshot SHA-256 mismatch"
+        );
+    }
+    Ok(digest)
+}
+
+/// Run the costly content checks separately so a damaged source can still
+/// be preserved. The operator supplies a private, immutable snapshot.
+pub(super) fn verify_archive(path: &Path, expected: &str) -> Result<String> {
+    validate_digest(expected)?;
+    ensure!(path.is_file(), "missing backup");
+    standalone(path)?;
+    let digest = checksum(File::open(path)?, Some(expected))?;
+    let (db, version) = verified_snapshot(path)?;
+    ensure!(
+        !db.prepare("SELECT 1 FROM members JOIN bans USING(group_id,code)")?
+            .exists([])?,
+        "conflicting membership and ban"
+    );
+    if version >= 15 {
+        super::store::files::verify_attachments(&db)?;
+    }
+    Ok(digest)
 }
 
 pub(super) fn backup(source: &Path, destination: &Path) -> Result<String> {
@@ -98,10 +141,7 @@ pub(super) fn backup(source: &Path, destination: &Path) -> Result<String> {
 }
 
 pub(super) fn restore(source: &Path, destination: &Path, expected: &str) -> Result<String> {
-    ensure!(
-        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid SHA-256"
-    );
+    validate_digest(expected)?;
     ensure!(source.is_file(), "missing backup");
     standalone(source)?;
     let stage = Stage::new(destination)?;
@@ -166,20 +206,11 @@ impl Stage {
     }
 
     fn publish(self, destination: &Path, expected: Option<&str>) -> Result<String> {
-        let mut file = OpenOptions::new().read(true).write(true).open(&self.0)?;
+        let file = OpenOptions::new().read(true).write(true).open(&self.0)?;
         file.sync_all()?;
-        let mut hash = Sha256::new();
-        io::copy(&mut file, &mut hash)?;
-        let digest = format!("{:x}", hash.finalize());
-        if let Some(expected) = expected {
-            ensure!(
-                digest.eq_ignore_ascii_case(expected),
-                "snapshot SHA-256 mismatch"
-            );
-        }
-        drop(file);
+        let digest = checksum(file, expected)?;
         standalone(&self.0)?;
-        verify(&self.0)?;
+        verified_snapshot(&self.0)?;
         standalone(destination)?;
         fs::hard_link(&self.0, destination).context("cannot publish to a fresh file")?;
         drop(self);
@@ -223,7 +254,11 @@ mod tests {
                     .unwrap(),
                 index + 1
             );
-            backup(&source, &dest).unwrap();
+            let digest = backup(&source, &dest).unwrap();
+            assert_eq!(
+                verify_archive(&dest, &digest.to_uppercase()).unwrap(),
+                digest
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

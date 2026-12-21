@@ -70,6 +70,44 @@ def disk_full(image, source, digest):
         print(f"Passed {action} on 64 KiB full volume and 8 MiB retry")
 
 
+def verify_contents(binary, archive, digest):
+    if run(binary, "--groups-verify", archive, digest) != digest:
+        raise RuntimeError("verification digest mismatch")
+    copy = archive.with_name("check.db")
+    for change, error in (
+        ("UPDATE attachments SET payload=x'FF'", b"invalid attachment content or name"),
+        ("UPDATE attachments SET name='private.exe'", b"invalid attachment content or name"),
+        ("UPDATE attachments SET kind='png'", b"attachment type mismatch"),
+        ("UPDATE attachments SET preview=x'00'", b"attachment preview mismatch"),
+        ("UPDATE channels SET kind='voice'", b"attachment on deleted or non-text post"),
+        ("INSERT INTO bans SELECT group_id,code FROM members", b"conflicting membership and ban"),
+        ("UPDATE attachments SET payload=NULL,name=NULL,kind=NULL", None),
+    ):
+        copy.write_bytes(archive.read_bytes())
+        db = sqlite3.connect(copy)
+        try:
+            db.execute(change)
+            db.commit()
+            if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise RuntimeError("invalid structural fixture")
+        finally:
+            db.close()
+        before = copy.read_bytes()
+        actual = hashlib.sha256(before).hexdigest()
+        for expected, reason in ((digest, b"snapshot SHA-256 mismatch"), (actual, error)):
+            result = subprocess.run([binary, "--groups-verify", copy, expected],
+                                    capture_output=True, timeout=30)
+            if reason is None:
+                if result.returncode or result.stdout.strip() != actual.encode():
+                    raise RuntimeError("expiry marker rejected")
+            elif (result.returncode != 1 or result.stdout or
+                  result.stderr.strip() != b"Error: " + reason):
+                raise RuntimeError("unexpected snapshot verification failure mode")
+            if copy.read_bytes() != before or list(copy.parent.glob("check.db-*")):
+                raise RuntimeError("verification modified the snapshot or created sidecars")
+    print("Passed read-only checks for checksum, attachments, expiry and conflicting access")
+
+
 def drill(binary, root, image=None):
     live = root / "live.db"
     archive = root / "snapshot.db"
@@ -99,6 +137,7 @@ def drill(binary, root, image=None):
     db.commit()
     db.close()
     live.unlink()
+    verify_contents(binary, archive, digest)
     if image:
         disk_full(image, archive, digest)
     run(binary, "--groups-restore", archive, target, digest, limited=True)

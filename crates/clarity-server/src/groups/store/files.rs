@@ -111,6 +111,39 @@ impl Upload {
     }
 }
 
+/// Inspect one retained file at a time, including unpruned expired bytes.
+/// Expiry markers have no bytes. Never put filenames or contents in errors.
+pub(in crate::groups) fn verify_attachments(db: &Connection) -> anyhow::Result<()> {
+    let mut query = db.prepare(
+        "SELECT a.name,a.kind,a.payload,a.preview,m.deleted,c.kind
+         FROM attachments a JOIN channel_messages m USING(sequence)
+         JOIN channels c ON c.id=m.channel",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        anyhow::ensure!(
+            !row.get::<_, bool>(4)? && row.get_ref(5)?.as_str()? == "text",
+            "attachment on deleted or non-text post"
+        );
+        let Some(payload) = row.get_ref(2)?.as_blob_or_null()? else {
+            continue;
+        };
+        let name = row.get_ref(0)?.as_str()?;
+        anyhow::ensure!(name.len() <= 120, "invalid attachment name");
+        let checked = Upload::validate(name.to_owned(), payload.to_vec())
+            .map_err(|_| anyhow::anyhow!("invalid attachment content or name"))?;
+        anyhow::ensure!(
+            checked.kind == row.get_ref(1)?.as_str()?,
+            "attachment type mismatch"
+        );
+        anyhow::ensure!(
+            checked.preview.as_deref() == row.get_ref(3)?.as_blob_or_null()?,
+            "attachment preview mismatch"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn metadata(
     db: &Connection,
     sequence: i64,
