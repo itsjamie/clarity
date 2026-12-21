@@ -144,6 +144,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p clarity-desktop --bin clarity-gui windows_attachment_picker_selects_and_cancels -- --ignored --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p clarity-desktop --bin clarity-gui global_f8_detects_a_conflict -- --ignored --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p clarity-client --test presenter edge_viewer_stays_connected_when_a_shared_window_closes -- --ignored --nocapture

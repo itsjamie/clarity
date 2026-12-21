@@ -118,9 +118,14 @@ interactive acceptance.
 
 Run the following on an interactive Windows test machine. The process-mix
 test uses muted fixture applications and inserts known signals before mixing.
+Run without an `XDG_DOWNLOAD_DIR` override. The picker test creates one
+synthetic text file in Windows Downloads, selects it in the common dialog,
+cancels a second dialog and removes the file. Leave the dialogs alone
+while the test drives their filename and action controls.
 
 ```sh
 cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
+cargo test --locked -p clarity-desktop --bin clarity-gui windows_attachment_picker_selects_and_cancels -- --ignored --test-threads=1
 cargo test --locked -p clarity-desktop --bin clarity-gui global_f8_detects_a_conflict -- --ignored --test-threads=1
 cargo test --locked -p clarity-media --test windows_capture -- --test-threads=1
 cargo test --locked -p clarity-client --test presenter edge_viewer_stays_connected_when_a_shared_window_closes -- --ignored --exact

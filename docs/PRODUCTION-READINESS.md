@@ -439,8 +439,12 @@ do not establish a public concurrency or bandwidth guarantee.
   Linux test on Hetzner. The Linux test also verified XDG user directory
   configuration and owner-only permissions. Repeated reports were distinct
   and attempts to overwrite an existing file preserved the original bytes.
-- [ ] Phase 5. Exercise native file dialogs and system Downloads folders on
-  interactive Windows and Linux desktops. Verify actual notification
+- [x] Phase 5. The Windows interactive test passed three times with
+  the real common dialog and system Downloads folder. It saved a synthetic
+  text attachment, selected and read it, cancelled another dialog, checked
+  the working directory and removed the file.
+- [ ] Phase 5. Exercise the file chooser portal and Downloads folder on
+  an interactive Linux desktop. Verify actual notification
   delivery while minimized, OS suppression, Windows tray controls and
   Linux portal behavior. Check duplicate delivery with multiple subscribed
   desktops. Run the physical iOS and Android trial for permission prompts,

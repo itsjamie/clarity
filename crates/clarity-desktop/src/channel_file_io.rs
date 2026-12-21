@@ -8,6 +8,10 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(all(test, windows))]
+#[path = "channel_picker_windows_test.rs"]
+mod picker_test;
+
 #[derive(Clone)]
 pub(crate) struct Draft {
     pub name: String,
