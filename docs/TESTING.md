@@ -28,6 +28,11 @@ pnpm --dir web exec cross-env CLARITY_TEST_GROUPS=1 CLARITY_GROUPS_RESTART=1 CLA
 ```
 
 The test launches a disposable server with a temporary SQLite database.
+It first loads the welcome page with external requests blocked, checks
+the font faces and rejects off-origin links in the document head.
+It compares the HTML on all eight direct routes and every file under
+`dist/assets` byte for byte against the release server. Build the web
+assets before the server and leave them unchanged until this test ends.
 One Chromium profile sends messages while two linked profiles are offline.
 The test kills and restarts its own server twice, once after sending and
 once after marking the messages read. It disables reader focus and periodic

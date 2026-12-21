@@ -3,7 +3,7 @@ import { advancingMics, checkTextSwitch, exerciseLink, glyphFidelity, identifyMi
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
@@ -524,6 +524,45 @@ test('recover a membership on a fresh profile and retire the old primary', async
   }
 });
 
+async function verifyReleaseAssets(page: Page, origin: URL) {
+  const outside = new Set<string>();
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin.origin) return route.continue();
+    outside.add(url.origin);
+    return route.abort();
+  });
+  await page.goto('/welcome');
+  await expect(page.locator('main h1').first()).toBeVisible();
+  // Preconnect hints and CSP-blocked links need not emit a request.
+  expect(await page.locator('head link[href]').evaluateAll(links =>
+    links.map(link => new URL((link as HTMLLinkElement).href).origin)
+      .filter(value => value !== location.origin))).toEqual([]);
+  const loaded = await page.evaluate(async () => {
+    const faces = await Promise.all(['400 16px "Space Grotesk"', '400 16px "IBM Plex Mono"', '500 16px "IBM Plex Mono"']
+      .map(font => document.fonts.load(font)));
+    return faces.every(list => list.length > 0 && list.every(face => face.status === 'loaded'));
+  });
+  expect([...outside]).toEqual([]);
+  expect(loaded).toBe(true);
+  await page.unroute('**/*');
+
+  const index = await readFile('dist/index.html');
+  for (const path of ['/', '/groups', '/friends', '/settings', '/welcome', '/onboarding', '/present/demo', '/r/demo']) {
+    const response = await page.request.get(path, { maxRedirects: 0 });
+    expect(response.status(), path).toBe(200);
+    expect((await response.body()).equals(index), path).toBe(true);
+  }
+  for (const entry of await readdir('dist/assets', { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = resolve(entry.parentPath, entry.name);
+    const path = file.slice(resolve('dist').length).replaceAll('\\', '/');
+    const response = await page.request.get(path, { maxRedirects: 0 });
+    expect(response.status(), path).toBe(200);
+    expect((await response.body()).equals(await readFile(file)), path).toBe(true);
+  }
+}
+
 test('linked readers synchronize offline history across server restarts', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_GROUPS_RESTART !== '1', 'Owns a disposable release server');
   test.setTimeout(60_000);
@@ -579,6 +618,7 @@ test('linked readers synchronize offline history across server restarts', async 
   }
   try {
     await ready();
+    await verifyReleaseAssets(page, origin);
     await openCreator(page);
     await page.getByLabel('Group name', { exact: true }).first().fill(name);
     await page.getByRole('button', { name: 'Create group' }).click();

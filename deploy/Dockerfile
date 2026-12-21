@@ -15,6 +15,7 @@ RUN corepack enable && corepack prepare pnpm@11.9.0 --activate
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 COPY web ./
+COPY crates/clarity-desktop/assets/fonts /workspace/crates/clarity-desktop/assets/fonts
 COPY --from=protocol-builder /workspace/web/src/generated ./src/generated
 ARG VITE_PLAYBACK_METRICS=false
 RUN pnpm lint && pnpm typecheck && pnpm test && pnpm build
