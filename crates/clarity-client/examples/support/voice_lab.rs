@@ -274,6 +274,8 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
                             RemoteScreen::None => "Screen absent",
                             RemoteScreen::Available{..} => "Screen available",
                             RemoteScreen::Watching{paused:true,..} => "Screen paused",
+                            RemoteScreen::Watching{startup:FirstFrame::Refreshing{attempt:RefreshAttempt::First,..},..} => "Refreshing screen",
+                            RemoteScreen::Watching{startup:FirstFrame::Refreshing{attempt:RefreshAttempt::Last,..},..} => "Retrying screen",
                             RemoteScreen::Watching{..} => "Watching screen",
                         });
                     }

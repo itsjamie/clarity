@@ -1,32 +1,80 @@
-use super::{Roster, ScreenQuality, ScreenStats, VoicePeer, lk};
+use super::{Duration, Instant, Roster, ScreenQuality, ScreenStats, VoicePeer, lk};
 use clarity_media::FrameSink;
 use std::sync::Arc;
 
 pub const WATCH_LIMIT: usize = 2;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RefreshAttempt {
+    First,
+    Last,
+}
+
 /// Waiting starts on watch or pause. Two consecutive feedback samples
 /// with packets but no decoded frames move through Missing to Refreshing.
-/// Empty samples reset the streak. Refreshing removes video for one tick,
-/// then Done restores it. A decoded frame also enters Done. Only a new
-/// selection or pause can rearm this one-shot recovery.
+/// Refreshing removes video for 500 ms and then enters RetryWaiting.
+/// Two more such samples move through RetryMissing to a last refresh,
+/// which restores video after two seconds and enters Done. Empty samples
+/// reset only the current streak. A decoded frame ends monitoring in
+/// Done. Only a new selection or pause can rearm the two attempts.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum FirstFrame {
     #[default]
     Waiting,
     Missing,
-    Refreshing,
+    Refreshing {
+        until: Instant,
+        attempt: RefreshAttempt,
+    },
+    RetryWaiting,
+    RetryMissing,
     Done,
 }
 
 impl FirstFrame {
-    pub(super) fn sample(self, reading: Option<ScreenStats>) -> Self {
+    pub(super) fn sample(self, reading: Option<ScreenStats>, now: Instant) -> Self {
         match (self, reading) {
-            (Self::Refreshing | Self::Done, _) => Self::Done,
+            (Self::Refreshing { .. } | Self::Done, _) => self,
             (_, Some(s)) if s.decoded_frames > 0 => Self::Done,
+            (Self::RetryWaiting | Self::RetryMissing, None | Some(ScreenStats { kbps: 0, .. })) => {
+                Self::RetryWaiting
+            }
             (_, None | Some(ScreenStats { kbps: 0, .. })) => Self::Waiting,
             (Self::Waiting, _) => Self::Missing,
-            (Self::Missing, _) => Self::Refreshing,
+            // Separate the SFU unsubscribe and subscribe without waiting
+            // for another full quality sample or blocking the call loop.
+            (Self::Missing, _) => Self::Refreshing {
+                until: now + Duration::from_millis(500),
+                attempt: RefreshAttempt::First,
+            },
+            (Self::RetryWaiting, _) => Self::RetryMissing,
+            (Self::RetryMissing, _) => Self::Refreshing {
+                until: now + Duration::from_secs(2),
+                attempt: RefreshAttempt::Last,
+            },
         }
+    }
+
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Refreshing { until, .. } => Some(until),
+            _ => None,
+        }
+    }
+
+    pub fn refreshing(self) -> bool {
+        self.deadline().is_some()
+    }
+
+    fn restore(&mut self, now: Instant) -> bool {
+        *self = match *self {
+            Self::Refreshing { until, attempt } if now >= until => match attempt {
+                RefreshAttempt::First => Self::RetryWaiting,
+                RefreshAttempt::Last => Self::Done,
+            },
+            _ => return false,
+        };
+        true
     }
 }
 
@@ -173,6 +221,36 @@ impl RemoteScreen {
 }
 
 impl Roster {
+    pub(super) fn next_screen_refresh(&self) -> Option<Instant> {
+        self.peers
+            .values()
+            .filter_map(|(peer, _)| match peer.screen {
+                RemoteScreen::Watching {
+                    paused: false,
+                    startup,
+                    ..
+                } => startup.deadline(),
+                _ => None,
+            })
+            .min()
+    }
+
+    pub(super) fn restore_due_screens(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for (peer, _) in self.peers.values_mut() {
+            if let RemoteScreen::Watching {
+                paused: false,
+                startup,
+                ..
+            } = &mut peer.screen
+                && startup.restore(now)
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn screen_tracks(&self) -> Vec<String> {
         let mut tracks = Vec::new();
         for (peer, _) in self.peers.values() {
@@ -186,7 +264,7 @@ impl Roster {
             {
                 // A fresh SFU subscription supplies a keyframe when the
                 // decoder rejoins a screen already in progress.
-                if !paused && *startup != FirstFrame::Refreshing {
+                if !paused && !startup.refreshing() {
                     tracks.push(sid.clone());
                 }
                 tracks.extend(audio.iter().cloned());
@@ -254,9 +332,7 @@ impl Roster {
                     startup,
                     paused: false,
                     ..
-                } if *startup != FirstFrame::Refreshing => {
-                    Some((peer.sid.clone(), sid.clone(), frames.clone()))
-                }
+                } if !startup.refreshing() => Some((peer.sid.clone(), sid.clone(), frames.clone())),
                 _ => None,
             })
             .collect()
@@ -340,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn only_consecutive_traffic_without_a_first_frame_refreshes_once() {
+    fn first_frame_refresh_is_bounded_and_requires_new_evidence_for_the_final_attempt() {
         use FirstFrame::*;
         let stalled = Some(ScreenStats {
             kbps: 60,
@@ -350,15 +426,80 @@ mod tests {
             decoded_frames: 1,
             ..Default::default()
         });
+        let now = Instant::now();
         for state in [Waiting, Missing] {
-            assert_eq!(state.sample(None), Waiting);
-            assert_eq!(state.sample(Some(ScreenStats::default())), Waiting);
-            assert_eq!(state.sample(playing), Done);
+            assert_eq!(state.sample(None, now), Waiting);
+            assert_eq!(state.sample(Some(ScreenStats::default()), now), Waiting);
+            assert_eq!(state.sample(playing, now), Done);
         }
-        assert_eq!(Waiting.sample(stalled), Missing);
-        assert_eq!(Missing.sample(stalled), Refreshing);
-        assert_eq!(Refreshing.sample(None), Done);
-        assert_eq!(Done.sample(stalled), Done);
+        let pending = Refreshing {
+            until: now + Duration::from_millis(500),
+            attempt: RefreshAttempt::First,
+        };
+        assert_eq!(Waiting.sample(stalled, now), Missing);
+        assert_eq!(Missing.sample(stalled, now), pending);
+        assert_eq!(pending.sample(None, now), pending);
+        for state in [RetryWaiting, RetryMissing] {
+            assert_eq!(state.sample(None, now), RetryWaiting);
+            assert_eq!(
+                state.sample(Some(ScreenStats::default()), now),
+                RetryWaiting
+            );
+            assert_eq!(state.sample(playing, now), Done);
+        }
+        assert_eq!(RetryWaiting.sample(stalled, now), RetryMissing);
+        let mut last = RetryMissing.sample(stalled, now);
+        let deadline = now + Duration::from_secs(2);
+        assert_eq!(
+            last,
+            Refreshing {
+                until: deadline,
+                attempt: RefreshAttempt::Last
+            }
+        );
+        assert_eq!(last.sample(None, now), last);
+        assert!(!last.restore(deadline - Duration::from_millis(1)));
+        assert!(last.restore(deadline));
+        assert_eq!(last, Done);
+        assert!(!last.restore(deadline));
+        assert_eq!(Done.sample(stalled, now), Done);
+    }
+
+    #[test]
+    fn replacing_a_watch_cancels_its_timer_without_advancing_the_other_screen() {
+        let mut roster = Roster {
+            local: "local".into(),
+            peers: Default::default(),
+        };
+        roster.update(vec![participant("alice", "a"), participant("bob", "b")]);
+        for name in ["alice", "bob"] {
+            let peer = roster.peer(name).unwrap().clone();
+            roster.watch(&peer, true).unwrap();
+        }
+        let now = Instant::now();
+        let stalled = ScreenStats {
+            kbps: 80,
+            ..Default::default()
+        };
+        let a = ("a".to_string(), stalled);
+        let b = ("b".to_string(), stalled);
+        roster.sample_screens(false, std::slice::from_ref(&a), now);
+        roster.sample_screens(false, &[a, b.clone()], now);
+        let first = roster.next_screen_refresh().unwrap();
+        roster.sample_screens(false, &[b], now + Duration::from_millis(100));
+        assert_eq!(roster.next_screen_refresh(), Some(first));
+        assert!(roster.screens().is_empty());
+        let old = roster.peer("alice").unwrap().clone();
+        roster.watch(&old, false).unwrap();
+        let available = roster.peer("alice").unwrap().clone();
+        roster.watch(&available, true).unwrap();
+        let second = first + Duration::from_millis(100);
+        assert_eq!(roster.next_screen_refresh(), Some(second));
+        assert!(!roster.restore_due_screens(first));
+        assert_eq!(roster.screen_tracks(), ["a"]);
+        assert!(roster.restore_due_screens(second));
+        assert!(roster.next_screen_refresh().is_none());
+        assert_eq!(roster.screens().len(), 2);
     }
 
     #[test]
@@ -389,7 +530,7 @@ mod tests {
             },
         )];
         for _ in 0..2 {
-            roster.sample_screens(false, &stalled);
+            roster.sample_screens(false, &stalled, Instant::now());
         }
         let prior = roster.screen_tracks();
         assert_eq!(roster.screens().len(), 1);
@@ -397,11 +538,24 @@ mod tests {
         assert!(!prior.contains(&"a".to_string()));
         roster.update(vec![alice.clone()]);
         assert_eq!(roster.screen_tracks(), prior);
-        roster.sample_screens(false, &[]);
+        roster.sample_screens(false, &[], Instant::now());
+        let until = roster.next_screen_refresh().unwrap();
+        assert!(!roster.restore_due_screens(until - Duration::from_millis(1)));
+        assert!(roster.restore_due_screens(until));
+        assert!(!roster.restore_due_screens(until));
+        assert_eq!(roster.next_screen_refresh(), None);
         assert_eq!(roster.screens().len(), 2);
         assert_eq!(roster.restored_layers(&prior).len(), 1);
+        for _ in 0..2 {
+            roster.sample_screens(false, &stalled, until);
+        }
+        assert_eq!(roster.screens().len(), 1);
+        let last = until + Duration::from_secs(2);
+        assert_eq!(roster.next_screen_refresh(), Some(last));
+        assert!(roster.restore_due_screens(last));
+        assert_eq!(roster.restored_layers(&prior).len(), 1);
         for _ in 0..3 {
-            roster.sample_screens(false, &stalled);
+            roster.sample_screens(false, &stalled, Instant::now());
             assert_eq!(roster.screens().len(), 2);
         }
         alice.tracks[0].muted = true;
@@ -409,12 +563,15 @@ mod tests {
         alice.tracks[0].muted = false;
         roster.update(vec![alice.clone()]);
         for _ in 0..2 {
-            roster.sample_screens(false, &stalled);
+            roster.sample_screens(false, &stalled, Instant::now());
         }
         assert_eq!(roster.screens().len(), 1);
+        let pending = roster.next_screen_refresh().unwrap();
         alice.tracks[0].muted = true;
         roster.update(vec![alice]);
-        roster.sample_screens(false, &[]);
+        assert_eq!(roster.next_screen_refresh(), None);
+        assert!(!roster.restore_due_screens(pending));
+        roster.sample_screens(false, &[], Instant::now());
         assert!(!roster.screen_tracks().contains(&"a".to_string()));
     }
 
@@ -429,7 +586,7 @@ mod tests {
         let alice = roster.peer("alice").unwrap().clone();
         roster.watch(&alice, true).unwrap();
         let slot = roster.screens().pop().unwrap().2;
-        roster.sample_screens(true, &[]);
+        roster.sample_screens(true, &[], Instant::now());
         let healthy = [(
             "a".into(),
             ScreenStats {
@@ -439,7 +596,12 @@ mod tests {
             },
         )];
         for _ in 0..2 {
-            assert!(roster.sample_screens(false, &healthy).1.is_empty());
+            assert!(
+                roster
+                    .sample_screens(false, &healthy, Instant::now())
+                    .1
+                    .is_empty()
+            );
         }
         member.tracks[0].muted = true;
         roster.update(vec![member.clone()]);
@@ -454,9 +616,20 @@ mod tests {
         assert!(roster.restored_layers(&roster.screen_tracks()).is_empty());
         assert!(Arc::ptr_eq(&roster.screens()[0].2, &slot));
         for _ in 0..2 {
-            assert!(roster.sample_screens(false, &healthy).1.is_empty());
+            assert!(
+                roster
+                    .sample_screens(false, &healthy, Instant::now())
+                    .1
+                    .is_empty()
+            );
         }
-        assert_eq!(roster.sample_screens(false, &healthy).1.len(), 1);
+        assert_eq!(
+            roster
+                .sample_screens(false, &healthy, Instant::now())
+                .1
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -468,7 +641,7 @@ mod tests {
         roster.update(vec![participant("alice", "a")]);
         let alice = roster.peer("alice").unwrap().clone();
         roster.watch(&alice, true).unwrap();
-        assert_eq!(roster.sample_screens(true, &[]).1.len(), 1);
+        assert_eq!(roster.sample_screens(true, &[], Instant::now()).1.len(), 1);
         let readings = [(
             "a".into(),
             ScreenStats {
@@ -477,7 +650,12 @@ mod tests {
             },
         )];
         for _ in 0..3 {
-            assert!(roster.sample_screens(false, &readings).1.is_empty());
+            assert!(
+                roster
+                    .sample_screens(false, &readings, Instant::now())
+                    .1
+                    .is_empty()
+            );
         }
     }
 
@@ -510,12 +688,17 @@ mod tests {
                 ..Default::default()
             },
         )];
-        let (changed, mut requests) = roster.sample_screens(false, &readings);
+        let (changed, mut requests) = roster.sample_screens(false, &readings, Instant::now());
         assert!(changed);
         assert_eq!(requests.len(), 1);
         check(requests.pop().unwrap(), "a", lk::VideoQuality::Low);
-        assert!(roster.sample_screens(false, &readings).1.is_empty());
-        let (_, mut requests) = roster.sample_screens(true, &readings);
+        assert!(
+            roster
+                .sample_screens(false, &readings, Instant::now())
+                .1
+                .is_empty()
+        );
+        let (_, mut requests) = roster.sample_screens(true, &readings, Instant::now());
         assert_eq!(requests.len(), 1);
         check(requests.pop().unwrap(), "b", lk::VideoQuality::Low);
         check(

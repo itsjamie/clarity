@@ -1887,7 +1887,9 @@ for (const profile of ['text', 'motion'] as const) test('isolated native screen 
           throw error;
         }
         expect(await enabled()).toEqual([true, true]);
-        console.log(profile, 'resume', cycle, 'verified after', Date.now() - start, 'ms');
+        const signals = read().slice(resume);
+        const recovery = signals.includes('Retrying screen') ? 'retried' : signals.includes('Refreshing screen') ? 'refreshed' : 'direct';
+        console.log(profile, 'resume', cycle, 'verified after', Date.now() - start, 'ms', recovery);
         const fresh = read().length;
         await Promise.all([wait(frame, fresh), wait('ScreenSound', fresh)]);
         expect(read().slice(resume)).not.toContain('Recovering');

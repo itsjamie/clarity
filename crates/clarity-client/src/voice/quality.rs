@@ -73,7 +73,7 @@ impl Roster {
                     startup,
                     paused: false,
                     ..
-                } if *startup != super::FirstFrame::Refreshing
+                } if !startup.refreshing()
                     && *quality != ScreenQuality::Auto
                     && !prior.contains(sid) =>
                 {
@@ -111,6 +111,7 @@ impl Roster {
         &mut self,
         speech: bool,
         readings: &[(String, ScreenStats)],
+        now: super::Instant,
     ) -> (bool, Vec<Out>) {
         let mut changed = false;
         let mut requests = Vec::new();
@@ -130,7 +131,7 @@ impl Roster {
                 .iter()
                 .find_map(|(id, sample)| (!*paused && id == sid).then_some(*sample));
             let decision = quality.sample(speech, next);
-            let progress = startup.sample(next);
+            let progress = startup.sample(next, now);
             changed |= progress != *startup;
             *startup = progress;
             if decision.layer() != quality.layer() {

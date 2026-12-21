@@ -239,7 +239,7 @@ fn quality_controls(ui: &mut egui::Ui, member: &VoicePeer) -> Option<VoiceComman
         })
         .inner;
     if !paused {
-        if matches!(startup, clarity_client::voice::FirstFrame::Refreshing) {
+        if startup.refreshing() {
             ui.small("Restarting video…");
         }
         if let ScreenQuality::Limited { speech, .. } = quality {

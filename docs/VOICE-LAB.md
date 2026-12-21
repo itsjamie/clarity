@@ -934,6 +934,9 @@ no display sound or colored frames during the paused sample. Resume
 must restore both tracks and deliver the new color and display audio
 twice without reconnecting. The logged time runs from the resume action
 through the first successful checks, including Playwright polling.
+The log marks a cycle `direct` if the native roster reported no video
+subscription restart before the checks passed, `refreshed` for one
+restart and `retried` for a second attempt.
 It is not a glass-to-glass latency measurement. Stop must release the
 browser capture tracks. Removing the native viewer must end its process
 cleanly. A timeout waiting for resumed media logs the number of frames

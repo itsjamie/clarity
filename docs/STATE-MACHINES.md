@@ -915,10 +915,16 @@ There is no automatic redial. The next user action can open a new socket.
   Missing on a two-second sample with incoming video but no decoded frame.
   No traffic resets the streak. A second consecutive missing sample
   enters Refreshing. The desktop shows Restarting video and unsubscribes
-  only that video for one feedback interval, retiring its decoder route.
-  The next tick restores the subscription and selected layer and enters
-  Done. The first decoded frame also enters Done. Pause resets to Waiting
-  and cancels a pending return. Removal discards the machine.
+  only that video, retiring its decoder route. After 500 ms the call
+  restores the subscription and selected layer and enters RetryWaiting.
+  Two more consecutive samples with traffic and no decoded frame move
+  through RetryMissing to a final Refreshing attempt. This waits two
+  seconds, then restores video and enters Done. Successful decode ends
+  monitoring in Done. No traffic clears the streak within the current
+  attempt. Feedback cannot shorten or extend either timer. The call loop
+  checks the earliest current deadline and restores only due screens.
+  Pause resets to Waiting and cancels a pending return. Removal discards
+  the machine and deadline.
 - [GStreamer 1.22 screen negotiation](../crates/clarity-media/src/voice_sdp.rs)
   keeps source-free, stopped media lines reusable inside webrtcbin. The
   publisher unlinks capture before marking the pending local offer. It

@@ -402,12 +402,12 @@ the receiver and working audio. No video frame decoded in 18 seconds.
 
 Replacing the decoder alone after two consecutive intervals of traffic
 without a first frame failed on Text resume 13 with 271 outbound frames.
-The viewer now drops the affected video subscription for one feedback
-interval and restores it with its selected layer. This happens once per
+The first subscription fix dropped the affected video for one feedback
+interval and restored it with its selected layer. This happened once per
 watch or resume. Tests cover continued display audio and a second video,
 restoring the bandwidth cap and cancelling the return on pause.
 
-The final local CI-style run passed 24 Text and 24 Motion resumes with
+That version passed 24 Text and 24 Motion resumes in a local CI-style run with
 the optimized Windows peer and 1080p synthetic browser sources. Of 48
 first checks, 45 completed within one second. The remaining checks took
 1.914, 5.931 and 6.955 seconds including polling. Each resume produced
@@ -415,6 +415,25 @@ two matching frames and display audio without a voice reconnect.
 The lab did not count subscription refreshes, so the timings alone
 cannot identify which resumes used recovery. Hosted Windows CI and
 installed viewers on independent networks remain unverified.
+
+Moving the video resubscription to an independent 500 ms timer reduced
+the wait after detecting a stall. The lab recorded a refresh on Text
+resume 9 and Motion resume 8, verified after 4.935 and 5.952 seconds
+respectively. Text resume 23 still timed out after 18 seconds with
+268 frames sent, incoming video traffic and working audio.
+
+The viewer now allows one final two-second refresh only after two more
+samples show traffic without a decoded frame. Unit tests cover separate
+deadlines for two screens, cancellation on pause or replacement, and
+the two-attempt limit. The first local run passed all 48 resumes without
+triggering either refresh.
+
+After rebuilding the optimized Windows peer, Chromium passed another
+24 Text and 24 Motion resumes on the local relay. Of 48 first checks,
+45 finished within one second including polling. Text resume 5 took
+5.931 seconds with one refresh and Text resume 16 took 10.972 seconds
+with both attempts. Motion resume 16 took 1.902 seconds without a
+refresh. These delays remain visible even when recovery succeeds.
 
 ### Browser recovery
 

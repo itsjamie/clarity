@@ -46,7 +46,7 @@ mod quality;
 pub use clarity_media::{PacketLoss, ScreenStats};
 pub use quality::ScreenQuality;
 mod screens;
-pub use screens::{FirstFrame, RemoteScreen, WATCH_LIMIT};
+pub use screens::{FirstFrame, RefreshAttempt, RemoteScreen, WATCH_LIMIT};
 mod press;
 use press::Transmission;
 pub use press::{VoicePress, VoiceRelease, voice_press};
@@ -315,7 +315,7 @@ impl MicGate {
 // The command port is handed to the UI only with the matching ICE event.
 // A queued unmute or key press cannot cross a transport generation.
 enum Delivery {
-    Event(VoiceEvent),
+    Event(Box<VoiceEvent>),
     Ready(mpsc::Sender<VoiceCommand>, Hearing),
 }
 
@@ -389,7 +389,7 @@ struct Events<F> {
 }
 impl<F: Fn()> Events<F> {
     fn emit(&self, event: VoiceEvent) {
-        self.deliver(Delivery::Event(event));
+        self.deliver(Delivery::Event(Box::new(event)));
     }
     fn deliver(&self, event: Delivery) {
         if self.tx.send(event).is_ok() {
@@ -568,6 +568,7 @@ impl VoiceCall {
                 }
             }
             Delivery::Event(event) => {
+                let event = *event;
                 if matches!(
                     event,
                     VoiceEvent::Recovering | VoiceEvent::AudioUnavailable | VoiceEvent::Ended
@@ -1073,6 +1074,7 @@ impl Heartbeat {
 enum Input {
     Tick,
     Feedback,
+    RestoreScreens,
     Release,
     Command(VoiceCommand),
     Publisher(VoiceTxEvent),
@@ -1107,12 +1109,27 @@ async fn drive(
         let input = tokio::select! {
             _ = ping.tick() => Input::Tick,
             _ = feedback.tick() => Input::Feedback,
+            // Recompute after every roster change. Nothing spawned here can
+            // outlive a pause, unwatch or replacement subscription.
+            _ = async {
+                match roster.next_screen_refresh() {
+                    Some(until) => tokio::time::sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            } => Input::RestoreScreens,
             command = commands.recv() => Input::Command(command.ok_or(LOST)?),
             event = call.next() => event?,
             event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
             signal = receive(socket) => Input::Signal(Box::new(signal?)),
         };
         match input {
+            Input::RestoreScreens => {
+                let prior = roster.screen_tracks();
+                if roster.restore_due_screens(Instant::now()) {
+                    roster.reconcile_screens(socket, &receiver, prior).await?;
+                    events.emit(VoiceEvent::Roster(roster.snapshot()));
+                }
+            }
             Input::Feedback => {
                 if share.expired(Instant::now()) {
                     return Err(LOST);
@@ -1123,7 +1140,7 @@ async fn drive(
                 }
                 let (speech, readings) = receiver.screen_stats();
                 let prior = roster.screen_tracks();
-                let (changed, requests) = roster.sample_screens(speech, &readings);
+                let (changed, requests) = roster.sample_screens(speech, &readings, Instant::now());
                 if prior != roster.screen_tracks() {
                     roster.reconcile_screens(socket, &receiver, prior).await?;
                 }
@@ -1627,7 +1644,8 @@ mod tests {
             level: 1.5
         }));
         assert_eq!(call.level(&peer), 1.0);
-        tx.send(Delivery::Event(VoiceEvent::Recovering)).unwrap();
+        tx.send(Delivery::Event(Box::new(VoiceEvent::Recovering)))
+            .unwrap();
         let (new, mut new_rx) = mpsc::channel(4);
         tx.send(Delivery::Ready(new, Hearing::Deafened)).unwrap();
         assert_eq!(call.try_recv(), Ok(VoiceEvent::Recovering));
