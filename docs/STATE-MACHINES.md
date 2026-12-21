@@ -346,6 +346,11 @@ There is no automatic redial. The next user action can open a new socket.
   Cancellation drops either handle and returns to Ready. Late replies
   cannot affect a later scan. A busy setup or missing selected endpoint
   blocks join. Each call snapshots its microphone and output routes.
+  Processing support starts Unknown. A scan enters Available or Unavailable
+  independently of device enumeration. The first successful probe enables
+  the controls with both effects off. A refresh retains choices while the
+  plugin stays available. Losing it clears the effects. The mic test and
+  call use the same settings, fixed before capture starts.
 - [Microphone test](../crates/clarity-media/src/voice_test.rs) creates a
   private Measuring meter at zero. Each S16LE buffer replaces the peak.
   Stop, failure, end of stream or timeout after ten seconds enters

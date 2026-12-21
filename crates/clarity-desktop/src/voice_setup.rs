@@ -1,6 +1,8 @@
 //! Call routes are chosen before joining. Only an explicit test opens
 //! capture here. Device identifiers never leave this desktop.
-use clarity_client::voice::{AudioDevice, MicTest, VoiceDevices, VoiceInput, VoiceOutput};
+use clarity_client::voice::{
+    AudioDevice, MicTest, VoiceDevices, VoiceInput, VoiceOutput, VoiceProcessing,
+};
 use std::time::Duration;
 use tokio::sync::oneshot::{self, error::TryRecvError};
 
@@ -9,7 +11,41 @@ pub(super) struct Setup {
     devices: VoiceDevices,
     input: Option<AudioDevice>,
     output: Option<AudioDevice>,
-    task: Task<oneshot::Receiver<Result<VoiceDevices, String>>, MicTest>,
+    processing: Processing,
+    task: Task<oneshot::Receiver<Scan>, MicTest>,
+}
+
+struct Scan {
+    endpoints: Result<VoiceDevices, String>,
+    dsp: bool,
+}
+
+/// Unknown before the first scan. A scan can find the plugin even without
+/// an endpoint provider. Available retains user choices on refresh.
+/// Unavailable removes the controls. Rediscovery starts with effects off.
+#[derive(Default)]
+enum Processing {
+    #[default]
+    Unknown,
+    Available(VoiceProcessing),
+    Unavailable,
+}
+
+impl Processing {
+    fn discovered(&mut self, supported: bool) {
+        *self = if supported {
+            Self::Available(self.settings())
+        } else {
+            Self::Unavailable
+        };
+    }
+
+    fn settings(&self) -> VoiceProcessing {
+        match self {
+            Self::Available(settings) => *settings,
+            _ => VoiceProcessing::OFF,
+        }
+    }
 }
 
 /// Ready, ScanFailed and TestEnded accept a scan or a local test.
@@ -75,9 +111,10 @@ fn select(ui: &mut egui::Ui, label: &str, choice: &mut Option<AudioDevice>, list
 
 impl Setup {
     fn input(&self) -> VoiceInput {
-        self.input
-            .clone()
-            .map_or(VoiceInput::Microphone, VoiceInput::Selected)
+        VoiceInput::Microphone {
+            device: self.input.clone(),
+            processing: self.processing.settings(),
+        }
     }
 
     pub(super) fn routes(&self) -> Option<(VoiceInput, VoiceOutput)> {
@@ -101,9 +138,18 @@ impl Setup {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
         if let Task::Scanning(rx) = &mut self.task {
             match rx.try_recv() {
-                Ok(Ok(devices)) => {
-                    self.devices = devices;
-                    self.task.apply(Action::Scanned);
+                Ok(scan) => {
+                    self.processing.discovered(scan.dsp);
+                    match scan.endpoints {
+                        Ok(devices) => {
+                            self.devices = devices;
+                            self.task.apply(Action::Scanned);
+                        }
+                        Err(_) => {
+                            self.devices = VoiceDevices::default();
+                            self.task.apply(Action::ScanFailed);
+                        }
+                    }
                 }
                 Err(TryRecvError::Empty) => {
                     ui.label("Looking for audio devices...");
@@ -138,7 +184,10 @@ impl Setup {
                 let (tx, rx) = oneshot::channel();
                 self.task.apply(Action::Scan(rx));
                 rt.spawn_blocking(move || {
-                    let _ = tx.send(VoiceDevices::discover());
+                    let _ = tx.send(Scan {
+                        dsp: VoiceProcessing::supported(),
+                        endpoints: VoiceDevices::discover(),
+                    });
                 });
                 ui.ctx().request_repaint();
             }
@@ -156,6 +205,18 @@ impl Setup {
                 ui.ctx().request_repaint();
             }
         });
+        if let Processing::Available(processing) = &mut self.processing {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut processing.noise_suppression, "Noise suppression");
+                ui.checkbox(&mut processing.automatic_gain, "Automatic microphone gain");
+            });
+        } else if matches!(self.processing, Processing::Unknown) {
+            ui.small("Find devices to check for microphone processing support.");
+        } else {
+            ui.small(
+                "Noise suppression and automatic gain require the GStreamer webrtcdsp plugin.",
+            );
+        }
         if matches!(self.task, Task::ScanFailed) {
             ui.label("Could not list devices. Retry or choose system defaults.");
         }
@@ -171,6 +232,26 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rediscovery_does_not_enable_processing_without_a_new_choice() {
+        let mut setup = Setup::default();
+        assert!(setup.input() == VoiceInput::DEFAULT);
+        setup.processing.discovered(true);
+        let Processing::Available(prefs) = &mut setup.processing else {
+            panic!("missing controls")
+        };
+        prefs.noise_suppression = true;
+        let chosen = setup.input();
+        assert!(chosen != VoiceInput::DEFAULT);
+        setup.processing.discovered(true);
+        assert!(setup.routes().unwrap().0 == chosen);
+        setup.processing.discovered(false);
+        assert!(matches!(setup.processing, Processing::Unavailable));
+        assert!(setup.input() == VoiceInput::DEFAULT);
+        setup.processing.discovered(true);
+        assert!(setup.input() == VoiceInput::DEFAULT);
+    }
 
     #[test]
     fn missing_selection_requires_explicit_replacement() {

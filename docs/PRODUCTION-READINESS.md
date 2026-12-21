@@ -105,8 +105,14 @@ do not establish a public concurrency or bandwidth guarantee.
   All IDs round-tripped in NULL state without opening devices. Synthetic
   tests checked the meter, cancellation and timeout. The local native
   peer and Chromium exchanged voice with synthetic devices.
+- [x] Optional desktop noise suppression and automatic microphone gain.
+  Windows GStreamer 1.28.9, synthetic 48 kHz mono PCM, four seconds per
+  signal. Over the last second, white-noise RMS fell from 1513 to 364
+  with suppression. Quiet sine RMS rose from 231 to 771 with gain control
+  (signed 16-bit units). The processed native peer passed the local
+  Chromium audio, mute, deafen, push-to-talk and removal checks.
 - [ ] Verify real microphone and speaker routing, device loss, denied
-  permissions and Linux discovery. Check audio processing, speech detection,
+  permissions and Linux discovery. Check speech quality, echo cancellation, speech detection,
   automatic recovery, forced TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,

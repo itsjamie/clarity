@@ -49,6 +49,14 @@ input and shows a level meter for up to ten seconds. You can stop
 early. The test discards samples locally without playback or upload.
 Device discovery and the microphone test must finish before joining.
 
+**Find devices** also checks for GStreamer's `webrtcdsp` plugin. Where
+available, **Noise suppression** reduces steady background sounds and
+**Automatic microphone gain** adjusts the level. Both start off. Try
+each with the local meter before joining. These settings apply to the
+microphone, including push-to-talk. They leave incoming audio and screen
+sharing alone. Leave the call to change them. If the plugin is missing,
+voice and the meter still work without these effects.
+
 When the server [enables voice](VOICE-LAB.md#opt-in-clarity-integration),
 select **Join voice** beside a channel. You start muted.
 Use **Unmute microphone** to speak through the chosen microphone.

@@ -431,15 +431,12 @@ mod tests {
         let mut call = Call::Muted(1);
         let (release, press) = voice_press();
         drop(release);
-        assert!(
-            call.transition(Press(VoiceInput::Microphone, press))
-                .is_none()
-        );
+        assert!(call.transition(Press(VoiceInput::DEFAULT, press)).is_none());
         assert!(matches!(call, Call::Muted(1)));
         let (release, press) = voice_press();
         assert!(matches!(
-            call.transition(Press(VoiceInput::Test, press)),
-            Some(VoiceCommand::Hold(VoiceInput::Test, _))
+            call.transition(Press(VoiceInput::TEST, press)),
+            Some(VoiceCommand::Hold(VoiceInput::TEST, _))
         ));
         assert!(matches!(call, Call::Opening(1)));
         drop(release);
@@ -448,10 +445,7 @@ mod tests {
         assert!(matches!(call, Call::Muted(1)));
         let (_release, press) = voice_press();
         call.transition(Deafen);
-        assert!(
-            call.transition(Press(VoiceInput::Microphone, press))
-                .is_none()
-        );
+        assert!(call.transition(Press(VoiceInput::DEFAULT, press)).is_none());
         assert!(matches!(call, Call::Deafening(1)));
     }
 
@@ -467,7 +461,7 @@ mod tests {
             assert!(call.transition(Undeafen).is_none());
             call.transition(Event(E::Deafened));
             assert!(matches!(call, Call::Deafened(1)));
-            assert!(call.transition(Unmute(VoiceInput::Microphone)).is_none());
+            assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
             assert!(matches!(
                 call.transition(Undeafen),
                 Some(VoiceCommand::Deafen(false))
@@ -539,17 +533,17 @@ mod tests {
         assert!(call.can_join());
         assert!(call.transition(Join(1)).is_none());
         assert!(!call.can_join());
-        assert!(call.transition(Unmute(VoiceInput::Microphone)).is_none());
+        assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
         call.transition(Event(E::Connected));
         assert!(matches!(call, Call::Muted(1)));
         call.transition(Event(E::Publishing));
         assert!(matches!(call, Call::Muted(1)));
         assert!(matches!(
-            call.transition(Unmute(VoiceInput::Test)),
-            Some(VoiceCommand::Unmute(VoiceInput::Test))
+            call.transition(Unmute(VoiceInput::TEST)),
+            Some(VoiceCommand::Unmute(VoiceInput::TEST))
         ));
         assert!(matches!(call, Call::Opening(1)));
-        assert!(call.transition(Unmute(VoiceInput::Microphone)).is_none());
+        assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
         call.transition(Event(E::Publishing));
         call.transition(Event(E::Audio {
             peer: VoicePeer {
@@ -562,7 +556,7 @@ mod tests {
         assert!(matches!(call, Call::Live(1)));
         assert!(matches!(call.transition(Mute), Some(VoiceCommand::Mute)));
         assert!(matches!(call, Call::Muting(1)));
-        assert!(call.transition(Unmute(VoiceInput::Microphone)).is_none());
+        assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
         call.transition(Event(E::Muted));
         assert!(matches!(call, Call::Muted(1)));
     }
@@ -573,8 +567,8 @@ mod tests {
             call.transition(Event(E::InputFailed));
             assert!(matches!(call, Call::InputFailed(1)));
             assert!(matches!(
-                call.transition(Unmute(VoiceInput::Microphone)),
-                Some(VoiceCommand::Unmute(VoiceInput::Microphone))
+                call.transition(Unmute(VoiceInput::DEFAULT)),
+                Some(VoiceCommand::Unmute(VoiceInput::DEFAULT))
             ));
             assert!(matches!(call, Call::Opening(1)));
         }

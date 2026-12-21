@@ -54,6 +54,14 @@ async fn main() {
         || {},
     );
     let mut peers: Vec<VoicePeer> = vec![];
+    let processing = if VoiceProcessing::supported() {
+        VoiceProcessing {
+            noise_suppression: true,
+            automatic_gain: true,
+        }
+    } else {
+        VoiceProcessing::OFF
+    };
     let mut held = None;
     loop {
         tokio::select! {
@@ -61,15 +69,15 @@ async fn main() {
                 Some("tap")=>{
                     let (release, press) = voice_press();
                     drop(release);
-                    assert!(call.send(VoiceCommand::Hold(VoiceInput::Test,press)));
+                    assert!(call.send(VoiceCommand::Hold(VoiceInput::Test(processing),press)));
                 }
                 Some("hold")=>{
                     let (release,press)=voice_press();
                     held=Some(release);
-                    assert!(call.send(VoiceCommand::Hold(VoiceInput::Test,press)));
+                    assert!(call.send(VoiceCommand::Hold(VoiceInput::Test(processing),press)));
                 }
                 Some("release")=>drop(held.take().expect("active key")),
-                Some("speak")=>assert!(call.send(VoiceCommand::Unmute(VoiceInput::Test))),
+                Some("speak")=>assert!(call.send(VoiceCommand::Unmute(VoiceInput::Test(processing)))),
                 Some("quiet")=>assert!(call.send(VoiceCommand::Volume{sid:peers[0].sid.clone(),level:0.0})),
                 Some("restore")=>assert!(call.send(VoiceCommand::Volume{sid:peers[0].sid.clone(),level:1.0})),
                 Some("deafen")=>assert!(call.send(VoiceCommand::Deafen(true))),

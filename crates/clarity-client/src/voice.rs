@@ -1,7 +1,9 @@
 //! Audio-only LiveKit signaling over a Clarity-controlled group lease.
 //! A call owns its sockets and media, including during negotiation.
 use crate::presence::{GroupSession, PresenceConfig};
-pub use clarity_media::{AudioDevice, MicTest, VoiceDevices, VoiceInput, VoiceOutput};
+pub use clarity_media::{
+    AudioDevice, MicTest, VoiceDevices, VoiceInput, VoiceOutput, VoiceProcessing,
+};
 use clarity_media::{VoicePublisher, VoiceReceiver, VoiceRxEvent, VoiceTxEvent};
 use clarity_protocol::{GroupCommand, GroupReply, IceConfiguration};
 use futures_util::{SinkExt, StreamExt};

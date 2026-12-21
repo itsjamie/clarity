@@ -156,6 +156,13 @@ browser suite and this peer have independent admission budgets and
 credential lifetimes. The example accepts one invitation
 on stdin and uses a disposable identity. Keep tracing and video off.
 
+The native peer enables both noise suppression and automatic gain when
+the WebRTC audio processing plugin is available. Run
+`cargo test -p clarity-media --lib voice_processing -- --nocapture` to
+measure generated noise and tone levels. The signal tests skip when the
+plugin is absent. Check for both printed RMS measurements before claiming
+processing coverage. These tests cannot assess real speech quality.
+
 The Windows loopback run paired Chromium and a native GStreamer peer
 through the Clarity proxy. Both decoded synthetic audio. The native
 peer began listening with no publisher. After 21 seconds it requested

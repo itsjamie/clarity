@@ -42,6 +42,8 @@ mod stats;
 mod teardown;
 mod voice_devices;
 pub use voice_devices::{AudioDevice, VoiceDevices};
+mod voice_processing;
+pub use voice_processing::VoiceProcessing;
 mod voice_rx;
 mod voice_test;
 mod voice_tx;

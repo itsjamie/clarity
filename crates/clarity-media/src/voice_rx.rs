@@ -414,7 +414,7 @@ mod tests {
             expires_at: String::new(),
         };
         let (subscriber, mut incoming) = VoiceReceiver::new(&ice, VoiceOutput::Test).unwrap();
-        let (publisher, mut outgoing) = VoicePublisher::new(&ice, VoiceInput::Test).unwrap();
+        let (publisher, mut outgoing) = VoicePublisher::new(&ice, VoiceInput::TEST).unwrap();
         let offer = publisher.offer().await.unwrap();
         let answer = subscriber.answer(&offer).await.unwrap();
         assert!(answer.contains("a=recvonly"));

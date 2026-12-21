@@ -1,5 +1,5 @@
 //! A voice-only upstream. No shared audio or video enters this pipeline.
-use crate::{broadcast::CandidateQueue, ice::ice_endpoints};
+use crate::{VoiceProcessing, broadcast::CandidateQueue, ice::ice_endpoints};
 use clarity_protocol::IceConfiguration;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_sdp::SDPMessage;
@@ -10,24 +10,42 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum VoiceInput {
-    Microphone,
-    Selected(crate::AudioDevice),
-    Test,
+    Microphone {
+        device: Option<crate::AudioDevice>,
+        processing: VoiceProcessing,
+    },
+    Test(VoiceProcessing),
 }
 
 impl VoiceInput {
+    pub const DEFAULT: Self = Self::Microphone {
+        device: None,
+        processing: VoiceProcessing::OFF,
+    };
+    pub const TEST: Self = Self::Test(VoiceProcessing::OFF);
+
+    pub(crate) fn processing(&self) -> VoiceProcessing {
+        match self {
+            Self::Microphone { processing, .. } | Self::Test(processing) => *processing,
+        }
+    }
+
     pub(crate) fn source(&self) -> &'static str {
         match self {
-            Self::Test => "audiotestsrc is-live=true volume=0.15",
+            Self::Test(_) => "audiotestsrc is-live=true volume=0.15",
             _ if cfg!(windows) => "wasapi2src low-latency=true",
             _ => "pulsesrc",
         }
     }
 
     pub(crate) fn configure(&self, source: &gst::Element) -> Result<(), ()> {
-        if let Self::Selected(device) = self {
+        if let Self::Microphone {
+            device: Some(device),
+            ..
+        } = self
+        {
             device.apply(source)?;
         }
         Ok(())
@@ -72,12 +90,13 @@ impl VoicePublisher {
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
         crate::ensure_gstreamer().map_err(|_| START_ERROR)?;
         let source = input.source();
+        let chain = input.processing().chain();
         // RFC 7587 requires a two-channel rtpmap even for a mono input.
         // Isolate source shutdown from a blocked WebRTC sink during negotiation.
         let description = format!(
             "webrtcbin name=peer bundle-policy=max-bundle \
              {source} name=input ! queue max-size-buffers=2 leaky=downstream \
-             ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=1 \
+             ! {chain} \
              ! volume name=gain ! opusenc bitrate=32000 audio-type=voice inband-fec=true packet-loss-percentage=10 dtx=true \
              ! rtpopuspay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,payload=111 \
              ! peer.sink_0"
@@ -89,7 +108,7 @@ impl VoicePublisher {
         // The pipeline must keep time while the microphone clock is stopped.
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
         let peer = pipeline.by_name("peer").ok_or(START_ERROR)?;
-        if matches!(input, VoiceInput::Test) {
+        if matches!(input, VoiceInput::Test(_)) {
             crate::ice::loopback_only(&peer)?;
         }
         let gain = pipeline.by_name("gain").ok_or(START_ERROR)?;
@@ -285,7 +304,7 @@ mod tests {
             ice_servers: vec![],
             expires_at: String::new(),
         };
-        let (publisher, _) = VoicePublisher::new(&ice, VoiceInput::Test).unwrap();
+        let (publisher, _) = VoicePublisher::new(&ice, VoiceInput::TEST).unwrap();
         let offer = publisher.offer().await.unwrap();
         assert!(offer.contains("m=audio "));
         assert!(!offer.contains("m=video "));

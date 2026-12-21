@@ -56,9 +56,10 @@ impl MicTest {
     ) -> Result<gst::Pipeline, String> {
         crate::ensure_gstreamer().map_err(|_| UNAVAILABLE)?;
         let pipeline = gst::parse::launch(&format!(
-            "{} name=input ! audioconvert ! audio/x-raw,format=S16LE \
+            "{} name=input ! {} \
              ! fakesink name=meter sync=false enable-last-sample=false",
-            input.source()
+            input.source(),
+            input.processing().chain()
         ))
         .map_err(|_| UNAVAILABLE)?
         .downcast::<gst::Pipeline>()
@@ -156,9 +157,36 @@ mod tests {
     }
 
     #[test]
+    fn microphone_meter_uses_the_selected_processing() {
+        if !crate::VoiceProcessing::supported() {
+            return;
+        }
+        let (tx, _) = mpsc::sync_channel(1);
+        let meter = Arc::new(Mutex::new(Meter::Measuring(0.0)));
+        let input = VoiceInput::Test(crate::VoiceProcessing {
+            noise_suppression: true,
+            automatic_gain: true,
+        });
+        let pipeline = MicTest::pipeline(input, meter, tx).unwrap();
+        let dsp = pipeline.by_name("processing").unwrap();
+        assert!(dsp.property::<bool>("noise-suppression"));
+        assert!(dsp.property::<bool>("gain-control"));
+        assert_eq!(
+            dsp.static_pad("src")
+                .unwrap()
+                .peer()
+                .unwrap()
+                .parent_element()
+                .unwrap()
+                .name(),
+            "meter"
+        );
+    }
+
+    #[test]
     fn synthetic_input_registers_and_dropping_the_check_stops_capture() {
         crate::ensure_gstreamer().unwrap();
-        let test = MicTest::start(VoiceInput::Test).unwrap();
+        let test = MicTest::start(VoiceInput::TEST).unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         while test.peak().unwrap() <= 0.0 {
             assert!(Instant::now() < deadline);
@@ -175,7 +203,7 @@ mod tests {
     #[test]
     fn synthetic_input_times_out_without_ui_polling() {
         crate::ensure_gstreamer().unwrap();
-        let test = MicTest::start_for(VoiceInput::Test, Duration::from_millis(250)).unwrap();
+        let test = MicTest::start_for(VoiceInput::TEST, Duration::from_millis(250)).unwrap();
         thread::sleep(Duration::from_secs(1));
         assert_eq!(test.peak(), None);
     }
