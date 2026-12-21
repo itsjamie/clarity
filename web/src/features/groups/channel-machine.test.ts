@@ -111,6 +111,17 @@ describe('channel messages', () => {
     expect(unreadRefresh({ ...chat, query: { ...history, type: 'searchMessages', query: 'game' } }, ready, pushed)).toBeUndefined();
   });
 
+  it('rechecks edits on manual refresh even when the unread count stays unchanged', () => {
+    const chat = channelAfter(closed, request(history), ready, reply());
+    if (chat.kind !== 'page') throw Error('Expected open history');
+    const manual = transition(ready, { kind: 'request', requestId: 7, command: { type: 'list', source: 'manual' } });
+    expect(unreadRefresh(chat, manual, manual)).toBeUndefined();
+    expect(unreadRefresh(chat, manual, ready)).toBe(chat.query);
+    expect(unreadRefresh(chat, manual, { ...ready, groups: [] })).toBeUndefined();
+    expect(unreadRefresh({ ...chat, query: { ...history, before: 'older' } }, manual, ready)).toBeUndefined();
+    expect(unreadRefresh({ ...chat, query: { ...history, type: 'searchMessages', query: 'game' } }, manual, ready)).toBeUndefined();
+  });
+
   it('catches unread changes on a solicited list without chaining more history reads', () => {
     const chat = channelAfter(closed, request(history), ready, reply());
     if (chat.kind !== 'page') throw Error('Expected open history');

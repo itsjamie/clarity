@@ -52,10 +52,15 @@ interface View {
   notice: Notice;
 }
 
+// The local origin belongs to the pending request only. Both forms
+// serialize as the same list command.
+export type LocalCommand = GroupCommand | { type: 'list'; source: 'manual' };
+
 /**
  * Each socket starts connecting. Challenge -> authenticating, ready -> loading.
  * Only the matching initial response reveals the view. Ready allows one request
  * at a time. Refresh keeps the previous view and never replays a mutation.
+ * Only the matching manual list reply forces a latest-page reread.
  * Only matching block, device and issuance commands reveal private lists or codes.
  * Socket-local snapshot zero updates ready or pending groups only. It never
  * resolves a request or reveals a new notice. Channel commands preserve
@@ -77,12 +82,12 @@ export type GroupsState =
   | { kind: 'loading'; requestId: number }
   | { kind: 'recovered'; publicKey: string }
   | ({ kind: 'ready' } & View)
-  | ({ kind: 'pending'; requestId: number; command: GroupCommand } & View)
+  | ({ kind: 'pending'; requestId: number; command: LocalCommand } & View)
   | { kind: 'failed'; error: GroupError | 'connection' | 'accessChanged' };
 
 export type GroupsEvent =
   | { kind: 'challenge' }
-  | { kind: 'request'; requestId: number; command: GroupCommand }
+  | { kind: 'request'; requestId: number; command: LocalCommand }
   | { kind: 'response'; response: GroupResponse; linked?: boolean }
   | { kind: 'dismiss' }
   | { kind: 'disconnect' | 'accessChanged' };

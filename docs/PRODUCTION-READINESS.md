@@ -424,6 +424,10 @@ do not establish a public concurrency or bandwidth guarantee.
   request after a confirmed post. History disappeared, the draft stayed
   editable and Retry history restored the post with the revised draft
   intact. The socket recorded exactly one post across the test.
+- [x] Phase 3. Browser Refresh reloads latest history after an edit
+  even when the unread count stays constant. Chromium reproduced the
+  stale text with timer polling and pushes suppressed. Three runs after
+  the fix showed the edit while preserving the draft and scroll position.
 - [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
   Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).

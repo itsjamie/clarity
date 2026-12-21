@@ -352,6 +352,17 @@ test('a roster push refreshes the latest page without polling or losing a draft'
     await expect(message).toBeVisible();
     expect(await history.evaluate(node => node.scrollTop)).toBe(0);
     await expect(draft).toHaveValue('Still typing');
+    // An edit changes no unread count. Refresh must still fetch the page.
+    await sender.getByRole('button', { name: 'Edit message' }).last().click();
+    await sender.getByRole('textbox', { name: 'Edit message' }).fill('Edited without a push');
+    await sender.getByRole('button', { name: 'Save changes' }).click();
+    await expect(sender.getByText('Edited without a push', { exact: true })).toBeVisible();
+    await expect(message).toBeVisible();
+    await friend.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(history.getByText('Edited without a push', { exact: true })).toBeVisible();
+    await expect(message).toHaveCount(0);
+    expect(await history.evaluate(node => node.scrollTop)).toBe(0);
+    await expect(draft).toHaveValue('Still typing');
   } finally {
     await friend.close();
   }

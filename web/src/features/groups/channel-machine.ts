@@ -73,7 +73,9 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * An idle latest page requests history on new or unaccounted unread messages,
  * or when a linked read leaves more visible unread posts than the shared count,
  * after a roster push or a completed non-channel command. A channel reply
- * never triggers another read. Pending requests keep exclusive socket use.
+ * never triggers another read. Manual roster refresh also rereads the
+ * latest page for edits with unchanged counts. Pending requests keep
+ * exclusive socket use.
  * The parent socket machine owns request serialization and expiry.
  */
 export type ChannelState =
@@ -94,6 +96,8 @@ export function unreadRefresh(chat: ChannelState, prior: GroupsState, next: Grou
   if (chat.kind !== 'page' || chat.query.type !== 'history' || chat.query.before !== undefined ||
       next.kind !== 'ready' || !canRead(next.groups, chat.query)) return;
   if (prior.kind !== 'ready' && (prior.kind !== 'pending' || isChannelCommand(prior.command))) return;
+  if (prior.kind === 'pending' && prior.command.type === 'list' &&
+      'source' in prior.command && prior.command.source === 'manual') return chat.query;
   const { groupId, channelId } = chat.query;
   const unread = (groups: GroupSnapshot[]) => groups.find(group => group.id === groupId)
     ?.channels.find(channel => channel.id === channelId)?.unread ?? 0;

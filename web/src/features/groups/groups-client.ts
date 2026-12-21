@@ -1,10 +1,10 @@
 import { groupsUrl, PROTOCOL_VERSION } from '@/config/environment';
 import validate from '@/generated/group-response-validator.js';
-import type { GroupCommand, GroupRequest, GroupResponse, IceConfiguration, PresenceClientMessage, PresenceServerMessage } from '@/generated/protocol';
+import type { GroupRequest, GroupResponse, IceConfiguration, PresenceClientMessage, PresenceServerMessage } from '@/generated/protocol';
 import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
-import { transition, type GroupsState } from './groups-machine';
+import { transition, type GroupsState, type LocalCommand } from './groups-machine';
 import { channelAfter, unreadRefresh, type ChannelState } from './channel-machine';
 import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
 import { voiceAvailable, voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
@@ -235,7 +235,7 @@ export class GroupsClient {
     this.#update(next, response);
   }
 
-  send = (command: GroupCommand) => {
+  send = (command: LocalCommand) => {
     if (command.type === 'joinVoice' && (this.#state.kind !== 'ready' || !voiceAvailable(this.#state.groups, command))) return;
     // Observer callbacks belong to the exact page that installed them.
     if (command.type === 'markRead' && (this.#state.kind !== 'ready' || this.#chat.kind !== 'page' ||
@@ -251,7 +251,8 @@ export class GroupsClient {
     this.#update(next);
     this.#deadline(socket);
     try {
-      socket.send(JSON.stringify({ requestId, command, ...(this.actingFor && { actingFor: this.actingFor }) } satisfies GroupRequest));
+      const wire = command.type === 'list' ? { type: 'list' } as const : command;
+      socket.send(JSON.stringify({ requestId, command: wire, ...(this.actingFor && { actingFor: this.actingFor }) } satisfies GroupRequest));
     } catch {
       this.#fail();
     }

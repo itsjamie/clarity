@@ -391,6 +391,9 @@ There is no automatic redial. The next user action can open a new socket.
   call replaces the opt-in list with live speech, mute and sharing status.
   Recovery, failure and unmount remove the shortcuts.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
+- The pending list command records a manual Refresh locally. The wire
+  request stays identical to the timer request. Snapshot zero cannot
+  consume this intent while the list reply is pending.
 - During background reads, group command buttons are disabled, including
   Create invitation, Revoke and Join group. Drafts and expiry selections
   remain editable. Form submissions during a read are ignored without
@@ -533,7 +536,9 @@ There is no automatic redial. The next user action can open a new socket.
   latest page or more visible unread posts than the account now has
   after a linked read. This includes a push while the socket was busy.
   A gap on a partially unread page with older history can belong to that
-  history. A fresh history request restarts the five-second poll.
+  history. A successful manual Refresh also requests the accessible
+  latest page when counts are unchanged, so edits become visible.
+  A fresh history request restarts the five-second poll.
   Channel replies never chain another history request. Closed, retired,
   retry, older and filtered views ignore that hint.
   The fallback refresh replaces the same page. Polls, unread refreshes,

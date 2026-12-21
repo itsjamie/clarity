@@ -310,7 +310,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           </section>
           <div className="groups-row">
             <h2>Your groups ({groups.length})</h2>
-            <button disabled={busy} className={ghost} onClick={() => client.send({ type: 'list' })}>Refresh</button>
+            <button disabled={busy} className={ghost} onClick={() => client.send({ type: 'list', source: 'manual' })}>Refresh</button>
           </div>
           {state.notice.kind === 'error' && (
             <div className="groups-row shell-panel groups-notice" role="alert">
