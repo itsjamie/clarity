@@ -567,7 +567,13 @@ There is no automatic redial. The next user action can open a new socket.
   confirms startup. Later errors retire only the affected share. Pending Video
   waits for a matching acknowledgement. With sound, Pending Sound retains
   the video ID while registering a second track. Both use the same
-  deadline. The final acknowledgement sends a single offer. The answer makes it Live. Pause gates frames
+  deadline. The final acknowledgement sends a single offer.
+  On entering Live, the sender releases the first RTP packets. A cancelled
+  offer instead unlinks the capture before discarding the held packets.
+  Stop retires the source and removes its SSRC from the offer. The call
+  keeps one reusable transceiver per video codec and one for app audio.
+  Each new source gets a fresh track ID derived from its SSRC.
+  Pause gates frames
   and resume keeps the same track. Stop discards a waiting source or
   silences a pending offer until its answer, then removes the track.
   The removal answer returns to Idle. Negotiation timeout retires the

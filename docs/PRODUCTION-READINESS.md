@@ -293,12 +293,17 @@ do not establish a public concurrency or bandwidth guarantee.
   failure and preserved voice after a live encoder error. Windows client,
   media and desktop suites passed 399 tests with 14 ignored. Workspace
   and Linux cross-target Clippy, web type checking and test lint passed.
+- [x] Phase 4. Bound native group screen negotiation across switches.
+  On Windows, twelve offers including a cancelled start retained at most
+  two video and two audio sections. The local LiveKit and Chromium test
+  decoded six native shares including H.264 to VP8 and back, repeated
+  application audio and microphone isolation. It passed after the first
+  TURN credential expired. See [the voice lab](VOICE-LAB.md).
 - [ ] Phase 4. Exercise desktop pop-out windows and browser
   picture-in-picture interactively. Verify audio isolation with real
   applications in the Windows and Linux group pickers.
-  Check repeated source switches for accumulating
-  inactive SDP entries. Measure text, motion and voice under
-  gaming load and constrained bandwidth.
+  Measure text, motion and voice under gaming load and constrained
+  bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 

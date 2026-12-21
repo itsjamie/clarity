@@ -459,6 +459,40 @@ impl VoicePublisher {
             .get::<WebRTCSessionDescription>("offer")
             .map_err(|_| SDP_ERROR)?;
         let mut message = offer.sdp().to_owned();
+        // A retained sink pad keeps its previous caps after stop.
+        // Omit retired sources and give each fresh source its own track ID.
+        for media in message.medias_mut() {
+            let retired = media.attributes().any(|a| a.key() == "recvonly");
+            let mut replacements = Vec::new();
+            for (i, attr) in media.attributes().enumerate() {
+                if attr.key() != "ssrc" {
+                    continue;
+                }
+                let value = attr.value().unwrap_or_default();
+                if retired {
+                    replacements.push((i, None));
+                    continue;
+                }
+                let Some((ssrc, msid)) = value.split_once(" msid:") else {
+                    continue;
+                };
+                let Some((source, id)) = msid.split_once(' ') else {
+                    continue;
+                };
+                let stream = match source {
+                    "clarity-h264" | "clarity-screen" => "clarity-screen",
+                    "clarity-sound" => "clarity-sound",
+                    _ => continue,
+                };
+                replacements.push((i, Some(format!("{ssrc} msid:{stream} {id}-{ssrc}"))));
+            }
+            for (i, value) in replacements.into_iter().rev() {
+                media.remove_attribute(i as u32).map_err(|_| SDP_ERROR)?;
+                if let Some(value) = value {
+                    media.add_attribute("ssrc", Some(&value));
+                }
+            }
+        }
         // SPS/PPS travel in-band on every keyframe. Use the interoperable
         // constrained-baseline mapping on the wire. With encoder-specific
         // sprop parameters the SFU can select only VP8 on a mixed offer.
@@ -476,7 +510,7 @@ impl VoicePublisher {
             }
         }
         // LiveKit negotiates the bundled video payload map from the first
-        // video line, even once inactive. Preserve the active format first
+        // video line, even after it stops. Preserve the active format first
         // and offer the other supported format for future screen switches.
         if let Some(video) = message
             .medias_mut()

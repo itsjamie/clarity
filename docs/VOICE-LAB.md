@@ -244,10 +244,11 @@ selection tests.
 
 The native peer begins listening with no publisher. After 21 seconds
 it requests fresh TURN credentials for a screen-first publisher.
-The lab starts with Motion on Auto, then forces VP8 for Text with
-zero microphone energy, pause, resume and removal. It returns to Auto
-with an active microphone and repeats with a separate 880 Hz Opus
-track. Chromium matches the live video track to its inbound RTP
+The lab starts with Motion on Auto, forces VP8 for Text, then returns
+to Auto with zero microphone energy. It repeats Motion with an active
+microphone, then starts and stops two shares with a separate 880 Hz Opus
+track. Each stop must remove the viewer and the Watch button.
+Chromium matches the live video track to its inbound RTP
 statistics and checks the actual decoded codec for each share.
 Set `CLARITY_EXPECT_H264=1` on a hardware runner to require H.264
 for every Auto share. Chromium checks decoded sound on playing elements, turns the
@@ -256,16 +257,23 @@ The 440 Hz microphone must stay audible when the screen is silent.
 The microphone has automatic gain and noise suppression when supported.
 The test requires a peak above -55 dB and 15 dB above nearby bins on a
 playing, unmuted sink. The display tone must exceed -32 dB.
-All stops must leave voice connected. These checks use synthetic
-video and bypass the system picker. Both Opus tracks use payload type 111.
+All stops must leave voice connected.
+
+The native loopback test `screen_reoffers_bound_media_lines_and_retain_the_microphone`
+runs twelve offers on one publisher. It checks at most two video sections
+and two audio sections, fresh track IDs, cancellation before the first
+frame and decoded video after a software retry. A second injected
+encoder fault after negotiation must leave the microphone usable. A separate video
+section per codec avoids LiveKit interpreting a VP8 restart as H.264.
+After a stop the publisher offers receive-only with no source identifiers.
+The publisher has no subscriptions. The subscriber transport handles all
+playback. The [Pion fork used by the lab](https://github.com/livekit/webrtc-pion/blob/v4.2.25-warp.5/peerconnection.go#L1312-L1322)
+stops a transceiver when it receives an inactive offer.
+
+These checks use synthetic video and bypass the system picker. Both
+Opus tracks use payload type 111.
 A separate mapping of 112 for screen audio passed local negotiation
 but failed the Chromium tone check through LiveKit.
-
-The native loopback test checks actual decoded frames, exercises a
-failed hardware branch before publication and requires the software
-retry to render. It injects another error after negotiation and checks
-that the microphone gate can still open. The browser lab separately
-requires the active video track to match the codec reported by the peer.
 
 The Windows application exclusion test runs two real playback processes.
 It checks that the group picker offers the music process and excludes

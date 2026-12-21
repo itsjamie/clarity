@@ -1448,6 +1448,8 @@ async fn drive(
                     if screen {
                         if let Some(tx) = share.answered()? {
                             share.remove(socket, &sender.media, tx).await?;
+                        } else if let Share::Live(_, tx) = &mut share {
+                            tx.begin();
                         }
                         events.emit(VoiceEvent::Sharing(share.status()));
                     }

@@ -136,6 +136,7 @@ impl Tracks {
 
 /// A user choice waits for publisher ICE. Announcing binds the SDP track
 /// ID to its SFU acknowledgement. Offered waits for the matching answer.
+/// Only entry into Live releases the buffered first RTP packets.
 /// Live and Paused retain the same track. A stop while negotiating gates
 /// media and finishes that exchange before sending the removal offer.
 /// Removing waits for its answer. Failure before announcement allows retry.

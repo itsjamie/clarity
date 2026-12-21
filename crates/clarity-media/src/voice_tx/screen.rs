@@ -67,17 +67,25 @@ impl Branch {
 
 struct Track {
     samples: Option<gst::glib::SignalHandlerId>,
+    block: Option<gst::PadProbeId>,
     first: mpsc::Receiver<()>,
     capture: gst::Pipeline,
     parent: gst::Bin,
     branch: Arc<Branch>,
     faults: Mutex<mpsc::UnboundedReceiver<()>>,
     gate: gst::Element,
-    peer: gst::Element,
     pad: gst::Pad,
 }
 
 impl ScreenSender {
+    /// Release the first RTP packets only once the SFU accepts this share.
+    pub fn begin(&mut self) {
+        self.video.begin();
+        if let Some(sound) = &mut self.sound {
+            sound.begin();
+        }
+    }
+
     pub fn codec(&self) -> VideoCodecId {
         self.codec
     }
@@ -104,6 +112,12 @@ impl Drop for ScreenSender {
 }
 
 impl Track {
+    fn begin(&mut self) {
+        if let Some(id) = self.block.take() {
+            self.branch.bin.static_pad("src").unwrap().remove_probe(id);
+        }
+    }
+
     fn lost(&self) -> bool {
         self.faults
             .lock()
@@ -126,13 +140,18 @@ impl Drop for Track {
                 .expect("capture sink")
                 .disconnect(id);
         }
+        // Pion stops an inactive transceiver. Keep it available for the
+        // next publication without advertising a sender. This publisher
+        // has no subscriptions, so the SFU has nothing to send back.
         self.pad
             .property::<rtc::WebRTCRTPTransceiver>("transceiver")
-            .set_property("direction", rtc::WebRTCRTPTransceiverDirection::Inactive);
+            .set_property("direction", rtc::WebRTCRTPTransceiverDirection::Recvonly);
         if let Some(src) = self.pad.peer() {
             let _ = src.unlink(&self.pad);
         }
-        self.peer.release_request_pad(&self.pad);
+
+        // Unlink before releasing a cancelled share's first packet.
+        self.begin();
         let _ = self.branch.bin.set_state(gst::State::Null);
         let _ = self.parent.remove(&self.branch.bin);
         let _ = self.capture.set_state(gst::State::Null);
@@ -309,7 +328,7 @@ impl VoicePublisher {
             .name("src")
             .build();
         bin.add_pad(&src).map_err(|_| ERROR)?;
-        let mut track = self.attach(capture, bin, "clarity-screen")?;
+        let mut track = self.attach(capture, bin, "clarity-h264")?;
         Self::await_rtp(&mut track).await?;
         Ok(track)
     }
@@ -360,15 +379,44 @@ impl VoicePublisher {
             }
             Some(gst::FlowReturn::Ok.to_value())
         });
-        let pad = self.peer.request_pad_simple("sink_%u").ok_or(ERROR)?;
+        // LiveKit retains the first negotiated codec for a reused MID.
+        // Keep one pad per video codec and one for application audio.
+        let pad = self
+            .peer
+            .sink_pads()
+            .into_iter()
+            .find(|pad| pad.property::<Option<String>>("msid").as_deref() == Some(msid))
+            .or_else(|| self.peer.request_pad_simple("sink_%u"))
+            .filter(|p| !p.is_linked())
+            .ok_or(ERROR)?;
         let (first, ready) = mpsc::channel(1);
-        output.add_probe(
-            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
-            move |_, _| {
-                let _ = first.try_send(());
-                gst::PadProbeReturn::Remove
-            },
-        );
+        // An encoder error can send EOS before the software retry.
+        // Never end the reusable input for this source-specific failure.
+        output
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+                if info
+                    .event()
+                    .is_some_and(|e| e.type_() == gst::EventType::Eos)
+                {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Ok
+                }
+            })
+            .ok_or(ERROR)?;
+        // On a reused pad webrtcbin can forward the new SSRC immediately.
+        // Keep caps flowing for SDP but hold media until the remote answer.
+        let block = output
+            .add_probe(
+                gst::PadProbeType::BLOCK
+                    | gst::PadProbeType::BUFFER
+                    | gst::PadProbeType::BUFFER_LIST,
+                move |_, _| {
+                    let _ = first.try_send(());
+                    gst::PadProbeReturn::Ok
+                },
+            )
+            .ok_or(ERROR)?;
         let (faults, rx) = mpsc::unbounded_channel();
         let branch = Arc::new(Branch {
             bin: branch,
@@ -381,13 +429,13 @@ impl VoicePublisher {
         }
         let sender = Track {
             samples: Some(samples),
+            block: Some(block),
             first: ready,
             faults: Mutex::new(rx),
             capture,
             parent: self.capture.bin.clone(),
             branch,
             gate,
-            peer: self.peer.clone(),
             pad,
         };
         sender.pad.set_property("msid", msid);
@@ -430,7 +478,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn screen_reoffers_retain_the_microphone_and_remove_capture() {
+    async fn screen_reoffers_bound_media_lines_and_retain_the_microphone() {
         let ice = IceConfiguration {
             ice_servers: vec![],
             expires_at: String::new(),
@@ -462,7 +510,14 @@ mod tests {
         })
         .await
         .unwrap();
-        for (motion, simulate_busy) in [(false, false), (true, false), (false, true)] {
+        let mut ids = std::collections::HashSet::new();
+        for (round, (motion, simulate_busy)) in
+            [(false, false), (false, false), (true, false), (false, true)]
+                .into_iter()
+                .cycle()
+                .take(12)
+                .enumerate()
+        {
             let source = SourceConfig::Synthetic(crate::SyntheticSource {
                 width: 320,
                 height: 180,
@@ -482,13 +537,14 @@ mod tests {
                 .unwrap();
                 encoder.hardware = Some(vec![failed.upcast()]);
             }
-            let (screen, sdp) = publisher
+            let (mut screen, sdp) = publisher
                 .start_screen(source, motion.then(|| "test-tone".into()), encoder)
                 .await
                 .unwrap();
             if !motion {
                 assert_eq!(screen.codec(), VideoCodecId::Vp8);
             }
+            assert!((1..=2).contains(&sdp.matches("m=video ").count()));
             if crate::broadcast::group_h264_available() {
                 let first = sdp.lines().find(|l| l.starts_with("m=video ")).unwrap();
                 assert!(
@@ -498,29 +554,51 @@ mod tests {
             } else {
                 assert_eq!(screen.codec(), VideoCodecId::Vp8);
             }
-            assert!(sdp.contains("msid:clarity-screen "));
+            let cid = sdp
+                .lines()
+                .find_map(|l| l.split_once("msid:clarity-screen "))
+                .unwrap()
+                .1;
+            assert!(
+                ids.insert(cid.to_owned()),
+                "a late acknowledgement must never match the next share"
+            );
+            assert_eq!(
+                sdp.matches("m=audio ").count(),
+                if round < 2 { 1 } else { 2 }
+            );
             assert!(sdp.contains("msid:clarity-voice "));
             assert_eq!(sdp.contains("msid:clarity-sound "), motion);
             assert_eq!(
                 sdp.matches("rtpmap:111 OPUS/48000/2").count(),
-                if motion || simulate_busy { 2 } else { 1 }
+                if round >= 2 { 2 } else { 1 }
             );
             // Supply LiveKit's subscriber-side identity while retaining
             // the negotiated media, payload types and actual SSRCs.
             let sink = crate::FrameSink::default();
-            viewer.set_screens(vec![("peer".into(), "TR_screen".into(), sink.clone())]);
-            let routed = sdp.replace("msid:clarity-screen ", "msid:peer|TR_screen ");
-            publisher
-                .answer(&viewer.answer(&routed).await.unwrap())
-                .await
-                .unwrap();
+            let id = format!("TR_screen{round}");
+            viewer.set_screens(vec![("peer".into(), id.clone(), sink.clone())]);
+            let routed = sdp.replace("msid:clarity-screen ", &format!("msid:peer|{id} "));
+            let answer = viewer.answer(&routed).await.unwrap();
+            publisher.answer(&answer).await.unwrap();
+            // Cancel one accepted offer before releasing even its first frame.
+            if round == 6 {
+                let sdp = publisher.remove_screen(screen).await.unwrap();
+                publisher
+                    .answer(&viewer.answer(&sdp).await.unwrap())
+                    .await
+                    .unwrap();
+                assert!(sink.lock().unwrap().is_none());
+                continue;
+            }
+            screen.begin();
             tokio::time::timeout(Duration::from_secs(8), async {
                 while sink.lock().unwrap().is_none() {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("missing {:?} frame", screen.codec()));
+            .unwrap_or_else(|_| panic!("missing {:?} frame round {round}", screen.codec()));
             let frame = sink.lock().unwrap().take().unwrap();
             assert_eq!((frame.width, frame.height), (320, 180));
             screen.pause(true);
@@ -544,7 +622,9 @@ mod tests {
             if let Some(audio) = audio {
                 assert_eq!(audio.current_state(), gst::State::Null);
             }
-            assert!(sdp.contains("a=inactive"));
+            assert!(sdp.contains("a=recvonly"));
+            assert!(!sdp.contains("msid:clarity-screen "));
+            assert!(!sdp.contains("msid:clarity-sound "));
             publisher
                 .answer(&viewer.answer(&sdp).await.unwrap())
                 .await

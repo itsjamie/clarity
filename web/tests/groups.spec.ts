@@ -941,6 +941,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await page.waitForTimeout(21_000);
     await nativeScreen('motion');
     await nativeScreen('share');
+    await nativeScreen('motion');
     await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
     await wait('Audio');
     await wait('RemoteMic Open');
@@ -1081,6 +1082,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
     const talking = await receivedEnergy(page);
     await nativeScreen('motion');
+    await nativeScreen('sound');
     await nativeScreen('sound');
     await expect.poll(() => receivedEnergy(page)).toBeGreaterThan(talking);
     const remoteMuted = group.locator('span').filter({ hasText: /^Muted$/u });
