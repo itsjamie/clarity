@@ -68,7 +68,7 @@ System audio is included only when the browser and selected source provide it. G
 ### Prerequisites
 
 - Rust 1.96 or newer with `rustfmt` and `clippy`
-- GStreamer 1.22+ development libraries with the base, good, and bad plugin sets (used by the native client crates); on Linux, native screen sharing additionally uses the PipeWire GStreamer plugin and an xdg-desktop-portal at runtime. For Windows, see [Native client on Windows](#native-client-on-windows)
+- GStreamer 1.22+ development libraries with the base, good, bad and libnice plugins for native clients. Linux group voice needs the PulseAudio plugin and a PulseAudio-compatible server. Linux screen sharing also uses the PipeWire GStreamer plugin and an xdg-desktop-portal. Run [`clarity check-voice`](docs/NATIVE.md#offline-voice-diagnostic) to test voice dependencies offline. For Windows, see [Native client on Windows](#native-client-on-windows).
 - Node.js 24
 - pnpm 11.9 through Corepack
 

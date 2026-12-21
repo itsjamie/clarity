@@ -100,10 +100,10 @@ case "$1" in
     gzip -t "$candidate/$archive"
     grep -Eq '^sha256:[0-9a-f]{64}$' "$candidate/IMAGE_ID"
     cargo build --release --locked -p clarity-desktop -p clarity-client --bins
-    target/release/clarity --help >/dev/null
     linux="clarity-clients-$release-linux-amd64.tar.gz"
     tar --sort=name --mtime="@$(git show -s --format=%ct HEAD)" --owner=0 --group=0 --numeric-owner \
       -cf - LICENSE README.md -C target/release clarity clarity-gui | gzip -n > "$candidate/$linux"
+    bash scripts/check-linux-clients.sh "$candidate/$linux"
     echo "$sha" > "$candidate/COMMIT"
     echo "$image" > "$candidate/IMAGE"
     cd "$candidate"

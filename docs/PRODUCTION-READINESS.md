@@ -744,6 +744,14 @@ do not establish a public concurrency or bandwidth guarantee.
   plugin directory without `gstopus.dll` failed with missing `opusenc`.
   The unit test also rejected a decoded 880 Hz tone in place of 440 Hz.
   The updated fresh-VM job, signed installation and device tests remain open.
+- [x] Phase 6. Built both Linux amd64 clients together from `56aa4c9`
+  using Rust 1.96.0 on isolated Hetzner staging. The [archive check](RELEASING.md#linux-client-archive)
+  passed dynamic linking, CLI startup, offline Opus/RTP and GUI startup
+  on a private X11 display in a separate Ubuntu 24.04 runtime container.
+  A missing executable, an executable that opened no window and a CLI
+  runtime missing the Opus plugin each failed their corresponding checks.
+  Repacking the same files produced identical bytes. Independent rebuild
+  reproducibility, hosted packaging and real desktop interaction remain open.
 - [ ] Phase 6. Rehearse a clean host with the operator's encrypted backup and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and

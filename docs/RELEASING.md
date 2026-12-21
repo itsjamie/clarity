@@ -18,6 +18,25 @@ main retain the archive for packaging. The drill uses synthetic records
 and disposable volumes. Operators still need to rehearse the actual
 upgrade and rollback with their previous release and backup.
 
+## Linux client archive
+
+During packaging, [the Linux runtime check](../scripts/check-linux-clients.sh)
+streams the newly built client archive into an unprivileged Ubuntu 24.04
+container with networking disabled. The runtime image build needs access
+to Ubuntu package mirrors. Development libraries and the builder's plugin
+cache are absent. The check resolves both executables' dynamic libraries,
+runs the CLI help command and verifies the [offline voice round trip](NATIVE.md#offline-voice-diagnostic).
+It also starts the GUI with an empty profile on a private Xvfb display
+and checks for a visible Clarity window. A failure stops packaging before
+the checksum manifest is written.
+
+On a Linux amd64 Docker host, repeat the check for a trusted, verified
+client archive with `bash scripts/check-linux-clients.sh "$archive"`.
+Use the package list in that script for the tested Ubuntu dependencies.
+Xvfb, xauth and xdotool support the automated check. A real desktop,
+audio service, portal, display and devices are still needed for
+interactive verification.
+
 ## Candidate checklist
 
 1. Set the workspace version in Cargo.toml and update Cargo.lock and the frontend version as appropriate. Merge reviewed changes through the normal checks.
