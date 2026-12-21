@@ -2,7 +2,7 @@ import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { ViewerDownlink } from '../src/testing/viewer-downlink';
-import { cappedPlayback } from '../src/testing/capped-playback';
+import { cappedPlayback, fullPlayback } from '../src/testing/capped-playback';
 import { motionPattern, movingDetail } from '../src/testing/motion-pattern';
 import { gapReading, worstConcealment } from '../src/testing/microphone-quality';
 
@@ -434,7 +434,9 @@ async function traceScreen(locator: Locator, profile: 'text' | 'motion') {
     return {
       read() {
         if (!video.isConnected || !previous) throw new Error('Screen trace lost its video');
-        return { profile, at: Math.round(performance.now()), events: events.splice(0) };
+        const now = performance.now();
+        return { profile, at: Math.round(now), frameAgeMs: Math.floor(now - previous.presentationTime),
+          events: events.splice(0) };
       },
       stop() {
         video.cancelVideoFrameCallback(ticket);
@@ -534,6 +536,7 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
   const limited = [];
   for (let i = 0; i < 6 * windows; i++) limited.push(await interval());
   link.limit(0);
+  const start = performance.now();
   // Keep collecting recovery evidence even when the capped phase fails.
   expect.soft(limited.some(p => p.dropped > 0)).toBe(true);
   expect.soft(limited.some(p => p.limited > 0)).toBe(true);
@@ -546,16 +549,14 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
     expect.soft(summary.passing, 'Capped playback in window ' + (i + 1)).toBeGreaterThanOrEqual(2);
   }
   if (windows > 1) console.log('Capped viewer total', JSON.stringify(cappedPlayback(limited)));
-  const start = performance.now();
   let consecutive = 0;
   while (performance.now() - start < 60_000) {
     const p = await interval();
     const elapsed = performance.now() - start;
-    const full = p.text === 1920 && p.textHeight === 1080 && p.motion === 1920 && p.motionHeight === 1080 &&
-      !p.limited && p.fidelity > 0.8 && p.moving && p.motionFps > 20 && p.textFps >= 8 && p.textFps <= 12;
-    consecutive = full ? consecutive + 1 : 0;
+    consecutive = fullPlayback(p) ? consecutive + 1 : 0;
     if (consecutive === 2 && elapsed <= 60_000) {
       console.log('Both screens sustained full resolution and frame rate after', Math.round(elapsed), 'ms');
+      expect(elapsed, 'Sustained screen recovery after lifting the cap').toBeLessThanOrEqual(15_000);
       return;
     }
   }

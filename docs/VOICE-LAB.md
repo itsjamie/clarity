@@ -472,12 +472,31 @@ Motion at 10 fps or more and at least one new Text frame. Earlier results
 without the striped marker measured frame delivery only.
 
 After the cap lifts, two consecutive two-second samples must pass
-within one minute. Both streams must be 1920 × 1080 with no automatic
+within 15 seconds. Both streams must be 1920 × 1080 with no automatic
 quality reduction, a glyph score above 0.80, Text at 8–12 fps and Motion
-above 20 fps. The test reports the end of the second passing interval.
+above 20 fps. Each interval must have zero completed Motion freeze time.
+Both screens must have submitted a frame in the last 300 ms at sampling
+time and show no completed gap of 300 ms or more with zero skipped
+callbacks. This checks the moving test patterns, including the changing
+Text counter. A static document would need a different freshness check.
+The clock starts when the proxy lifts the cap. The test reports the end
+of the second passing interval and continues looking for late recovery
+for up to a minute. Recovery after 15 seconds fails the test.
 Failed capped playback checks still fail the run while allowing recovery
 measurements to continue. Earlier runs that required only an advancing
 Text frame cannot establish full-rate recovery.
+
+In a Windows loopback run with the 15-second check and frame ages,
+both shares recovered after 12.177 seconds. The run failed during the
+first 12 seconds at 1.2 Mbps. Only one interval passed. Motion was
+already 960 × 540 at each sample. The low layer encoded 23–25 fps
+throughout, while the viewer played 4, 1, 5, 6, 7 and 23 fps. The first
+two intervals reported 88 and 9 lost Motion packets. Interval three
+reported no new loss, one PLI and 3.14 seconds of completed freezes.
+The full capped minute had 18 passing intervals out of 30, three with
+no new Text frame and 10.012 seconds of completed Motion freezes.
+The sender kept encoding during the drop. Receiver counters alone
+cannot separate relay forwarding decisions from downstream losses.
 
 The local server and optional Compose overlay enable
 `rtc.congestion_control.use_send_side_bwe`. In one ordered-queue

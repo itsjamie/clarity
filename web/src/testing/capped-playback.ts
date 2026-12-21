@@ -5,6 +5,21 @@ type Interval = {
   microphoneKbps: number; sharedAudioKbps: number;
 };
 
+type RecoveryInterval = Pick<Interval, 'motion' | 'motionHeight' | 'motionFps' | 'moving' | 'motionFreezeMs'> & {
+  text: number; textHeight: number; textFps: number; limited: number; fidelity: number;
+  timeline: readonly { frameAgeMs: number; events: readonly object[] }[];
+};
+
+// A burst of frames after a stall can meet the interval average. Require
+// continuous presentation on both surfaces before counting recovery.
+export function fullPlayback(p: RecoveryInterval) {
+  return p.text === 1920 && p.textHeight === 1080 && p.motion === 1920 && p.motionHeight === 1080 &&
+    p.limited === 0 && p.fidelity > 0.8 && p.moving && p.motionFps > 20 && p.textFps >= 8 && p.textFps <= 12 &&
+    p.motionFreezeMs === 0 && p.timeline.length === 2 &&
+    p.timeline.every(trace => trace.frameAgeMs < 300 && trace.events.every(event =>
+      !('skippedCallbacks' in event) || event.skippedCallbacks !== 0));
+}
+
 // Completed freezes can span intervals. Include every interval, even
 // those where playback resumed in time to pass the frame-rate check.
 export function cappedPlayback(samples: readonly Interval[]) {
