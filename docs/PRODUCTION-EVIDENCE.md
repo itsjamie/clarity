@@ -1008,6 +1008,12 @@ refresh. These delays remain visible even when recovery succeeds.
   volume setting failed configuration. A standalone bind override left
   the Compose upstream at port 8080. No app process ran in this rehearsal.
   Restoring real operator data and checking schema compatibility remain open.
+- [x] Phase 6. Release retention checks. The original guard accepted a
+  drop from 3,000 to 1,000 messages per channel on the same volume.
+  In an isolated Hetzner upgrade and rollback, the revised guard rejected
+  the drop, stale confirmations, invalid limits and a changed database
+  path. It accepted unchanged and higher limits and an exact confirmation
+  of the reduction. The containers never started, so no history was pruned.
 - [x] Phase 6. [Optional voice overlay](DEPLOYMENT.md#optional-group-voice).
   In a disposable Hetzner project on 2026-12-21, ten Chromium profiles
   on one Windows host exchanged synthetic audio and watched two shares

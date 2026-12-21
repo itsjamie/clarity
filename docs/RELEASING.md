@@ -104,9 +104,18 @@ Export `CLARITY_GROUPS_VOLUME` with the existing volume name from the
 deployment record. After recovery use the **restored** volume. The release
 override treats it as external and cannot create an empty replacement.
 The guard below checks both the existing container and the next resolved
-mount. Stop on a mismatch. For an intentional change of volume or a host
+mount. Both must use `/data/groups.sqlite3`. Stop on a mismatch.
+For an intentional change of volume or a host
 without a prior app container follow [isolated recovery](GROUP-RECOVERY.md)
 first. Keep the volume selection with the deployment configuration.
+
+The guard also rejects a lower `GROUPS_HISTORY_LIMIT` during upgrade or
+rollback. Restore the previous limit if the change was accidental. For
+deliberate pruning, verify the snapshot first, then prefix only the
+`bash scripts/check-release-volume.sh` command below with
+`CLARITY_CONFIRM_HISTORY_REDUCTION=3000:1000`, substituting the exact
+current and proposed limits. Keep this confirmation out of the saved
+environment. Raising the limit later cannot recover pruned history.
 
 ```bash
 stack=(--env-file .env -f deploy/compose.yaml -f deploy/release.yaml)

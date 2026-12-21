@@ -24,8 +24,19 @@ services:
     build: .
     network_mode: none
     command: ["/never-start"]
+    environment:
+      GROUPS_DB_PATH: /data/groups.sqlite3
+      GROUPS_HISTORY_LIMIT: "${GROUPS_HISTORY_LIMIT:-3000}"
     volumes:
       - groups_data:/data
+EOF
+export GROUPS_HISTORY_LIMIT=3000
+unset CLARITY_CONFIRM_HISTORY_REDUCTION
+cat > "$work/wrong-path.yaml" <<'EOF'
+services:
+  app:
+    environment:
+      GROUPS_DB_PATH: /data/empty.sqlite3
 EOF
 cat > "$work/stale.yaml" <<EOF
 volumes:
@@ -74,6 +85,26 @@ if app["environment"]["APP_BIND_ADDRESS"] != "0.0.0.0:8080":
   container=$("${compose[@]}" ps --all --quiet app)
   test "$(docker inspect --format '{{.Image}}' "$container")" = "$expected"
   bash scripts/check-release-volume.sh "${stack[@]}"
+  GROUPS_HISTORY_LIMIT=4000 bash scripts/check-release-volume.sh "${stack[@]}"
+  for limit in 1000 0 10001 invalid; do
+    if GROUPS_HISTORY_LIMIT="$limit" bash scripts/check-release-volume.sh "${stack[@]}"; then
+      echo "Unsafe history limit accepted" >&2
+      exit 1
+    fi
+  done
+  for confirmation in 2000:1000 3000:2000; do
+    if CLARITY_CONFIRM_HISTORY_REDUCTION="$confirmation" GROUPS_HISTORY_LIMIT=1000 \
+      bash scripts/check-release-volume.sh "${stack[@]}"; then
+      echo "Stale history reduction confirmation accepted" >&2
+      exit 1
+    fi
+  done
+  CLARITY_CONFIRM_HISTORY_REDUCTION=3000:1000 GROUPS_HISTORY_LIMIT=1000 \
+    bash scripts/check-release-volume.sh "${stack[@]}"
+  if bash scripts/check-release-volume.sh "${stack[@]}" -f "$work/wrong-path.yaml"; then
+    echo "Database path change accepted" >&2
+    exit 1
+  fi
   if CLARITY_GROUPS_VOLUME="$project-stale" bash scripts/check-release-volume.sh "${stack[@]}"; then
     echo "Wrong data volume accepted" >&2
     exit 1
