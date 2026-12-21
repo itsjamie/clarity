@@ -1091,7 +1091,7 @@ type DisplayWindow = Window & { displays: MediaStreamTrack[] };
 // Substitute only the OS picker. The encoder, SFU, subscriptions and decoders
 // are real. A moving counter keeps frames flowing even on a static background.
 async function installDisplay(user: Page, color: string) {
-  await user.evaluate(({ background, detailed }) => {
+  await user.evaluate(({ background, detailed, pattern }) => {
     const w = window as unknown as DisplayWindow;
     w.displays = [];
     navigator.mediaDevices.getDisplayMedia = options => {
@@ -1131,13 +1131,18 @@ async function installDisplay(user: Page, color: string) {
           ctx.fillText('let count = items.length + 17;', 42, 116);
           if (motion) {
             ctx.fillStyle = 'white';
-            ctx.fillRect((frame * 17) % 1728, 280, 192, 512);
+            const x = (frame * 17) % 1728;
+            ctx.fillRect(x, 280, 192, 512);
+            if (pattern) {
+              ctx.fillStyle = 'black';
+              for (let i = 0; i < 192; i += 32) ctx.fillRect(x + i, 512, 16, 64);
+            }
           }
         }
       }, motion ? 33 : 100);
       return Promise.resolve(stream);
     };
-  }, { background: color, detailed: qualityLab });
+  }, { background: color, detailed: qualityLab, pattern: process.env.CLARITY_VOICE_LINK === '1' });
 }
 
 function liveDisplayTracks(user: Page) {

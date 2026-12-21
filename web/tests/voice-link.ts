@@ -2,6 +2,7 @@ import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { ViewerDownlink } from '../src/testing/viewer-downlink';
+import { motionPattern, movingDetail } from '../src/testing/motion-pattern';
 
 // An isolated downstream bottleneck shared by one viewer's transports.
 // Only accept loopback clients. Remote trials use separate connected
@@ -243,6 +244,23 @@ export async function verifyMediaPath(link: Link, motion: Locator) {
   }, { timeout: 10_000 }).toBe(9);
 }
 
+async function readPattern(motion: Locator) {
+  const rows = await motion.evaluate((v: HTMLVideoElement) => {
+    if (v.readyState < 2) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = 960;
+    canvas.height = 1;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+    const red = (y: number) => {
+      ctx.drawImage(v, 0, y * v.videoHeight / 1080, v.videoWidth, 1, 0, 0, 960, 1);
+      const data = ctx.getImageData(0, 0, 960, 1).data;
+      return Array.from({ length: 960 }, (_, i) => data[4 * i]!);
+    };
+    return { marker: red(400), stripes: red(540) };
+  });
+  return rows && motionPattern(rows.marker, rows.stripes);
+}
+
 export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator,
   textPresenter: Page, motionPresenter: Page) {
   const video = (locator: Locator) => locator.evaluate((v: HTMLVideoElement) => {
@@ -259,8 +277,15 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
   };
   let previous = await snapshot();
   const interval = async () => {
-    await viewer.waitForTimeout(2000);
-    const next = await snapshot();
+    const start = performance.now();
+    const samples = [];
+    for (const offset of [500, 1000, 1500]) {
+      await viewer.waitForTimeout(Math.max(0, start + offset - performance.now()));
+      samples.push(await readPattern(motion));
+    }
+    await viewer.waitForTimeout(Math.max(0, start + 2000 - performance.now()));
+    const [next, last] = await Promise.all([snapshot(), readPattern(motion)]);
+    samples.push(last);
     const elapsed = next.time - previous.time;
     const kbps = Math.round((next.delivered - previous.delivered) * 8 / elapsed);
     const delta = next.audio.map((row, i) => {
@@ -281,6 +306,8 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
       textHeight: next.text.height, motionHeight: next.motion.height,
       textFps: Math.round((next.text.frames - previous.text.frames) * 1000 / elapsed),
       sender: next.sender, motionSender: next.motionSender,
+      moving: movingDetail(samples),
+      pattern: samples.map(s => s && [s.left, Math.round(s.contrast * 100)]),
       motionBufferMs: emitted > 0 ? Math.round(1000 * (next.delay - previous.delay) / emitted) : null,
       textFrames: next.text.frames - previous.text.frames,
       motionFps: Math.round((next.motion.frames - previous.motion.frames) * 1000 / elapsed),
@@ -297,6 +324,7 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
 
   const baseline = await interval();
   expect(baseline.kbps).toBeGreaterThan(1200);
+  expect(baseline.moving).toBe(true);
   link.limit(1200);
   const limited = [];
   for (let i = 0; i < 6; i++) limited.push(await interval());
@@ -306,14 +334,15 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
   expect.soft(limited.some(p => p.limited > 0)).toBe(true);
   expect.soft(limited.every(p => p.kbps <= 1260)).toBe(true);
   expect.soft(limited.every(p => p.text === 1920 && p.textHeight === 1080 && p.fidelity > 0.8)).toBe(true);
-  expect.soft(limited.filter(p => p.motion === 960 && p.motionFps >= 10 && p.textFrames > 0).length).toBeGreaterThanOrEqual(2);
+  expect.soft(limited.filter(p => p.motion === 960 && p.motionHeight === 540 && p.moving &&
+    p.motionFps >= 10 && p.textFrames > 0).length).toBeGreaterThanOrEqual(2);
   const start = performance.now();
   let consecutive = 0;
   while (performance.now() - start < 60_000) {
     const p = await interval();
     const elapsed = performance.now() - start;
     const full = p.text === 1920 && p.textHeight === 1080 && p.motion === 1920 && p.motionHeight === 1080 &&
-      !p.limited && p.fidelity > 0.8 && p.motionFps > 20 && p.textFps >= 8 && p.textFps <= 12;
+      !p.limited && p.fidelity > 0.8 && p.moving && p.motionFps > 20 && p.textFps >= 8 && p.textFps <= 12;
     consecutive = full ? consecutive + 1 : 0;
     if (consecutive === 2 && elapsed <= 60_000) {
       console.log('Both screens sustained full resolution and frame rate after', Math.round(elapsed), 'ms');

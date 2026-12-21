@@ -338,6 +338,22 @@ sustained silence but can miss shorter dropouts. A moving counter and
 excluding drops, rounded to the nearest fps. Compare the Text sender's
 layer counters with the viewer's played rate to identify an encoder stall.
 
+The constrained test also draws six pairs of black and white stripes on
+the moving rectangle. Four times per interval it reads two decoded video
+rows at a normalized width of 960 pixels. One row locates the white
+rectangle against lime. The other measures the mean difference between
+white and black stripe interiors in the red channel, divided by 255.
+The log's `pattern` entries give the left edge and percentage contrast,
+or null for an unreadable marker. The `moving` check requires two positions
+at least 16 normalized pixels apart with at least 70% contrast at each.
+This tests a change of position and retention of coarse detail. It can
+miss short stalls and cannot establish the quality of a complex game.
+
+The baseline and both recovery intervals require this check. During
+the cap, at least two of six intervals must show it alongside 960 × 540
+Motion at 10 fps or more and at least one new Text frame. Earlier results
+without the striped marker measured frame delivery only.
+
 After the cap lifts, two consecutive two-second samples must pass
 within one minute. Both streams must be 1920 × 1080 with no automatic
 quality reduction, a glyph score above 0.80, Text at 8–12 fps and Motion
@@ -427,6 +443,21 @@ Nine microphones advanced throughout the cap and Text scored at least
 jitter buffer. Burst loss varied. These synthetic runs cannot establish
 unchanged voice quality or show how much detail the lower bitrate loses
 on complex game scenes.
+
+Two subsequent Windows loopback calls with the striped marker and the
+same 200 kbps fallback **failed recovery**. Two capped intervals passed
+in the first call and one in the second. Each call had a two-second
+interval with all four marker readings at the same position despite
+100% rounded contrast. Completed Motion freezes totaled 4.70 and 4.36
+seconds during the cap. Nine microphones advanced in every interval.
+
+Neither call showed a single 1080p Motion sample in the minute after
+uncapping. Both ended at 960 × 540 and 23 fps with no client quality
+limit, no new Motion packet loss and Text at 1080p and 10 fps. In the
+first call the high encoder continued at about 30 fps. A client request
+for high quality does not establish which layer the relay forwarded.
+Compare relay bandwidth estimates and forwarding decisions with the
+actual encoded bitrates before attributing this to the sender or viewer.
 
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example
