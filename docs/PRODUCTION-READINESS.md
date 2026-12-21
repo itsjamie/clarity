@@ -379,6 +379,11 @@ do not establish a public concurrency or bandwidth guarantee.
   egui regression test now verifies that the read position waits for
   the end of the reaction row and can advance after a tall preview
   scrolls the caption out of view.
+- [x] Phase 3. A browser route test reproduced a delayed history reply
+  reopening chat after a block. It now stays closed until an explicit
+  open fetches fresh history. Transition tests cover initial loads,
+  refreshes, send retries and loss of membership or channel access,
+  including access restored before the response arrives.
 - [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
   Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).

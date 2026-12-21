@@ -17,6 +17,30 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('discards delayed pages and send retries after a block or loss of channel access', () => {
+    const blocked = { ...group, members: [{ code: 'peer', role: 'member' as const, blocked: true, online: false }] };
+    const open = channelAfter(closed, request(history), ready, reply());
+    for (const groups of [[blocked], [], [{ ...group, channels: [] }]]) {
+      for (const command of [history, post]) {
+        const pending = request(command);
+        const push = (state: GroupsState, roster: GroupSnapshot[]) => transition(state, {
+          kind: 'response', response: { requestId: 0, result: {
+            type: 'ok', reply: { type: 'snapshot', groups: roster },
+          } },
+        });
+        const changed = push(pending, groups);
+        const restored = push(changed, [group]);
+        for (const initial of [closed, open]) {
+          const retired = channelAfter(initial, pending, changed);
+          expect(retired).toEqual({ kind: 'retired', requestId: 2 });
+          expect(channelAfter(retired, changed, restored)).toBe(retired);
+          expect(channelAfter(retired, restored, ready, reply(command === post ? post.nonce : undefined))).toEqual(closed);
+          expect(channelAfter(retired, changed, { kind: 'failed', error: 'connection' })).toEqual(closed);
+        }
+      }
+    }
+  });
+
   it('repositions on explicit latest but preserves the reading position through in-place updates', () => {
     const chat = channelAfter(closed, request(history), ready, reply());
     const explicit = { ...history };

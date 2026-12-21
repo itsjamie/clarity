@@ -76,6 +76,38 @@ describe('Groups route', () => {
     vi.spyOn(identityStore, 'sign').mockResolvedValue(new Uint8Array([1]));
   });
 
+  it('never renders a late history reply after a new block closes chat', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const peer = 'clr-CCCC-DDDD';
+    const roster = (requestId: number, blocked: boolean) => socket.receive({
+      requestId, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+        ...group, channels: [{ id: 't', kind: 'text', name: 'general' }],
+        members: [...group.members, { code: peer, role: 'member', online: false, blocked }],
+      }] } },
+    });
+    roster(1, false);
+    const open = () => fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
+    open();
+    const page = { type: 'messages', groupId: 'g', channelId: 't', messages: [], hasOlder: false };
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: page } });
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Private draft' } });
+    fireEvent.click(screen.getByText('Latest messages'));
+    roster(0, true);
+    expect(screen.queryByLabelText('Message')).toBeNull();
+    socket.receive({ requestId: 3, result: { type: 'ok', reply: {
+      ...page, messages: [{ id: 'm', author: peer, body: 'Stale message', sentAt: 100 }],
+    } } });
+    expect(screen.queryByText('Stale message')).toBeNull();
+    open();
+    socket.receive({ requestId: 4, result: { type: 'ok', reply: page } });
+    expect(screen.getByLabelText('Message')).toHaveValue('');
+    unmount();
+  });
+
   it('keeps a single history list across refreshes and clears the draft only on acknowledgement', async () => {
     const { unmount } = render(<GroupsRoute />);
     const socket = Socket.current;
@@ -101,6 +133,7 @@ describe('Groups route', () => {
     fireEvent.click(screen.getByText('Send'));
     const sent = socket.sent.at(-1) as { command: { nonce: string } };
     expect(sent).toMatchObject({ command: { type: 'postMessage', ...target, body: 'Draft' } });
+    expect(screen.getByLabelText('Message')).toBeDisabled();
     expect(screen.getByLabelText('Message')).toHaveValue('Draft');
     socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, ack: sent.command.nonce } } });
     expect(screen.getByLabelText('Message')).toHaveValue('');

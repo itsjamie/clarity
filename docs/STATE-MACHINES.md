@@ -539,7 +539,11 @@ There is no automatic redial. The next user action can open a new socket.
   returns to latest. On a transport loss or transient post failure Retry
   retains the unconfirmed post for an explicit retry after authorization.
   Closing, denial, losing the channel or account, or a new visible block
-  clears the view. Stale request IDs cannot replace a page.
+  clears the view. If a roster push reveals a new block, a change in
+  direct-message state or lost channel access during a channel command,
+  Retired keeps only the request ID, even on initial load. The reply or
+  disconnect closes the view without showing history or offering a send
+  retry. Restoring access before the reply cannot revive the request.
 - [Desktop Chat](../crates/clarity-desktop/src/channel_chat.rs) starts
   Closed. Selecting a channel opens a fresh Conversation and authenticated
   worker. Switching discards the previous receiver and draft. The Groups

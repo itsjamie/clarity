@@ -59,8 +59,9 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * last confirmed nonce resets the composer. Interrupted sends retain just the
  * original post for explicit retry on the same account after reauthorization.
  * Close, policy denial, removal and blocks discard the page and any retry.
- * Active to archived closes the view. An outstanding request for the old
- * conversation enters retired until its response drains, then closes.
+ * A new block, lost text access or direct-state change retires a pending
+ * channel request even during initial load. Retired holds only its ID until
+ * the response drains or the socket closes. Restoring access cannot revive it.
  * A reaction refreshes its source page without consuming a draft or changing filters.
  * Search pages retain the filter during refresh and pagination and never mark read.
  * Query identity anchors the scroll position. Explicit navigation supplies a
@@ -107,6 +108,13 @@ export function matchesPage(command: ChannelCommand, reply: GroupReply): reply i
     (command.type === 'postMessage' ? reply.ack === command.nonce : reply.ack === undefined);
 }
 
+function accessChanged(before: GroupSnapshot[], after: GroupSnapshot[], target: ChannelCommand) {
+  const previous = before.find(group => group.id === target.groupId);
+  const current = after.find(group => group.id === target.groupId);
+  return !canRead(after, target) || previous?.direct?.state !== current?.direct?.state ||
+    current?.members.some(member => member.blocked && !previous?.members.some(old => old.code === member.code && old.blocked));
+}
+
 export function channelAfter(chat: ChannelState, prior: GroupsState, next: GroupsState,
   response?: GroupResponse): ChannelState {
   const closed = { kind: 'closed' } as const;
@@ -126,21 +134,13 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
     const target = chat.kind === 'page' ? chat.query : chat.post;
     if (target.groupId === next.command.id) return closed;
   }
-  if (prior.kind === 'pending' && next.kind === 'pending' && isChannelCommand(prior.command)) {
-    const target = prior.command.groupId;
-    if (prior.groups.find(group => group.id === target)?.direct?.state !==
-        next.groups.find(group => group.id === target)?.direct?.state) {
-      return { kind: 'retired', requestId: prior.requestId };
-    }
+  if (prior.kind === 'pending' && next.kind === 'pending' && isChannelCommand(prior.command) &&
+      accessChanged(prior.groups, next.groups, prior.command)) {
+    return { kind: 'retired', requestId: prior.requestId };
   }
   if (chat.kind !== 'closed' && (prior.kind === 'ready' || prior.kind === 'pending') && prior.groups !== next.groups) {
     const target = chat.kind === 'page' ? chat.query : chat.post;
-    const previous = prior.groups.find(group => group.id === target.groupId);
-    const current = next.groups.find(group => group.id === target.groupId);
-    if (previous?.direct?.state !== current?.direct?.state ||
-        current?.members.some(member => member.blocked && !previous?.members.some(old => old.code === member.code && old.blocked))) {
-      return closed;
-    }
+    if (accessChanged(prior.groups, next.groups, target)) return closed;
   }
   if (next.kind === 'pending' && next.command.type === 'markRead' && chat.kind === 'page' &&
       chat.read.kind !== 'none' && chat.read.command === next.command) {

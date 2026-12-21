@@ -194,7 +194,8 @@ still see those posts. Unblocking can make retained messages visible
 again. On the latest page, browser and desktop clients use unread
 changes in the roster to fetch new messages without clearing drafts.
 An update that reveals a new block in the open group closes the view
-and discards the draft.
+and discards the draft. The browser also ignores replies already in
+flight for that conversation. Open it again to fetch current history.
 The currently displayed page also refreshes about every five seconds.
 Another member's block may take that long to affect your view. A hidden
 browser tab or a busy connection can delay a refresh.
