@@ -551,9 +551,15 @@ do not establish a public concurrency or bandwidth guarantee.
 - [x] Phase 5. [Touch browser lab](VOICE-LAB.md#opt-in-clarity-integration).
   A 360 by 800 Chromium viewer received a post sent during a JavaScript
   pause, searched it, joined muted, watched moving video and expanded it
-  in landscape. Simulated permission denial, hidden late grant and blocked
-  playback recovered. A media interruption closed the expanded view and
-  rejoined muted. Cancelling a touch released push to talk.
+  in landscape. A hidden late grant and blocked playback recovered.
+  A media interruption closed the expanded view and rejoined muted.
+  Cancelling a touch released push to talk.
+- [x] Three consecutive Windows runs of the [touch viewer](VOICE-LAB.md#touch-viewer)
+  in full Chromium with a synthetic microphone. Browser site permission
+  denial prevented capture while incoming voice continued. Revoking
+  permission ended the active track. Granting access again left the
+  call muted until a tap restored outgoing audio. Playwright controlled
+  site permissions. OS prompts and physical mobile devices remain open.
 - [x] Phase 5. Attachment and diagnostic saves to a redirected directory
   with spaces and accented characters passed on Windows and in an isolated
   Linux test on Hetzner. The Linux test also verified XDG user directory

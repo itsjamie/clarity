@@ -9,7 +9,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { resolve } from 'node:path';
 import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, replaceRoutes, voicePath } from './voice-helper';
-import { expect, test, type Page } from '@playwright/test';
+import { chromium, expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 
 test.skip(process.env.CLARITY_TEST_GROUPS !== '1', 'Requires an isolated groups database');
@@ -2039,7 +2039,7 @@ test('direct chat needs consent, survives offline delivery and closes on either 
   }
 });
 
-test('touch viewer searches chat, joins voice and recovers playback after backgrounding', async ({ page, browser, baseURL }) => {
+test('touch viewer searches chat, joins voice and recovers playback after backgrounding', async ({ page, baseURL }) => {
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
   test.setTimeout(80_000);
   await observeVoice(page);
@@ -2050,8 +2050,22 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
   const group = page.getByRole('region', { name });
   await group.getByRole('button', { name: 'Create invitation' }).click();
   const token = await page.locator('[role=status] input[readonly]').inputValue();
-  const phone = await browser.newPage({ baseURL, isMobile: true, hasTouch: true, viewport: { width: 360, height: 800 } });
+  // The headless shell's fake permission UI can grant capture even when
+  // Permissions.query reports denial. Use a synthetic device without that UI.
+  const browser = await chromium.launch({ channel: 'chromium', args: [
+    '--use-fake-device-for-media-stream', '--mute-audio', '--autoplay-policy=no-user-gesture-required',
+    // The lab SFU advertises only loopback, including after a permission change.
+    '--allow-loopback-in-peer-connection',
+    ...(process.env.CLARITY_TEST_WAVE ? ['--use-file-for-fake-audio-capture=' + process.env.CLARITY_TEST_WAVE] : []),
+  ] });
   try {
+    const phone = await browser.newPage({ baseURL, isMobile: true, hasTouch: true, viewport: { width: 360, height: 800 } });
+    const microphone = async (state: 'denied' | 'granted') => {
+      await phone.context().clearPermissions();
+      await phone.context().grantPermissions(state === 'granted' ? ['microphone'] : [], { origin: new URL(phone.url()).origin });
+      await expect.poll(() => phone.evaluate(async () =>
+        (await navigator.permissions.query({ name: 'microphone' })).state)).toBe(state);
+    };
     await observeVoice(phone);
     await observeSignaling(phone);
     await phone.addInitScript(() => {
@@ -2062,6 +2076,21 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await phone.getByRole('button', { name: 'Create my identity' }).tap();
     await expect(phone).toHaveURL('/');
     await phone.goto('/groups');
+    const requests = await phone.evaluateHandle(() => {
+      const devices = navigator.mediaDevices;
+      const capture = devices.getUserMedia.bind(devices);
+      const counts = { attempts: 0, denials: 0 };
+      devices.getUserMedia = async constraints => {
+        counts.attempts++;
+        try {
+          return await capture(constraints);
+        } catch (error) {
+          if (error instanceof DOMException && error.name === 'NotAllowedError') counts.denials++;
+          throw error;
+        }
+      };
+      return counts;
+    });
     await phone.getByLabel('Invitation code', { exact: true }).fill(token);
     await phone.getByRole('button', { name: 'Join group' }).tap();
     const { sinks } = await observeSinks(phone);
@@ -2117,6 +2146,7 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await expect(messages.getByText('Results for', { exact: false })).toBeVisible();
     await expect(messages.getByText('Game starts at seven')).toBeVisible();
     await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
+    await microphone('denied');
     await member.getByRole('button', { name: /Join voice.*Lounge/ }).tap();
     await expect(phone.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
     expect(await liveMics(phone)).toBe(0);
@@ -2125,6 +2155,20 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await expect(phone.getByText('This browser uses the system audio output.')).toBeVisible();
     await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
     await expect.poll(() => receivedEnergy(phone), { timeout: 10_000 }).toBeGreaterThan(0);
+    const unmute = phone.getByRole('button', { name: 'Unmute microphone', exact: true });
+    expect(await requests.jsonValue()).toEqual({ attempts: 0, denials: 0 });
+    await unmute.tap();
+    await expect(phone.getByText(/Microphone unavailable/)).toBeVisible();
+    expect(await requests.jsonValue()).toEqual({ attempts: 1, denials: 1 });
+    const listening = await recoveryCounts(phone);
+    expect(listening.captures).toBe(0);
+    const whileDenied = await receivedEnergy(phone);
+    await expect.poll(() => receivedEnergy(phone)).toBeGreaterThan(whileDenied);
+    expect(await receivedEnergy(page)).toBe(0);
+    await microphone('granted');
+    await expect(unmute).toBeVisible();
+    expect(await recoveryCounts(phone)).toEqual(listening);
+    expect(await requests.jsonValue()).toEqual({ attempts: 1, denials: 1 });
     await installDisplay(page, 'red');
     await page.getByRole('checkbox', { name: 'Include computer audio' }).check();
     await page.getByRole('button', { name: 'Share screen', exact: true }).click();
@@ -2155,18 +2199,6 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await expect(modal).toHaveCount(0);
     await expect.poll(() => phone.locator('.groups-expanded video').evaluate((v: HTMLVideoElement) => v.srcObject === null)).toBe(true);
     await phone.setViewportSize({ width: 360, height: 800 });
-    const unmute = phone.getByRole('button', { name: 'Unmute microphone', exact: true });
-    await phone.evaluate(() => {
-      const devices = navigator.mediaDevices;
-      const get = devices.getUserMedia.bind(devices);
-      devices.getUserMedia = () => {
-        devices.getUserMedia = get;
-        return Promise.reject(new DOMException('Denied', 'NotAllowedError'));
-      };
-    });
-    await unmute.tap();
-    await expect(phone.getByText(/Microphone unavailable/)).toBeVisible();
-    expect(await liveMics(phone)).toBe(0);
     await phone.evaluate(() => {
       const devices = navigator.mediaDevices;
       const get = devices.getUserMedia.bind(devices);
@@ -2223,19 +2255,39 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await input.selectOption({ index: 1 });
     await unmute.tap();
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
-    await phone.evaluate(() => {
+    const restoreInputs = await phone.evaluateHandle(() => {
       const devices = navigator.mediaDevices;
       const enumerate = devices.enumerateDevices.bind(devices);
       devices.enumerateDevices = async () => (await enumerate()).filter(d => d.kind !== 'audioinput');
       devices.dispatchEvent(new Event('devicechange'));
+      return () => {
+        devices.enumerateDevices = enumerate;
+        devices.dispatchEvent(new Event('devicechange'));
+      };
     });
     await expect.poll(() => liveMics(phone)).toBe(0);
     await expect(input.locator('option:checked')).toHaveText('Selected microphone unavailable');
     await input.selectOption({ value: '' });
     await expect(input.locator('option:checked')).toHaveText('System default');
+    await restoreInputs.evaluate(restore => restore());
+    await restoreInputs.dispose();
     expect(await liveMics(phone)).toBe(0);
     await unmute.tap();
     await expect.poll(() => liveMics(phone)).toBe(1);
+    await microphone('denied');
+    await expect.poll(() => liveMics(phone)).toBe(0);
+    await expect(unmute).toBeVisible();
+    const revoked = await recoveryCounts(phone);
+    const stopped = await requests.jsonValue();
+    await microphone('granted');
+    const beforeRestore = await receivedEnergy(phone);
+    await expect.poll(() => receivedEnergy(phone)).toBeGreaterThan(beforeRestore);
+    expect(await recoveryCounts(phone)).toEqual(revoked);
+    expect(await requests.jsonValue()).toEqual(stopped);
+    const previousSpeech = await receivedEnergy(page);
+    await unmute.tap();
+    await expect.poll(() => liveMics(phone)).toBe(1);
+    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(previousSpeech);
     await expand.tap();
     await expect(modal).toBeVisible();
     const before = await dropSignaling(phone, true);
@@ -2292,6 +2344,6 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await expect.poll(() => liveMics(phone)).toBe(0);
     await expect(video).toHaveCount(0);
   } finally {
-    await phone.close();
+    await browser.close();
   }
 });

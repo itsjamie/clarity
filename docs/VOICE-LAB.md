@@ -180,8 +180,19 @@ chat, audio and moving video. The test pauses the viewer's JavaScript
 during a post. After resuming it zooms to 160% and checks that a message
 below the visible screen stays unread until zooming out reveals it.
 It then searches, checks screen pixels and frame
-progress, and verifies expanded playback and return to the call. It
-simulates missing capture and output selection APIs, a denied microphone,
+progress, and verifies expanded playback and return to the call.
+
+Install full Chromium with `pnpm exec playwright install chromium` in
+`web/`. The viewer uses a synthetic microphone without the fake permission
+dialog, which can allow capture even when the browser reports denial.
+The test permits loopback ICE candidates for the local relay. Joining with
+site permission denied must make zero capture requests. The first unmute
+must return `NotAllowedError` while incoming audio energy keeps increasing.
+Revoking permission during capture must stop the track. Restoring
+permission must leave capture off until another tap, after which the
+other peer must receive audio again.
+
+The lab also simulates missing capture and output selection APIs,
 a late grant while hidden and a blocked audio restart. With both voice
 and screen audio playing, the test pauses one element and rejects its
 first restart. A tap must restore both streams without calling play on
