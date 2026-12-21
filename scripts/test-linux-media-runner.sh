@@ -9,6 +9,7 @@ cc -g -O0 -x c -o "$binary" - <<'C'
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdio.h>
 static void media_wait(void) {
     for (;;) pause();
 }
@@ -19,6 +20,16 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "pass filter")) return 0;
     if (!strcmp(argv[1], "fail")) return 101;
+    if (!strcmp(argv[1], "heap")) {
+        const char *check = getenv("MALLOC_CHECK_");
+        if (!check || strcmp(check, "3")) return 4;
+        FILE *maps = fopen("/proc/self/maps", "r");
+        if (!maps) return 5;
+        char line[1024];
+        while (fgets(line, sizeof line, maps))
+            if (strstr(line, "/libc_malloc_debug.so")) return 0;
+        return 6;
+    }
     if (!strcmp(argv[1], "wait")) media_wait();
     media_abort("private_argument_marker");
     return 3;
@@ -26,6 +37,11 @@ int main(int argc, char **argv) {
 C
 
 bash "$runner" "$binary" 'pass filter'
+bash "$runner" --check-heap "$binary" heap
+if bash "$runner" --check-heap /bin/true; then
+  echo 'Heap check silently bypassed the debugger' >&2
+  exit 1
+fi
 status=0
 bash "$runner" "$binary" fail || status=$?
 test "$status" -eq 101

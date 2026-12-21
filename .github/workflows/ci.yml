@@ -126,6 +126,16 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/scripts/test-linux-media.sh
         run: cargo test --workspace --all-features --locked
 
+      - name: Repeat parallel Linux media tests with native timing and heap checks
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          media=$(cargo test --locked --all-features -p clarity-media --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
+          timeout --kill-after=20s 5m "$media" --test-threads=4
+          G_DEBUG=fatal-criticals bash scripts/test-linux-media.sh --check-heap "$media" --test-threads=4
+
       - name: Exercise native group screen pop-out and return under X11
         run: bash scripts/test-linux-popout.sh
 

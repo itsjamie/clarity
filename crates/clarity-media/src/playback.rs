@@ -321,6 +321,8 @@ impl Playback {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
         let endpoints = ice_endpoints(&config.ice);
+        #[cfg(test)]
+        endpoints.bind_local_fixture(&webrtc);
         if let Some(stun) = &endpoints.stun_server {
             webrtc.set_property("stun-server", stun);
         }

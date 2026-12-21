@@ -1,8 +1,8 @@
 use clarity_protocol::IceConfiguration;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
-/// libnice normally excludes loopback. The synthetic voice lab binds
-/// LiveKit exclusively to 127.0.0.1 and must never send media off-host.
+/// libnice normally excludes loopback. The synthetic voice lab and
+/// local media unit tests must work without an external interface.
 pub(crate) fn loopback_only(peer: &gstreamer::Element) -> Result<(), String> {
     use gstreamer::{glib, prelude::*};
     // Standalone media tests may reach libnice before any signaling
@@ -16,7 +16,7 @@ pub(crate) fn loopback_only(peer: &gstreamer::Element) -> Result<(), String> {
     {
         Ok(())
     } else {
-        Err("Voice lab requires loopback ICE support".into())
+        Err("Media tests require loopback ICE support".into())
     }
 }
 
@@ -27,6 +27,15 @@ pub(crate) fn loopback_only(peer: &gstreamer::Element) -> Result<(), String> {
 pub(crate) struct IceEndpoints {
     pub stun_server: Option<String>,
     pub turn_servers: Vec<String>,
+}
+
+#[cfg(test)]
+impl IceEndpoints {
+    pub(crate) fn bind_local_fixture(&self, peer: &gstreamer::Element) {
+        if self.stun_server.is_none() && self.turn_servers.is_empty() {
+            loopback_only(peer).expect("local media fixture requires loopback ICE");
+        }
+    }
 }
 
 /// Ready reuses the installed credentials. A restart with new endpoints

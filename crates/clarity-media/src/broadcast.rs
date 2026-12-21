@@ -2188,6 +2188,8 @@ impl Broadcast {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
         let ice = self.shared.ice.lock().expect("ice lock").clone();
+        #[cfg(test)]
+        ice.bind_local_fixture(&webrtc);
         if let Some(stun) = &ice.stun_server {
             webrtc.set_property("stun-server", stun);
         }
@@ -5476,6 +5478,7 @@ mod tests {
                     BroadcastEvent::IceCandidate { peer_id, candidate, sdp_m_line_index }
                         if peer_id == LIVE =>
                     {
+                        assert_eq!(candidate.split_whitespace().nth(4), Some("127.0.0.1"));
                         playback.add_remote_candidate(sdp_m_line_index, &candidate);
                     }
                     BroadcastEvent::Ended { reason } => panic!("broadcast ended: {reason}"),
@@ -5486,6 +5489,7 @@ mod tests {
                         broadcast.accept_answer(LIVE, &sdp).expect("answer applies");
                     }
                     PlaybackEvent::IceCandidate { candidate, sdp_m_line_index } => {
+                        assert_eq!(candidate.split_whitespace().nth(4), Some("127.0.0.1"));
                         broadcast.add_remote_candidate(LIVE, sdp_m_line_index, &candidate);
                     }
                     PlaybackEvent::Stats(stats) if stats.bitrate_kbps.unwrap_or(0) > 0 => {

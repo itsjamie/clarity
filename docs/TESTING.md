@@ -112,6 +112,26 @@ argument values suppressed and disables core files. Review ordinary test
 output for private data before sharing. The debugger can change thread
 timing, so also repeat a suspected race without the runner.
 
+On pushes to main and manual CI runs, two additional passes use four
+test threads each. The first runs directly. The second loads glibc's
+debug allocator into the test process under GDB with `MALLOC_CHECK_=3`
+and stops on GLib critical errors so their native stacks are visible.
+The runner fixture checks the process memory map for the library. This
+can catch some heap corruption without recompiling GStreamer. It cannot
+establish that all native memory accesses are safe.
+
+To reproduce both passes on x86-64 Debian or Ubuntu with `jq` installed,
+use Bash from the repository root.
+
+```bash
+set -euo pipefail
+ulimit -c 0
+media=$(cargo test --locked --all-features -p clarity-media --lib --no-run --message-format=json |
+  jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
+timeout --kill-after=20s 5m "$media" --test-threads=4
+G_DEBUG=fatal-criticals bash scripts/test-linux-media.sh --check-heap "$media" --test-threads=4
+```
+
 ## Browser and transport checks
 
 ```sh

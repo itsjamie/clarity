@@ -1297,6 +1297,33 @@ for the media unit binary. In a disposable Ubuntu 24.04 container, GDB
 without the argument marker, and printed the waiting thread's stack on
 timeout with exit 124. The original allocator abort remains unexplained.
 
+At `a69068a`, an isolated Debian Bookworm container on Hetzner with
+only loopback available reproduced two media timeouts. The Opus quality
+test and the viewer error isolation test both failed again individually.
+The guest unit fixtures now bind both peers to 127.0.0.1 when no ICE
+servers are configured. Production and integration builds retain normal
+interface discovery.
+
+With GLib critical errors fatal, GDB also stopped on a null
+`gst_mini_object_unref` in the simulated lost-keyframe test on GStreamer
+1.22.0. The upstream probe now reports the consumed request as handled.
+The loss interval starts on the first request so a slow pipeline cannot
+bypass it. This test arrived in `7d5b09e`, after the original abort.
+
+The [Linux diagnostics](TESTING.md#linux-media-crash-diagnostics) fixture
+confirmed glibc's debug allocator was mapped in the child. It also
+checked rejection of an unexpected test executable, exit codes, stack
+capture and suppression of argument values.
+
+After the fixture fixes, three direct runs and three GDB runs with
+glibc heap checking each passed 145 tests with ten ignored on Debian
+Bookworm, Rust 1.96.1 and GStreamer 1.22.0. Windows passed 152 with
+nine ignored. All runs used four threads and fatal GLib critical errors.
+After adding candidate assertions and anchoring the simulated loss to
+the first request, the three affected tests passed again on Windows
+and under GDB with heap checking on Linux. The original allocator
+abort did not recur. Hosted Ubuntu CI still needs to confirm the runs.
+
 ### Native group media on GStreamer 1.22
 
 Reproduced a separate screen restart failure on Debian Bookworm with and

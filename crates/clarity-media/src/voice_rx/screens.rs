@@ -706,7 +706,9 @@ mod tests {
         });
         let input = pipe.by_name("out").unwrap().static_pad("sink").unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let start = Instant::now();
+        // Start the loss window on the first request. Slow pipeline
+        // setup must not let the initial request through.
+        let first_request = std::sync::OnceLock::new();
         let (sent, requests) = std::sync::mpsc::channel();
         input.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
             if info
@@ -714,8 +716,10 @@ mod tests {
                 .and_then(|e| e.structure())
                 .is_some_and(|s| s.name() == "GstForceKeyUnit")
             {
-                if start.elapsed() < Duration::from_millis(800) {
-                    return gst::PadProbeReturn::Drop;
+                if first_request.get_or_init(Instant::now).elapsed() < Duration::from_millis(800) {
+                    // The Rust probe consumes this event. Returning Drop
+                    // makes GStreamer 1.22 unref the cleared event again.
+                    return gst::PadProbeReturn::Handled;
                 }
                 let _ = sent.send(());
             }
