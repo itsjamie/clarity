@@ -180,6 +180,7 @@ jobs:
           bash ../scripts/install-voice-lab.sh
           node scripts/test-voice.mjs
           node scripts/test-voice.mjs --restart
+          node scripts/test-voice.mjs --eviction-outage
 
       - name: Verify browser and native voice after credential expiry
         working-directory: web

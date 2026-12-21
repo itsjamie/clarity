@@ -207,6 +207,14 @@ do not establish a public concurrency or bandwidth guarantee.
   received audio while muted and Chromium reported zero incoming energy
   before native unmute. The two unmute actions and audio checks took
   877–891 ms. These timings include polling and use synthetic devices.
+- [x] Three Windows Chromium [failed eviction drills](VOICE-LAB.md#failed-participant-removal)
+  kept media available during HTTP 503 control failures. From the Ban
+  click, the removed browser showed lost access and stopped capture
+  within 41–43 ms. The owner's microphone stopped after 1,118–1,241 ms.
+  The owner rejoined muted and a new listener heard synthetic audio after
+  unmute. A server test stalled removal RPCs and checked that admission
+  closed during cleanup and the next grant used a fresh room. These
+  checks do not guarantee immediate removal of a modified relay client.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

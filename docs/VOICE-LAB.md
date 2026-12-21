@@ -147,6 +147,24 @@ interval starts when both participants have rejoined and includes both
 unmute actions and polling for audio. These measurements on one host
 exclude physical microphone, output and WAN behavior.
 
+### Failed participant removal
+
+Run `node scripts/test-voice.mjs --eviction-outage` from `web/` without
+other lab switches. Leave TCP port 17881 free for an extra loopback
+proxy. It passes voice signaling to the real relay and returns HTTP 503
+for control requests. Media continues over UDP. The owner bans a member
+while both are sending and receiving synthetic audio. The test checks
+that the member loses access and the owner stops capture after failed
+eviction attempts. The owner must recover muted with the original Groups
+socket. After explicit unmute a newly invited listener must receive audio
+while the banned browser stays disconnected.
+
+The timings start just before clicking Ban and include UI and polling
+delays. They measure the behavior of standard Clarity clients. The
+server-side stalled RPC test separately checks that no new ticket can
+reuse the retired room after cleanup. Neither test bounds how long two
+modified clients could continue exchanging media in the abandoned room.
+
 ### Touch viewer
 
 Set `CLARITY_VOICE_MOBILE=1` to isolate the Chromium touch check.

@@ -60,7 +60,8 @@ export default defineConfig({
         PUBLIC_BASE_URL: testServerOrigin,
         ALLOWED_ORIGINS: allowedOrigins.join(','),
         AUTH_RATE_LIMIT: '100',
-        VOICE_ADDRESS: soak ? '127.0.0.1:17980' : voiceTest ? '127.0.0.1:17880' : '',
+        VOICE_ADDRESS: soak ? '127.0.0.1:17980' : !voiceTest ? '' :
+          process.env.CLARITY_EVICTION_OUTAGE === '1' ? '127.0.0.1:17881' : '127.0.0.1:17880',
         VOICE_API_KEY: 'localtest',
         VOICE_API_SECRET: voiceTest ? process.env.CLARITY_LAB_SECRET! : '',
         GROUPS_DB_PATH: soak ? 'target/voice-lab/mixed-' + process.env.CLARITY_SOAK_ID + '/groups.db' : `target/groups-test-${randomUUID()}.sqlite3`,

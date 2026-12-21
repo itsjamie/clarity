@@ -755,7 +755,9 @@ There is no automatic redial. The next user action can open a new socket.
   once to `Connected`. Expiry, socket loss, leave, switch, revoked authority
   or shutdown retires the grant. The cleanup task uses its unique grant ID.
   A channel with an outstanding removal blocks new occupants until the SFU
-  confirms eviction. An empty channel always gets a fresh media room.
+  confirms eviction. Failed eviction cancels all remaining seats in that
+  room. An empty channel always gets a fresh media room. Selection and
+  reservation hold the same lock so cleanup cannot retire a room between them.
   RefreshVoice leaves Connected unchanged and issues fresh ICE settings
   only after checking the socket, grant, signing key and membership again.
   An unused ticket or retired session cannot renew.

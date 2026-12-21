@@ -68,9 +68,13 @@ if (process.env.CLARITY_SOAK_REMOTE === '1' && (!duration || !process.env.CLARIT
 }
 const remote = !!remoteLab || process.env.CLARITY_SOAK_REMOTE === '1';
 const restart = process.argv.includes('--restart');
-if (restart && (remote || duration || relay || process.env.CLARITY_TEST_PICKER === '1' ||
+const eviction = process.argv.includes('--eviction-outage');
+if (eviction && (restart || process.env.CLARITY_VOICE_NATIVE === '1')) {
+  throw new Error('Run eviction outage separately with the local browser lab');
+}
+if ((restart || eviction) && (remote || duration || relay || process.env.CLARITY_TEST_PICKER === '1' ||
     process.env.CLARITY_VOICE_MOBILE === '1' || process.env.CLARITY_VOICE_TEN === '1')) {
-  throw new Error('Run the restart test separately with a local browser or native lab');
+  throw new Error('Run failure checks separately with a local lab');
 }
 if (remoteLab) {
   const page = await fetch('http://127.0.0.1:3187/onboarding', {
@@ -124,7 +128,8 @@ try {
   // budgets. All clients share one IP and the creator key across tests.
   const calls = 'private voice|voice reauthorizes|switching channel|touch viewer|native voice peer';
   const ten = 'ten profiles exchange audio';
-  const runs = restart ? [['--grep', 'voice relay process restart']] :
+  const runs = eviction ? [['--grep', 'voice eviction outage']] :
+    restart ? [['--grep', 'voice relay process restart']] :
     process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
     process.env.CLARITY_VOICE_MOBILE === '1' ? [['--grep', 'touch viewer']] :
     relay ? [['--grep', 'private voice forced relay']] : process.env.CLARITY_VOICE_TEN === '1' ? [['--grep', ten]] :
@@ -133,6 +138,7 @@ try {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
         CLARITY_RESTART_CONFIG: restart ? JSON.stringify(config) : '',
+        CLARITY_EVICTION_OUTAGE: eviction ? '1' : '0',
         CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: duration && !remote ? '3190' : '3187',
         CLARITY_TEST_WEB_PORT: '5317', TURN_CREDENTIAL_TTL_SECONDS: relay || process.env.CLARITY_VOICE_NATIVE === '1' ? '20' : '3600' },
     });

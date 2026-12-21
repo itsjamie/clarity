@@ -3,6 +3,8 @@ import { advancingMics, checkTextSwitch, exerciseLink, glyphFidelity, identifyMi
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { connect } from 'node:net';
 import { resolve } from 'node:path';
 import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, replaceRoutes, voicePath } from './voice-helper';
 import { expect, test, type Page } from '@playwright/test';
@@ -541,6 +543,99 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
   } finally {
     await friend.close();
+  }
+});
+
+test('voice eviction outage retires the call and lets the owner rejoin muted', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_EVICTION_OUTAGE !== '1', 'Requires the isolated --eviction-outage lab');
+  test.setTimeout(60_000);
+  // Only the private control RPCs fail. Pass signaling through to the
+  // loopback relay without recording headers, tokens or messages.
+  let attempts = 0;
+  const proxy = createServer((request, response) => {
+    if (request.url === '/twirp/livekit.RoomService/RemoveParticipant') attempts++;
+    request.resume();
+    response.writeHead(503).end();
+  });
+  proxy.on('upgrade', (request, client, head) => {
+    const upstream = connect(17880, '127.0.0.1');
+    const close = () => { client.destroy(); upstream.destroy(); };
+    client.on('error', close).on('close', close);
+    upstream.on('error', close).on('close', close);
+    upstream.write('GET ' + request.url + ' HTTP/1.1\r\n');
+    for (let i = 0; i < request.rawHeaders.length; i += 2) {
+      upstream.write(request.rawHeaders[i] + ': ' + request.rawHeaders[i + 1] + '\r\n');
+    }
+    upstream.write('\r\n');
+    upstream.write(head);
+    client.pipe(upstream).pipe(client);
+  });
+  const banned = await browser.newPage({ baseURL });
+  const next = await browser.newPage({ baseURL });
+  const name = randomUUID();
+  const group = page.getByRole('region', { name });
+  const connected = (user: Page) => user.getByText('Voice connected', { exact: true });
+  const unmute = (user: Page) => user.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+  async function join(user: Page) {
+    if (user !== page) {
+      await observeVoice(user);
+      await group.getByRole('button', { name: 'Create invitation' }).click();
+      const invite = await group.locator('[role=status] input[readonly]').inputValue();
+      await user.goto('/onboarding');
+      await user.getByRole('button', { name: 'Create my identity' }).click();
+      await expect(user).toHaveURL('/');
+      await user.goto('/groups');
+      await user.getByLabel('Invitation code', { exact: true }).fill(invite);
+      await user.getByRole('button', { name: 'Join group' }).click();
+    }
+    await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
+    await expect(connected(user)).toBeVisible({ timeout: 12_000 });
+  }
+  try {
+    await once(proxy.listen(17881, '127.0.0.1'), 'listening');
+    await observeVoice(page);
+    await observeSignaling(page);
+    await openCreator(page);
+    await page.getByLabel('Group name', { exact: true }).first().fill(name);
+    await page.getByRole('button', { name: 'Create group' }).click();
+    await join(page);
+    await join(banned);
+    await unmute(page);
+    await unmute(banned);
+    for (const user of [page, banned]) {
+      await expect.poll(() => receivedEnergy(user), { timeout: 10_000 }).toBeGreaterThan(0);
+    }
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    page.once('dialog', dialog => dialog.accept());
+    const before = await recoveryCounts(page);
+    expect(attempts).toBe(0);
+    const start = performance.now();
+    await group.getByRole('button', { name: 'Ban', exact: true }).click();
+    await expect(banned.getByText(/Your access changed/)).toBeVisible();
+    await expect.poll(() => liveMics(banned)).toBe(0);
+    const revoked = performance.now();
+    await expect.poll(() => liveMics(page), { intervals: [25, 50, 100], timeout: 8000 }).toBe(0);
+    const stopped = performance.now();
+    expect(attempts).toBeGreaterThanOrEqual(3);
+    await expect(connected(page)).toBeVisible({ timeout: 20_000 });
+    const after = await recoveryCounts(page);
+    expect(after.sockets).toBe(before.sockets);
+    expect(after.peers).toBeGreaterThan(before.peers);
+    expect(after.captures).toBe(before.captures);
+    await join(next);
+    await unmute(page);
+    await expect.poll(() => receivedEnergy(next), { timeout: 10_000 }).toBeGreaterThan(0);
+    await expect(connected(banned)).toHaveCount(0);
+    expect(await receivedEnergy(banned)).toBe(0);
+    console.log('Failed eviction ms', { revoked: Math.round(revoked - start), stopped: Math.round(stopped - start) });
+    for (const user of [page, next]) {
+      await user.getByRole('button', { name: 'Leave voice' }).click();
+      await expect(connected(user)).toHaveCount(0);
+    }
+  } finally {
+    proxy.close();
+    proxy.closeAllConnections();
+    await Promise.all([banned.close(), next.close()]);
   }
 });
 

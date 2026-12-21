@@ -1183,6 +1183,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_eviction_retires_the_room_even_after_cleanup_removes_every_seat() {
+        use super::super::voice::{Session, Voice};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let mut db = Store::memory();
+        let group_id = db.create();
+        db.add(2, &group_id);
+        db.add(3, &group_id);
+        let channel_id = db
+            .groups(1)
+            .pop()
+            .unwrap()
+            .channels
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap()
+            .id;
+        // A private listener that accepts no RPCs simulates a stalled control plane.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = Voice::new(
+            listener.local_addr().unwrap(),
+            "test".into(),
+            "a".repeat(32),
+            Arc::new(clarity_core::TurnCredentialService::new(
+                clarity_core::TurnConfig {
+                    urls: vec!["turn:relay.test:3478".into()],
+                    shared_secret: "secret".to_owned().into(),
+                    credential_ttl: time::Duration::seconds(20),
+                },
+            )),
+        )
+        .unwrap();
+        let join = |db: &Store, n| {
+            let GroupReply::VoiceJoined { token, .. } = hub.join(
+                db,
+                Session::new(),
+                [n; 32],
+                None,
+                JoinVoice {
+                    group_id: group_id.clone(),
+                    channel_id: channel_id.clone(),
+                },
+                &tokio::runtime::Handle::current(),
+            )?
+            else {
+                panic!("expected ticket")
+            };
+            let payload = URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap();
+            let claims: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            Ok((claims["video"]["room"].as_str().unwrap().to_owned(), token))
+        };
+        let (old, owner) = join(&db, 1).unwrap();
+        let lease = hub.authorize(&owner).unwrap();
+        let (room, guest) = join(&db, 2).unwrap();
+        assert_eq!(room, old);
+        let revoked = hub.authorize(&guest).unwrap();
+        db.act(
+            1,
+            Ban {
+                group_id: group_id.clone(),
+                code: identity(2),
+            },
+        )
+        .unwrap();
+        hub.revalidate(&db);
+        assert!(revoked.is_cancelled());
+        assert!(!lease.is_cancelled());
+        assert_eq!(join(&db, 3), Err(GroupError::Unavailable));
+        tokio::time::timeout(Duration::from_secs(5), lease.cancelled())
+            .await
+            .unwrap();
+        assert!(hub.roster().is_empty());
+        hub.shutdown().await;
+        assert_eq!(hub.tasks(), 0);
+        assert_ne!(join(&db, 3).unwrap().0, old);
+        assert!(join(&db, 2).is_err());
+    }
+
+    #[tokio::test]
     async fn voice_grants_require_current_membership_and_die_with_the_signing_device() {
         use super::super::voice::{Session, Voice};
         let mut db = Store::memory();

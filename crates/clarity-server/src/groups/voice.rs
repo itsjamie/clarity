@@ -35,6 +35,8 @@ impl Session {
 
 /// Issued tickets accept one matching upgrade before expiry. Connected is
 /// terminal until removal. A mismatch leaves the ticket unchanged.
+/// Issuance selects and reserves a room under one seats lock. Cleanup
+/// cannot retire the last seat and leave a pending grant in its old room.
 enum Admission {
     Issued { digest: [u8; 32], until: Instant },
     Connected,
@@ -326,11 +328,20 @@ impl Voice {
         else {
             return Err(GroupError::Invalid);
         };
-        // Only the serial database worker can issue grants. A room is never
-        // reused once its final live seat is gone. Hold admission while any
-        // retired participant could still receive audio in a populated room.
+        let id = Uuid::new_v4();
+        let ice = self.credentials(id)?;
+        let blocks = store.blocks().map_err(|_| GroupError::Unavailable)?;
+        let permit = self
+            .0
+            .budget
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| GroupError::LimitReached)?;
+        // Cleanup runs concurrently with the serial database worker. Keep
+        // the lock through insertion so an eviction cannot finish and erase
+        // the last evidence of a retired room while signing the ticket.
+        let mut seats = self.0.seats.lock().expect("voice seats");
         let room = {
-            let seats = self.0.seats.lock().expect("voice seats");
             let live = seats.values().find(|s| s.active() && s.command == command);
             match live {
                 Some(s) if seats.values().any(|x| x.room == s.room && !x.active()) => {
@@ -340,7 +351,6 @@ impl Voice {
                 None => Uuid::new_v4().to_string(),
             }
         };
-        let id = Uuid::new_v4();
         let token = self.sign(json!({
             "sub": id.to_string(), "name": account,
             "video": {
@@ -350,7 +360,7 @@ impl Voice {
             }
         }));
         let reply = GroupReply::VoiceJoined {
-            ice: Some(self.credentials(id)?),
+            ice: Some(ice),
             server_timestamp: Some(crate::presence_ws::now_string()),
             group_id: group_id.clone(),
             channel_id: channel_id.clone(),
@@ -371,37 +381,28 @@ impl Voice {
             room: room.clone(),
             command,
         };
-        let blocks = store.blocks().map_err(|_| GroupError::Unavailable)?;
-        let permit = self
-            .0
-            .budget
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| GroupError::LimitReached)?;
-        {
-            let mut seats = self.0.seats.lock().expect("voice seats");
-            if session.end.is_cancelled()
-                || seats
-                    .values()
-                    .any(|s| s.active() && s.conflicts(&seat, &blocks))
-            {
-                return Err(GroupError::Forbidden);
-            }
-            if seats
+        if session.end.is_cancelled()
+            || seats
                 .values()
-                .any(|s| s.active() && s.codes[0] == seat.codes[0])
-            {
-                return Err(GroupError::Conflict);
-            }
-            if seats.len() >= 64 || seats.values().filter(|s| s.room == room).count() >= 10 {
-                return Err(GroupError::LimitReached);
-            }
-            // A socket may have closed during signing.
-            if seats.values().any(|s| s.room == room && !s.active()) {
-                return Err(GroupError::Unavailable);
-            }
-            seats.insert(id, seat);
+                .any(|s| s.active() && s.conflicts(&seat, &blocks))
+        {
+            return Err(GroupError::Forbidden);
         }
+        if seats
+            .values()
+            .any(|s| s.active() && s.codes[0] == seat.codes[0])
+        {
+            return Err(GroupError::Conflict);
+        }
+        if seats.len() >= 64 || seats.values().filter(|s| s.room == room).count() >= 10 {
+            return Err(GroupError::LimitReached);
+        }
+        // A socket may have closed during signing.
+        if seats.values().any(|s| s.room == room && !s.active()) {
+            return Err(GroupError::Unavailable);
+        }
+        seats.insert(id, seat);
+        drop(seats);
         let voice = self.clone();
         rt.spawn(async move {
             let _permit = permit;
