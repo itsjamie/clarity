@@ -87,6 +87,12 @@
             "groupId": {
               "type": "string"
             },
+            "includeVoice": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "const": "setPresence"

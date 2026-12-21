@@ -302,14 +302,22 @@ These were found and deliberately left alone, because changing them needs a prot
 Group availability is a projection of device consent, membership, blocks
 and authenticated presence connections. The last socket for a signing key
 removes its in-memory entry. The browser and desktop use the server's
-acknowledged snapshot for the checkbox. A new block hides online status
-immediately. Removing a block waits for the next snapshot.
+acknowledged snapshot for both checkboxes. Voice channel visibility
+requires an additional opt-in on the exact signing device, group and
+account of an active Connected seat. Issued and retired seats never
+appear. Disabling online status deletes both choices. A new block hides
+cached availability immediately. Removing a block waits for a fresh
+snapshot because the clients cannot identify other people's signing keys.
 
 **Private groups, `View`** (`crates/clarity-desktop/src/groups.rs`)
 
-Opening sends List. Initial, Loaded and Failed accept a single request and
-move to Waiting. Only the matching reply channel can return the view to
-Loaded or Failed. Switching group accounts drops outstanding replies and
+Opening sends List. Initial, Roster, Loaded and Failed accept a single
+request and move to Waiting. Only the matching reply channel can move
+the view to Roster for a snapshot, Loaded for other replies or Failed.
+After 30 seconds Roster can enter Refreshing if no user command is pending.
+Refreshing retains the prior list read-only. A matching snapshot schedules
+the next refresh. An unexpected reply or failure clears the old list.
+Loaded never refreshes automatically. Switching group accounts drops outstanding replies and
 forms. Hiding the screen keeps only the selected account until restart or
 a change of server or signer. A timeout never
 replays a write. A recovery code remains in Loaded until cleared or retired.

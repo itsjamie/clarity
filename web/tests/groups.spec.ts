@@ -182,8 +182,27 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await friend.goto('/groups');
     await friend.getByLabel('Invitation code', { exact: true }).fill(token);
     await friend.getByRole('button', { name: 'Join group' }).click();
+    const otherGroup = friend.getByRole('region', { name });
+    await otherGroup.getByRole('checkbox', { name: 'Show me online from this device' }).click();
+    const shareChannel = otherGroup.getByRole('checkbox', { name: 'Also show my voice channel to group members' });
+    await expect(shareChannel).not.toBeChecked();
+    await otherGroup.getByRole('button', { name: /Join voice.*Lounge/ }).click();
+    await expect(friend.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+    const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+    const listed = group.getByText(/^In voice:/u);
+    await refresh.click();
+    await expect(group.getByRole('button', { name: 'Ban', exact: true })).toBeVisible();
+    await expect(listed).toHaveCount(0);
+    await shareChannel.click();
+    await expect(shareChannel).toBeChecked();
+    await refresh.click();
+    await expect(listed).toHaveCount(1);
+    await shareChannel.click();
+    await expect(shareChannel).not.toBeChecked();
+    await refresh.click();
+    await expect(listed).toHaveCount(0);
+    await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
     for (const user of [page, friend]) {
-      await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
       await expect(user.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
       expect(await liveMics(user)).toBe(0);
     }

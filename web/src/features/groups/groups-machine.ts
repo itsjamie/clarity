@@ -103,7 +103,12 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
           ...group,
           members: group.members.map(member => {
             const blocked = codes.includes(member.code);
-            return { ...member, blocked, online: member.online && !blocked };
+            // A blocked physical signer can belong to a different account.
+            // Only the next server snapshot can safely restore those links.
+            const hidden = blocked || command === 'block';
+            const updated = { ...member, blocked, online: member.online && !hidden };
+            if (hidden) delete updated.voiceChannelId;
+            return updated;
           }),
         }));
         return { kind: 'ready', groups, notice: { kind: 'blocks', codes } };

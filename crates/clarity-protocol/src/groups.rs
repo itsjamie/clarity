@@ -42,6 +42,13 @@ pub struct GroupMember {
     pub blocked: bool,
     #[serde(default)]
     pub online: bool,
+    #[serde(
+        default,
+        rename = "voiceChannelId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub voice_channel_id: Option<String>,
 }
 
 /// Revocation metadata only. A snapshot never contains an invite token.
@@ -66,6 +73,9 @@ pub struct GroupSnapshot {
     pub voice_enabled: Option<bool>,
     #[serde(default, rename = "showPresence")]
     pub show_presence: bool,
+    #[serde(default, rename = "showVoice", skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub show_voice: Option<bool>,
     pub id: String,
     pub name: String,
     pub channels: Vec<GroupChannel>,
@@ -105,6 +115,9 @@ pub enum GroupCommand {
     SetPresence {
         group_id: String,
         visible: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        include_voice: Option<bool>,
     },
     ListBlocks,
     Block {

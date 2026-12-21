@@ -28,7 +28,13 @@ for each group, account and device. Closing Groups still leaves you visible
 while the app's presence connection is active. Turn off the setting on each
 device you want to hide. Other opted-in devices can keep your account online.
 
-**Refresh** updates the online count and the **Online** labels in Members.
+On a voice-enabled server, **Also show my voice channel to group members**
+lets others see you beside that channel before they join. It starts off.
+Turning off online status clears this choice. Other callers in the same
+channel can always see you. The list may omit people who chose privacy.
+
+Ordinary group lists refresh every 30 seconds. **Refresh** requests the
+latest channel lists, online count and **Online** labels immediately.
 An absent label can mean offline, private or blocked. A personal block hides
 online status in both directions.
 

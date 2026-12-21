@@ -49,6 +49,13 @@ impl Admission {
         }
     }
 }
+#[derive(Clone)]
+pub(super) struct Location {
+    pub(super) signer: [u8; 32],
+    pub(super) group: String,
+    pub(super) channel: String,
+}
+
 struct Seat {
     ticket: Admission,
     session: Session,
@@ -60,6 +67,25 @@ struct Seat {
     room: String,
 }
 impl Seat {
+    fn location(&self) -> Option<(String, Location)> {
+        let GroupCommand::JoinVoice {
+            group_id,
+            channel_id,
+        } = &self.command
+        else {
+            return None;
+        };
+        (self.active() && matches!(self.ticket, Admission::Connected)).then(|| {
+            (
+                self.codes[0].clone(),
+                Location {
+                    signer: self.signer,
+                    group: group_id.clone(),
+                    channel: channel_id.clone(),
+                },
+            )
+        })
+    }
     fn active(&self) -> bool {
         !self.session.end.is_cancelled() && !self.stop.is_cancelled()
     }
@@ -91,6 +117,16 @@ struct Inner {
 }
 
 impl Voice {
+    pub(super) fn roster(&self) -> HashMap<String, Location> {
+        self.0
+            .seats
+            .lock()
+            .expect("voice seats")
+            .values()
+            .filter_map(Seat::location)
+            .collect()
+    }
+
     pub(super) fn from_env(turn: Arc<TurnCredentialService>) -> anyhow::Result<Option<Self>> {
         let Some(raw) = std::env::var_os("VOICE_ADDRESS").filter(|s| !s.is_empty()) else {
             return Ok(None);

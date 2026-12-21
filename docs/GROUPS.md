@@ -87,11 +87,25 @@ Switching the displayed account does not withdraw earlier consent. Turn
 off the setting before switching if needed.
 
 Online means at least one authorized, opted-in device is connected. A hidden
-member and an offline member look the same. Neither last-seen timestamps
-nor room details appear here. Blocking hides status both ways. Revoking a
+member and an offline member look the same. There are no last-seen
+timestamps. Blocking hides status both ways. Revoking a
 device, recovering an account or removing a membership clears the affected
 consents. The server stores consent and discards live status on restart.
-Browser snapshots update every 30 seconds. Refresh manually on desktop.
+
+**Also show my voice channel to group members** is a separate choice
+available after enabling online status. It starts off, including on
+devices that previously shared online status. It lets members see
+your account under the voice channel while this device has claimed a
+voice seat. The seat counts as a live connection even if the separate
+presence socket is down. It can include a caller still connecting audio.
+The list can omit other callers. Joining a channel reveals participants
+to each other regardless of this setting. No voice location is stored
+in SQLite. Turning off online status also clears voice visibility.
+
+Group lists refresh every 30 seconds on the web and desktop. Select
+**Refresh** for a newer snapshot. A previous snapshot may still show
+a caller until refreshed. Desktop automatic refresh is limited to ordinary
+group lists so it cannot dismiss an invitation or recovery secret.
 
 ## Personal blocks
 
@@ -148,6 +162,10 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 6 adds a per-device voice visibility option to roster consent.
+Existing rows migrate with this option off. Older servers reject the newer
+schema. For rollback, restore a pre-upgrade backup.
 
 Before upgrades, drain and stop the app. Back up the entire named volume
 including any SQLite sidecars, preserving ownership (UID/GID 10001 in

@@ -61,7 +61,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=5).contains(&version),
+            (0..=6).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -78,6 +78,9 @@ impl Store {
         }
         if version < 5 {
             tx.execute_batch(include_str!("roster.sql"))?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("voice_roster.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -548,6 +551,7 @@ fn member(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
         role,
         blocked: row.get(3)?,
         online: false,
+        voice_channel_id: None,
     })
 }
 
@@ -635,13 +639,24 @@ fn apply(
     match command {
         JoinVoice { .. } | RefreshVoice | LeaveVoice => return Err(GroupError::Invalid.into()),
         List => (),
-        SetPresence { group_id, visible } => {
+        SetPresence {
+            group_id,
+            visible,
+            include_voice,
+        } => {
             role(db, &group_id, actor)?;
             if visible {
                 db.execute(
-                    "INSERT INTO roster_consent(group_id,account,signer,signer_code)
-                    VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
-                    params![group_id, actor, key, code::encode(key)],
+                    "INSERT INTO roster_consent(group_id,account,signer,signer_code,include_voice)
+                    VALUES(?1,?2,?3,?4,?5) ON CONFLICT(group_id,account,signer)
+                    DO UPDATE SET include_voice=excluded.include_voice",
+                    params![
+                        group_id,
+                        actor,
+                        key,
+                        code::encode(key),
+                        include_voice.unwrap_or(false)
+                    ],
                 )?;
             } else {
                 db.execute(
@@ -924,31 +939,41 @@ fn snapshot(
             [id.as_str(), actor],
             member,
         )?;
-        let show_presence = exists(
-            db,
-            "SELECT 1 FROM roster_consent WHERE group_id=?1 AND account=?2 AND signer=?3",
-            params![id, actor, key],
-        )?;
+        let consent = db.query_row(
+            "SELECT include_voice FROM roster_consent WHERE group_id=?1 AND account=?2 AND signer=?3",
+            params![id, actor, key], |row| row.get::<_,bool>(0)
+        ).optional()?;
         // A block on either account or physical signer hides the pair. Only
         // consent for this group can contribute to its projected online bit.
-        let mut active = std::collections::HashSet::new();
-        let mut roster = db.prepare_cached("SELECT account,signer FROM roster_consent c
+        let mut roster = db.prepare_cached("SELECT account,signer,include_voice FROM roster_consent c
             WHERE group_id=?1
             AND NOT EXISTS(SELECT 1 FROM blocks b WHERE b.account IN (?2,?3) AND b.target IN (c.account,c.signer_code))
             AND NOT EXISTS(SELECT 1 FROM blocks b WHERE b.account IN (c.account,c.signer_code) AND b.target IN (?2,?3))
             AND NOT EXISTS(SELECT 1 FROM bans WHERE group_id=?1 AND code=c.signer_code)")?;
         let mut consenting = roster.query(params![id, actor, signer])?;
         while let Some(row) = consenting.next()? {
-            if online.contains(&row.get::<_, [u8; 32]>(1)?) {
-                active.insert(row.get::<_, String>(0)?);
+            let account = row.get::<_, String>(0)?;
+            let signer = row.get::<_, [u8; 32]>(1)?;
+            let Some(member) = members.iter_mut().find(|m| m.code == account) else {
+                continue;
+            };
+            member.online |= online.contains(&signer);
+            if row.get::<_, bool>(2)?
+                && let Some(location) = online.voice.get(&account)
+                && location.group == id
+                && location.signer == signer
+                && channels
+                    .iter()
+                    .any(|c| c.kind == ChannelKind::Voice && c.id == location.channel)
+            {
+                member.online = true;
+                member.voice_channel_id = Some(location.channel.clone());
             }
-        }
-        for member in &mut members {
-            member.online = active.contains(&member.code);
         }
         let mut group = GroupSnapshot {
             voice_enabled: None,
-            show_presence,
+            show_presence: consent.is_some(),
+            show_voice: consent,
             id,
             name,
             channels,
@@ -1111,7 +1136,9 @@ mod tests {
         let renew = |db: &Store, source: &Session| hub.refresh(db, source, &[3; 32], Some(&key(2)));
         assert_eq!(renew(&db, &session), Err(GroupError::Forbidden));
         assert!(hub.authorize("unexpected").is_none());
+        assert!(hub.roster().is_empty(), "unclaimed seats stay private");
         let lease = hub.authorize(&token).unwrap();
+        assert_eq!(hub.roster()[&identity(2)].signer, [3; 32]);
         assert_eq!(renew(&db, &Session::new()), Err(GroupError::Forbidden));
         assert_eq!(
             hub.refresh(&db, &session, &[3; 32], None),
@@ -1151,6 +1178,7 @@ mod tests {
         db.act(2, RevokeDevice { public_key: key(3) }).unwrap();
         assert_eq!(renew(&db, &session), Err(GroupError::Forbidden));
         hub.revalidate(&db);
+        assert!(!hub.roster().contains_key(&identity(2)));
         // Even another authorized member cannot enter a room that still
         // has an unconfirmed eviction. Emptying it creates a new generation.
         assert_eq!(
@@ -1187,6 +1215,79 @@ mod tests {
     }
 
     #[test]
+    fn voice_roster_requires_same_account_device_group_and_bidirectional_visibility() {
+        let mut db = Store::memory();
+        let group = db.create();
+        let other = db.create();
+        db.add(2, &group);
+        db.add(2, &other);
+        db.add(3, &other); // The signing identity can also set its own blocks.
+        db.act(2, link(3)).unwrap();
+        let channel = db
+            .groups(1)
+            .into_iter()
+            .find(|g| g.id == group)
+            .unwrap()
+            .channels
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap()
+            .id;
+        let mut live = Online::default();
+        live.voice.insert(
+            identity(2),
+            super::super::voice::Location {
+                group: group.clone(),
+                channel: channel.clone(),
+                signer: [3; 32],
+            },
+        );
+        let listed = |db: &mut Store, live: &Online| {
+            let GroupReply::Snapshot { groups } = db
+                .execute_as(&identity(1), &[1; 32], None, List, 100, live)
+                .unwrap()
+                .reply
+            else {
+                panic!()
+            };
+            groups
+                .into_iter()
+                .flat_map(|g| g.members)
+                .filter_map(|m| m.voice_channel_id)
+                .collect::<Vec<_>>()
+        };
+        let opt = |id: &str, include_voice| SetPresence {
+            group_id: id.to_owned(),
+            visible: true,
+            include_voice,
+        };
+        db.act(2, opt(&group, Some(true))).unwrap();
+        db.delegated(3, 2, opt(&other, Some(true))).unwrap();
+        db.delegated(3, 2, opt(&group, None)).unwrap();
+        assert!(listed(&mut db, &live).is_empty());
+        db.delegated(3, 2, opt(&group, Some(true))).unwrap();
+        assert_eq!(
+            listed(&mut db, &live).as_slice(),
+            std::slice::from_ref(&channel)
+        );
+        for (a, b) in [(1, 2), (2, 1), (1, 3), (3, 1)] {
+            db.act(a, Block { code: identity(b) }).unwrap();
+            assert!(listed(&mut db, &live).is_empty());
+            db.act(a, Unblock { code: identity(b) }).unwrap();
+            assert_eq!(
+                listed(&mut db, &live).as_slice(),
+                std::slice::from_ref(&channel)
+            );
+        }
+        assert!(listed(&mut db, &Online::default()).is_empty());
+        db.delegated(3, 2, opt(&group, Some(false))).unwrap();
+        assert!(listed(&mut db, &live).is_empty());
+        db.delegated(3, 2, opt(&group, Some(true))).unwrap();
+        db.act(2, RevokeDevice { public_key: key(3) }).unwrap();
+        assert!(listed(&mut db, &live).is_empty());
+    }
+
+    #[test]
     fn roster_consent_is_scoped_to_group_and_signer_and_respects_both_block_directions() {
         let mut db = Store::memory();
         let first = db.create();
@@ -1210,6 +1311,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let toggle = |visible| SetPresence {
+            include_voice: None,
             group_id: first.clone(),
             visible,
         };
@@ -1251,6 +1353,7 @@ mod tests {
             groups[0].members.iter().any(|m| m.online)
         };
         let enable = || SetPresence {
+            include_voice: None,
             group_id: id.clone(),
             visible: true,
         };
@@ -1442,6 +1545,33 @@ mod tests {
     }
 
     #[test]
+    fn migration_never_expands_v5_presence_consent_to_voice() {
+        let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
+        let mut db = Store::open(&path).unwrap();
+        let group_id = db.create();
+        db.act(
+            1,
+            SetPresence {
+                group_id,
+                visible: true,
+                include_voice: None,
+            },
+        )
+        .unwrap();
+        db.0.execute_batch(
+            "ALTER TABLE roster_consent DROP COLUMN include_voice; PRAGMA user_version=5;",
+        )
+        .unwrap();
+        drop(db);
+        let mut db = Store::open(&path).unwrap();
+        let snapshot = db.groups(1).pop().unwrap();
+        assert!(snapshot.show_presence);
+        assert_eq!(snapshot.show_voice, Some(false));
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn migration_preserves_v1_groups_and_revoked_devices_stay_revoked_after_restart() {
         let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
         let old = Store(Connection::open(&path).unwrap());
@@ -1469,11 +1599,13 @@ mod tests {
             id: id.clone(),
             name: "Existing".into(),
             show_presence: false,
+            show_voice: None,
             members: vec![GroupMember {
                 code: identity(1),
                 role: GroupRole::Owner,
                 blocked: false,
                 online: false,
+                voice_channel_id: None,
             }],
             channels: vec![],
             bans: vec![],
@@ -1485,7 +1617,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -1798,7 +1930,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=6").unwrap();
+        db.0.execute_batch("PRAGMA user_version=7").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

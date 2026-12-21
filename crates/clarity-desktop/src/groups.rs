@@ -5,6 +5,7 @@ use clarity_identity::Store;
 use clarity_protocol::{
     ChannelKind, GroupCommand, GroupError, GroupMember, GroupReply, GroupRole, GroupSnapshot,
 };
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 #[path = "group_voice.rs"]
@@ -27,7 +28,10 @@ fn group_config(store: &Store) -> Option<PresenceConfig> {
 type Reply = Result<GroupReply, GroupError>;
 
 /// Initial opens with List. Start moves any idle view to Waiting, which
-/// accepts only its own receiver's completion into Loaded or Failed.
+/// accepts its own receiver's completion into Roster, Loaded or Failed.
+/// Roster schedules a read after 30 seconds. Refreshing retains the
+/// last snapshot read-only until the matching list settles or fails.
+/// Other replies (including secrets) never schedule a refresh.
 /// There is no terminal state. Server or key changes drop the whole view,
 /// including the receiver, so an old response cannot enter the new view.
 /// A successful recovery selects the original account and starts a new List.
@@ -37,22 +41,55 @@ enum View {
     #[default]
     Initial,
     Waiting(oneshot::Receiver<Reply>),
+    Roster {
+        groups: Vec<GroupSnapshot>,
+        due: Instant,
+    },
+    Refreshing {
+        groups: Vec<GroupSnapshot>,
+        rx: oneshot::Receiver<Reply>,
+    },
     Loaded(GroupReply),
     Failed(GroupError),
 }
 
 impl View {
     fn start(&mut self, rx: oneshot::Receiver<Reply>) -> bool {
-        if matches!(self, Self::Waiting(_)) {
+        if matches!(self, Self::Waiting(_) | Self::Refreshing { .. }) {
             return false;
         }
         *self = Self::Waiting(rx);
         true
     }
 
+    fn refresh(&mut self, now: Instant, rx: oneshot::Receiver<Reply>) -> bool {
+        let Self::Roster { groups, due } = self else {
+            return false;
+        };
+        if now < *due {
+            return false;
+        }
+        *self = Self::Refreshing {
+            groups: std::mem::take(groups),
+            rx,
+        };
+        true
+    }
+
     fn finish(&mut self, result: Reply) {
-        if matches!(self, Self::Waiting(_)) {
+        self.finish_at(result, Instant::now());
+    }
+
+    fn finish_at(&mut self, result: Reply, now: Instant) {
+        if matches!(self, Self::Waiting(_) | Self::Refreshing { .. }) {
             *self = match result {
+                Ok(GroupReply::Snapshot { groups }) => Self::Roster {
+                    groups,
+                    due: now + Duration::from_secs(30),
+                },
+                Ok(_) if matches!(self, Self::Refreshing { .. }) => {
+                    Self::Failed(GroupError::Invalid)
+                }
                 Ok(reply) => Self::Loaded(reply),
                 Err(error) => Self::Failed(error),
             };
@@ -122,6 +159,10 @@ impl Groups {
     }
 
     fn complete(&mut self, reply: Reply) {
+        if matches!(self.view, View::Refreshing { .. }) {
+            self.view.finish(reply);
+            return;
+        }
         if !matches!(self.view, View::Waiting(_)) {
             return;
         }
@@ -151,7 +192,7 @@ impl Groups {
         if matches!(&self.binding, Binding::Attached(session) if session.is_closed()) {
             self.binding.retire(&mut self.view);
         }
-        if let View::Waiting(rx) = &mut self.view {
+        if let View::Waiting(rx) | View::Refreshing { rx, .. } = &mut self.view {
             match rx.try_recv() {
                 Ok(reply) => self.complete(reply),
                 Err(oneshot::error::TryRecvError::Empty) => {}
@@ -186,6 +227,9 @@ impl Groups {
                 ui.spinner();
                 return;
             }
+            if matches!(self.view, View::Refreshing { .. }) {
+                ui.disable();
+            }
             if let View::Loaded(GroupReply::RecoveryIssued { token }) = &self.view {
                 let key = group_creator_key(self.primary.unwrap_or_else(|| identity.public_key()));
                 ui.label("Save this account public key with the single-use recovery code in a secure offline location. Anyone with the code can take control. Clear the clipboard after saving.");
@@ -216,7 +260,7 @@ impl Groups {
                 if ui.button("Review blocks").clicked() {
                     action = Some(GroupCommand::ListBlocks);
                 }
-                if matches!(&self.view, View::Loaded(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) if !groups.is_empty()) {
+                if matches!(&self.view, View::Roster{groups,..} | View::Refreshing{groups,..} | View::Loaded(GroupReply::InviteCreated { groups, .. }) if !groups.is_empty()) {
                     ui.horizontal_wrapped(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.block_code).hint_text("Friend code").char_limit(48));
                         if let Some(target) = block_target(&code, &self.block_code) {
@@ -343,7 +387,9 @@ impl Groups {
                     ui.colored_label(pal.amber, explanation(*error));
                     return;
                 }
-                View::Loaded(GroupReply::Snapshot { groups }) => groups,
+                View::Roster { groups, .. }
+                | View::Refreshing { groups, .. }
+                | View::Loaded(GroupReply::Snapshot { groups }) => groups,
                 View::Loaded(GroupReply::Blocks { codes }) => {
                     ui.label(format!(
                         "{} of 64 blocked. Refresh to return to groups.",
@@ -414,9 +460,17 @@ impl Groups {
                         action = Some(GroupCommand::SetPresence {
                             group_id: group.id.clone(),
                             visible,
+                            include_voice: None,
                         });
                     }
-                    ui.small("Applies to this account while connected, even outside Groups. Refresh to update the roster.");
+                    if let Some(mut listed) = group.show_voice
+                        && (group.voice_enabled == Some(true) || listed)
+                        && ui.checkbox(&mut listed, "Also show my voice channel to group members").changed() {
+                            action = Some(GroupCommand::SetPresence {
+                                group_id: group.id.clone(), visible: true, include_voice: Some(listed),
+                            });
+                        }
+                    ui.small("Online visibility also applies outside Groups. People in your voice channel can always see you.");
                     let role = group
                         .members
                         .iter()
@@ -433,6 +487,10 @@ impl Groups {
                                 voice_allowed && runtime.is_some() && destination != group_voice::Destination::Current && routes.is_some(),
                                 egui::Button::new(format!("{} · {}", destination.label(),channel.name)),
                             );
+                            for member in group.members.iter().filter(|m| listed_in(m, &channel.id)) {
+                                let label = if member.code == code { "You" } else { store.contacts.name_of(&member.code).unwrap_or(&member.code) };
+                                ui.colored_label(pal.green, format!("In voice: {label}"));
+                            }
                             if join.clicked() {
                                 if let (Some(rt), Some(config), Some(routes)) = (runtime, group_config(store), routes.clone()) {
                                     self.voice.join(ui.ctx(), rt, config, self.primary, (group, channel), routes);
@@ -462,12 +520,32 @@ impl Groups {
                 });
             }
         });
-        let Some(command) = action else { return };
-        ui.ctx().request_repaint();
-        let (tx, rx) = oneshot::channel();
-        if !self.view.start(rx) {
-            return;
+        let now = Instant::now();
+        if action.is_none() {
+            let View::Roster { due, .. } = &self.view else {
+                return;
+            };
+            if *due > now {
+                ui.ctx().request_repaint_after(*due - now);
+                return;
+            }
         }
+        let (tx, rx) = oneshot::channel();
+        let command = match action {
+            Some(command) => {
+                if !self.view.start(rx) {
+                    return;
+                }
+                command
+            }
+            None => {
+                if !self.view.refresh(now, rx) {
+                    return;
+                }
+                GroupCommand::List
+            }
+        };
+        ui.ctx().request_repaint();
         if matches!(self.binding, Binding::Detached) {
             let (Some(rt), Some(config)) = (runtime, group_config(store)) else {
                 self.view.finish(Err(GroupError::Unavailable));
@@ -500,6 +578,10 @@ fn confirmed(ui: &mut egui::Ui, label: &str, confirm: &str) -> bool {
     })
     .inner
     .unwrap_or(false)
+}
+
+fn listed_in(member: &GroupMember, channel: &str) -> bool {
+    visible_online(member) && member.voice_channel_id.as_deref() == Some(channel)
 }
 
 fn visible_online(member: &GroupMember) -> bool {
@@ -761,11 +843,16 @@ mod tests {
             code: "clr-ABCD-EFGH".into(),
             role: GroupRole::Member,
             online,
+            voice_channel_id: Some("lounge".into()),
             blocked,
         };
         assert_eq!(roster_title(&[]), "Members (0) · 0 online");
         let members = [entry(true, false), entry(false, false), entry(true, true)];
         assert_eq!(roster_title(&members), "Members (3) · 1 online");
+        assert!(listed_in(&members[0], "lounge"));
+        assert!(!listed_in(&members[0], "study"));
+        assert!(!listed_in(&members[1], "lounge"));
+        assert!(!listed_in(&members[2], "lounge"));
         assert!(!visible_online(&members[1]));
         assert!(!visible_online(&members[2]));
     }
@@ -866,6 +953,46 @@ mod tests {
     }
 
     #[test]
+    fn only_rosters_refresh_and_retired_requests_cannot_replace_a_new_account() {
+        let mut view = View::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(30);
+        let snapshot = || Ok(GroupReply::Snapshot { groups: vec![] });
+        assert!(!view.refresh(later, oneshot::channel().1));
+        view.start(oneshot::channel().1);
+        view.finish_at(snapshot(), now);
+        assert!(!view.refresh(now, oneshot::channel().1));
+        assert!(view.refresh(later, oneshot::channel().1));
+        assert!(!view.start(oneshot::channel().1));
+        assert!(!view.refresh(later, oneshot::channel().1));
+        view.finish_at(snapshot(), later);
+        assert!(!view.refresh(later, oneshot::channel().1));
+        let (tx, rx) = oneshot::channel();
+        assert!(view.refresh(later + Duration::from_secs(30), rx));
+        let mut groups = Groups {
+            view,
+            ..Default::default()
+        };
+        groups.select(Some([2; 32]));
+        assert!(tx.send(snapshot()).is_err());
+        assert!(matches!(groups.view, View::Initial));
+        let mut view = View::Loaded(GroupReply::RecoveryIssued {
+            token: "secret".into(),
+        });
+        assert!(!view.refresh(later, oneshot::channel().1));
+        view.start(oneshot::channel().1);
+        view.finish_at(snapshot(), now);
+        assert!(view.refresh(later, oneshot::channel().1));
+        view.finish_at(Ok(GroupReply::Blocks { codes: vec![] }), later);
+        assert!(matches!(view, View::Failed(GroupError::Invalid)));
+        view.start(oneshot::channel().1);
+        view.finish_at(snapshot(), now);
+        assert!(view.refresh(later, oneshot::channel().1));
+        view.finish_at(Err(GroupError::Forbidden), later);
+        assert!(matches!(view, View::Failed(GroupError::Forbidden)));
+    }
+
+    #[test]
     fn failed_requests_can_refresh_and_loaded_views_accept_new_commands() {
         let mut view = View::default();
         view.finish(Err(GroupError::Unavailable));
@@ -875,7 +1002,7 @@ mod tests {
         assert!(matches!(view, View::Failed(GroupError::Forbidden)));
         assert!(view.start(oneshot::channel().1));
         view.finish(Ok(GroupReply::Snapshot { groups: vec![] }));
-        assert!(matches!(view, View::Loaded(_)));
+        assert!(matches!(view, View::Roster { .. }));
         assert!(view.start(oneshot::channel().1));
     }
 }

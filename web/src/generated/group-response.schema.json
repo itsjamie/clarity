@@ -90,6 +90,12 @@
         },
         "role": {
           "$ref": "#/$defs/GroupRole"
+        },
+        "voiceChannelId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -357,6 +363,12 @@
         "showPresence": {
           "type": "boolean",
           "default": false
+        },
+        "showVoice": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "voiceEnabled": {
           "type": [

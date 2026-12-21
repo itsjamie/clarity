@@ -32,6 +32,11 @@ do not establish a public concurrency or bandwidth guarantee.
   non-ignored Rust workspace tests passed including TLS and capture.
   Ten were ignored. Formatting, workspace Clippy, 312 web tests, lint,
   types, the production frontend build and three Chromium flows passed.
+- [x] Schema 6 opt-in voice channel lists on desktop and web. Windows tests
+  verified migration from online-only consent, exact signer and group,
+  revocation, unclaimed grants, account and signer blocks in both directions,
+  desktop refresh and stale replies. Two Chromium profiles checked visibility
+  before joining, opt-in and withdrawal. Lists are periodic snapshots.
 - [ ] Live voice and sharing indicators, sidebar integration, desktop
   interaction, production volume and restore verification.
 - [x] Phase 2 [local ten-peer comparison](VOICE-LAB.md). One upstream

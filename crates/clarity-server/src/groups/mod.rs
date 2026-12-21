@@ -45,7 +45,11 @@ pub(crate) struct Groups {
 /// Live presence sockets by verified signing key. Concurrent tabs hold
 /// separate leases. No status or last-seen timestamp is written to disk.
 #[derive(Clone, Default)]
-pub(super) struct Online(Arc<Mutex<HashMap<[u8; 32], usize>>>);
+pub(super) struct Online {
+    keys: Arc<Mutex<HashMap<[u8; 32], usize>>>,
+    // Only the SQLite worker's per-command view carries voice locations.
+    voice: HashMap<String, voice::Location>,
+}
 
 struct Connection {
     online: Online,
@@ -54,7 +58,12 @@ struct Connection {
 
 impl Online {
     fn enter(&self, key: [u8; 32]) -> impl Drop + use<> {
-        *self.0.lock().expect("online keys").entry(key).or_default() += 1;
+        *self
+            .keys
+            .lock()
+            .expect("online keys")
+            .entry(key)
+            .or_default() += 1;
         Connection {
             online: self.clone(),
             key,
@@ -62,13 +71,13 @@ impl Online {
     }
 
     fn contains(&self, key: &[u8; 32]) -> bool {
-        self.0.lock().expect("online keys").contains_key(key)
+        self.keys.lock().expect("online keys").contains_key(key)
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        let mut keys = self.online.0.lock().expect("online keys");
+        let mut keys = self.online.keys.lock().expect("online keys");
         if let Some(count) = keys.get_mut(&self.key) {
             *count -= 1;
             if *count == 0 {
@@ -208,7 +217,10 @@ impl Groups {
                             acting_for.as_deref(),
                             command,
                             now,
-                            &active,
+                            &Online {
+                                keys: active.keys.clone(),
+                                voice: hub.as_ref().map(Voice::roster).unwrap_or_default(),
+                            },
                         );
                         // Serialize policy changes with writes. A successful response
                         // means live sessions have also had their visibility updated.

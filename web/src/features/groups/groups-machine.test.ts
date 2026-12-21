@@ -24,6 +24,15 @@ const invited = reply(pending, {
 });
 
 describe('private group state', () => {
+  it('clears cached voice locations on a signer block until a new snapshot', () => {
+    const member = { code: 'account', role: 'member' as const, blocked: false, online: true, voiceChannelId: 'lounge' };
+    const known = reply(loading, { type: 'ok', reply: { type: 'snapshot', groups: [{ ...group, members: [member] }] } });
+    const hidden = reply(request(known, { type: 'block', code: 'device' }),
+      { type: 'ok', reply: { type: 'blocks', codes: ['device'] } });
+    if (hidden.kind !== 'ready') throw new Error('expected groups');
+    expect(hidden.groups[0]?.members[0]).toEqual({ code: 'account', role: 'member', blocked: false, online: false });
+  });
+
   it('shows only matching block results and allows review after leaving the final group', () => {
     const code = 'clr-BCDE-FGHI';
     const blocks: GroupResult = { type: 'ok', reply: { type: 'blocks', codes: [code] } };

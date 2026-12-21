@@ -371,6 +371,17 @@ function Group({ group, send, code, busy, children, voice }: {
         />
         Show me online from this device
       </label>
+      {group.showPresence && group.showVoice !== undefined && (group.voiceEnabled || group.showVoice) && (
+        <label className="groups-visibility">
+          <input
+            type="checkbox"
+            checked={group.showVoice}
+            disabled={busy}
+            onChange={event => send({ type: 'setPresence', groupId, visible: true, includeVoice: event.target.checked })}
+          />
+          Also show my voice channel to group members
+        </label>
+      )}
       <p id={'visibility-' + groupId} className="shell-panel__note">
         Members can see when this account is connected to Clarity, even outside Groups.
         Other devices have their own setting. Blocks hide status both ways.
@@ -398,6 +409,13 @@ function Group({ group, send, code, busy, children, voice }: {
                   {'channelId' in voice ? 'Switch voice' : 'Join voice'} · {channel.name}
                 </button>
           )}
+          {group.voiceEnabled && channel.kind === 'voice' && online
+            .filter(member => member.voiceChannelId === channel.id)
+            .map(member => (
+              <span className="groups-online" key={member.code}>
+                In voice: {member.code === code ? 'You' : contacts.find(contact => contact.code === member.code)?.name ?? member.code}
+              </span>
+            ))}
           {manage && (
             <details>
               <summary>Manage {channel.name}</summary>
