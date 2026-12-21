@@ -190,6 +190,14 @@
     "GroupChannel": {
       "type": "object",
       "properties": {
+        "alertRevision": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "id": {
           "type": "string"
         },

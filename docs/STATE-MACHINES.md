@@ -332,6 +332,14 @@ refreshes stay silent until it wins the ticket. Dropping the owner wakes
 watchers by advancing the revision. Promotion always sends a fresh
 snapshot, even for an empty account. Access denial ends the subscription.
 
+Each alert ticket owns [Activity](../crates/clarity-server/src/groups/roster.rs)
+per visible, unmuted channel. The first snapshot or a different mode
+starts revision zero. The newest eligible unread sequence can advance
+the revision once per snapshot, even at the badge limit. Reads and
+deletions cannot move the sequence backwards. Losing the channel, muting
+it or ending the socket discards that baseline. Only the local revision
+appears on the alert connection. The database sequence stays private.
+
 The server filters archives before comparing or sending lists unless the
 socket requested archive support. This also applies to invitation replies.
 The comparison excludes invitation metadata so expiry alone cannot reveal
@@ -417,9 +425,11 @@ There is no automatic redial. The next user action can open a new socket.
   starts Dormant. Enabled opens an independent GroupSession for List.
   Conflict moves Opening to Standby until a pushed snapshot arrives.
   The first snapshot in Opening or Standby establishes a silent baseline.
-  Following compares the latest
-  count per group, channel and mode. A matching increase emits one generic
-  alert per update. Snapshot replacement forgets removed or muted channels.
+  Following compares counts and optional alert revisions per group,
+  channel and mode. A positive matching count with a count increase
+  or an advancing revision emits one generic alert per update. Both
+  snapshots must supply the revision for that comparison. Snapshot
+  replacement forgets removed or muted channels.
   An initial denial enters Denied. Other failures enter Backoff for 30
   seconds. Quiet, Off or a change of server, signer or primary account
   retires the worker, mailbox, pending reply and counts. Navigating away

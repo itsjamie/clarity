@@ -205,6 +205,7 @@ pub(super) mod tests {
                 kind: ChannelKind::Text,
                 unread: Some(100),
                 mentions: Some(3),
+                alert_revision: None,
                 notification_mode: Some(All),
             }],
         }

@@ -1000,6 +1000,7 @@ fn snapshot(
         |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
     )?;
     let mut groups = Vec::with_capacity(memberships.len());
+    let mut latest = online.alerts.as_ref().map(|_| messages::Latest::new());
     for (id, name, can_manage) in memberships {
         let mut channels = rows(
             db,
@@ -1017,13 +1018,14 @@ fn snapshot(
                     kind,
                     unread: None,
                     mentions: None,
+                    alert_revision: None,
                     notification_mode: None,
                 })
             },
         )?;
         for channel in &mut channels {
             if channel.kind == ChannelKind::Text {
-                messages::decorate(db, channel, actor, signer)?;
+                messages::decorate(db, channel, actor, signer, latest.as_mut())?;
             }
         }
         let mut members = rows(
@@ -1100,7 +1102,10 @@ fn snapshot(
         }
         groups.push(group);
     }
-    direct::append(db, actor, signer, &mut groups)?;
+    direct::append(db, actor, signer, &mut groups, latest.as_mut())?;
+    if let (Some(ticket), Some(latest)) = (&online.alerts, latest) {
+        ticket.project(&mut groups, &latest);
+    }
     Ok(groups)
 }
 

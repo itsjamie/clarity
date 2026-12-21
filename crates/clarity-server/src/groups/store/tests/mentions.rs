@@ -25,6 +25,72 @@ impl Channel {
 }
 
 #[test]
+fn alert_revisions_follow_visible_unread_posts_even_when_badges_do_not_change() {
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    db.act(2, link(3)).unwrap();
+    let online = Online {
+        alerts: Some(Default::default()),
+        ..Default::default()
+    };
+    let snapshot = |db: &mut Store| {
+        let reply = db
+            .execute_as(&identity(3), &[3; 32], Some(&key(2)), List, 100, &online)
+            .unwrap()
+            .reply;
+        let GroupReply::Snapshot { groups } = reply else {
+            panic!()
+        };
+        let channel = groups
+            .into_iter()
+            .flat_map(|g| g.channels)
+            .find(|c| c.id == chat.id)
+            .unwrap();
+        (channel.unread.unwrap(), channel.alert_revision)
+    };
+    assert_eq!(snapshot(&mut db), (0, Some(0)));
+    db.act(1, chat.post("first")).unwrap();
+    let first = page(db.act(2, chat.history(None)).unwrap()).0[0].id.clone();
+    assert_eq!(snapshot(&mut db), (1, Some(1)));
+    db.act(2, chat.mark(&first)).unwrap();
+    db.act(1, chat.post("second")).unwrap();
+    assert_eq!(snapshot(&mut db), (1, Some(2)));
+    assert_eq!(snapshot(&mut db), (1, Some(2)));
+    for _ in 0..100 {
+        db.act(1, chat.post("post")).unwrap();
+    }
+    assert_eq!(snapshot(&mut db), (100, Some(3)));
+    db.act(1, chat.post("after cap")).unwrap();
+    assert_eq!(snapshot(&mut db), (100, Some(4)));
+    let latest = page(db.act(2, chat.history(None)).unwrap())
+        .0
+        .pop()
+        .unwrap();
+    db.act(1, chat.delete(&latest.id, 0)).unwrap();
+    assert_eq!(snapshot(&mut db), (100, Some(4)));
+    assert!(
+        db.groups(2)
+            .iter()
+            .flat_map(|g| &g.channels)
+            .all(|c| c.alert_revision.is_none())
+    );
+    db.act(2, chat.notify(Mentions)).unwrap();
+    assert_eq!(snapshot(&mut db), (100, Some(0)));
+    db.act(1, chat.post("ordinary")).unwrap();
+    assert_eq!(snapshot(&mut db), (100, Some(0)));
+    db.act(1, chat.post(&format!("@{}", identity(2)))).unwrap();
+    assert_eq!(snapshot(&mut db), (100, Some(1)));
+    db.act(2, chat.notify(Muted)).unwrap();
+    assert_eq!(snapshot(&mut db), (100, None));
+    db.act(2, chat.notify(All)).unwrap();
+    assert_eq!(snapshot(&mut db), (100, Some(0)));
+    db.act(1, Block { code: identity(3) }).unwrap();
+    db.act(1, chat.post("hidden")).unwrap();
+    assert_eq!(snapshot(&mut db), (0, Some(0)));
+}
+
+#[test]
 fn mentions_follow_visibility_edits_deletion_and_membership() {
     let mut db = Store::memory();
     let chat = Channel::create(&mut db);

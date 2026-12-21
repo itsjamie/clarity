@@ -53,6 +53,14 @@ pub struct GroupChannel {
     )]
     #[ts(optional)]
     pub notification_mode: Option<NotificationMode>,
+    // Per-subscription change counter for desktop alerts. Never a database cursor.
+    #[serde(
+        default,
+        rename = "alertRevision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub alert_revision: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

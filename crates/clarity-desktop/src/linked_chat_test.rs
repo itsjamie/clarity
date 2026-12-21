@@ -203,7 +203,7 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
     });
     pair.fixture.readers[0].1.settings.group_alerts = GroupAlerts::Enabled;
     pair.wait("primary resumes without replay", false, |a, _, _| {
-        matches!(&a.alerts, Monitor::Following(_, counts) if counts.values().any(|(_, n)| *n == 1))
+        matches!(&a.alerts, Monitor::Following(_, counts) if counts.values().any(|activity| activity.count == 1))
     });
     assert_eq!(pair.alerts, [0, 1]);
     pair.post("after revocation");
@@ -213,5 +213,32 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
         alerts == [0, 1, 0] && page(a).is_some_and(|p| {
             matches!(p.messages.as_slice(), [first, last] if first.body == "second" && last.body == "after revocation")
         })
+    });
+
+    // A second connection reads one post while the friend sends another.
+    // The total stays at two. A count-only alert monitor misses the post
+    // when both changes land in one roster update.
+    let (primary, owner) = &pair.fixture.readers[0];
+    let through = page(primary).unwrap().messages[0].id.clone();
+    pair.fixture
+        .runtime
+        .block_on(group_command(
+            group_config(owner).unwrap(),
+            GroupCommand::MarkRead {
+                group_id: pair.fixture.group_id.clone(),
+                channel_id: pair.fixture.channel_id.clone(),
+                through,
+            },
+        ))
+        .unwrap();
+    pair.post("while reading");
+    pair.wait("same unread count", false, |a, b, alerts| {
+        assert!(matches!(b.chat, Chat::Closed));
+        alerts == [0, 1, 0, 0]
+            && page(a).is_some_and(|p| {
+                p.messages.len() == 3
+                    && p.first_unread() == Some(1)
+                    && p.messages[2].body == "while reading"
+            })
     });
 }

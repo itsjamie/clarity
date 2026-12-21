@@ -1,4 +1,4 @@
-use clarity_protocol::{GroupReply, GroupSnapshot};
+use clarity_protocol::{GroupReply, GroupSnapshot, NotificationMode};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{
@@ -22,11 +22,76 @@ impl Changes {
 /// Each dedicated alert socket owns one ticket. Only an elected ticket
 /// wakes the other subscriptions on drop. The registry never pins sockets.
 #[derive(Default)]
-pub(super) struct Ticket(OnceLock<Changes>);
+pub(super) struct Ticket {
+    changes: OnceLock<Changes>,
+    activity: std::sync::Mutex<HashMap<String, Activity>>,
+}
+
+/// One visible, unmuted channel starts at revision zero. Newer eligible
+/// unread posts advance once per snapshot. Reads, deletion and older posts
+/// cannot rewind the private sequence. A mode change starts a new baseline.
+/// Removal, mute or closing the socket discards the entry.
+struct Activity {
+    mode: NotificationMode,
+    newest: i64,
+    revision: u32,
+}
+
+impl Activity {
+    fn sample(previous: Option<&Self>, mode: NotificationMode, newest: i64) -> Self {
+        match previous {
+            Some(old) if old.mode == mode => Self {
+                mode,
+                newest: newest.max(old.newest),
+                revision: old.revision.saturating_add(u32::from(newest > old.newest)),
+            },
+            _ => Self {
+                mode,
+                newest,
+                revision: 0,
+            },
+        }
+    }
+}
+
+#[test]
+fn alert_sequence_never_rewinds_on_read_or_delete_and_resets_on_mode_change() {
+    use NotificationMode::{All, Mentions};
+    let first = Activity::sample(None, All, 51);
+    assert_eq!(first.revision, 0);
+    let post = Activity::sample(Some(&first), All, 92);
+    assert_eq!(post.revision, 1);
+    let older = Activity::sample(Some(&post), All, 51);
+    let read = Activity::sample(Some(&older), All, 0);
+    let same = Activity::sample(Some(&read), All, 92);
+    assert_eq!((same.newest, same.revision), (92, 1));
+    let changed = Activity::sample(Some(&same), Mentions, 32);
+    assert_eq!((changed.newest, changed.revision), (32, 0));
+    assert_eq!(Activity::sample(Some(&changed), Mentions, 40).revision, 1);
+}
+
+impl Ticket {
+    pub fn project(&self, groups: &mut [GroupSnapshot], latest: &HashMap<String, i64>) {
+        let mut previous = self.activity.lock().expect("alert activity");
+        let mut next = HashMap::new();
+        for channel in groups.iter_mut().flat_map(|g| &mut g.channels) {
+            let Some(mode @ (NotificationMode::All | NotificationMode::Mentions)) =
+                channel.notification_mode
+            else {
+                continue;
+            };
+            let newest = latest.get(&channel.id).copied().unwrap_or_default();
+            let activity = Activity::sample(previous.get(&channel.id), mode, newest);
+            channel.alert_revision = Some(activity.revision);
+            next.insert(channel.id.clone(), activity);
+        }
+        *previous = next;
+    }
+}
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if let Some(changes) = self.0.get() {
+        if let Some(changes) = self.changes.get() {
             changes.notify();
         }
     }
@@ -44,7 +109,7 @@ impl AlertOwners {
             return Arc::ptr_eq(&current, ticket);
         }
         self.0.retain(|_, owner| owner.strong_count() > 0);
-        ticket.0.get_or_init(|| changes.clone());
+        ticket.changes.get_or_init(|| changes.clone());
         self.0.insert(account, Arc::downgrade(ticket));
         true
     }

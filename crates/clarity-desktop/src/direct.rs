@@ -221,6 +221,7 @@ mod tests {
                 kind: ChannelKind::Text,
                 unread: Some(3),
                 mentions: Some(1),
+                alert_revision: None,
                 notification_mode: Some(clarity_protocol::NotificationMode::All),
             });
         }

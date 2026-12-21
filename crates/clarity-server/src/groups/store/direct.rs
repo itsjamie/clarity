@@ -265,6 +265,7 @@ pub(super) fn append(
     actor: &str,
     signer: &str,
     out: &mut Vec<GroupSnapshot>,
+    mut latest: Option<&mut messages::Latest>,
 ) -> DbResult<()> {
     out.extend(visible_requests(db, actor, signer, None)?);
     let mut active = db.prepare_cached(
@@ -286,9 +287,10 @@ pub(super) fn append(
             kind: ChannelKind::Text,
             unread: None,
             mentions: None,
+            alert_revision: None,
             notification_mode: None,
         };
-        messages::decorate(db, &mut channel, actor, signer)?;
+        messages::decorate(db, &mut channel, actor, signer, latest.as_deref_mut())?;
         out.push(entry(id, peer, DirectState::Active, vec![channel]));
     }
     let mut archives = db.prepare_cached(
@@ -307,6 +309,7 @@ pub(super) fn append(
             kind: ChannelKind::Text,
             unread: None,
             mentions: None,
+            alert_revision: None,
             notification_mode: None,
         };
         let mut archive = entry(row.get(0)?, peer, DirectState::Archived, vec![channel]);

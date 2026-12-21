@@ -100,33 +100,47 @@ fn index_mentions(db: &Connection, sequence: i64, body: &str) -> rusqlite::Resul
     Ok(())
 }
 
+pub(super) type Latest = std::collections::HashMap<String, i64>;
+
 pub(super) fn decorate(
     db: &Connection,
     item: &mut GroupChannel,
     actor: &str,
     signer: &str,
+    latest: Option<&mut Latest>,
 ) -> rusqlite::Result<()> {
     let channel = &item.id;
     let (through, mode) = reader(db, channel, actor)?;
     item.notification_mode = Some(mode);
-    item.unread = Some(
-        db.prepare_cached(visible!(
-            "SELECT count(*) FROM (SELECT 1 FROM channel_messages m
+    // Count from newest to oldest so even a full badge includes the
+    // latest visible sequence. Keep the sequence inside the server.
+    let badge = |r: &rusqlite::Row<'_>| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?));
+    let (unread, last_post) = db.prepare_cached(visible!(
+            "SELECT count(*), coalesce(max(sequence),0) FROM (SELECT m.sequence FROM channel_messages m
          WHERE channel=?1 AND sequence>?2 AND deleted=0 AND author<>?3",
-            "LIMIT 100)"
+            "ORDER BY m.sequence DESC LIMIT 100)"
         ))?
-        .query_row(params![channel, through, actor, signer], |r| r.get(0))?,
-    );
+        .query_row(params![channel, through, actor, signer], badge)?;
+    item.unread = Some(unread);
     // A mention can be older than the first 100 unread posts. Count it
     // independently via the per-reader index, using the same block filter.
     let mut mentions = db.prepare_cached(visible!(
-        "SELECT count(*) FROM (SELECT 1 FROM mentions t
+        "SELECT count(*), coalesce(max(sequence),0) FROM (SELECT t.sequence FROM mentions t
          JOIN channel_messages m ON m.sequence=t.sequence
          WHERE t.channel=?1 AND t.sequence>?2 AND t.account=?3 AND m.deleted=0",
-        "LIMIT 100)"
+        "ORDER BY t.sequence DESC LIMIT 100)"
     ))?;
-    item.mentions =
-        Some(mentions.query_row(params![channel, through, actor, signer], |r| r.get(0))?);
+    let (count, last_mention) =
+        mentions.query_row(params![channel, through, actor, signer], badge)?;
+    item.mentions = Some(count);
+    if let Some(latest) = latest {
+        let sequence = match mode {
+            NotificationMode::All => last_post,
+            NotificationMode::Mentions => last_mention,
+            NotificationMode::Muted => return Ok(()),
+        };
+        latest.insert(channel.clone(), sequence);
+    }
     Ok(())
 }
 

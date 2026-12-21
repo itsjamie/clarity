@@ -1210,6 +1210,7 @@ mod tests {
                 kind: ChannelKind::Text,
                 unread: None,
                 mentions: None,
+                alert_revision: None,
                 notification_mode: None,
             }],
         }];
@@ -1273,6 +1274,7 @@ mod tests {
                 kind: ChannelKind::Text,
                 unread: Some(unread),
                 mentions: Some(1),
+                alert_revision: None,
                 notification_mode: Some(mode),
             }],
         }]

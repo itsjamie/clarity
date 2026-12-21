@@ -81,6 +81,7 @@ pub(super) struct Online {
     keys: Arc<Mutex<HashMap<[u8; 32], usize>>>,
     // Only the SQLite worker's per-command view carries voice locations.
     voice: HashMap<String, voice::Location>,
+    alerts: Option<Arc<roster::Ticket>>,
 }
 
 struct Connection {
@@ -444,6 +445,7 @@ impl Groups {
                                 changes: active.changes.clone(),
                                 keys: active.keys.clone(),
                                 voice: hub.as_ref().map(Voice::roster).unwrap_or_default(),
+                                alerts: ticket.clone(),
                             },
                         );
                         // Serialize policy changes with writes. A successful response

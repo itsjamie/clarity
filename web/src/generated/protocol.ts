@@ -144,7 +144,7 @@ export type NotificationMode = "all" | "mentions" | "muted";
 
 export type ChannelKind = "text" | "voice";
 
-export type GroupChannel = { id: string, name: string, kind: ChannelKind, unread?: number, mentions?: number, notificationMode?: NotificationMode, };
+export type GroupChannel = { id: string, name: string, kind: ChannelKind, unread?: number, mentions?: number, notificationMode?: NotificationMode, alertRevision?: number, };
 
 export type GroupMember = { code: string, role: GroupRole, blocked: boolean, online: boolean, voiceChannelId?: string, };
 

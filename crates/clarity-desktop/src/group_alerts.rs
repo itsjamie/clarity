@@ -9,7 +9,22 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::oneshot};
 
-type Counts = HashMap<(String, String), (NotificationMode, u32)>;
+pub(super) struct Activity {
+    mode: NotificationMode,
+    pub(super) count: u32,
+    revision: Option<u32>,
+}
+
+impl Activity {
+    fn advanced(&self, previous: &Self) -> bool {
+        self.mode == previous.mode
+            && self.count > 0
+            && (self.count > previous.count
+                || matches!((previous.revision, self.revision), (Some(old), Some(new)) if new > old))
+    }
+}
+
+type Counts = HashMap<(String, String), Activity>;
 
 fn counts(groups: &[GroupSnapshot]) -> Counts {
     channels(groups)
@@ -20,7 +35,14 @@ fn counts(groups: &[GroupSnapshot]) -> Counts {
                 NotificationMode::Mentions => c.mentions?,
                 NotificationMode::Muted => return None,
             };
-            Some(((g.id.clone(), c.id.clone()), (mode, count)))
+            Some((
+                (g.id.clone(), c.id.clone()),
+                Activity {
+                    mode,
+                    count,
+                    revision: c.alert_revision,
+                },
+            ))
         })
         .collect()
 }
@@ -29,7 +51,8 @@ fn counts(groups: &[GroupSnapshot]) -> Counts {
 /// Conflict enters Standby on the same socket while another device owns
 /// alerts. From Opening or Standby the first snapshot enters Following
 /// silently. Subsequent snapshots replace all counts and emit at most
-/// one alert on a same-mode increase.
+/// one alert on a same-mode increase in count or alert revision with
+/// matching unread activity. Older servers supply counts alone.
 /// An authorization denial during List enters Denied until disabled or
 /// rebound. Other failure retires the session and waits 30 seconds in Backoff. Quiet,
 /// opt-out or a binding change drops the entire subscription. Each socket
@@ -103,9 +126,8 @@ impl<S> Monitor<S> {
             }
             Self::Following(s, old) => {
                 let next = counts(groups);
-                let alert = next.iter().any(|(key, (mode, count))| {
-                    old.get(key)
-                        .is_some_and(|(previous, n)| previous == mode && count > n)
+                let alert = next.iter().any(|(key, activity)| {
+                    old.get(key).is_some_and(|prior| activity.advanced(prior))
                 });
                 *self = Self::Following(s, next);
                 alert
@@ -238,6 +260,29 @@ mod tests {
         m.fail(time);
         assert!(!m.due(GroupAlerts::Off, time));
         assert!(matches!(m, Monitor::Dormant));
+    }
+
+    #[test]
+    fn fresh_posts_survive_capped_counts_and_coalesced_reads_without_replay() {
+        let mut m = Monitor::default();
+        m.open((), oneshot::channel().1);
+        let mut g = group();
+        let mut update = |count, revision| {
+            let channel = &mut g.channels[0];
+            channel.notification_mode = Some(NotificationMode::All);
+            channel.unread = Some(count);
+            channel.alert_revision = revision;
+            m.observe(std::slice::from_ref(&g))
+        };
+        assert!(!update(100, Some(0)));
+        assert!(update(100, Some(1)));
+        assert!(!update(100, Some(1)));
+        assert!(update(1, Some(2)));
+        assert!(update(1, Some(3)));
+        assert!(!update(0, Some(4)));
+        assert!(update(1, Some(5)));
+        assert!(!update(1, None));
+        assert!(!update(1, Some(6)));
     }
 
     #[test]

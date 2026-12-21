@@ -175,6 +175,7 @@ mod tests {
             kind,
             unread: Some(2),
             mentions: None,
+            alert_revision: None,
             notification_mode: None,
         };
         let member = |code: &str, blocked| GroupMember {

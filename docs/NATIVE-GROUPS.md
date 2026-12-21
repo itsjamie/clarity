@@ -129,10 +129,12 @@ Windows also offers **Pause group alerts** and **Resume group alerts** in
 the tray menu. Room-sharing alerts have separate controls.
 Use **Off** to disable background group alerts and hide those menu items.
 
-Alerts follow increases in the relevant unread count. Opening, resuming,
-reconnecting and changing modes establish a silent baseline. Already-read
-messages and unchanged counts stay quiet. Counts stop at 100, so new
-activity at that limit or reads and posts in one batch can go unnoticed.
+Opening, resuming, reconnecting and changing modes establish a silent
+baseline. Clarity groups matching updates into one notice. A new unread
+post can trigger an alert even if the badge already shows 100 or another
+device read older posts at the same time. Mentions only uses new unread
+mentions. Older versions of the desktop or server rely on count increases
+alone and can miss these updates.
 
 The first connected desktop with alerts enabled handles notices for your
 account. Other enabled desktops on the same server wait on standby and

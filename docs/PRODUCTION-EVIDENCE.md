@@ -495,6 +495,12 @@ refresh. These delays remain visible even when recovery succeeds.
   established a silent baseline. The next post reached the primary.
   This exercises alert requests in one process. Two installed clients,
   OS delivery, suppression and lock-screen privacy remain unverified.
+- [x] Phase 3 and 5 [desktop alerts](NATIVE-GROUPS.md#conversation-notifications).
+  Three extended Windows runs received one new alert while a read and
+  a post left the unread badge at two. The database test exercised both
+  changes in a single snapshot, the 100-post cap, deletion, mentions,
+  muting and a block against the linked signer. Ordinary rosters omitted
+  the alert revision. Older peers still depend on badge increases.
 - [x] Phase 3 browser chat refresh. With polling disabled, five consecutive
   Chromium runs delivered two posts apiece in 0.87 to 1.39 seconds without
   losing the recipient's draft. The server refreshes the reading socket's
