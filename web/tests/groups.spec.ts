@@ -2147,8 +2147,23 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await phone.getByRole('button', { name: 'Enable voice playback' }).tap();
     await expect.poll(() => sinks.evaluate(elements => elements.some(el => el.srcObject && !el.paused && !el.muted))).toBe(true);
     await decodedScreen(phone, presenter, 0);
+    const input = phone.getByRole('combobox', { name: 'Microphone', exact: true });
+    await input.selectOption({ index: 1 });
     await unmute.tap();
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    await phone.evaluate(() => {
+      const devices = navigator.mediaDevices;
+      const enumerate = devices.enumerateDevices.bind(devices);
+      devices.enumerateDevices = async () => (await enumerate()).filter(d => d.kind !== 'audioinput');
+      devices.dispatchEvent(new Event('devicechange'));
+    });
+    await expect.poll(() => liveMics(phone)).toBe(0);
+    await expect(input.locator('option:checked')).toHaveText('Selected microphone unavailable');
+    await input.selectOption({ value: '' });
+    await expect(input.locator('option:checked')).toHaveText('System default');
+    expect(await liveMics(phone)).toBe(0);
+    await unmute.tap();
+    await expect.poll(() => liveMics(phone)).toBe(1);
     await expand.tap();
     await expect(modal).toBeVisible();
     const before = await dropSignaling(phone, true);

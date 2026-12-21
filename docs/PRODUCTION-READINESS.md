@@ -215,6 +215,11 @@ do not establish a public concurrency or bandwidth guarantee.
   unmute. A server test stalled removal RPCs and checked that admission
   closed during cleanup and the next grant used a fresh room. These
   checks do not guarantee immediate removal of a modified relay client.
+- [x] Windows Chromium touch test with a synthetic microphone and local
+  relay. Removing all audio inputs from the browser's reported device
+  list stopped capture. Selecting **System default** kept capture off
+  until explicit unmute. Unit tests covered delayed scans, matching
+  input and output IDs, and missing microphone and speaker selections.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

@@ -285,6 +285,43 @@ describe('voice engine', () => {
     expect(engine.snapshot.muted).toBe(false);
   });
 
+  it('ignores a device scan started before selecting another microphone', async () => {
+    let finish!: () => void;
+    const pending = new Promise<MediaDeviceInfo[]>(resolve => { finish = () => resolve([]); });
+    const scan = vi.spyOn(navigator.mediaDevices, 'enumerateDevices')
+      .mockReturnValueOnce(pending)
+      .mockResolvedValue([{ kind: 'audioinput', deviceId: 'usb' } as MediaDeviceInfo]);
+    await engine.join('wss://voice', 'private');
+    expect(scan).toHaveBeenCalledOnce();
+    engine.selectInput('usb');
+    capture.mockReturnValueOnce(new Promise(() => {}));
+    engine.mute(false);
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot).toMatchObject({ requesting: true, input: 'usb', error: undefined });
+  });
+
+  it('stops a missing microphone even when a speaker has the same device ID', async () => {
+    const { stream, track } = microphone();
+    capture.mockResolvedValueOnce(stream);
+    const scan = vi.spyOn(navigator.mediaDevices, 'enumerateDevices')
+      .mockResolvedValue([{ kind: 'audioinput', deviceId: 'default' } as MediaDeviceInfo]);
+    await engine.join('wss://voice', 'private');
+    engine.selectInput('default');
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot.muted).toBe(false);
+    scan.mockResolvedValue([{ kind: 'audiooutput', deviceId: 'default' } as MediaDeviceInfo]);
+    navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(engine.snapshot.muted).toBe(true);
+    expect(engine.snapshot.error).toMatch(/microphone unavailable/u);
+    engine.selectInput('');
+    expect(engine.snapshot.error).toBeUndefined();
+    expect(capture).toHaveBeenCalledOnce();
+  });
+
   it('closes the previous input before switching and requires fresh consent on device loss', async () => {
     const first = microphone();
     const second = microphone();

@@ -861,6 +861,10 @@ There is no automatic redial. The next user action can open a new socket.
   manual microphone. Release, loss of focus in push-to-talk,
   device loss or deafen stops capture. A failed or interrupted connection
   requires a new join. Session identities reject late callbacks.
+  Changing inputs mutes capture and invalidates outstanding device scans.
+  Only the latest scan can report a missing input. An output with the
+  same ID cannot stand in for it. Missing selections remain visible
+  until the device returns or the user chooses another device.
   The first successful publication stays with the session. Each mute stops
   capture synchronously. A later open attaches a fresh user-provided input
   to that publication. The open state must still own the request after

@@ -1156,12 +1156,16 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
           <label className="shell-field">Microphone
             <select disabled={testing} value={snapshot.input} onChange={event => engine.selectInput(event.target.value)}>
               <option value="">System default</option>
+              {snapshot.input && !snapshot.inputs.some(device => device.id === snapshot.input) &&
+                <option disabled value={snapshot.input}>Selected microphone unavailable</option>}
               {snapshot.inputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || 'Microphone ' + (index + 1)}</option>)}
             </select>
           </label>
           {snapshot.supportsOutput ? <label className="shell-field">Speakers
             <select value={snapshot.output} onChange={event => engine.selectOutput(event.target.value)}>
               <option value="">System default</option>
+              {snapshot.output && !snapshot.outputs.some(device => device.id === snapshot.output) &&
+                <option disabled value={snapshot.output}>Selected speakers unavailable</option>}
               {snapshot.outputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || 'Speakers ' + (index + 1)}</option>)}
             </select>
           </label> : <p>This browser uses the system audio output.</p>}

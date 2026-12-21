@@ -490,6 +490,10 @@ before using **Join voice**. Joining starts in listen-only mode. Other
 participants see your account code even with online status hidden.
 Choose **Audio devices** to check the input level locally before speaking.
 Supported processing options depend on the browser and hardware.
+If a selected microphone or speaker becomes unavailable, reconnect it
+or choose another device under **Audio devices**. Choose **System default**
+to follow the operating system again. Changing microphones leaves you
+muted until you unmute or press the talk key.
 
 - Use **Unmute microphone** to speak or enable **Push to talk** and hold
   V outside text fields while the tab has focus. A denied microphone

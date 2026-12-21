@@ -8,6 +8,7 @@ import type { VoiceSnapshot } from '@/features/voice/voice-engine';
 
 const audio = vi.hoisted(() => ({
   refresh: vi.fn<() => boolean>(),
+  selectInput: vi.fn(), selectOutput: vi.fn(),
   start: vi.fn(), stop: vi.fn(), mute: vi.fn(), down: vi.fn(), up: vi.fn(), setProcessing: vi.fn(),
   changed: vi.fn<(snapshot: Partial<VoiceSnapshot>) => void>(),
 }));
@@ -32,6 +33,8 @@ vi.mock('@/features/voice/voice-engine', () => ({
     refreshIce = audio.refresh;
     mute = audio.mute;
     setProcessing = audio.setProcessing;
+    selectInput = audio.selectInput;
+    selectOutput = audio.selectOutput;
     keyDown = audio.down;
     keyUp = audio.up;
     pushToTalk(value: boolean) { audio.changed({ pushToTalk: value }); }
@@ -423,6 +426,22 @@ describe('Groups route', () => {
     act(() => socket.close());
     expect(audio.stop).toHaveBeenCalledTimes(2);
     expect(screen.queryByText('Voice connected')).toBeNull();
+  });
+
+  it('keeps missing audio devices distinct from the selectable system default', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    act(() => audio.changed({ input: 'usb-mic', output: 'usb-out', supportsOutput: true }));
+    fireEvent.click(screen.getByText('Audio devices'));
+    const input = screen.getByLabelText('Microphone');
+    const output = screen.getByLabelText('Speakers');
+    expect(input).toHaveDisplayValue('Selected microphone unavailable');
+    expect(output).toHaveDisplayValue('Selected speakers unavailable');
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.change(output, { target: { value: '' } });
+    expect(audio.selectInput).toHaveBeenCalledWith('');
+    expect(audio.selectOutput).toHaveBeenCalledWith('');
   });
 
   it('shows supported audio settings and prevents publishing during a local test', async () => {
