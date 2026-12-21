@@ -398,6 +398,29 @@ impl<F: Fn()> Events<F> {
     }
 }
 
+/// One desktop's voice controls. Keep this across Leave and Join. The weak
+/// reference expires with the last worker or subscriber teardown and never
+/// keeps a call, account, microphone or output alive.
+#[derive(Default)]
+pub struct VoiceLine(Weak<tokio::sync::Mutex<()>>);
+
+impl VoiceLine {
+    fn subscriber(
+        &mut self,
+        previous: Option<&VoiceCall>,
+    ) -> (Arc<tokio::sync::Mutex<()>>, Admission) {
+        let prior = previous
+            .map(|call| call.subscriber.clone())
+            .or_else(|| self.0.upgrade());
+        let (subscriber, admission) = match prior {
+            Some(lock) => (lock, Admission::Switching),
+            None => (Arc::default(), Admission::Fresh),
+        };
+        self.0 = Arc::downgrade(&subscriber);
+        (subscriber, admission)
+    }
+}
+
 /// One handle per call. Its private event stream cannot feed a later call.
 pub struct VoiceCall {
     subscriber: Arc<tokio::sync::Mutex<()>>,
@@ -443,21 +466,41 @@ impl VoiceCall {
         rt: &Handle,
         config: PresenceConfig,
         primary: Option<[u8; 32]>,
+        destination: (String, String),
+        devices: (VoiceInput, VoiceOutput),
+        previous: Option<Self>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::join_on(
+            (rt, &mut VoiceLine::default()),
+            config,
+            primary,
+            destination,
+            devices,
+            previous,
+            wake,
+        )
+    }
+
+    /// Join or switch on a persistent line. A fresh join shares only the
+    /// shutdown barrier with a call that is still retiring.
+    pub fn join_on(
+        (rt, line): (&Handle, &mut VoiceLine),
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
         (group_id, channel_id): (String, String),
         (input, output): (VoiceInput, VoiceOutput),
         previous: Option<Self>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let (admission, hearing) = match &previous {
+        let (subscriber, admission) = line.subscriber(previous.as_ref());
+        let hearing = match &previous {
             Some(call) => {
                 call.gate.retire();
                 call.task.abort();
-                (
-                    Admission::Switching,
-                    call.playback.lock().expect("playback").hearing,
-                )
+                call.playback.lock().expect("playback").hearing
             }
-            None => (Admission::Fresh, Hearing::Listening),
+            None => Hearing::Listening,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let gate = MicGate::default();
@@ -465,12 +508,6 @@ impl VoiceCall {
             hearing,
             ..Default::default()
         }));
-        // Carry the same lease through rapid switches, including an aborted
-        // intermediate worker that never managed to create its own receiver.
-        let subscriber = previous
-            .as_ref()
-            .map(|old| old.subscriber.clone())
-            .unwrap_or_default();
         let events = Events {
             subscriber: subscriber.clone(),
             admission,
@@ -651,6 +688,11 @@ async fn run(
     events: &Events<impl Fn() + Sync>,
 ) -> Result<()> {
     let mut url = url::Url::parse(&config.url).map_err(|_| INVALID)?;
+    // Wait before admission so a fresh seat and token cannot expire while
+    // the previous subscriber retires its WebRTC/SCTP association.
+    let lease = timeout(WAIT, events.subscriber.clone().lock_owned())
+        .await
+        .map_err(|_| LOST)?;
     let origin = config.origin.clone();
     let groups = GroupSession::start(&Handle::current(), config, primary, || {});
     let request = || async {
@@ -739,7 +781,7 @@ async fn run(
         drive(
             &mut socket,
             ice,
-            output,
+            (output, lease),
             events,
             roster,
             &groups,
@@ -1041,17 +1083,12 @@ enum Input {
 async fn drive(
     socket: &mut Socket,
     ice: IceConfiguration,
-    output: VoiceOutput,
+    (output, lease): (VoiceOutput, tokio::sync::OwnedMutexGuard<()>),
     events: &Events<impl Fn() + Sync>,
     mut roster: Roster,
     groups: &GroupSession,
     force_relay: bool,
 ) -> Result<()> {
-    // Signaling can overlap cleanup. Negotiating a new SCTP association
-    // while the previous subscriber is shutting down can crash gstsctp.
-    let lease = timeout(WAIT, events.subscriber.clone().lock_owned())
-        .await
-        .map_err(|_| LOST)?;
     let (receiver, mut incoming) =
         VoiceReceiver::with_subscription(&ice, output, force_relay, lease)
             .map_err(|_| Failure::Audio)?;
@@ -1500,6 +1537,26 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn immediate_rejoin_waits_even_when_only_the_teardown_worker_owns_the_lease() {
+        let mut line = VoiceLine::default();
+        let (first, admission) = line.subscriber(None);
+        assert!(matches!(admission, Admission::Fresh));
+        let retiring = first.lock_owned().await;
+        let (rejoin, admission) = line.subscriber(None);
+        assert!(matches!(admission, Admission::Switching));
+        assert!(rejoin.try_lock().is_err());
+        // A cancelled join must not break the next join's barrier.
+        drop(rejoin);
+        let (again, _) = line.subscriber(None);
+        assert!(again.try_lock().is_err());
+        assert!(VoiceLine::default().subscriber(None).0.try_lock().is_ok());
+        drop(retiring);
+        assert!(again.try_lock().is_ok());
+        drop(again);
+        assert!(matches!(line.subscriber(None).1, Admission::Fresh));
+    }
+
     #[test]
     fn voice_switch_only_retries_conflict_on_the_first_admission() {
         use clarity_protocol::GroupError::{Conflict, Forbidden, Unavailable};

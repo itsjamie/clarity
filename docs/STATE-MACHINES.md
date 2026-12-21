@@ -784,14 +784,17 @@ There is no automatic redial. The next user action can open a new socket.
   Vacant. Each new gated publisher replaces the Bound weak reference.
   Drop or switch enters terminal Retired and permanently closes the
   current publisher's gain. Late setup cannot bind. Switching waits for
-  worker shutdown before fresh authentication. Switches and reconnects
-  share a subscriber lease for that call. The new worker can authenticate
-  while the previous pipeline shuts down, but waits up to 15 seconds for
-  the subscriber to reach Null before creating another WebRTC receiver.
-  Cancelling an intermediate switch does not release an earlier worker's
-  lease. Independent calls do not wait for one another. An initial switch request
-  can retry a conflicting seat once after 500 ms inside the original
-  admission deadline. Denial never restores the previous call.
+  worker shutdown before fresh authentication. VoiceLine holds a weak
+  reference to the subscriber lease across Leave and hiding Groups.
+  Switches, reconnects and immediate rejoins wait up to 15 seconds for
+  the previous subscriber to reach Null before requesting a new seat.
+  Cancelling an intermediate join does not release the earlier worker's
+  lease. A fresh join resets hearing and the participant mix even when
+  the previous subscriber is retiring. Independent lines never wait for
+  one another. Once teardown ends and the last call drops, the weak
+  reference expires. Only a switch or overlapping rejoin can retry an
+  initial seat conflict once after 500 ms inside the original admission
+  deadline. Denial never restores the previous call.
 - [Native recovery](../crates/clarity-client/src/voice/recovery.rs)
   begins Joining. Only an Online call can start a recovery window.
   Signaling loss, missing pongs or lost WebRTC transport enter Waiting.

@@ -927,8 +927,11 @@ on both sides. The ban check still runs at the end. Start a fresh lab
 for each run to keep the existing admission budgets.
 
 For a shorter reproduction, set `CLARITY_VOICE_NATIVE=1` and run
-`node scripts/test-voice.mjs --switch-only` in `web/`. This starts in
-Lounge and makes nine moves with live audio in both directions. Each
+`node scripts/test-voice.mjs --switch-only` in `web/`. The native peer
+leaves and immediately rejoins Lounge three times while the browser
+stays connected. It must hear the browser after each fresh join.
+The browser checks that inbound audio energy stays flat until the peer
+explicitly unmutes. Then both make nine moves with live audio. Each
 move checks that the previous seat disappears, capture requires fresh
 consent and both sides can hear again. Removal must end the native
 process cleanly. This mode omits chat, sharing, relay restart and device

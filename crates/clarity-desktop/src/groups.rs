@@ -196,6 +196,7 @@ pub struct Groups {
     alerts: alerts::Monitor,
     chat: channel_chat::Chat,
     voice: group_voice::Panel,
+    voice_line: clarity_client::voice::VoiceLine,
     setup: voice_setup::Setup,
     binding: Binding<GroupSession>,
     view: View,
@@ -234,6 +235,7 @@ impl Groups {
     pub fn hide(&mut self) {
         *self = Self {
             primary: self.primary,
+            voice_line: std::mem::take(&mut self.voice_line),
             alerts: std::mem::take(&mut self.alerts),
             ..Self::default()
         };
@@ -678,7 +680,7 @@ impl Groups {
                             }
                             if join.clicked() {
                                 if let (Some(rt), Some(config), Some(routes)) = (runtime, group_config(store), routes.clone()) {
-                                    self.voice.join(ui.ctx(), rt, config, self.primary, (group, channel), routes);
+                                    self.voice.join(ui.ctx(), (rt, &mut self.voice_line), config, self.primary, (group, channel), routes);
                                 }
                             } else if !voice_allowed {
                                 join.on_disabled_hover_text("Leave your current room before joining voice.");

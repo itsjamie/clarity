@@ -335,7 +335,7 @@ without prior sharing or recovery. A local exception logger recorded
 media cleanup passed nine moves in 59.2 seconds but also delayed calls
 behind unrelated work.
 
-The client now waits only for the previous subscriber in the same call
+The first fix waited only for the previous subscriber in the same call
 to shut down before negotiating its replacement. A regression test
 blocked pipeline shutdown and verified that dropping the worker's
 receiver did not release the subscription early. The Windows client and
@@ -350,6 +350,30 @@ both directions. All six processes exited cleanly after removal. The
 nightly workflow now runs the focused test without retries. These local
 results do not cover hosted CI, installed devices or a fresh call
 started immediately after leaving.
+
+#### Immediate rejoin
+
+Extending the lab to drop the call and immediately rejoin Lounge
+reproduced a separate failure. The first attempt ended with
+`voice transport unavailable` before connecting. No access violation
+was logged. A fresh join now uses the same shutdown wait as switching,
+including after hiding Groups. The wait happens before requesting a new
+seat. No audio settings, participant data or credentials are stored in
+the weak reference used for that wait.
+
+An instrumented optimized run passed one immediate rejoin and nine
+switches. Two ordinary release runs each passed three immediate rejoins
+and nine switches in 32.9 and 33.1 seconds. The browser stayed connected
+throughout each rejoin. The native peer received audio while muted,
+browser inbound audio energy stayed flat for 500 ms and increased only
+after explicit unmute. The native process exited cleanly after removal
+in both runs. A separate full Chromium run also passed screen resume,
+signaling recovery, nine switches and removal with the ordinary release
+peer. These tests used synthetic audio on loopback.
+
+The Windows client voice tests passed 36 cases and the desktop Groups
+suite passed 102, with three ignored across the two suites. The release
+desktop and CLI built and the offline Opus/RTP check passed.
 
 ### Browser recovery
 

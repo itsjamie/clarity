@@ -1829,6 +1829,24 @@ test('isolated native channel switches with live audio', async ({ page }) => {
     native.peer.stdin.write('speak\n');
     await native.wait('Publishing');
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await test.step('Leave and immediately rejoin Lounge ' + attempt, async () => {
+        const mark = native.read().length;
+        native.peer.stdin.write('rejoin\n');
+        await native.wait('Rejoining', mark);
+        await native.wait('Connected', mark);
+        await native.wait('Audio', mark);
+        // The browser remains in Lounge and retains earlier inbound stats.
+        const baseline = await receivedEnergy(page);
+        await page.waitForTimeout(500);
+        expect(await receivedEnergy(page)).toBe(baseline);
+        expect(native.read().slice(mark)).not.toContain('Publishing');
+        const publish = native.read().length;
+        native.peer.stdin.write('speak\n');
+        await native.wait('Publishing', publish);
+        await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(baseline);
+      });
+    }
     await switchAndRemove(page, group, native, 'Lounge', 9);
   } finally {
     native.close();

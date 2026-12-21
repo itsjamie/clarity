@@ -110,9 +110,10 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
     } else {
         VoiceProcessing::OFF
     };
-    let connect = |channel: &str, previous| {
-        VoiceCall::replace(
-            &tokio::runtime::Handle::current(),
+    let mut line = VoiceLine::default();
+    let mut connect = |channel: &str, previous| {
+        VoiceCall::join_on(
+            (&tokio::runtime::Handle::current(), &mut line),
             voice_config.clone(),
             None,
             (group.id.clone(), channel.to_owned()),
@@ -154,6 +155,13 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
             }
             _=connections.join_next(), if !connections.is_empty()=>{}
             line=lines.next_line()=>match line.unwrap().as_deref(){
+                Some("rejoin")=>{
+                    drop(held.take());
+                    peers.clear();
+                    drop(call);
+                    call = connect(&voice.id, None);
+                    println!("Rejoining");
+                }
                 Some(name @ ("Study" | "Lounge"))=>{
                     let target = group.channels.iter().find(|c| c.kind == ChannelKind::Voice && c.name == name).unwrap();
                     drop(held.take());

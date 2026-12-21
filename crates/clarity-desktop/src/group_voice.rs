@@ -413,7 +413,10 @@ impl Panel {
     pub(super) fn join(
         &mut self,
         ctx: &egui::Context,
-        rt: &tokio::runtime::Handle,
+        (rt, line): (
+            &tokio::runtime::Handle,
+            &mut clarity_client::voice::VoiceLine,
+        ),
         config: PresenceConfig,
         primary: Option<[u8; 32]>,
         (group, channel): (&GroupSnapshot, &GroupChannel),
@@ -424,8 +427,8 @@ impl Panel {
         }
         let previous = self.detach().map(|session| session.call);
         let wake = ctx.clone();
-        let call = VoiceCall::replace(
-            rt,
+        let call = VoiceCall::join_on(
+            (rt, line),
             config,
             primary,
             (group.id.clone(), channel.id.clone()),
