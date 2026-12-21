@@ -184,9 +184,26 @@ WAN loss still need separate measurements.
 Set `CLARITY_VOICE_LINK=1` alongside `CLARITY_VOICE_TEN=1` and
 `CLARITY_VOICE_QUALITY=1`. Run `node scripts/test-voice.mjs` from
 `web/`. The isolated SFU uses ICE Lite. Only the third participant's
-browser redirects the lab's loopback ICE candidates to the two UDP
+browser redirects the lab's loopback ICE candidates through UDP
 sockets in [voice-link.ts](../web/tests/voice-link.ts). The test checks
-the selected candidate pairs during sampling. The two transports share
+selected candidate pairs against the current set of proxy ports.
+
+While the viewer is speaking and watching both screens, the proxy
+permanently discards traffic in both directions on the original ports.
+Only new peer connections get replacement ports. The test requires an
+interruption notice, automatic release of capture, a fresh connection
+on the same group socket and nine incoming microphones. The viewer must
+reselect both screens. A listener without screen subscriptions measures
+fresh audio energy on nine tracks before the cut, eight after recovery
+and nine after explicit unmute. This simulates a lost UDP route while
+signaling remains reachable. It does not switch physical interfaces.
+
+The notice reflects the last sampled browser transport state. Capture
+can remain active until the session fails. A temporary interruption can
+clear on its own, so use mute to stop the microphone or leave voice to
+stop all capture. A replacement session always starts with capture off.
+
+After recovery and manual layer checks, the replacement path uses
 a 1.2 Mbps downstream queue for twelve seconds. Arrivals exceeding
 80 ms of queued traffic are dropped. The limit counts UDP payload
 bytes, including encrypted media and control traffic. The uplink,

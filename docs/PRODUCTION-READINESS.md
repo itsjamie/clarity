@@ -189,6 +189,12 @@ do not establish a public concurrency or bandwidth guarantee.
   real speakers, detection across speakers and noise levels,
   recovery across real network changes, WAN TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
+- [x] Phase 2. [UDP path loss in a ten-profile browser call](VOICE-LAB.md#constrained-viewer).
+  The viewer showed an interruption at 7.4 seconds, stopped capture by
+  16.3 seconds and received nine voices muted by 17.3 seconds. Both
+  screens decoded after reselection on replacement ports. A separate
+  listener measured eight active microphones until explicit unmute
+  restored nine. The group socket stayed up on this Windows loopback test.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
   forced TURN, sustained WAN quality, headroom and actual plan costs.
@@ -370,7 +376,9 @@ do not establish a public concurrency or bandwidth guarantee.
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
   links. Reduce freeze time during abrupt drops without degrading voice,
-  full-rate Motion or text legibility.
+  full-rate Motion or text legibility. Investigate two local runs where
+  manual Text switching back to Auto stayed near 5 fps through the
+  15-second check despite zero reported video loss.
 - [x] Phase 5. Channel, DM and archive search on browser and desktop.
   Store tests cover paging, revoked access, blocks, edits, deletion and unread
   counts. Client tests cover filter preservation and read suppression.

@@ -193,17 +193,18 @@ export class VoiceEngine {
   async #measurePath(session: Session) {
     const manager = session.room.engine.pcManager;
     if (!manager) return;
-    let path: VoicePath = 'unknown';
     const sample = session.viewer.sampler();
     let reports: RTCStatsReport[] = [];
     try {
       const results = await Promise.all([manager.publisher.getStats(), manager.subscriber?.getStats()]);
       reports = results.filter((r): r is RTCStatsReport => r !== undefined);
-      path = voicePath(reports);
     } catch {
       // A retiring transport may no longer expose statistics.
     }
     if (this.#session !== session) return;
+    const states = [manager.publisher.getConnectionState()];
+    if (manager.subscriber) states.push(manager.subscriber.getConnectionState());
+    const path = voicePath(reports, states);
     sample?.(reports);
     const timer = setTimeout(() => void this.#measurePath(session), sample ? 2000 : 5000);
     session.cancel.signal.onabort = () => clearTimeout(timer);

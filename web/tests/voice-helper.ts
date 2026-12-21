@@ -2,6 +2,7 @@ import type { Page } from '@playwright/test';
 
 type TestWindow = Window & {
   peers: RTCPeerConnection[];
+  routes?: number[];
   captures: MediaStreamTrack[];
   relayState: Map<RTCPeerConnection, () => { expiry: number; renewed: boolean; fresh: boolean }>;
 };
@@ -48,6 +49,7 @@ export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls', po
   await page.addInitScript(({ transport, ports }) => {
     const w = window as unknown as TestWindow;
     w.peers = [];
+    w.routes = ports;
     w.captures = [];
     w.relayState = new Map();
     let latestExpiry = 0;
@@ -65,7 +67,7 @@ export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls', po
       constructor(config?: RTCConfiguration) {
         super(filter(config));
         w.peers.push(this);
-        const port = ports?.[w.peers.length - 1];
+        const port = w.routes?.shift();
         if (port) {
           const route = (s: string) => s.replaceAll('127.0.0.1 17882 typ host', '127.0.0.1 ' + port + ' typ host');
           const add = this.addIceCandidate.bind(this);
@@ -107,6 +109,10 @@ export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls', po
       return stream;
     };
   }, { transport: relay, ports });
+}
+
+export function replaceRoutes(page: Page, ports: number[]) {
+  return page.evaluate(routes => { (window as unknown as TestWindow).routes = routes; }, ports);
 }
 
 // Use selected pairs, not the set of gathered candidates. Keep all TURN

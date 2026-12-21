@@ -1,10 +1,12 @@
 import { classifyCandidatePair, type BrowserRtcReport } from '@/lib/webrtc/candidate-pair-classifier';
 
-export type VoicePath = 'direct' | 'relay' | 'mixed' | 'unknown';
+export type VoicePath = 'direct' | 'relay' | 'mixed' | 'unknown' | 'interrupted';
 
 // Report only selected paths to the SFU. Never store addresses, candidate
 // IDs or the underlying RTC stats in a view, telemetry event or log.
-export function voicePath(reports: RTCStatsReport[]): VoicePath {
+export function voicePath(reports: RTCStatsReport[], states: RTCPeerConnectionState[] = []): VoicePath {
+  // A selected pair can remain in the report after UDP stops working.
+  if (states.some(state => state === 'disconnected' || state === 'failed')) return 'interrupted';
   const paths = new Set<VoicePath>();
   for (const report of reports) {
     const entries: BrowserRtcReport[] = [];

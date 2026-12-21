@@ -8,8 +8,13 @@ import { expect, type Locator, type Page } from '@playwright/test';
 export async function viewerLink() {
   const sockets = [createSocket('udp4'), createSocket('udp4')];
   const timers = new Set<NodeJS.Timeout>();
-  const close = () => {
+  const disconnect = () => {
     timers.forEach(clearTimeout);
+    timers.clear();
+    for (const socket of sockets) socket.removeAllListeners('message');
+  };
+  const close = () => {
+    disconnect();
     for (const socket of sockets) socket.close();
   };
   let kbps = 0;
@@ -56,6 +61,7 @@ export async function viewerLink() {
   }
   return {
     ports: sockets.map(socket => socket.address().port),
+    disconnect,
     close,
     limit(rate: number) { kbps = rate; },
     counters: () => ({ delivered, dropped, time: performance.now() }),
@@ -98,6 +104,7 @@ export async function identifyMics(viewer: Page) {
     const w = window as unknown as LabWindow;
     const tracks: string[] = [];
     for (const peer of w.peers) {
+      if (peer.connectionState !== 'connected') continue;
       (await peer.getStats()).forEach((row: RTCInboundRtpStreamStats) => {
         if (row.type === 'inbound-rtp' && row.kind === 'audio' && row.trackIdentifier &&
             (row.totalAudioEnergy ?? 0) > 0) tracks.push(row.trackIdentifier);
@@ -149,6 +156,38 @@ async function sample(link: Link, motion: Locator) {
   }, link.ports);
   expect(stats.audio).toHaveLength(9);
   return { ...link.counters(), ...stats };
+}
+
+// On a listener with no display subscriptions, count only microphones
+// delivering fresh sound. Retired tracks can keep their old energy totals.
+export function advancingMics(listener: Page) {
+  return listener.evaluate(async () => {
+    const w = window as unknown as LabWindow;
+    const energy = async () => {
+      const tracks = new Map<string, number>();
+      for (const peer of w.peers) {
+        if (peer.connectionState !== 'connected') continue;
+        (await peer.getStats()).forEach((row: RTCInboundRtpStreamStats) => {
+          if (row.type === 'inbound-rtp' && row.kind === 'audio' && row.trackIdentifier) {
+            tracks.set(row.trackIdentifier, row.totalAudioEnergy ?? 0);
+          }
+        });
+      }
+      return tracks;
+    };
+    const before = await energy();
+    await new Promise(resolve => setTimeout(resolve, 750));
+    return [...await energy()].filter(([id, value]) => value > (before.get(id) ?? Infinity)).length;
+  });
+}
+
+export async function verifyMediaPath(link: Link, motion: Locator) {
+  const before = await sample(link, motion);
+  await expect.poll(async () => {
+    const after = await sample(link, motion);
+    return after.audio.filter((row, i) => row.energy > before.audio[i]!.energy &&
+      row.samples > before.audio[i]!.samples).length;
+  }, { timeout: 10_000 }).toBe(9);
 }
 
 export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator) {

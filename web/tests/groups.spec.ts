@@ -1,9 +1,9 @@
 import { sustainCall } from './voice-soak';
-import { exerciseLink, glyphFidelity, identifyMics, viewerLink } from './voice-link';
+import { advancingMics, exerciseLink, glyphFidelity, identifyMics, verifyMediaPath, viewerLink } from './voice-link';
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
-import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, voicePath } from './voice-helper';
+import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, replaceRoutes, voicePath } from './voice-helper';
 import { expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 
@@ -798,10 +798,12 @@ async function watchNewShare(viewer: Page) {
 test('ten profiles exchange audio and watch simultaneous shares after the first speaker leaves', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
   const duration = process.env.CLARITY_SOAK_ID ? Number(process.env.CLARITY_VOICE_SOAK_SECONDS) : 0;
-  test.setTimeout(150_000 + duration * 1000);
   const peers = [page];
   const link = process.env.CLARITY_VOICE_LINK === '1' ? await viewerLink() : undefined;
+  test.setTimeout(150_000 + duration * 1000 + (link ? 90_000 : 0));
+  let replacement: Awaited<ReturnType<typeof viewerLink>> | undefined;
   try {
+    if (link) replacement = await viewerLink();
     await observeVoice(page);
     await openCreator(page);
     const name = randomUUID();
@@ -812,7 +814,10 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       const user = i ? await browser.newPage({ baseURL }) : page;
       if (i) {
         peers.push(user);
-        await observeVoice(user, undefined, i === 2 ? link?.ports : undefined);
+        if (i === 2 && link && replacement) {
+          await observeSignaling(user);
+          await observeVoice(user, undefined, link.ports);
+        } else await observeVoice(user);
         await group.getByRole('button', { name: 'Create invitation' }).click();
         const token = await page.locator('[role=status] input[readonly]').inputValue();
         await user.goto('/onboarding');
@@ -890,6 +895,43 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       expect(motionFps).toBeGreaterThan(20);
       expect(await resolution(secondAccount)).toEqual([1920, 1080]);
     }
+    if (link && replacement) {
+      await verifyMediaPath(link, motion);
+      await expect.poll(() => advancingMics(listener)).toBe(9);
+      const before = await recoveryCounts(viewer);
+      expect(before.peers).toBeGreaterThan(0);
+      expect(before.peers).toBeLessThanOrEqual(link.ports.length);
+      expect(await liveMics(viewer)).toBe(1);
+      await replaceRoutes(viewer, replacement.ports);
+      const cut = performance.now();
+      // Permanently discard both directions on the old ICE paths.
+      // Keep signaling up and leave the publisher sessions untouched.
+      link.disconnect();
+      await expect(viewer.getByText('Voice interrupted', { exact: true })).toBeVisible({ timeout: 30_000 });
+      await expect(viewer.getByText('Voice connected', { exact: true })).toHaveCount(0);
+      console.log('Viewer reported UDP interruption (ms)', Math.round(performance.now() - cut));
+      await expect.poll(() => liveMics(viewer), { timeout: 45_000 }).toBe(0);
+      console.log('Viewer stopped capture after UDP loss (ms)', Math.round(performance.now() - cut));
+      await expect(viewer.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 30_000 });
+      await expect(viewer.getByRole('button', { name: 'Unmute microphone', exact: true })).toBeVisible();
+      await expect(viewer.getByRole('button', { name: /^Watch / })).toHaveCount(2);
+      await identifyMics(viewer);
+      expect(await recoveryCounts(viewer)).toEqual({ ...before, peers: before.peers * 2 });
+      expect(await liveMics(viewer)).toBe(0);
+      console.log('Nine microphone streams recovered muted (ms)', Math.round(performance.now() - cut));
+      for (const account of [firstAccount, secondAccount]) {
+        await viewer.getByRole('button', { name: 'Watch ' + account, exact: true }).click();
+      }
+      await decodedScreen(viewer, firstAccount, 0);
+      await decodedScreen(viewer, secondAccount, 1);
+      await verifyMediaPath(replacement, motion);
+      await expect.poll(() => advancingMics(listener)).toBe(8);
+      await viewer.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+      await expect.poll(() => liveMics(viewer)).toBe(1);
+      await expect.poll(() => advancingMics(listener), { timeout: 10_000 }).toBe(9);
+      await verifyMediaPath(replacement, motion);
+      console.log('Both screens and explicit microphone reopen verified on replacement path');
+    }
     if (!duration) {
       const textStats = viewer.getByLabel('Screen statistics for ' + firstAccount);
       await quality.selectOption('saving');
@@ -919,7 +961,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       await expect(volume).toHaveValue('100');
       await sustainCall(peers, name, duration);
     }
-    if (link) await exerciseLink(viewer, link, text, motion);
+    if (replacement) await exerciseLink(viewer, replacement, text, motion);
     await expect(listener.getByRole('button', { name: /^Watch / })).toHaveCount(2);
     const videoBytes = await listener.evaluate(async () => {
       let bytes = 0;
@@ -983,6 +1025,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     }));
   } finally {
     link?.close();
+    replacement?.close();
     await Promise.all(peers.slice(1).map(p => p.close()));
   }
 });

@@ -828,6 +828,11 @@ There is no automatic redial. The next user action can open a new socket.
   capture synchronously. A later open attaches a fresh user-provided input
   to that publication. The open state must still own the request after
   replacement before unmuting. Rejoining discards the publication.
+  While joined, [voice path diagnostics](../web/src/features/voice/voice-path.ts)
+  report an interruption if either transport is disconnected or failed.
+  This supersedes stale selected pairs until the next healthy sample.
+  Temporary loss alone leaves the existing capture controls available.
+  A session failure stops capture and hands off to voice recovery.
 - [Local microphone test](../web/src/features/groups/mic-test-machine.ts)
   starts from idle or failed on an explicit request. The first sample
   changes requesting to measuring. Stop, expiry or hiding the page returns

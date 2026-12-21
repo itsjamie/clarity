@@ -25,3 +25,11 @@ it('never substitutes an old nominated pair for a missing selected pair', () => 
   stats.delete('selected');
   expect(voicePath([stats as RTCStatsReport])).toBe('unknown');
 });
+
+it('shows a media interruption even when the last successful pair is still selected', () => {
+  const reports = [report('host'), report('relay')];
+  expect(voicePath(reports, ['connected', 'disconnected'])).toBe('interrupted');
+  expect(voicePath([], ['failed'])).toBe('interrupted');
+  expect(voicePath(reports, ['connected', 'connected'])).toBe('mixed');
+  expect(voicePath([], ['new', 'connecting'])).toBe('unknown');
+});

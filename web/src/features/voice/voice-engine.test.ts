@@ -5,8 +5,9 @@ import type * as LiveKit from 'livekit-client';
 import { VoiceEngine, VoicePreferences } from './voice-engine';
 
 const sdk = vi.hoisted(() => ({
-  publisher: { setConfiguration: vi.fn() },
-  subscriber: { setConfiguration: vi.fn() },
+  publisher: { setConfiguration: vi.fn(), getStats: vi.fn(), getConnectionState: () => 'connected' },
+  subscriber: { setConfiguration: vi.fn(), getStats: vi.fn(),
+    getConnectionState: vi.fn<() => RTCPeerConnectionState>(() => 'connected') },
   transport: { rtcConfig: newConfig(), latestJoinResponse: { clientConfiguration: { forceRelay: 0 } } },
   connect: vi.fn<() => Promise<void>>(),
   disconnect: vi.fn<() => Promise<void>>(),
@@ -203,6 +204,23 @@ describe('voice engine', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(track.stop).toHaveBeenCalled();
     expect(sdk.publishTrack).not.toHaveBeenCalled();
+  });
+
+  it('shows temporary media loss and honors a mute before the same transport recovers', async () => {
+    const { track, stream } = microphone();
+    capture.mockResolvedValue(stream);
+    await engine.join('wss://voice', 'ticket');
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    sdk.subscriber.getConnectionState.mockReturnValueOnce('disconnected');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(engine.snapshot).toMatchObject({ kind: 'connected', path: 'interrupted', muted: false });
+    engine.mute(true);
+    expect(track.stop).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(engine.snapshot).toMatchObject({ kind: 'connected', path: 'unknown', muted: true });
+    expect(sdk.connect).toHaveBeenCalledOnce();
+    expect(capture).toHaveBeenCalledOnce();
   });
 
   it('stops a live mic synchronously and never adopts stale disconnect events', async () => {

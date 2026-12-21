@@ -973,18 +973,20 @@ function VoicePanel({ media, voice, groups, leave }: {
   if (voice.kind === 'releasing') return <p role="status">Leaving voice…</p>;
   const group = groups.find(entry => entry.id === voice.groupId);
   const channel = group?.channels.find(entry => entry.id === voice.channelId);
+  const interrupted = current?.snapshot.path === 'interrupted';
   return (
     <section className="shell-panel groups-voice" aria-label="Voice session">
       <div className="groups-row">
         <h2>{group?.name} · {channel?.name}</h2>
-        <span role="status" className={voice.kind === 'connected' ? 'groups-online' : undefined}>
-          {voice.kind === 'connected' ? 'Voice connected' : 'Joining voice…'}
+        <span role="status" className={voice.kind === 'connected' && !interrupted ? 'groups-online' : undefined}>
+          {voice.kind !== 'connected' ? 'Joining voice…' : interrupted ? 'Voice interrupted' : 'Voice connected'}
         </span>
         <button className={danger} onClick={leave}>Leave voice</button>
       </div>
       {current && voice.kind === 'connected' && <>
         <p className="shell-panel__note">
-          {current.snapshot.path === 'relay' ? 'Voice server via TURN'
+          {interrupted ? 'Audio and video may resume automatically. Leave voice to stop all capture.'
+            : current.snapshot.path === 'relay' ? 'Voice server via TURN'
             : current.snapshot.path === 'direct' ? 'Direct to voice server'
               : current.snapshot.path === 'mixed' ? 'Voice server via direct and TURN connections'
                 : 'Voice network path unavailable'}
