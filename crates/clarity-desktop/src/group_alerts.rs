@@ -26,8 +26,10 @@ fn counts(groups: &[GroupSnapshot]) -> Counts {
 }
 
 /// Dormant starts a socket on opt-in. Opening owns one List receiver.
-/// The first snapshot enters Following silently. Subsequent snapshots
-/// replace all counts and emit at most one alert on a same-mode increase.
+/// Conflict enters Standby on the same socket while another device owns
+/// alerts. From Opening or Standby the first snapshot enters Following
+/// silently. Subsequent snapshots replace all counts and emit at most
+/// one alert on a same-mode increase.
 /// An authorization denial during List enters Denied until disabled or
 /// rebound. Other failure retires the session and waits 30 seconds in Backoff. Quiet,
 /// opt-out or a binding change drops the entire subscription. Each socket
@@ -37,6 +39,7 @@ pub(super) enum Monitor<S = GroupSession> {
     #[default]
     Dormant,
     Opening(S, oneshot::Receiver<Reply>),
+    Standby(S),
     Following(S, Counts),
     Backoff(Instant),
     Denied,
@@ -67,6 +70,11 @@ impl<S> Monitor<S> {
             Ok(GroupReply::Snapshot { groups }) => {
                 self.observe(&groups);
             }
+            Err(clarity_protocol::GroupError::Conflict) => {
+                if let Self::Opening(s, _) = std::mem::take(self) {
+                    *self = Self::Standby(s);
+                }
+            }
             Err(clarity_protocol::GroupError::Forbidden) => *self = Self::Denied,
             _ => self.fail(now),
         }
@@ -76,6 +84,9 @@ impl<S> Monitor<S> {
         match self {
             Self::Dormant => "Group alerts waiting for a connection.",
             Self::Opening(..) => "Connecting group alerts...",
+            Self::Standby(..) => {
+                "Another desktop is handling group alerts. This one is on standby."
+            }
             Self::Following(..) => "Group alerts connected.",
             Self::Backoff(_) => "Group alerts disconnected. Retrying in up to 30 seconds.",
             Self::Denied => {
@@ -86,7 +97,7 @@ impl<S> Monitor<S> {
 
     fn observe(&mut self, groups: &[GroupSnapshot]) -> bool {
         match std::mem::take(self) {
-            Self::Opening(s, _) => {
+            Self::Opening(s, _) | Self::Standby(s) => {
                 *self = Self::Following(s, counts(groups));
                 false
             }
@@ -121,7 +132,8 @@ impl Monitor {
                 return false;
             };
             let wake = ctx.clone();
-            let session = GroupSession::start(rt, config, primary, move || wake.request_repaint());
+            let session =
+                GroupSession::start_alerts(rt, config, primary, move || wake.request_repaint());
             let (tx, rx) = oneshot::channel();
             if session.submit(GroupCommand::List, tx).is_ok() {
                 self.open(session, rx);
@@ -130,7 +142,7 @@ impl Monitor {
             }
         }
         match self {
-            Self::Following(s, _) if s.is_closed() => self.fail(now),
+            Self::Following(s, _) | Self::Standby(s) if s.is_closed() => self.fail(now),
             Self::Opening(_, rx) => match rx.try_recv() {
                 Ok(reply) => self.initial(reply, now),
                 Err(oneshot::error::TryRecvError::Empty) => {}
@@ -140,7 +152,7 @@ impl Monitor {
         }
         match self {
             Self::Backoff(at) => ctx.request_repaint_after(at.saturating_duration_since(now)),
-            Self::Following(s, _) => {
+            Self::Following(s, _) | Self::Standby(s) => {
                 if let Some(groups) = s.take_roster() {
                     return self.observe(&groups);
                 }
@@ -155,6 +167,29 @@ impl Monitor {
 mod tests {
     use super::super::channel_notifications::tests::group;
     use super::*;
+
+    #[test]
+    fn standby_takes_over_without_replaying_unread_activity() {
+        let mut m = Monitor::default();
+        let now = Instant::now();
+        m.open((), oneshot::channel().1);
+        m.initial(Err(clarity_protocol::GroupError::Conflict), now);
+        assert!(matches!(m, Monitor::Standby(())));
+        assert!(!m.due(GroupAlerts::Enabled, now + Duration::from_secs(60)));
+        let mut g = group();
+        g.channels[0].notification_mode = Some(NotificationMode::All);
+        g.channels[0].unread = Some(3);
+        assert!(!m.observe(std::slice::from_ref(&g)));
+        assert!(matches!(m, Monitor::Following(..)));
+        g.channels[0].unread = Some(4);
+        assert!(m.observe(&[g]));
+        let mut m = Monitor::Standby(());
+        assert!(!m.due(GroupAlerts::Quiet, now));
+        assert!(matches!(m, Monitor::Dormant));
+        let mut m = Monitor::Standby(());
+        m.fail(now);
+        assert!(matches!(m, Monitor::Backoff(_)));
+    }
 
     #[test]
     fn denied_list_stops_retries_until_an_explicit_restart() {

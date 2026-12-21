@@ -452,11 +452,16 @@ do not establish a public concurrency or bandwidth guarantee.
   Pause and Resume persisted across settings reloads in a disposable
   profile. Off hid both commands. Windows sent NIN_BALLOONSHOW for a
   silent test notice while a minimized eframe window remained minimized.
+- [x] Phase 5. Windows loopback tests with primary and linked credentials
+  verified one active alert subscription, independent chat updates, read
+  synchronization and takeover after disconnect or revocation. Alert
+  sockets rejected account changes. Desktop tests verified silent takeover
+  followed by a notice on the next increase.
 - [ ] Phase 5. Verify file dialog parenting, focus and sandboxed document
   access on a Wayland desktop. Verify installed desktop notification
   delivery from a real message, OS suppression and Linux portal behavior.
-  Check duplicate delivery with multiple subscribed
-  desktops. Run the physical iOS and Android trial for permission prompts,
+  Confirm a single OS notice across two installed desktops before and
+  after handoff. Run the physical iOS and Android trial for permission prompts,
   keyboard overlap, audio routing, lock, sleep and network changes.
 - [x] Phase 6. [Snapshot and restore commands](GROUP-RECOVERY.md).
   Windows tests and an isolated Linux run on Hetzner with synthetic data

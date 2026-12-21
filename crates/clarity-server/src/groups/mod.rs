@@ -144,7 +144,7 @@ async fn group_metrics_remain_available_when_the_worker_stalls_or_stops() {
         voice: None,
     };
     let session = Session::new();
-    let list = || groups.execute(&session, "private", [1; 32], None, GroupCommand::List);
+    let list = || groups.execute(&session, "private", [1; 32], None, GroupCommand::List, None);
     let read = |name| {
         groups
             .metrics()
@@ -186,6 +186,7 @@ enum Job {
     ExpireFiles,
     Execute {
         session: Session,
+        ticket: Option<Arc<roster::Ticket>>,
         code: String,
         acting_for: Option<String>,
         key: [u8; 32],
@@ -336,8 +337,9 @@ impl Groups {
         std::thread::Builder::new()
             .name("groups-sqlite".into())
             .spawn(move || {
+                let mut owners = roster::AlertOwners::default();
                 while let Some(job) = jobs.blocking_recv() {
-                    let (session, code, acting_for, key, command, response) = match job {
+                    let (session, code, acting_for, key, command, response, ticket) = match job {
                         Job::Shutdown => break,
                         Job::ExpireFiles => {
                             if store
@@ -367,12 +369,13 @@ impl Groups {
                         }
                         Job::Execute {
                             session,
+                            ticket,
                             code,
                             acting_for,
                             key,
                             command,
                             response,
-                        } => (session, code, acting_for, key, command, response),
+                        } => (session, code, acting_for, key, command, response, ticket),
                     };
                     if !response.is_closed() {
                         let command = *command;
@@ -441,6 +444,21 @@ impl Groups {
                         // Serialize policy changes with writes. A successful response
                         // means live sessions have also had their visibility updated.
                         let result = result.and_then(|mut commit| {
+                            // Only a successful, authorized List can claim the
+                            // selected account. Use the full key for linked devices.
+                            if let Some(ticket) = ticket {
+                                let account = match acting_for {
+                                    Some(root) => STANDARD
+                                        .decode(root)
+                                        .ok()
+                                        .and_then(|bytes| bytes.try_into().ok())
+                                        .ok_or(GroupError::Invalid)?,
+                                    None => key,
+                                };
+                                if !owners.claim(account, &ticket, &active.changes) {
+                                    return Err(GroupError::Conflict);
+                                }
+                            }
                             if notify {
                                 active.changes.notify();
                             }
@@ -492,6 +510,7 @@ impl Groups {
         key: [u8; 32],
         acting_for: Option<String>,
         command: GroupCommand,
+        ticket: Option<&Arc<roster::Ticket>>,
     ) -> Result<GroupReply, GroupError> {
         if matches!(command, GroupCommand::Create { .. }) && key != self.creator {
             return Err(GroupError::Forbidden);
@@ -500,6 +519,7 @@ impl Groups {
         self.submit(
             Job::Execute {
                 session: session.clone(),
+                ticket: ticket.cloned(),
                 code: code.to_owned(),
                 acting_for,
                 key,
@@ -553,6 +573,11 @@ pub(crate) async fn upgrade(
     }
     let transfer = query.as_deref() == Some("transfer=1");
     let (watch, archives) = match query.as_deref() {
+        Some("watch=roster&archives=1")
+            if headers.get("x-clarity-alerts").is_some_and(|v| v == "1") =>
+        {
+            (Watch::Alerts, true)
+        }
         Some("watch=roster&archives=1") => (Watch::Waiting, true),
         Some("watch=roster") => (Watch::Waiting, false),
         Some("archives=1") => (Watch::Disabled, true),
@@ -646,6 +671,7 @@ async fn serve(
     }
     let session = Session::new();
     let _guard = session.end.clone().drop_guard();
+    let ticket = matches!(watch, Watch::Alerts).then(|| Arc::new(roster::Ticket::default()));
     let interval = config.websocket_heartbeat_interval;
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -697,7 +723,7 @@ async fn serve(
                 if revision == current { continue }
                 let until = deadline.map(tokio::time::Instant::from_std)
                     .unwrap_or_else(|| tokio::time::Instant::now() + timeout);
-                let read = groups.execute(&session, &code, key, account.clone(), GroupCommand::List);
+                let read = groups.execute(&session, &code, key, account.clone(), GroupCommand::List, ticket.as_ref());
                 let reply = tokio::time::timeout_at(until, read).await.ok()?;
                 match reply {
                     Ok(GroupReply::Snapshot { mut groups }) => {
@@ -707,6 +733,9 @@ async fn serve(
                             let frame = GroupResponse { request_id: 0, result };
                             tokio::time::timeout_at(until, send(&mut socket, frame, timeout)).await.ok()??;
                         }
+                    }
+                    Err(GroupError::Conflict) if ticket.is_some() => {
+                        watch.standby(account.clone(), current);
                     }
                     Err(GroupError::Unavailable) => {} // retry on the next tick
                     _ => session.end.cancel(),
@@ -726,6 +755,11 @@ async fn serve(
             _ => return None,
         };
         let request: GroupRequest = serde_json::from_str(&text).ok()?;
+        if ticket.is_some()
+            && (!matches!(watch, Watch::Alerts) || !matches!(request.command, GroupCommand::List))
+        {
+            return None;
+        }
         // A queued database command and a backpressured response share
         // the outstanding pong deadline. Dropping the future also closes
         // its oneshot so the worker can skip commands still in the queue.
@@ -749,7 +783,14 @@ async fn serve(
                         .check("group-recovery", &ip, config.auth_rate_limit))
             {
                 groups
-                    .execute(&session, &code, key, request.acting_for, request.command)
+                    .execute(
+                        &session,
+                        &code,
+                        key,
+                        request.acting_for,
+                        request.command,
+                        ticket.as_ref(),
+                    )
                     .await
             } else {
                 groups.counters.rate_limited.fetch_add(1, Relaxed);
@@ -760,7 +801,11 @@ async fn serve(
             {
                 project_archives(groups, archives);
             }
-            watch.observe(selected, result.as_ref().ok(), revision);
+            if ticket.is_some() && matches!(result, Err(GroupError::Conflict)) {
+                watch.standby(selected, revision);
+            } else {
+                watch.observe(selected, result.as_ref().ok(), revision);
+            }
             if marking && matches!(result, Ok(GroupReply::Messages { .. })) {
                 watch.marked_read();
             }

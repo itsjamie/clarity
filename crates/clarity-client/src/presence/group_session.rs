@@ -1,5 +1,5 @@
 //! One authenticated socket per selected device and group account.
-use super::{PresenceConfig, authenticate_groups, group_reply};
+use super::{PresenceConfig, authenticate_with_limits, group_reply};
 use clarity_protocol::{
     GroupCommand, GroupError, GroupReply, GroupResponse, GroupResult, GroupSnapshot,
 };
@@ -41,13 +41,34 @@ impl GroupSession {
         primary: Option<[u8; 32]>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        Self::spawn(rt, config, primary, wake, false)
+    }
+
+    /// Dedicated, single-List subscription. Conflict means a linked desktop
+    /// already owns notifications. Stay connected for a silent takeover.
+    pub fn start_alerts(
+        rt: &Handle,
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::spawn(rt, config, primary, wake, true)
+    }
+
+    fn spawn(
+        rt: &Handle,
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
+        wake: impl Fn() + Send + Sync + 'static,
+        alerts: bool,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(1);
         let (updates, roster) = watch::channel(None);
         let (finish, ended) = oneshot::channel();
         let worker = rt.spawn(async move {
             // Spawned workers do not inherit the caller's trace suppression.
             // Group frames contain invitation, recovery and voice credentials.
-            let reason = serve(config, primary, receiver, updates, &wake)
+            let reason = serve(config, primary, receiver, updates, &wake, alerts)
                 .with_subscriber(tracing::subscriber::NoSubscriber::default())
                 .await;
             let _ = finish.send(reason);
@@ -95,9 +116,12 @@ async fn serve(
     mut requests: mpsc::Receiver<Request>,
     updates: watch::Sender<Option<Vec<GroupSnapshot>>>,
     wake: &(impl Fn() + Sync),
+    alerts: bool,
 ) -> GroupError {
     config.url.push_str("?watch=roster&archives=1");
-    let Ok(Some(mut socket)) = timeout(DEADLINE, authenticate_groups(config)).await else {
+    let Ok(Some(mut socket)) =
+        timeout(DEADLINE, authenticate_with_limits(config, None, alerts)).await
+    else {
         return GroupError::Unavailable;
     };
     for id in 1..=u32::MAX {

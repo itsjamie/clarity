@@ -1,7 +1,8 @@
 use clarity_protocol::{GroupReply, GroupSnapshot};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{
-    Arc,
+    Arc, OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -18,21 +19,57 @@ impl Changes {
     }
 }
 
+/// Each dedicated alert socket owns one ticket. Only an elected ticket
+/// wakes the other subscriptions on drop. The registry never pins sockets.
+#[derive(Default)]
+pub(super) struct Ticket(OnceLock<Changes>);
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Some(changes) = self.0.get() {
+            changes.notify();
+        }
+    }
+}
+
+/// The SQLite worker serializes election with authorized List snapshots.
+/// The first subscriber holds the account until its socket retires. A
+/// different ticket can take over only after the previous one has gone.
+#[derive(Default)]
+pub(super) struct AlertOwners(HashMap<[u8; 32], Weak<Ticket>>);
+
+impl AlertOwners {
+    pub fn claim(&mut self, account: [u8; 32], ticket: &Arc<Ticket>, changes: &Changes) -> bool {
+        if let Some(current) = self.0.get(&account).and_then(Weak::upgrade) {
+            return Arc::ptr_eq(&current, ticket);
+        }
+        self.0.retain(|_, owner| owner.strong_count() > 0);
+        ticket.0.get_or_init(|| changes.clone());
+        self.0.insert(account, Arc::downgrade(ticket));
+        true
+    }
+}
+
 /// A read can cancel out a new message in the same one-second window.
 /// AfterRead forces exactly one authorized snapshot on the next refresh.
-/// A fresh snapshot returns to Known and ending the watch discards both.
+/// Standby suppresses pushes until election. The first snapshot after
+/// promotion always establishes a fresh baseline, even on an empty account.
+/// A fresh snapshot returns to Known and ending the watch discards all three.
 #[derive(PartialEq)]
 pub(super) enum Projection {
     Known([u8; 32]),
     AfterRead,
+    Standby,
 }
 
 /// Disabled is terminal for legacy sockets. Waiting starts following only
-/// after a solicited snapshot. Changing accounts resets to Waiting. Following
+/// after a solicited snapshot. Alerts accepts a single List and follows
+/// either as owner or on standby. Changing accounts resets to Waiting. Following
 /// compares freshly authorized projections and never retains grants or secrets.
 pub(super) enum Watch {
     Disabled,
     Waiting,
+    Alerts,
     Following {
         account: Option<String>,
         revision: u64,
@@ -62,6 +99,24 @@ fn fingerprint(groups: &[GroupSnapshot]) -> [u8; 32] {
 }
 
 impl Watch {
+    pub fn standby(&mut self, account: Option<String>, revision: u64) {
+        match self {
+            Self::Alerts => {
+                *self = Self::Following {
+                    account,
+                    revision,
+                    digest: Projection::Standby,
+                }
+            }
+            Self::Following {
+                account: current,
+                revision: seen,
+                digest: Projection::Standby,
+            } if *current == account => *seen = revision,
+            _ => {}
+        }
+    }
+
     pub fn observe(&mut self, selected: Option<String>, reply: Option<&GroupReply>, revision: u64) {
         if matches!(self, Self::Disabled) {
             return;
@@ -98,6 +153,57 @@ impl Watch {
         *digest = next;
         changed
     }
+}
+
+#[test]
+fn alert_ownership_is_per_account_and_handoff_forces_one_fresh_baseline() {
+    let mut owners = AlertOwners::default();
+    let changes = Changes::default();
+    let first = Arc::new(Ticket::default());
+    let next = Arc::new(Ticket::default());
+    let unrelated = Arc::new(Ticket::default());
+    assert!(owners.claim([1; 32], &first, &changes));
+    assert!(owners.claim([1; 32], &first, &changes));
+    assert!(owners.claim([2; 32], &unrelated, &changes));
+    assert!(!owners.claim([1; 32], &next, &changes));
+    let mut watch = Watch::Alerts;
+    watch.standby(None, changes.revision());
+    watch.standby(Some("other".into()), 9);
+    assert!(matches!(
+        watch,
+        Watch::Following {
+            account: None,
+            revision: 0,
+            ..
+        }
+    ));
+    drop(first);
+    assert_eq!(changes.revision(), 1);
+    assert!(owners.claim([1; 32], &next, &changes));
+    assert!(watch.changed(&[], 1));
+    watch.standby(None, 1);
+    assert!(!watch.changed(&[], 2));
+    drop(Arc::new(Ticket::default()));
+    assert_eq!(changes.revision(), 1);
+}
+
+#[test]
+fn only_alert_sockets_can_wait_for_a_notification_slot() {
+    for mut watch in [Watch::Disabled, Watch::Waiting] {
+        watch.standby(None, 1);
+        assert!(!watch.changed(&[], 2));
+    }
+    let mut watch = Watch::Alerts;
+    watch.standby(None, 1);
+    watch.standby(None, 2);
+    assert!(matches!(
+        watch,
+        Watch::Following {
+            revision: 2,
+            digest: Projection::Standby,
+            ..
+        }
+    ));
 }
 
 #[test]

@@ -123,14 +123,20 @@ or combine notices. Check the connection status in **Private groups**.
 
 Choose **Quiet until resumed** to disconnect the alert subscription.
 Windows also offers **Pause group alerts** and **Resume group alerts** in
-the tray menu. Other devices and room-sharing alerts are independent.
+the tray menu. Room-sharing alerts have separate controls.
 Use **Off** to disable background group alerts and hide those menu items.
 
 Alerts follow increases in the relevant unread count. Opening, resuming,
 reconnecting and changing modes establish a silent baseline. Already-read
 messages and unchanged counts stay quiet. Counts stop at 100, so new
 activity at that limit or reads and posts in one batch can go unnoticed.
-Enable alerts on one desktop if you only want one device to notify you.
+
+The first connected desktop with alerts enabled handles notices for your
+account. Other enabled desktops on the same server wait on standby and
+still show unread counts in chat. Pausing alerts or quitting lets another
+desktop take over. It starts quietly, so check unread badges for activity
+during the switch. If you want notices on a specific desktop, enable them
+only there. Older clients or servers can still send duplicate notices.
 
 ## Managing a group
 

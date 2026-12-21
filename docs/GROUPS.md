@@ -321,6 +321,13 @@ matching activity after synchronization. Desktop users can opt into
 [private OS alerts](NATIVE-GROUPS.md#conversation-notifications) on
 each device. Browser notifications remain in the app.
 
+Preserve the `X-Clarity-Alerts: 1` header on WebSocket upgrades for
+`?watch=roster&archives=1`. It identifies the dedicated read-only desktop
+subscription. One server process coordinates one active subscription per
+primary account across linked devices. Ordinary chat connections receive
+their own updates. Stripping the header restores independent delivery on
+every subscribed desktop.
+
 The server resolves mentions on send or edit for other current members.
 Repeating a code in a post counts once. Blocked posts do not count.
 Editing an already read message does not make it unread. Leaving a group

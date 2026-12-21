@@ -9,7 +9,7 @@ const script = fileURLToPath(import.meta.url);
 const root = dirname(dirname(script));
 const suites = new Set([
   'clarity_media', 'audio_exclusion', 'codec_fallback', 'loopback',
-  'native_turn', 'negotiation', 'presenter', 'voice_echo', 'windows_capture',
+  'native_turn', 'negotiation', 'presence', 'presenter', 'voice_echo', 'windows_capture',
 ]);
 
 function run(exe, args) {

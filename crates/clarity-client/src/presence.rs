@@ -87,14 +87,21 @@ mod files;
 pub use files::{FileClient, MAX_FILE_BYTES};
 
 async fn authenticate_groups(config: PresenceConfig) -> Option<Socket> {
-    authenticate_with_limits(config, None).await
+    authenticate_with_limits(config, None, false).await
 }
 
 async fn authenticate_with_limits(
     config: PresenceConfig,
     limits: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>,
+    alerts: bool,
 ) -> Option<Socket> {
-    let request = build_request(&config).ok()?;
+    let mut request = build_request(&config).ok()?;
+    if alerts {
+        // Older hosts ignore the header and retain ordinary roster updates.
+        request
+            .headers_mut()
+            .insert("x-clarity-alerts", HeaderValue::from_static("1"));
+    }
     let (mut socket, _) = tokio_tungstenite::connect_async_with_config(request, limits, false)
         .await
         .ok()?;

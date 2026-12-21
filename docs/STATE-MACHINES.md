@@ -323,6 +323,15 @@ A successful MarkRead puts the following socket's projection in AfterRead.
 The next authorized snapshot returns to Known even when a concurrent post
 left the count unchanged. A solicited snapshot also returns to Known.
 A change of account discards the projection.
+
+An Alerts socket accepts a single List. After authorization the database
+worker assigns the first live ticket for the primary account to that
+socket. The owner follows the usual snapshot path. A competing socket
+receives Conflict and follows with a Standby projection. Its authorized
+refreshes stay silent until it wins the ticket. Dropping the owner wakes
+watchers by advancing the revision. Promotion always sends a fresh
+snapshot, even for an empty account. Access denial ends the subscription.
+
 The server filters archives before comparing or sending lists unless the
 socket requested archive support. This also applies to invitation replies.
 The comparison excludes invitation metadata so expiry alone cannot reveal
@@ -389,7 +398,9 @@ There is no automatic redial. The next user action can open a new socket.
   A save failure keeps the local choice and offers retry.
 - The desktop [Monitor](../crates/clarity-desktop/src/group_alerts.rs)
   starts Dormant. Enabled opens an independent GroupSession for List.
-  Opening establishes the baseline, then Following compares the latest
+  Conflict moves Opening to Standby until a pushed snapshot arrives.
+  The first snapshot in Opening or Standby establishes a silent baseline.
+  Following compares the latest
   count per group, channel and mode. A matching increase emits one generic
   alert per update. Snapshot replacement forgets removed or muted channels.
   An initial denial enters Denied. Other failures enter Backoff for 30

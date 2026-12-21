@@ -42,7 +42,7 @@ impl FileClient {
         let limits = WebSocketConfig::default()
             .max_frame_size(Some(CHUNK))
             .max_message_size(Some(CHUNK));
-        let mut socket = Box::pin(authenticate_with_limits(config, Some(limits)))
+        let mut socket = Box::pin(authenticate_with_limits(config, Some(limits), false))
             .await
             .ok_or(GroupError::Unavailable)?;
         let request = FileRequest {

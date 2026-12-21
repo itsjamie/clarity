@@ -724,6 +724,91 @@ async fn voice_policy_close_survives_idle_and_pending_requests() {
 }
 
 #[tokio::test]
+async fn an_alert_socket_requires_authority_and_cannot_modify_the_account() {
+    use clarity_client::presence::{GroupSession, group_command, group_creator_key};
+    use clarity_protocol::{GroupCommand as Cmd, GroupError, GroupReply};
+
+    let owner = Identity::create("Reader", "primary").unwrap();
+    let linked = Identity::create("Reader", "desktop").unwrap();
+    let server = spawn_with_creator(Some(owner.public_key())).await;
+    let config = |identity: &Identity| {
+        let mut c = presence_config(&server, identity);
+        c.url = c.url.replace("/presence", "/groups");
+        c
+    };
+    let subscribe = async |identity: &Identity, primary| {
+        let session = GroupSession::start_alerts(
+            &tokio::runtime::Handle::current(),
+            config(identity),
+            primary,
+            || {},
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        session.submit(Cmd::List, tx).unwrap();
+        (
+            session,
+            tokio::time::timeout(TIMEOUT, rx).await.unwrap().unwrap(),
+        )
+    };
+    let primary = Some(owner.public_key());
+    let (_, denied) = subscribe(&linked, primary).await;
+    assert_eq!(denied, Err(GroupError::Forbidden));
+    group_command(
+        config(&owner),
+        Cmd::Create {
+            name: "Group".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let public_key = group_creator_key(linked.public_key());
+    group_command(
+        config(&owner),
+        Cmd::LinkDevice {
+            public_key: public_key.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (active, initial) = subscribe(&linked, primary).await;
+    assert!(matches!(initial, Ok(GroupReply::Snapshot { .. })));
+    let (mut backup, conflict) = subscribe(&owner, None).await;
+    assert_eq!(conflict, Err(GroupError::Conflict));
+    group_command(config(&owner), Cmd::RevokeDevice { public_key })
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, active.closed())
+            .await
+            .unwrap(),
+        GroupError::Forbidden
+    );
+    tokio::time::timeout(TIMEOUT, async {
+        while backup.take_roster().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("revoking the owner must release the alert slot");
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    backup
+        .submit(
+            Cmd::Create {
+                name: "Not allowed".into(),
+            },
+            tx,
+        )
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, backup.closed())
+        .await
+        .unwrap();
+    let Ok(GroupReply::Snapshot { groups }) = group_command(config(&owner), Cmd::List).await else {
+        panic!()
+    };
+    assert_eq!(groups.len(), 1);
+}
+
+#[tokio::test]
 async fn linked_alert_subscription_tracks_mentions_muting_and_reads_from_another_device() {
     use clarity_client::presence::{GroupSession, group_command, group_creator_key};
     use clarity_protocol::{ChannelKind, GroupCommand as Cmd, GroupReply, NotificationMode};
@@ -770,7 +855,7 @@ async fn linked_alert_subscription_tracks_mentions_muting_and_reads_from_another
     .unwrap();
     let wake = Arc::new(tokio::sync::Notify::new());
     let signal = wake.clone();
-    let mut session = GroupSession::start(
+    let mut session = GroupSession::start_alerts(
         &tokio::runtime::Handle::current(),
         config(&device),
         Some(owner.public_key()),
@@ -779,6 +864,36 @@ async fn linked_alert_subscription_tracks_mentions_muting_and_reads_from_another
     let (tx, rx) = tokio::sync::oneshot::channel();
     session.submit(Cmd::List, tx).unwrap();
     assert!(matches!(rx.await.unwrap(), Ok(GroupReply::Snapshot { .. })));
+    let rt = tokio::runtime::Handle::current();
+    let mut standby = GroupSession::start_alerts(&rt, config(&owner), None, || {});
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    standby.submit(Cmd::List, tx).unwrap();
+    assert!(matches!(
+        rx.await.unwrap(),
+        Err(clarity_protocol::GroupError::Conflict)
+    ));
+    // The foreground watch must see every change regardless of alert ownership.
+    let mut foreground = GroupSession::start(&rt, config(&owner), None, || {});
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    foreground.submit(Cmd::List, tx).unwrap();
+    assert!(matches!(rx.await.unwrap(), Ok(GroupReply::Snapshot { .. })));
+    let wait_for_count = async |watch: &mut GroupSession, unread| {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if let Some(groups) = watch.take_roster()
+                    && groups[0]
+                        .channels
+                        .iter()
+                        .any(|c| c.id == channel_id && c.unread == Some(unread))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected an authorized roster");
+    };
     let change = |mode| {
         send(Cmd::SetNotifications {
             group_id: group_id.clone(),
@@ -819,6 +934,8 @@ async fn linked_alert_subscription_tracks_mentions_muting_and_reads_from_another
         panic!()
     };
     check(NotificationMode::Mentions, 1, 1).await;
+    wait_for_count(&mut foreground, 1).await;
+    assert!(standby.take_roster().is_none());
     change(NotificationMode::Muted).await.unwrap();
     check(NotificationMode::Muted, 1, 1).await;
     send(Cmd::MarkRead {
@@ -829,4 +946,45 @@ async fn linked_alert_subscription_tracks_mentions_muting_and_reads_from_another
     .await
     .unwrap();
     check(NotificationMode::Muted, 0, 0).await;
+    wait_for_count(&mut foreground, 0).await;
+    assert!(standby.take_roster().is_none());
+    assert!(!standby.is_closed());
+    drop(session);
+    // No further write is needed to trigger promotion.
+    wait_for_count(&mut standby, 0).await;
+    change(NotificationMode::All).await.unwrap();
+    let mut returning =
+        GroupSession::start_alerts(&rt, config(&device), Some(owner.public_key()), || {});
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    returning.submit(Cmd::List, tx).unwrap();
+    assert!(matches!(
+        rx.await.unwrap(),
+        Err(clarity_protocol::GroupError::Conflict)
+    ));
+    group_command(
+        config(&guest),
+        Cmd::PostMessage {
+            group_id: group_id.clone(),
+            channel_id: channel_id.clone(),
+            body: "After handoff".into(),
+            nonce: uuid::Uuid::new_v4().to_string(),
+            reply_to: None,
+        },
+    )
+    .await
+    .unwrap();
+    wait_for_count(&mut standby, 1).await;
+    wait_for_count(&mut foreground, 1).await;
+    assert!(returning.take_roster().is_none());
+    send(Cmd::RevokeDevice {
+        public_key: group_creator_key(device.public_key()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, returning.closed())
+            .await
+            .unwrap(),
+        clarity_protocol::GroupError::Forbidden
+    );
 }
