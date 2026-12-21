@@ -292,7 +292,14 @@ export class GroupsClient {
 
   #update(state: GroupsState, response?: GroupResponse) {
     const prior = this.#state;
+    const previousChat = this.#chat;
     this.#chat = channelAfter(this.#chat, prior, state, response);
+    // Only the matching history retry can resolve a refresh warning.
+    if (previousChat.kind === 'interrupted' && this.#chat.kind === 'page' &&
+        this.#chat.query === previousChat.query && state.kind === 'ready' && state.notice.kind === 'error' &&
+        (state.notice.error === 'unavailable' || state.notice.error === 'rateLimited')) {
+      state = transition(state, { kind: 'dismiss' });
+    }
     this.#state = state;
     if (state.kind === 'ready') {
       const voice = this.#voice;

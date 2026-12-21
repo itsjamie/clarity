@@ -17,6 +17,27 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('drops history on interrupted refresh and restores only the same composer on retry', () => {
+    const sent = channelAfter(closed, request(post), ready, reply(post.nonce));
+    for (const query of [history, { ...history, type: 'searchMessages', query: 'hello', before: 'cursor' }] as const) {
+      const pending = transition(ready, { kind: 'request', command: query, requestId: 2 });
+      const open = channelAfter(sent, pending, ready, reply());
+      const failure = (error: 'unavailable' | 'rateLimited' | 'forbidden'): GroupResponse =>
+        ({ requestId: 2, result: { type: 'error', error } });
+      const interrupted = channelAfter(open, pending, ready, failure('unavailable'));
+      expect(interrupted).toStrictEqual({ kind: 'interrupted', query, lastSent: post.nonce });
+      expect(channelAfter(interrupted, pending, ready, failure('rateLimited'))).toEqual(interrupted);
+      expect(channelAfter(interrupted, pending, ready, reply())).toEqual(open);
+      expect(channelAfter(interrupted, pending, ready, failure('forbidden'))).toEqual(closed);
+      expect(channelAfter(interrupted, ready, { kind: 'failed', error: 'connection' })).toEqual(closed);
+      expect(channelAfter(interrupted, ready, { ...ready, groups: [] })).toEqual(closed);
+      const blocked = { ...group, members: [{ code: 'peer', role: 'member' as const, blocked: true, online: false }] };
+      expect(channelAfter(interrupted, ready, { ...ready, groups: [blocked] })).toEqual(closed);
+      expect(channelAfter(closed, pending, ready, failure('unavailable'))).toEqual(closed);
+      expect(unreadRefresh(interrupted, ready, ready)).toBeUndefined();
+    }
+  });
+
   it('discards delayed pages and send retries after a block or loss of channel access', () => {
     const blocked = { ...group, members: [{ code: 'peer', role: 'member' as const, blocked: true, online: false }] };
     const open = channelAfter(closed, request(history), ready, reply());

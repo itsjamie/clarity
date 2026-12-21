@@ -66,6 +66,9 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * Search pages retain the filter during refresh and pagination and never mark read.
  * Query identity anchors the scroll position. Explicit navigation supplies a
  * fresh query, while polling and in-place updates retain the current query.
+ * A transient failure refreshing that exact query enters interrupted. Only
+ * the query and composer key survive. Explicit retry restores the page or
+ * stays interrupted. Access loss, disconnect or denial discards the draft.
  * Only an explicit history request can open the read-only archive.
  * An idle latest page requests history on new or unaccounted unread messages,
  * or when a linked read leaves more visible unread posts than the shared count,
@@ -77,7 +80,13 @@ export type ChannelState =
   | { kind: 'closed' }
   | { kind: 'retired'; requestId: number }
   | { kind: 'page'; page: Messages; query: History; lastSent?: string; read: ReadMarker }
+  | { kind: 'interrupted'; query: History; lastSent?: string }
   | { kind: 'retry'; post: Post };
+
+export function activeConversation(chat: ChannelState) {
+  if (chat.kind === 'closed' || chat.kind === 'retired') return;
+  return chat.kind === 'retry' ? chat.post : chat.query;
+}
 
 // Called after channelAfter has applied access changes. Never replace an
 // older page, interrupt a command or replay a draft to catch up on unread.
@@ -129,17 +138,14 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
   if (next.kind === 'recovered') return closed;
   if (next.kind !== 'ready' && next.kind !== 'pending') return chat.kind === 'retry' ? chat : closed;
   if (next.kind === 'pending' && next.command.type === 'block') return closed;
+  const target = activeConversation(chat);
   if (next.kind === 'pending' && (next.command.type === 'endDirect' || next.command.type === 'eraseArchive') &&
-      (chat.kind === 'page' || chat.kind === 'retry')) {
-    const target = chat.kind === 'page' ? chat.query : chat.post;
-    if (target.groupId === next.command.id) return closed;
-  }
+      target?.groupId === next.command.id) return closed;
   if (prior.kind === 'pending' && next.kind === 'pending' && isChannelCommand(prior.command) &&
       accessChanged(prior.groups, next.groups, prior.command)) {
     return { kind: 'retired', requestId: prior.requestId };
   }
-  if (chat.kind !== 'closed' && (prior.kind === 'ready' || prior.kind === 'pending') && prior.groups !== next.groups) {
-    const target = chat.kind === 'page' ? chat.query : chat.post;
+  if (target && (prior.kind === 'ready' || prior.kind === 'pending') && prior.groups !== next.groups) {
     if (accessChanged(prior.groups, next.groups, target)) return closed;
   }
   if (next.kind === 'pending' && next.command.type === 'markRead' && chat.kind === 'page' &&
@@ -157,6 +163,9 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
         if (result.error === 'unavailable' || result.error === 'rateLimited') {
           if (command.type === 'postMessage') return { kind: 'retry', post: command };
           if (command.type === 'markRead' || command.type === 'setReaction') return chat;
+          if ((chat.kind === 'page' || chat.kind === 'interrupted') && command === chat.query) {
+            return { kind: 'interrupted', query: chat.query, lastSent: chat.lastSent };
+          }
         }
         return closed;
       }
@@ -174,12 +183,12 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
       }
       return {
         kind: 'page', page: result.reply, query, read: marker(chat, result.reply, query, next.groups),
-        lastSent: command.type === 'postMessage' ? command.nonce : chat.kind === 'page' ? chat.lastSent : undefined,
+        lastSent: command.type === 'postMessage' ? command.nonce :
+          chat.kind === 'page' || chat.kind === 'interrupted' ? chat.lastSent : undefined,
       };
     }
   }
-  if (chat.kind === 'closed') return chat;
-  return canRead(next.groups, chat.kind === 'page' ? chat.query : chat.post) ? chat : closed;
+  return !target || canRead(next.groups, target) ? chat : closed;
 }
 
 export function validMessage(body: string) {

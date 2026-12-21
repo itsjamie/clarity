@@ -248,6 +248,50 @@ test('latest messages returns a scrolled reader to the tail without losing the d
   await expect(draft).toHaveValue('Unsent strategy');
 });
 
+test('a throttled history poll preserves the draft and retry never posts it', async ({ page }) => {
+  let throttle = false;
+  let posts = 0;
+  await page.routeWebSocket('**/api/v1/groups*', socket => {
+    const server = socket.connectToServer();
+    socket.onMessage(data => {
+      const frame = typeof data === 'string'
+        ? JSON.parse(data) as { requestId: number; command?: { type: string } } : undefined;
+      if (frame?.command?.type === 'postMessage') posts++;
+      if (throttle && frame?.command?.type === 'history') {
+        throttle = false;
+        socket.send(JSON.stringify({ requestId: frame.requestId, result: { type: 'error', error: 'rateLimited' } }));
+        return;
+      }
+      server.send(data);
+    });
+  });
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  await page.getByRole('region', { name }).getByRole('button', { name: 'Open general' }).click();
+  const chat = page.getByRole('region', { name: 'Messages in general' });
+  const draft = chat.getByRole('textbox', { name: 'Message', exact: true });
+  const send = chat.getByRole('button', { name: 'Send', exact: true });
+  await draft.fill('Confirmed post');
+  await send.click();
+  await expect(chat.getByText('Confirmed post', { exact: true })).toBeVisible();
+  await draft.fill('Next draft');
+  throttle = true;
+  const retry = chat.getByRole('button', { name: 'Retry history' });
+  await expect(retry).toBeVisible({ timeout: 12_000 });
+  await expect(chat.getByRole('list', { name: 'Channel history' })).toHaveCount(0);
+  await expect(send).toBeDisabled();
+  await expect(draft).toHaveValue('Next draft');
+  await draft.fill('Unsent revision');
+  await retry.click();
+  await expect(chat.getByText('Confirmed post', { exact: true })).toBeVisible();
+  await expect(draft).toHaveValue('Unsent revision');
+  await expect(send).toBeEnabled();
+  await expect(page.getByText(/Too many requests/)).toHaveCount(0);
+  expect(posts).toBe(1);
+});
+
 test('a roster push refreshes the latest page without polling or losing a draft', async ({ page, browser, baseURL }) => {
   await openCreator(page);
   const name = randomUUID();

@@ -535,8 +535,14 @@ There is no automatic redial. The next user action can open a new socket.
   reactions and in-place updates preserve the query object and scroll
   position. Explicit navigation replaces the query even when its fields
   match. Older starts at the top, Latest and fresh searches at the bottom.
-  Sending
-  returns to latest. On a transport loss or transient post failure Retry
+  If a poll or unread refresh of the current query is rate limited or
+  temporarily unavailable, Interrupted retains the query and composer key.
+  It drops the page, read marker, previews and file selection. Typing can
+  continue, but polling and sending stop. Retry history requests only that
+  query. Success restores the page and dismisses the transient warning.
+  Another transient failure stays interrupted. A disconnect, denial or
+  access loss clears the interrupted view and draft.
+  Sending returns to latest. On a transport loss or transient post failure Retry
   retains the unconfirmed post for an explicit retry after authorization.
   Closing, denial, losing the channel or account, or a new visible block
   clears the view. If a roster push reveals a new block, a change in

@@ -384,6 +384,11 @@ do not establish a public concurrency or bandwidth guarantee.
   open fetches fresh history. Transition tests cover initial loads,
   refreshes, send retries and loss of membership or channel access,
   including access restored before the response arrives.
+- [x] Phase 3. Reproduced browser draft loss after a throttled roster
+  refresh. A Chromium test injected a rate limit on the periodic history
+  request after a confirmed post. History disappeared, the draft stayed
+  editable and Retry history restored the post with the revised draft
+  intact. The socket recorded exactly one post across the test.
 - [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
   Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).

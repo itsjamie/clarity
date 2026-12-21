@@ -76,6 +76,43 @@ describe('Groups route', () => {
     vi.spyOn(identityStore, 'sign').mockResolvedValue(new Uint8Array([1]));
   });
 
+  it('keeps an unsent draft through a throttled roster refresh without keeping stale history', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const roster = (requestId: number, unread: number) => socket.receive({
+      requestId, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+        ...group, channels: [{ id: 't', kind: 'text', name: 'general', unread }],
+      }] } },
+    });
+    roster(1, 0);
+    fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
+    const target = { groupId: 'g', channelId: 't' };
+    const message = { author: 'peer', id: 'm', body: 'Old history', sentAt: 100 };
+    const page = { type: 'messages', ...target, messages: [message], hasOlder: false };
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: page } });
+    expect(screen.getByText('Old history')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Unsent' } });
+    roster(0, 1);
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 3, command: { type: 'history', ...target } });
+    socket.receive({ requestId: 3, result: { type: 'error', error: 'rateLimited' } });
+    expect(screen.queryByText('Old history')).toBeNull();
+    expect(screen.queryByDisplayValue('Unsent')).toBeInTheDocument();
+    expect(screen.getByText(/Too many requests/)).toBeVisible();
+    expect(screen.getByText('Send')).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Still typing' } });
+    fireEvent.click(screen.getByText('Retry history'));
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 4, command: { type: 'history', ...target } });
+    socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, messages: [] } } });
+    expect(screen.getByLabelText('Message')).toHaveValue('Still typing');
+    expect(screen.getByText('Send')).toBeEnabled();
+    expect(screen.queryByText('Retry history')).toBeNull();
+    expect(screen.queryByText(/Too many requests/)).toBeNull();
+    unmount();
+  });
+
   it('never renders a late history reply after a new block closes chat', async () => {
     const { unmount } = render(<GroupsRoute />);
     const socket = Socket.current;

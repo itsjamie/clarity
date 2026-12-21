@@ -200,6 +200,13 @@ The currently displayed page also refreshes about every five seconds.
 Another member's block may take that long to affect your view. A hidden
 browser tab or a busy connection can delay a refresh.
 
+If the browser cannot refresh the current page because the service is
+temporarily unavailable or rate limiting requests, it hides the messages
+and keeps your unsent text in memory. You can keep typing. **Retry history**
+reloads that page and enables sending once access is confirmed. It never
+sends the draft. Reselect any attachment. Closing the chat, disconnecting
+or losing access clears the unsent text.
+
 In browser or desktop chat, choose **Attach file**, check the selected name and
 choose **Send file**. The attachment gets its own message. Your text
 draft is separate. PNG, JPEG and plain text are supported up to 4 MiB.

@@ -17,7 +17,7 @@ import { GroupsClient } from '@/features/groups/groups-client';
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
-import { reactionCommand, chooseReply, resolveReply, editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { activeConversation, reactionCommand, chooseReply, resolveReply, editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
@@ -395,7 +395,7 @@ function GroupShortcuts({ groups, media, voice, code, chat, busy, send }: {
 }) {
   const { contacts } = useSessionState(contactsStore);
   const name = (peer: string) => peer === code ? 'You' : contacts.find(c => c.code === peer)?.name ?? peer;
-  const active = chat.kind === 'page' ? chat.query : chat.kind === 'retry' ? chat.post : null;
+  const active = activeConversation(chat);
   function jump(id: string) {
     const row = document.getElementById(id);
     row?.focus({ preventScroll: true });
@@ -643,11 +643,10 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
   const archived = group.direct?.state === 'archived';
   const channelId = channel.id;
   const latest = () => send({ type: 'history', groupId, channelId });
-  const active = chat.kind === 'page' ? chat.query : chat.kind === 'retry' ? chat.post : null;
+  const active = activeConversation(chat);
   // Explicit navigation replaces the query even on the same page.
   // Background refreshes reuse it so they never move the reader.
   const query = chat.kind === 'page' ? chat.query : undefined;
-  const lastSent = chat.kind === 'page' ? chat.lastSent : undefined;
   const position = useCallback((list: HTMLOListElement | null) => {
     if (list) list.scrollTop = query?.before ? 0 : list.scrollHeight;
   }, [query]);
@@ -678,7 +677,10 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         <p dir="auto">{chat.post.body}</p>
         <button disabled={busy} className={accent} onClick={() => send(chat.post)}>Retry send</button>
       </> : <>
-        <form className="groups-row" role="search" autoComplete="off" key={channelId} onSubmit={event => {
+        {chat.kind === 'interrupted' ? <div className="groups-row">
+          <p role="status">History could not refresh.{!archived && ' You can keep typing. Retry history to enable Send.'}</p>
+          <button disabled={busy} className={ghost} onClick={() => send(chat.query)}>Retry history</button>
+        </div> : <form className="groups-row" role="search" autoComplete="off" key={channelId} onSubmit={event => {
           event.preventDefault();
           const value = new FormData(event.currentTarget).get('term');
           const query = typeof value === 'string' ? value.trim() : '';
@@ -688,12 +690,12 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
             <input type="search" name="term" required maxLength={128} placeholder="Words or phrase" />
           </label>
           <button className={ghost} disabled={busy}>Search</button>
-        </form>
+        </form>}
         {chat.query.type === 'searchMessages' && <p role="status">Results for <bdi>{chat.query.query}</bdi></p>}
-        {chat.page.messages.length === 0 && <p>No messages on this page.</p>}
-        <ChannelPosts key={channelId + '-' + (lastSent ?? 'initial')} chat={chat} group={group} channel={channel}
-          code={code} send={send} busy={busy} position={position} />
-        {!archived && <ShareFile key={'file-' + channelId} target={{ groupId, channelId }} refresh={latest} />}
+        {chat.kind === 'page' && chat.page.messages.length === 0 && <p>No messages on this page.</p>}
+        <ChannelPosts key={channelId + '-' + (chat.lastSent ?? 'initial')} chat={chat} group={group} channel={channel}
+          code={code} send={send} busy={busy || chat.kind === 'interrupted'} position={position} />
+        {!archived && chat.kind === 'page' && <ShareFile key={'file-' + channelId} target={{ groupId, channelId }} refresh={latest} />}
       </>}
     </section>
   );
@@ -726,7 +728,7 @@ function MessageReactions({ message, query, send, busy }: {
 }
 
 function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
-  chat: Extract<ChannelState, { kind: 'page' }>; group: GroupSnapshot; channel: GroupSnapshot['channels'][number];
+  chat: Extract<ChannelState, { kind: 'page' | 'interrupted' }>; group: GroupSnapshot; channel: GroupSnapshot['channels'][number];
   code: string; send: Send; busy: boolean; position: (node: HTMLOListElement | null) => void;
 }) {
   const { contacts } = useSessionState(contactsStore);
@@ -736,11 +738,12 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
   const channelId = channel.id;
   const peer = group.direct?.peer;
   const archived = group.direct?.state === 'archived';
-  const read = archived ? { kind: 'none' as const } : chat.read;
-  const firstUnread = !archived ? chat.page.messages.findIndex(message => message.unread) : -1;
+  const read = archived || chat.kind === 'interrupted' ? { kind: 'none' as const } : chat.read;
+  const messages = chat.kind === 'page' ? chat.page.messages : [];
+  const firstUnread = !archived ? messages.findIndex(message => message.unread) : -1;
   return <>
-    <ol ref={position} aria-label="Channel history">
-      {chat.page.messages.map((message, index) => (
+    {chat.kind === 'page' && <ol ref={position} aria-label="Channel history">
+      {messages.map((message, index) => (
         <li key={message.id} className={message.mentioned ? 'groups-mentioned' : undefined}>
           {index === firstUnread && <div className="groups-divider" role="separator" aria-label="New messages">New messages</div>}
           <strong>{message.author === code ? 'You' : contacts.find(person => person.code === message.author)?.name ?? message.author}</strong>
@@ -767,9 +770,9 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
             <ReadBoundary command={read.command} send={send} />}
         </li>
       ))}
-    </ol>
+    </ol>}
     {!archived && <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
-      input={input} reply={resolveReply(choice, chat.page.messages)} cancel={() => dispatch({ kind: 'cancel' })} groupId={groupId} channelId={channelId} send={send} />}
+      input={input} reply={resolveReply(choice, messages)} cancel={() => dispatch({ kind: 'cancel' })} groupId={groupId} channelId={channelId} send={send} />}
   </>;
 }
 
