@@ -46,7 +46,7 @@ export function recoveryCounts(page: Page) {
 }
 
 export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls', ports?: number[]) {
-  await page.addInitScript(({ transport, ports }) => {
+  await page.addInitScript(({ transport, ports, sfu }) => {
     const w = window as unknown as TestWindow;
     w.peers = [];
     w.routes = ports;
@@ -69,7 +69,7 @@ export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls', po
         w.peers.push(this);
         const port = w.routes?.shift();
         if (port) {
-          const route = (s: string) => s.replaceAll('127.0.0.1 17882 typ host', '127.0.0.1 ' + port + ' typ host');
+          const route = (s: string) => s.replaceAll(sfu + ' 17882 typ host', '127.0.0.1 ' + port + ' typ host');
           const add = this.addIceCandidate.bind(this);
           this.addIceCandidate = candidate => {
             if (!candidate?.candidate) return add(candidate);
@@ -108,7 +108,7 @@ export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls', po
       w.captures.push(...stream.getAudioTracks());
       return stream;
     };
-  }, { transport: relay, ports });
+  }, { transport: relay, ports, sfu: process.env.CLARITY_VOICE_REMOTE_IP || '127.0.0.1' });
 }
 
 export function replaceRoutes(page: Page, ports: number[]) {

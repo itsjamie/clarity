@@ -404,16 +404,36 @@ do not establish a public concurrency or bandwidth guarantee.
   concealment was 5.1% in one interval. The largest completed Motion
   freeze total in a sample was 1.58 seconds. Text stalled in two capped
   intervals on the fourth run. The synthetic native peer and browser
-  also passed audio exchange, muted recovery and removal. The optional
-  Compose overlay resolved locally. Deployment remains unverified.
+  also passed audio exchange, muted recovery and removal.
+- [x] Phase 4. [Remote screen quality](VOICE-LAB.md#remote-screen-quality)
+  on Hetzner, 2026-12-21. Two isolated calls used ten Chromium profiles
+  on one Windows machine, SSH-forwarded signaling and UDP 17882 to
+  LiveKit 1.14.1. With the voice overlay at `cba14ac`, four manual
+  returns to Auto took 1.55–2.31 seconds. Initial glyph fidelity was
+  0.936 and Motion presented 25.3 fps. The second call cut one viewer's
+  UDP routes. Interruption appeared after 5.36 seconds, capture stopped
+  after 15.25 seconds and nine incoming microphones returned with the
+  viewer muted after 17.95 seconds. Reopening the mic required user action.
+  Both replacement transports passed the proxy port checks.
+- [x] Phase 4. The replacement path sustained a 1.2 Mbps cap for 12
+  seconds. All nine voices advanced in every sample, with peak jitter
+  7 ms and worst concealment 4.3%. Text remained at 1080p and scored
+  at least 0.935, but one two-second interval had no new Text frames.
+  Motion recorded 3.32 seconds of completed freezes in one interval.
+  Both streams met the two-sample recovery target 8.09 seconds after
+  uncapping. The temporary projects used a cross-compiled debug server
+  with embedded web assets and read-only binary mounts in Debian containers.
+  They rejected bad voice credentials and preserved guest readiness while
+  the relay was stopped. Existing staging services remained up. These
+  runs excluded public HTTPS, TURN, independent client networks and
+  signed production images.
 - [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
   links. Reduce freeze time during abrupt drops without degrading voice,
   full-rate Motion or text legibility. Confirm the 15-second Auto target
-  across real capture sources and networks. Repeat the sustained Text
-  and Motion recovery checks on the deployed relay and measure Text
-  stalls during congestion.
+  across real capture sources and independent networks. Repeat the
+  sustained recovery checks with the release images and real displays.
 - [x] Phase 5. Channel, DM and archive search on browser and desktop.
   Store tests cover paging, revoked access, blocks, edits, deletion and unread
   counts. Client tests cover filter preservation and read suppression.

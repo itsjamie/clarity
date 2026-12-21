@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { isIPv4 } from 'node:net';
 import { copyFile, mkdir, writeFile, unlink } from 'node:fs/promises';
 import { normalize, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -57,9 +58,23 @@ if (process.env.CLARITY_VOICE_SOAK_SECONDS !== undefined &&
     ['CLARITY_VOICE_MOBILE', 'CLARITY_VOICE_LINK', 'CLARITY_VOICE_NATIVE'].some(key => process.env[key] === '1'))) {
   throw new Error('Use 30 to 28800 seconds with an isolated voice lab');
 }
-const remote = process.env.CLARITY_SOAK_REMOTE === '1';
-if (remote && (!duration || !process.env.CLARITY_TEST_GROUP_KEY)) {
+const remoteLab = process.env.CLARITY_VOICE_REMOTE_IP;
+if (remoteLab && (!isIPv4(remoteLab) || duration || relay || !process.env.CLARITY_TEST_GROUP_KEY ||
+    process.env.CLARITY_VOICE_TEN !== '1' || process.env.CLARITY_VOICE_NATIVE === '1')) {
+  throw new Error('A remote quality lab requires a dedicated IPv4, ten browser profiles and a disposable group creator key');
+}
+if (process.env.CLARITY_SOAK_REMOTE === '1' && (!duration || !process.env.CLARITY_TEST_GROUP_KEY)) {
   throw new Error('Remote runs require a duration and a disposable group creator key');
+}
+const remote = !!remoteLab || process.env.CLARITY_SOAK_REMOTE === '1';
+if (remoteLab) {
+  const page = await fetch('http://127.0.0.1:3187/onboarding', {
+    signal: AbortSignal.timeout(5000), redirect: 'error',
+  });
+  if (!page.ok || !page.headers.get('content-type')?.startsWith('text/html')) {
+    throw new Error('The isolated app must serve the built frontend on forwarded port 3187. HTTP ' + page.status);
+  }
+  await page.body?.cancel();
 }
 const port = duration ? 17980 : 17880;
 const config = {

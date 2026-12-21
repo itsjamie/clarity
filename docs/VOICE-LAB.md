@@ -220,8 +220,8 @@ fallback limits leave more of the constrained link available to audio.
 
 Set `CLARITY_VOICE_LINK=1` alongside `CLARITY_VOICE_TEN=1` and
 `CLARITY_VOICE_QUALITY=1`. Run `node scripts/test-voice.mjs` from
-`web/`. The isolated SFU uses ICE Lite. Only the third participant's
-browser redirects the lab's loopback ICE candidates through UDP
+`web/`. The local SFU uses ICE Lite. Only the third participant's
+browser redirects the lab's media candidates through loopback UDP
 sockets in [voice-link.ts](../web/tests/voice-link.ts). The test checks
 selected candidate pairs against the current set of proxy ports.
 
@@ -743,7 +743,7 @@ affect CPU and memory deltas. Other platforms only sample browser CPU.
 These loopback measurements cannot establish gaming performance, WAN
 quality, subjective speech quality or VPS capacity.
 
-### Remote mixed media check
+### Remote browser lab setup
 
 Use only a disposable Linux [voice project](DEPLOYMENT.md#optional-group-voice)
 with a fresh database, synthetic users and embedded web assets. Generate
@@ -759,7 +759,33 @@ Use development mode, a shared command allowance of 600 and
 `http://127.0.0.1:3187` for the public URL and allowed origin. Publish
 the app only on host loopback port 3187, forward it over SSH to local
 port 3187 and keep the advertised media UDP port reachable. Never use
-the credentials of a real group. In the same browser-side shell run
+the credentials of a real group. Check that the embedded app serves
+`/onboarding` over the tunnel before opening any browser profiles.
+
+### Remote screen quality
+
+Use the [remote browser lab setup](#remote-browser-lab-setup) above.
+Set `VOICE_MEDIA_IP` in the browser shell to the same IPv4 address as
+the disposable relay. Run each case with a fresh database and keys.
+
+```bash
+CLARITY_VOICE_REMOTE_IP="${VOICE_MEDIA_IP:?Set the disposable relay IPv4}" \
+  CLARITY_VOICE_TEN=1 CLARITY_VOICE_QUALITY=1 node scripts/test-voice.mjs
+```
+
+This checks repeated manual switches. For the separate [congestion and
+route loss check](#constrained-viewer), add `CLARITY_VOICE_LINK=1` to
+the command. The viewer proxy connects outbound to the named IPv4 on
+UDP 17882. Its browser-facing sockets listen on loopback only. The
+other profiles send media directly to the remote relay. Only the app's
+HTTP and WebSocket traffic goes through the SSH tunnel. Remove the
+temporary project and tunnel and unset `CLARITY_TEST_GROUP_KEY` after
+each run.
+
+### Remote mixed media check
+
+Use the [remote browser lab setup](#remote-browser-lab-setup) above.
+In the same browser-side shell run
 
 ```bash
 CLARITY_SOAK_REMOTE=1 CLARITY_VOICE_SOAK_SECONDS=120 node scripts/test-voice.mjs

@@ -8,7 +8,8 @@ const testWebOrigin = `http://127.0.0.1:${testWebPort}`;
 const groupTest = process.env.CLARITY_TEST_GROUPS === '1';
 const voiceTest = groupTest && process.env.CLARITY_TEST_VOICE === '1';
 const soak = voiceTest && /^[a-f0-9]{12}$/.test(process.env.CLARITY_SOAK_ID ?? '');
-const remoteSoak = soak && process.env.CLARITY_SOAK_REMOTE === '1';
+const remote = (soak && process.env.CLARITY_SOAK_REMOTE === '1') ||
+  (voiceTest && !!process.env.CLARITY_VOICE_REMOTE_IP);
 const allowedOrigins = [testWebOrigin, testServerOrigin];
 if (voiceTest && process.env.CLARITY_VOICE_NATIVE === '1') {
   // The native identity challenge includes the loopback forwarder's port.
@@ -31,7 +32,7 @@ export default defineConfig({
   workers: 1,
   reporter: [['list'], ['html', { open: 'never' }]],
   use: {
-    baseURL: soak ? testServerOrigin : testWebOrigin,
+    baseURL: soak || remote ? testServerOrigin : testWebOrigin,
     trace: isolated ? 'off' : 'on-first-retry',
     video: soak ? 'off' : 'retain-on-failure',
     permissions: [],
@@ -78,5 +79,5 @@ export default defineConfig({
         CLARITY_DEV_WEB_PORT: testWebPort,
       },
     },
-  ].slice(0, remoteSoak ? 0 : soak ? 1 : 2),
+  ].slice(0, remote ? 0 : soak ? 1 : 2),
 });

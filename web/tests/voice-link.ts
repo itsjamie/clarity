@@ -4,33 +4,43 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import { ViewerDownlink } from '../src/testing/viewer-downlink';
 
 // An isolated downstream bottleneck shared by one viewer's transports.
-// Only loopback UDP to the disposable SFU is allowed. Forward encrypted
-// datagrams unchanged, dropping arrivals beyond 80 ms of queued traffic.
+// Only accept loopback clients. Remote trials use separate connected
+// sockets to the configured SFU, never a destination supplied by a packet.
 export async function viewerLink() {
   const sockets = [createSocket('udp4'), createSocket('udp4')];
+  const remote = process.env.CLARITY_VOICE_REMOTE_IP;
+  const upstream = remote ? sockets.map(() => createSocket('udp4')) : [];
+  const all = [...sockets, ...upstream];
   const downlink = new ViewerDownlink();
   const disconnect = () => {
     downlink.discard();
-    for (const socket of sockets) socket.removeAllListeners('message');
+    for (const socket of all) socket.removeAllListeners('message');
   };
   const close = () => {
     disconnect();
-    for (const socket of sockets) socket.close();
+    for (const socket of all) socket.close();
   };
   const host = '127.0.0.1';
   const sfu = 17882;
   try {
-    await Promise.all(sockets.map(async socket => {
+    await Promise.all(sockets.map(async (socket, index) => {
       let client = 0;
+      const receive = (packet: Buffer) => {
+        if (client) downlink.receive(packet.length, () => socket.send(packet, client, host));
+      };
+      const relay = upstream[index];
+      if (relay && remote) {
+        relay.on('message', receive);
+        relay.connect(sfu, remote);
+        await once(relay, 'connect');
+      }
       socket.on('message', (packet, source) => {
         if (source.address !== host) return;
-        if (source.port !== sfu) {
-          client ||= source.port;
-          if (client === source.port) socket.send(packet, sfu, host);
-          return;
-        }
-        if (!client) return;
-        downlink.receive(packet.length, () => socket.send(packet, client, host));
+        if (!relay && source.port === sfu) return receive(packet);
+        client ||= source.port;
+        if (client !== source.port) return;
+        if (relay) relay.send(packet);
+        else socket.send(packet, sfu, host);
       });
       socket.bind(0, host);
       await once(socket, 'listening');
