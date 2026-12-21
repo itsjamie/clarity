@@ -63,6 +63,11 @@ before them read. **Mark read** also works if all unread posts are on
 earlier pages. This updates all linked devices on the selected account.
 **Retry send** uses the original ID after an interrupted request. Leaving
 Groups or starting a management action can discard an unsent draft.
+Enter a phrase in **Search messages** and press Enter or **Search**.
+**Older** keeps the filter. **Latest** returns to the unfiltered chat.
+Search results never mark the conversation read. See
+[search rules](GROUPS.md) for limits and matching behavior.
+
 Use **Edit** to change one of your own messages or **Delete** to start
 a confirmed deletion. Reload history after a conflicting change on
 another device. A successful change returns to the latest page and leaves

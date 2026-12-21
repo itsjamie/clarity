@@ -33,6 +33,7 @@ pub(super) struct Conversation {
     channel: String,
     editor: Uuid,
     draft: String,
+    search_input: String,
     change: Change,
     binding: Binding<GroupSession>,
     state: State,
@@ -45,19 +46,42 @@ enum Access {
     Archive,
 }
 
+#[derive(Hash)]
+enum Filter {
+    All,
+    Matching(String),
+}
+
+impl std::fmt::Debug for Filter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::All => "All",
+            Self::Matching(_) => "Matching",
+        })
+    }
+}
+
 struct Page {
+    filter: Filter,
     messages: Vec<ChannelMessage>,
     has_older: bool,
     before: Option<String>,
 }
 
 impl Page {
+    fn fetch(&self, before: Option<String>) -> Request {
+        match &self.filter {
+            Filter::All => Request::Read(before),
+            Filter::Matching(term) => Request::Search(term.clone(), before),
+        }
+    }
+
     fn first_unread(&self) -> Option<usize> {
         self.messages.iter().position(|m| m.unread == Some(true))
     }
 
     fn mark(&self, include_older: bool) -> Option<Request> {
-        if self.before.is_some() {
+        if !matches!(self.filter, Filter::All) || self.before.is_some() {
             return None;
         }
         if !(include_older && self.has_older) {
@@ -81,7 +105,7 @@ pub(super) fn channel_label(name: &str, unread: Option<u32>, mentions: Option<u3
     }
 }
 
-/// Initial requests the latest page. Ready accepts older/latest, send or
+/// Initial requests the latest page. Ready accepts older/latest, search, send or
 /// timed refresh of the displayed page. Only Ready on the latest page can
 /// mark through its last ID. Auto-mark requires an unread post on that
 /// page and a focused view at the visible bottom. An explicit mark can
@@ -93,7 +117,8 @@ pub(super) fn channel_label(name: &str, unread: Option<u32>, mentions: Option<u3
 /// Retry after a failed mark, edit or delete reads fresh history instead.
 /// Only explicit retry resends. Denial or malformed replies
 /// enter terminal Denied, scrubbing the draft. Reopen to start over.
-/// Archives allow only latest and older reads. All failures there are
+/// Searches keep their filter on refresh and older pages and never mark read.
+/// Archives allow only latest, search and older reads. All failures there are
 /// terminal and the view has no automatic refresh or retry.
 #[derive(Default)]
 enum State {
@@ -119,6 +144,7 @@ enum State {
 enum Request {
     Apply(Target),
     Read(Option<String>),
+    Search(String, Option<String>),
     Mark(String),
     Send(String),
 }
@@ -154,6 +180,7 @@ impl Chat {
                 channel: channel.into(),
                 editor: Uuid::new_v4(),
                 draft: String::new(),
+                search_input: String::new(),
                 change: Change::Idle,
                 binding: Binding::Detached,
                 state: State::Initial,
@@ -247,7 +274,9 @@ impl Conversation {
     }
 
     fn begin(&mut self, request: Request, rx: oneshot::Receiver<Reply>) -> Option<GroupCommand> {
-        if self.access == Access::Archive && !matches!(request, Request::Read(_)) {
+        if self.access == Access::Archive
+            && !matches!(request, Request::Read(_) | Request::Search(..))
+        {
             return None;
         }
         match &self.state {
@@ -271,6 +300,18 @@ impl Conversation {
                     group_id,
                     channel_id,
                     through: through.clone(),
+                }
+            }
+            Request::Search(query, before)
+                if !query.trim().is_empty()
+                    && query.chars().count() <= 128
+                    && !query.chars().any(char::is_control) =>
+            {
+                GroupCommand::SearchMessages {
+                    group_id,
+                    channel_id,
+                    query: query.clone(),
+                    before: before.clone(),
                 }
             }
             Request::Read(before) => GroupCommand::History {
@@ -324,7 +365,7 @@ impl Conversation {
             unreachable!()
         };
         let (before, expected) = match &request {
-            Request::Read(before) => (before.clone(), None),
+            Request::Read(before) | Request::Search(_, before) => (before.clone(), None),
             Request::Mark(_) | Request::Apply(_) => (None, None),
             Request::Send(nonce) => (None, Some(nonce)),
         };
@@ -341,8 +382,13 @@ impl Conversation {
             {
                 if ack.is_some() {
                     self.draft.clear();
+                    self.search_input.clear();
                 }
                 let page = Page {
+                    filter: match &request {
+                        Request::Search(term, _) => Filter::Matching(term.clone()),
+                        _ => Filter::All,
+                    },
                     messages,
                     has_older,
                     before,
@@ -384,6 +430,7 @@ impl Conversation {
             other => {
                 self.change.cancel();
                 self.draft.clear();
+                self.search_input.clear();
                 State::Denied(other.err().unwrap_or(GroupError::Invalid))
             }
         };
@@ -424,7 +471,10 @@ impl Conversation {
                         ui.label(&self.draft);
                         "Retry send"
                     }
-                    Request::Read(_) | Request::Mark(_) | Request::Apply(_) => "Retry history",
+                    Request::Read(_)
+                    | Request::Search(..)
+                    | Request::Mark(_)
+                    | Request::Apply(_) => "Retry history",
                 };
                 return ui.button(label).clicked().then(|| request.clone());
             }
@@ -434,12 +484,33 @@ impl Conversation {
         self.change.notice(ui);
         let navigate = idle && self.change.idle();
         ui.horizontal_wrapped(|ui| {
+            let field = ui.add_enabled(
+                navigate,
+                egui::TextEdit::singleline(&mut self.search_input)
+                    .hint_text("Search messages")
+                    .char_limit(128)
+                    .desired_width(160.0),
+            );
+            let query = self.search_input.trim();
+            let enabled = navigate && !query.is_empty() && !query.chars().any(char::is_control);
+            if ui
+                .add_enabled(enabled, egui::Button::new("Search"))
+                .clicked()
+                || (enabled && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            {
+                action = Some(Request::Search(query.to_owned(), None));
+            }
+            if let Filter::Matching(term) = &page.filter {
+                ui.label(format!("Results for {term}"));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(navigate && page.has_older, egui::Button::new("Older"))
                 .clicked()
                 && let Some(first) = page.messages.first()
             {
-                action = Some(Request::Read(Some(first.id.clone())));
+                action = Some(page.fetch(Some(first.id.clone())));
             }
             if ui
                 .add_enabled(navigate, egui::Button::new("Latest"))
@@ -463,7 +534,7 @@ impl Conversation {
         });
         let mut last_visible = false;
         let scroll = egui::ScrollArea::vertical()
-            .id_salt(&page.before)
+            .id_salt((&page.filter, &page.before))
             .max_height(260.0)
             .stick_to_bottom(true)
             .show(ui, |ui| {
@@ -578,7 +649,7 @@ impl Conversation {
                 return Some(mark);
             }
             if now >= due {
-                return Some(Request::Read(page.before.clone()));
+                return Some(page.fetch(page.before.clone()));
             }
             ui.ctx().request_repaint_after(due - now);
         }
@@ -618,6 +689,31 @@ mod tests {
         ));
         c.finish(reply(None), Instant::now());
         c
+    }
+
+    #[test]
+    fn searches_preserve_filter_on_refresh_and_older_pages_without_marking_read() {
+        let mut c = open();
+        let search = Request::Search("hello".into(), None);
+        assert!(matches!(
+            c.begin(search.clone(), oneshot::channel().1),
+            Some(GroupCommand::SearchMessages { before: None, .. })
+        ));
+        let mut incoming = reply(None);
+        if let Ok(GroupReply::Messages { messages, .. }) = &mut incoming {
+            messages[0].unread = Some(true);
+        }
+        c.finish(incoming, Instant::now());
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        assert!(page.fetch(None) == search);
+        assert!(page.mark(true).is_none());
+        assert!(c.auto_mark(true, true).is_none());
+        let older = page.fetch(Some("old".into()));
+        assert!(
+            matches!(c.begin(older,oneshot::channel().1),Some(GroupCommand::SearchMessages{query,before:Some(id),..}) if query=="hello" && id=="old")
+        );
     }
 
     #[test]

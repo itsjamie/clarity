@@ -181,6 +181,20 @@ again. The currently displayed page refreshes about every five seconds.
 Another member's block may take that long to affect your view. A hidden
 browser tab or a busy connection can delay a refresh.
 
+**Search messages** finds a literal word or phrase in the open text channel,
+DM or read-only archive. Search uses the server's retained history and the
+same membership, device and two-way block checks as ordinary reads.
+Choose **Older messages** for more matches or **Latest messages** to clear
+the filter. Browsing results leaves unread counts alone. Sending, editing
+or deleting a post returns to the latest page.
+
+Use up to 128 characters. ASCII letters ignore case. Other characters
+match exactly, including percent signs and underscores. The signed-in
+session sends the phrase to the server without putting it in the URL.
+SQLite scans at most the channel retention limit (10,000 posts maximum)
+without keeping a second copy of message text. A refresh checks current
+visibility and content again. It cannot recall copies a reader already saw.
+
 **Older messages** pages backwards in batches of up to 30 visible messages.
 **Latest messages** returns to the newest page. If the cursor has expired,
 reopen the channel. After the SQLite transaction commits, the sender gets

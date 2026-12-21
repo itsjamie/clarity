@@ -411,6 +411,13 @@ There is no automatic redial. The next user action can open a new socket.
 
 ## Text channel history
 
+- Browser and desktop accept SearchMessages wherever history is readable.
+  Search enters the same pending and reply transitions as history. A
+  filtered page preserves the term for refresh and older requests, with
+  explicit retry on desktop after a transient failure in a writable chat.
+  Filtered pages never offer an automatic or manual read marker.
+  Latest and successful post, edit or delete clear the filter.
+
 - [Browser ChannelState](../web/src/features/groups/channel-machine.ts)
   starts closed. A matching history, read, post, edit or delete response with the right
   channel, group and acknowledgement opens one page. GroupsState serializes

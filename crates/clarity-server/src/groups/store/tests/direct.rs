@@ -304,6 +304,17 @@ fn ending_removes_all_sender_devices_and_leaves_a_read_only_archive_after_restar
     let (saved, _) = page(db.delegated(4, 1, old.history(None)).unwrap());
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[1].body, "old private post");
+    let search = SearchMessages {
+        group_id: old.group.clone(),
+        channel_id: old.id.clone(),
+        query: "old private".into(),
+        before: None,
+    };
+    assert!(db.delegated(5, 2, search.clone()).is_err());
+    assert_eq!(
+        page(db.delegated(4, 1, search).unwrap()).0,
+        vec![saved[1].clone()]
+    );
     assert!(
         saved
             .iter()

@@ -279,3 +279,42 @@ fn invalid_body_nonce_voice_and_cross_group_channel_are_rejected() {
         assert_eq!(db.act(1, c.post("text")), Err(GroupError::NotFound));
     }
 }
+
+#[test]
+fn search_pages_only_live_visible_literal_matches_without_marking_read() {
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    let search = |q: &str, before| SearchMessages {
+        group_id: chat.group.clone(),
+        channel_id: chat.id.clone(),
+        query: q.into(),
+        before,
+    };
+    for bad in ["  ", "bad\0term", &"a".repeat(129)] {
+        assert_eq!(db.act(1, search(bad, None)), Err(GroupError::Invalid));
+    }
+    for n in 0..31 {
+        db.act(1, chat.post(&format!("Match%_ {n}"))).unwrap();
+    }
+    db.act(1, chat.post("MatchXY")).unwrap();
+    let find = || search(" match%_ ", None);
+    assert!(!format!("{:?}", find()).contains("match"));
+    assert!(db.act(3, find()).is_err());
+    let (first, more) = page(db.act(2, find()).unwrap());
+    assert!(more);
+    assert_eq!(first.len(), 30);
+    assert_eq!(first[0].body, "Match%_ 1");
+    let older = || search("MATCH%_", Some(first[0].id.clone()));
+    let (last, more) = page(db.act(2, older()).unwrap());
+    assert!(!more);
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].body, "Match%_ 0");
+    assert_eq!(chat.unread(&mut db, 2), 32);
+    db.act(1, chat.edit(&first[1].id, 0, "replaced")).unwrap();
+    db.act(1, chat.delete(&first[2].id, 0)).unwrap();
+    assert_eq!(page(db.act(2, find()).unwrap()).0.len(), 29);
+    db.act(1, Block { code: identity(2) }).unwrap();
+    assert!(page(db.act(2, find()).unwrap()).0.is_empty());
+    assert!(db.act(2, older()).is_err());
+}

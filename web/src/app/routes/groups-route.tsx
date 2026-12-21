@@ -168,7 +168,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           </nav>
         )}
         <fieldset
-          disabled={state.kind === 'pending' && !['list', 'history', 'markRead'].includes(state.command.type)}
+          disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead'].includes(state.command.type)}
           aria-busy={state.kind === 'pending'}
           onClickCapture={event => {
             if (state.kind === 'pending' && event.target instanceof Element && event.target.closest('button')) {
@@ -568,7 +568,7 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         {chat.kind === 'page' && <>
           {chat.page.hasOlder && chat.page.messages.length > 0 &&
             <button disabled={busy} className={ghost} onClick={() => send({
-              type: 'history', groupId, channelId, before: chat.page.messages[0]!.id,
+              ...chat.query, before: chat.page.messages[0]!.id,
             })}>Older messages</button>}
           <button disabled={busy} className={ghost} onClick={latest}>Latest messages</button>
           {read.kind !== 'none' &&
@@ -581,6 +581,18 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         <p dir="auto">{chat.post.body}</p>
         <button disabled={busy} className={accent} onClick={() => send(chat.post)}>Retry send</button>
       </> : <>
+        <form className="groups-row" role="search" autoComplete="off" key={channelId} onSubmit={event => {
+          event.preventDefault();
+          const value = new FormData(event.currentTarget).get('term');
+          const query = typeof value === 'string' ? value.trim() : '';
+          if (!busy && query) send({ type: 'searchMessages', groupId, channelId, query });
+        }}>
+          <label className="shell-field">Search messages
+            <input type="search" name="term" required maxLength={128} placeholder="Words or phrase" />
+          </label>
+          <button className={ghost} disabled={busy}>Search</button>
+        </form>
+        {chat.query.type === 'searchMessages' && <p role="status">Results for <bdi>{chat.query.query}</bdi></p>}
         {chat.page.messages.length === 0 && <p>No messages on this page.</p>}
         <ol ref={position} key={'history-' + (lastSent ?? 'initial')} aria-label="Channel history">
           {chat.page.messages.map((message, index) => (

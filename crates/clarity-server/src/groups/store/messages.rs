@@ -229,6 +229,7 @@ fn change_message(
 enum Action {
     Change(String, u32, Change),
     Read(Option<String>),
+    Search(Option<String>, String),
     Advance(String),
     Post(String, String),
 }
@@ -303,6 +304,26 @@ pub(super) fn execute(
             channel_id,
             before,
         } => (group_id, channel_id, Action::Read(before)),
+        GroupCommand::SearchMessages {
+            group_id,
+            channel_id,
+            before,
+            query,
+        } => {
+            let term = query.trim();
+            if term.is_empty()
+                || query.len() > 512
+                || term.chars().count() > 128
+                || query.chars().any(char::is_control)
+            {
+                return Err(GroupError::Invalid.into());
+            }
+            (
+                group_id,
+                channel_id,
+                Action::Search(before, term.to_owned()),
+            )
+        }
         GroupCommand::PostMessage {
             group_id,
             channel_id,
@@ -312,7 +333,7 @@ pub(super) fn execute(
         _ => return Err(GroupError::Invalid.into()),
     };
     let access = match action {
-        Action::Read(_) => direct::Access::Read,
+        Action::Read(_) | Action::Search(..) => direct::Access::Read,
         _ => direct::Access::Write,
     };
     authorize(db, &group_id, &channel_id, actor, signer, access)?;
@@ -321,7 +342,9 @@ pub(super) fn execute(
             change_message(db, &channel_id, actor, signer, id, *revision, change)?;
             i64::MAX
         }
-        Action::Read(Some(id)) => cursor(db, &channel_id, id, actor, signer)?,
+        Action::Read(Some(id)) | Action::Search(Some(id), _) => {
+            cursor(db, &channel_id, id, actor, signer)?
+        }
         Action::Advance(id) => {
             let sequence = cursor(db, &channel_id, id, actor, signer)?;
             db.execute(
@@ -334,6 +357,10 @@ pub(super) fn execute(
             i64::MAX
         }
         _ => i64::MAX,
+    };
+    let term = match &action {
+        Action::Search(_, term) => Some(term.clone()),
+        _ => None,
     };
     let ack = if let Action::Post(nonce, body) = action {
         if !Uuid::parse_str(&nonce).is_ok_and(|id| {
@@ -384,9 +411,9 @@ pub(super) fn execute(
             "SELECT id,author,body,sent_at,sequence>?6 AND author<>?3,revision,
                    EXISTS (SELECT 1 FROM mentions t WHERE t.sequence=m.sequence AND t.account=?3)
                   FROM channel_messages AS m WHERE channel=?1 AND sequence<?2 AND deleted=0",
-            "ORDER BY sequence DESC LIMIT ?5"
+            "AND (?7 IS NULL OR instr(lower(m.body),lower(?7))>0) ORDER BY sequence DESC LIMIT ?5"
         ),
-        params![channel_id, upper, actor, signer, PAGE + 1, through],
+        params![channel_id, upper, actor, signer, PAGE + 1, through, term],
         |row| {
             Ok(ChannelMessage {
                 id: row.get(0)?,

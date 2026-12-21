@@ -17,6 +17,18 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('retains search on refresh and never marks a filtered page read', () => {
+    const command = { ...history, type: 'searchMessages', query: 'game' } as const;
+    const pending = transition(ready, { kind: 'request', command, requestId: 2 });
+    const result = channelAfter(closed, pending, ready, {
+      requestId: 2, result: { type: 'ok', reply: { ...page, messages: [
+        { id: 'm', body: 'game', author: 'other', sentAt: 1, unread: true },
+      ] } },
+    });
+    expect(result).toMatchObject({ kind: 'page', query: command, read: { kind: 'none' } });
+    expect(channelAfter(result, pending, ready, reply())).toMatchObject({ query: command });
+  });
+
   it('retires an active DM and ignores its delayed history before explicitly opening the same-ID archive', () => {
     const active: GroupsState = { ...ready, groups: [{ ...group, direct: { state: 'active', peer: 'friend' } }] };
     const archived: GroupsState = { ...ready, groups: [{ ...group, direct: { state: 'archived', peer: 'friend' } }] };

@@ -229,6 +229,14 @@ pub enum GroupCommand {
         #[ts(optional)]
         before: Option<String>,
     },
+    SearchMessages {
+        query: String,
+        group_id: String,
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before: Option<String>,
+    },
     JoinVoice {
         group_id: String,
         channel_id: String,

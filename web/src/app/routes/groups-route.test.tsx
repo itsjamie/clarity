@@ -103,6 +103,14 @@ describe('Groups route', () => {
     fireEvent.click(screen.getByText('Latest messages'));
     socket.receive({ requestId: 5, result: { type: 'ok', reply: page } });
     expect(screen.getAllByRole('list', { name: 'Channel history' })).toHaveLength(1);
+    fireEvent.change(screen.getByLabelText('Search messages'), { target: { value: ' hello ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    const search = { type: 'searchMessages', ...target, query: 'hello' };
+    expect(socket.sent.at(-1)).toMatchObject({ command: search });
+    socket.receive({ requestId: 6, result: { type: 'ok', reply: page } });
+    fireEvent.click(screen.getByText('Older messages'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { ...search, before: 'm' } });
+    socket.receive({ requestId: 7, result: { type: 'ok', reply: page } });
     expect(screen.getAllByText(message.body)).toHaveLength(1);
     fireEvent.click(screen.getByText('Close chat'));
     expect(screen.queryByLabelText('Message')).toBeNull();

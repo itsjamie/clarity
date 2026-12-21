@@ -298,6 +298,37 @@
         {
           "type": "object",
           "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "searchMessages"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "query",
+            "groupId",
+            "channelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "channelId": {
               "type": "string"
             },

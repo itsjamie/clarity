@@ -179,6 +179,7 @@ impl Store {
                 | GroupCommand::DeleteMessage { .. }
                 | GroupCommand::MarkRead { .. }
                 | GroupCommand::History { .. }
+                | GroupCommand::SearchMessages { .. }
                 | GroupCommand::PostMessage { .. }
         ) {
             let reply = messages::execute(&tx, actor, signer, command, now, self.1)?;
@@ -364,6 +365,7 @@ fn authorize_device(
         | DeleteMessage { group_id, .. }
         | MarkRead { group_id, .. }
         | History { group_id, .. }
+        | SearchMessages { group_id, .. }
         | PostMessage { group_id, .. }
         | JoinVoice { group_id, .. }
         | SetPresence { group_id, .. }
@@ -705,6 +707,7 @@ fn apply(
         | DeleteMessage { .. }
         | MarkRead { .. }
         | History { .. }
+        | SearchMessages { .. }
         | PostMessage { .. }
         | JoinVoice { .. }
         | RefreshVoice

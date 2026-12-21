@@ -225,6 +225,7 @@ impl Groups {
                             command,
                             GroupCommand::List
                                 | GroupCommand::History { .. }
+                                | GroupCommand::SearchMessages { .. }
                                 | GroupCommand::EditMessage { .. }
                                 | GroupCommand::DeleteMessage { .. }
                                 | GroupCommand::MarkRead { .. }

@@ -2,14 +2,14 @@ import type { GroupCommand, GroupReply, GroupResponse, GroupSnapshot } from '@/g
 import type { GroupsState } from './groups-machine';
 
 type Post = Extract<GroupCommand, { type: 'postMessage' }>;
-type History = Extract<GroupCommand, { type: 'history' }>;
+type History = Extract<GroupCommand, { type: 'history' | 'searchMessages' }>;
 type MarkRead = Extract<GroupCommand, { type: 'markRead' }>;
 type Messages = Extract<GroupReply, { type: 'messages' }>;
 type Change = Extract<GroupCommand, { type: 'editMessage' | 'deleteMessage' }>;
 type ChannelCommand = History | Post | MarkRead | Change;
 
 export function isChannelCommand(command: GroupCommand): command is ChannelCommand {
-  return command.type === 'history' || command.type === 'postMessage' || command.type === 'markRead' ||
+  return command.type === 'history' || command.type === 'searchMessages' || command.type === 'postMessage' || command.type === 'markRead' ||
     command.type === 'editMessage' || command.type === 'deleteMessage';
 }
 
@@ -37,7 +37,7 @@ type ReadMarker = { kind: 'none' } | { kind: 'available' | 'manual' | 'submitted
 
 function marker(chat: ChannelState, page: Messages, query: History, groups: GroupSnapshot[]): ReadMarker {
   const tail = page.messages.at(-1);
-  if (query.before !== undefined || !tail ||
+  if (query.type === 'searchMessages' || query.before !== undefined || !tail ||
       groups.some(group => group.id === page.groupId && group.direct?.state === 'archived')) return { kind: 'none' };
   const { groupId, channelId } = page;
   const command = { type: 'markRead', groupId, channelId, through: tail.id } as const;
@@ -60,6 +60,7 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * Close, policy denial, removal and blocks discard the page and any retry.
  * Active to archived closes the view. An outstanding request for the old
  * conversation enters retired until its response drains, then closes.
+ * Search pages retain the filter during refresh and pagination and never mark read.
  * Only an explicit history request can open the read-only archive.
  * The parent socket machine owns request serialization and expiry.
  */
@@ -71,7 +72,7 @@ export type ChannelState =
 
 export function canRead(groups: GroupSnapshot[], target: ChannelCommand) {
   return groups.some(group => group.id === target.groupId && (!group.direct || group.direct.state === 'active' ||
-      (group.direct.state === 'archived' && target.type === 'history')) &&
+      (group.direct.state === 'archived' && (target.type === 'history' || target.type === 'searchMessages'))) &&
     group.channels.some(channel => channel.id === target.channelId && channel.kind === 'text'));
 }
 
@@ -136,7 +137,7 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
       }
       if (!matchesPage(command, result.reply)) return closed;
       const { groupId, channelId } = command;
-      const query: History = command.type === 'history' ? command : { type: 'history', groupId, channelId };
+      const query: History = command.type === 'history' || command.type === 'searchMessages' ? command : { type: 'history', groupId, channelId };
       return {
         kind: 'page', page: result.reply, query, read: marker(chat, result.reply, query, next.groups),
         lastSent: command.type === 'postMessage' ? command.nonce : chat.kind === 'page' ? chat.lastSent : undefined,

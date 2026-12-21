@@ -329,7 +329,12 @@ do not establish a public concurrency or bandwidth guarantee.
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
   links. Investigate motion stalls during an abrupt bandwidth drop.
-- [ ] Phase 5. Search, attachments, notifications and mobile usability.
+- [x] Phase 5. Channel, DM and archive search on browser and desktop.
+  Store tests cover paging, revoked access, blocks, edits, deletion and unread
+  counts. Client tests cover filter preservation and read suppression.
+  Two local Chromium profiles verified filtered refresh after deletion
+  and loss of channel access. Real mobile and desktop trials remain open.
+- [ ] Phase 5. Replies, reactions, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a

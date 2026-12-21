@@ -162,6 +162,10 @@ test('channel history survives offline delivery and live access removal closes c
     await expect(sender.getByText(amended)).toBeVisible();
     await expect(recipient.getByText(amended)).toBeVisible({ timeout: 12_000 });
     await expect(recipient.getByText(text)).toHaveCount(0);
+    await recipient.getByRole('searchbox', { name: 'Search messages' }).fill('updated TIME');
+    await recipient.getByRole('button', { name: 'Search', exact: true }).click();
+    await expect(recipient.getByText(response)).toHaveCount(0);
+    await expect(recipient.getByText(amended)).toBeVisible();
     await expect(recipient.getByRole('listitem').filter({ hasText: amended }).getByRole('button')).toHaveCount(0);
     await expect(badge).toHaveCount(0);
     page.once('dialog', dialog => dialog.accept());
@@ -169,6 +173,8 @@ test('channel history survives offline delivery and live access removal closes c
     await expect(sender.getByText(amended)).toHaveCount(0);
     await expect(draft).toHaveValue('still writing');
     await expect(recipient.getByText(amended)).toHaveCount(0, { timeout: 12_000 });
+    await expect(recipient.getByText('No messages on this page.')).toBeVisible();
+    await recipient.getByRole('button', { name: 'Latest messages' }).click();
     await expect(recipient.getByText(response)).toBeVisible();
     page.once('dialog', dialog => dialog.accept());
     await group.getByRole('button', { name: 'Ban', exact: true }).click();
