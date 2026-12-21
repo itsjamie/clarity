@@ -353,6 +353,15 @@ nine microphones advance. Restoring volume must bring back the 440 Hz
 tone. In a Windows loopback comparison the muted second went from
 13,209 bytes to zero when the viewer paused forwarding at the relay.
 
+With screen sound restored, the viewer mutes that presenter for
+themselves. Allow up to eight seconds to observe a one-second sample
+with zero bytes on one microphone and fresh audio on the other eight
+and the display. Another listener must still hear all nine microphones.
+Unmuting must restore all nine at the viewer before the route cut.
+On Windows loopback, all nine streams previously delivered about 9 KB
+each per second during local mute. With relay control the muted stream
+delivered 5,459 bytes in the first second and zero in the next sample.
+
 Shared audio is on during the cap. Every two seconds the test reports
 received RTP rates including headers for the microphones together and
 screen sound separately. It requires fresh decoded energy and samples

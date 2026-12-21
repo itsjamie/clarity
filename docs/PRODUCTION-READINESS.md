@@ -518,6 +518,10 @@ do not establish a public concurrency or bandwidth guarantee.
   passed all five playback windows and recovered in 10.11 seconds.
   Three further experimental calls also completed onboarding. The
   original invitation timeout's cause remains unconfirmed.
+- [x] Phase 2. A [ten-profile browser call](VOICE-LAB.md#constrained-viewer)
+  verified that local mute paused one microphone at the relay, preserved
+  screen audio and left a second listener receiving all nine microphones.
+  Unmuting restored all nine at the first listener.
 - [x] Phase 4. In the [constrained viewer lab](VOICE-LAB.md#constrained-viewer),
   muting a screen paused its audio forwarding while nine microphones
   continued. The tone returned on unmute. With sound restored, all five

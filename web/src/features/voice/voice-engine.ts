@@ -255,8 +255,11 @@ export class VoiceEngine {
       .on(RoomEvent.TrackMuted, changed)
       .on(RoomEvent.TrackUnmuted, changed)
       .on(RoomEvent.ActiveSpeakersChanged, changed)
-      .on(RoomEvent.TrackSubscribed, (track, _, participant) => {
-        if (this.#session === session) this.#playback.attach(track, account(participant));
+      .on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+        if (this.#session !== session) return;
+        const id = account(participant);
+        this.#playback.attach(track, id);
+        routeMicrophone(publication, this.#playback.settings(id));
         changed();
       })
       .on(RoomEvent.TrackUnsubscribed, (track) => {
@@ -487,18 +490,31 @@ export class VoiceEngine {
   }
 
   volume(identity: string, percent: number) {
-    const participant = this.#session?.room.remoteParticipants.get(identity);
-    if (!participant || !Number.isFinite(percent)) return;
-    this.#playback.update(account(participant), { volume: Math.min(100, Math.max(0, percent)) }, this.snapshot.deafened);
-    this.#emit();
+    if (!Number.isFinite(percent)) return;
+    this.#listenTo(identity, { volume: Math.min(100, Math.max(0, percent)) });
   }
 
   localMute(identity: string, muted: boolean) {
+    this.#listenTo(identity, { locallyMuted: muted });
+  }
+
+  #listenTo(identity: string, change: Partial<Settings>) {
     const participant = this.#session?.room.remoteParticipants.get(identity);
     if (!participant) return;
-    this.#playback.update(account(participant), { locallyMuted: muted }, this.snapshot.deafened);
+    const id = account(participant);
+    this.#playback.update(id, change, this.snapshot.deafened);
+    const settings = this.#playback.settings(id);
+    participant.trackPublications.forEach(publication => {
+      if (publication.track) routeMicrophone(publication, settings);
+    });
     this.#emit();
   }
+}
+
+function routeMicrophone(publication: RemoteTrackPublication, settings: Settings) {
+  if (publication.kind !== Track.Kind.Audio || publication.source !== Track.Source.Microphone) return;
+  const enabled = !settings.locallyMuted && settings.volume > 0;
+  if (publication.isEnabled !== enabled) publication.setEnabled(enabled);
 }
 
 function subscribe(publication: RemoteTrackPublication) {

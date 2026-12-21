@@ -913,6 +913,11 @@ There is no automatic redial. The next user action can open a new socket.
 - [Browser audio playback](../web/src/features/voice/voice-playback-machine.ts)
   tracks each voice or screen audio element separately. Routing keeps it
   silent. Starting and playing respect volume, local mute and deafen.
+  Per-person mute or zero volume also pauses microphone forwarding for
+  this listener. The mixer silences playback before requesting the pause.
+  A new subscription uses the same account settings, even on a fresh grant.
+  Forwarding resumes only when local mute is off and volume is positive.
+  The speaker's display sound has independent controls.
   A failed route or play requires an explicit retry. Wake resumes only
   previously playing elements that paused. Retry leaves healthy streams
   alone. Switching outputs detaches the old elements permanently. Tickets

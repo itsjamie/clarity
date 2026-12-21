@@ -266,6 +266,23 @@ export async function verifyMediaPath(link: Link, motion: Locator) {
   }, { timeout: 10_000 }).toBe(9);
 }
 
+// A listener mute should stop exactly one microphone while the same
+// presenter's display audio and the other eight speakers keep playing.
+export async function verifyLocalMute(link: Link, motion: Locator) {
+  await expect.poll(async () => {
+    const before = await sample(link, motion);
+    await motion.page().waitForTimeout(1000);
+    const after = await sample(link, motion);
+    if (!before.shared || !after.shared || after.shared.energy <= before.shared.energy) {
+      throw new Error('Display sound interrupted by local microphone mute');
+    }
+    const delivered = after.audio.map((row, i) => row.bytes - before.audio[i]!.bytes);
+    console.log('Microphone bytes in one second with one local mute', delivered);
+    return after.audio.filter((row, i) => delivered[i]! > 0 && row.energy > before.audio[i]!.energy).length === 8
+      ? delivered.filter(bytes => bytes === 0).length : 0;
+  }, { timeout: 8000 }).toBe(1);
+}
+
 // The muted share remains subscribed. Check actual receiver traffic, not
 // the muted element, and require the microphones to keep advancing.
 export async function mutedShareBytes(link: Link, motion: Locator) {

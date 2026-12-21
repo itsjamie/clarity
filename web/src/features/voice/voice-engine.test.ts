@@ -148,7 +148,10 @@ describe('voice engine', () => {
     await engine.leave();
     engine = new VoiceEngine(() => {}, preferences);
     const joining = engine.join('wss://voice', 'second');
-    sdk.events.get(RoomEvent.TrackSubscribed)?.({ kind: Track.Kind.Audio, source: Track.Source.Microphone }, {}, { identity: 'other' });
+    const mic = { kind: Track.Kind.Audio, source: Track.Source.Microphone };
+    const publication = { ...mic, isEnabled: true, setEnabled: vi.fn() };
+    sdk.events.get(RoomEvent.TrackSubscribed)?.(mic, publication, { identity: 'other', name: 'peer' });
+    expect(publication.setEnabled).toHaveBeenCalledExactlyOnceWith(false);
     await joining;
     expect(route).toHaveBeenCalledWith('headset');
     expect(played).toEqual([true]);
@@ -395,6 +398,30 @@ describe('voice engine', () => {
     engine.localMute('peer', false);
     engine.deafen(false);
     expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: false });
+  });
+
+  it('resumes only the microphone when both local mute and zero volume clear', async () => {
+    await engine.join('wss://voice', 'private');
+    const tracks = sdk.peers.get('peer')!.trackPublications;
+    const mic = {
+      kind: Track.Kind.Audio, source: Track.Source.Microphone, track: {}, isEnabled: true,
+      setEnabled: vi.fn((enabled: boolean) => { mic.isEnabled = enabled; }),
+    };
+    const sound = { ...mic, source: Track.Source.ScreenShareAudio, setEnabled: vi.fn() };
+    tracks.set('mic', mic);
+    tracks.set('sound', sound);
+    engine.volume('peer', 0);
+    engine.localMute('peer', true);
+    engine.volume('peer', 35);
+    expect(mic.setEnabled).toHaveBeenCalledExactlyOnceWith(false);
+    engine.localMute('peer', false);
+    engine.localMute('peer', true);
+    engine.volume('peer', 0);
+    engine.localMute('peer', false);
+    expect(mic.isEnabled).toBe(false);
+    engine.volume('peer', 20);
+    expect(mic.setEnabled.mock.calls).toEqual([[false], [true], [false], [true]]);
+    expect(sound.setEnabled).not.toHaveBeenCalled();
   });
 
   it('only subscribes to audio tagged as microphone', async () => {
