@@ -144,6 +144,14 @@ pub fn router(state: AppState) -> Router {
 }
 async fn scrape(State(state): State<AppState>) -> impl IntoResponse {
     let mut out = String::new();
+    if state.groups.is_some() {
+        let verified = backup_timestamp(std::path::Path::new("/run/clarity-backup/verified")).await;
+        writeln!(
+            out,
+            "# TYPE clarity_group_backup_verified_timestamp_seconds gauge\nclarity_group_backup_verified_timestamp_seconds {verified}"
+        )
+        .unwrap();
+    }
     #[cfg(target_os = "linux")]
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         process_gauges(&status, &mut out);
@@ -211,6 +219,23 @@ async fn scrape(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
+// Only accept the single Unix timestamp written by the host job. Missing,
+// failed or malformed receipts must never suppress the backup alert.
+async fn backup_timestamp(path: &std::path::Path) -> u64 {
+    use tokio::io::AsyncReadExt;
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return 0;
+    };
+    let mut text = String::new();
+    if file.take(22).read_to_string(&mut text).await.is_err() {
+        return 0;
+    }
+    text.strip_suffix('\n')
+        .filter(|s| s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn process_gauges(status: &str, out: &mut String) {
     for (prefix, metric, scale) in [
@@ -235,6 +260,26 @@ fn process_gauges(status: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn only_a_complete_backup_receipt_reports_a_timestamp() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert_eq!(super::backup_timestamp(&path).await, 0);
+        for invalid in [
+            "0\n",
+            "private",
+            "123",
+            "123\n456\n",
+            "123\nprivate",
+            "+123\n",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(super::backup_timestamp(&path).await, 0);
+        }
+        std::fs::write(&path, "1800000000\n").unwrap();
+        assert_eq!(super::backup_timestamp(&path).await, 1_800_000_000);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn process_metrics_only_export_selected_numeric_fields() {
         let mut out = String::new();

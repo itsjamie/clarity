@@ -59,6 +59,8 @@ before upgrades or retention changes. Keep seven daily copies and one
 pre-upgrade copy for up to 14 days. Communicate that window to members.
 Expire remote versions and temporary decrypted copies too. Adjust the
 schedule if losing up to one day of messages is unacceptable.
+Connect the scheduled job to [backup monitoring](MONITORING.md#scheduled-group-backups)
+after verifying the off-host round trip.
 
 Budget for the entire database including unused pages, WAL growth during
 the read, one staged copy and any retained copies on that disk. A restore

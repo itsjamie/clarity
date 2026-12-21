@@ -1,0 +1,9 @@
+services:
+  app:
+    volumes:
+      - type: bind
+        source: ${CLARITY_BACKUP_STATUS_DIR:?Set the absolute path of the backup status directory}
+        target: /run/clarity-backup
+        read_only: true
+        bind:
+          create_host_path: false

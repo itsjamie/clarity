@@ -1021,6 +1021,13 @@ refresh. These delays remain visible even when recovery succeeds.
   disabled. Schema 14 migrated to 15. A synthetic encrypted schema 15
   backup restored to a fresh volume with its message, attachment, owner,
   moderator and ban intact. This used a temporary passphrase on one host.
+- [x] Phase 6. [Scheduled backup monitoring](MONITORING.md#scheduled-group-backups).
+  On isolated Hetzner test inputs the wrapper rejected a concurrent job,
+  propagated exit 42 and replaced the failure receipt on success. Compose
+  resolved a read-only status mount. Prometheus 3.5.0 rule tests covered
+  missing, failed, future and stale receipts and recovery. Windows server
+  tests checked parsing and the private scrape. The operator schedule,
+  off-host verification and external notification remain untested.
 - [x] Phase 6. [Optional voice overlay](DEPLOYMENT.md#optional-group-voice).
   In a disposable Hetzner project on 2026-12-21, ten Chromium profiles
   on one Windows host exchanged synthetic audio and watched two shares

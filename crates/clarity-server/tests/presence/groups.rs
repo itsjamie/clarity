@@ -187,6 +187,11 @@ async fn private_metrics_count_unavailable_voice_without_exposing_the_request() 
         .await
         .unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
+    let receipt = text
+        .lines()
+        .find_map(|line| line.strip_prefix("clarity_group_backup_verified_timestamp_seconds "))
+        .expect("group monitoring must report backup status");
+    assert!(receipt.parse::<u64>().is_ok());
     for expected in [
         "clarity_group_voice_enabled 0",
         "clarity_group_worker_up 1",

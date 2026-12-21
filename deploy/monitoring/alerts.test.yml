@@ -4,6 +4,47 @@ evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
+      - series: clarity_group_worker_up
+        values: '1x9'
+      - series: clarity_group_backup_verified_timestamp_seconds
+        values: '_ _ 120 0 0 300 900 900 480'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts:
+          - exp_annotations: &backup
+              summary: Check the backup job, off-host verification, status mount and host clock
+      - eval_time: 2m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts:
+          - exp_annotations: *backup
+      - eval_time: 5m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts:
+          - exp_annotations: *backup
+      - eval_time: 8m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: clarity_group_backup_verified_timestamp_seconds
+        values: '60x1564'
+    alert_rule_test:
+      - eval_time: 1561m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts: []
+      - eval_time: 1563m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts:
+          - exp_annotations: *backup
+  - interval: 1m
+    input_series:
       - series: clarity_group_voice_unconfirmed_evictions_total
         values: '4 0 1x6'
       - series: clarity_voice_control_up

@@ -1,6 +1,15 @@
 groups:
   - name: clarity
     rules:
+      - alert: ClarityGroupBackupUnverified
+        expr: |
+          (clarity_group_backup_verified_timestamp_seconds == 0)
+          or (time() - clarity_group_backup_verified_timestamp_seconds > 26 * 3600)
+          or (clarity_group_backup_verified_timestamp_seconds > time() + 60)
+          or (clarity_group_worker_up unless clarity_group_backup_verified_timestamp_seconds)
+        for: 1m
+        annotations:
+          summary: Check the backup job, off-host verification, status mount and host clock
       - alert: ClarityVoiceEvictionUnconfirmed
         expr: increase(clarity_group_voice_unconfirmed_evictions_total[5m]) > 0
         annotations:

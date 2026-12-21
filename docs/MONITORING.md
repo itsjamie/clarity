@@ -28,6 +28,41 @@ list is empty. No notifications leave the host. A co-located monitor
 cannot alert during a total host outage. Use an independent HTTPS probe
 of /readyz for that case.
 
+### Scheduled group backups
+
+When private groups are enabled, Prometheus expects evidence of a
+[verified off-host backup](GROUP-RECOVERY.md#storage-and-schedule).
+`ClarityGroupBackupUnverified` fires after one minute if the result
+is missing, failed, older than 26 hours or over one minute in the future.
+Guest-only installations have no group worker and need no receipt.
+
+On Linux create a dedicated directory owned by the scheduled job user,
+with group 10001 and mode 0750 for the standard app image. Set
+`CLARITY_BACKUP_STATUS_DIR` to its absolute path in the private Compose
+environment and in the scheduler. Add `-f deploy/backup-monitoring.yaml`
+after the monitoring overlay when provisioning or replacing the app.
+This mounts only the status directory read-only. Keep backups, keys and
+logs elsewhere. Use a different directory for each deployment and start
+with an empty one after restoring or changing volumes.
+
+Have the daily scheduler run the following from the repository root,
+replacing the example executable with the operator's synchronous job.
+It must create a fresh snapshot, verify it, transfer it encrypted and
+verify retrieval and decryption off-host before returning zero.
+
+```bash
+bash scripts/monitor-group-backup.sh /opt/operator/backup-and-verify-clarity
+```
+
+The wrapper uses `flock` to reject concurrent runs. It atomically writes
+the job start time on success or zero on failure and returns the job's
+exit code. The private scrape exposes only this Unix timestamp as
+`clarity_group_backup_verified_timestamp_seconds`. A missing or malformed
+file reports zero. Check scheduler failures independently, including a
+killed job or unwritable status directory that leaves an older timestamp.
+The timestamp reflects the job's exit status. Verify a restore before
+trusting the job and configure the webhook below for external delivery.
+
 ### Optional operator webhook
 
 Use a private HTTPS endpoint that accepts Alertmanager webhook JSON and
