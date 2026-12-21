@@ -59,6 +59,20 @@ and refuses HTTP redirects. Verify both firing and resolution at the
 chosen destination in an authorized rehearsal. A successful scrape
 alone cannot confirm delivery.
 
+The **Optional operator webhook** panel uses the same private discovery
+file as notification routing. It stays empty without the overlay.
+Prometheus scrapes Alertmanager on loopback and retains configuration
+health and aggregate webhook request and notification counts alongside
+its own scrape statistics. No receiver URL is needed in Grafana.
+
+If reachability or configuration health drops to zero, check the running
+container, shared network namespace, configuration and secret file access.
+Failed attempts can be transient. A failed notification means the send
+did not succeed. Check the receiver's availability, TLS and response
+codes without copying its URL into logs or tickets. Verify a test delivery
+after remediation. An unavailable Alertmanager cannot notify you of its
+own outage, so monitor the check below independently.
+
 Keep the overlay on upgrades and rollback. After rotating the file,
 recreate Alertmanager to refresh its mount. To disable delivery, stop
 and remove only Alertmanager with the overlay, then recreate Prometheus
@@ -68,9 +82,12 @@ volume and the other services intact.
 Run `bash scripts/test-alerting.sh` on Linux with Docker Compose
 supporting `!reset` to exercise the route without contacting an operator.
 The disposable project shares a network namespace with only loopback.
-It serves a failed voice gauge until a synthetic receiver rejects the
-first firing request with HTTP 503 and accepts the retry. It then
-restores the gauge and requires a resolved request before teardown.
+It increments the unconfirmed eviction counter while voice control is
+healthy, then triggers a separate control outage after the first alert
+has reached the receiver. For each alert the receiver rejects the first
+firing request with HTTP 503, accepts the retry and requires a resolution.
+Allow up to eight minutes for scrapes, evaluation, expiry of the real
+five-minute window and delivery.
 
 ### Check the provisioned stack
 
@@ -92,6 +109,14 @@ panel titles, types, positions, legends, data sources, queries and alert
 names with the checkout. It queries Prometheus through Grafana and
 requires finite samples, healthy scrapes and inactive rules. A pending
 alert also fails the check.
+
+Add `--alerting` if the operator webhook is enabled. For example, use
+`python3 scripts/check-monitoring.py --voice --alerting` with the password
+provided as above. This requires a single local Alertmanager destination,
+a healthy scrape, a successful configuration load and no final webhook
+failures observed over the last 15 minutes. Individual failed attempts
+remain visible even if the retry succeeds. This read-only check sends
+no test alert. Keep the separate receiver delivery rehearsal.
 
 If a provisioned panel differs after an upgrade, check that the mounted
 JSON matches the release. Recreate just the Grafana service with the

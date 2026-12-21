@@ -24,7 +24,7 @@ def verify_dashboard(expected, actual):
         sys.exit("Provisioned panels differ from this checkout")
 
 
-def check(port, groups, voice):
+def check(port, groups, voice, alerting):
     password = os.environ["GRAFANA_ADMIN_PASSWORD"]
     auth = base64.b64encode(("admin:" + password).encode()).decode()
 
@@ -60,6 +60,12 @@ def check(port, groups, voice):
         required.append("clarity_group_worker_up")
     if voice:
         required.append("clarity_voice_control_up")
+    if alerting:
+        managers = prometheus("alertmanagers")["activeAlertmanagers"]
+        if [item["url"] for item in managers] != ["http://127.0.0.1:9093/api/v2/alerts"]:
+            sys.exit("Expected one local Alertmanager in Prometheus discovery")
+        required.extend(['up{job="clarity-alertmanager"}',
+                         'alertmanager_config_last_reload_successful{job="clarity-alertmanager"}'])
     for expr in required:
         if values(expr) != [1]:
             sys.exit(f"Missing or unhealthy: {expr}")
@@ -69,9 +75,13 @@ def check(port, groups, voice):
             continue
         if expr == "clarity_voice_control_up" and not voice:
             continue
+        if 'job="clarity-alertmanager"' in expr and not alerting:
+            continue
         samples = values(expr)
         if uid != "clarity" or not samples or not all(map(math.isfinite, samples)):
             sys.exit(f"Missing or invalid samples in panel {panel}: {expr}")
+        if "alertmanager_notifications_failed_total" in expr and samples != [0]:
+            sys.exit("Check failed webhook notifications in the last 15 minutes")
         checked += 1
     rules = [rule for group in prometheus("rules")["groups"]
              if group["name"] == "clarity" for rule in group["rules"]]
@@ -89,8 +99,9 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=3030)
     parser.add_argument("--groups", action="store_true")
     parser.add_argument("--voice", action="store_true", help="also checks groups")
+    parser.add_argument("--alerting", action="store_true", help="require local Alertmanager and webhook metrics")
     args = parser.parse_args()
     try:
-        check(args.port, args.groups, args.voice)
+        check(args.port, args.groups, args.voice, args.alerting)
     except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
         sys.exit("Check Grafana credentials, port, provisioning and Prometheus responses")

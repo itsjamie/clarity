@@ -30,7 +30,9 @@ cleanup() {
 }
 trap cleanup EXIT
 "${stack[@]}" up -d app prometheus alertmanager
-for attempt in {1..48}; do
+# Allow the actual five-minute increase window to expire, followed by
+# rule evaluation and Alertmanager's one-minute group interval.
+for attempt in {1..96}; do
   if "${stack[@]}" exec -T app test -f /tmp/delivered; then
     "${stack[@]}" logs app
     exit 0

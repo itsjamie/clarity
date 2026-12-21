@@ -327,6 +327,35 @@
           "legendFormat": "Unconfirmed voice removals"
         }
       ]
+    },
+    {
+      "id": 11,
+      "title": "Optional operator webhook",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 40, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "clarity" },
+      "targets": [
+        {
+          "expr": "up{job=\"clarity-alertmanager\"}",
+          "refId": "A",
+          "legendFormat": "Alertmanager reachable (1 = yes)"
+        },
+        {
+          "expr": "alertmanager_config_last_reload_successful{job=\"clarity-alertmanager\"}",
+          "refId": "B",
+          "legendFormat": "Configuration loaded (1 = yes)"
+        },
+        {
+          "expr": "sum(increase(alertmanager_notification_requests_failed_total{job=\"clarity-alertmanager\",integration=\"webhook\"}[15m]))",
+          "refId": "C",
+          "legendFormat": "Failed attempts over 15 minutes"
+        },
+        {
+          "expr": "sum(increase(alertmanager_notifications_failed_total{job=\"clarity-alertmanager\",integration=\"webhook\"}[15m]))",
+          "refId": "D",
+          "legendFormat": "Failed notifications over 15 minutes"
+        }
+      ]
     }
   ]
 }

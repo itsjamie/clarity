@@ -10,3 +10,10 @@ scrape_configs:
   - job_name: clarity
     static_configs:
       - targets: ['127.0.0.1:9091']
+  - job_name: clarity-alertmanager
+    file_sd_configs:
+      - files: ['/etc/prometheus/alert-targets.yml']
+    metric_relabel_configs:
+      - source_labels: [__name__, integration]
+        regex: 'alertmanager_config_last_reload_successful;|alertmanager_notification(s|_requests)(_failed)?_total;webhook'
+        action: keep

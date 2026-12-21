@@ -249,7 +249,7 @@ jobs:
 
   alerting:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - name: Verify private alert delivery, retry and recovery on loopback

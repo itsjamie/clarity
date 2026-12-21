@@ -7,7 +7,10 @@ import time
 
 
 started = time.monotonic()
-expected = ["firing", "firing", "resolved"]
+eviction = "ClarityVoiceEvictionUnconfirmed"
+control = "ClarityVoiceControlUnavailable"
+expected = {name: ["firing", "firing", "resolved"] for name in (eviction, control)}
+scrapes = 0
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -15,27 +18,38 @@ class Fixture(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        global scrapes
         if self.path != "/metrics":
             return self.send_error(404)
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.end_headers()
-        self.wfile.write(f"clarity_voice_control_up {int(len(expected) <= 1)}\n".encode())
+        # Establish a baseline before incrementing the counter. Only break
+        # the control probe once the separate eviction alert was delivered.
+        healthy = len(expected[eviction]) > 1 or len(expected[control]) <= 1
+        self.wfile.write((
+            f"clarity_voice_control_up {int(healthy)}\n"
+            "# TYPE clarity_group_voice_unconfirmed_evictions_total counter\n"
+            f"clarity_group_voice_unconfirmed_evictions_total {int(scrapes >= 2)}\n"
+        ).encode())
+        scrapes += 1
 
     def do_POST(self):
-        if self.path != "/alerts" or not expected:
+        if self.path != "/alerts":
             return self.send_error(404)
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         [alert] = data["alerts"]
         assert data["receiver"] == "operator"
-        assert alert["labels"]["alertname"] == "ClarityVoiceControlUnavailable"
-        assert alert["status"] == data["status"] == expected[0]
-        # Fail once to exercise retry before restoring the voice gauge.
-        code = 503 if len(expected) == 3 else 200
-        print(round(time.monotonic() - started), expected.pop(0), code)
+        name = alert["labels"]["alertname"]
+        assert data["groupLabels"] == {"alertname": name}
+        pending = expected[name]
+        assert pending and alert["status"] == data["status"] == pending[0]
+        # Reject the first notification for each alert independently.
+        code = 503 if len(pending) == 3 else 200
+        print(round(time.monotonic() - started), name, pending.pop(0), code)
         self.send_response(code)
         self.end_headers()
-        if not expected:
+        if not any(expected.values()):
             Path("/tmp/delivered").touch()
 
 

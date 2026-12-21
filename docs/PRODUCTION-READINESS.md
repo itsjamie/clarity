@@ -610,8 +610,8 @@ do not establish a public concurrency or bandwidth guarantee.
   unconfirmed grants. After restoring the endpoint, both callers left,
   task count reached zero and the counter stayed flat. A separate isolated
   Hetzner run with a Linux debug server returned all 30 dashboard queries
-  through Grafana and nine inactive rules after scrape warm-up. The new
-  alert's firing and resolution were tested with Promtool only.
+  through Grafana and nine inactive rules after scrape warm-up.
+  Promtool also verified the alert's firing and resolution.
 - [x] Phase 6. [Monitoring data path](MONITORING.md#check-the-provisioned-stack).
   On 2026-12-21 a second isolated Hetzner run with Grafana and Prometheus
   passed the ten-profile browser call in 57.3 seconds. All 29 panel
@@ -643,6 +643,18 @@ do not establish a public concurrency or bandwidth guarantee.
   at 106 seconds and delivered resolution at 165 seconds. The lab had
   only a loopback interface. Default discovery was empty and the overlay
   rejected an unset receiver path. No real operator received a message.
+- [x] Phase 6. A second loopback scenario on Hetzner delivered the
+  unconfirmed eviction alert at 57 seconds with a healthy control gauge.
+  Its first request returned 503 and its retry succeeded at 58 seconds.
+  A subsequent control outage triggered a separate alert at 147 seconds
+  and a successful retry at 148 seconds. Alertmanager reported two
+  failed requests and zero failed notifications. The receiver accepted
+  separate resolutions for both alerts under the real rule timings.
+- [x] Phase 6. Isolated Hetzner monitoring with `--voice --alerting`
+  verified 34 dashboard queries through Grafana and nine inactive rules.
+  Stopping Alertmanager left the 30 non-webhook queries healthy. The
+  alerting check failed on the unreachable target, then passed again
+  after restart. This check does not send notifications.
 - [x] Phase 6. Partial mixed-media run on Windows at `8034f05`.
   Cancelled on request after 7,800 seconds. All minute samples through
   that point were healthy with 27 chat probes, 91 incoming audio paths
