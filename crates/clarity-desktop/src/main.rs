@@ -460,6 +460,30 @@ impl eframe::App for ClarityApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drive_presence(ctx);
+        if !self.offline_mode()
+            && let Some(rt) = self.runtime.as_ref()
+            && self
+                .groups
+                .check_alerts(ctx, &self.state.store, rt.handle())
+        {
+            const MESSAGE: &str = "New activity in Groups. Open Clarity to read it.";
+            #[cfg(windows)]
+            self.state.tray.notify(MESSAGE.into());
+            #[cfg(target_os = "linux")]
+            rt.spawn(async {
+                use ashpd::desktop::notification::{Notification, NotificationProxy};
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let proxy = NotificationProxy::new().await?;
+                    proxy
+                        .add_notification(
+                            "clarity-groups",
+                            Notification::new("Clarity Share").body(MESSAGE),
+                        )
+                        .await
+                })
+                .await;
+            });
+        }
         if !matches!(
             self.state.mode,
             Mode::Main {

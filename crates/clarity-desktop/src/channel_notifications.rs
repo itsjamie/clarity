@@ -23,7 +23,9 @@ fn label(mode: NotificationMode) -> &'static str {
     }
 }
 
-fn channels(groups: &[GroupSnapshot]) -> impl Iterator<Item = (&GroupSnapshot, &GroupChannel)> {
+pub(super) fn channels(
+    groups: &[GroupSnapshot],
+) -> impl Iterator<Item = (&GroupSnapshot, &GroupChannel)> {
     groups
         .iter()
         .filter(|group| group.direct.is_none() || direct::channel(group).is_some())
@@ -171,12 +173,12 @@ pub(super) fn picker(
     });
 }
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use NotificationMode::*;
     use clarity_protocol::{DirectConversation, DirectState, GroupMember, GroupRole};
 
-    fn group() -> GroupSnapshot {
+    pub(in crate::groups) fn group() -> GroupSnapshot {
         let member = |code: &str, blocked| GroupMember {
             code: code.into(),
             role: GroupRole::Member,

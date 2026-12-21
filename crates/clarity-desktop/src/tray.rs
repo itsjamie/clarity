@@ -1,6 +1,7 @@
 //! The hidden owner lives on its own message thread. Menu actions carry the room
 //! that opened the menu so a late selection cannot stop a replacement room.
 use crate::state::{AppState, Session};
+use clarity_identity::GroupAlerts;
 use clarity_protocol::SharingState;
 use std::{cell::RefCell, ptr::null_mut};
 use windows_sys::Win32::{
@@ -24,6 +25,7 @@ const RESTORE_ICON: u32 = WM_APP + 44;
 thread_local! {
     // SAFETY: RegisterWindowMessageW copies the terminated name during this call.
     static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    static ALERTS: std::cell::Cell<GroupAlerts> = const { std::cell::Cell::new(GroupAlerts::Off) };
     static MENU:RefCell<Option<Snapshot>>=const { RefCell::new(None) };
     static ACTION:RefCell<Option<std::sync::mpsc::Sender<Action>>> = const { RefCell::new(None) };
     static REPAINT:RefCell<Option<egui::Context>>=const { RefCell::new(None) };
@@ -128,6 +130,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         };
                         AppendMenuW(menu, MF_STRING, 6, wide(label).as_ptr());
                     }
+                }
+                match ALERTS.get() {
+                    GroupAlerts::Enabled => {
+                        AppendMenuW(menu, MF_STRING, 8, wide("Pause group alerts").as_ptr());
+                    }
+                    GroupAlerts::Quiet => {
+                        AppendMenuW(menu, MF_STRING, 9, wide("Resume group alerts").as_ptr());
+                    }
+                    GroupAlerts::Off => {}
                 }
                 AppendMenuW(menu, MF_STRING, 4, wide("Open Clarity").as_ptr());
                 if snapshot == Snapshot::Ready {
@@ -316,6 +327,7 @@ impl Drop for Owner {
 }
 
 enum Update {
+    Alerts(GroupAlerts),
     Room(Snapshot),
     Notify(String),
     Live {
@@ -327,6 +339,7 @@ enum Update {
 
 #[derive(Default)]
 pub struct Tray {
+    alerts: GroupAlerts,
     attendance: Attendance,
     last: Option<Snapshot>,
     worker: Option<Worker>,
@@ -364,6 +377,7 @@ impl Worker {
                         } else if msg.message == UPDATE {
                             while let Ok(update) = rx.try_recv() {
                                 match update {
+                                    Update::Alerts(mode) => ALERTS.set(mode),
                                     Update::Room(snapshot) => owner.sync(&ctx, snapshot),
                                     Update::Notify(message) => owner.notify(&message),
                                     Update::Live { name, code, room } => {
@@ -545,6 +559,7 @@ pub fn pump(state: &mut AppState, ctx: &egui::Context) {
         if let Some(worker) = &tray.worker {
             worker.send(Update::Room(room.clone()));
         } else {
+            tray.alerts = GroupAlerts::Off;
             tray.worker = Worker::start(ctx.clone(), room.clone());
         }
         tray.last = Some(room.clone());
@@ -578,6 +593,10 @@ pub fn pump(state: &mut AppState, ctx: &egui::Context) {
         tray.attendance = Attendance::Waiting;
     }
     let Some(worker) = &tray.worker else { return };
+    if tray.alerts != state.store.settings.group_alerts {
+        tray.alerts = state.store.settings.group_alerts;
+        worker.send(Update::Alerts(tray.alerts));
+    }
     if let Session::Hosting { link, .. } = &mut state.session
         && let Some(msg) = link.feedback.take()
     {
@@ -617,6 +636,14 @@ pub fn pump(state: &mut AppState, ctx: &egui::Context) {
         }
         Err(_) => return,
     };
+    if let Some(next) = alert_action(state.store.settings.group_alerts, id) {
+        state.set_group_alerts(next);
+        if state.alert_save.is_err() {
+            show(ctx);
+        }
+        ctx.request_repaint();
+        return;
+    }
     if id == 4 {
         show(ctx);
         return;
@@ -668,5 +695,23 @@ fn cleanup_only_fires_once_after_the_last_viewer_of_this_room_leaves() {
         state.observe("a", 0, true, now);
         assert_eq!(state.observe(room, 0, auto, later), expected);
         assert_eq!(state.observe(room, 0, true, later), Change::None);
+    }
+}
+
+fn alert_action(mode: GroupAlerts, id: i32) -> Option<GroupAlerts> {
+    match (mode, id) {
+        (GroupAlerts::Enabled, 8) => Some(GroupAlerts::Quiet),
+        (GroupAlerts::Quiet, 9) => Some(GroupAlerts::Enabled),
+        _ => None,
+    }
+}
+
+#[test]
+fn stale_tray_commands_cannot_enable_alerts_or_reverse_a_newer_choice() {
+    use GroupAlerts::*;
+    assert_eq!(alert_action(Enabled, 8), Some(Quiet));
+    assert_eq!(alert_action(Quiet, 9), Some(Enabled));
+    for (mode, id) in [(Off, 8), (Off, 9), (Quiet, 8), (Enabled, 9), (Enabled, 4)] {
+        assert_eq!(alert_action(mode, id), None);
     }
 }

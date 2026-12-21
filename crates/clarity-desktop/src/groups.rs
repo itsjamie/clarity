@@ -8,6 +8,8 @@ use clarity_protocol::{
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+#[path = "group_alerts.rs"]
+mod alerts;
 #[path = "channel_chat.rs"]
 mod channel_chat;
 #[path = "channel_notifications.rs"]
@@ -139,6 +141,7 @@ impl<T> Binding<T> {
 
 #[derive(Default)]
 pub struct Groups {
+    alerts: alerts::Monitor,
     chat: channel_chat::Chat,
     voice: group_voice::Panel,
     setup: voice_setup::Setup,
@@ -154,6 +157,15 @@ pub struct Groups {
 }
 
 impl Groups {
+    pub fn check_alerts(
+        &mut self,
+        ctx: &egui::Context,
+        store: &Store,
+        rt: &tokio::runtime::Handle,
+    ) -> bool {
+        self.alerts.poll(ctx, store, rt, self.primary)
+    }
+
     pub fn voice_logic(&mut self, ctx: &egui::Context, allowed: bool) {
         if !allowed {
             self.setup.cancel();
@@ -165,15 +177,17 @@ impl Groups {
         }
     }
 
-    /// Preserve only the account selection within this server and signer binding.
+    /// Preserve the selected account and its opt-in alert monitor within this binding.
     pub fn hide(&mut self) {
         *self = Self {
             primary: self.primary,
+            alerts: std::mem::take(&mut self.alerts),
             ..Self::default()
         };
     }
 
     fn select(&mut self, primary: Option<[u8; 32]>) {
+        self.alerts = alerts::Monitor::default();
         self.primary = primary;
         self.hide();
     }
@@ -254,6 +268,15 @@ impl Groups {
         crate::screens::scrolled_page(ui, pal, |ui| {
             ui.label(heading("Private groups", 30.0, pal.text_bright));
             ui.label(format!("Group identity: {code}"));
+            match store.settings.group_alerts {
+                clarity_identity::GroupAlerts::Enabled => {
+                    ui.small(self.alerts.status());
+                }
+                clarity_identity::GroupAlerts::Quiet => {
+                    ui.small("Group alerts paused on this device.");
+                }
+                clarity_identity::GroupAlerts::Off => {}
+            }
             ui.add_space(10.0);
             ui.label("Manage membership and channels. Refresh to see changes made by others.");
             ui.add_space(12.0);

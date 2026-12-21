@@ -371,6 +371,20 @@ There is no automatic redial. The next user action can open a new socket.
 
 ## Conversation notification settings
 
+- [GroupAlerts](../crates/clarity-identity/src/settings.rs) defaults to Off.
+  Settings can opt in, pause, resume or turn alerts off. The Windows
+  tray can only pause Enabled or resume Quiet. Repeated or stale actions
+  cannot opt in. A save failure keeps the local choice and offers retry.
+- The desktop [Monitor](../crates/clarity-desktop/src/group_alerts.rs)
+  starts Dormant. Enabled opens an independent GroupSession for List.
+  Opening establishes the baseline, then Following compares the latest
+  count per group, channel and mode. A matching increase emits one generic
+  alert per update. Snapshot replacement forgets removed or muted channels.
+  An initial denial enters Denied. Other failures enter Backoff for 30
+  seconds. Quiet, Off or a change of server, signer or primary account
+  retires the worker, mailbox, pending reply and counts. Navigating away
+  from Groups keeps only this background subscription and account choice.
+
 - The selected account's text channel projection includes an acknowledged
   mode and unread mention count. The browser's GroupsState enters pending
   and desktop View enters Refreshing when changing a mode. The previous

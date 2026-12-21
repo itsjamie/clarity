@@ -362,9 +362,16 @@ do not establish a public concurrency or bandwidth guarantee.
   8,193 bytes twice with the same nonce. Chromium saw one post and
   verified the downloaded bytes. Two browser profiles also verified a
   mouse download while marking a new message read.
+- [x] Phase 5. Opt-in desktop alerts, local quiet mode and Windows tray
+  pause and resume. Desktop tests cover silent baselines, counts, mute,
+  denial, disconnect and stale menu commands. A linked native subscription
+  against the local server received a mention, a mute and a read from the
+  primary device. Linux desktop targets passed a cross-check.
 - [ ] Phase 5. Exercise the native file dialogs and save locations on
-  interactive Windows and Linux desktops. Verify desktop notifications,
-  tray controls and mobile usability.
+  interactive Windows and Linux desktops. Verify actual notification
+  delivery while minimized, OS suppression, Windows tray controls and
+  Linux portal behavior. Check mobile usability and duplicate delivery
+  with multiple subscribed desktops.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a

@@ -304,7 +304,9 @@ when at least one of those posts mentions you. **Muted** leaves it out.
 All modes keep unread and mention badges and highlight posts mentioning
 you. The in-app summary has one entry per conversation, without message
 previews. A refresh replaces the summary. Reading on another device clears
-matching activity after synchronization. This feature sends no OS alerts.
+matching activity after synchronization. Desktop users can opt into
+[private OS alerts](NATIVE-GROUPS.md#conversation-notifications) on
+each device. Browser notifications remain in the app.
 
 The server resolves mentions on send or edit for other current members.
 Repeating a code in a post counts once. Blocked posts do not count.

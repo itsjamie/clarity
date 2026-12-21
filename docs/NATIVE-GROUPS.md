@@ -108,6 +108,25 @@ Unread counts remain visible in all modes. Use **@ Mention** in the
 composer to append a member's friend code. See [how mentions and
 notifications work](GROUPS.md#mentions-and-notifications).
 
+In **Settings** under **Group alerts**, choose **Notify me** to receive
+a generic activity notice while Clarity is running. This device setting
+starts off. It opens one extra authenticated connection for the selected
+account, even outside Groups. It does not change your presence settings.
+The notice contains no names, channel titles or message text. Windows uses
+the tray and Linux uses the desktop notification portal. The OS may hide
+or combine notices. Check the connection status in **Private groups**.
+
+Choose **Quiet until resumed** to disconnect the alert subscription.
+Windows also offers **Pause group alerts** and **Resume group alerts** in
+the tray menu. Other devices and room-sharing alerts are independent.
+Use **Off** to disable background group alerts and hide those menu items.
+
+Alerts follow increases in the relevant unread count. Opening, resuming,
+reconnecting and changing modes establish a silent baseline. Already-read
+messages and unchanged counts stay quiet. Counts stop at 100, so new
+activity at that limit or reads and posts in one batch can go unnoticed.
+Enable alerts on one desktop if you only want one device to notify you.
+
 ## Managing a group
 
 Under **Members**, use the controls for your role to manage membership,

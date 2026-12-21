@@ -23,7 +23,7 @@ url = { workspace = true }
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { workspace = true, features = ["global_shortcuts","file_chooser"] }
+ashpd = { workspace = true, features = ["global_shortcuts","file_chooser","notification"] }
 futures-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -1,0 +1,236 @@
+//! A separate read-only subscription outlives the Groups screen.
+//! The first snapshot sets a baseline. Never request message bodies.
+use super::{GroupSession, Reply, channel_notifications::channels, group_config};
+use clarity_identity::{GroupAlerts, Store};
+use clarity_protocol::{GroupCommand, GroupReply, GroupSnapshot, NotificationMode};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+use tokio::{runtime::Handle, sync::oneshot};
+
+type Counts = HashMap<(String, String), (NotificationMode, u32)>;
+
+fn counts(groups: &[GroupSnapshot]) -> Counts {
+    channels(groups)
+        .filter_map(|(g, c)| {
+            let mode = c.notification_mode?;
+            let count = match mode {
+                NotificationMode::All => c.unread?,
+                NotificationMode::Mentions => c.mentions?,
+                NotificationMode::Muted => return None,
+            };
+            Some(((g.id.clone(), c.id.clone()), (mode, count)))
+        })
+        .collect()
+}
+
+/// Dormant starts a socket on opt-in. Opening owns one List receiver.
+/// The first snapshot enters Following silently. Subsequent snapshots
+/// replace all counts and emit at most one alert on a same-mode increase.
+/// An authorization denial during List enters Denied until disabled or
+/// rebound. Other failure retires the session and waits 30 seconds in Backoff. Quiet,
+/// opt-out or a binding change drops the entire subscription. Each socket
+/// owns its updates, so retired callbacks can only repaint. No terminal state.
+#[derive(Default)]
+pub(super) enum Monitor<S = GroupSession> {
+    #[default]
+    Dormant,
+    Opening(S, oneshot::Receiver<Reply>),
+    Following(S, Counts),
+    Backoff(Instant),
+    Denied,
+}
+
+impl<S> Monitor<S> {
+    fn due(&mut self, mode: GroupAlerts, now: Instant) -> bool {
+        if mode != GroupAlerts::Enabled {
+            *self = Self::Dormant;
+            return false;
+        }
+        matches!(self, Self::Dormant) || matches!(self, Self::Backoff(at) if now >= *at)
+    }
+
+    fn open(&mut self, session: S, rx: oneshot::Receiver<Reply>) {
+        *self = Self::Opening(session, rx);
+    }
+
+    fn fail(&mut self, now: Instant) {
+        *self = Self::Backoff(now + Duration::from_secs(30));
+    }
+
+    fn initial(&mut self, result: Reply, now: Instant) {
+        if !matches!(self, Self::Opening(..)) {
+            return;
+        }
+        match result {
+            Ok(GroupReply::Snapshot { groups }) => {
+                self.observe(&groups);
+            }
+            Err(clarity_protocol::GroupError::Forbidden) => *self = Self::Denied,
+            _ => self.fail(now),
+        }
+    }
+
+    pub(super) fn status(&self) -> &'static str {
+        match self {
+            Self::Dormant => "Group alerts waiting for a connection.",
+            Self::Opening(..) => "Connecting group alerts...",
+            Self::Following(..) => "Group alerts connected.",
+            Self::Backoff(_) => "Group alerts disconnected. Retrying in up to 30 seconds.",
+            Self::Denied => {
+                "Group alerts denied. Check account access, then turn alerts off and on."
+            }
+        }
+    }
+
+    fn observe(&mut self, groups: &[GroupSnapshot]) -> bool {
+        match std::mem::take(self) {
+            Self::Opening(s, _) => {
+                *self = Self::Following(s, counts(groups));
+                false
+            }
+            Self::Following(s, old) => {
+                let next = counts(groups);
+                let alert = next.iter().any(|(key, (mode, count))| {
+                    old.get(key)
+                        .is_some_and(|(previous, n)| previous == mode && count > n)
+                });
+                *self = Self::Following(s, next);
+                alert
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+}
+
+impl Monitor {
+    pub(super) fn poll(
+        &mut self,
+        ctx: &egui::Context,
+        store: &Store,
+        rt: &Handle,
+        primary: Option<[u8; 32]>,
+    ) -> bool {
+        let now = Instant::now();
+        if self.due(store.settings.group_alerts, now) {
+            let Some(config) = group_config(store) else {
+                return false;
+            };
+            let wake = ctx.clone();
+            let session = GroupSession::start(rt, config, primary, move || wake.request_repaint());
+            let (tx, rx) = oneshot::channel();
+            if session.submit(GroupCommand::List, tx).is_ok() {
+                self.open(session, rx);
+            } else {
+                self.fail(now);
+            }
+        }
+        match self {
+            Self::Following(s, _) if s.is_closed() => self.fail(now),
+            Self::Opening(_, rx) => match rx.try_recv() {
+                Ok(reply) => self.initial(reply, now),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                _ => self.fail(now),
+            },
+            _ => {}
+        }
+        match self {
+            Self::Backoff(at) => ctx.request_repaint_after(at.saturating_duration_since(now)),
+            Self::Following(s, _) => {
+                if let Some(groups) = s.take_roster() {
+                    return self.observe(&groups);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::channel_notifications::tests::group;
+    use super::*;
+
+    #[test]
+    fn denied_list_stops_retries_until_an_explicit_restart() {
+        let mut m = Monitor::default();
+        let now = Instant::now();
+        m.open((), oneshot::channel().1);
+        m.initial(Err(clarity_protocol::GroupError::Forbidden), now);
+        assert!(matches!(m, Monitor::Denied));
+        assert!(!m.due(GroupAlerts::Enabled, now + Duration::from_secs(60)));
+        assert!(!m.due(GroupAlerts::Off, now));
+        assert!(m.due(GroupAlerts::Enabled, now));
+        m.open((), oneshot::channel().1);
+        m.initial(Err(clarity_protocol::GroupError::Unavailable), now);
+        assert!(matches!(m, Monitor::Backoff(_)));
+        m.open((), oneshot::channel().1);
+        m.initial(
+            Ok(GroupReply::Snapshot {
+                groups: vec![group()],
+            }),
+            now,
+        );
+        assert!(matches!(m, Monitor::Following(..)));
+    }
+
+    #[test]
+    fn quiet_and_disconnect_retire_pending_results_and_reconnect_silently() {
+        let mut m = Monitor::<()>::default();
+        let time = Instant::now();
+        assert!(!m.due(GroupAlerts::Off, time));
+        assert!(m.due(GroupAlerts::Enabled, time));
+        let (tx, rx) = oneshot::channel();
+        m.open((), rx);
+        assert!(!m.due(GroupAlerts::Enabled, time));
+        assert!(!m.due(GroupAlerts::Quiet, time));
+        assert!(tx.is_closed());
+        assert!(!m.observe(&[group()]));
+        assert!(m.due(GroupAlerts::Enabled, time));
+        m.open((), oneshot::channel().1);
+        m.fail(time);
+        assert!(!m.due(GroupAlerts::Enabled, time));
+        assert!(!m.observe(&[group()]));
+        assert!(m.due(GroupAlerts::Enabled, time + Duration::from_secs(30)));
+        m.open((), oneshot::channel().1);
+        assert!(!m.observe(&[group()]));
+        assert!(!m.due(GroupAlerts::Enabled, time));
+        m.fail(time);
+        assert!(!m.due(GroupAlerts::Off, time));
+        assert!(matches!(m, Monitor::Dormant));
+    }
+
+    #[test]
+    fn only_fresh_matching_increases_alert_and_reads_reset_the_baseline() {
+        use NotificationMode::*;
+        let mut m = Monitor::default();
+        m.open((), oneshot::channel().1);
+        let mut g = group();
+        let mut update = |mode, unread, mentions| {
+            g.channels[0].notification_mode = Some(mode);
+            g.channels[0].unread = Some(unread);
+            g.channels[0].mentions = Some(mentions);
+            m.observe(std::slice::from_ref(&g))
+        };
+        assert!(!update(All, 3, 0));
+        assert!(update(All, 4, 0));
+        assert!(!update(All, 4, 0));
+        assert!(!update(All, 0, 0));
+        assert!(update(All, 1, 0));
+        assert!(!update(Muted, 2, 1));
+        assert!(!update(Muted, 3, 2));
+        assert!(!update(Mentions, 3, 2));
+        assert!(!update(Mentions, 4, 2));
+        assert!(update(Mentions, 5, 3));
+        assert!(!update(All, 5, 3));
+        assert!(!m.observe(&[]));
+        assert!(!m.observe(&[group()]));
+        assert!(!m.due(GroupAlerts::Quiet, Instant::now()));
+        assert!(matches!(m, Monitor::Dormant));
+    }
+}

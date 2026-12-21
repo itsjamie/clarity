@@ -721,3 +721,111 @@ async fn voice_policy_close_survives_idle_and_pending_requests() {
         }
     }
 }
+
+#[tokio::test]
+async fn linked_alert_subscription_tracks_mentions_muting_and_reads_from_another_device() {
+    use clarity_client::presence::{GroupSession, group_command, group_creator_key};
+    use clarity_protocol::{ChannelKind, GroupCommand as Cmd, GroupReply, NotificationMode};
+    let owner = Identity::create("Reader", "primary").unwrap();
+    let device = Identity::create("Reader", "desktop").unwrap();
+    let guest = Identity::create("Sender", "desktop").unwrap();
+    let server = spawn_with_creator(Some(owner.public_key())).await;
+    let config = |identity: &Identity| {
+        let mut c = presence_config(&server, identity);
+        c.url = c.url.replace("/presence", "/groups");
+        c
+    };
+    let send = |command| group_command(config(&owner), command);
+    let GroupReply::Snapshot { groups } = send(Cmd::Create {
+        name: "Friends".into(),
+    })
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    let group_id = groups[0].id.clone();
+    let channel_id = groups[0]
+        .channels
+        .iter()
+        .find(|c| c.kind == ChannelKind::Text)
+        .unwrap()
+        .id
+        .clone();
+    let GroupReply::InviteCreated { token, .. } = send(Cmd::CreateInvite {
+        group_id: group_id.clone(),
+        ttl_seconds: 3600,
+    })
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    group_command(config(&guest), Cmd::Redeem { token })
+        .await
+        .unwrap();
+    send(Cmd::LinkDevice {
+        public_key: group_creator_key(device.public_key()),
+    })
+    .await
+    .unwrap();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let signal = wake.clone();
+    let mut session = GroupSession::start(
+        &tokio::runtime::Handle::current(),
+        config(&device),
+        Some(owner.public_key()),
+        move || signal.notify_one(),
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    session.submit(Cmd::List, tx).unwrap();
+    assert!(matches!(rx.await.unwrap(), Ok(GroupReply::Snapshot { .. })));
+    let change = |mode| {
+        send(Cmd::SetNotifications {
+            group_id: group_id.clone(),
+            channel_id: channel_id.clone(),
+            mode,
+        })
+    };
+    let mut check = async |mode, unread, mentions| {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                wake.notified().await;
+                if let Some(groups) = session.take_roster()
+                    && let Some(c) = groups[0].channels.iter().find(|c| c.id == channel_id)
+                    && (c.notification_mode, c.unread, c.mentions)
+                        == (Some(mode), Some(unread), Some(mentions))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("matching activity update");
+    };
+    change(NotificationMode::Mentions).await.unwrap();
+    check(NotificationMode::Mentions, 0, 0).await;
+    let GroupReply::Messages { messages, .. } = group_command(
+        config(&guest),
+        Cmd::PostMessage {
+            group_id: group_id.clone(),
+            channel_id: channel_id.clone(),
+            body: format!("Hi @{}", owner.friend_code()),
+            nonce: uuid::Uuid::new_v4().to_string(),
+            reply_to: None,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    check(NotificationMode::Mentions, 1, 1).await;
+    change(NotificationMode::Muted).await.unwrap();
+    check(NotificationMode::Muted, 1, 1).await;
+    send(Cmd::MarkRead {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        through: messages.last().unwrap().id.clone(),
+    })
+    .await
+    .unwrap();
+    check(NotificationMode::Muted, 0, 0).await;
+}
