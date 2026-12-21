@@ -596,3 +596,44 @@ The Windows run used 16 kHz, mono, signed 16-bit speech from the local
 system synthesizer. The test repeats the same file with gain set to
 zero. It exercises the production decoder and detector, discarding all
 output. The test does not need a microphone, speakers or a voice server.
+
+## Mixed voice, screen and chat endurance
+
+Install Chromium and the verified LiveKit server above. From the repository
+root, build the web assets before compiling the server that embeds them.
+
+```sh
+(cd web && pnpm build)
+cargo build --locked --release -p clarity-server
+cd web
+CLARITY_VOICE_SOAK_SECONDS=28800 node scripts/test-voice.mjs
+node scripts/report-voice-soak.mjs ../target/voice-lab/mixed-RUNID/samples.jsonl
+```
+
+Replace the directory name with the one printed at startup. For a quick
+check use 30 seconds and pass 30 as the report's second argument. In
+PowerShell set the duration with
+`$env:CLARITY_VOICE_SOAK_SECONDS='28800'` before invoking Node.
+Keep the machine awake. Ports 3190, 17980 and 17982 are local to this run.
+Each run uses a private copy of the executable, a fresh test database
+and synthetic identities. Remove the run directory after retaining
+the aggregate log and stopping the processes. Keep database files private.
+
+Ten Chromium profiles send synthetic microphone audio. One viewer watches
+two 1080p canvas shares with one display tone. A different pair exchanges
+chat probes every five minutes. The run checks cumulative audio energy on
+all 91 inbound tracks, live capture, video frame progress, resolution,
+unchanged peer connection counts and scheduling gaps once per minute.
+Short runs under five minutes sample every ten seconds and send every
+twenty. The ordinary quality test exercises manual layer switching separately.
+
+Require both a passing Playwright exit and a successful report. The report
+checks coverage and excludes setup from packet and freeze deltas. Examine
+the freeze, loss, concealment and message latency distributions separately.
+Short interruptions can fall between samples. Jitter and round-trip time
+are sampled maxima across receivers. Chat lag includes browser polling
+and test observation. Inbound payload excludes protocol overhead.
+Windows records aggregate process counters. Chromium process churn can
+affect CPU and memory deltas. Other platforms only sample browser CPU.
+These loopback measurements cannot establish gaming performance, WAN
+quality, subjective speech quality or VPS capacity.

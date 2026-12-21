@@ -7,6 +7,7 @@ const testWebPort = process.env.CLARITY_TEST_WEB_PORT ?? '5173';
 const testWebOrigin = `http://127.0.0.1:${testWebPort}`;
 const groupTest = process.env.CLARITY_TEST_GROUPS === '1';
 const voiceTest = groupTest && process.env.CLARITY_TEST_VOICE === '1';
+const soak = voiceTest && /^[a-f0-9]{12}$/.test(process.env.CLARITY_SOAK_ID ?? '');
 const allowedOrigins = [testWebOrigin, testServerOrigin];
 if (voiceTest && process.env.CLARITY_VOICE_NATIVE === '1') {
   // The native identity challenge includes the loopback forwarder's port.
@@ -22,15 +23,16 @@ const crossBrowser = process.env.CLARITY_CROSS_BROWSER === '1';
 
 export default defineConfig({
   testDir: './tests',
+  ...(soak ? { outputDir: '../target/voice-lab/mixed-' + process.env.CLARITY_SOAK_ID + '/results' } : {}),
   fullyParallel: false,
   forbidOnly: Boolean(process.env.CI),
-  retries: process.env.CI ? 2 : 0,
+  retries: !soak && process.env.CI ? 2 : 0,
   workers: 1,
   reporter: [['list'], ['html', { open: 'never' }]],
   use: {
-    baseURL: testWebOrigin,
+    baseURL: soak ? testServerOrigin : testWebOrigin,
     trace: isolated ? 'off' : 'on-first-retry',
-    video: 'retain-on-failure',
+    video: soak ? 'off' : 'retain-on-failure',
     permissions: [],
     launchOptions: voiceTest ? { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
       ...(process.env.CLARITY_TEST_WAVE ? ['--use-file-for-fake-audio-capture=' + process.env.CLARITY_TEST_WAVE] : []),
@@ -56,10 +58,10 @@ export default defineConfig({
         PUBLIC_BASE_URL: testServerOrigin,
         ALLOWED_ORIGINS: allowedOrigins.join(','),
         AUTH_RATE_LIMIT: '100',
-        VOICE_ADDRESS: voiceTest ? '127.0.0.1:17880' : '',
+        VOICE_ADDRESS: soak ? '127.0.0.1:17980' : voiceTest ? '127.0.0.1:17880' : '',
         VOICE_API_KEY: 'localtest',
         VOICE_API_SECRET: voiceTest ? process.env.CLARITY_LAB_SECRET! : '',
-        GROUPS_DB_PATH: `target/groups-test-${randomUUID()}.sqlite3`,
+        GROUPS_DB_PATH: soak ? 'target/voice-lab/mixed-' + process.env.CLARITY_SOAK_ID + '/groups.db' : `target/groups-test-${randomUUID()}.sqlite3`,
         GROUPS_CREATOR_KEY: groupTest ? Buffer.from((JSON.parse(process.env.CLARITY_TEST_GROUP_KEY!) as { x: string }).x, 'base64url').toString('base64') : '',
       },
     },
@@ -75,5 +77,5 @@ export default defineConfig({
         CLARITY_DEV_WEB_PORT: testWebPort,
       },
     },
-  ],
+  ].slice(0, soak ? 1 : 2),
 });

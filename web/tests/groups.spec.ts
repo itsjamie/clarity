@@ -1,3 +1,4 @@
+import { sustainCall } from './voice-soak';
 import { exerciseLink, glyphFidelity, identifyMics, viewerLink } from './voice-link';
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
@@ -740,7 +741,8 @@ async function watchNewShare(viewer: Page) {
 
 test('ten profiles exchange audio and watch simultaneous shares after the first speaker leaves', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
-  test.setTimeout(150_000);
+  const duration = process.env.CLARITY_SOAK_ID ? Number(process.env.CLARITY_VOICE_SOAK_SECONDS) : 0;
+  test.setTimeout(150_000 + duration * 1000);
   const peers = [page];
   const link = process.env.CLARITY_VOICE_LINK === '1' ? await viewerLink() : undefined;
   try {
@@ -832,28 +834,34 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       expect(motionFps).toBeGreaterThan(20);
       expect(await resolution(secondAccount)).toEqual([1920, 1080]);
     }
-    const textStats = viewer.getByLabel('Screen statistics for ' + firstAccount);
-    await quality.selectOption('saving');
-    if (qualityLab) {
-      await expect(textStats).toHaveText(/1920x1080 .* [1-6] fps .* kbps/, { timeout: 15_000 });
-      expect(await glyphFidelity(text)).toBeGreaterThan(0.80);
+    if (!duration) {
+      const textStats = viewer.getByLabel('Screen statistics for ' + firstAccount);
+      await quality.selectOption('saving');
+      if (qualityLab) {
+        await expect(textStats).toHaveText(/1920x1080 .* [1-6] fps .* kbps/, { timeout: 15_000 });
+        expect(await glyphFidelity(text)).toBeGreaterThan(0.80);
+      } else {
+        await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual([320, 180]);
+        await expect(textStats).toHaveText(/320x180.*fps.*kbps/, { timeout: 12_000 });
+      }
+      await expect.poll(() => resolution(secondAccount)).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
+      await quality.selectOption('auto');
+      await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
+      if (qualityLab) {
+        await expect(textStats).toHaveText(/1920x1080 .* (?:[89]|1[0-2]) fps .* kbps/, { timeout: 15_000 });
+        const motionQuality = viewer.getByLabel('Screen quality for ' + secondAccount);
+        await motionQuality.selectOption('saving');
+        await expect.poll(() => resolution(secondAccount), { timeout: 15_000 }).toEqual([960, 540]);
+        await expect(viewer.getByLabel('Screen statistics for ' + secondAccount))
+          .toHaveText(/960x540.*fps.*kbps/, { timeout: 12_000 });
+        expect(await resolution(firstAccount)).toEqual([1920, 1080]);
+        await motionQuality.selectOption('auto');
+        await expect.poll(() => resolution(secondAccount), { timeout: 15_000 }).toEqual([1920, 1080]);
+      }
     } else {
-      await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual([320, 180]);
-      await expect(textStats).toHaveText(/320x180.*fps.*kbps/, { timeout: 12_000 });
-    }
-    await expect.poll(() => resolution(secondAccount)).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
-    await quality.selectOption('auto');
-    await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
-    if (qualityLab) {
-      await expect(textStats).toHaveText(/1920x1080 .* (?:[89]|1[0-2]) fps .* kbps/, { timeout: 15_000 });
-      const motionQuality = viewer.getByLabel('Screen quality for ' + secondAccount);
-      await motionQuality.selectOption('saving');
-      await expect.poll(() => resolution(secondAccount), { timeout: 15_000 }).toEqual([960, 540]);
-      await expect(viewer.getByLabel('Screen statistics for ' + secondAccount))
-        .toHaveText(/960x540.*fps.*kbps/, { timeout: 12_000 });
-      expect(await resolution(firstAccount)).toEqual([1920, 1080]);
-      await motionQuality.selectOption('auto');
-      await expect.poll(() => resolution(secondAccount), { timeout: 15_000 }).toEqual([1920, 1080]);
+      await volume.press('End');
+      await expect(volume).toHaveValue('100');
+      await sustainCall(peers, name, duration);
     }
     if (link) await exerciseLink(viewer, link, text, motion);
     await expect(listener.getByRole('button', { name: /^Watch / })).toHaveCount(2);

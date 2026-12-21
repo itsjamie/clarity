@@ -2,8 +2,8 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { writeFile, unlink } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { copyFile, mkdir, writeFile, unlink } from 'node:fs/promises';
+import { normalize, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 
 // Chromium's brief default beep can fall between SFU activity samples.
@@ -51,12 +51,19 @@ if (process.env.CLARITY_VOICE_LINK === '1' && (relay || process.env.CLARITY_VOIC
     process.env.CLARITY_VOICE_TEN !== '1' || process.env.CLARITY_VOICE_QUALITY !== '1')) {
   throw new Error('The viewer link requires the isolated ten-profile 1080p test');
 }
+const duration = Number(process.env.CLARITY_VOICE_SOAK_SECONDS ?? 0);
+if (process.env.CLARITY_VOICE_SOAK_SECONDS !== undefined &&
+    (!Number.isInteger(duration) || duration < 30 || duration > 28800 || relay ||
+    ['CLARITY_VOICE_MOBILE', 'CLARITY_VOICE_LINK', 'CLARITY_VOICE_NATIVE'].some(key => process.env[key] === '1'))) {
+  throw new Error('Use 30 to 28800 seconds with the isolated local voice lab');
+}
+const port = duration ? 17980 : 17880;
 const config = {
-  port: 17880, bind_addresses: ['127.0.0.1'], keys: { localtest: secret },
+  port, bind_addresses: ['127.0.0.1'], keys: { localtest: secret },
   rtc: { ...(process.env.CLARITY_VOICE_LINK === '1' ? { use_ice_lite: true } : {}), node_ip: '127.0.0.1', use_external_ip: false, enable_loopback_candidate: true,
-    ips: { includes: ['127.0.0.1/32'] }, tcp_port: 0, udp_port: 17882 },
+    ips: { includes: ['127.0.0.1/32'] }, tcp_port: 0, udp_port: port + 2 },
 };
-const ready = () => fetch('http://127.0.0.1:17880/', { signal: AbortSignal.timeout(500) })
+const ready = () => fetch('http://127.0.0.1:' + port + '/', { signal: AbortSignal.timeout(500) })
   .then(r => r.ok).catch(() => false);
 if (await ready()) throw new Error('Voice lab port already in use');
 const bin = resolve('../target/voice-lab', process.platform === 'win32' ? 'livekit-server.exe' : 'livekit-server');
@@ -65,6 +72,20 @@ const server = spawn(bin, ['--bind', '127.0.0.1'], { windowsHide: true, stdio: '
 await once(server, 'spawn');
 const microphone = resolve('../target/voice-lab', 'mic-' + randomBytes(12).toString('hex') + '.wav');
 try {
+  if (duration) {
+    const id = randomBytes(6).toString('hex');
+    const name = 'mixed-' + id;
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const folder = 'target/voice-lab/' + name;
+    await mkdir(resolve('..', folder));
+    const binary = folder + '/' + name + ext;
+    await copyFile(resolve('../target/release/clarity-server' + ext), resolve('..', binary));
+    Object.assign(process.env, {
+      CLARITY_VOICE_TEN: '1', CLARITY_VOICE_QUALITY: '1', CLARITY_SOAK_ID: id,
+      CLARITY_SOAK_SFU_PID: String(server.pid), CLARITY_TEST_SERVER_BINARY: normalize(binary),
+    });
+    console.log('Mixed media lab', name, duration, 'seconds');
+  }
   await writeFile(microphone, microphoneWave(), { flag: 'wx' });
   for (let i = 0; !(await ready()); i++) {
     if (i >= 60 || server.exitCode !== null) throw new Error('Voice lab did not start');
@@ -79,7 +100,7 @@ try {
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
-        CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: '3187',
+        CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: duration ? '3190' : '3187',
         CLARITY_TEST_WEB_PORT: '5317', TURN_CREDENTIAL_TTL_SECONDS: relay || process.env.CLARITY_VOICE_NATIVE === '1' ? '20' : '3600' },
     });
     const [code] = await once(suite, 'exit');

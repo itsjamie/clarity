@@ -393,6 +393,13 @@ do not establish a public concurrency or bandwidth guarantee.
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and
   alert delivery, real filesystem exhaustion and concurrent load limits.
+- [x] Phase 6. [Mixed-media trial](VOICE-LAB.md#mixed-voice-screen-and-chat-endurance).
+  A 30-second Windows loopback pilot delivered all 91 audio paths, two
+  1080p shares (median 10.0 and 29.5 fps) and two chat probes (1.90 and
+  7.01 seconds). Receivers counted 140,507 packets with zero loss and
+  7.15 Mbps aggregate payload. A separate quality transition stayed at
+  5 fps after returning to Auto once and passed on retry. Repeat under
+  controlled load before treating layer recovery as reliable.
 - [ ] Phase 6. Monitoring, cost, network handoff and endurance evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a
