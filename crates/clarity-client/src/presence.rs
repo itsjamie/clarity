@@ -83,9 +83,21 @@ async fn group_exchange(
     )
 }
 
+mod files;
+pub use files::{FileClient, MAX_FILE_BYTES};
+
 async fn authenticate_groups(config: PresenceConfig) -> Option<Socket> {
+    authenticate_with_limits(config, None).await
+}
+
+async fn authenticate_with_limits(
+    config: PresenceConfig,
+    limits: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>,
+) -> Option<Socket> {
     let request = build_request(&config).ok()?;
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.ok()?;
+    let (mut socket, _) = tokio_tungstenite::connect_async_with_config(request, limits, false)
+        .await
+        .ok()?;
     let PresenceServerMessage::Challenge {
         nonce,
         protocol_version: PROTOCOL_VERSION,

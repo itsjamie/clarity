@@ -161,6 +161,10 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
                     call = connect(&target.id,Some(call));
                     println!("Switching");
                 }
+                Some("files")=>{
+                    Box::pin(check_files(config(), &group.id, &test_post.as_ref().unwrap().0)).await;
+                    println!("Files exchanged");
+                }
                 Some("archive")=>{
                     check_archive(config()).await;
                     println!("Archive cleared");
@@ -317,4 +321,37 @@ async fn check_archive(config: PresenceConfig) {
         .await
         .unwrap();
     assert!(matches!(result,GroupReply::Snapshot{groups} if groups.iter().all(|g|g.id!=dm.id)));
+}
+
+async fn check_files(config: PresenceConfig, group: &str, channel: &str) {
+    let client = clarity_client::presence::FileClient {
+        config: config.clone(),
+        primary: None,
+        group_id: group.into(),
+        channel_id: channel.into(),
+    };
+    let history = GroupCommand::History {
+        group_id: group.into(),
+        channel_id: channel.into(),
+        before: None,
+    };
+    let GroupReply::Messages { messages, .. } = group_command(config, history).await.unwrap()
+    else {
+        panic!("history")
+    };
+    let message = messages.last().unwrap();
+    let attachment = message.attachment.as_ref().expect("browser image");
+    let image = client.fetch(&message.id, attachment, false).await.unwrap();
+    let thumbnail = client.fetch(&message.id, attachment, true).await.unwrap();
+    for (bytes, width) in [(image, 640u32), (thumbnail, 384u32)] {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(bytes[16..20], width.to_be_bytes());
+    }
+    let nonce = uuid::Uuid::new_v4().to_string();
+    for _ in 0..2 {
+        client
+            .upload("native.txt", &vec![b'n'; 8193], &nonce)
+            .await
+            .unwrap();
+    }
 }

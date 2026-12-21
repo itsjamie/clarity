@@ -175,6 +175,9 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           aria-busy={state.kind === 'pending'}
           onClickCapture={event => {
             if (state.kind === 'pending' && event.target instanceof Element && event.target.closest('button')) {
+              // Focusing Download can itself start a read marker. File controls
+              // own a separate authenticated socket and can run during polling.
+              if (!event.currentTarget.disabled && event.target.closest('[data-file-transfer]')) return;
               event.preventDefault();
               event.stopPropagation();
             }

@@ -181,7 +181,7 @@ again. The currently displayed page refreshes about every five seconds.
 Another member's block may take that long to affect your view. A hidden
 browser tab or a busy connection can delay a refresh.
 
-In browser chat, choose **Attach file**, check the selected name and
+In browser or desktop chat, choose **Attach file**, check the selected name and
 choose **Send file**. The attachment gets its own message. Your text
 draft is separate. PNG, JPEG and plain text are supported up to 4 MiB.
 Choose **Preview image** to fetch a thumbnail or **Download** to save

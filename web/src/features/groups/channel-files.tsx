@@ -38,7 +38,7 @@ export function ShareFile({ target, refresh }: { target: Target; refresh: () => 
       if (!signal.aborted) dispatch({ kind: 'error', nonce, error: error instanceof Error ? error.message : 'Upload failed.' });
     }
   }
-  return <div className="groups-row groups-files">
+  return <div data-file-transfer className="groups-row groups-files">
     <input hidden ref={input} type="file" aria-label="Choose attachment" accept=".png,.jpg,.jpeg,.txt"
       onChange={event => {
         const file = event.target.files?.[0];
@@ -111,7 +111,7 @@ export function MessageFile({ target, messageId, file }: {
         result: { kind: 'error', error: error instanceof Error ? error.message : 'Transfer failed.' } });
     }
   }
-  return <div className="groups-files">
+  return <div data-file-transfer className="groups-files">
     <div className="groups-row">
       <bdi>{file.name}</bdi>
       <small>{Math.ceil(file.size / 1024)} KiB · Expires {new Date(file.expiresAt * 1000).toLocaleString()}</small>

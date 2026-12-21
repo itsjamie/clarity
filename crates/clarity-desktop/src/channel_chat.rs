@@ -10,6 +10,8 @@ use clarity_protocol::{
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+#[path = "channel_files.rs"]
+mod files;
 #[path = "message_change.rs"]
 mod message_change;
 use message_change::{Change, Target};
@@ -44,6 +46,7 @@ pub(super) struct Conversation {
     reply: ReplyChoice,
     search_input: String,
     change: Change,
+    files: files::Files,
     binding: Binding<GroupSession>,
     state: State,
 }
@@ -274,6 +277,7 @@ impl Chat {
                 reply: ReplyChoice::Plain,
                 search_input: String::new(),
                 change: Change::Idle,
+                files: files::Files::default(),
                 binding: Binding::Detached,
                 state: State::Initial,
             }))
@@ -323,9 +327,23 @@ impl Chat {
             chat.binding = Binding::Detached;
             chat.lost(now);
         }
+        chat.files.poll(&chat.state);
+        let mut transfer = None;
         let action = ui
-            .push_id(chat.editor, |ui| chat.panel(ui, store, code, now, source))
+            .push_id(chat.editor, |ui| {
+                chat.panel(ui, store, code, now, source, &mut transfer)
+            })
             .inner;
+        if let Some(job) = transfer {
+            let client = group_config(store).map(|config| clarity_client::presence::FileClient {
+                config,
+                primary,
+                group_id: chat.group.clone(),
+                channel_id: chat.channel.clone(),
+            });
+            chat.files
+                .launch(job, chat.access, ui.ctx().clone(), runtime, client);
+        }
         if let Some(request) = action {
             let (tx, rx) = oneshot::channel();
             let Some(command) = chat.begin(request, rx) else {
@@ -576,6 +594,7 @@ impl Conversation {
         code: &str,
         now: Instant,
         (group, channel): (&GroupSnapshot, &clarity_protocol::GroupChannel),
+        transfer: &mut Option<files::Job>,
     ) -> Option<Request> {
         let (page, idle) = match &self.state {
             State::Initial => return Some(Request::Read(None)),
@@ -736,6 +755,9 @@ impl Conversation {
                     {
                         action = Some(request);
                     }
+                    if let Some(job) = self.files.row(ui, message) {
+                        *transfer = Some(job);
+                    }
                     if let Some(selection) = reaction_row(ui, message, writable, navigate) {
                         action = Some(selection);
                     }
@@ -746,6 +768,9 @@ impl Conversation {
                     ui.add_space(6.0);
                 }
             });
+        if let Some(job) = self.files.controls(ui, writable) {
+            *transfer = Some(job);
+        }
         if !writable {
             return action;
         }

@@ -411,6 +411,15 @@ There is no automatic redial. The next user action can open a new socket.
 
 ## Group file transfers
 
+- [Desktop State](../crates/clarity-desktop/src/channel_files.rs)
+  starts Idle. Picking a file enters Running, then Chosen. Send enters
+  Running with an immutable selection and nonce, retained in Retry on
+  failure. Reading an available file can produce a Preview even in an
+  archive. Other results enter Notice or return to Idle on cancellation.
+  Each job owns a unique receiver. Dismissal or loss of history drops
+  that receiver and any draft or texture. A missing or expired attachment
+  retires its read and preview when the page refreshes.
+
 - [Browser Transfer, Selection and FileView](../web/src/features/groups/file-machine.ts).
   Selection keeps a file local until submission, binds a send nonce and
   retries only on user action. Acknowledgement or cancellation releases
@@ -420,7 +429,9 @@ There is no automatic redial. The next user action can open a new socket.
   lengths. Timeout, dismissal or disconnect retires the operation.
   FileView accepts only the current ticket. Preview pixels are drawn on
   a canvas. Leaving the message releases the bitmap and aborts pending
-  reads. Only an explicit download creates a temporary local blob URL.
+  reads. File controls remain active during background group requests,
+  including a read marker triggered by focusing Download. Only an explicit
+  download creates a temporary local blob URL.
 
 - [Server Progress](../crates/clarity-server/src/groups/file_socket.rs)
   belongs to a single authenticated upload. After permission and size

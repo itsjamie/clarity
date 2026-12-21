@@ -153,6 +153,14 @@ test('attachment transfer checks content, preserves drafts and retires deleted p
     await chat.getByRole('button', { name: 'Send file' }).click();
     await expect(recipient.getByText('plans.txt')).toBeVisible({ timeout: 12_000 });
     await expect(recipient.getByRole('button', { name: 'Preview image' })).toHaveCount(0);
+    const textDownload = friend.waitForEvent('download', { timeout: 12_000 });
+    await recipient.getByRole('button', { name: 'Download' }).click();
+    const notes = await textDownload;
+    expect(notes.suggestedFilename()).toBe('plans.txt');
+    const chunks: Buffer[] = [];
+    for await (const chunk of await notes.createReadStream()) chunks.push(chunk as Buffer);
+    expect(Buffer.concat(chunks).toString()).toBe('Game night');
+    await notes.delete();
     page.once('dialog', dialog => dialog.accept());
     await group.getByRole('button', { name: 'Ban', exact: true }).click();
     await expect(recipient).toHaveCount(0);
@@ -1071,6 +1079,31 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     peer.stdin.write('delete\n');
     await expect(chat.getByText('Native updated')).toHaveCount(0, { timeout: 12_000 });
     await expect(chat.getByText('Browser ready')).toBeVisible();
+    const picture = await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const pen = canvas.getContext('2d')!;
+      pen.fillStyle = 'teal';
+      pen.fillRect(0, 0, 640, 360);
+      return canvas.toDataURL();
+    });
+    await chat.getByLabel('Choose attachment').setInputFiles({
+      name: 'browser.png', mimeType: 'image/png', buffer: Buffer.from(picture.split(',')[1]!, 'base64'),
+    });
+    await chat.getByRole('button', { name: 'Send file' }).click();
+    await expect(chat.getByText('File shared')).toBeVisible();
+    peer.stdin.write('files\n');
+    await wait('Files exchanged');
+    const nativeFile = chat.getByRole('listitem').filter({ hasText: 'native.txt' });
+    await expect(nativeFile).toHaveCount(1, { timeout: 12_000 });
+    const saving = page.waitForEvent('download', { timeout: 12_000 });
+    await nativeFile.getByRole('button', { name: 'Download' }).click();
+    const saved = await saving;
+    const output: Buffer[] = [];
+    for await (const chunk of await saved.createReadStream()) output.push(chunk as Buffer);
+    expect(Buffer.concat(output).equals(Buffer.alloc(8193, 'n'))).toBe(true);
+    await saved.delete();
     await chat.getByRole('button', { name: 'Close chat' }).click();
     const inbox = page.getByRole('region', { name: 'Direct messages', exact: true });
     await inbox.getByRole('button', { name: 'Accept DM' }).click();

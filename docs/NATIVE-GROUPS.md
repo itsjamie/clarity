@@ -85,6 +85,20 @@ another device. A successful change returns to the latest page and leaves
 your separate outgoing draft intact.
 Review [who can read stored messages](GROUPS.md#text-channels) before posting.
 
+## Files in chat
+
+Choose **Attach file** on Windows or Linux, review the name and size,
+then choose **Send file**. Linux requires a desktop file chooser portal.
+The app keeps a copy in memory until you send or cancel. Retrying sends
+the same bytes even if the file on disk changed. Closing the chat drops
+your selection. Cancellation cannot retract a completed upload.
+
+Use **Preview image** to view a thumbnail. **Download** saves the
+original under a new name such as `clarity-<uuid>.png` in Downloads
+(or an existing absolute directory specified by `XDG_DOWNLOAD_DIR`).
+The app shows the saved path and never opens the file automatically.
+See [file limits and retention](GROUPS.md#text-channels).
+
 ## Conversation notifications
 
 In **Private groups**, expand **Conversation notifications** to select

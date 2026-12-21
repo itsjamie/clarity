@@ -354,7 +354,17 @@ do not establish a public concurrency or bandwidth guarantee.
   text and file drafts, thumbnail pixels and width, byte-for-byte PNG
   download, text upload, preview removal on deletion and access loss
   after a ban. Actual mobile devices remain unverified.
-- [ ] Phase 5. Desktop attachment controls, notifications and mobile usability.
+- [x] Phase 5. Desktop attachment controls. Windows unit tests cover
+  immutable selections, retry, late picker results, preview retirement,
+  bounded decoding and create-only saves. The Linux desktop targets
+  cross-checked successfully. A Windows native test peer fetched a
+  640-pixel PNG and 384-pixel thumbnail sent by Chromium, then uploaded
+  8,193 bytes twice with the same nonce. Chromium saw one post and
+  verified the downloaded bytes. Two browser profiles also verified a
+  mouse download while marking a new message read.
+- [ ] Phase 5. Exercise the native file dialogs and save locations on
+  interactive Windows and Linux desktops. Verify desktop notifications,
+  tray controls and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a
