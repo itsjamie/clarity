@@ -43,10 +43,21 @@ password, which may have changed since provisioning. In Bash run
 
 Use `--groups` for groups without voice, omit both flags for a guest-only
 host and set `--port` for a different local forward. The check compares
-the provisioned panel queries and alert names to the checkout, queries
-Prometheus through Grafana, and requires finite samples, healthy scrapes
-and inactive rules. A pending alert also fails the check. This exercises
-the data path. Verify visual layout and notification delivery separately.
+panel titles, types, positions, legends, data sources, queries and alert
+names with the checkout. It queries Prometheus through Grafana and
+requires finite samples, healthy scrapes and inactive rules. A pending
+alert also fails the check.
+
+If a provisioned panel differs after an upgrade, check that the mounted
+JSON matches the release. Recreate just the Grafana service with the
+same Compose files and environment to refresh the file mount and reload
+provisioning. Retain the dashboard volume. Repeat the check.
+
+For a layout check, open the six-hour view with data in all panels.
+Scroll to the private group panels to load the lower rows. Check both
+columns at desktop width and the single column at phone width. Verify
+that all eight playback event labels fit and that the signs of an outage
+are readable. Test external notification delivery separately.
 
 ## Private group workload
 

@@ -26,12 +26,12 @@
         {
           "expr": "clarity_rooms",
           "refId": "A",
-          "legendFormat": "rooms"
+          "legendFormat": "Allocated rooms"
         },
         {
           "expr": "clarity_room_limit",
           "refId": "B",
-          "legendFormat": "room_limit"
+          "legendFormat": "Room limit"
         }
       ]
     },
@@ -53,22 +53,22 @@
         {
           "expr": "clarity_presenter_connections",
           "refId": "A",
-          "legendFormat": "presenter_connections"
+          "legendFormat": "Presenters"
         },
         {
           "expr": "clarity_viewer_connections",
           "refId": "B",
-          "legendFormat": "viewer_connections"
+          "legendFormat": "Viewers"
         },
         {
           "expr": "clarity_presence_websockets",
           "refId": "C",
-          "legendFormat": "presence_websockets"
+          "legendFormat": "Presence sockets"
         },
         {
           "expr": "clarity_unauthenticated_websockets",
           "refId": "D",
-          "legendFormat": "unauthenticated_websockets"
+          "legendFormat": "Unauthenticated sockets"
         }
       ]
     },
@@ -90,17 +90,17 @@
         {
           "expr": "rate(clarity_auth_success_total[5m])",
           "refId": "A",
-          "legendFormat": "auth_success_total"
+          "legendFormat": "Successful"
         },
         {
           "expr": "rate(clarity_auth_failure_total[5m])",
           "refId": "B",
-          "legendFormat": "auth_failure_total"
+          "legendFormat": "Failed"
         },
         {
           "expr": "rate(clarity_signaling_resumes_total[5m])",
           "refId": "C",
-          "legendFormat": "signaling_resumes_total"
+          "legendFormat": "Resumed"
         }
       ]
     },
@@ -122,17 +122,17 @@
         {
           "expr": "rate(clarity_room_creations_total[5m])",
           "refId": "A",
-          "legendFormat": "room_creations_total"
+          "legendFormat": "Created"
         },
         {
           "expr": "rate(clarity_rooms_closed_total[5m])",
           "refId": "B",
-          "legendFormat": "rooms_closed_total"
+          "legendFormat": "Closed"
         },
         {
           "expr": "rate(clarity_rooms_expired_total[5m])",
           "refId": "C",
-          "legendFormat": "rooms_expired_total"
+          "legendFormat": "Expired"
         }
       ]
     },
@@ -154,17 +154,17 @@
         {
           "expr": "increase(clarity_http_rate_limited_total[5m])",
           "refId": "A",
-          "legendFormat": "http_rate_limited_total"
+          "legendFormat": "Rate limited"
         },
         {
           "expr": "increase(clarity_http_unavailable_total[5m])",
           "refId": "B",
-          "legendFormat": "http_unavailable_total"
+          "legendFormat": "Unavailable"
         },
         {
           "expr": "increase(clarity_heartbeat_timeouts_total[5m])",
           "refId": "C",
-          "legendFormat": "heartbeat_timeouts_total"
+          "legendFormat": "Heartbeat timeouts"
         }
       ]
     },
@@ -186,12 +186,12 @@
         {
           "expr": "clarity_queued_commands",
           "refId": "A",
-          "legendFormat": "queued_commands"
+          "legendFormat": "Queued commands"
         },
         {
           "expr": "clarity_full_room_queues",
           "refId": "B",
-          "legendFormat": "full_room_queues"
+          "legendFormat": "Full room queues"
         }
       ]
     },
@@ -213,12 +213,12 @@
         {
           "expr": "increase(clarity_ice_refresh_total[5m])",
           "refId": "A",
-          "legendFormat": "ice_refresh_total"
+          "legendFormat": "Credential refreshes"
         },
         {
           "expr": "increase(clarity_ice_restart_signals_total[5m])",
           "refId": "B",
-          "legendFormat": "ice_restart_signals_total"
+          "legendFormat": "Restart signals"
         }
       ]
     },

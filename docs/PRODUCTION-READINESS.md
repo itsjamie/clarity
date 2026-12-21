@@ -493,8 +493,15 @@ do not establish a public concurrency or bandwidth guarantee.
   [Receiver measurements](VOICE-LAB.md#remote-mixed-media-check) show
   three freezes after startup and a peak RTT of 313 ms despite every
   sample passing. Repeat on separate networks under gaming load.
-- [ ] Phase 6. Verify visual dashboard layout and external notification
-  delivery. Confirm billed cost, network handoff and endurance.
+- [x] Phase 6. [Dashboard layout](MONITORING.md) on isolated Hetzner
+  staging with Grafana 12.3.1 and six hours of synthetic Prometheus data.
+  Chromium rendered ten panels and 36 series at 1366×768, 1024×768
+  and 390×844 without clipped legends. Replaced raw counter labels that
+  implied totals on rate and interval panels. The dashboard comparison
+  accepted the provisioned model and rejected six independently altered
+  copies. This used browser viewports and synthetic series.
+- [ ] Phase 6. Verify external notification delivery. Confirm billed
+  cost, network handoff and endurance.
 
 Earlier results below cover guest screen sharing. They do not establish a
 group voice capacity, trial outcome or cost.

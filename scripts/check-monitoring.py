@@ -12,6 +12,18 @@ import sys
 from urllib.parse import urlencode
 
 
+def verify_dashboard(expected, actual):
+    # Grafana adds defaults to provisioned panels. Compare the fields
+    # maintained here, including presentation changes that preserve PromQL.
+    def panels(dashboard):
+        return [(p["id"], p["type"], p["title"], p["gridPos"], p["datasource"]["uid"],
+                 [(t["refId"], t["expr"], t.get("legendFormat")) for t in p["targets"]])
+                for p in dashboard["panels"]]
+
+    if not expected["panels"] or panels(actual) != panels(expected):
+        sys.exit("Provisioned panels differ from this checkout")
+
+
 def check(port, groups, voice):
     password = os.environ["GRAFANA_ADMIN_PASSWORD"]
     auth = base64.b64encode(("admin:" + password).encode()).decode()
@@ -31,15 +43,13 @@ def check(port, groups, voice):
     def prometheus(path):
         return get("datasources/proxy/uid/clarity/api/v1/" + path)["data"]
 
-    def targets(dashboard):
-        return [(panel["id"], panel["datasource"]["uid"], target["expr"])
-                for panel in dashboard["panels"] for target in panel["targets"]]
-
     source = Path(__file__).resolve().parents[1] / "deploy/monitoring/dashboard.json"
-    expected = targets(json.loads(source.read_text(encoding="utf-8")))
-    actual = targets(get("dashboards/uid/clarity-share")["dashboard"])
-    if not expected or actual != expected:
-        sys.exit("Provisioned panels differ from this checkout")
+    dashboard = json.loads(source.read_text(encoding="utf-8"))
+    verify_dashboard(dashboard, get("dashboards/uid/clarity-share")["dashboard"])
+    expected = [(panel["id"], panel["datasource"]["uid"], target["expr"])
+                for panel in dashboard["panels"] for target in panel["targets"]]
+    if not expected:
+        sys.exit("No dashboard queries to verify")
 
     def values(expr):
         result = prometheus("query?" + urlencode({"query": expr}))["result"]
