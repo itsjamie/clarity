@@ -146,6 +146,15 @@ it('does not upgrade a stalled decoder when RTP keeps arriving without loss', ()
   expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
 });
 
+it.each([0, 1])('recovers screen %i despite renewed loss on the other screen', index => {
+  const { viewer, a, b } = watchingBoth();
+  for (const step of [2, 3, 4]) viewer.sampler(audiblePeriod)!(report(step, [10, 10, 0]));
+  for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+  viewer.sampler(audiblePeriod)!(report(5, index === 0 ? [10, 20, 0] : [20, 10, 0]));
+  expect((index === 0 ? a : b).setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  expect((index === 0 ? b : a).setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+});
+
 it('starts a fresh loss interval when rewatching one of two screens', () => {
   const { viewer, a, b } = watchingBoth();
   viewer.watch('b', false);

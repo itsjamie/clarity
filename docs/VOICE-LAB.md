@@ -575,6 +575,24 @@ and recovered in 20.28 s versus 14.33 s. Additional calls missed the
 initial 20 fps requirement or had incomplete meter coverage. These
 runs do not establish a reliable improvement.
 
+Two Windows loopback experiments deferred an upgrade by one healthy
+sample when the other screen was under pressure. Both used the default
+sweep and a continuous minute at 1.2 Mbps. Counting either a stalled
+decoder or at least 5% loss on the other screen yielded 7.544 seconds
+of completed Motion freezes and 12.165 seconds to recover. It also
+failed the independent decoder recovery unit test. Counting only
+packet loss never triggered a deferral during measurement. Window two
+failed, with 10.685 seconds of freezes across all windows and recovery
+in 10.149 seconds. Neither change was retained.
+
+In the second run the proxy dropped three primary Motion packets in
+interval nine. In interval ten it sent 25 packets including 13 markers
+with no new drops. The browser reported zero new loss, zero decoded
+frames and no PLI. Interval eleven recorded one PLI, one decoded
+keyframe and 3.153 seconds of completed freezes. The video stayed at
+540p throughout these samples. Investigate the time to resume decoding
+after a loss burst independently of the layer selection.
+
 Each snapshot reads both publishers and the viewer concurrently.
 `sender` reports Text and `motionSender` reports Motion. Compare the
 cumulative encoded frames in each layer with the interval's received
