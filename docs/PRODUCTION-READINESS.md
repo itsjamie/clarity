@@ -450,8 +450,15 @@ do not establish a public concurrency or bandwidth guarantee.
   at eight seconds and the alert cleared at 28 seconds. The checker
   rejected the outage and a wrong Grafana password, then verified all
   eight rules inactive on the healthy stack.
+- [x] Phase 6. [Mixed WAN traffic and estimated cost](CAPACITY.md#private-group-traffic-and-cost).
+  Ten Chromium profiles, two 1080p presenters and one viewer on one
+  Windows machine passed a 120-second test against the temporary HEL1
+  stack. The network namespace sent 9.75 Mbps across 100 seconds.
+  [Receiver measurements](VOICE-LAB.md#remote-mixed-media-check) show
+  three freezes after startup and a peak RTT of 313 ms despite every
+  sample passing. Repeat on separate networks under gaming load.
 - [ ] Phase 6. Verify visual dashboard layout and external notification
-  delivery. Measure cost, network handoff and endurance.
+  delivery. Confirm billed cost, network handoff and endurance.
 
 Earlier results below cover guest screen sharing. They do not establish a
 group voice capacity, trial outcome or cost.

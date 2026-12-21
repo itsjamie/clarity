@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 
-const [file, duration = '28800'] = process.argv.slice(2);
+const [file, duration = '28800', mode] = process.argv.slice(2);
+if (mode !== undefined && mode !== '--remote') throw Error('Unknown report mode');
+const remote = mode === '--remote';
 const seconds = Number(duration);
 if (!file || !Number.isInteger(seconds) || seconds < 30 || seconds > 28800) {
   throw Error('Expected samples.jsonl and optionally 30 to 28800 seconds');
@@ -29,7 +31,10 @@ const invalid = rows.filter((r, i) => {
       r.packets <= prior.packets || r.freezes < prior.freezes)) ||
     r.mics !== 10 || r.audioPaths.length !== 10 || r.audioPaths.some((n, j) => n !== (j === 2 ? 10 : 9)) ||
     r.screens.length !== 2 || r.screens.some((v, j) => !v.playing || v.width !== 1920 || v.height !== 1080 ||
-      (prior && !(r.fps[j] > 0))) || !(r.dbBytes > 0);
+      (prior && !(r.fps[j] > 0))) || (remote
+      ? r.dbBytes !== undefined || !Number.isFinite(r.resources?.browserCpuSeconds) ||
+        (prior && r.resources.browserCpuSeconds < prior.resources.browserCpuSeconds)
+      : !(r.dbBytes > 0));
 });
 const complete = rows.length === Math.ceil(seconds / interval) + 1 && last.elapsed >= seconds &&
   messages.length === Math.floor(seconds / postInterval) + 1 && last.posts === messages.length;
@@ -53,6 +58,8 @@ console.log(JSON.stringify({
   packets: delta('packets'), lost: delta('lost'), concealed: delta('concealed'), audioSamples: delta('samples'),
   startupFreezes: first.freezes, startupFrozenSeconds: first.frozen,
   freezes: delta('freezes'), frozenSeconds: rounded(delta('frozen')),
-  peakDbBytes: peak(r => r.dbBytes), resources,
+  peakDbBytes: remote ? null : peak(r => r.dbBytes), resources,
+  ...(remote ? { remoteServer: true, browserMeanCores: elapsed
+    ? rounded((last.resources.browserCpuSeconds - first.resources.browserCpuSeconds) / elapsed) : null } : {}),
 }, null, 2));
 if (!complete || invalid.length) process.exitCode = 1;

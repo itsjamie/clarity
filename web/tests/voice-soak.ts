@@ -52,6 +52,9 @@ async function resources(peers: Page[], id: string) {
   const session = await browser.newBrowserCDPSession();
   try {
     const { processInfo } = await session.send('SystemInfo.getProcessInfo');
+    if (process.env.CLARITY_SOAK_REMOTE === '1') {
+      return { browserCpuSeconds: processInfo.reduce((sum, p) => sum + p.cpuTime, 0) };
+    }
     const pids = processInfo.map(p => p.id).filter(n => Number.isSafeInteger(n) && n > 0);
     const sfu = Number(process.env.CLARITY_SOAK_SFU_PID);
     if (!pids.length || !Number.isSafeInteger(sfu) || sfu <= 0) throw Error('Missing lab process');
@@ -96,6 +99,7 @@ export async function sustainCall(peers: Page[], group: string, seconds: number)
   const wall = Date.now();
   for (;;) {
     const readings = await Promise.all(peers.map(sample));
+    const at = new Date().toISOString();
     const elapsed = (performance.now() - start) / 1000;
     const delta = elapsed - lastAt;
     const sum = (key: 'lost' | 'packets' | 'bytes' | 'concealed' | 'samples' | 'frozen' | 'freezes') =>
@@ -123,14 +127,16 @@ export async function sustainCall(peers: Page[], group: string, seconds: number)
       nextPost += seconds < 300 ? 20 : 300;
     }
     if (!healthy) failures++;
-    const sizes = await Promise.all((await readdir(folder)).filter(n => n.startsWith('groups.db'))
+    const remote = process.env.CLARITY_SOAK_REMOTE === '1';
+    const sizes = remote ? [] : await Promise.all((await readdir(folder)).filter(n => n.startsWith('groups.db'))
       .map(async n => (await stat(folder + '/' + n)).size));
     const row = {
-      at: new Date().toISOString(), elapsed, healthy, failures, posts, messageMs, audioPaths,
+      at, elapsed, healthy, failures, posts, messageMs, audioPaths,
       mics: readings.reduce((n, r) => n + r.mics, 0), screens: viewer.screens, fps,
       bytes: sum('bytes'), packets: sum('packets'), lost: sum('lost'), concealed: sum('concealed'), samples: sum('samples'),
       frozen: sum('frozen'), freezes: sum('freezes'), jitterMs: Math.max(...readings.map(r => r.jitter)) * 1000,
-      rttMs: Math.max(...readings.map(r => r.rtt)) * 1000, dbBytes: sizes.reduce((a, b) => a + b, 0),
+      rttMs: Math.max(...readings.map(r => r.rtt)) * 1000,
+      dbBytes: remote ? undefined : sizes.reduce((a, b) => a + b, 0),
       resources: await resources(peers, id),
     };
     await appendFile(log, JSON.stringify(row) + '\n');

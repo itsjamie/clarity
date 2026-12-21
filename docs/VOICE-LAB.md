@@ -639,3 +639,52 @@ Windows records aggregate process counters. Chromium process churn can
 affect CPU and memory deltas. Other platforms only sample browser CPU.
 These loopback measurements cannot establish gaming performance, WAN
 quality, subjective speech quality or VPS capacity.
+
+### Remote mixed media check
+
+Use only a disposable Linux [voice project](DEPLOYMENT.md#optional-group-voice)
+with a fresh database, synthetic users and embedded web assets. Generate
+a disposable group creator on the browser machine from `web/` in Bash.
+
+```bash
+export CLARITY_TEST_GROUP_KEY=$(node -e 'console.log(JSON.stringify(require("node:crypto").generateKeyPairSync("ed25519").privateKey.export({format:"jwk"})))')
+node -e 'console.log(Buffer.from(JSON.parse(process.env.CLARITY_TEST_GROUP_KEY).x,"base64url").toString("base64"))'
+```
+
+Only the printed public key goes to the lab as `GROUPS_CREATOR_KEY`.
+Use development mode, a shared command allowance of 600 and
+`http://127.0.0.1:3187` for the public URL and allowed origin. Publish
+the app only on host loopback port 3187, forward it over SSH to local
+port 3187 and keep the advertised media UDP port reachable. Never use
+the credentials of a real group. In the same browser-side shell run
+
+```bash
+CLARITY_SOAK_REMOTE=1 CLARITY_VOICE_SOAK_SECONDS=120 node scripts/test-voice.mjs
+unset CLARITY_TEST_GROUP_KEY
+node scripts/report-voice-soak.mjs ../target/voice-lab/mixed-RUNID/samples.jsonl 120 --remote
+```
+
+The remote mode skips local servers and reports browser CPU only.
+Measure server resources separately. Sample the app network namespace's
+`/sys/class/net/eth0/statistics/{tx_bytes,rx_bytes}` every second from a
+read-only helper with the same network namespace. Use synchronized UTC
+clocks and select an interval wholly inside the two-share window.
+Remove the disposable project, keys and tunnel after testing.
+
+During the [Helsinki measurement](CAPACITY.md#private-group-traffic-and-cost)
+all 13 samples had 91 active audio paths and two playing 1080p streams.
+Text and motion medians were 10.0 and 30.0 fps. Initial normalized glyph
+fidelity was 0.935. Aggregate inbound RTP was 7.03 Mbps. Receivers
+counted 559,736 packets received and 54 lost. Audio concealment affected
+1,795,014 of 524,203,680 samples (0.34%). Maximum sampled jitter was
+37 ms and RTT peaked at 313 ms (median 123 ms). There were three freezes
+totaling 1.057 seconds after setup, plus a 2.34-second startup freeze.
+Seven messages arrived in 0.87–5.98 seconds (median 1.38). The run passed
+the continuity checks despite the interruption. Test real gaming content,
+more viewers and separate networks before extrapolating.
+
+A separate 30-second run using the remote runner and fresh lab database
+passed all four samples. It recorded 140,113 received packets, zero
+reported losses, zero video freezes and two delivered messages. Audio
+concealment still affected 513,382 of 131,150,880 samples (0.39%).
+Both runs used synthetic audio, so listening tests remain necessary.

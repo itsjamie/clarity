@@ -3,6 +3,48 @@
 The [voice experiment](VOICE-LAB.md) records the separate ten-peer local
 mesh and forwarding results and the [Hetzner WAN trial](VOICE-LAB.md#hetzner-staging-comparison). The room limits below apply to guest shares.
 
+## Private group traffic and cost
+
+On 2026-12-21 a disposable Compose project in Helsinki (HEL1) ran the
+app and LiveKit alongside staging on two x86 vCPUs, about
+4 GB RAM and a 40 GB disk. Each test service was capped at 0.75 CPU.
+Ten synthetic speakers on one Windows computer sent audio. Two also
+presented 1080p canvas sources and one person watched both with one
+display audio track. Signaling went through SSH and media over direct
+UDP. See the [mixed WAN test](VOICE-LAB.md#remote-mixed-media-check).
+
+The shared app and SFU network namespace transmitted 121,888,367 bytes
+and received 44,412,609 bytes in 100 seconds of steady operation.
+That is 9.75 Mbps out and 3.55 Mbps in, including transport overhead.
+The counters exclude other containers and the host's SSH encapsulation.
+One Docker sample showed 30% CPU and 92 MiB for voice, 1% and 12 MiB
+for the debug app. This snapshot cannot establish peak headroom.
+
+| Workload | Outbound Mbps | Decimal GB/hour | 60 hours/month |
+| --- | ---: | ---: | ---: |
+| Ten continuous voices with redundancy, earlier whole-host sample | 8.59 | 3.87 | 232 GB |
+| Ten voices, two shares, one viewer, chat | 9.75 | 4.39 | 263 GB |
+| Same mixed example plus eight more viewers each receiving two 8 Mbps streams | 137.75 | 61.99 | 3,719 GB |
+
+The last row is a bandwidth scenario, untested at that fan-out. It adds
+video payload only. Do not subtract the first row from the second to
+infer screen bitrate. The audio sources and counter boundaries differ.
+Multiply outbound Mbps by 0.45 and monthly call hours for decimal GB.
+Budget separately for content complexity, retries, TURN, guest shares,
+attachments, backups and other services on the same host.
+
+For a comparable [CX23 in Finland](https://www.hetzner.com/cloud/cost-optimized/),
+budget about **€5.99/month before tax** using the
+[June 2026 new-order figure](https://if.codes/blog/hetzner-2026-price-round-decision-sheet)
+of €5.49 plus [one public IPv4](https://docs.hetzner.com/cloud/servers/primary-ips/overview/)
+at €0.50. The examples fit the 20 TB EU allowance in isolation, so
+estimated incremental transfer cost is zero while combined traffic stays
+within it. [Hetzner bills outgoing traffic](https://docs.hetzner.com/cloud/billing/faq/).
+Add the domain, encrypted off-host storage, optional backups and tax.
+Check the actual plan, currency, discounts and usage in the billing
+console before relying on this estimate. Guest OS resources alone cannot
+identify a contract. The experiment used existing capacity.
+
 ## Concurrent group messages
 
 Run `cargo test --locked -p clarity-server --test presence fifteen_writers -- --nocapture`.

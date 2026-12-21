@@ -55,7 +55,11 @@ const duration = Number(process.env.CLARITY_VOICE_SOAK_SECONDS ?? 0);
 if (process.env.CLARITY_VOICE_SOAK_SECONDS !== undefined &&
     (!Number.isInteger(duration) || duration < 30 || duration > 28800 || relay ||
     ['CLARITY_VOICE_MOBILE', 'CLARITY_VOICE_LINK', 'CLARITY_VOICE_NATIVE'].some(key => process.env[key] === '1'))) {
-  throw new Error('Use 30 to 28800 seconds with the isolated local voice lab');
+  throw new Error('Use 30 to 28800 seconds with an isolated voice lab');
+}
+const remote = process.env.CLARITY_SOAK_REMOTE === '1';
+if (remote && (!duration || !process.env.CLARITY_TEST_GROUP_KEY)) {
+  throw new Error('Remote runs require a duration and a disposable group creator key');
 }
 const port = duration ? 17980 : 17880;
 const config = {
@@ -65,11 +69,12 @@ const config = {
 };
 const ready = () => fetch('http://127.0.0.1:' + port + '/', { signal: AbortSignal.timeout(500) })
   .then(r => r.ok).catch(() => false);
-if (await ready()) throw new Error('Voice lab port already in use');
+if (!remote && await ready()) throw new Error('Voice lab port already in use');
 const bin = resolve('../target/voice-lab', process.platform === 'win32' ? 'livekit-server.exe' : 'livekit-server');
-const server = spawn(bin, ['--bind', '127.0.0.1'], { windowsHide: true, stdio: 'ignore',
+await mkdir(resolve('../target/voice-lab'), { recursive: true });
+const server = remote ? undefined : spawn(bin, ['--bind', '127.0.0.1'], { windowsHide: true, stdio: 'ignore',
   env: { ...process.env, LIVEKIT_CONFIG: JSON.stringify(config) } });
-await once(server, 'spawn');
+if (server) await once(server, 'spawn');
 const microphone = resolve('../target/voice-lab', 'mic-' + randomBytes(12).toString('hex') + '.wav');
 try {
   if (duration) {
@@ -79,15 +84,15 @@ try {
     const folder = 'target/voice-lab/' + name;
     await mkdir(resolve('..', folder));
     const binary = folder + '/' + name + ext;
-    await copyFile(resolve('../target/release/clarity-server' + ext), resolve('..', binary));
+    if (server) await copyFile(resolve('../target/release/clarity-server' + ext), resolve('..', binary));
     Object.assign(process.env, {
       CLARITY_VOICE_TEN: '1', CLARITY_VOICE_QUALITY: '1', CLARITY_SOAK_ID: id,
-      CLARITY_SOAK_SFU_PID: String(server.pid), CLARITY_TEST_SERVER_BINARY: normalize(binary),
+      ...(server ? { CLARITY_SOAK_SFU_PID: String(server.pid), CLARITY_TEST_SERVER_BINARY: normalize(binary) } : {}),
     });
     console.log('Mixed media lab', name, duration, 'seconds');
   }
   await writeFile(microphone, microphoneWave(), { flag: 'wx' });
-  for (let i = 0; !(await ready()); i++) {
+  for (let i = 0; server && !(await ready()); i++) {
     if (i >= 60 || server.exitCode !== null) throw new Error('Voice lab did not start');
     await wait(200);
   }
@@ -102,7 +107,7 @@ try {
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
-        CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: duration ? '3190' : '3187',
+        CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: duration && !remote ? '3190' : '3187',
         CLARITY_TEST_WEB_PORT: '5317', TURN_CREDENTIAL_TTL_SECONDS: relay || process.env.CLARITY_VOICE_NATIVE === '1' ? '20' : '3600' },
     });
     const [code] = await once(suite, 'exit');
@@ -112,7 +117,7 @@ try {
     }
   }
 } finally {
-  if (server.exitCode === null && server.signalCode === null) {
+  if (server && server.exitCode === null && server.signalCode === null) {
     const exited = once(server, 'exit');
     server.kill();
     await exited;
