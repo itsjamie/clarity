@@ -217,7 +217,7 @@ fn windows_shell_reports_showing_a_notification_while_minimized() {
         fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
             if self.fixture.poll(ctx, self.activity.try_recv().is_ok()) {
                 self.requested.send(()).unwrap();
-                self.tray.notify(crate::groups::ALERT_MESSAGE.into());
+                self.tray.notify(crate::group_notice::MESSAGE.into());
             }
         }
         fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {

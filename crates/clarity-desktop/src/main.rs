@@ -9,6 +9,7 @@
 mod capture;
 mod chrome;
 mod downloads;
+mod group_notice;
 mod groups;
 mod host;
 mod presence;
@@ -486,23 +487,10 @@ impl eframe::App for ClarityApp {
                 .groups
                 .check_alerts(ctx, &self.state.store, rt.handle())
         {
-            use groups::ALERT_MESSAGE as MESSAGE;
             #[cfg(windows)]
-            self.state.tray.notify(MESSAGE.into());
+            self.state.tray.notify(group_notice::MESSAGE.into());
             #[cfg(target_os = "linux")]
-            rt.spawn(async {
-                use ashpd::desktop::notification::{Notification, NotificationProxy};
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    let proxy = NotificationProxy::new().await?;
-                    proxy
-                        .add_notification(
-                            "clarity-groups",
-                            Notification::new("Clarity Share").body(MESSAGE),
-                        )
-                        .await
-                })
-                .await;
-            });
+            rt.spawn(group_notice::send());
         }
         #[cfg(windows)]
         {

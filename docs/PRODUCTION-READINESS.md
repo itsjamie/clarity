@@ -463,9 +463,16 @@ do not establish a public concurrency or bandwidth guarantee.
   Quiet the linked reader took over silently and requested a notice on the
   second post. Explorer reported both notices displayed via NIN_BALLOONSHOW.
   The delivery test passed in 4.60 seconds on the final run.
+- [x] Phase 5. The cross-compiled Linux [notice module](../crates/clarity-desktop/src/group_notice.rs)
+  ran as an unprivileged user in isolated containers on Hetzner. The
+  GTK portal delivered to Dunst 1.12.2 on Debian 13 and Dunst 1.9.2
+  on Ubuntu 24.04, each on a private Xvfb display. While
+  paused, Dunst queued one notice and displayed none. On resume it
+  displayed one notice with the exact generic title and body. This test
+  invoked the delivery module directly, outside the installed app.
 - [ ] Phase 5. Verify file dialog parenting, focus and sandboxed document
-  access on a Wayland desktop. Verify installed desktop notification
-  delivery from a real message, OS suppression and Linux portal behavior.
+  access on a Wayland desktop. Verify installed app notifications from
+  real messages under Windows and Linux suppression and lock screen policies.
   Confirm a single OS notice across two installed desktops before and
   after handoff. Run the physical iOS and Android trial for permission prompts,
   keyboard overlap, audio routing, lock, sleep and network changes.

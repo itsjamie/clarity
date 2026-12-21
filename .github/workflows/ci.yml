@@ -38,7 +38,9 @@ jobs:
           sudo apt-get install --yes --no-install-recommends \
             coturn \
             dbus-daemon \
+            dunst \
             espeak-ng \
+            fonts-dejavu-core \
             gstreamer1.0-nice \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-base \
@@ -55,6 +57,8 @@ jobs:
             python3-dbus \
             python3-gi \
             xauth \
+            xdg-desktop-portal \
+            xdg-desktop-portal-gtk \
             xvfb \
             pkg-config
 
@@ -126,13 +130,14 @@ jobs:
             speech_survives_opus_and_disappears_on_local_mute -- --ignored --nocapture | tee "$RUNNER_TEMP/voice-speech.log"
           grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/voice-speech.log"
 
-      - name: Exercise global shortcut cancellation on a private D-Bus
+      - name: Exercise global shortcut cancellation and private desktop notifications
         run: |
           set -euo pipefail
           binary=$(cargo test --locked --all-features -p clarity-desktop --bin clarity-gui --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "clarity-gui" and .profile.test) | .executable')
           test -x "$binary"
           /usr/bin/python3 scripts/test-shortcut-portal.py "$binary"
+          bash scripts/test-linux-notice.sh "$binary"
 
       - name: Exercise live group writes on a full filesystem
         run: |

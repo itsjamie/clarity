@@ -126,6 +126,16 @@ then dismisses separate dialogs with Cancel and Escape. It needs no
 existing user session. Repeat on a real Wayland desktop to verify window
 parenting, focus and access through a sandboxed document portal.
 
+For Linux group notifications, run `bash scripts/test-linux-notice.sh "$binary"`
+with the desktop test binary. Install Xvfb, xauth, dbus-run-session,
+xdg-desktop-portal, xdg-desktop-portal-gtk, Dunst, python3-dbus and a
+desktop font. The script runs on a private X11 display and session bus.
+It pauses Dunst before sending the desktop notice through the portal,
+requires one queued notice and zero displayed, then resumes delivery.
+It checks the displayed notice in Dunst history for the exact title and
+generic body. Separately check the installed app under your desktop's
+notification policy and on the lock screen.
+
 Run the following on an interactive Windows test machine. The process-mix
 test uses muted fixture applications and inserts known signals before mixing.
 Run without an `XDG_DOWNLOAD_DIR` override. The picker test creates one

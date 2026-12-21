@@ -14,7 +14,6 @@ pub(crate) mod alert_fixture;
 #[path = "group_alerts.rs"]
 mod alerts;
 
-pub(crate) const ALERT_MESSAGE: &str = "New activity in Groups. Open Clarity to read it.";
 #[path = "channel_chat.rs"]
 mod channel_chat;
 #[path = "channel_notifications.rs"]
