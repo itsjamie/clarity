@@ -609,7 +609,13 @@ impl eframe::App for ClarityApp {
                             .as_ref()
                             .filter(|_| !self.offline_mode())
                             .map(|rt| rt.handle());
-                        self.groups.show(ui, &self.pal, &self.state.store, runtime);
+                        self.groups.show(
+                            ui,
+                            &self.pal,
+                            &self.state.store,
+                            runtime,
+                            matches!(self.state.session, Session::None),
+                        );
                     }
                     Screen::Settings => screens::settings(ui, &self.pal, &mut self.state),
                 },

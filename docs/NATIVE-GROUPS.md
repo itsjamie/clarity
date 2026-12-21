@@ -38,8 +38,33 @@ Under **Members**, use the controls for your role to manage membership,
 transfer ownership or leave. Under **Manage channels and invites**, type
 a new name and select Rename beside a channel or Rename group. See
 [group permissions](GROUPS.md) for the effects of removal and transfer.
-The desktop client manages channels. Messaging and native voice are pending.
-Experimental [browser voice](GROUPS.md#browser-voice) requires a separate SFU. Guest screen sharing uses the existing room flow.
+
+## Voice
+
+When the server [enables voice](VOICE-LAB.md#opt-in-clarity-integration),
+select **Join voice** beside a channel. Listen through the system output.
+Use **Unmute microphone** to speak through the default microphone.
+**Mute microphone** stops sending your voice. If capture cannot start,
+you can keep listening or retry. The voice server can access call audio.
+
+**Deafen** silences incoming voice and mutes your microphone. **Undeafen**
+restores incoming voice and keeps your microphone muted. Adjust each
+participant's slider between 0% and 200% or choose **Mute for me**.
+Release the slider to apply the level. **Unmute for me** restores the
+previous level. These controls affect only your playback and reset
+when you or the participant leave.
+
+The controls stay above the group list, including during refresh.
+Select **Leave voice** before joining a different channel. Leaving Groups
+or switching accounts ends the call. Leave any active screen-sharing
+room before joining voice. Avoid capturing system audio from another app
+while in voice because it can include the call.
+
+This experimental build uses the system defaults with WASAPI on
+Windows or PulseAudio on Linux. A lost connection ends the call.
+Rejoin manually and unmute again. Use headphones to avoid feeding
+speaker output into the microphone. Native echo cancellation, device
+selection, push-to-talk and automatic recovery are still pending.
 
 ## Personal blocks
 

@@ -75,7 +75,19 @@ do not establish a public concurrency or bandwidth guarantee.
 - [x] Persistent desktop Groups connection. Nine client integration
   tests and nine desktop group tests passed on Windows. They cover idle
   pings, revoked authority on a reused socket, stale replies and leaving
-  during a pending command. Native voice media remains outstanding.
+  during a pending command.
+- [x] [Native voice interoperability](VOICE-LAB.md#native-interoperability).
+  Windows Chromium and GStreamer exchanged synthetic audio through the
+  local SFU. Tested late unmute, local mute, microphone mute, deafen,
+  restoration and eviction. Desktop controls have transition tests.
+  Local verification passed 477 workspace tests (ten ignored), 368 web
+  tests, workspace Clippy, formatting, lint, types and production build.
+  Seven browser scenarios and one native interoperability scenario passed
+  on separate fresh servers. Combining them hit the default 60 Groups
+  connections per IP per minute from loopback. The limit remains unchanged.
+- [ ] Native device selection and processing, push-to-talk and shortcuts,
+  speaking indicators, automatic recovery, forced TURN and Linux playback.
+  Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
   forced TURN, sustained WAN quality, headroom and actual plan costs.

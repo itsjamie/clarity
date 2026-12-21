@@ -340,6 +340,37 @@ There is no automatic redial. The next user action can open a new socket.
 
 ## Group voice
 
+- [Desktop voice controls](../crates/clarity-desktop/src/group_voice.rs)
+  accept a new session from Idle or Ended. Joining becomes Muted on
+  connection. Explicit unmute enters Opening, then Live on publication or
+  InputFailed for listen-only retry. Muting waits for the worker to
+  confirm mute. A lost worker or failed command submission ends the call.
+  Leaving, changing identities or closing Groups drops the session and
+  its private event receiver. A new join always starts muted.
+  Deafen waits in Deafening for Deafened. Undeafen waits in Restoring
+  for Listening and returns to Muted. Each remote participant has a
+  separate Volume. Dragging previews the value until release. Muted
+  retains the previous percentage and restores it on local unmute.
+  The mix applies only to the current participant session.
+
+- [Native voice](../crates/clarity-client/src/voice.rs) owns a dedicated
+  Groups socket, signaling socket and subscriber per call. Joining waits
+  for subscriber ICE before Listening. Unmute refreshes authorization
+  before creating a sender. Announcing waits for the matching track ID,
+  Offered for an answer and Connecting for publisher ICE. The three
+  stages share a 15-second deadline. Active can be muted to Silent.
+  Deafen moves Listening to Deafened or Sending to Paused with a silent
+  sender. Undeafen restores only listening. A new call never reuses media.
+  Heartbeat moves Ready to Waiting on ping and returns only for a matching
+  pong before expiry. Timeout, policy eviction and disconnection end the
+  call. Neither side silently retries microphone capture.
+- [Native mix](../crates/clarity-media/src/voice_rx.rs) starts Listening
+  at unity gain. Deafened silences present and incoming tracks while
+  retaining changes to individual volumes. Leaving removes the session
+  settings. The [publisher](../crates/clarity-media/src/voice_tx.rs)
+  gates audio before suspending capture. Both reuse CandidateQueue to
+  hold early ICE candidates until the remote description is installed.
+
 - [Server admission](../crates/clarity-server/src/groups/voice.rs) starts in
   `Issued` after a membership check. A matching, unexpired token upgrades
   once to `Connected`. Expiry, socket loss, leave, switch, revoked authority

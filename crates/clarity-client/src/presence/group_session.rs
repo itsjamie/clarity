@@ -10,6 +10,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber;
 
 const DEADLINE: Duration = Duration::from_secs(15);
 type Reply = Result<GroupReply, GroupError>;
@@ -38,7 +39,11 @@ impl GroupSession {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(1);
         let worker = rt.spawn(async move {
-            serve(config, primary, receiver, &wake).await;
+            // Spawned workers do not inherit the caller's trace suppression.
+            // Group frames contain invitation, recovery and voice credentials.
+            serve(config, primary, receiver, &wake)
+                .with_subscriber(tracing::subscriber::NoSubscriber::default())
+                .await;
             wake();
         });
         Self { sender, worker }

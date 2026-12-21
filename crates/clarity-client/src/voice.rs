@@ -1,0 +1,767 @@
+//! Audio-only LiveKit signaling over a Clarity-controlled group lease.
+//! A call owns its sockets and media, including during negotiation.
+use crate::presence::{GroupSession, PresenceConfig};
+pub use clarity_media::{VoiceInput, VoiceOutput};
+use clarity_media::{VoicePublisher, VoiceReceiver, VoiceRxEvent, VoiceTxEvent};
+use clarity_protocol::{GroupCommand, GroupReply, IceConfiguration};
+use futures_util::{SinkExt, StreamExt};
+use livekit_protocol::{
+    self as lk, SignalTarget, signal_request::Message as Out, signal_response::Message as In,
+};
+use prost::Message as _;
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest, http::header::ORIGIN},
+};
+use tracing::instrument::WithSubscriber;
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Result<T> = std::result::Result<T, &'static str>;
+const LOST: &str = "voice signaling ended";
+const INVALID: &str = "unexpected voice signal";
+const WAIT: Duration = Duration::from_secs(15);
+
+pub enum VoiceCommand {
+    Unmute(VoiceInput),
+    Mute,
+    Deafen(bool),
+    Volume { sid: String, level: f64 },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct VoicePeer {
+    pub sid: String,
+    pub code: String,
+}
+impl std::fmt::Debug for VoicePeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VoicePeer { .. }")
+    }
+}
+
+struct Roster {
+    local: String,
+    peers: std::collections::BTreeMap<String, VoicePeer>,
+}
+impl Roster {
+    fn update(&mut self, participants: Vec<lk::ParticipantInfo>) -> Vec<VoicePeer> {
+        for participant in participants {
+            let sid = &participant.sid;
+            if sid == &self.local || sid.is_empty() || sid.len() > 128 {
+                continue;
+            }
+            if participant.state() == lk::participant_info::State::Disconnected {
+                self.peers.remove(sid);
+            } else if let Some(code) = clarity_protocol::code::normalize(&participant.name)
+                && (self.peers.len() < 128 || self.peers.contains_key(sid))
+            {
+                self.peers.insert(
+                    sid.clone(),
+                    VoicePeer {
+                        sid: sid.clone(),
+                        code,
+                    },
+                );
+            }
+        }
+        self.peers.values().cloned().collect()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum VoiceEvent {
+    Connected,
+    Publishing,
+    Muted,
+    Audio,
+    Deafened,
+    Listening,
+    Roster(Vec<VoicePeer>),
+    InputFailed,
+    Ended,
+}
+
+// Only a weak reference crosses into the UI. A synchronous gain cut
+// must not wait for SDP, ICE or a blocked signaling write.
+#[derive(Clone, Default)]
+struct MicGate(Arc<Mutex<Weak<VoicePublisher>>>);
+impl MicGate {
+    fn silence(&self) {
+        if let Some(publisher) = self.0.lock().expect("voice gate").upgrade() {
+            publisher.silence()
+        }
+    }
+    fn bind(&self, media: &Arc<VoicePublisher>) {
+        *self.0.lock().expect("voice gate") = Arc::downgrade(media);
+    }
+}
+
+struct Events<F> {
+    gate: MicGate,
+    tx: mpsc::UnboundedSender<VoiceEvent>,
+    wake: F,
+}
+impl<F: Fn()> Events<F> {
+    fn emit(&self, event: VoiceEvent) {
+        if self.tx.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+/// One handle per call. Its private event stream cannot feed a later call.
+pub struct VoiceCall {
+    gate: MicGate,
+    commands: mpsc::Sender<VoiceCommand>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for VoiceCall {
+    fn drop(&mut self) {
+        self.gate.silence();
+        self.task.abort();
+    }
+}
+
+impl VoiceCall {
+    pub fn start(
+        rt: &Handle,
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
+        group_id: String,
+        channel_id: String,
+        output: VoiceOutput,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, mpsc::UnboundedReceiver<VoiceEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (commands, mut input) = mpsc::channel(4);
+        let gate = MicGate::default();
+        let events = Events {
+            tx,
+            wake,
+            gate: gate.clone(),
+        };
+        let task = rt.spawn(async move {
+            // Tungstenite trace can include complete requests and SDP.
+            let result = run(
+                config, primary, group_id, channel_id, output, &mut input, &events,
+            )
+            .with_subscriber(tracing::subscriber::NoSubscriber::default())
+            .await;
+            if let Err(reason) = result {
+                tracing::debug!(reason, "voice ended");
+            }
+            events.emit(VoiceEvent::Ended);
+        });
+        (
+            Self {
+                gate,
+                commands,
+                task,
+            },
+            rx,
+        )
+    }
+
+    /// An undeliverable mute must terminate the call.
+    pub fn send(&self, command: VoiceCommand) -> bool {
+        if matches!(command, VoiceCommand::Mute | VoiceCommand::Deafen(true)) {
+            self.gate.silence();
+        }
+        if self.commands.try_send(command).is_ok() {
+            true
+        } else {
+            self.gate.silence();
+            self.task.abort();
+            false
+        }
+    }
+}
+
+async fn run(
+    config: PresenceConfig,
+    primary: Option<[u8; 32]>,
+    group_id: String,
+    channel_id: String,
+    output: VoiceOutput,
+    commands: &mut mpsc::Receiver<VoiceCommand>,
+    events: &Events<impl Fn() + Sync>,
+) -> Result<()> {
+    let mut url = url::Url::parse(&config.url).map_err(|_| INVALID)?;
+    let origin = config.origin.clone();
+    let groups = GroupSession::start(&Handle::current(), config, primary, || {});
+    let (tx, rx) = oneshot::channel();
+    groups
+        .submit(
+            GroupCommand::JoinVoice {
+                group_id: group_id.clone(),
+                channel_id: channel_id.clone(),
+            },
+            tx,
+        )
+        .map_err(|_| LOST)?;
+    let Ok(Ok(Ok(GroupReply::VoiceJoined {
+        token,
+        ice: Some(ice),
+        group_id: g,
+        channel_id: c,
+        ..
+    }))) = timeout(WAIT, rx).await
+    else {
+        return Err("voice admission failed");
+    };
+    if g != group_id || c != channel_id {
+        return Err(INVALID);
+    }
+    url.set_path("/api/v1/voice/rtc");
+    url.set_query(None);
+    url.query_pairs_mut()
+        .append_pair("access_token", &token)
+        .append_pair("protocol", "12")
+        .append_pair("auto_subscribe", "1");
+    let mut req = url.as_str().into_client_request().map_err(|_| INVALID)?;
+    req.headers_mut()
+        .insert(ORIGIN, origin.parse().map_err(|_| INVALID)?);
+    let connected = async {
+        let (mut socket, _) = timeout(WAIT, tokio_tungstenite::connect_async(req))
+            .await
+            .map_err(|_| LOST)?
+            .map_err(|_| "voice proxy refused connection")?;
+        let In::Join(join) = timeout(WAIT, receive(&mut socket))
+            .await
+            .map_err(|_| LOST)??
+        else {
+            return Err("voice join rejected");
+        };
+        if !join.subscriber_primary
+            || join.participant.is_none()
+            || join
+                .client_configuration
+                .is_some_and(|c| c.force_relay() == lk::ClientConfigSetting::Enabled)
+        {
+            return Err("unsupported voice transport");
+        }
+        let mut roster = Roster {
+            local: join.participant.ok_or(INVALID)?.sid,
+            peers: Default::default(),
+        };
+        events.emit(VoiceEvent::Roster(roster.update(join.other_participants)));
+        drive(&mut socket, ice, output, commands, events, roster, &groups).await
+    };
+    tokio::select! {
+        biased;
+        _ = groups.closed() => Err("voice authorization ended"),
+        result = connected => result,
+    }
+}
+
+async fn receive(socket: &mut Socket) -> Result<In> {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Binary(data))) => {
+                return lk::SignalResponse::decode(data)
+                    .ok()
+                    .and_then(|s| s.message)
+                    .ok_or(INVALID);
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return Err(LOST),
+        }
+    }
+}
+async fn send(socket: &mut Socket, message: Out) -> Result<()> {
+    let bytes = lk::SignalRequest {
+        message: Some(message),
+    }
+    .encode_to_vec();
+    timeout(
+        Duration::from_secs(3),
+        socket.send(Message::Binary(bytes.into())),
+    )
+    .await
+    .map_err(|_| LOST)?
+    .map_err(|_| LOST)
+}
+
+fn trickle(target: SignalTarget, line: u32, value: String) -> Out {
+    Out::Trickle(lk::TrickleRequest {
+        candidate_init: serde_json::json!({"candidate":value,"sdpMLineIndex":line}).to_string(),
+        target: target.into(),
+        r#final: false,
+    })
+}
+
+fn track_id(sdp: &str) -> Option<String> {
+    sdp.lines()
+        .filter_map(|l| l.strip_prefix("a="))
+        .find_map(|line| {
+            let (_, id) = line.split_once("msid:clarity-voice ")?;
+            Some(id.split_whitespace().next()?.to_owned())
+        })
+}
+
+/// After explicit unmute opens a microphone the publisher sends
+/// AddTrack. Only the matching acknowledgment moves Announcing to Offered.
+/// Answer starts Connecting. Publisher ICE activates the publication. Mute moves Active to Silent, unmute
+/// resumes it. Cancellation during negotiation ends this call. Any error
+/// drops both transports. There is no automatic microphone restart.
+enum Publication {
+    Announcing {
+        cid: String,
+        offer: String,
+        deadline: Instant,
+    },
+    Offered {
+        sid: String,
+        deadline: Instant,
+    },
+    Connecting {
+        sid: String,
+        deadline: Instant,
+    },
+    Active {
+        sid: String,
+    },
+    Silent {
+        sid: String,
+    },
+}
+impl Publication {
+    fn published(&mut self, id: &str, sid: String) -> Result<String> {
+        let Self::Announcing {
+            cid,
+            offer,
+            deadline,
+        } = self
+        else {
+            return Err(INVALID);
+        };
+        if cid != id || sid.is_empty() {
+            return Err(INVALID);
+        }
+        let sdp = std::mem::take(offer);
+        *self = Self::Offered {
+            sid,
+            deadline: *deadline,
+        };
+        Ok(sdp)
+    }
+    fn answered(&mut self) -> Result<()> {
+        let Self::Offered { sid, deadline } = self else {
+            return Err(INVALID);
+        };
+        *self = Self::Connecting {
+            sid: std::mem::take(sid),
+            deadline: *deadline,
+        };
+        Ok(())
+    }
+    fn activate(&mut self) -> Result<()> {
+        let Self::Connecting { sid, .. } = self else {
+            return Err(INVALID);
+        };
+        *self = Self::Active {
+            sid: std::mem::take(sid),
+        };
+        Ok(())
+    }
+    fn mute(&mut self, muted: bool) -> Result<String> {
+        let sid = match (&*self, muted) {
+            (Self::Active { sid }, true) | (Self::Silent { sid }, false) => sid.clone(),
+            _ => return Err(INVALID),
+        };
+        *self = if muted {
+            Self::Silent { sid: sid.clone() }
+        } else {
+            Self::Active { sid: sid.clone() }
+        };
+        Ok(sid)
+    }
+}
+
+struct Sender {
+    media: Arc<VoicePublisher>,
+    events: mpsc::UnboundedReceiver<VoiceTxEvent>,
+    state: Publication,
+}
+
+/// Joining waits for subscriber ICE. Connected starts Listening. Only
+/// unmute can create a sender. Leave, eviction and media errors terminate
+/// this instance. The next instance always starts with a new ticket.
+enum Call<T> {
+    Joining(Instant),
+    Listening,
+    Sending(T),
+    Deafened,
+    Paused(T),
+}
+impl<T> Call<T> {
+    fn connected(&mut self) -> bool {
+        if matches!(self, Self::Joining(_)) {
+            *self = Self::Listening;
+            true
+        } else {
+            false
+        }
+    }
+    fn deafen(&mut self, deafen: bool) -> Result<()> {
+        *self = match (std::mem::replace(self, Self::Listening), deafen) {
+            (Self::Listening, true) => Self::Deafened,
+            (Self::Sending(tx), true) => Self::Paused(tx),
+            (Self::Paused(tx), false) => Self::Sending(tx),
+            (Self::Deafened, false) => Self::Listening,
+            (previous, _) => {
+                *self = previous;
+                return Err(INVALID);
+            }
+        };
+        Ok(())
+    }
+}
+impl Call<Box<Sender>> {
+    fn sender(&mut self) -> Result<&mut Sender> {
+        match self {
+            Self::Sending(sender) => Ok(sender),
+            _ => Err(INVALID),
+        }
+    }
+    async fn next(&mut self) -> Result<VoiceTxEvent> {
+        match self {
+            Self::Sending(sender) | Self::Paused(sender) => match sender.state {
+                Publication::Announcing { deadline, .. }
+                | Publication::Connecting { deadline, .. }
+                | Publication::Offered { deadline, .. } => {
+                    tokio::time::timeout_at(deadline, sender.events.recv())
+                        .await
+                        .map_err(|_| "publisher timeout")?
+                        .ok_or(LOST)
+                }
+                _ => sender.events.recv().await.ok_or(LOST),
+            },
+            Self::Joining(at) => {
+                tokio::time::sleep_until(*at).await;
+                Err("subscriber timeout")
+            }
+            Self::Listening | Self::Deafened => std::future::pending().await,
+        }
+    }
+}
+
+/// Ready sends one ping on the next tick. Waiting requires that ping's
+/// echoed timestamp before the deadline. Stale pongs do nothing and
+/// timeout is terminal, even if unrelated messages keep arriving.
+#[derive(Default)]
+enum Heartbeat {
+    #[default]
+    Ready,
+    Waiting {
+        stamp: i64,
+        deadline: Instant,
+    },
+}
+impl Heartbeat {
+    fn tick(&mut self, now: Instant, stamp: i64) -> Result<Option<Out>> {
+        match self {
+            Self::Ready => {
+                *self = Self::Waiting {
+                    stamp,
+                    deadline: now + WAIT,
+                };
+                Ok(Some(Out::PingReq(lk::Ping {
+                    timestamp: stamp,
+                    rtt: 0,
+                })))
+            }
+            Self::Waiting { deadline, .. } if now >= *deadline => Err("voice heartbeat timeout"),
+            _ => Ok(None),
+        }
+    }
+    fn pong(&mut self, now: Instant, echo: i64) {
+        if matches!(self, Self::Waiting{stamp,deadline} if *stamp==echo && now<*deadline) {
+            *self = Self::Ready;
+        }
+    }
+}
+
+async fn drive(
+    socket: &mut Socket,
+    ice: IceConfiguration,
+    output: VoiceOutput,
+    commands: &mut mpsc::Receiver<VoiceCommand>,
+    events: &Events<impl Fn() + Sync>,
+    mut roster: Roster,
+    groups: &GroupSession,
+) -> Result<()> {
+    let (receiver, mut incoming) =
+        VoiceReceiver::new(&ice, output).map_err(|_| "receiver unavailable")?;
+    let mut call = Call::Joining(Instant::now() + WAIT);
+    let mut heartbeat = Heartbeat::default();
+    let mut ping = tokio::time::interval(Duration::from_secs(5));
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        enum Input {
+            Tick,
+            Command(VoiceCommand),
+            Publisher(VoiceTxEvent),
+            Subscriber(VoiceRxEvent),
+            Signal(Box<In>),
+        }
+        let input = tokio::select! {
+            _ = ping.tick() => Input::Tick,
+            command = commands.recv() => Input::Command(command.ok_or(LOST)?),
+            event = call.next() => Input::Publisher(event?),
+            event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
+            signal = receive(socket) => Input::Signal(Box::new(signal?)),
+        };
+        match input {
+            Input::Tick => {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+                if let Some(packet) = heartbeat.tick(Instant::now(), now as i64)? {
+                    send(socket, packet).await?;
+                }
+            }
+            Input::Command(command) => match command {
+                VoiceCommand::Unmute(input) if matches!(call, Call::Listening) => {
+                    // A listener can wait hours before first speaking. Recheck
+                    // membership and request fresh TURN credentials before capture.
+                    let (tx, rx) = oneshot::channel();
+                    groups
+                        .submit(GroupCommand::RefreshVoice, tx)
+                        .map_err(|_| LOST)?;
+                    let Ok(Ok(Ok(GroupReply::VoiceRefreshed { ice, .. }))) =
+                        timeout(WAIT, rx).await
+                    else {
+                        return Err("voice renewal denied");
+                    };
+                    let Ok((media, rx)) = VoicePublisher::new(&ice, input) else {
+                        events.emit(VoiceEvent::InputFailed);
+                        continue;
+                    };
+                    let media = Arc::new(media);
+                    events.gate.bind(&media);
+                    let Ok(offer) = media.offer().await else {
+                        events.emit(VoiceEvent::InputFailed);
+                        continue;
+                    };
+                    let cid = track_id(&offer).ok_or("missing microphone track")?;
+                    send(
+                        socket,
+                        Out::AddTrack(lk::AddTrackRequest {
+                            cid: cid.clone(),
+                            name: "microphone".into(),
+                            r#type: lk::TrackType::Audio.into(),
+                            source: lk::TrackSource::Microphone.into(),
+                            disable_red: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                    call = Call::Sending(Box::new(Sender {
+                        media,
+                        events: rx,
+                        state: Publication::Announcing {
+                            cid,
+                            offer,
+                            deadline: Instant::now() + WAIT,
+                        },
+                    }));
+                }
+                VoiceCommand::Volume { sid, level } => {
+                    if roster.peers.contains_key(&sid) {
+                        receiver.set_volume(&sid, level)
+                    }
+                }
+                VoiceCommand::Deafen(value) => {
+                    if value
+                        && let Call::Sending(sender) = &mut call
+                        && matches!(sender.state, Publication::Active { .. })
+                    {
+                        let sid = sender.state.mute(true)?;
+                        sender.media.set_muted(true);
+                        send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await?;
+                    }
+                    call.deafen(value)?;
+                    receiver.set_deafened(value);
+                    events.emit(if value {
+                        VoiceEvent::Deafened
+                    } else {
+                        VoiceEvent::Listening
+                    });
+                }
+                command => {
+                    let muted = matches!(command, VoiceCommand::Mute);
+                    let sender = call.sender()?;
+                    let sid = sender.state.mute(muted)?;
+                    sender.media.set_muted(muted);
+                    send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted })).await?;
+                    events.emit(if muted {
+                        VoiceEvent::Muted
+                    } else {
+                        VoiceEvent::Publishing
+                    });
+                }
+            },
+            Input::Publisher(event) => match event {
+                VoiceTxEvent::Candidate { line, value } => {
+                    send(socket, trickle(SignalTarget::Publisher, line, value)).await?
+                }
+                VoiceTxEvent::Connected => {
+                    call.sender()?.state.activate()?;
+                    events.emit(VoiceEvent::Publishing);
+                }
+                VoiceTxEvent::Failed => return Err("publisher failed"),
+            },
+            Input::Subscriber(event) => match event {
+                VoiceRxEvent::Candidate { line, value } => {
+                    send(socket, trickle(SignalTarget::Subscriber, line, value)).await?
+                }
+                VoiceRxEvent::Connected => {
+                    if call.connected() {
+                        events.emit(VoiceEvent::Connected)
+                    }
+                }
+                VoiceRxEvent::Audio { .. } => events.emit(VoiceEvent::Audio),
+                VoiceRxEvent::Failed => return Err("receiver failed"),
+            },
+            Input::Signal(signal) => match *signal {
+                In::PongResp(response) => {
+                    heartbeat.pong(Instant::now(), response.last_ping_timestamp)
+                }
+                In::Update(update) => {
+                    for p in &update.participants {
+                        if p.state() == lk::participant_info::State::Disconnected {
+                            receiver.set_volume(&p.sid, 1.0);
+                        }
+                    }
+                    events.emit(VoiceEvent::Roster(roster.update(update.participants)));
+                }
+                In::Offer(offer) => {
+                    let sdp = receiver
+                        .answer(&offer.sdp)
+                        .await
+                        .map_err(|_| "subscriber offer rejected")?;
+                    send(
+                        socket,
+                        Out::Answer(lk::SessionDescription {
+                            r#type: "answer".into(),
+                            sdp,
+                            id: offer.id,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                }
+                In::TrackPublished(track) => {
+                    let sdp = call
+                        .sender()?
+                        .state
+                        .published(&track.cid, track.track.ok_or(INVALID)?.sid)?;
+                    send(
+                        socket,
+                        Out::Offer(lk::SessionDescription {
+                            r#type: "offer".into(),
+                            sdp,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                }
+                In::Answer(answer) => {
+                    let sender = call.sender()?;
+                    sender.state.answered()?;
+                    sender
+                        .media
+                        .answer(&answer.sdp)
+                        .await
+                        .map_err(|_| "publisher answer rejected")?;
+                }
+                In::Trickle(t) if !t.candidate_init.is_empty() => {
+                    let init: serde_json::Value =
+                        serde_json::from_str(&t.candidate_init).map_err(|_| INVALID)?;
+                    let Some(value) = init["candidate"].as_str().filter(|v| !v.is_empty()) else {
+                        continue;
+                    };
+                    let line = u32::try_from(init["sdpMLineIndex"].as_u64().unwrap_or(0))
+                        .map_err(|_| INVALID)?;
+                    match SignalTarget::try_from(t.target).map_err(|_| INVALID)? {
+                        SignalTarget::Subscriber => receiver.candidate(line, value),
+                        SignalTarget::Publisher => call.sender()?.media.candidate(line, value),
+                    }
+                }
+                In::Leave(_) | In::TrackUnpublished(_) | In::Mute(_) => {
+                    return Err("voice policy changed");
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_matching_voice_pongs_before_deadline_rearm_the_heartbeat() {
+        let mut pulse = Heartbeat::default();
+        let now = Instant::now();
+        assert!(pulse.tick(now, 13).unwrap().is_some());
+        pulse.pong(now, 12);
+        assert!(pulse.tick(now, 14).unwrap().is_none());
+        pulse.pong(now, 13);
+        assert!(pulse.tick(now, 15).unwrap().is_some());
+        pulse.pong(now + WAIT, 15);
+        assert!(pulse.tick(now + WAIT, 16).is_err());
+    }
+    #[test]
+    fn publisher_requires_its_own_acknowledgment_and_never_unmutes_on_a_stale_answer() {
+        let mut p = Publication::Announcing {
+            cid: "id".into(),
+            offer: "sdp".into(),
+            deadline: Instant::now() + WAIT,
+        };
+        assert!(p.activate().is_err());
+        assert!(p.published("old", "s".into()).is_err());
+        assert!(p.published("id", String::new()).is_err());
+        assert_eq!(p.published("id", "sid".into()).unwrap(), "sdp");
+        assert!(p.mute(false).is_err());
+        assert!(p.activate().is_err());
+        p.answered().unwrap();
+        assert!(p.answered().is_err());
+        p.activate().unwrap();
+        assert_eq!(p.mute(true).unwrap(), "sid");
+        assert!(p.activate().is_err());
+        assert_eq!(p.mute(false).unwrap(), "sid");
+    }
+    #[test]
+    fn deafen_keeps_the_existing_sender_and_never_opens_one() {
+        let mut call = Call::<u32>::Listening;
+        call.deafen(true).unwrap();
+        assert!(matches!(call, Call::Deafened));
+        assert!(call.deafen(true).is_err());
+        call.deafen(false).unwrap();
+        assert!(matches!(call, Call::Listening));
+        call = Call::Sending(7);
+        call.deafen(true).unwrap();
+        assert!(matches!(call, Call::Paused(7)));
+        call.deafen(false).unwrap();
+        assert!(matches!(call, Call::Sending(7)));
+    }
+    #[test]
+    fn only_first_subscriber_connection_reports_listening() {
+        let mut call = Call::Joining(Instant::now());
+        assert!(call.connected());
+        assert!(!call.connected());
+        assert!(call.sender().is_err());
+    }
+}

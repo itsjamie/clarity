@@ -116,7 +116,7 @@ jobs:
         run: pnpm exec playwright install --with-deps chromium
 
       - name: Build native peers for browser interoperability
-        run: cargo build --locked -p clarity-client --bin clarity --example browser_viewer
+        run: cargo build --locked -p clarity-client --bin clarity --example browser_viewer --example voice_peer
 
       - name: Verify browser to native media across TURN rotation
         run: bash deploy/coturn/test-relay.sh mixed
@@ -133,6 +133,10 @@ jobs:
         run: |
           bash ../scripts/install-voice-lab.sh
           node scripts/test-voice.mjs
+
+      - name: Verify browser and native voice after credential expiry
+        working-directory: web
+        run: CLARITY_VOICE_NATIVE=1 node scripts/test-voice.mjs
 
   container:
     runs-on: ubuntu-latest

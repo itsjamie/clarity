@@ -40,6 +40,10 @@ mod playback;
 mod rate;
 mod stats;
 mod teardown;
+mod voice_rx;
+mod voice_tx;
+pub use voice_rx::{VoiceOutput, VoiceReceiver, VoiceRxEvent};
+pub use voice_tx::{VoiceInput, VoicePublisher, VoiceTxEvent};
 
 #[cfg(windows)]
 pub use audio_sessions::{

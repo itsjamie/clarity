@@ -1,6 +1,25 @@
 use clarity_protocol::IceConfiguration;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
+/// libnice normally excludes loopback. The synthetic voice lab binds
+/// LiveKit exclusively to 127.0.0.1 and must never send media off-host.
+pub(crate) fn loopback_only(peer: &gstreamer::Element) -> Result<(), String> {
+    use gstreamer::{glib, prelude::*};
+    // Standalone media tests may reach libnice before any signaling
+    // socket has initialized Winsock.
+    #[cfg(windows)]
+    let _socket =
+        std::net::UdpSocket::bind("127.0.0.1:0").map_err(|_| "Cannot bind voice loopback")?;
+    let agent = peer.property::<glib::Object>("ice-agent");
+    if glib::subclass::SignalId::lookup("add-local-ip-address", agent.type_()).is_some()
+        && agent.emit_by_name::<bool>("add-local-ip-address", &[&"127.0.0.1"])
+    {
+        Ok(())
+    } else {
+        Err("Voice lab requires loopback ICE support".into())
+    }
+}
+
 /// ICE server endpoints in the `scheme://user:pass@host` form the media stack
 /// consumes, translated from the `scheme:host` form used on the wire (RFC 7064
 /// and RFC 7065, where credentials travel out of band).

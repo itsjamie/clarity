@@ -1,0 +1,467 @@
+//! Private voice controls stay above the scrolling management view.
+use crate::theme::Palette;
+use clarity_client::{
+    presence::PresenceConfig,
+    voice::{VoiceCall, VoiceCommand, VoiceEvent, VoiceInput, VoiceOutput, VoicePeer},
+};
+use clarity_protocol::{GroupChannel, GroupSnapshot};
+use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError};
+
+pub(super) struct Session {
+    label: String,
+    call: VoiceCall,
+    events: UnboundedReceiver<VoiceEvent>,
+    peers: Vec<Peer>,
+}
+
+struct Peer {
+    member: VoicePeer,
+    volume: Volume,
+}
+
+// A new participant incarnation gets fresh local controls, even if it
+// represents the same account as a participant who just left.
+fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
+    incoming
+        .into_iter()
+        .map(|member| {
+            let volume = previous
+                .iter()
+                .find(|p| p.member.sid == member.sid && p.member.code == member.code)
+                .map_or(Volume::Playing(100), |p| p.volume);
+            Peer { member, volume }
+        })
+        .collect()
+}
+
+/// Playing starts at 100 percent. Dragging previews the slider until
+/// release. Set commits a change, mute sends zero and retains the last
+/// selected percent. Unmute restores it. No terminal states. A departed
+/// SID loses its settings when the next roster snapshot arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Volume {
+    Playing(u16),
+    Dragging(u16),
+    Muted(u16),
+}
+
+impl Volume {
+    fn percent(self) -> u16 {
+        match self {
+            Self::Playing(n) | Self::Dragging(n) | Self::Muted(n) => n,
+        }
+    }
+
+    fn set(&mut self, value: u16, dragging: bool) -> Option<f64> {
+        if matches!(self, Self::Muted(_)) {
+            return None;
+        }
+        let value = value.min(200);
+        if dragging {
+            *self = Self::Dragging(value);
+            return None;
+        }
+        *self = Self::Playing(value);
+        Some(f64::from(value) / 100.0)
+    }
+
+    fn toggle(&mut self) -> f64 {
+        match *self {
+            Self::Muted(n) => {
+                *self = Self::Playing(n);
+                f64::from(n) / 100.0
+            }
+            Self::Playing(n) | Self::Dragging(n) => {
+                *self = Self::Muted(n);
+                0.0
+            }
+        }
+    }
+}
+
+impl Peer {
+    fn controls(&mut self, ui: &mut egui::Ui) -> Option<VoiceCommand> {
+        let muted = matches!(self.volume, Volume::Muted(_));
+        let mut value = self.volume.percent();
+        ui.monospace(&self.member.code);
+        let response = ui.add_enabled(
+            !muted,
+            egui::Slider::new(&mut value, 0..=200).show_value(false),
+        );
+        ui.label(format!("{value}%"));
+        let level = if ui
+            .button(if muted {
+                "Unmute for me"
+            } else {
+                "Mute for me"
+            })
+            .clicked()
+        {
+            self.volume.toggle()
+        } else if response.changed() || matches!(self.volume, Volume::Dragging(_)) {
+            self.volume.set(value, response.dragged())?
+        } else {
+            return None;
+        };
+        Some(VoiceCommand::Volume {
+            sid: self.member.sid.clone(),
+            level,
+        })
+    }
+}
+
+pub(super) type Panel = Call<Session>;
+
+/// Idle or Ended accepts a new session into Joining. Connected starts
+/// Muted. Only an explicit click enters Opening and sends Unmute. A
+/// publication acknowledgement enters Live. Mute requests wait in
+/// Muting until acknowledged. InputFailed allows listening and retry.
+/// Deafen moves Muted, Live or InputFailed through Deafening to Deafened.
+/// Undeafen waits in Restoring for Listening and always returns Muted.
+/// Failure or socket closure drops the session into Ended. Leave always
+/// returns to Idle. Each session owns its receiver, so late events from
+/// a retired worker cannot affect a later join. No terminal states.
+#[derive(Default)]
+pub(super) enum Call<T> {
+    #[default]
+    Idle,
+    Joining(T),
+    Muted(T),
+    Opening(T),
+    Live(T),
+    Muting(T),
+    Deafening(T),
+    Deafened(T),
+    Restoring(T),
+    InputFailed(T),
+    Ended,
+}
+
+enum Action<T> {
+    Join(T),
+    Unmute,
+    Mute,
+    Deafen,
+    Undeafen,
+    Event(VoiceEvent),
+    Leave,
+}
+
+impl<T> Call<T> {
+    pub(super) fn can_join(&self) -> bool {
+        matches!(self, Self::Idle | Self::Ended)
+    }
+
+    fn session(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Idle | Self::Ended => None,
+            Self::Joining(s)
+            | Self::Muted(s)
+            | Self::Opening(s)
+            | Self::Live(s)
+            | Self::Muting(s)
+            | Self::Deafening(s)
+            | Self::Deafened(s)
+            | Self::Restoring(s)
+            | Self::InputFailed(s) => Some(s),
+        }
+    }
+
+    fn transition(&mut self, action: Action<T>) -> Option<VoiceCommand> {
+        use Action::*;
+        use VoiceEvent as E;
+        let mut command = None;
+        *self = match (std::mem::take(self), action) {
+            (_, Leave) => Self::Idle,
+            (Self::Idle | Self::Ended, Join(s)) => Self::Joining(s),
+            (Self::Joining(s), Event(E::Connected)) => Self::Muted(s),
+            (Self::Muted(s) | Self::InputFailed(s), Unmute) => {
+                command = Some(VoiceCommand::Unmute(VoiceInput::Microphone));
+                Self::Opening(s)
+            }
+            (Self::Opening(s), Event(E::Publishing)) => Self::Live(s),
+            (Self::Muted(s) | Self::Live(s) | Self::InputFailed(s), Deafen) => {
+                command = Some(VoiceCommand::Deafen(true));
+                Self::Deafening(s)
+            }
+            (Self::Deafening(s), Event(E::Deafened)) => Self::Deafened(s),
+            (Self::Deafened(s), Undeafen) => {
+                command = Some(VoiceCommand::Deafen(false));
+                Self::Restoring(s)
+            }
+            (Self::Restoring(s), Event(E::Listening)) => Self::Muted(s),
+            (Self::Live(s), Mute) => {
+                command = Some(VoiceCommand::Mute);
+                Self::Muting(s)
+            }
+            (Self::Muting(s) | Self::Live(s) | Self::Opening(s), Event(E::Muted)) => Self::Muted(s),
+            (Self::Opening(s) | Self::Live(s) | Self::Muting(s), Event(E::InputFailed)) => {
+                Self::InputFailed(s)
+            }
+            (state, Event(E::Ended)) if !state.can_join() => Self::Ended,
+            (state, _) => state,
+        };
+        command
+    }
+
+    pub(super) fn leave(&mut self) {
+        self.transition(Action::Leave);
+    }
+}
+
+impl Panel {
+    pub(super) fn join(
+        &mut self,
+        ctx: &egui::Context,
+        rt: &tokio::runtime::Handle,
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
+        group: &GroupSnapshot,
+        channel: &GroupChannel,
+    ) {
+        if !self.can_join() {
+            return;
+        }
+        let wake = ctx.clone();
+        let (call, events) = VoiceCall::start(
+            rt,
+            config,
+            primary,
+            group.id.clone(),
+            channel.id.clone(),
+            VoiceOutput::System,
+            move || wake.request_repaint(),
+        );
+        self.transition(Action::Join(Session {
+            label: format!("{} · {}", group.name, channel.name),
+            call,
+            events,
+            peers: Vec::new(),
+        }));
+        ctx.request_repaint();
+    }
+
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        while let Some(session) = self.session() {
+            let event = match session.events.try_recv() {
+                Ok(VoiceEvent::Roster(peers)) => {
+                    session.peers = roster(&session.peers, peers);
+                    continue;
+                }
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => VoiceEvent::Ended,
+            };
+            self.transition(Action::Event(event));
+        }
+
+        let (status, button) = match self {
+            Self::Idle => return,
+            Self::Ended => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        pal.amber,
+                        "Voice ended. Refresh Groups to check access and try again.",
+                    );
+                    if ui.button("Dismiss").clicked() {
+                        self.leave();
+                    }
+                });
+                return;
+            }
+            Self::Joining(_) => ("Joining voice…", None),
+            Self::Muted(_) => (
+                "Microphone muted",
+                Some(("Unmute microphone", Action::Unmute)),
+            ),
+            Self::Opening(_) => ("Starting microphone…", None),
+            Self::Live(_) => ("Microphone on", Some(("Mute microphone", Action::Mute))),
+            Self::Muting(_) => ("Muting microphone…", None),
+            Self::Deafening(_) => ("Silencing voice and microphone…", None),
+            Self::Deafened(_) => (
+                "Deafened · Microphone muted",
+                Some(("Undeafen", Action::Undeafen)),
+            ),
+            Self::Restoring(_) => ("Restoring voice playback…", None),
+            Self::InputFailed(_) => (
+                "Microphone unavailable. Listening only.",
+                Some(("Retry microphone", Action::Unmute)),
+            ),
+        };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(&self.session().expect("active call").label);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(status);
+                let action =
+                    button.and_then(|(label, action)| ui.button(label).clicked().then_some(action));
+                let action =
+                    if matches!(self, Self::Muted(_) | Self::Live(_) | Self::InputFailed(_))
+                        && ui.button("Deafen").clicked()
+                    {
+                        Some(Action::Deafen)
+                    } else {
+                        action
+                    };
+                if let Some(action) = action
+                    && let Some(command) = self.transition(action)
+                    && !self.session().expect("pending command").call.send(command)
+                {
+                    self.transition(Action::Event(VoiceEvent::Ended));
+                }
+                if ui.button("Leave voice").clicked() {
+                    self.leave();
+                }
+            });
+            if let Some(session) = self.session()
+                && !session.peers.is_empty()
+            {
+                let sent = egui::ScrollArea::vertical()
+                    .id_salt("voice-participants")
+                    .max_height(128.0)
+                    .show(ui, |ui| {
+                        for peer in &mut session.peers {
+                            let request = ui
+                                .push_id(peer.member.sid.clone(), |ui| {
+                                    ui.horizontal_wrapped(|ui| peer.controls(ui)).inner
+                                })
+                                .inner;
+                            if let Some(command) = request
+                                && !session.call.send(command)
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .inner;
+                if !sent {
+                    self.transition(Action::Event(VoiceEvent::Ended));
+                }
+            }
+            ui.small("Leaving Groups ends voice. The voice server can access call audio.");
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action::*, *};
+    use VoiceEvent as E;
+
+    #[test]
+    fn deafen_suppresses_microphone_actions_and_restores_listen_only() {
+        for mut call in [Call::Live(1), Call::Muted(1), Call::InputFailed(1)] {
+            assert!(matches!(
+                call.transition(Deafen),
+                Some(VoiceCommand::Deafen(true))
+            ));
+            call.transition(Event(E::Muted));
+            assert!(matches!(call, Call::Deafening(1)));
+            assert!(call.transition(Undeafen).is_none());
+            call.transition(Event(E::Deafened));
+            assert!(matches!(call, Call::Deafened(1)));
+            assert!(call.transition(Unmute).is_none());
+            assert!(matches!(
+                call.transition(Undeafen),
+                Some(VoiceCommand::Deafen(false))
+            ));
+            assert!(matches!(call, Call::Restoring(1)));
+            assert!(call.transition(Event(E::Listening)).is_none());
+            assert!(matches!(call, Call::Muted(1)));
+        }
+    }
+
+    #[test]
+    fn volume_sends_once_on_release_and_mute_preserves_the_selected_level() {
+        let mut volume = Volume::Playing(100);
+        assert_eq!(volume.set(120, true), None);
+        assert_eq!(volume.set(150, true), None);
+        assert_eq!(volume.percent(), 150);
+        assert_eq!(volume.set(150, false), Some(1.5));
+        assert_eq!(volume.toggle(), 0.0);
+        assert_eq!(volume.set(15, false), None);
+        assert_eq!(volume.toggle(), 1.5);
+        assert_eq!(volume.set(300, false), Some(2.0));
+        assert_eq!(volume.set(0, false), Some(0.0));
+        assert_eq!(volume.set(85, true), None);
+        assert_eq!(volume.toggle(), 0.0);
+        assert_eq!(volume.toggle(), 0.85);
+    }
+
+    #[test]
+    fn roster_changes_keep_local_mix_only_for_the_same_participant() {
+        let peer = |sid: &str, code: &str| VoicePeer {
+            sid: sid.into(),
+            code: code.into(),
+        };
+        let mut initial = roster(&[], vec![peer("a", "alice"), peer("b", "bob")]);
+        initial[0].volume = Volume::Muted(80);
+        initial[1].volume = Volume::Playing(160);
+        let refreshed = roster(&initial, vec![peer("b", "bob"), peer("a", "alice")]);
+        assert_eq!(refreshed[0].volume, Volume::Playing(160));
+        assert_eq!(refreshed[1].volume, Volume::Muted(80));
+        let replaced = roster(&refreshed, vec![peer("a", "cara"), peer("c", "bob")]);
+        assert!(replaced.iter().all(|p| p.volume == Volume::Playing(100)));
+        assert!(roster(&replaced, vec![]).is_empty());
+    }
+
+    #[test]
+    fn join_is_muted_and_microphone_changes_wait_for_acknowledgement() {
+        let mut call = Call::default();
+        assert!(call.can_join());
+        assert!(call.transition(Join(1)).is_none());
+        assert!(!call.can_join());
+        assert!(call.transition(Unmute).is_none());
+        call.transition(Event(E::Connected));
+        assert!(matches!(call, Call::Muted(1)));
+        call.transition(Event(E::Publishing));
+        assert!(matches!(call, Call::Muted(1)));
+        assert!(matches!(
+            call.transition(Unmute),
+            Some(VoiceCommand::Unmute(VoiceInput::Microphone))
+        ));
+        assert!(matches!(call, Call::Opening(1)));
+        assert!(call.transition(Unmute).is_none());
+        call.transition(Event(E::Publishing));
+        call.transition(Event(E::Audio));
+        call.transition(Join(2));
+        assert!(matches!(call, Call::Live(1)));
+        assert!(matches!(call.transition(Mute), Some(VoiceCommand::Mute)));
+        assert!(matches!(call, Call::Muting(1)));
+        assert!(call.transition(Unmute).is_none());
+        call.transition(Event(E::Muted));
+        assert!(matches!(call, Call::Muted(1)));
+    }
+
+    #[test]
+    fn device_failure_requires_explicit_retry_and_forced_mute_stops_live_indication() {
+        for mut call in [Call::Opening(1), Call::Live(1), Call::Muting(1)] {
+            call.transition(Event(E::InputFailed));
+            assert!(matches!(call, Call::InputFailed(1)));
+            assert!(matches!(
+                call.transition(Unmute),
+                Some(VoiceCommand::Unmute(VoiceInput::Microphone))
+            ));
+            assert!(matches!(call, Call::Opening(1)));
+        }
+        for mut call in [Call::Opening(1), Call::Live(1)] {
+            call.transition(Event(E::Muted));
+            assert!(matches!(call, Call::Muted(1)));
+        }
+    }
+
+    #[test]
+    fn leaving_or_losing_voice_retires_the_event_stream_before_rejoin() {
+        for action in [Leave, Event(E::Ended)] {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let mut call = Call::Joining(rx);
+            call.transition(action);
+            assert!(tx.is_closed());
+            assert!(call.can_join());
+            call.transition(Join(tokio::sync::oneshot::channel().1));
+            assert!(matches!(call, Call::Joining(_)));
+            call.leave();
+            assert!(matches!(call, Call::Idle));
+        }
+    }
+}

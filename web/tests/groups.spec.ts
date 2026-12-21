@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { resolve } from 'node:path';
 import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, voicePath } from './voice-helper';
 import { expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
@@ -423,4 +425,89 @@ test('switching channel releases the microphone and requires a fresh unmute', as
   await expect.poll(() => liveMics(page)).toBe(0);
   await page.getByRole('button', { name: 'Leave voice' }).click();
   await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
+});
+
+test('native voice peer and browser exchange audio, mute, resume and enforce removal', async ({ page }) => {
+  test.skip(process.env.CLARITY_VOICE_NATIVE !== '1', 'Requires the synthetic GStreamer voice peer');
+  test.setTimeout(60_000);
+  await observeVoice(page);
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const invitation = await page.locator('[role=status] input[readonly]').inputValue();
+  await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
+  await expect(page.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const peer = spawn(resolve('../target/debug/examples/voice_peer' + suffix), [], { windowsHide: true });
+  let output = '';
+  let failure: Error | undefined;
+  peer.on('error', (error) => { failure = error; });
+  peer.stdout.setEncoding('utf8').on('data', (text: string) => { output += text; });
+  peer.stderr.setEncoding('utf8').on('data', (line: string) => {
+    const reason = /reason[^"]*"([a-z ]+)"/u.exec(line)?.[1];
+    if (reason) output += reason + '\n';
+  });
+  const read = () => {
+    if (failure) throw failure;
+    if (peer.exitCode) throw new Error('Voice peer exited with code ' + peer.exitCode);
+    return output;
+  };
+  const wait = async (event: string) => {
+    await expect.poll(() => read().includes(event) || read().includes('Ended'), { timeout: 18_000 }).toBe(true);
+    expect(read()).toContain(event);
+  };
+  try {
+    peer.stdin.write(invitation + '\n');
+    await wait('Connected');
+    // Exceed both the first signaling heartbeat deadline and the lab's
+    // initial TURN lifetime before starting native capture.
+    await page.waitForTimeout(21_000);
+    await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    await wait('Audio');
+    const samples = () => read().split('Audio').length - 1;
+    peer.stdin.write('quiet\n');
+    await page.waitForTimeout(400);
+    const before = samples();
+    await page.waitForTimeout(900);
+    expect(samples()).toBe(before);
+    peer.stdin.write('restore\n');
+    await expect.poll(samples).toBeGreaterThan(before);
+    expect(await receivedEnergy(page)).toBe(0);
+    peer.stdin.write('speak\n');
+    await wait('Publishing');
+    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    peer.stdin.write('mute\n');
+    await wait('Muted');
+    // Allow jitter buffer playout before measuring a quiet interval.
+    await page.waitForTimeout(500);
+    const quiet = await receivedEnergy(page);
+    await page.waitForTimeout(500);
+    expect(await receivedEnergy(page)).toBeLessThanOrEqual(quiet + 0.00001);
+    peer.stdin.write('speak\n');
+    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(quiet + 0.0001);
+    peer.stdin.write('deafen\n');
+    await wait('Deafened');
+    const deafened = samples();
+    await page.waitForTimeout(900);
+    expect(samples()).toBe(deafened);
+    const baseline = await receivedEnergy(page);
+    peer.stdin.write('listen\n');
+    await wait('Listening');
+    await expect.poll(samples).toBeGreaterThan(deafened);
+    expect(await receivedEnergy(page)).toBeLessThanOrEqual(baseline + 0.00001);
+    peer.stdin.write('speak\n');
+    await expect.poll(() => receivedEnergy(page)).toBeGreaterThan(baseline + 0.0001);
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    page.once('dialog', dialog => dialog.accept());
+    await group.getByRole('button', { name: 'Ban', exact: true }).click();
+    await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
+    await wait('Ended');
+    await expect(page.getByRole('slider', { name: /Volume for/ })).toHaveCount(0);
+  } finally {
+    peer.stdin.end();
+    if (peer.pid && peer.exitCode === null && peer.signalCode === null) peer.kill();
+  }
 });

@@ -15,6 +15,7 @@ pub mod rooms;
 mod session_guard;
 pub mod signaling;
 pub mod viewer;
+pub mod voice;
 
 /// Media types that appear in this crate's public session APIs, re-exported so
 /// callers need not depend on `clarity-media` directly.

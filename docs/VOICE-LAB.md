@@ -83,10 +83,12 @@ Prefer LiveKit for the next private voice prototype. Keep guest screen
 sharing on its existing WebRTC path. The SFU operator has access to
 unencrypted audio inside the service and sees connection and track
 metadata. The experiment does not provide end-to-end encryption.
-Evaluate a separate native voice client alongside GStreamer capture and
-playback. Verify actual native-to-browser audio and call exclusion before
-enabling any shared-audio source. Browser results cannot establish native
-interoperability.
+The native client uses LiveKit protocol bindings with GStreamer
+webrtcbin, separate Opus publisher and subscriber transports and the
+same Clarity proxy as the browser. This avoids an additional native
+WebRTC runtime. Native calls require a subscriber-primary SFU and end
+if it mandates relay-only transport. Joining a desktop room and joining
+voice are mutually exclusive pending call exclusion tests.
 
 Clarity must authorize each join and reconnect for a specific voice
 channel, account, signing key and current membership. Keep SFU credentials
@@ -142,6 +144,33 @@ The default Compose deployment has no SFU. A separate container's
 loopback interface is unreachable from the app without a shared network
 namespace. Public media ports, WAN TURN, host firewall policy, monitoring,
 native clients and Internet reliability remain unverified.
+
+## Native interoperability
+
+With GStreamer configured as in the [native guide](NATIVE.md) and the
+verified lab server installed, build the peer from the repository root
+with `cargo build --locked -p clarity-client --example voice_peer`.
+From `web/`, set `CLARITY_VOICE_NATIVE=1` and run
+`node scripts/test-voice.mjs`. Use a fresh lab for this test so the
+browser suite and this peer have independent admission budgets and
+credential lifetimes. The example accepts one invitation
+on stdin and uses a disposable identity. Keep tracing and video off.
+
+The Windows loopback run paired Chromium and a native GStreamer peer
+through the Clarity proxy. Both decoded synthetic audio. The native
+peer began listening with no publisher. After 21 seconds it requested
+fresh TURN credentials before starting the microphone pipeline. The
+initial credentials lived for 20 seconds. This exercised renewal on a
+direct path. It did not test a native TURN allocation. The browser
+observed silence on native mute and deafen, continued silence on
+undeafen and new audio after explicit unmute. Native sample checks
+verified local volume zero and restoration. Banning the participant
+ended its worker and removed the peer from the browser.
+
+Only synthetic input and discarded test output bind loopback. Real
+capture and playback use normal network interfaces. The example uses
+the same client as the desktop controls. It does not exercise the GUI,
+physical devices, echo, interacting applications or an Internet path.
 
 ## Browser voice over TURN
 

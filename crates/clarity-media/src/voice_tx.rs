@@ -1,0 +1,269 @@
+//! A voice-only upstream. No shared audio or video enters this pipeline.
+use crate::{broadcast::CandidateQueue, ice::ice_endpoints};
+use clarity_protocol::IceConfiguration;
+use gstreamer::{self as gst, prelude::*};
+use gstreamer_sdp::SDPMessage;
+use gstreamer_webrtc::{self as rtc, WebRTCSessionDescription};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+pub enum VoiceInput {
+    Microphone,
+    Test,
+}
+
+pub enum VoiceTxEvent {
+    Connected,
+    Candidate { line: u32, value: String },
+    Failed,
+}
+
+/// One publisher created on explicit unmute. Each has its own ICE queue and event
+/// stream so a retired microphone cannot report candidates into a new call.
+pub struct VoicePublisher {
+    pipeline: gst::Pipeline,
+    peer: gst::Element,
+    source: gst::Element,
+    failures: mpsc::UnboundedSender<VoiceTxEvent>,
+    gain: gst::Element,
+    candidates: Mutex<CandidateQueue>,
+}
+
+const START_ERROR: &str = "Voice capture unavailable";
+const SDP_ERROR: &str = "Voice negotiation failed";
+
+impl VoicePublisher {
+    pub fn new(
+        ice: &IceConfiguration,
+        input: VoiceInput,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
+        crate::ensure_gstreamer().map_err(|_| START_ERROR)?;
+        let source = match input {
+            #[cfg(windows)]
+            VoiceInput::Microphone => "wasapi2src low-latency=true",
+            #[cfg(not(windows))]
+            VoiceInput::Microphone => "pulsesrc",
+            VoiceInput::Test => "audiotestsrc is-live=true volume=0.15",
+        };
+        // RFC 7587 requires a two-channel rtpmap even for a mono input.
+        // Isolate source shutdown from a blocked WebRTC sink during negotiation.
+        let description = format!(
+            "webrtcbin name=peer bundle-policy=max-bundle \
+             {source} name=input ! queue max-size-buffers=2 leaky=downstream \
+             ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=1 \
+             ! volume name=gain ! opusenc bitrate=32000 audio-type=voice inband-fec=true packet-loss-percentage=10 dtx=true \
+             ! rtpopuspay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,payload=111 \
+             ! peer.sink_0"
+        );
+        let pipeline = gst::parse::launch(&description)
+            .map_err(|_| START_ERROR)?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| START_ERROR)?;
+        // The pipeline must keep time while the microphone clock is stopped.
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        let peer = pipeline.by_name("peer").ok_or(START_ERROR)?;
+        if matches!(input, VoiceInput::Test) {
+            crate::ice::loopback_only(&peer)?;
+        }
+        let gain = pipeline.by_name("gain").ok_or(START_ERROR)?;
+        let source = pipeline.by_name("input").ok_or(START_ERROR)?;
+        let pad = peer.static_pad("sink_0").ok_or(START_ERROR)?;
+        pad.set_property("msid", "clarity-voice");
+        pad.property::<rtc::WebRTCRTPTransceiver>("transceiver")
+            .set_property("direction", rtc::WebRTCRTPTransceiverDirection::Sendonly);
+        let endpoints = ice_endpoints(ice);
+        if let Some(stun) = endpoints.stun_server {
+            peer.set_property("stun-server", stun);
+        }
+        for turn in endpoints.turn_servers {
+            peer.emit_by_name::<bool>("add-turn-server", &[&turn]);
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let failures = tx.clone();
+        pipeline
+            .bus()
+            .ok_or(START_ERROR)?
+            .set_sync_handler(move |_, msg| {
+                if matches!(
+                    msg.view(),
+                    gst::MessageView::Error(_) | gst::MessageView::Eos(_)
+                ) {
+                    let _ = failures.send(VoiceTxEvent::Failed);
+                }
+                gst::BusSyncReply::Drop
+            });
+        let candidates = tx.clone();
+        let states = tx.clone();
+        peer.connect_notify(Some("connection-state"), move |peer, _| {
+            use rtc::WebRTCPeerConnectionState::*;
+            let event = match peer.property::<rtc::WebRTCPeerConnectionState>("connection-state") {
+                Connected => VoiceTxEvent::Connected,
+                Disconnected | Failed | Closed => VoiceTxEvent::Failed,
+                _ => return,
+            };
+            let _ = states.send(event);
+        });
+        peer.connect("on-ice-candidate", false, move |args| {
+            let line = args[1].get::<u32>().ok()?;
+            let value = args[2].get::<String>().ok()?;
+            if !value.is_empty() {
+                let _ = candidates.send(VoiceTxEvent::Candidate { line, value });
+            }
+            None
+        });
+        let publisher = Self {
+            pipeline,
+            peer,
+            source,
+            failures: tx,
+            gain,
+            candidates: Mutex::default(),
+        };
+        publisher
+            .pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|_| START_ERROR)?;
+        Ok((publisher, rx))
+    }
+
+    pub async fn offer(&self) -> Result<String, String> {
+        // Wait for the first actual RTP caps so the offer includes SSRC and msid.
+        let pad = self.peer.static_pad("sink_0").ok_or(START_ERROR)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pad.current_caps().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| START_ERROR)?;
+        let (promise, reply) = gst::Promise::new_future();
+        self.peer
+            .emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
+        let offer = tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .map_err(|_| SDP_ERROR)?
+            .map_err(|_| SDP_ERROR)?
+            .ok_or(SDP_ERROR)?
+            .get::<WebRTCSessionDescription>("offer")
+            .map_err(|_| SDP_ERROR)?;
+        self.describe("set-local-description", &offer).await?;
+        offer.sdp().as_text().map_err(|_| SDP_ERROR.to_string())
+    }
+
+    async fn describe(
+        &self,
+        signal: &str,
+        description: &WebRTCSessionDescription,
+    ) -> Result<(), String> {
+        let (promise, reply) = gst::Promise::new_future();
+        self.peer
+            .emit_by_name::<()>(signal, &[description, &promise]);
+        let response = tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .map_err(|_| SDP_ERROR)?
+            .map_err(|_| SDP_ERROR)?;
+        if response.is_some_and(|r| r.has_field("error")) {
+            return Err(SDP_ERROR.into());
+        }
+        Ok(())
+    }
+
+    pub async fn answer(&self, answer: &str) -> Result<(), String> {
+        let sdp = SDPMessage::parse_buffer(answer.as_bytes()).map_err(|_| SDP_ERROR)?;
+        let description = WebRTCSessionDescription::new(rtc::WebRTCSDPType::Answer, sdp);
+        self.describe("set-remote-description", &description)
+            .await?;
+        for (line, value) in self.candidates.lock().expect("voice ICE").drain() {
+            self.peer
+                .emit_by_name::<()>("add-ice-candidate", &[&line, &value]);
+        }
+        Ok(())
+    }
+
+    pub fn candidate(&self, line: u32, value: &str) {
+        if !value.trim().is_empty()
+            && let Some((line, value)) = self
+                .candidates
+                .lock()
+                .expect("voice ICE")
+                .accept(line, value.into())
+        {
+            self.peer
+                .emit_by_name::<()>("add-ice-candidate", &[&line, &value]);
+        }
+    }
+
+    /// Silence immediately even if signaling is waiting on a reply.
+    pub fn silence(&self) {
+        self.gain.set_property("mute", true);
+    }
+
+    /// Gate any in-flight buffers before releasing the capture device. Only
+    /// the source stops, so resuming keeps the negotiated RTP sender alive.
+    pub fn set_muted(&self, muted: bool) {
+        if muted {
+            self.silence();
+            self.source.set_locked_state(true);
+            if self.source.set_state(gst::State::Null).is_err() {
+                self.source.set_locked_state(false);
+                let _ = self.failures.send(VoiceTxEvent::Failed);
+            }
+        } else {
+            self.source.set_locked_state(false);
+            if self.source.sync_state_with_parent().is_ok() {
+                self.gain.set_property("mute", false);
+            } else {
+                let _ = self.failures.send(VoiceTxEvent::Failed);
+            }
+        }
+    }
+}
+
+impl Drop for VoicePublisher {
+    fn drop(&mut self) {
+        self.set_muted(true);
+        let pipeline = self.pipeline.clone();
+        let peer = self.peer.clone();
+        crate::teardown::spawn_teardown("clarity-voice-publisher", move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while peer.property::<rtc::WebRTCICEGatheringState>("ice-gathering-state")
+                == rtc::WebRTCICEGatheringState::Gathering
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = pipeline.set_state(gst::State::Null);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn synthetic_publisher_offers_one_named_send_only_opus_track() {
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let (publisher, _) = VoicePublisher::new(&ice, VoiceInput::Test).unwrap();
+        let offer = publisher.offer().await.unwrap();
+        assert!(offer.contains("m=audio "));
+        assert!(!offer.contains("m=video "));
+        assert!(offer.contains("a=sendonly"));
+        assert!(offer.to_lowercase().contains("opus/48000/2"));
+        assert!(offer.contains("msid:clarity-voice "));
+        publisher.set_muted(true);
+        assert!(publisher.gain.property::<bool>("mute"));
+        assert_eq!(publisher.source.current_state(), gst::State::Null);
+        publisher.set_muted(false);
+        assert!(!publisher.gain.property::<bool>("mute"));
+        assert_eq!(publisher.source.current_state(), gst::State::Playing);
+        drop(publisher);
+        assert!(crate::drain_teardowns(Duration::from_secs(10)));
+    }
+}

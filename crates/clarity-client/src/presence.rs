@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tracing::instrument::WithSubscriber;
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -59,7 +60,8 @@ pub async fn group_command_as(
 ) -> Result<GroupReply, GroupError> {
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        group_exchange(config, primary, command),
+        group_exchange(config, primary, command)
+            .with_subscriber(tracing::subscriber::NoSubscriber::default()),
     )
     .await
     .ok()

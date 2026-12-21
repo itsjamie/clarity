@@ -7,6 +7,21 @@ use clarity_protocol::{
 };
 use tokio::sync::oneshot;
 
+#[path = "group_voice.rs"]
+mod group_voice;
+
+fn group_config(store: &Store) -> Option<PresenceConfig> {
+    let identity = store.identity.as_ref()?;
+    let (url, origin) = crate::presence::presence_endpoint(&store.settings.signaling_server)?;
+    let signer = identity.clone();
+    Some(PresenceConfig {
+        url: url.trim_end_matches("/presence").to_owned() + "/groups",
+        origin,
+        public_key: identity.public_key().to_vec(),
+        sign: std::sync::Arc::new(move |data| signer.sign(data)),
+    })
+}
+
 type Reply = Result<GroupReply, GroupError>;
 
 /// Initial opens with List. Start moves any idle view to Waiting, which
@@ -66,6 +81,7 @@ impl<T> Binding<T> {
 
 #[derive(Default)]
 pub struct Groups {
+    voice: group_voice::Panel,
     binding: Binding<GroupSession>,
     view: View,
     primary: Option<[u8; 32]>,
@@ -112,7 +128,11 @@ impl Groups {
         pal: &Palette,
         store: &Store,
         runtime: Option<&tokio::runtime::Handle>,
+        voice_allowed: bool,
     ) {
+        if !voice_allowed || runtime.is_none() || store.identity.is_none() {
+            self.voice.leave();
+        }
         if matches!(&self.binding, Binding::Attached(session) if session.is_closed()) {
             self.binding.retire(&mut self.view);
         }
@@ -133,6 +153,7 @@ impl Groups {
             |key| clarity_protocol::code::encode(&key),
         );
         let mut action = matches!(self.view, View::Initial).then_some(GroupCommand::List);
+        self.voice.controls(ui, pal);
         crate::screens::scrolled_page(ui, pal, |ui| {
             ui.label(heading("Private groups", 30.0, pal.text_bright));
             ui.label(format!("Group identity: {code}"));
@@ -380,7 +401,27 @@ impl Groups {
                         .find(|m| m.code == code)
                         .map(|m| m.role);
                     for channel in &group.channels {
-                        ui.label(format!("{:?}   {}", channel.kind, channel.name));
+                        if channel.kind != ChannelKind::Voice || group.voice_enabled != Some(true) {
+                            ui.label(format!("{:?}   {}", channel.kind, channel.name));
+                            continue;
+                        }
+                        ui.push_id(&channel.id, |ui| {
+                            let join = ui.add_enabled(
+                                voice_allowed && runtime.is_some() && self.voice.can_join(),
+                                egui::Button::new(format!("Join voice · {}", channel.name)),
+                            );
+                            if join.clicked() {
+                                if let (Some(rt), Some(config)) = (runtime, group_config(store)) {
+                                    self.voice.join(ui.ctx(), rt, config, self.primary, group, channel);
+                                }
+                            } else if !voice_allowed {
+                                join.on_disabled_hover_text("Leave your current room before joining voice.");
+                            } else if !self.voice.can_join() {
+                                join.on_disabled_hover_text("Leave voice before joining another channel.");
+                            } else {
+                                join.on_hover_text("Join muted. Leaving Groups ends the call.");
+                            }
+                        });
                     }
                     members(ui, pal, store, group, role, &code, &mut action);
                     if matches!(role, Some(GroupRole::Owner | GroupRole::Moderator)) {
@@ -403,19 +444,9 @@ impl Groups {
             return;
         }
         if matches!(self.binding, Binding::Detached) {
-            let (Some(rt), Some((url, origin))) = (
-                runtime,
-                crate::presence::presence_endpoint(&store.settings.signaling_server),
-            ) else {
+            let (Some(rt), Some(config)) = (runtime, group_config(store)) else {
                 self.view.finish(Err(GroupError::Unavailable));
                 return;
-            };
-            let signer = identity.clone();
-            let config = PresenceConfig {
-                url: url.trim_end_matches("/presence").to_owned() + "/groups",
-                origin,
-                public_key: identity.public_key().to_vec(),
-                sign: std::sync::Arc::new(move |data| signer.sign(data)),
             };
             let ctx = ui.ctx().clone();
             let session =
