@@ -150,7 +150,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
         <>
         <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />
         <fieldset
-          disabled={state.kind === 'pending' && !['list', 'history'].includes(state.command.type)}
+          disabled={state.kind === 'pending' && !['list', 'history', 'markRead'].includes(state.command.type)}
           aria-busy={state.kind === 'pending'}
           onClickCapture={event => {
             if (state.kind === 'pending' && event.target instanceof Element && event.target.closest('button')) {
@@ -382,6 +382,38 @@ function Composer({ groupId, channelId, send, busy }: { groupId: string; channel
   );
 }
 
+function ReadBoundary({ command, send }: { command: Extract<GroupCommand, { type: 'markRead' }>; send: Send }) {
+  const end = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const node = end.current;
+    const list = node?.closest('ol');
+    if (!node || !list) return;
+    const cancel = new AbortController();
+    const check = () => {
+      if (cancel.signal.aborted || document.visibilityState !== 'visible' || !document.hasFocus() ||
+          list.scrollHeight - list.scrollTop - list.clientHeight > 1) return;
+      const rect = node.getBoundingClientRect();
+      if (!rect.width || !rect.height || rect.top < 0 || rect.bottom > window.innerHeight) return;
+      // Hit testing also excludes clipping by scrolling ancestors and overlays.
+      if (document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === node) send(command);
+    };
+    const options = { signal: cancel.signal, capture: true };
+    window.addEventListener('focus', check, options);
+    window.addEventListener('scroll', check, options);
+    window.addEventListener('resize', check, options);
+    document.addEventListener('visibilitychange', check, options);
+    const observer = typeof IntersectionObserver === 'undefined' ? undefined : new IntersectionObserver(check);
+    observer?.observe(node);
+    const frame = requestAnimationFrame(check);
+    return () => {
+      cancel.abort();
+      observer?.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [command, send]);
+  return <span className="groups-read-boundary" ref={end} aria-hidden="true" />;
+}
+
 function TextChannel({ groupId, channel, code, chat, send, closeChat, busy }: {
   busy: boolean;
   groupId: string; channel: GroupSnapshot['channels'][number]; code: string;
@@ -400,6 +432,8 @@ function TextChannel({ groupId, channel, code, chat, send, closeChat, busy }: {
   if (chat.kind === 'closed' || active?.channelId !== channelId || active.groupId !== groupId) {
     return <button disabled={busy} className={ghost} onClick={latest} aria-label={'Open ' + channel.name}>Open chat</button>;
   }
+  const firstUnread = chat.kind === 'page' ? chat.page.messages.findIndex(message => message.unread) : -1;
+  const read = chat.kind === 'page' ? chat.read : { kind: 'none' as const };
   return (
     <section className="groups-chat" aria-label={'Messages in ' + channel.name}>
       <div className="groups-row">
@@ -409,25 +443,30 @@ function TextChannel({ groupId, channel, code, chat, send, closeChat, busy }: {
               type: 'history', groupId, channelId, before: chat.page.messages[0]!.id,
             })}>Older messages</button>}
           <button disabled={busy} className={ghost} onClick={latest}>Latest messages</button>
+          {read.kind !== 'none' &&
+            <button disabled={busy} className={ghost} onClick={() => send(read.command)}>Mark read</button>}
         </>}
         <button disabled={busy} className={ghost} onClick={closeChat}>Close chat</button>
       </div>
       {chat.kind === 'retry' ? <>
-        <p role="alert">Delivery unconfirmed. Retrying uses the same message ID.</p>
+        <p role="alert">Delivery unconfirmed. Retry reuses the send ID. If the original has expired, retry posts it again.</p>
         <p dir="auto">{chat.post.body}</p>
         <button disabled={busy} className={accent} onClick={() => send(chat.post)}>Retry send</button>
       </> : <>
         {chat.page.messages.length === 0 && <p>No messages on this page.</p>}
-        <ol ref={position} key={lastSent} aria-label="Channel history">
-          {chat.page.messages.map(message => (
+        <ol ref={position} key={'history-' + (lastSent ?? 'initial')} aria-label="Channel history">
+          {chat.page.messages.map((message, index) => (
             <li key={message.id}>
+              {index === firstUnread && <div className="groups-divider" role="separator" aria-label="New messages">New messages</div>}
               <strong>{message.author === code ? 'You' : contacts.find(person => person.code === message.author)?.name ?? message.author}</strong>
               {' '}<time>{new Date(message.sentAt * 1000).toLocaleString()}</time>
               <p dir="auto">{message.body}</p>
+              {read.kind === 'available' && !busy && message.id === read.command.through &&
+                <ReadBoundary command={read.command} send={send} />}
             </li>
           ))}
         </ol>
-        <Composer busy={busy} key={chat.lastSent} groupId={groupId} channelId={channelId} send={send} />
+        <Composer busy={busy} key={'composer-' + (lastSent ?? 'initial')} groupId={groupId} channelId={channelId} send={send} />
       </>}
     </section>
   );
@@ -496,6 +535,8 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
       {group.channels.map(channel => (
         <div key={channel.id} className="groups-row">
           <strong>{channel.name}</strong> {channel.kind}
+          {channel.kind === 'text' && !!channel.unread &&
+            <span className="groups-unread">{channel.unread >= 100 ? '99+' : channel.unread} unread</span>}
           {channel.kind === 'text' && <TextChannel busy={busy} groupId={groupId} channel={channel} code={code}
             chat={chat} send={send} closeChat={closeChat} />}
           {group.voiceEnabled && channel.kind === 'voice' && (

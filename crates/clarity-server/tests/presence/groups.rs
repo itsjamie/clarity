@@ -423,11 +423,18 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
     let (server, state) = start(&path, &owner).await;
     let mut a = login(&server, &owner).await;
     let mut b = login(&server, &member).await;
-    assert_eq!(list(&mut b).await, before);
+    let mut expected = before.clone();
+    expected[0]
+        .channels
+        .iter_mut()
+        .find(|c| c.id == channel_id)
+        .unwrap()
+        .unread = Some(1);
+    assert_eq!(list(&mut b).await, expected);
     assert_eq!(run(&mut a, post).await.unwrap(), sent);
     let history = Cmd::History {
         group_id: group_id.clone(),
-        channel_id,
+        channel_id: channel_id.clone(),
         before: None,
     };
     let received = run(&mut b, history.clone()).await.unwrap();
@@ -438,8 +445,29 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
             .unwrap(),
         received
     );
+    let GroupReply::Messages {
+        messages,
+        ack: None,
+        ..
+    } = received
+    else {
+        panic!()
+    };
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].body, "offline delivery");
+    assert_eq!(messages[0].author, owner.code());
+    assert_eq!(messages[0].unread, Some(true));
+    let mark = Cmd::MarkRead {
+        group_id: group_id.clone(),
+        channel_id,
+        through: messages[0].id.clone(),
+    };
+    run_as(&mut c, mark.clone(), Some(member.public_key_b64()))
+        .await
+        .unwrap();
+    assert_eq!(list(&mut b).await, before);
     assert!(
-        matches!(received,GroupReply::Messages {messages,ack:None,..} if messages.len()==1 && messages[0].body=="offline delivery" && messages[0].author==owner.code())
+        matches!(run(&mut b,history.clone()).await.unwrap(),GroupReply::Messages{messages,..} if messages[0].unread==Some(false))
     );
     run(
         &mut a,
@@ -451,6 +479,7 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
     .await
     .unwrap();
     assert!(list(&mut b).await.is_empty());
+    assert_eq!(run(&mut b, mark).await, Err(GroupError::Forbidden));
     assert_eq!(
         run(&mut b, history.clone()).await,
         Err(GroupError::Forbidden)

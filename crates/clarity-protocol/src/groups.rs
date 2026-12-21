@@ -31,6 +31,10 @@ pub struct GroupChannel {
     pub id: String,
     pub name: String,
     pub kind: ChannelKind,
+    // Text channels only. A count of 100 represents 100 or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unread: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -106,6 +110,9 @@ pub struct ChannelMessage {
     pub body: String,
     #[ts(type = "number")]
     pub sent_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unread: Option<bool>,
 }
 
 impl std::fmt::Debug for ChannelMessage {
@@ -124,6 +131,11 @@ impl std::fmt::Debug for ChannelMessage {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    MarkRead {
+        group_id: String,
+        channel_id: String,
+        through: String,
+    },
     PostMessage {
         group_id: String,
         channel_id: String,

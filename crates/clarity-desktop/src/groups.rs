@@ -505,12 +505,12 @@ impl Groups {
                     for channel in &group.channels {
                         if channel.kind == ChannelKind::Text {
                             ui.push_id(&channel.id, |ui| {
-                                if ui.selectable_label(self.chat.selected(&channel.id), format!("# {}", channel.name)).clicked() {
+                                if ui.selectable_label(self.chat.selected(&channel.id), channel_chat::channel_label(&channel.name, channel.unread)).clicked() {
                                     self.chat.toggle(&group.id, &channel.id);
                                     ui.ctx().request_repaint();
                                 }
                                 if self.chat.selected(&channel.id) {
-                                    self.chat.show(ui, store, runtime, self.primary, &code);
+                                    self.chat.show(ui, store, runtime, self.primary, &code, channel.unread.unwrap_or_default() > 0);
                                 }
                             });
                             continue;

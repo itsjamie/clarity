@@ -37,6 +37,31 @@
         {
           "type": "object",
           "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "through": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "markRead"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "through"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "body": {
               "type": "string"
             },

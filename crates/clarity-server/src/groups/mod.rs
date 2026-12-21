@@ -225,12 +225,19 @@ impl Groups {
                             command,
                             GroupCommand::List
                                 | GroupCommand::History { .. }
+                                | GroupCommand::MarkRead { .. }
                                 | GroupCommand::PostMessage { .. }
                                 | GroupCommand::ListDevices
                                 | GroupCommand::ListBlocks
                                 | GroupCommand::SetPresence { .. }
                         );
-                        let notify = check || matches!(command, GroupCommand::SetPresence { .. });
+                        let notify = check
+                            || matches!(
+                                command,
+                                GroupCommand::SetPresence { .. }
+                                    | GroupCommand::PostMessage { .. }
+                                    | GroupCommand::MarkRead { .. }
+                            );
                         let now = time::OffsetDateTime::now_utc().unix_timestamp();
                         let result = store.execute_as(
                             &code,

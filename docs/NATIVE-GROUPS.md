@@ -43,6 +43,10 @@ online status in both directions.
 Select a text channel marked **#**. Select it again to close. Open one
 channel at a time. The displayed page refreshes every five seconds while
 you are in Groups. Times are UTC. Send returns to the latest page.
+Badges show unread posts from others. Scroll to the bottom of the latest
+page with the window focused to mark visible new posts and everything
+before them read. **Mark read** also works if all unread posts are on
+earlier pages. This updates all linked devices on the selected account.
 **Retry send** uses the original ID after an interrupted request. Leaving
 Groups or starting a management action can discard an unsent draft.
 Review [who can read stored messages](GROUPS.md#text-channels) before posting.

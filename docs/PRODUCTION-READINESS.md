@@ -197,10 +197,18 @@ do not establish a public concurrency or bandwidth guarantee.
   Local Rust checks passed 334 tests across client, protocol, server and
   desktop with 14 ignored. Workspace Clippy, Linux desktop cross-check,
   375 web tests, frontend lint, types and the production build passed.
-- [ ] Phase 3. Add synchronized read positions and unread counts, DMs,
-  editing and deletion, mentions and notification preferences. Verify
-  recovery after an interrupted send across real clients and define retry
-  behavior past the retention boundary. Exercise the desktop UI.
+- [x] Phase 3 read positions. Schema 8 tests covered upgrade from schema 7,
+  linked devices, delayed updates, restart, blocks, retention, leaving
+  and rejoining, and revoked access. Chromium verified offline unread
+  counts, explicit read advancement in an unfocused document and one copy
+  after dropping a committed acknowledgement and retrying on reconnect.
+  The native interoperability lab exposed duplicate browser history lists
+  after sending. Separate React keys fixed the regression and the lab passed.
+  Desktop transitions passed on Windows. Linux desktop was cross-checked only.
+  Manual retries after retention can post again. Both clients warn before retry.
+- [ ] Phase 3. Add DMs, editing and deletion, mentions and notification
+  preferences.
+  Exercise the desktop UI.
   Run the consenting friend trial and record feedback.
 - [ ] Phase 4. Two concurrent shares inside a ten-person call.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.

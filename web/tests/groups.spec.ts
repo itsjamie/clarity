@@ -104,6 +104,23 @@ test('channel history survives offline delivery and live access removal closes c
     await friend.getByRole('button', { name: 'Join group' }).click();
     await expect(friend.getByRole('region', { name })).toBeVisible();
     await friend.goto('about:blank');
+    // Drop a real committed acknowledgement, then let the retry reach
+    // the same server. Leave the authentication and roster frames intact.
+    let interrupted = false;
+    await friend.routeWebSocket('**/api/v1/groups*', socket => {
+      const server = socket.connectToServer();
+      server.onMessage(async data => {
+        const frame = typeof data === 'string'
+          ? JSON.parse(data) as { result?: { reply?: { ack?: string } } }
+          : undefined;
+        if (!interrupted && frame?.result?.reply?.ack) {
+          interrupted = true;
+          await socket.close();
+          return;
+        }
+        socket.send(data);
+      });
+    });
     const sender = await open(page);
     const text = '<b>Game night?</b> ' + randomUUID();
     await sender.getByRole('textbox', { name: 'Message', exact: true }).fill(text);
@@ -111,11 +128,26 @@ test('channel history survives offline delivery and live access removal closes c
     await expect(sender.getByText(text, { exact: true })).toHaveCount(1);
     await expect(sender.getByRole('textbox')).toHaveValue('');
     await friend.goto('/groups');
+    const badge = friend.getByRole('region', { name }).getByText('1 unread', { exact: true });
+    await expect(badge).toBeVisible();
+    await friend.evaluate(() => {
+      Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
+    });
     const recipient = await open(friend);
     await expect(recipient.getByText(text, { exact: true })).toBeVisible();
+    await expect(recipient.getByRole('separator', { name: 'New messages' })).toBeVisible();
+    await expect(badge).toBeVisible();
+    await recipient.getByRole('button', { name: 'Mark read' }).click();
+    await expect(badge).toHaveCount(0);
+    await expect(recipient.getByRole('separator', { name: 'New messages' })).toHaveCount(0);
     const response = 'See you there ' + randomUUID();
     await recipient.getByRole('textbox').fill(response);
     await recipient.getByRole('button', { name: 'Send', exact: true }).click();
+    await friend.getByRole('button', { name: 'Reconnect', exact: true }).click();
+    expect(interrupted).toBe(true);
+    await recipient.getByRole('button', { name: 'Retry send' }).click();
+    await expect(recipient.getByRole('textbox')).toHaveValue('');
+    await expect(recipient.getByText(response)).toHaveCount(1);
     await expect(recipient.getByText(response)).toBeVisible();
     await expect(sender.getByText(response)).toBeVisible({ timeout: 12_000 });
     page.once('dialog', dialog => dialog.accept());

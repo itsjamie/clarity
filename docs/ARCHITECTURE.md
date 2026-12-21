@@ -20,6 +20,9 @@ executes in an immediate transaction. The response snapshot reflects that
 transaction and is sent only after commit. No socket holds a cached role.
 Text channel history lives in the same database. The worker filters by
 membership, channel and blocks before paginating by insertion order.
+Each membership has a read position per text channel. Advances require
+a currently visible message ID and never move backward. Snapshots include
+the requesting account's unread counts, capped at 100.
 Message bodies are returned only to a requesting client. Live group
 roster updates never include channel messages. Guest rooms, presence,
 media and guest room chat remain ephemeral.

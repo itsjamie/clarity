@@ -72,7 +72,7 @@ describe('Groups route', () => {
     vi.spyOn(identityStore, 'sign').mockResolvedValue(new Uint8Array([1]));
   });
 
-  it('pages channel history and clears the draft only when a matching post is acknowledged', async () => {
+  it('keeps a single history list across refreshes and clears the draft only on acknowledgement', async () => {
     const { unmount } = render(<GroupsRoute />);
     const socket = Socket.current;
     socket.receive(challenge);
@@ -100,8 +100,41 @@ describe('Groups route', () => {
     expect(screen.getByLabelText('Message')).toHaveValue('Draft');
     socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, ack: sent.command.nonce } } });
     expect(screen.getByLabelText('Message')).toHaveValue('');
+    fireEvent.click(screen.getByText('Latest messages'));
+    socket.receive({ requestId: 5, result: { type: 'ok', reply: page } });
+    expect(screen.getAllByRole('list', { name: 'Channel history' })).toHaveLength(1);
+    expect(screen.getAllByText(message.body)).toHaveLength(1);
     fireEvent.click(screen.getByText('Close chat'));
     expect(screen.queryByLabelText('Message')).toBeNull();
+    unmount();
+  });
+
+  it('keeps unread history explicit when unfocused and preserves the draft through mark read', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+      ...group, channels: [{ id: 't', kind: 'text', name: 'general', unread: 100 }],
+    }] } } });
+    expect(screen.getByText('99+ unread')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
+    const target = { groupId: 'g', channelId: 't' };
+    const message = { author: 'peer', id: 'm', body: 'hello', sentAt: 100, unread: true };
+    const page = { type: 'messages', ...target, messages: [message], hasOlder: true };
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: page } });
+    expect(screen.getByRole('separator', { name: 'New messages' })).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Draft' } });
+    const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    fireEvent.scroll(window);
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'history' } });
+    focused.mockRestore();
+    fireEvent.click(screen.getByRole('button', { name: 'Mark read' }));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'markRead', ...target, through: 'm' } });
+    socket.receive({ requestId: 3, result: { type: 'ok', reply: { ...page, messages: [{ ...message, unread: false }] } } });
+    expect(screen.queryByText('Mark read')).toBeNull();
+    expect(screen.getByLabelText('Message')).toHaveValue('Draft');
     unmount();
   });
 

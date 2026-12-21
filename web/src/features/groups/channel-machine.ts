@@ -3,7 +3,30 @@ import type { GroupsState } from './groups-machine';
 
 type Post = Extract<GroupCommand, { type: 'postMessage' }>;
 type History = Extract<GroupCommand, { type: 'history' }>;
+type MarkRead = Extract<GroupCommand, { type: 'markRead' }>;
 type Messages = Extract<GroupReply, { type: 'messages' }>;
+
+/** Older, empty or fully read pages have no target. Latest unread pages
+ * offer one automatic advance through the rendered tail. An attempt leaves
+ * only manual retry until a newer tail arrives or the view is retired.
+ * Polls for the same tail cannot create an automatic write loop. Unread
+ * messages beyond the page only offer manual advancement. */
+type ReadMarker = { kind: 'none' } | { kind: 'available' | 'manual' | 'submitted'; command: MarkRead };
+
+function marker(chat: ChannelState, page: Messages, query: History, groups: GroupSnapshot[]): ReadMarker {
+  const tail = page.messages.at(-1);
+  if (query.before !== undefined || !tail) return { kind: 'none' };
+  const { groupId, channelId } = page;
+  const command = { type: 'markRead', groupId, channelId, through: tail.id } as const;
+  const submitted = chat.kind === 'page' && chat.read.kind === 'submitted' && chat.read.command.through === tail.id &&
+    chat.query.channelId === channelId && chat.query.groupId === groupId;
+  if (!page.messages.some(message => message.unread)) {
+    const count = groups.find(group => group.id === groupId)?.channels.find(channel => channel.id === channelId)?.unread;
+    return page.hasOlder && count && !submitted ? { kind: 'manual', command } : { kind: 'none' };
+  }
+  if (submitted) return chat.read;
+  return { kind: 'available', command };
+}
 
 /**
  * Closed has no private data. A matching history or send reply opens one page.
@@ -15,18 +38,18 @@ type Messages = Extract<GroupReply, { type: 'messages' }>;
  */
 export type ChannelState =
   | { kind: 'closed' }
-  | { kind: 'page'; page: Messages; query: History; lastSent?: string }
+  | { kind: 'page'; page: Messages; query: History; lastSent?: string; read: ReadMarker }
   | { kind: 'retry'; post: Post };
 
-export function canRead(groups: GroupSnapshot[], target: History | Post) {
+export function canRead(groups: GroupSnapshot[], target: History | Post | MarkRead) {
   return groups.some(group => group.id === target.groupId &&
     group.channels.some(channel => channel.id === target.channelId && channel.kind === 'text'));
 }
 
-export function matchesPage(command: History | Post, reply: GroupReply): reply is Messages {
+export function matchesPage(command: History | Post | MarkRead, reply: GroupReply): reply is Messages {
   return reply.type === 'messages' && reply.channelId === command.channelId &&
     reply.groupId === command.groupId && reply.messages.length <= 30 &&
-    (command.type === 'history' ? reply.ack === undefined : reply.ack === command.nonce);
+    (command.type === 'postMessage' ? reply.ack === command.nonce : reply.ack === undefined);
 }
 
 export function channelAfter(chat: ChannelState, prior: GroupsState, next: GroupsState,
@@ -50,22 +73,27 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
       return closed;
     }
   }
+  if (next.kind === 'pending' && next.command.type === 'markRead' && chat.kind === 'page' &&
+      chat.read.kind !== 'none' && chat.read.command === next.command) {
+    return { ...chat, read: { kind: 'submitted', command: next.command } };
+  }
   if (prior.kind === 'pending' && next.kind === 'ready' && response?.requestId === prior.requestId) {
     const { command } = prior;
     const { result } = response;
-    if (command.type === 'history' || command.type === 'postMessage') {
+    if (command.type === 'history' || command.type === 'postMessage' || command.type === 'markRead') {
       if (!canRead(next.groups, command)) return closed;
       if (result.type === 'error') {
         if (result.error === 'unavailable' || result.error === 'rateLimited') {
           if (command.type === 'postMessage') return { kind: 'retry', post: command };
+          if (command.type === 'markRead') return chat;
         }
         return closed;
       }
       if (!matchesPage(command, result.reply)) return closed;
       const { groupId, channelId } = command;
+      const query: History = command.type === 'history' ? command : { type: 'history', groupId, channelId };
       return {
-        kind: 'page', page: result.reply,
-        query: command.type === 'history' ? command : { type: 'history', groupId, channelId },
+        kind: 'page', page: result.reply, query, read: marker(chat, result.reply, query, next.groups),
         lastSent: command.type === 'postMessage' ? command.nonce : chat.kind === 'page' ? chat.lastSent : undefined,
       };
     }

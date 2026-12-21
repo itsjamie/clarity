@@ -7,6 +7,64 @@ use uuid::Uuid;
 
 const PAGE: usize = 30;
 
+// Keep cursor validation, badges and page visibility identical. All queries
+// bind channel, range/cursor, selected account and physical signer in order.
+macro_rules! visible {
+    ($query:literal, $tail:literal) => {
+        concat!(
+            $query,
+            "
+           AND NOT EXISTS (SELECT 1 FROM blocks
+               WHERE account IN (?3,?4) AND target IN (m.author,m.signer))
+           AND NOT EXISTS (SELECT 1 FROM blocks
+               WHERE account IN (m.author,m.signer) AND target IN (?3,?4)) ",
+            $tail
+        )
+    };
+}
+
+fn position(db: &Connection, channel: &str, actor: &str) -> rusqlite::Result<i64> {
+    Ok(db
+        .prepare_cached(
+            "SELECT through_sequence FROM channel_reads WHERE channel=?1 AND account=?2",
+        )?
+        .query_row([channel, actor], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+pub(super) fn unread(
+    db: &Connection,
+    channel: &str,
+    actor: &str,
+    signer: &str,
+) -> rusqlite::Result<u32> {
+    let through = position(db, channel, actor)?;
+    db.prepare_cached(visible!(
+        "SELECT count(*) FROM (SELECT 1 FROM channel_messages m
+         WHERE channel=?1 AND sequence>?2 AND author<>?3",
+        "LIMIT 100)"
+    ))?
+    .query_row(params![channel, through, actor, signer], |r| r.get(0))
+}
+
+fn cursor(db: &Connection, channel: &str, id: &str, actor: &str, signer: &str) -> DbResult<i64> {
+    Ok(db
+        .prepare_cached(visible!(
+            "SELECT sequence FROM channel_messages m WHERE channel=?1 AND id=?2",
+            ""
+        ))?
+        .query_row([channel, id, actor, signer], |r| r.get(0))
+        .optional()?
+        .ok_or(GroupError::NotFound)?)
+}
+
+enum Action {
+    Read(Option<String>),
+    Advance(String),
+    Post(String, String),
+}
+
 pub(super) fn prune(db: &Connection, channel: &str, keep: usize) -> rusqlite::Result<()> {
     db.execute(
         "DELETE FROM channel_messages WHERE channel=?1 AND sequence <= (
@@ -26,18 +84,23 @@ pub(super) fn execute(
     now: i64,
     keep: usize,
 ) -> DbResult<GroupReply> {
-    let (group_id, channel_id, before, post) = match command {
+    let (group_id, channel_id, action) = match command {
+        GroupCommand::MarkRead {
+            group_id,
+            channel_id,
+            through,
+        } => (group_id, channel_id, Action::Advance(through)),
         GroupCommand::History {
             group_id,
             channel_id,
             before,
-        } => (group_id, channel_id, before, None),
+        } => (group_id, channel_id, Action::Read(before)),
         GroupCommand::PostMessage {
             group_id,
             channel_id,
             nonce,
             body,
-        } => (group_id, channel_id, None, Some((nonce, body))),
+        } => (group_id, channel_id, Action::Post(nonce, body)),
         _ => return Err(GroupError::Invalid.into()),
     };
     role(db, &group_id, actor)?;
@@ -48,7 +111,22 @@ pub(super) fn execute(
     )? {
         return Err(GroupError::NotFound.into());
     }
-    let ack = if let Some((nonce, body)) = post {
+    let upper = match &action {
+        Action::Read(Some(id)) => cursor(db, &channel_id, id, actor, signer)?,
+        Action::Advance(id) => {
+            let sequence = cursor(db, &channel_id, id, actor, signer)?;
+            db.execute(
+                "INSERT INTO channel_reads(channel,group_id,account,through_sequence)
+                 VALUES(?1,?2,?3,?4) ON CONFLICT(channel,account) DO UPDATE
+                 SET through_sequence=excluded.through_sequence
+                 WHERE excluded.through_sequence > through_sequence",
+                params![channel_id, group_id, actor, sequence],
+            )?;
+            i64::MAX
+        }
+        _ => i64::MAX,
+    };
+    let ack = if let Action::Post(nonce, body) = action {
         if !Uuid::parse_str(&nonce).is_ok_and(|id| {
             id.get_version_num() == 4
                 && id.get_variant() == uuid::Variant::RFC4122
@@ -92,34 +170,22 @@ pub(super) fn execute(
         None
     };
 
-    let upper = if let Some(id) = before {
-        db.query_row(
-            "SELECT sequence FROM channel_messages WHERE id=?1 AND channel=?2",
-            [&id, &channel_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-        .ok_or(GroupError::NotFound)?
-    } else {
-        i64::MAX
-    };
-    // Filter before LIMIT. Each side may be signing for a linked account.
+    let through = position(db, &channel_id, actor)?;
     let mut messages = rows(
         db,
-        "SELECT id,author,body,sent_at FROM channel_messages AS m
-         WHERE channel=?1 AND sequence<?2
-           AND NOT EXISTS (SELECT 1 FROM blocks
-               WHERE account IN (?3,?4) AND target IN (m.author,m.signer))
-           AND NOT EXISTS (SELECT 1 FROM blocks
-               WHERE account IN (m.author,m.signer) AND target IN (?3,?4))
-         ORDER BY sequence DESC LIMIT ?5",
-        params![channel_id, upper, actor, signer, PAGE + 1],
+        visible!(
+            "SELECT id,author,body,sent_at,sequence>?6 AND author<>?3
+                  FROM channel_messages AS m WHERE channel=?1 AND sequence<?2",
+            "ORDER BY sequence DESC LIMIT ?5"
+        ),
+        params![channel_id, upper, actor, signer, PAGE + 1, through],
         |row| {
             Ok(ChannelMessage {
                 id: row.get(0)?,
                 author: row.get(1)?,
                 body: row.get(2)?,
                 sent_at: row.get(3)?,
+                unread: Some(row.get(4)?),
             })
         },
     )?;

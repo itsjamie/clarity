@@ -62,7 +62,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=7).contains(&version),
+            (0..=8).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -85,6 +85,9 @@ impl Store {
         }
         if version < 7 {
             tx.execute_batch(include_str!("messages.sql"))?;
+        }
+        if version < 8 {
+            tx.execute_batch(include_str!("read_positions.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db, 1000))
@@ -159,7 +162,9 @@ impl Store {
         let actor = account.as_str();
         if matches!(
             command,
-            GroupCommand::History { .. } | GroupCommand::PostMessage { .. }
+            GroupCommand::MarkRead { .. }
+                | GroupCommand::History { .. }
+                | GroupCommand::PostMessage { .. }
         ) {
             let reply = messages::execute(&tx, actor, signer, command, now, self.1)?;
             tx.commit()?;
@@ -334,7 +339,8 @@ fn authorize_device(
         | ListBlocks => {
             return Ok(());
         }
-        History { group_id, .. }
+        MarkRead { group_id, .. }
+        | History { group_id, .. }
         | PostMessage { group_id, .. }
         | JoinVoice { group_id, .. }
         | SetPresence { group_id, .. }
@@ -671,7 +677,12 @@ fn apply(
 ) -> DbResult<Option<(String, String)>> {
     use GroupCommand::*;
     match command {
-        History { .. } | PostMessage { .. } | JoinVoice { .. } | RefreshVoice | LeaveVoice => {
+        MarkRead { .. }
+        | History { .. }
+        | PostMessage { .. }
+        | JoinVoice { .. }
+        | RefreshVoice
+        | LeaveVoice => {
             return Err(GroupError::Invalid.into());
         }
         List => (),
@@ -949,7 +960,7 @@ fn snapshot(
     )?;
     let mut groups = Vec::with_capacity(memberships.len());
     for (id, name, can_manage) in memberships {
-        let channels = rows(
+        let mut channels = rows(
             db,
             "SELECT id,name,kind FROM channels WHERE group_id=?1 ORDER BY rowid",
             [&id],
@@ -963,9 +974,15 @@ fn snapshot(
                     id: r.get(0)?,
                     name: r.get(1)?,
                     kind,
+                    unread: None,
                 })
             },
         )?;
+        for channel in &mut channels {
+            if channel.kind == ChannelKind::Text {
+                channel.unread = Some(messages::unread(db, &channel.id, actor, signer)?);
+            }
+        }
         let mut members = rows(
             db,
             "SELECT code,code=owner,moderator,
@@ -1671,7 +1688,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            7
+            8
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -1984,7 +2001,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=8").unwrap();
+        db.0.execute_batch("PRAGMA user_version=9").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

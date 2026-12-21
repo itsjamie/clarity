@@ -37,11 +37,39 @@ struct Page {
     before: Option<String>,
 }
 
+impl Page {
+    fn first_unread(&self) -> Option<usize> {
+        self.messages.iter().position(|m| m.unread == Some(true))
+    }
+
+    fn mark(&self, include_older: bool) -> Option<Request> {
+        if self.before.is_some() {
+            return None;
+        }
+        if !(include_older && self.has_older) {
+            self.first_unread()?;
+        }
+        Some(Request::Mark(self.messages.last()?.id.clone()))
+    }
+}
+
+pub(super) fn channel_label(name: &str, unread: Option<u32>) -> String {
+    match unread {
+        None | Some(0) => format!("# {name}"),
+        Some(100..) => format!("# {name}  ·  99+ unread"),
+        Some(count) => format!("# {name}  ·  {count} unread"),
+    }
+}
+
 /// Initial requests the latest page. Ready accepts older/latest, send or
-/// timed refresh of the displayed page. Pending owns a unique receiver.
+/// timed refresh of the displayed page. Only Ready on the latest page can
+/// mark through its last ID. Auto-mark requires an unread post on that
+/// page and a focused view at the visible bottom. An explicit mark can
+/// cover unread posts on earlier pages. Pending owns a unique receiver.
 /// Only a matching channel and ack enter Ready. Transient failure clears
 /// history and enters Retry, preserving an unconfirmed post's nonce and
-/// exact draft. Only explicit retry resends. Denial or malformed replies
+/// exact draft. Retry after a failed mark reads fresh history instead.
+/// Only explicit retry resends. Denial or malformed replies
 /// enter terminal Denied, scrubbing the draft. Reopen to start over.
 #[derive(Default)]
 enum State {
@@ -66,6 +94,7 @@ enum State {
 #[derive(Clone, PartialEq, Eq)]
 enum Request {
     Read(Option<String>),
+    Mark(String),
     Send(String),
 }
 
@@ -117,6 +146,7 @@ impl Chat {
         runtime: Option<&tokio::runtime::Handle>,
         primary: Option<[u8; 32]>,
         code: &str,
+        has_unread: bool,
     ) {
         let Self::Open(chat) = self else { return };
         let now = Instant::now();
@@ -134,7 +164,9 @@ impl Chat {
             chat.lost(now);
         }
         let action = ui
-            .push_id(chat.editor, |ui| chat.panel(ui, store, code, now))
+            .push_id(chat.editor, |ui| {
+                chat.panel(ui, store, code, now, has_unread)
+            })
             .inner;
         if let Some(request) = action {
             let (tx, rx) = oneshot::channel();
@@ -161,6 +193,13 @@ impl Chat {
 }
 
 impl Conversation {
+    fn auto_mark(&self, focused: bool, bottom_visible: bool) -> Option<Request> {
+        match &self.state {
+            State::Ready { page, .. } if focused && bottom_visible => page.mark(false),
+            _ => None,
+        }
+    }
+
     fn begin(&mut self, request: Request, rx: oneshot::Receiver<Reply>) -> Option<GroupCommand> {
         match &self.state {
             State::Initial if request == Request::Read(None) => {}
@@ -171,6 +210,13 @@ impl Conversation {
         let group_id = self.group.clone();
         let channel_id = self.channel.clone();
         let command = match &request {
+            Request::Mark(through) if matches!(&self.state, State::Ready { page,.. } if page.mark(true).as_ref() == Some(&request)) => {
+                GroupCommand::MarkRead {
+                    group_id,
+                    channel_id,
+                    through: through.clone(),
+                }
+            }
             Request::Read(before) => GroupCommand::History {
                 group_id,
                 channel_id,
@@ -216,6 +262,7 @@ impl Conversation {
         };
         let (before, expected) = match &request {
             Request::Read(before) => (before.clone(), None),
+            Request::Mark(_) => (None, None),
             Request::Send(nonce) => (None, Some(nonce)),
         };
         self.state = match reply {
@@ -232,16 +279,31 @@ impl Conversation {
                 if ack.is_some() {
                     self.draft.clear();
                 }
+                let page = Page {
+                    messages,
+                    has_older,
+                    before,
+                };
+                // A malformed mark reply must not drive an automatic write loop.
+                if matches!(request, Request::Mark(_))
+                    && page.mark(false).as_ref() == Some(&request)
+                {
+                    self.state = State::Retry {
+                        request: Request::Read(None),
+                        error: GroupError::Conflict,
+                    };
+                    return;
+                }
                 State::Ready {
-                    page: Page {
-                        messages,
-                        has_older,
-                        before,
-                    },
+                    page,
                     due: now + REFRESH,
                 }
             }
             Err(error @ (GroupError::Unavailable | GroupError::RateLimited)) => {
+                let request = match request {
+                    Request::Mark(_) => Request::Read(None),
+                    other => other,
+                };
                 State::Retry { request, error }
             }
             other => {
@@ -257,6 +319,7 @@ impl Conversation {
         store: &Store,
         code: &str,
         now: Instant,
+        has_unread: bool,
     ) -> Option<Request> {
         let (page, idle) = match &self.state {
             State::Initial => return Some(Request::Read(None)),
@@ -277,17 +340,17 @@ impl Conversation {
                 ui.label(explanation(*error));
                 let label = match request {
                     Request::Send(_) => {
-                        ui.label("Delivery unconfirmed. Retry uses the same message ID.");
+                        ui.label("Delivery unconfirmed. Retry reuses the send ID. If the original has expired, retry posts it again.");
                         ui.label(&self.draft);
                         "Retry send"
                     }
-                    Request::Read(_) => "Retry history",
+                    Request::Read(_) | Request::Mark(_) => "Retry history",
                 };
                 return ui.button(label).clicked().then(|| request.clone());
             }
         };
         let mut action = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(idle && page.has_older, egui::Button::new("Older"))
                 .clicked()
@@ -298,9 +361,17 @@ impl Conversation {
             if ui.add_enabled(idle, egui::Button::new("Latest")).clicked() {
                 action = Some(Request::Read(None));
             }
+            if let Some(mark) = page.mark(has_unread)
+                && ui
+                    .add_enabled(idle, egui::Button::new("Mark read"))
+                    .clicked()
+            {
+                action = Some(mark);
+            }
             ui.small("Saved on this server. Members can read retained history.");
         });
-        egui::ScrollArea::vertical()
+        let mut last_visible = false;
+        let scroll = egui::ScrollArea::vertical()
             .id_salt(&page.before)
             .max_height(260.0)
             .stick_to_bottom(true)
@@ -308,7 +379,12 @@ impl Conversation {
                 if page.messages.is_empty() {
                     ui.label("No messages here yet.");
                 }
-                for message in &page.messages {
+                let first_unread = page.first_unread();
+                for (i, message) in page.messages.iter().enumerate() {
+                    if Some(i) == first_unread {
+                        ui.separator();
+                        ui.strong("Unread messages");
+                    }
                     let author = if message.author == code {
                         "You"
                     } else {
@@ -330,7 +406,11 @@ impl Conversation {
                             ));
                         }
                     });
-                    ui.add(egui::Label::new(&message.body).wrap());
+                    let body = ui.add(egui::Label::new(&message.body).wrap());
+                    if i + 1 == page.messages.len() {
+                        last_visible = ui.is_rect_visible(body.rect)
+                            && ui.clip_rect().contains(body.rect.center_bottom());
+                    }
                     ui.add_space(6.0);
                 }
             });
@@ -361,6 +441,19 @@ impl Conversation {
         if action.is_none()
             && let State::Ready { due, .. } = self.state
         {
+            let focused = ui.is_enabled()
+                && !ui.ctx().will_discard()
+                && ui.input(|i| {
+                    i.raw.focused
+                        && i.viewport().focused != Some(false)
+                        && i.viewport().visible() != Some(false)
+                        && !i.events.contains(&egui::Event::WindowFocused(false))
+                });
+            let at_bottom =
+                scroll.state.offset.y + scroll.inner_rect.height() + 1.0 >= scroll.content_size.y;
+            if let Some(mark) = self.auto_mark(focused, last_visible && at_bottom) {
+                return Some(mark);
+            }
             if now >= due {
                 return Some(Request::Read(page.before.clone()));
             }
@@ -383,6 +476,7 @@ mod tests {
                 author: "test".into(),
                 body: "hello".into(),
                 sent_at: 42,
+                unread: Some(false),
             }],
             ack: ack.map(str::to_owned),
             has_older: true,
@@ -399,6 +493,121 @@ mod tests {
         ));
         c.finish(reply(None), Instant::now());
         c
+    }
+
+    #[test]
+    fn unread_before_latest_page_requires_an_explicit_mark() {
+        let mut c = open();
+        assert!(c.auto_mark(true, true).is_none());
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        assert!(page.mark(false).is_none());
+        let manual = page.mark(true).unwrap();
+        assert!(
+            matches!(c.begin(manual, oneshot::channel().1),Some(GroupCommand::MarkRead {through,..}) if through == "old")
+        );
+    }
+
+    #[test]
+    fn badge_omits_zero_or_unsupported_and_caps_counts() {
+        for n in [None, Some(0)] {
+            assert_eq!(channel_label("chat", n), "# chat");
+        }
+        assert_eq!(channel_label("chat", Some(99)), "# chat  ·  99 unread");
+        assert_eq!(channel_label("chat", Some(100)), "# chat  ·  99+ unread");
+    }
+
+    fn unread() -> Box<Conversation> {
+        let mut c = open();
+        let State::Ready { page, .. } = &mut c.state else {
+            panic!()
+        };
+        let mut msg = page.messages[0].clone();
+        msg.id = "new".into();
+        msg.unread = Some(true);
+        page.messages.push(msg.clone());
+        msg.id = "mine".into();
+        msg.unread = Some(false);
+        page.messages.push(msg);
+        assert_eq!(page.first_unread(), Some(1));
+        c
+    }
+
+    #[test]
+    fn only_focused_visible_latest_can_auto_mark_once_and_keeps_the_draft() {
+        let mut c = unread();
+        c.draft = "in progress".into();
+        assert!(c.auto_mark(false, true).is_none());
+        assert!(c.auto_mark(true, false).is_none());
+        assert!(
+            c.begin(Request::Mark("new".into()), oneshot::channel().1)
+                .is_none()
+        );
+        let mark = c.auto_mark(true, true).unwrap();
+        assert!(
+            matches!(c.begin(mark, oneshot::channel().1), Some(GroupCommand::MarkRead{through,..}) if through=="mine")
+        );
+        assert!(c.auto_mark(true, true).is_none());
+        c.finish(reply(None), Instant::now());
+        assert!(c.auto_mark(true, true).is_none());
+        assert_eq!(c.draft, "in progress");
+    }
+
+    #[test]
+    fn stale_mark_response_cannot_trigger_a_write_loop() {
+        let mut c = unread();
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        let stale = GroupReply::Messages {
+            group_id: c.group.clone(),
+            channel_id: c.channel.clone(),
+            messages: page.messages.clone(),
+            has_older: false,
+            ack: None,
+        };
+        let mark = c.auto_mark(true, true).unwrap();
+        c.begin(mark, oneshot::channel().1).unwrap();
+        c.finish(Ok(stale), Instant::now());
+        assert!(c.auto_mark(true, true).is_none());
+        assert!(matches!(
+            c.state,
+            State::Retry {
+                request: Request::Read(None),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn older_pages_never_advance_and_failed_mark_retries_as_history() {
+        let mut c = unread();
+        let State::Ready { page, .. } = &mut c.state else {
+            panic!()
+        };
+        page.before = Some("cursor".into());
+        assert!(c.auto_mark(true, true).is_none());
+        assert!(
+            c.begin(Request::Mark("mine".into()), oneshot::channel().1)
+                .is_none()
+        );
+        let mut c = unread();
+        c.begin(Request::Mark("mine".into()), oneshot::channel().1)
+            .unwrap();
+        c.lost(Instant::now());
+        assert!(matches!(
+            c.state,
+            State::Retry {
+                request: Request::Read(None),
+                ..
+            }
+        ));
+        assert!(c.auto_mark(true, true).is_none());
+        assert!(
+            c.begin(Request::Mark("mine".into()), oneshot::channel().1)
+                .is_none()
+        );
     }
 
     #[test]

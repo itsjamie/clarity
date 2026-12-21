@@ -17,6 +17,37 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('advances through the latest rendered tail once, preserves drafts and rearms for new arrivals', () => {
+    const incoming = { id: 'm', author: 'peer', body: 'new', sentAt: 1, unread: true };
+    const unseen: GroupResponse = { requestId: 2, result: { type: 'ok', reply: {
+      ...page, messages: [incoming, { ...incoming, id: 'tail', unread: false }],
+    } } };
+    const older = transition(ready, { kind: 'request', command: { ...history, before: 'after' }, requestId: 2 });
+    expect(channelAfter(closed, older, ready, unseen)).toMatchObject({ read: { kind: 'none' } });
+    const badge = { ...ready, groups: [{ ...group, channels: group.channels.map(channel => ({ ...channel, unread: 4 })) }] };
+    expect(channelAfter(closed, request(history), badge, {
+      requestId: 2, result: { type: 'ok', reply: { ...page, hasOlder: true, messages: [{ ...incoming, unread: false }] } },
+    })).toMatchObject({ read: { kind: 'manual', command: { through: 'm' } } });
+    const sent = channelAfter(closed, request(post), ready, reply(post.nonce));
+    const open = channelAfter(sent, request(history), ready, unseen);
+    if (open.kind !== 'page' || open.read.kind !== 'available') throw new Error('expected marker');
+    const command = open.read.command;
+    expect(command).toEqual({ type: 'markRead', groupId: 'g', channelId: 'c', through: 'tail' });
+    const pending = transition(ready, { kind: 'request', requestId: 2, command });
+    const submitted = channelAfter(open, ready, pending);
+    expect(submitted).toMatchObject({ read: { kind: 'submitted' } });
+    expect(channelAfter(submitted, pending, ready, unseen)).toMatchObject({ read: { kind: 'submitted' } });
+    expect(channelAfter(submitted, request(history), ready, unseen)).toMatchObject({ read: { kind: 'submitted' } });
+    expect(channelAfter(submitted, pending, ready, {
+      requestId: 2, result: { type: 'error', error: 'rateLimited' },
+    })).toBe(submitted);
+    expect(transition(pending, { kind: 'response', response: reply() })).toEqual(ready);
+    expect(channelAfter(submitted, pending, ready, reply())).toMatchObject({ lastSent: post.nonce, read: { kind: 'none' } });
+    expect(channelAfter(submitted, pending, ready, {
+      requestId: 2, result: { type: 'ok', reply: { ...page, messages: [{ ...incoming, id: 'fresh' }] } },
+    })).toMatchObject({ read: { kind: 'available', command: { through: 'fresh' } } });
+  });
+
   it('limits bytes independently of visible character count and rejects controls', () => {
     expect(validMessage('a\nb\tc')).toBe(true);
     expect(validMessage(' \t')).toBe(false);

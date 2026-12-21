@@ -370,7 +370,7 @@ There is no automatic redial. The next user action can open a new socket.
 ## Text channel history
 
 - [Browser ChannelState](../web/src/features/groups/channel-machine.ts)
-  starts closed. A matching History or PostMessage response with the right
+  starts closed. A matching History, MarkRead or PostMessage response with the right
   channel, group and acknowledgement opens one page. GroupsState serializes
   all commands. A five-second refresh replaces the same page. Sending
   returns to latest. On a transport loss or transient post failure Retry
@@ -386,10 +386,18 @@ There is no automatic redial. The next user action can open a new socket.
   refresh or a post. Failed transport and throttling enter Retry with the
   original request. A denial or malformed reply clears the draft and enters
   terminal Denied until a new conversation opens.
+- Both clients advance only through the last displayed ID of the latest
+  page. Automatic submission requires focus, the bottom in view and an
+  unread message on that page. Explicit marks can cover older unread
+  messages. A pending mark preserves the draft and suppresses duplicate
+  writes. The browser allows manual retry for an unchanged submitted
+  marker. Desktop retries a failed mark by fetching fresh history.
 - SQLite serializes membership checks and writes. Retained posts are
   unique by channel, selected account and client nonce. Replays require
   identical content. History uses the oldest visible ID as an exclusive
   cursor and sorts by insertion order independently of wall-clock changes.
+  Each membership's per-channel read position only moves forward through
+  authorized, visible IDs. Leaving removes it. Joining starts at the tail.
 
 ## Group voice
 

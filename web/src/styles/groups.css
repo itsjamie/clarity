@@ -42,6 +42,20 @@
   overflow-y: auto;
 }
 .groups-chat li { padding-block: 6px; }
+.groups-read-boundary { display: block; height: 1px; }
+.groups-unread {
+  color: var(--sh-text-strong);
+  border: 1px solid var(--sh-accent);
+  border-radius: 1em;
+  padding: 2px 9px;
+  font-size: 13px;
+}
+.groups-divider {
+  border-top: 1px solid var(--sh-accent);
+  padding: 4px 0;
+  color: var(--sh-text-strong);
+  font-size: 13px;
+}
 .groups-chat time { font-size: 12px; }
 .groups-chat p { white-space: pre-wrap; margin: 4px 0; }
 .groups-chat textarea {

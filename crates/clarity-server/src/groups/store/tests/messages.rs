@@ -1,4 +1,6 @@
 use super::*;
+#[path = "read_positions.rs"]
+mod read_positions;
 use clarity_protocol::ChannelMessage;
 
 struct Channel {
@@ -25,6 +27,25 @@ impl Channel {
             channel_id: self.id.clone(),
             before,
         }
+    }
+    fn mark(&self, id: &str) -> GroupCommand {
+        MarkRead {
+            group_id: self.group.clone(),
+            channel_id: self.id.clone(),
+            through: id.into(),
+        }
+    }
+    fn unread(&self, db: &mut Store, n: u8) -> u32 {
+        db.groups(n)
+            .into_iter()
+            .find(|g| g.id == self.group)
+            .unwrap()
+            .channels
+            .into_iter()
+            .find(|c| c.id == self.id)
+            .unwrap()
+            .unread
+            .unwrap()
     }
     fn post(&self, body: &str) -> GroupCommand {
         PostMessage {
@@ -75,11 +96,32 @@ fn lost_ack_retries_on_another_device_after_restart_and_rejects_changed_text() {
         body.push('!');
     }
     assert_eq!(db.act(1, send), Err(GroupError::Conflict));
-    assert_eq!(page(db.act(2, chat.history(None)).unwrap()).0, *messages);
+    assert_eq!(messages[0].unread, Some(false));
+    let mut expected = messages.clone();
+    expected[0].unread = Some(true);
+    assert_eq!(page(db.act(2, chat.history(None)).unwrap()).0, expected);
     db.add(4, &chat.group);
     assert_eq!(page(db.act(4, chat.history(None)).unwrap()).0, *messages);
     drop(db);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn manual_retry_after_pruning_is_a_new_unread_post() {
+    let mut db = Store::memory();
+    db.configure_history(1).unwrap();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    let send = chat.post("older");
+    let (original, _) = page(db.act(1, send.clone()).unwrap());
+    db.act(2, chat.mark(&original[0].id)).unwrap();
+    db.act(2, chat.post("newer")).unwrap();
+    assert_eq!(chat.unread(&mut db, 2), 0);
+    let (retried, _) = page(db.act(1, send.clone()).unwrap());
+    assert_ne!(retried[0].id, original[0].id);
+    assert_eq!(retried[0].body, original[0].body);
+    assert_eq!(page(db.act(1, send).unwrap()).0, retried);
+    assert_eq!(chat.unread(&mut db, 2), 1);
 }
 
 #[test]

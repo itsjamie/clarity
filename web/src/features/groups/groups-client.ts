@@ -231,6 +231,9 @@ export class GroupsClient {
   }
 
   send = (command: GroupCommand) => {
+    // Observer callbacks belong to the exact page that installed them.
+    if (command.type === 'markRead' && (this.#state.kind !== 'ready' || this.#chat.kind !== 'page' ||
+        this.#chat.read.kind === 'none' || this.#chat.read.command !== command)) return;
     const socket = this.#socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) return this.#fail();
     const requestId = ++this.#requestId;

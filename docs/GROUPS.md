@@ -145,10 +145,23 @@ reopen the channel. After the SQLite transaction commits, the sender gets
 an acknowledgement with its random send ID. A retry with the same ID,
 account, channel and content returns the latest page without inserting a
 second copy while the original is retained. Changed content with that ID
-is rejected. Retry is manual. Check history before resending if the
+is rejected. Retry is manual. Pruning removes the send ID with the body.
+If the original is gone, retry creates a new post with a new message ID
+and timestamp, and readers can see it as unread again. The same applies
+if a restore lost the original. Check history before resending if the
 channel has turned over or a backup was restored. Drafts and unconfirmed
 sends are in memory only. Closing the view or changing account can discard
-them. No direct messages, editing, individual deletion or unread tracking yet.
+them. No direct messages, editing or individual deletion yet.
+
+Unread badges count visible, retained posts by other accounts, up to **99+**.
+Opening an older page leaves the count alone. A focused chat at the bottom
+of the latest page with unread posts automatically marks through its last
+displayed message. **Mark read** also covers earlier pages. A post arriving
+after that message stays unread. Linked devices share one position for
+the selected account. Each device's blocks still affect which posts it
+counts. Other members receive no read receipts. The server operator can
+see stored positions. Leaving clears your position. Joining starts at the
+current end of the channel, with earlier history available to browse.
 
 The server operator can read message content, account and signing codes,
 timestamps and send IDs. The application does not encrypt SQLite or provide
@@ -213,6 +226,10 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 8 adds per-account read positions. Members upgrading from schema 7
+start with visible retained posts from others marked unread, preserving
+offline backlogs. Back up before upgrading.
 
 Schema 7 adds text channel history. Set `GROUPS_HISTORY_LIMIT` to the
 maximum retained messages **per channel** (1 to 10,000, default 1,000).
