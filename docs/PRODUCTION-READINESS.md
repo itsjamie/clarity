@@ -398,10 +398,18 @@ do not establish a public concurrency or bandwidth guarantee.
 - [x] Phase 6. [Concurrent writes](CAPACITY.md#concurrent-group-messages).
   Fifteen local writers received 150 acknowledgements. Replaying 15
   nonces after restart left every message in history exactly once.
-- [ ] Phase 6. Rehearse a clean-host encrypted off-site restore and actual
+- [x] Phase 6. Isolated Hetzner disk-full and encrypted transfer drills.
+  Both snapshot commands failed on a 64 KiB tmpfs and passed on 8 MiB.
+  The lab mounted a Linux test executable and libraries in network-disabled
+  containers. Staging encrypted a synthetic snapshot to a disposable public
+  key. A fresh Windows directory restored it with the release executable
+  and the separately recorded SHA-256. Schema 15, foreign keys, membership,
+  message text and all 294,912 attachment bytes matched. Temporary keys
+  and staging files were removed. All five services retained their uptime.
+- [ ] Phase 6. Rehearse a clean host with the operator's encrypted backup and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and
-  alert delivery, real filesystem exhaustion and concurrent load limits.
+  alert delivery, live write exhaustion and sustained concurrent load limits.
 - [x] Phase 6. [Mixed-media trial](VOICE-LAB.md#mixed-voice-screen-and-chat-endurance).
   A 30-second Windows loopback pilot delivered all 91 audio paths, two
   1080p shares (median 10.0 and 29.5 fps) and two chat probes (1.90 and

@@ -1,12 +1,13 @@
 """Linux CLI rehearsal with synthetic data, no listeners or deployment configuration."""
+import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import resource
 import signal
 import sqlite3
 import subprocess
-import sys
 import tempfile
 
 
@@ -42,7 +43,34 @@ def schema(db):
         db.executescript(migrations[version])
 
 
-def drill(binary, root):
+def disk_full(image, source, digest):
+    """Exercise actual ENOSPC without filling a host filesystem."""
+    for action in ("backup", "restore"):
+        args = ["--groups-" + action, "/source.db", "/out/result.db"]
+        if action == "restore":
+            args.append(digest)
+        for size in ("64k", "8m"):
+            result = subprocess.run([
+                "docker", "run", "--rm", "--pull=never", "--network=none",
+                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                "--memory=128m", "--pids-limit=32", "--cpus=1",
+                "--user", f"{os.getuid()}:{os.getgid()}",
+                "--mount", f"type=bind,src={source},dst=/source.db,readonly",
+                "--tmpfs", f"/out:rw,noexec,nosuid,nodev,size={size},mode=0700,uid={os.getuid()}",
+                image, *args,
+            ], capture_output=True, timeout=30)
+            if size == "64k":
+                errors = result.stderr.lower()
+                if (result.returncode != 1 or result.stdout or
+                        not any(msg in errors for msg in (b"database or disk is full", b"no space left", b"diskfull"))):
+                    raise RuntimeError(f"{action} expected disk full, got {result.stderr[:300]!r}")
+            elif (result.returncode or not re.fullmatch(rb"[a-f0-9]{64}", result.stdout.strip()) or
+                  (action == "restore" and result.stdout.strip().decode() != digest)):
+                raise RuntimeError(f"{action} retry failed: {result.stderr[:300]!r}")
+        print(f"Passed {action} on 64 KiB full volume and 8 MiB retry")
+
+
+def drill(binary, root, image=None):
     live = root / "live.db"
     archive = root / "snapshot.db"
     fresh = root / "new"
@@ -71,6 +99,8 @@ def drill(binary, root):
     db.commit()
     db.close()
     live.unlink()
+    if image:
+        disk_full(image, archive, digest)
     run(binary, "--groups-restore", archive, target, digest, limited=True)
     if list(fresh.iterdir()):
         raise RuntimeError("partial restore survived")
@@ -89,5 +119,9 @@ def drill(binary, root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--docker-image", help="Local candidate image for bounded disk-full checks")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="clarity-recovery-") as directory:
-        drill(Path(sys.argv[1]).resolve(strict=True), Path(directory))
+        drill(args.binary.resolve(strict=True), Path(directory), args.docker_image)

@@ -159,6 +159,12 @@ jobs:
         run: bash deploy/coturn/test-allocation.sh
       - name: Build production image
         run: docker build --file deploy/Dockerfile --tag clarity-share:ci .
+      - name: Verify snapshot recovery and disk exhaustion
+        run: |
+          container=$(docker create --network none clarity-share:ci)
+          trap 'docker rm -v "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/local/bin/clarity-server" "$RUNNER_TEMP/clarity-server"
+          python3 scripts/test-groups-recovery.py "$RUNNER_TEMP/clarity-server" --docker-image clarity-share:ci
       - name: Verify private group storage on the read-only runtime
         run: |
           container=$(docker run -d --read-only --cap-drop ALL -v /data \

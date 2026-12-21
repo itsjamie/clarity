@@ -148,7 +148,13 @@ a new name. Never delete live SQLite sidecars to clear an error.
 Run `cargo test --locked -p clarity-server`. On Linux, build the server
 and run `python3 scripts/test-groups-recovery.py target/debug/clarity-server`
 with Python 3 and SQLite 3.37 or newer. The CLI rehearsal uses temporary
-synthetic data and a child process file size limit. The Rust tests also
+synthetic data and a child process file size limit. Pass
+`--docker-image clarity-share:ci` to also run each command with a 64 KiB
+private tmpfs destination and retry with 8 MiB. Use a locally built Linux
+image matching the tool. Docker must be local and allow bind mounts from
+the temporary directory. The drill disables networking and uses the
+caller's numeric UID. Only the synthetic source file is mounted read-only.
+The Rust tests also
 exercise SQLite's page limit, an open write transaction, schema conflict,
 migration retry, rollback and access checks. These checks do not verify
 the operator's off-host keys or replace an actual release rehearsal.
