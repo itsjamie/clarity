@@ -179,6 +179,27 @@ and restores Auto. It then requests 540p on Motion and verifies that
 Text stays at 1080p. Real desktop legibility, sustained gaming load and
 WAN loss still need separate measurements.
 
+The standalone quality run also alternates Save bandwidth and Auto
+four times on the original connection. Each switch has 15 seconds to
+reach 1–6 fps or 8–12 fps respectively at 1080p with glyph fidelity
+above 0.80. These ranges apply to the moving 10 fps Text fixture.
+The log includes the viewer readout, the browser's estimated outgoing
+capacity when available and encoder frame counts and limit reasons per
+layer. Compare successive counts. An enabled layer can stop producing
+frames even when the viewer reports zero packet loss.
+
+In a Windows loopback failure, the high layer stopped at 21 frames
+before the first quality change. Chromium reported a bandwidth limit
+while the low layer kept encoding. Enabling Dynacast and separately
+reducing the fallback bitrate both reproduced the stall. Matching the
+encoder ceiling to the capture rate passed three runs but missed the
+15-second deadline on the fourth. In that run the reported upload
+estimate grew from 882 to 4,648 kbps. The high layer had encoded only
+15 additional frames when the viewer still reported 5 fps. None of
+these experiments changed the shipped encoding configuration. Compare
+the time of encoder recovery with the viewer's two-second sampling
+window before attributing a delay to the relay or viewer.
+
 ### Constrained viewer
 
 Set `CLARITY_VOICE_LINK=1` alongside `CLARITY_VOICE_TEN=1` and

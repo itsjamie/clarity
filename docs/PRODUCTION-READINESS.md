@@ -376,9 +376,11 @@ do not establish a public concurrency or bandwidth guarantee.
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
   links. Reduce freeze time during abrupt drops without degrading voice,
-  full-rate Motion or text legibility. Investigate two local runs where
-  manual Text switching back to Auto stayed near 5 fps through the
-  15-second check despite zero reported video loss.
+  full-rate Motion or text legibility. Restore full Text frame rate
+  reliably within 15 seconds of returning to Auto. [Layer measurements](VOICE-LAB.md#constrained-viewer)
+  identified publisher bandwidth limitation despite zero reported
+  downstream loss. Three configuration experiments still reproduced
+  missed deadlines. The standalone quality lab now checks repeated switches.
 - [x] Phase 5. Channel, DM and archive search on browser and desktop.
   Store tests cover paging, revoked access, blocks, edits, deletion and unread
   counts. Client tests cover filter preservation and read suppression.
@@ -515,8 +517,14 @@ do not establish a public concurrency or bandwidth guarantee.
   at 106 seconds and delivered resolution at 165 seconds. The lab had
   only a loopback interface. Default discovery was empty and the overlay
   rejected an unset receiver path. No real operator received a message.
+- [x] Phase 6. Partial mixed-media run on Windows at `8034f05`.
+  Cancelled on request after 7,800 seconds. All minute samples through
+  that point were healthy with 27 chat probes, 91 incoming audio paths
+  and two 1080p screens. Chromium counted two freezes totaling 6.0 seconds
+  including startup. This is partial evidence only. The eight-hour run
+  was discontinued and has no passing result.
 - [ ] Phase 6. Verify external notification delivery. Confirm billed
-  cost, network handoff and endurance.
+  cost and physical network handoff.
 
 Earlier results below cover guest screen sharing. They do not establish a
 group voice capacity, trial outcome or cost.

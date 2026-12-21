@@ -1,5 +1,5 @@
 import { sustainCall } from './voice-soak';
-import { advancingMics, exerciseLink, glyphFidelity, identifyMics, verifyMediaPath, viewerLink } from './voice-link';
+import { advancingMics, exerciseLink, glyphFidelity, identifyMics, textLayers, verifyMediaPath, viewerLink } from './voice-link';
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -894,6 +894,24 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       expect(contrast).toBeGreaterThan(0.80);
       expect(motionFps).toBeGreaterThan(20);
       expect(await resolution(secondAccount)).toEqual([1920, 1080]);
+    }
+    // Exercise the original connection before any network interruption.
+    if (qualityLab && !duration && !link) {
+      test.setTimeout(270_000);
+      const stats = viewer.getByLabel('Screen statistics for ' + firstAccount);
+      for (let cycle = 0; cycle < 4; cycle++) {
+        for (const mode of ['saving', 'auto'] as const) {
+          await quality.selectOption(mode);
+          const expected = mode === 'auto'
+            ? /1920x1080 .* (?:[89]|1[0-2]) fps .* kbps/ : /1920x1080 .* [1-6] fps .* kbps/;
+          try {
+            await expect(stats).toHaveText(expected, { timeout: 15_000 });
+            expect(await glyphFidelity(text)).toBeGreaterThan(0.80);
+          } finally {
+            console.log('Text switch', cycle + 1, mode, await stats.innerText(), JSON.stringify(await textLayers(page)));
+          }
+        }
+      }
     }
     if (link && replacement) {
       await verifyMediaPath(link, motion);

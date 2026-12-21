@@ -97,6 +97,34 @@ type Link = Awaited<ReturnType<typeof viewerLink>>;
 
 type LabWindow = Window & { peers: RTCPeerConnection[]; microphones?: string[] };
 
+export async function textLayers(presenter: Page) {
+  return presenter.evaluate(async () => {
+    const layers = [];
+    let availableKbps: number | undefined;
+    for (const peer of (window as unknown as LabWindow).peers) {
+      if (peer.connectionState !== 'connected') continue;
+      for (const sender of peer.getSenders()) {
+        if (sender.track?.kind !== 'video') continue;
+        const report = await sender.getStats();
+        report.forEach((row: RTCTransportStats) => {
+          if (row.type !== 'transport' || !row.selectedCandidatePairId) return;
+          const pair = report.get(row.selectedCandidatePairId) as RTCIceCandidatePairStats | undefined;
+          if (pair?.availableOutgoingBitrate !== undefined) availableKbps = Math.round(pair.availableOutgoingBitrate / 1000);
+        });
+        for (const encoding of sender.getParameters().encodings) {
+          let stats: RTCOutboundRtpStreamStats | undefined;
+          report.forEach((row: RTCOutboundRtpStreamStats) => {
+            if (row.type === 'outbound-rtp' && row.rid === encoding.rid) stats = row;
+          });
+          layers.push({ max: encoding.maxFramerate, active: encoding.active, fps: stats?.framesPerSecond,
+            frames: stats?.framesEncoded, keys: stats?.keyFramesEncoded, limit: stats?.qualityLimitationReason });
+        }
+      }
+    }
+    return { availableKbps, layers };
+  });
+}
+
 // Pin only microphone tracks before either presenter publishes display audio.
 // Keep peer and track IDs inside Chromium.
 export async function identifyMics(viewer: Page) {
