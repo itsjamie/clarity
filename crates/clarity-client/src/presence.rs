@@ -72,6 +72,11 @@ async fn group_exchange(
     primary: Option<[u8; 32]>,
     command: GroupCommand,
 ) -> Option<Result<GroupReply, GroupError>> {
+    let mut socket = authenticate_groups(config).await?;
+    group_reply(&mut socket, primary, 1, command).await
+}
+
+async fn authenticate_groups(config: PresenceConfig) -> Option<Socket> {
     let request = build_request(&config).ok()?;
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.ok()?;
     let PresenceServerMessage::Challenge {
@@ -108,8 +113,18 @@ async fn group_exchange(
     if code != clarity_protocol::code::encode(&config.public_key) {
         return None;
     }
+
+    Some(socket)
+}
+
+async fn group_reply(
+    socket: &mut Socket,
+    primary: Option<[u8; 32]>,
+    request_id: u32,
+    command: GroupCommand,
+) -> Option<Result<GroupReply, GroupError>> {
     let request = GroupRequest {
-        request_id: 1,
+        request_id,
         acting_for: primary.map(group_creator_key),
         command,
     };
@@ -134,6 +149,9 @@ async fn group_exchange(
         }
     }
 }
+
+mod group_session;
+pub use group_session::GroupSession;
 
 /// Presence connection health. Each state is reported once, on entry:
 ///

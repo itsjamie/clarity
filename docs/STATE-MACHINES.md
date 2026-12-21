@@ -316,6 +316,17 @@ replays a write. A recovery code remains in Loaded until cleared or retired.
 On successful recovery, the view resets to Initial with the original account
 public key, then requests a fresh list. Unit tests cover selection and retry.
 
+**Desktop socket, `Binding`** (`crates/clarity-desktop/src/groups.rs`)
+
+Detached starts a [GroupSession](../crates/clarity-client/src/presence/group_session.rs)
+on the first command. Attached retains that worker for this view, signing
+key and account. Its bounded queue serializes commands. The worker answers
+idle pings and accepts only the matching increasing request ID. Handshake
+and individual commands each have a 15-second deadline. Socket loss,
+unexpected data or expiry detaches the binding and fails the view.
+Hiding or changing accounts drops the worker and its reply channels.
+There is no automatic redial. The next user action can open a new socket.
+
 ## Browser groups
 
 **Private group session, `GroupsState`** (`web/src/features/groups/groups-machine.ts`)

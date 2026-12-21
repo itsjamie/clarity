@@ -14,9 +14,11 @@ you a different identity.
   **Copy invite** copies a bearer token that expires after one hour.
   Send it privately. The short ID lets you identify the invitation to
   revoke. Copy the token before leaving this screen or making a request.
-- **Refresh** fetches changes made by others. Leaving the screen clears
-  the local view. Each command opens a new authenticated socket. After
-  a timeout, refresh before trying again because a write may have succeeded.
+- **Refresh** fetches changes made by others. The desktop keeps one
+  authenticated connection open while you use Groups. Leaving the screen
+  or switching accounts closes it and clears the view. Socket loss clears
+  the snapshot and any displayed codes. After a timeout, refresh before
+  trying again because a write may have succeeded.
 
 ## Online status
 

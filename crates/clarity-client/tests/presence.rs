@@ -155,9 +155,22 @@ async fn native_groups_prove_identity_and_redeem_a_single_use_invitation() {
         group_command(config(&device), GroupCommand::List).await,
         Ok(GroupReply::Snapshot { groups: vec![] })
     );
+    let session = clarity_client::presence::GroupSession::start(
+        &tokio::runtime::Handle::current(),
+        config(&device),
+        primary,
+        || {},
+    );
+    let fetch = || async {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        session.submit(GroupCommand::List, tx).unwrap();
+        tokio::time::timeout(TIMEOUT, rx).await.unwrap().unwrap()
+    };
+    assert!(matches!(fetch().await, Ok(GroupReply::Snapshot { groups }) if groups.len()==1));
     group_command(config(&owner), GroupCommand::RevokeDevice { public_key })
         .await
         .unwrap();
+    assert_eq!(fetch().await, Err(GroupError::Forbidden));
     assert_eq!(list().await, Err(GroupError::Forbidden));
 }
 
@@ -502,4 +515,99 @@ async fn an_unusable_presence_endpoint_fails() {
         ..scripted_config(1)
     });
     assert_eq!(next_state(&mut events).await, PresenceState::Failed);
+}
+
+#[tokio::test]
+async fn group_socket_handles_idle_heartbeats_and_rejects_a_previous_reply() {
+    use clarity_protocol::{GroupCommand, GroupReply, GroupRequest, GroupResponse, GroupResult};
+    let (session, mut socket) = scripted_groups().await;
+    let response = serde_json::to_string(&GroupResponse {
+        request_id: 1,
+        result: GroupResult::Ok {
+            reply: GroupReply::Snapshot { groups: vec![] },
+        },
+    })
+    .unwrap();
+    for id in [1, 2] {
+        socket
+            .send(Message::Ping(vec![id as u8].into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::Pong(vec![id as u8].into())
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        session.submit(GroupCommand::List, tx).unwrap();
+        let frame = tokio::time::timeout(TIMEOUT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let request: GroupRequest = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(request.request_id, id);
+        socket.send(Message::text(response.clone())).await.unwrap();
+        let reply = tokio::time::timeout(TIMEOUT, rx).await.unwrap();
+        if id == 1 {
+            assert!(matches!(reply, Ok(Ok(GroupReply::Snapshot { .. }))));
+        } else {
+            assert!(reply.is_err());
+        }
+    }
+    tokio::time::timeout(TIMEOUT, session.closed())
+        .await
+        .unwrap();
+    assert!(
+        session
+            .submit(GroupCommand::List, tokio::sync::oneshot::channel().0)
+            .is_err()
+    );
+}
+
+async fn scripted_groups() -> (
+    clarity_client::presence::GroupSession,
+    WebSocketStream<TcpStream>,
+) {
+    use clarity_client::presence::GroupSession;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = scripted_config(listener.local_addr().unwrap().port());
+    config.url = config.url.replace("/presence", "/groups");
+    let code = clarity_protocol::code::encode(&config.public_key);
+    let session = GroupSession::start(&tokio::runtime::Handle::current(), config, None, || {});
+    let (socket, _) = scripted_handshake(
+        &listener,
+        PresenceServerMessage::Ready {
+            protocol_version: PROTOCOL_VERSION,
+            server_timestamp: "2026-01-01T00:00:00Z".into(),
+            code,
+        },
+    )
+    .await;
+
+    (session, socket)
+}
+
+#[tokio::test]
+async fn leaving_groups_cancels_an_outstanding_command_and_releases_the_socket() {
+    let (session, mut socket) = scripted_groups().await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    session
+        .submit(clarity_protocol::GroupCommand::List, tx)
+        .unwrap();
+    let frame = tokio::time::timeout(TIMEOUT, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(frame.is_text());
+    drop(session);
+    assert!(tokio::time::timeout(TIMEOUT, rx).await.unwrap().is_err());
+    assert!(matches!(
+        tokio::time::timeout(TIMEOUT, socket.next()).await.unwrap(),
+        None | Some(Err(_) | Ok(Message::Close(_)))
+    ));
 }

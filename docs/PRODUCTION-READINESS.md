@@ -72,6 +72,10 @@ do not establish a public concurrency or bandwidth guarantee.
   and switch scenarios failed during concurrent web work. Two isolated
   reruns passed all seven standard Chromium scenarios. Linux coturn
   and trusted TLS still need a voice run.
+- [x] Persistent desktop Groups connection. Nine client integration
+  tests and nine desktop group tests passed on Windows. They cover idle
+  pings, revoked authority on a reused socket, stale replies and leaving
+  during a pending command. Native voice media remains outstanding.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
   forced TURN, sustained WAN quality, headroom and actual plan costs.

@@ -1,8 +1,6 @@
 //! Private group management. Each request owns its own reply channel.
 use crate::{theme::Palette, ui::heading};
-use clarity_client::presence::{
-    PresenceConfig, group_command_as, group_creator_key, group_public_key,
-};
+use clarity_client::presence::{GroupSession, PresenceConfig, group_creator_key, group_public_key};
 use clarity_identity::Store;
 use clarity_protocol::{
     ChannelKind, GroupCommand, GroupError, GroupMember, GroupReply, GroupRole, GroupSnapshot,
@@ -45,8 +43,30 @@ impl View {
     }
 }
 
+/// Detached opens a socket on the first command. Attached reuses it
+/// until EOF or eviction detaches and invalidates the visible snapshot.
+/// Hiding or changing account drops the entire binding. No automatic replay.
+#[derive(Default)]
+enum Binding<T> {
+    #[default]
+    Detached,
+    Attached(T),
+}
+
+impl<T> Binding<T> {
+    fn attach(&mut self, session: T) {
+        *self = Self::Attached(session);
+    }
+
+    fn retire(&mut self, view: &mut View) {
+        *self = Self::Detached;
+        *view = View::Failed(GroupError::Unavailable);
+    }
+}
+
 #[derive(Default)]
 pub struct Groups {
+    binding: Binding<GroupSession>,
     view: View,
     primary: Option<[u8; 32]>,
     device_key: String,
@@ -93,6 +113,9 @@ impl Groups {
         store: &Store,
         runtime: Option<&tokio::runtime::Handle>,
     ) {
+        if matches!(&self.binding, Binding::Attached(session) if session.is_closed()) {
+            self.binding.retire(&mut self.view);
+        }
         if let View::Waiting(rx) = &mut self.view {
             match rx.try_recv() {
                 Ok(reply) => self.complete(reply),
@@ -375,36 +398,35 @@ impl Groups {
         });
         let Some(command) = action else { return };
         ui.ctx().request_repaint();
-        let (mut tx, rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         if !self.view.start(rx) {
             return;
         }
-        let (Some(rt), Some((url, origin))) = (
-            runtime,
-            crate::presence::presence_endpoint(&store.settings.signaling_server),
-        ) else {
-            self.view.finish(Err(GroupError::Unavailable));
-            return;
-        };
-        let signer = identity.clone();
-        let config = PresenceConfig {
-            url: url.trim_end_matches("/presence").to_owned() + "/groups",
-            origin,
-            public_key: identity.public_key().to_vec(),
-            sign: std::sync::Arc::new(move |data| signer.sign(data)),
-        };
-        let ctx = ui.ctx().clone();
-        let primary = self.primary;
-        rt.spawn(async move {
-            tokio::select! {
-                biased;
-                _ = tx.closed() => {},
-                result = group_command_as(config, primary, command) => {
-                    let _ = tx.send(result);
-                    ctx.request_repaint();
-                }
-            }
-        });
+        if matches!(self.binding, Binding::Detached) {
+            let (Some(rt), Some((url, origin))) = (
+                runtime,
+                crate::presence::presence_endpoint(&store.settings.signaling_server),
+            ) else {
+                self.view.finish(Err(GroupError::Unavailable));
+                return;
+            };
+            let signer = identity.clone();
+            let config = PresenceConfig {
+                url: url.trim_end_matches("/presence").to_owned() + "/groups",
+                origin,
+                public_key: identity.public_key().to_vec(),
+                sign: std::sync::Arc::new(move |data| signer.sign(data)),
+            };
+            let ctx = ui.ctx().clone();
+            let session =
+                GroupSession::start(rt, config, self.primary, move || ctx.request_repaint());
+            self.binding.attach(session);
+        }
+        if let Binding::Attached(session) = &self.binding
+            && session.submit(command, tx).is_err()
+        {
+            self.binding.retire(&mut self.view);
+        }
     }
 }
 
@@ -656,6 +678,26 @@ fn explanation(error: GroupError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_loss_clears_visible_data_and_discards_pending_results() {
+        let mut binding = Binding::default();
+        assert!(matches!(binding, Binding::Detached));
+        let mut view = View::Loaded(GroupReply::RecoveryIssued {
+            token: "sensitive".into(),
+        });
+        binding.attach(1u32);
+        assert!(matches!(binding, Binding::Attached(1)));
+        binding.retire(&mut view);
+        assert!(matches!(binding, Binding::Detached));
+        assert!(matches!(view, View::Failed(GroupError::Unavailable)));
+        binding.attach(2);
+        let (tx, rx) = oneshot::channel();
+        assert!(view.start(rx));
+        binding.retire(&mut view);
+        assert!(tx.is_closed());
+        assert!(matches!(view, View::Failed(GroupError::Unavailable)));
+    }
 
     #[test]
     fn roster_counts_only_visible_online_members() {
