@@ -320,6 +320,18 @@ lab relay. LiveKit 1.14.1 defaults to padding probes. Its
 tries a higher layer on a track below its desired quality. Check audio
 concealment and capped playback as well as recovery when comparing modes.
 
+Two additional local `CLARITY_VOICE_PROBE` values change the
+[padding probe calculation](https://github.com/livekit/livekit/blob/v1.14.1/pkg/sfu/streamallocator/streamallocator.go#L1355-L1387).
+LiveKit requests an increase based on the next layer's estimated extra
+bandwidth, subject to a minimum. The minimum applies to the increase,
+not the total stream rate. Both alternatives keep send-side estimation.
+
+| Value | Minimum increase | Percentage of estimated increase |
+| --- | ---: | ---: |
+| `padding` | 200 kbps | 120% |
+| `padding-50k` | 50 kbps | 120% |
+| `padding-50k-exact` | 50 kbps | 100% |
+
 While the viewer is speaking and watching both screens, the proxy
 permanently discards traffic in both directions on the original ports.
 Only new peer connections get replacement ports. The test requires an
@@ -599,6 +611,26 @@ frames and no PLI. Interval eleven recorded one PLI, one decoded
 keyframe and 3.153 seconds of completed freezes. The video stayed at
 540p throughout these samples. Investigate the time to resume decoding
 after a loss burst independently of the layer selection.
+
+#### Padding probe size
+
+Three ten-profile Windows loopback calls used the default microphone
+sweep and a minute at 1.2 Mbps. Each row represents one call. Queue
+drops count primary Motion packets. Recovery requires both screens to
+sustain full playback with the cap removed.
+
+| Probe | Passing intervals per window | Queue drops | Motion freezes | Lost mic packets | Peak mic concealment | Recovery |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `padding` | 3, 3, 5, 6, 4 | 495 | 7.616 s | 61 | 3.8% | 14.173 s |
+| `padding-50k` | 5, 5, 3, 3, 6 | 284 | 5.080 s | 51 | 4.5% | Failed at 60 s |
+| `padding-50k-exact` | 2, 5, 5, 6, 6 | 125 | 1.795 s | 80 | 6.0% | Failed at 60 s |
+
+Both smaller probes passed every capped window but missed the 15-second
+recovery target. In each final sample Motion reached 29 fps while Text
+remained at 5 fps with no active viewer limit. The ordinary padding
+run ended at 29 and 10 fps respectively. The smaller probes remain
+local comparison options only. These results do not justify replacing
+the deployed media probe setting.
 
 #### Early keyframe requests
 
