@@ -683,6 +683,16 @@ group voice capacity, trial outcome or cost.
 
 ## Implemented and reviewed
 
+- [x] Private group review on 2026-12-21. Independent reviewers found
+  delayed screen shutdown, stale linked-device authority over DM requests
+  and the deployment issues covered in Phase 6. A synthetic WebRTC pair
+  verified both screen and sound valves closed on publisher retirement,
+  including late resume and answer handling before worker cleanup.
+  The server reproduced unauthorized dismissal before the fix. Tests now
+  cover blocked and banned signers for both request directions while the
+  primary retains control. Windows passed 136 media and 97 server library
+  tests with all features, with eight media tests ignored. Clippy passed
+  for both crates. Real capture-device stalls remain a hardware check.
 - [x] [Diagnostic export privacy](WEBRTC-DIAGNOSTICS.md). Desktop tests
   verified that presenter and viewer reports omit names, peer identifiers
   and room codes while retaining measurements. Browser tests verified
