@@ -123,7 +123,11 @@ Set `CLARITY_VOICE_TEN=1` to isolate the ten-profile test. Two synthetic
 checks decoded colors and advancing frames, independent volume controls,
 zero inbound video bytes for an unselected listener, source replacement,
 presenter departure and voice continuity. Picture-in-picture runs where
-Chromium exposes it. One viewer requests the lower layer on the first
+Chromium exposes it. Set `CLARITY_REQUIRE_PIP=1` to fail if unavailable.
+The viewer opens the first screen in picture-in-picture, checks that the
+second keeps playing, exits and checks both videos and voice. It opens
+the replacement again and verifies automatic closure when the presenter
+leaves. One viewer requests the lower layer on the first
 screen, checks decoded dimensions and statistics, checks full size on the
 second screen, then restores Auto.
 

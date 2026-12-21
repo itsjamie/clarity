@@ -299,8 +299,14 @@ do not establish a public concurrency or bandwidth guarantee.
   decoded six native shares including H.264 to VP8 and back, repeated
   application audio and microphone isolation. It passed after the first
   TURN credential expired. See [the voice lab](VOICE-LAB.md).
+- [x] Phase 4. Ten headless Chromium profiles on Windows with two
+  synthetic 1080p shares and picture-in-picture required. The viewer
+  checked manual exit and automatic closure on presenter departure,
+  continued playback of the other share and voice. The final run
+  measured 0.925 glyph fidelity and 28 fps. This exercises the browser
+  API and page controls, leaving OS window interaction unverified.
 - [ ] Phase 4. Exercise desktop pop-out windows and browser
-  picture-in-picture interactively. Verify audio isolation with real
+  window controls interactively. Verify audio isolation with real
   applications in the Windows and Linux group pickers.
   Measure text, motion and voice under gaming load and constrained
   bandwidth.

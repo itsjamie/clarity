@@ -737,12 +737,25 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       return bytes;
     });
     expect(videoBytes).toBe(0);
-    if (await viewer.evaluate(() => document.pictureInPictureEnabled)) {
+    const pip = await viewer.evaluate(() => document.pictureInPictureEnabled);
+    if (process.env.CLARITY_REQUIRE_PIP === '1') expect(pip, 'Picture-in-picture support is required').toBe(true);
+    const popOutFirst = async () => {
+      await viewer.bringToFront();
       await viewer.getByRole('button', { name: 'Pop out ' + firstAccount }).click();
       await expect.poll(() => viewer.evaluate(() => document.pictureInPictureElement?.getAttribute('aria-label')))
         .toBe('Screen from ' + firstAccount);
+    };
+    const expectInline = () => expect.poll(() => viewer.evaluate(() => document.pictureInPictureElement === null)).toBe(true);
+    if (pip) {
+      const energyBeforePopOut = await receivedEnergy(viewer);
+      await popOutFirst();
+      await decodedScreen(viewer, secondAccount, 1);
       await viewer.evaluate(() => document.exitPictureInPicture());
+      await expectInline();
       await decodedScreen(viewer, firstAccount, 0);
+      await decodedScreen(viewer, secondAccount, 1);
+      await expect.poll(() => receivedEnergy(viewer)).toBeGreaterThan(energyBeforePopOut);
+      console.log('Picture-in-picture opened and closed with both shares and voice active');
     }
     await page.getByRole('button', { name: 'Pause share' }).click();
     await expect(viewer.getByLabel('Screen from ' + firstAccount)).toHaveCount(0);
@@ -758,9 +771,11 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await expect(viewer.getByLabel('Screen from ' + secondAccount)).toHaveCount(0);
     expect(await watchNewShare(viewer)).toBe(secondAccount);
     await decodedScreen(viewer, secondAccount, 1);
+    if (pip) await popOutFirst();
     await page.getByRole('button', { name: 'Leave voice' }).click();
     await expect.poll(() => liveMics(page)).toBe(0);
     await expect.poll(() => liveDisplayTracks(page)).toBe(0);
+    if (pip) await expectInline();
     await expect(viewer.getByLabel('Screen from ' + firstAccount)).toHaveCount(0);
     await decodedScreen(viewer, secondAccount, 1);
     await second.getByRole('button', { name: 'Stop sharing' }).click();
