@@ -111,6 +111,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const [media] = useState(() => new GroupMedia());
   const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary, media));
   const state = useSessionState(client);
+  const busy = state.kind === 'pending';
   const snapshots = state.kind === 'ready' || state.kind === 'pending' ? state.groups : [];
   const groups = snapshots.filter(group => !group.direct);
   const directs = snapshots.filter(group => group.direct);
@@ -169,7 +170,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           sign: payload => identityStore.sign(payload) }}>
         {sidebar && snapshots.length > 0 && createPortal(
           <GroupShortcuts groups={snapshots} media={media} voice={voice} code={accountCode}
-            chat={chat} busy={state.kind === 'pending'} send={client.send} />, sidebar)}
+            chat={chat} busy={busy} send={client.send} />, sidebar)}
         <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />
         {notifications.length > 0 && (
           <nav className="shell-panel groups-attention" aria-label="Conversation notifications">
@@ -181,16 +182,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
         )}
         <fieldset
           disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead'].includes(state.command.type)}
-          aria-busy={state.kind === 'pending'}
-          onClickCapture={event => {
-            if (state.kind === 'pending' && event.target instanceof Element && event.target.closest('button')) {
-              // Focusing Download can itself start a read marker. File controls
-              // own a separate authenticated socket and can run during polling.
-              if (!event.currentTarget.disabled && event.target.closest('[data-file-transfer]')) return;
-              event.preventDefault();
-              event.stopPropagation();
-            }
-          }}
+          aria-busy={busy}
           onSubmitCapture={event => {
             if (state.kind === 'pending') {
               event.preventDefault();
@@ -204,7 +196,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
               {member && <>
                 <p>Keep a one-time code and the group account public key offline. Anyone with the code can take control of all your groups and DMs.</p>
                 <CopyValue label="Group account public key" value={account.kind === 'local' ? publicKey : account.primary} />
-                <button className={ghost} onClick={() => {
+                <button disabled={busy} className={ghost} onClick={() => {
                   if (window.confirm('Replace any previous recovery code? Save the new code offline immediately.')) {
                     client.send({ type: 'issueRecovery' });
                   }
@@ -212,13 +204,13 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
                 {state.notice.kind === 'recovery' && <>
                   <CopyValue label="One-time recovery code" value={state.notice.token} />
                   <p>Save this code now. Clear your clipboard after copying. You cannot view it again after hiding it.</p>
-                  <button className={ghost} onClick={client.dismiss}>Hide recovery code</button>
+                  <button disabled={busy} className={ghost} onClick={client.dismiss}>Hide recovery code</button>
                 </>}
               </>}
               {account.kind === 'local' && <>
                 <p>Recovering replaces the old primary, revokes linked access and cancels outstanding group invitations you issued. Contacts, presence and guest rooms stay separate.</p>
                 <p>If you lose the response, open Linked devices and enter the saved group account public key. Select the option for a previously recovered account.</p>
-                <Entry label="Recovery code" action="Recover groups" secret onSubmit={token => {
+                <Entry busy={busy} label="Recovery code" action="Recover groups" secret onSubmit={token => {
                   if (window.confirm('Use this one-time code to replace the primary device and revoke its links and invitations?')) {
                     client.send({ type: 'recover', token });
                   }
@@ -237,21 +229,21 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
                 <>
                   <h3>On your primary device</h3>
                   <p>Check the entire new key on the second device first. An authorized device can read and send DMs and act as you in all your groups, including as owner.</p>
-                  <Entry label="New device public key" action="Authorize device" onSubmit={key => {
+                  <Entry busy={busy} label="New device public key" action="Authorize device" onSubmit={key => {
                     if (window.confirm('Grant this device access to all your groups, roles and DMs? Verify its full key first.\n\n' + key)) {
                       client.send({ type: 'linkDevice', publicKey: key });
                     }
                   }} />
                 </>
               ) : <p>Join or create a group before authorizing other devices.</p>}
-              <button className={ghost} onClick={() => client.send({ type: 'listDevices' })}>Review devices</button>
+              <button disabled={busy} className={ghost} onClick={() => client.send({ type: 'listDevices' })}>Review devices</button>
               {state.notice.kind === 'devices' && (
                 <>
                   <p role="status">Authorized devices ({state.notice.publicKeys.length})</p>
                   {state.notice.publicKeys.map(key => (
                     <div key={key} className="groups-row">
                       <code style={{ overflowWrap: 'anywhere' }}>{key}</code>
-                      <button className={danger} onClick={() => {
+                      <button disabled={busy} className={danger} onClick={() => {
                         if (window.confirm('Revoke this device’s access to your groups and DMs?\n\n' + key)) {
                           client.send({ type: 'revokeDevice', publicKey: key });
                         }
@@ -263,7 +255,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
               {account.kind === 'local' && <>
               <h3>On your second device</h3>
               <p>After authorization, paste the primary device’s public key to use its groups in this browser.</p>
-              <Entry label="Primary public key" action="Use linked identity" onSubmit={(key, data) => account.select(key, data.has('controller'))}>
+              <Entry busy={busy} label="Primary public key" action="Use linked identity" onSubmit={(key, data) => account.select(key, data.has('controller'))}>
                 <label><input type="checkbox" name="controller" /> I previously recovered this account on this device</label>
               </Entry>
               </>}
@@ -271,10 +263,10 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           )}
           <div className="friends-grid">
             <section className="shell-panel">
-              <Entry label="Invitation code" action="Join group" onSubmit={token => client.send({ type: 'redeem', token })} secret />
+              <Entry busy={busy} label="Invitation code" action="Join group" onSubmit={token => client.send({ type: 'redeem', token })} secret />
             </section>
             {account.kind === 'local' && <section className="shell-panel">
-              <Entry label="Group name" action="Create group" onSubmit={name => client.send({ type: 'create', name })} />
+              <Entry busy={busy} label="Group name" action="Create group" onSubmit={name => client.send({ type: 'create', name })} />
               <p className="shell-panel__note">Requires the server’s creator key.</p>
             </section>}
           </div>
@@ -282,7 +274,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             <h3>Personal blocks</h3>
             <p>Blocking hides DMs, presence, friend requests and hosting updates in both directions for {accountCode}. It disconnects both people from voice and prevents sharing a voice channel. Other device identities are separate. Shared groups stay visible and guest links still work.</p>
             <p>Blocks stay in effect after you leave your last group. You can block up to 64 codes.</p>
-            {member ? <Entry label="Friend code to block" action="Block friend" onSubmit={value => {
+            {member ? <Entry busy={busy} label="Friend code to block" action="Block friend" onSubmit={value => {
               const target = normalizeFriendCode(value);
               if (!target || target === accountCode) {
                 window.alert('Enter another person’s friend code, such as clr-ABCD-EFGH.');
@@ -290,21 +282,21 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
               }
               client.send({ type: 'block', code: target });
             }} /> : <p>Join a group to add blocks.</p>}
-            <button className={ghost} onClick={() => client.send({ type: 'listBlocks' })}>Review blocks</button>
+            <button disabled={busy} className={ghost} onClick={() => client.send({ type: 'listBlocks' })}>Review blocks</button>
             {state.notice.kind === 'blocks' && (
                 <>
                   <p role="status">Blocked codes ({state.notice.codes.length}/64)</p>
                   {state.notice.codes.map(target => (
                     <div className="groups-row" key={target}>
                       <strong>{target}</strong>
-                      <button className={ghost} onClick={() => {
+                      <button disabled={busy} className={ghost} onClick={() => {
                         if (window.confirm('Allow presence and friend requests again for ' + target + '?')) {
                           client.send({ type: 'unblock', code: target });
                         }
                       }}>Unblock</button>
                     </div>
                   ))}
-                  <button className={ghost} onClick={client.dismiss}>Hide blocks</button>
+                  <button disabled={busy} className={ghost} onClick={client.dismiss}>Hide blocks</button>
                 </>
               )}
           </section>
@@ -313,26 +305,26 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             {directs.length === 0 && <p>Choose Request DM next to someone in a shared group. They must accept before you can chat.</p>}
             {directs.map(group => (
               <Direct key={group.id} index={snapshots.indexOf(group)} group={group} chat={chat} closeChat={client.closeChat}
-                busy={state.kind === 'pending'} code={accountCode} send={client.send} />
+                busy={busy} code={accountCode} send={client.send} />
             ))}
           </section>
           <div className="groups-row">
             <h2>Your groups ({groups.length})</h2>
-            <button className={ghost} onClick={() => client.send({ type: 'list' })}>Refresh</button>
+            <button disabled={busy} className={ghost} onClick={() => client.send({ type: 'list' })}>Refresh</button>
           </div>
           {state.notice.kind === 'error' && (
             <div className="groups-row shell-panel groups-notice" role="alert">
               {errors[state.notice.error]}
-              <button className={ghost} onClick={client.dismiss}>Dismiss</button>
+              <button disabled={busy} className={ghost} onClick={client.dismiss}>Dismiss</button>
             </div>
           )}
           {groups.map(group => (
             <Group key={group.id} index={snapshots.indexOf(group)} peers={peers} media={media} group={group} voice={voice} chat={chat} closeChat={client.closeChat}
-              busy={state.kind === 'pending'} code={accountCode} send={client.send}>
+              busy={busy} code={accountCode} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
                   <CopyValue label={'Invitation ' + state.notice.inviteId.slice(0, 8) + ' · share this code privately'} value={state.notice.token} />
-                  <button className={ghost} onClick={client.dismiss}>Hide code</button>
+                  <button disabled={busy} className={ghost} onClick={client.dismiss}>Hide code</button>
                 </div>
               )}
             </Group>
@@ -370,8 +362,8 @@ function CopyField({ label, value }: { label: string; value: string }) {
   );
 }
 
-function Entry({ label, action, onSubmit, secret = false, initial = '', children }: {
-  label: string; action: string; onSubmit: (value: string, data: FormData) => void;
+function Entry({ busy, label, action, onSubmit, secret = false, initial = '', children }: {
+  busy: boolean; label: string; action: string; onSubmit: (value: string, data: FormData) => void;
   secret?: boolean; initial?: string; children?: React.ReactNode;
 }) {
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -390,7 +382,7 @@ function Entry({ label, action, onSubmit, secret = false, initial = '', children
         <input key={initial} name="value" type={secret ? 'password' : 'text'} autoComplete="off" spellCheck={false} maxLength={secret ? 256 : 48} required pattern=".*\S.*" defaultValue={initial} />
       </label>
       {children}
-      <button className={accent}>{action}</button>
+      <button disabled={busy} className={accent}>{action}</button>
     </form>
   );
 }
@@ -883,8 +875,8 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
       {owner && (
         <details>
           <summary>Group settings</summary>
-          <Entry label="Group name" initial={group.name} action="Rename group" onSubmit={name => send({ type: 'rename', groupId, name })} />
-          <button className={danger} onClick={() => confirm('Permanently delete ' + group.name + ' and all its channels for everyone?', { type: 'delete', groupId })}>Delete group</button>
+          <Entry busy={busy} label="Group name" initial={group.name} action="Rename group" onSubmit={name => send({ type: 'rename', groupId, name })} />
+          <button disabled={busy} className={danger} onClick={() => confirm('Permanently delete ' + group.name + ' and all its channels for everyone?', { type: 'delete', groupId })}>Delete group</button>
         </details>
       )}
       <h3>Channels</h3>
@@ -919,14 +911,14 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
           {manage && (
             <details>
               <summary>Manage {channel.name}</summary>
-              <Entry label="Channel name" initial={channel.name} action="Rename" onSubmit={name => send({ type: 'renameChannel', groupId, channelId: channel.id, name })} />
-              <button className={danger} onClick={() => confirm('Delete channel ' + channel.name + '?', { type: 'deleteChannel', groupId, channelId: channel.id })}>Delete channel</button>
+              <Entry busy={busy} label="Channel name" initial={channel.name} action="Rename" onSubmit={name => send({ type: 'renameChannel', groupId, channelId: channel.id, name })} />
+              <button disabled={busy} className={danger} onClick={() => confirm('Delete channel ' + channel.name + '?', { type: 'deleteChannel', groupId, channelId: channel.id })}>Delete channel</button>
             </details>
           )}
         </div>
       ))}
       {manage && (
-        <Entry label="New channel" action="Add channel" onSubmit={(name, data) => send({
+        <Entry busy={busy} label="New channel" action="Add channel" onSubmit={(name, data) => send({
           type: 'createChannel', groupId, name, kind: data.get('kind') === 'voice' ? 'voice' : 'text',
         })}>
           <label className="shell-field">Type<select name="kind"><option value="text">Text</option><option value="voice">Voice</option></select></label>
@@ -947,13 +939,13 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
                 <option value="604800">7 days</option>
               </select>
             </label>
-            <button className={accent}>Create invitation</button>
+            <button disabled={busy} className={accent}>Create invitation</button>
           </form>
           {children}
           {group.invites.map(invite => (
             <div className="groups-row" key={invite.id}>
               <span>{invite.id.slice(0, 8)} · Expires {new Date(invite.expiresAt * 1000).toLocaleString()}</span>
-              <button className={danger} onClick={() => send({ type: 'revokeInvite', groupId, inviteId: invite.id })}>Revoke</button>
+              <button disabled={busy} className={danger} onClick={() => send({ type: 'revokeInvite', groupId, inviteId: invite.id })}>Revoke</button>
             </div>
           ))}
         </>
@@ -971,23 +963,23 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
             {!self && !member.blocked && !peers.has(member.code) &&
               <button className={ghost} disabled={busy} onClick={() => send({ type: 'requestDirect', ...target })}>Request DM</button>}
             {!self && (member.blocked ? <span>Blocked</span> : (
-              <button className={ghost} onClick={() => confirm(
+              <button disabled={busy} className={ghost} onClick={() => confirm(
                 'Block DMs, presence and friend requests with ' + member.code + '? This disconnects both of you from voice. Shared groups stay visible.',
                 { type: 'block', code: member.code },
               )}>Block</button>
             ))}
             {!self && owner && (
               <>
-                <button className={ghost} onClick={() => send({ type: 'setRole', ...target, role: member.role === 'moderator' ? 'member' : 'moderator' })}>
+                <button disabled={busy} className={ghost} onClick={() => send({ type: 'setRole', ...target, role: member.role === 'moderator' ? 'member' : 'moderator' })}>
                   {member.role === 'moderator' ? 'Remove moderator' : 'Make moderator'}
                 </button>
-                <button className={ghost} onClick={() => confirm('Give ownership of ' + group.name + ' to ' + member.code + '? You will lose owner controls.', { type: 'transfer', ...target })}>Transfer ownership</button>
+                <button disabled={busy} className={ghost} onClick={() => confirm('Give ownership of ' + group.name + ' to ' + member.code + '? You will lose owner controls.', { type: 'transfer', ...target })}>Transfer ownership</button>
               </>
             )}
             {!self && (owner || (manage && member.role === 'member')) && (
               <>
-                <button className={danger} onClick={() => confirm('Remove ' + member.code + ' from this group?', { type: 'kick', ...target })}>Kick</button>
-                <button className={danger} onClick={() => confirm('Remove ' + member.code + ' and prevent rejoining?', { type: 'ban', ...target })}>Ban</button>
+                <button disabled={busy} className={danger} onClick={() => confirm('Remove ' + member.code + ' from this group?', { type: 'kick', ...target })}>Kick</button>
+                <button disabled={busy} className={danger} onClick={() => confirm('Remove ' + member.code + ' and prevent rejoining?', { type: 'ban', ...target })}>Ban</button>
               </>
             )}
           </div>
@@ -996,10 +988,10 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
       {manage && group.bans.map(banned => (
         <div className="groups-row" key={banned}>
           Banned · {banned}
-          <button className={ghost} onClick={() => send({ type: 'unban', groupId, code: banned })}>Unban</button>
+          <button disabled={busy} className={ghost} onClick={() => send({ type: 'unban', groupId, code: banned })}>Unban</button>
         </div>
       ))}
-      {!owner && <button className={danger} onClick={() => confirm('Leave ' + group.name + '? You will need a new invitation to return.', { type: 'leave', groupId })}>Leave group</button>}
+      {!owner && <button disabled={busy} className={danger} onClick={() => confirm('Leave ' + group.name + '? You will need a new invitation to return.', { type: 'leave', groupId })}>Leave group</button>}
     </section>
   );
 }

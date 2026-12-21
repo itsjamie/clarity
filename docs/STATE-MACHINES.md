@@ -386,6 +386,11 @@ There is no automatic redial. The next user action can open a new socket.
   call replaces the opt-in list with live speech, mute and sharing status.
   Recovery, failure and unmount remove the shortcuts.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
+- During background reads, group command buttons are disabled, including
+  Create invitation, Revoke and Join group. Drafts and expiry selections
+  remain editable. Form submissions during a read are ignored without
+  clearing input or queuing a mutation. Local copying and independent
+  file transfers remain available.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
 
 ## Conversation notification settings

@@ -822,6 +822,35 @@ describe('Groups route', () => {
     expect(screen.queryByText(/Clipboard blocked/)).toBeNull();
   });
 
+  it('disables invitation actions through a refresh without losing the chosen expiry or join code', async () => {
+    render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const snapshot = { type: 'ok', reply: { type: 'snapshot', groups: [group] } };
+    socket.receive({ requestId: 1, result: snapshot });
+    const create = screen.getByRole('button', { name: 'Create invitation' });
+    const join = screen.getByRole('button', { name: 'Join group' });
+    const code = screen.getByLabelText('Invitation code');
+    fireEvent.change(code, { target: { value: 'example' } });
+    fireEvent.change(screen.getByLabelText('Expires after'), { target: { value: '3600' } });
+    fireEvent.click(screen.getByText('Refresh'));
+    socket.receive({ requestId: 0, result: snapshot });
+    expect(create).toBeDisabled();
+    expect(join).toBeDisabled();
+    expect(code).toBeEnabled();
+    fireEvent.submit(code.closest('form')!);
+    socket.receive({ requestId: 2, result: snapshot });
+    expect(socket.sent).toHaveLength(3);
+    expect(code).toHaveValue('example');
+    expect(join).toBeEnabled();
+    expect(create).toBeEnabled();
+    fireEvent.click(create);
+    expect(socket.sent[3]).toEqual({ requestId: 3, command: { type: 'createInvite', groupId: 'g', ttlSeconds: 3600 } });
+    expect(create).toBeDisabled();
+  });
+
   it('authenticates the device, creates a group, and hides controls after losing membership', async () => {
     render(<GroupsRoute />);
     const socket = Socket.current;
@@ -848,10 +877,11 @@ describe('Groups route', () => {
     const writeText = vi.fn(() => pending);
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
     const copy = within(screen.getByText('Hide code').parentElement!).getByText('Copy');
+    fireEvent.click(screen.getByText('Refresh'));
+    expect(screen.getByText('Create invitation')).toBeDisabled();
     fireEvent.click(copy);
     expect(writeText).toHaveBeenCalledWith('secret');
     expect(copy).toBeDisabled();
-    fireEvent.click(screen.getByText('Refresh'));
     socket.receive({ requestId: 4, result: { type: 'ok', reply: { type: 'snapshot', groups: [] } } });
     await act(async () => {
       finish();

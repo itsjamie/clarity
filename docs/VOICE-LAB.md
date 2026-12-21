@@ -528,11 +528,19 @@ on microphones despite lower peak concealment. One completed call per
 mode cannot establish a preferred setting across networks.
 
 A repeat with media probes timed out waiting for the tenth participant's
-invitation, before the cap started. The cause is unresolved. The lab now
-reports the participant number after a 12-second wait for the code and
-does not automatically retry a mutation. Each project rejected an invalid
+invitation, before the cap started. The lab now reports the participant
+number after a 12-second wait for the code and does not automatically
+retry a mutation. Each project rejected an invalid
 voice credential and kept guest readiness during relay shutdown. The
 temporary projects were removed and the existing app passed readiness.
+
+The browser previously intercepted clicks on an enabled Create invitation
+button during a background list request. A route test reproduced that
+state. The browser now disables the button during a pending command.
+In a local Chromium test, holding a list request disabled both invitation
+actions. Releasing it and clicking once issued one code that a second
+profile redeemed. The staging timeout did not capture request timing,
+so its precise cause remains unconfirmed.
 
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example

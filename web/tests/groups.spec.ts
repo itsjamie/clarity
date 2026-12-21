@@ -38,6 +38,19 @@ async function openCreator(page: Page) {
 }
 
 test('create a group, join from another profile and revoke live access', async ({ page, browser, baseURL }) => {
+  let delayRefresh = false;
+  let release!: () => void;
+  const resumed = new Promise<void>(resolve => { release = resolve; });
+  let invitations = 0;
+  await page.routeWebSocket('**/api/v1/groups*', socket => {
+    const server = socket.connectToServer();
+    socket.onMessage(async data => {
+      const frame = typeof data === 'string' ? JSON.parse(data) as { command?: { type: string } } : undefined;
+      if (delayRefresh && frame?.command?.type === 'list') await resumed;
+      if (frame?.command?.type === 'createInvite') invitations++;
+      server.send(data);
+    });
+  });
   await openCreator(page);
   const title = randomUUID();
   await page.getByLabel('Group name', { exact: true }).first().fill(title);
@@ -51,8 +64,21 @@ test('create a group, join from another profile and revoke live access', async (
   await shareStatus.click();
   await expect(shareStatus).toBeChecked();
   await expect(group.getByText('Online', { exact: true })).toBeVisible();
-  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const create = group.getByRole('button', { name: 'Create invitation' });
+  delayRefresh = true;
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  try {
+    await expect(create).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Join group', exact: true })).toBeDisabled();
+    await group.getByLabel('Expires after').selectOption('3600');
+  } finally {
+    release();
+  }
+  await expect(create).toBeEnabled();
+  expect(invitations).toBe(0);
+  await create.click();
   const token = await page.locator('[role=status] input[readonly]').inputValue();
+  expect(invitations).toBe(1);
   const friend = await browser.newPage({ baseURL });
   try {
     await friend.goto('/onboarding');

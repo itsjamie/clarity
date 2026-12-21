@@ -516,8 +516,12 @@ do not establish a public concurrency or bandwidth guarantee.
 - [ ] Phase 4. Resolve the [sustained congestion failure](VOICE-LAB.md#sustained-congestion-on-hetzner).
   On Hetzner the media configuration passed four of five windows and
   recovered in 14.18 seconds. Padding passed all five but lost more
-  microphone packets. Repeat both modes and investigate the missing
-  tenth invitation that stopped a subsequent call during setup.
+  microphone packets. Repeat both modes and recheck ten-profile setup
+  on staging after the browser invitation fix.
+- [x] Browser invitation controls during polling. A pending list request
+  could swallow clicks on an enabled button. Route tests cover preserved
+  input and expiry, and Chromium verified exactly one invitation issued
+  and redeemed after a delayed refresh.
 - [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
