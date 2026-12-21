@@ -103,7 +103,7 @@ export class SharePublisher {
           screenShareSimulcastLayers: !hd ? undefined : [
             profile === 'text'
               ? new VideoPreset(1920, 1080, 225_000, 5, 'low')
-              : new VideoPreset(Math.floor(width / 2), Math.floor(height / 2), 350_000, 24, 'low'),
+              : new VideoPreset(Math.floor(width / 2), Math.floor(height / 2), 200_000, 24, 'low'),
           ],
           degradationPreference: profile === 'text' ? 'maintain-resolution' : 'maintain-framerate',
         }));

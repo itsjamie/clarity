@@ -1426,7 +1426,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       await expect(volume).toHaveValue('100');
       await sustainCall(peers, name, duration);
     }
-    if (replacement) await exerciseLink(viewer, replacement, text, motion, page);
+    if (replacement) await exerciseLink(viewer, replacement, text, motion, page, second);
     await expect(listener.getByRole('button', { name: /^Watch / })).toHaveCount(2);
     const videoBytes = await listener.evaluate(async () => {
       let bytes = 0;

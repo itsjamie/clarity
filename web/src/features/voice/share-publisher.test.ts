@@ -80,7 +80,7 @@ it.each([[1920, 1080], [720, 1280]])('bounds Motion fallback for %ix%i without c
     screenShareEncoding: { priority: 'low', maxBitrate: 6_000_000, maxFramerate: 60 },
     screenShareSimulcastLayers: [expect.objectContaining({
       width: width / 2, height: height / 2,
-      encoding: { maxFramerate: 24, maxBitrate: 350_000, priority: 'low' },
+      encoding: { maxFramerate: 24, maxBitrate: 200_000, priority: 'low' },
     })],
     degradationPreference: 'maintain-framerate',
   }));

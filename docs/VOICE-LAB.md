@@ -257,7 +257,7 @@ background rendering suppression. These thresholds describe this synthetic
 check only. Manual saving on HD Text requests a 225 kbps, 5 fps layer
 at up to 1080p. The test checks the readout, repeats the glyph comparison
 and restores Auto. It then requests 540p on Motion and verifies that
-Text stays at 1080p. HD Motion budgets 350 kbps and up to 24 fps at
+Text stays at 1080p. HD Motion budgets 200 kbps and up to 24 fps at
 half width and height. These encoder limits exclude audio, retransmits
 and transport overhead. Real desktop legibility, sustained gaming load and
 WAN loss still need separate measurements.
@@ -366,6 +366,12 @@ no new Text frames. A legible crop alone can come from a frozen frame.
 
 For Motion, compare played fps with the receiver's packet, decoded
 frame, decoded keyframe and picture loss indication (PLI) deltas.
+Each snapshot reads both publishers and the viewer concurrently.
+`sender` reports Text and `motionSender` reports Motion. Compare the
+cumulative encoded frames in each layer with the interval's received
+and decoded counts. `motionBufferMs` divides the change in jitter buffer
+delay by the number of frames emitted in that interval. It is null when
+no frames emerge. This average excludes frames still waiting for delivery.
 `motionFreezeMs` counts completed freezes. A freeze spanning two
 samples can appear in the later sample even when playback has resumed.
 The counters come from the selected video's track. The lab fails if
@@ -400,6 +406,27 @@ returned in 10.12 and 12.14 seconds. Both runs had intervals without a
 new Text frame. All nine microphones advanced, with up to 4.9% concealed
 samples in one interval. Loss varied across runs. The browser retains
 two-second polling because the faster checks showed no consistent benefit.
+
+With both publishers instrumented, a 350 kbps Motion fallback encoded
+about 24 fps even while playback stopped. The high layer kept encoding
+about 30 fps. The browser now budgets 200 kbps for the HD Motion fallback
+to leave room for voice, Text and retransmissions. The full layer is
+unchanged. Windows loopback results with ten profiles follow. A passing
+capped interval requires 540p Motion at least 10 fps and an advancing
+Text frame. The lab requires two of six intervals.
+
+| Motion fallback | Passing intervals | Completed Motion freezes | Worst mic concealment | Full playback after uncapping |
+| --- | ---: | ---: | ---: | ---: |
+| 350 kbps | 0 | 7.30 s | 4.2% | 10.09 s |
+| 200 kbps | 4 | 1.50 s | 5.1% | 14.13 s |
+| 200 kbps | 4 | 2.12 s | 5.4% | 14.13 s |
+| 200 kbps | 3 | 5.20 s | 4.2% | 10.09 s |
+
+Nine microphones advanced throughout the cap and Text scored at least
+0.936. In the last trial one interval averaged 417 ms in the Motion
+jitter buffer. Burst loss varied. These synthetic runs cannot establish
+unchanged voice quality or show how much detail the lower bitrate loses
+on complex game scenes.
 
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example

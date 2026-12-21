@@ -503,6 +503,10 @@ do not establish a public concurrency or bandwidth guarantee.
   the relay was stopped. Existing staging services remained up. These
   runs excluded public HTTPS, TURN, independent client networks and
   signed production images.
+- [x] Phase 4. Three ten-profile [Windows loopback trials](VOICE-LAB.md#constrained-viewer)
+  passed the capped playback check with a 200 kbps HD Motion fallback.
+  Both shares recovered in 10.09 to 14.13 seconds. Motion still recorded
+  up to 5.20 seconds of freezes during the 12-second cap.
 - [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN

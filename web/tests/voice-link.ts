@@ -87,7 +87,7 @@ type Link = Awaited<ReturnType<typeof viewerLink>>;
 
 type LabWindow = Window & { peers: RTCPeerConnection[]; microphones?: string[] };
 
-async function textLayers(presenter: Page) {
+async function videoLayers(presenter: Page) {
   return presenter.evaluate(async () => {
     const layers = [];
     let availableKbps: number | undefined;
@@ -124,7 +124,7 @@ export async function checkTextSwitch(presenter: Page, text: Locator, stats: Loc
   const started = performance.now();
   const sample = async () => {
     const [sender, frames, readout] = await Promise.all([
-      textLayers(presenter),
+      videoLayers(presenter),
       text.evaluate((video: HTMLVideoElement) => {
         const { totalVideoFrames, droppedVideoFrames } = video.getVideoPlaybackQuality();
         return totalVideoFrames - droppedVideoFrames;
@@ -189,7 +189,8 @@ async function sample(link: Link, motion: Locator) {
     const screen = track && rows.get(track.id);
     if (!screen || screen.framesDecoded === undefined || screen.keyFramesDecoded === undefined ||
         screen.pliCount === undefined || screen.totalFreezesDuration === undefined ||
-        screen.packetsLost === undefined || screen.packetsReceived === undefined) {
+        screen.packetsLost === undefined || screen.packetsReceived === undefined ||
+        screen.jitterBufferDelay === undefined || screen.jitterBufferEmittedCount === undefined) {
       throw new Error('Missing Motion receiver statistics');
     }
     const audio = w.microphones!.map(id => {
@@ -202,6 +203,7 @@ async function sample(link: Link, motion: Locator) {
         concealed: row.concealedSamples, lost: row.packetsLost, jitter: row.jitter };
     });
     return { audio, decoded: screen.framesDecoded, keys: screen.keyFramesDecoded,
+      delay: screen.jitterBufferDelay, emitted: screen.jitterBufferEmittedCount,
       pli: screen.pliCount, frozen: screen.totalFreezesDuration,
       lost: screen.packetsLost, received: screen.packetsReceived };
   }, link.ports);
@@ -241,15 +243,20 @@ export async function verifyMediaPath(link: Link, motion: Locator) {
   }, { timeout: 10_000 }).toBe(9);
 }
 
-export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator, presenter: Page) {
+export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator,
+  textPresenter: Page, motionPresenter: Page) {
   const video = (locator: Locator) => locator.evaluate((v: HTMLVideoElement) => {
     const { totalVideoFrames, droppedVideoFrames } = v.getVideoPlaybackQuality();
     return { width: v.videoWidth, height: v.videoHeight, frames: totalVideoFrames - droppedVideoFrames };
   });
-  const snapshot = async () => ({
-    ...await sample(link, motion), text: await video(text), motion: await video(motion),
-    sender: await textLayers(presenter),
-  });
+  const snapshot = async () => {
+    const [receiver, textVideo, motionVideo, sender, motionSender] = await Promise.all([
+      sample(link, motion), video(text), video(motion), videoLayers(textPresenter), videoLayers(motionPresenter),
+    ]);
+    expect(motionSender.layers).toHaveLength(2);
+    for (const layer of motionSender.layers) expect(layer.frames).toBeDefined();
+    return { ...receiver, text: textVideo, motion: motionVideo, sender, motionSender };
+  };
   let previous = await snapshot();
   const interval = async () => {
     await viewer.waitForTimeout(2000);
@@ -261,6 +268,7 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
       return { energy: row.energy - old.energy, samples: row.samples - old.samples,
         concealed: row.concealed - old.concealed, lost: Math.max(0, row.lost - old.lost), jitter: row.jitter };
     });
+    const emitted = next.emitted - previous.emitted;
     const point = {
       kbps, dropped: next.dropped - previous.dropped,
       active: delta.filter(row => row.energy > 0 && row.samples > 0).length,
@@ -272,7 +280,8 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
       text: next.text.width, motion: next.motion.width,
       textHeight: next.text.height, motionHeight: next.motion.height,
       textFps: Math.round((next.text.frames - previous.text.frames) * 1000 / elapsed),
-      sender: next.sender,
+      sender: next.sender, motionSender: next.motionSender,
+      motionBufferMs: emitted > 0 ? Math.round(1000 * (next.delay - previous.delay) / emitted) : null,
       textFrames: next.text.frames - previous.text.frames,
       motionFps: Math.round((next.motion.frames - previous.motion.frames) * 1000 / elapsed),
       motionReceived: next.received - previous.received, motionLost: next.lost - previous.lost,
