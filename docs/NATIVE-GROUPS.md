@@ -49,7 +49,7 @@ you can keep listening or retry. The voice server can access call audio.
 
 While muted, select **Push to talk**. Hold **F8** to speak and release
 it to mute. The first press connects the publisher, so wait for
-**Microphone on** before speaking. Switching windows cancels the hold.
+**Microphone on** before speaking. Losing Clarity focus cancels a focused hold.
 If Clarity lost focus during a press, release F8 in Clarity and press
 again. Turning off push-to-talk also releases the microphone.
 
@@ -57,7 +57,16 @@ On Windows, **Reserve F8 across apps** lets you press F8 while a game
 has focus. Enabling this reserves the key system-wide until you disable
 it or leave the call. Switch to the game before pressing the key. If
 registration fails or a Clarity dialog cancels the shortcut, the
-focused-window control remains available. Linux supports focused F8.
+focused-window control remains available.
+
+On Linux, select **Use a global shortcut** on desktops with the
+GlobalShortcuts portal. Approve the system prompt if shown. Clarity
+requests F8 and shows the actual binding chosen by the desktop. A
+cancelled request or changed binding returns to focused F8. A global
+press ends on release, when Clarity loses focus, or after 60 seconds.
+The portal cannot report switches between other applications. Release
+the key before switching games. Leaving ends the shortcut session,
+though the desktop can remember the binding for a future opt-in.
 
 **Deafen** silences incoming voice and mutes your microphone. **Undeafen**
 restores incoming voice and keeps your microphone muted. Adjust each

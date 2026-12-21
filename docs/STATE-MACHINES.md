@@ -356,12 +356,18 @@ There is no automatic redial. The next user action can open a new socket.
 - [Desktop push-to-talk](../crates/clarity-desktop/src/talk.rs) starts
   Manual and can switch to Window while muted. F8 enters Holding until
   release. Hidden or unfocused frames cancel a hold and require an
-  observed release before a new press. Windows can also request Global.
+  observed release before a new press. Windows and Linux can request Global.
   If registration fails, Unavailable keeps the window binding. The
   [Windows worker](../crates/clarity-desktop/src/talk_windows.rs)
   waits for key-up to arm Ready. A new press enters Held for the current
   foreground window. Release returns to Ready. Foreground changes or
   ambiguous repeated presses cancel the guard and wait for another up.
+  The [Linux portal](../crates/clarity-desktop/src/talk_linux.rs)
+  moves from Waiting to Bound only after a grant. Each activation can
+  transfer one press. Duplicate activation, loss of Clarity focus or
+  a 60-second timeout enters AwaitRelease until deactivation. Session
+  closure, reconfiguration, failure or cancellation enters Closed and
+  releases the microphone even if the UI has yet to poll.
 - [Press permission](../crates/clarity-client/src/voice/press.rs)
   moves from Pending to Bound at most once. Releasing either half
   permanently retires it. The key listener cuts gain on release without

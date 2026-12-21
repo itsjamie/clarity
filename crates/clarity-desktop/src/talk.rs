@@ -39,8 +39,16 @@ impl<T> Key<T> {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[path = "talk_linux.rs"]
+mod portal;
+#[cfg(windows)]
+use crate::talk_windows::GlobalTalk;
+#[cfg(target_os = "linux")]
+use portal::GlobalTalk;
+
 /// Manual is the default for each session. Enabling selects Window.
-/// Windows Global is opt-in and reserves F8 only on successful registration.
+/// Global requires opt-in and a Windows registration or Linux portal grant.
 /// Failure or cancellation falls back to Window with a visible warning.
 /// Leaving or turning off drops all guards and registrations.
 #[derive(Default)]
@@ -48,9 +56,9 @@ pub(super) enum Talk {
     #[default]
     Manual,
     Window(Key<VoiceRelease>),
-    #[cfg(windows)]
-    Global(crate::talk_windows::GlobalTalk),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
+    Global(GlobalTalk),
+    #[cfg(any(windows, target_os = "linux"))]
     Unavailable(Key<VoiceRelease>),
 }
 
@@ -63,11 +71,16 @@ impl Talk {
         let key = match self {
             Self::Manual => return None,
             Self::Window(key) => key,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Self::Unavailable(key) => key,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Self::Global(listener) => {
-                if allowed && let Ok(press) = listener.poll() {
+                if allowed
+                    && let Ok(press) = listener.poll(
+                        #[cfg(target_os = "linux")]
+                        ctx,
+                    )
+                {
                     return press;
                 }
                 *self = Self::Unavailable(Key::Idle);
@@ -112,7 +125,11 @@ impl Talk {
         None
     }
 
-    pub(super) fn controls(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        #[cfg(target_os = "linux")] rt: &tokio::runtime::Handle,
+    ) {
         let mut enabled = self.enabled();
         ui.horizontal_wrapped(|ui| {
             if ui.checkbox(&mut enabled, "Push to talk").changed() {
@@ -128,12 +145,19 @@ impl Talk {
             if matches!(self, Self::Window(Key::AwaitRelease)) {
                 ui.small("Release F8 here before talking again.");
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let mut global = matches!(self, Self::Global(_));
-                if ui.checkbox(&mut global, "Reserve F8 across apps").changed() {
+                #[cfg(windows)]
+                let label = "Reserve F8 across apps";
+                #[cfg(target_os = "linux")]
+                let label = "Use a global shortcut";
+                if ui.checkbox(&mut global, label).changed() {
                     *self = if global {
-                        match crate::talk_windows::GlobalTalk::start(ui.ctx().clone()) {
+                        #[cfg(target_os = "linux")]
+                        { Self::Global(GlobalTalk::start(ui.ctx().clone(), rt)) }
+                        #[cfg(windows)]
+                        match GlobalTalk::start(ui.ctx().clone()) {
                             Ok(listener) => Self::Global(listener),
                             Err(_) => Self::Unavailable(Key::Idle),
                         }
@@ -141,12 +165,18 @@ impl Talk {
                         Self::Window(Key::Idle)
                     };
                 }
+                #[cfg(target_os = "linux")]
+                if let Self::Global(listener) = self {
+                    ui.small(listener.hint());
+                    return;
+                }
+                #[cfg(windows)]
                 if matches!(self, Self::Global(_)) {
                     ui.small("Hold F8 to talk. Switching windows releases it.");
                     return;
                 }
                 if matches!(self, Self::Unavailable(_)) {
-                    ui.small("Global F8 unavailable. Check for conflicts and enable it again.");
+                    ui.small("Global shortcut unavailable. Check permissions or conflicts and try again.");
                 }
             }
             ui.small("Hold F8 while Clarity has focus.");

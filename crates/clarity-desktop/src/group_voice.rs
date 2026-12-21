@@ -14,6 +14,8 @@ pub(super) struct Session {
     call: VoiceCall,
     events: UnboundedReceiver<VoiceEvent>,
     peers: Vec<Peer>,
+    #[cfg(target_os = "linux")]
+    runtime: tokio::runtime::Handle,
     talk: talk::Talk,
 }
 
@@ -245,6 +247,8 @@ impl Panel {
             call,
             events,
             peers: Vec::new(),
+            #[cfg(target_os = "linux")]
+            runtime: rt.clone(),
             talk: talk::Talk::default(),
         }));
         ctx.request_repaint();
@@ -308,9 +312,14 @@ impl Panel {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong(&self.session().expect("active call").label);
             let selectable = matches!(self, Self::Muted(_) | Self::InputFailed(_));
-            let talk = &mut self.session().expect("active call").talk;
+            let session = self.session().expect("active call");
+            let talk = &mut session.talk;
             if selectable || talk.enabled() {
-                talk.controls(ui);
+                talk.controls(
+                    ui,
+                    #[cfg(target_os = "linux")]
+                    &session.runtime,
+                );
             }
             let button =
                 button.filter(|(_, action)| !talk.enabled() || matches!(action, Action::Undeafen));

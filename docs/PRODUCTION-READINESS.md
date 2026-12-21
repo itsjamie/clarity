@@ -90,8 +90,13 @@ do not establish a public concurrency or bandwidth guarantee.
   again after drop. Tests covered hidden frames, blur and held keys.
   The native peer test verified remote silence after release and
   rejected stale presses. No physical keyboard input was simulated.
-- [ ] Test a real F8 hold during gaming and Linux global shortcuts.
-  Native device selection and processing,
+- [x] Linux GlobalShortcuts integration cross-checked with Clippy using
+  Windows GStreamer metadata. Unit tests on Windows exercised the portal
+  binding transitions, including early release, duplicate activation,
+  focus loss, timeout and closure. No Linux linking or live portal test.
+- [ ] Test a real F8 hold during gaming and Linux global shortcuts,
+  including denial, reassignment, background use and portal shutdown.
+- [ ] Check native device selection and processing,
   speaking indicators, automatic recovery, forced TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,

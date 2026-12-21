@@ -921,6 +921,7 @@ name = "clarity-desktop"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "ashpd",
  "clarity-client",
  "clarity-core",
  "clarity-identity",
@@ -928,6 +929,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "futures-util",
  "png 0.17.16",
  "raw-window-handle",
  "secrecy",

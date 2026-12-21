@@ -1,0 +1,318 @@
+//! Linux GlobalShortcuts. Each call owns a separate bus connection and binding.
+use super::{Key, Stroke, VoicePress, VoiceRelease, voice_press};
+use std::time::{Duration, Instant};
+
+/// Waiting accepts one portal grant. Bound uses the same Idle, Holding and
+/// AwaitRelease transitions as focused F8. Only a new activation may enqueue
+/// a press. Duplicate activation, focus loss or a minute without key-up
+/// cancels it until deactivation. Closed is terminal, including late grants.
+#[derive(Default)]
+enum Binding {
+    #[default]
+    Waiting,
+    Bound {
+        trigger: String,
+        key: Key<Hold>,
+        focused: bool,
+    },
+    Closed,
+}
+
+struct Hold {
+    _release: VoiceRelease,
+    // Single-consumer mailbox, emptied by the first UI poll.
+    pending: Option<VoicePress>,
+    deadline: Instant,
+}
+
+impl Binding {
+    fn grant(&mut self, trigger: String, focused: bool) {
+        if matches!(self, Self::Waiting) {
+            *self = Self::Bound {
+                trigger,
+                key: Key::Idle,
+                focused,
+            };
+        }
+    }
+
+    fn activate(&mut self, now: Instant) {
+        if let Self::Bound { key, .. } = self {
+            if matches!(key, Key::Idle) {
+                let (release, press) = voice_press();
+                key.transition(Stroke::Press(Hold {
+                    _release: release,
+                    pending: Some(press),
+                    deadline: now + Duration::from_secs(60),
+                }));
+            } else {
+                key.transition(Stroke::Cancel);
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if let Self::Bound { key, .. } = self {
+            key.transition(Stroke::Release);
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if let Self::Bound { key, .. } = self
+            && matches!(key, Key::Holding(h) if h.deadline <= now)
+        {
+            key.transition(Stroke::Cancel);
+        }
+    }
+
+    fn poll(&mut self, focus: bool, lost: bool, now: Instant) -> Result<Option<VoicePress>, ()> {
+        self.expire(now);
+        match self {
+            Self::Closed => Err(()),
+            Self::Waiting => Ok(None),
+            Self::Bound { key, focused, .. } => {
+                if *focused && (!focus || lost) {
+                    key.transition(Stroke::Cancel);
+                }
+                *focused = focus;
+                if let Key::Holding(h) = key {
+                    return Ok(h.pending.take());
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        *self = Self::Closed;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use driver::GlobalTalk;
+
+#[cfg(target_os = "linux")]
+mod driver {
+    use super::*;
+    use ashpd::{
+        desktop::global_shortcuts::{
+            Activated, Deactivated, GlobalShortcuts, NewShortcut, Shortcut, ShortcutsChanged,
+        },
+        zbus,
+    };
+    use futures_util::StreamExt;
+    use std::sync::{Arc, Mutex};
+
+    const ID: &str = "push-to-talk";
+    type Shared = Arc<Mutex<Binding>>;
+    pub struct GlobalTalk {
+        state: Shared,
+        worker: tokio::task::JoinHandle<()>,
+    }
+
+    // Retire the mic permission even if the portal task unwinds while the
+    // UI thread is stalled. Dropping its private connection ends the session.
+    struct Listener(Shared, egui::Context);
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().close();
+            self.1.request_repaint();
+        }
+    }
+
+    impl GlobalTalk {
+        pub fn start(ctx: egui::Context, rt: &tokio::runtime::Handle) -> Self {
+            let state = Shared::default();
+            let listener = Listener(state.clone(), ctx);
+            let worker = rt.spawn(async move {
+                let _ = listen(&listener.0, &listener.1).await;
+            });
+            Self { state, worker }
+        }
+
+        pub fn poll(&self, ctx: &egui::Context) -> Result<Option<VoicePress>, ()> {
+            if self.worker.is_finished() {
+                return Err(());
+            }
+            let (focused, lost) = ctx.input(|i| {
+                (
+                    i.raw.focused,
+                    i.events.contains(&egui::Event::WindowFocused(false)),
+                )
+            });
+            self.state
+                .lock()
+                .unwrap()
+                .poll(focused, lost, Instant::now())
+        }
+
+        pub fn hint(&self) -> String {
+            match &*self.state.lock().unwrap() {
+                Binding::Waiting => "Choose a shortcut in the system dialog.".into(),
+                Binding::Bound {
+                    trigger,
+                    key: Key::AwaitRelease,
+                    ..
+                } => format!("Release {trigger} before talking again."),
+                Binding::Bound { trigger, .. } => {
+                    format!("Hold {trigger} to talk across apps for up to 60 seconds.")
+                }
+                Binding::Closed => "Global shortcut ended.".into(),
+            }
+        }
+    }
+
+    impl Drop for GlobalTalk {
+        fn drop(&mut self) {
+            self.state.lock().unwrap().close();
+            self.worker.abort();
+        }
+    }
+
+    fn trigger(shortcuts: &[Shortcut]) -> Option<String> {
+        shortcuts
+            .iter()
+            .find(|s| s.id() == ID)
+            .map(|s| s.trigger_description().trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    async fn listen(state: &Shared, ctx: &egui::Context) -> Result<(), Error> {
+        let bus = zbus::Connection::session().await?;
+        let portal = GlobalShortcuts::with_connection(bus.clone()).await?;
+        let session = portal.create_session(Default::default()).await?;
+        let path: String = serde_json::from_value(serde_json::to_value(&session)?)?;
+        let closed = session.receive_closed().await?;
+        tokio::pin!(closed);
+        // Use one ordered stream. Separate activation and release streams
+        // could process a buffered release before its matching activation.
+        let proxy = zbus::Proxy::new(
+            &bus,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.GlobalShortcuts",
+        )
+        .await?;
+        let mut owner = proxy.receive_owner_changed().await?;
+        let setup = async {
+            let existing = portal
+                .list_shortcuts(&session, Default::default())
+                .await?
+                .response()?;
+            if let Some(name) = trigger(existing.shortcuts()) {
+                return Ok::<_, Error>(name);
+            }
+            let requested = NewShortcut::new(ID, "Hold to talk in Clarity").preferred_trigger("F8");
+            let granted = portal
+                .bind_shortcuts(&session, &[requested], None, Default::default())
+                .await?
+                .response()?;
+            trigger(granted.shortcuts()).ok_or_else(|| "Shortcut unavailable".into())
+        };
+        let name = tokio::select! {
+            _ = closed.next() => return Ok(()),
+            _ = owner.next() => return Ok(()),
+            result = tokio::time::timeout(Duration::from_secs(120), setup) => result??,
+        };
+        let mut signals = proxy.receive_all_signals().await?;
+        let focused = ctx.input(|i| i.raw.focused);
+        state.lock().unwrap().grant(name, focused);
+        ctx.request_repaint();
+        let mut timer = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = closed.next() => break,
+                _ = owner.next() => break,
+                _ = timer.tick() => {
+                    state.lock().unwrap().expire(Instant::now());
+                    continue;
+                }
+                message = signals.next() => match message { Some(m) => m, None => break },
+            };
+            match message.header().member().map(|m| m.as_str()) {
+                Some("Activated") => {
+                    let event: Activated = message.body().deserialize()?;
+                    if event.session_handle().as_str() != path || event.shortcut_id() != ID {
+                        continue;
+                    }
+                    state.lock().unwrap().activate(Instant::now());
+                }
+                Some("Deactivated") => {
+                    let event: Deactivated = message.body().deserialize()?;
+                    if event.session_handle().as_str() != path || event.shortcut_id() != ID {
+                        continue;
+                    }
+                    state.lock().unwrap().release();
+                }
+                Some("ShortcutsChanged") => {
+                    let event: ShortcutsChanged = message.body().deserialize()?;
+                    if event.session_handle().as_str() == path {
+                        break;
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+            ctx.request_repaint();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_delivery_per_hold_and_close_retires_the_grant() {
+        let now = Instant::now();
+        let mut binding = Binding::default();
+        binding.activate(now);
+        assert!(binding.poll(true, false, now).unwrap().is_none());
+        binding.grant("F8".into(), true);
+        assert!(matches!(&binding, Binding::Bound {trigger, ..} if trigger == "F8"));
+        binding.activate(now);
+        binding.release();
+        assert!(binding.poll(true, false, now).unwrap().is_none());
+        binding.activate(now);
+        let press = binding.poll(true, false, now).unwrap().unwrap();
+        assert!(binding.poll(true, false, now).unwrap().is_none());
+        binding.release();
+        assert!(!press.is_held());
+        binding.activate(now);
+        let press = binding.poll(true, false, now).unwrap().unwrap();
+        binding.close();
+        assert!(!press.is_held());
+        binding.grant("F9".into(), false);
+        assert!(binding.poll(false, false, now).is_err());
+    }
+
+    #[test]
+    fn focus_loss_repeat_and_timeout_require_release_before_background_use() {
+        let now = Instant::now();
+        let mut binding = Binding::default();
+        binding.grant("F8".into(), true);
+        binding.activate(now);
+        let press = binding.poll(true, false, now).unwrap().unwrap();
+        binding.poll(false, false, now).unwrap();
+        assert!(!press.is_held());
+        binding.activate(now);
+        assert!(binding.poll(false, false, now).unwrap().is_none());
+        binding.release();
+        binding.activate(now);
+        let press = binding.poll(false, false, now).unwrap().unwrap();
+        binding.activate(now);
+        assert!(!press.is_held());
+        binding.release();
+        binding.activate(now);
+        let press = binding.poll(false, false, now).unwrap().unwrap();
+        binding.expire(now + Duration::from_secs(60));
+        assert!(!press.is_held());
+        binding.activate(now);
+        assert!(binding.poll(false, false, now).unwrap().is_none());
+    }
+}
