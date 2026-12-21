@@ -258,9 +258,15 @@ do not establish a public concurrency or bandwidth guarantee.
   ten profiles the foreground Motion sample presented 28.7 fps over three
   seconds. The Text crop scored 0.927. Synthetic counter tests cover
   microphone and video loss, stale samples and recovery.
-- [ ] Phase 4. Verify picture-in-picture on a supported desktop and
-  real window audio isolation. Add native group publishing and viewing
-  with per-stream quality and diagnostics. Measure text, motion and
+- [x] Phase 4 [native screen viewing](NATIVE-GROUPS.md#watch-a-screen).
+  The Windows interoperability lab decoded two simultaneous browser
+  screens, changed sources and released one subscription while voice
+  and the other screen continued. Tests covered independent texture
+  uploads, placement, stale updates and subscription limits.
+- [ ] Phase 4. Exercise desktop pop-out windows and browser
+  picture-in-picture interactively. Verify real window audio isolation.
+  Add native group publishing, screen audio playback, quality controls
+  and diagnostics. Measure text, motion and
   voice under gaming load and constrained bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.

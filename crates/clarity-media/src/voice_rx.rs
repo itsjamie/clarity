@@ -20,6 +20,9 @@ use std::{
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+mod screens;
+use screens::Screens;
+
 #[derive(Clone)]
 pub enum VoiceOutput {
     Speakers {
@@ -155,6 +158,7 @@ pub struct VoiceReceiver {
     candidates: Mutex<CandidateQueue>,
     negotiation: tokio::sync::Mutex<()>,
     mix: Arc<Mutex<Mix>>,
+    screens: Screens,
 }
 
 impl VoiceReceiver {
@@ -201,12 +205,22 @@ impl VoiceReceiver {
         });
         let (events, rx) = mpsc::unbounded_channel();
         let mix = Arc::new(Mutex::new(Mix::default()));
-        wire(&peer, &pipeline, output, events, mix.clone(), echo.clone());
+        let screens = Screens::default();
+        wire(
+            &peer,
+            &pipeline,
+            output,
+            events,
+            mix.clone(),
+            echo.clone(),
+            screens.clone(),
+        );
         let receiver = Self {
             force_relay,
             echo,
             pipeline,
             mix,
+            screens,
             peer,
             candidates: Mutex::default(),
             negotiation: tokio::sync::Mutex::new(()),
@@ -249,6 +263,12 @@ impl VoiceReceiver {
         self.update_mix(|mix| mix.set_deafened(deafened));
     }
 
+    /// Install the selected participant and video track SIDs before requesting
+    /// their subscriptions. Removed publications can no longer deliver frames.
+    pub fn set_screens(&self, screens: Vec<(String, String, crate::FrameSink)>) {
+        self.screens.select(screens);
+    }
+
     fn update_mix(&self, change: impl FnOnce(&mut Mix)) {
         change(&mut self.mix.lock().expect("voice mix"));
         for pad in self.peer.src_pads() {
@@ -272,10 +292,11 @@ impl VoiceReceiver {
             SDPMessage::parse_buffer(offer.as_bytes()).map_err(|_| "Invalid voice offer")?;
         if message
             .medias()
-            .any(|m| !matches!(m.media(), Some("audio" | "application")))
+            .any(|m| !matches!(m.media(), Some("audio" | "application" | "video")))
         {
             return Err("Unsupported media in voice offer".into());
         }
+        self.screens.offer(&message);
         let offer = WebRTCSessionDescription::new(WebRTCSDPType::Offer, message);
         self.apply("set-remote-description", &offer).await?;
         {
@@ -337,6 +358,7 @@ impl VoiceReceiver {
 
 impl Drop for VoiceReceiver {
     fn drop(&mut self) {
+        self.set_screens(Vec::new());
         self.set_deafened(true);
         let pipeline = self.pipeline.clone();
         let peer = self.peer.clone();
@@ -360,6 +382,7 @@ fn wire(
     events: UnboundedSender<VoiceRxEvent>,
     mix: Arc<Mutex<Mix>>,
     echo: Option<Echo>,
+    screens: Screens,
 ) {
     let tx = events.clone();
     peer.connect("on-ice-candidate", false, move |args| {
@@ -388,12 +411,19 @@ fn wire(
     });
     peer.connect("on-new-transceiver", false, move |args| {
         let transceiver = args[1].get::<WebRTCRTPTransceiver>().ok()?;
-        let opus = gst::Caps::builder("application/x-rtp")
+        let mut caps = gst::Caps::builder("application/x-rtp")
             .field("media", "audio")
             .field("encoding-name", "OPUS")
             .field("clock-rate", 48000i32)
             .build();
-        transceiver.set_property("codec-preferences", opus);
+        caps.make_mut().append(
+            gst::Caps::builder("application/x-rtp")
+                .field("media", "video")
+                .field("encoding-name", "VP8")
+                .field("clock-rate", 90000i32)
+                .build(),
+        );
+        transceiver.set_property("codec-preferences", caps);
         None
     });
     let tx = events.clone();
@@ -401,7 +431,10 @@ fn wire(
     peer.connect_pad_added(move |_, pad| {
         if pad.direction() == gst::PadDirection::Src
             && let Some(pipe) = weak.upgrade()
-            && attach(&pipe, pad, &output, tx.clone(), &mix).is_err()
+            && screens
+                .attach(&pipe, pad)
+                .unwrap_or_else(|| attach(&pipe, pad, &output, tx.clone(), &mix))
+                .is_err()
         {
             let _ = tx.send(VoiceRxEvent::Failed);
         }

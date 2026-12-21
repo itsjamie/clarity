@@ -214,7 +214,17 @@ The Windows loopback run paired Chromium and a native GStreamer peer
 through the Clarity proxy. The browser also posts to general while joined.
 The native peer reads the retained text and posts its own acknowledgement.
 The browser verifies delivery without a manual refresh. Both clients
-decoded synthetic audio. The native
+decoded synthetic audio.
+
+The native participant selected the first browser's red screen, observed
+pause and resumed decoding, then selected its new blue publication. A
+second Chromium profile shared a green screen. The native test checks
+the center pixel of each decoded frame. It required blue and green frames
+while subscribed to both, then green and microphone samples after dropping
+blue. Neither switch required voice recovery. These checks use the same
+frame slots as the GUI. They do not open a desktop viewport.
+
+The native
 peer began listening with no publisher. After 21 seconds it requested
 fresh TURN credentials before starting the microphone pipeline. The
 initial credentials lived for 20 seconds. The browser

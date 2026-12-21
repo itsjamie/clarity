@@ -1,4 +1,4 @@
-//! Audio-only LiveKit signaling over a Clarity-controlled group lease.
+//! Group LiveKit signaling over a Clarity-controlled group lease.
 //! A call owns its sockets and media, including during negotiation.
 use crate::presence::{GroupSession, PresenceConfig};
 pub use clarity_media::{
@@ -38,11 +38,14 @@ const LOST: Failure = Failure::Transport;
 const INVALID: Failure = Failure::Stop("unexpected voice signal");
 const WAIT: Duration = Duration::from_secs(15);
 
+mod screens;
+pub use screens::{RemoteScreen, WATCH_LIMIT};
 mod press;
 use press::Transmission;
 pub use press::{VoicePress, VoiceRelease, voice_press};
 
 pub enum VoiceCommand {
+    Watch { peer: VoicePeer, enable: bool },
     Hold(VoicePress),
     Unmute,
     Mute,
@@ -57,6 +60,7 @@ pub struct VoicePeer {
     /// Latest microphone publication reported by the SFU. A listen-only
     /// participant and a muted publication are both silent.
     pub microphone: RemoteMic,
+    pub screen: RemoteScreen,
 }
 
 impl VoicePeer {
@@ -134,12 +138,14 @@ impl Roster {
                         subscribe.push(track.clone());
                     }
                 }
+                let screen = RemoteScreen::update(self.peer(sid), &code, &participant.tracks);
                 self.peers.insert(
                     sid.clone(),
                     (
                         VoicePeer {
                             sid: sid.clone(),
                             code,
+                            screen,
                             microphone: RemoteMic::from_tracks(&participant.tracks),
                         },
                         tracks,
@@ -1101,6 +1107,27 @@ async fn drive(
                         },
                     }));
                 }
+                VoiceCommand::Watch { peer, enable } => {
+                    if let Some(track) = roster.watch(&peer, enable) {
+                        receiver.set_screens(roster.screens());
+                        send(
+                            socket,
+                            Out::Subscription(lk::UpdateSubscription {
+                                track_sids: vec![track],
+                                subscribe: enable,
+                                ..Default::default()
+                            }),
+                        )
+                        .await?;
+                        events.emit(VoiceEvent::Roster(
+                            roster
+                                .peers
+                                .values()
+                                .map(|(peer, _)| peer.clone())
+                                .collect(),
+                        ));
+                    }
+                }
                 VoiceCommand::Volume { peer, level } => {
                     if roster
                         .peer(&peer.sid)
@@ -1228,6 +1255,7 @@ async fn drive(
                         }
                     }
                     let peers = roster.apply(socket, update.participants).await?;
+                    receiver.set_screens(roster.screens());
                     events
                         .playback
                         .lock()
@@ -1358,6 +1386,7 @@ mod tests {
             sid: "sid".into(),
             code: "member".into(),
             microphone: RemoteMic::Open,
+            screen: RemoteScreen::None,
         };
         assert!(call.send(VoiceCommand::Volume {
             peer: peer.clone(),
@@ -1457,6 +1486,7 @@ mod tests {
             sid: sid.into(),
             code: code.into(),
             microphone: RemoteMic::Open,
+            screen: RemoteScreen::None,
         };
         let alice = peer("a", "alice");
         for member in [alice.clone(), peer("b", "bob"), peer("c", "cara")] {

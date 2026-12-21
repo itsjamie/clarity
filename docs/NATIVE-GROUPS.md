@@ -159,9 +159,24 @@ and join the destination muted. Deafen stays on if you enabled it.
 Participant volumes and shortcuts reset for the new call. Re-enable
 push-to-talk if needed. If access is denied or the channel is full, you
 stay disconnected. **Leave voice**, leaving Groups or switching accounts
-ends the call. Leave any active screen-sharing
+ends the call. Leave any active guest screen-sharing
 room before joining voice. Avoid capturing system audio from another app
 while in voice because it can include the call.
+
+#### Watch a screen
+
+Choose **Watch** beside a participant sharing their screen. You can
+watch two screens at once. The desktop client receives VP8 video and
+keeps playing the call's microphone audio. Shared computer audio and
+starting a group share currently require the browser.
+
+**Pop out** moves a screen to its own window. Close that window or
+choose **Return** to bring it back into the call. **Stop watching**
+releases the video subscription. A pause keeps your selection.
+After a source change or call reconnect, choose **Watch** again.
+Leaving a channel clears both selections.
+
+#### Device availability
 
 The picker lists WASAPI endpoints on Windows and PulseAudio endpoints
 on Linux. Select a named microphone and speakers to pin your choices.

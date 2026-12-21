@@ -134,8 +134,21 @@ async fn main() {
     let mut call = connect(&voice.id, None);
     let mut peers: Vec<VoicePeer> = vec![];
     let mut held = None;
+    let mut display = tokio::time::interval(std::time::Duration::from_millis(100));
     loop {
         tokio::select! {
+            _=display.tick()=>{
+                for peer in &peers {
+                    if let RemoteScreen::Watching{frames,paused:false,..} = &peer.screen
+                        && let Some(frame)=frames.lock().unwrap().take() {
+                        let mid = (frame.height as usize / 2 * frame.width as usize + frame.width as usize / 2) * 4;
+                        let pixel = &frame.data[mid..mid+3];
+                        if pixel[0]>180 && pixel[2]<60 {println!("Red frame");}
+                        if pixel[1]>180 && pixel[0]<60 {println!("Green frame");}
+                        if pixel[2]>180 && pixel[0]<60 {println!("Blue frame");}
+                    }
+                }
+            }
             accepted=listener.accept()=>{
                 let (mut peer, _) = accepted.expect("accept local socket");
                 connections.spawn(async move {
@@ -198,6 +211,15 @@ async fn main() {
                 }
                 Some("release")=>drop(held.take().expect("active key")),
                 Some("speak")=>assert!(call.send(VoiceCommand::Unmute)),
+                Some(action @ ("watch"|"unwatch"))=>{
+                    let enable = action=="watch";
+                    let target = peers.iter().find(|peer| if enable {
+                        matches!(peer.screen, RemoteScreen::Available{..})
+                    } else {
+                        peer.microphone == RemoteMic::Open && matches!(peer.screen, RemoteScreen::Watching{..})
+                    }).expect("selectable screen");
+                    assert!(call.send(VoiceCommand::Watch {peer:target.clone(),enable}));
+                }
                 Some("quiet")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:0.0})),
                 Some("restore")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:1.0})),
                 Some("deafen")=>assert!(call.send(VoiceCommand::Deafen(true))),
@@ -208,8 +230,14 @@ async fn main() {
             event=call.recv()=>{
                 let event=event.expect("event");
                 if let VoiceEvent::Roster(list) = event {
-                    if let [remote] = list.as_slice() {
+                    for remote in &list {
                         println!("RemoteMic {:?}", remote.microphone);
+                        println!("{}",match remote.screen {
+                            RemoteScreen::None => "Screen absent",
+                            RemoteScreen::Available{..} => "Screen available",
+                            RemoteScreen::Watching{paused:true,..} => "Screen paused",
+                            RemoteScreen::Watching{..} => "Watching screen",
+                        });
                     }
                     peers = list;
                     continue;

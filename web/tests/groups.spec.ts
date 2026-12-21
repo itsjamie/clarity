@@ -786,9 +786,9 @@ test('switching channel releases the microphone and requires a fresh unmute', as
   await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
 });
 
-test('native voice peer and browser exchange audio, recover muted and enforce removal', async ({ page }) => {
+test('native voice peer and browser exchange audio, recover muted and enforce removal', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_VOICE_NATIVE !== '1', 'Requires the synthetic GStreamer voice peer');
-  test.setTimeout(100_000);
+  test.setTimeout(130_000);
   await observeVoice(page);
   await openCreator(page);
   const name = randomUUID();
@@ -861,6 +861,64 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
     await wait('Audio');
     await wait('RemoteMic Open');
+    await installDisplay(page, 'red');
+    const shareMark = read().length;
+    await page.getByRole('button', { name: 'Share screen', exact: true }).click();
+    await wait('Screen available', shareMark);
+    expect(read()).not.toContain('Red frame');
+    peer.stdin.write('watch\n');
+    await wait('Red frame');
+    await wait('Audio', read().length);
+    const pauseMark = read().length;
+    await page.getByRole('button', { name: 'Pause share' }).click();
+    await wait('Screen paused', pauseMark);
+    await page.getByRole('button', { name: 'Resume share' }).click();
+    await wait('Red frame', read().length);
+    const switchMark = read().length;
+    await page.getByRole('button', { name: 'Switch source' }).click();
+    await wait('Screen available', switchMark);
+    expect(read()).not.toContain('Blue frame');
+    peer.stdin.write('watch\n');
+    await wait('Blue frame');
+    const other = await browser.newPage({ baseURL });
+    try {
+      await group.getByRole('button', { name: 'Create invitation' }).click();
+      const token = await page.locator('[role=status] input[readonly]').inputValue();
+      await other.goto('/onboarding');
+      await other.getByRole('button', { name: 'Create my identity' }).click();
+      await expect(other).toHaveURL('/');
+      await other.goto('/groups');
+      await other.getByLabel('Invitation code', { exact: true }).fill(token);
+      await other.getByRole('button', { name: 'Join group' }).click();
+      const otherGroup = other.getByRole('region', { name });
+      await otherGroup.getByRole('button', { name: /Join voice.*Lounge/ }).click();
+      await expect(other.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+      await installDisplay(other, 'lime');
+      const secondMark = read().length;
+      await other.getByRole('button', { name: 'Share screen', exact: true }).click();
+      await wait('Screen available', secondMark);
+      peer.stdin.write('watch\n');
+      await wait('Green frame');
+      await wait('Blue frame', read().length);
+      const retire = read().length;
+      peer.stdin.write('unwatch\n');
+      await wait('Screen available', retire);
+      const alone = read().length;
+      await wait('Green frame', alone);
+      await wait('Audio', alone);
+      expect(read().slice(alone)).not.toContain('Blue frame');
+      await other.getByRole('button', { name: 'Leave voice' }).click();
+      other.once('dialog', dialog => dialog.accept());
+      await otherGroup.getByRole('button', { name: 'Leave group' }).click();
+      await expect(otherGroup).toHaveCount(0);
+    } finally {
+      await other.close();
+    }
+    const stopMark = read().length;
+    await page.getByRole('button', { name: 'Stop sharing' }).click();
+    await wait('Screen absent', stopMark);
+    await wait('Audio', read().length);
+    expect(read()).not.toContain('Recovering');
     const mutedAt = read().length;
     await page.getByRole('button', { name: 'Mute microphone', exact: true }).click();
     await wait('RemoteMic Silent', mutedAt);

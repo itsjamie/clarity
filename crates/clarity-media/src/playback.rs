@@ -936,6 +936,14 @@ fn audio_sample_appsink(sink: AudioSampleSink) -> Result<gst::Element, String> {
 }
 
 pub(crate) fn frame_appsink(sink: FrameSink) -> Result<gst::Element, String> {
+    frame_callback(move |frame| {
+        *sink.lock().expect("frame lock") = Some(frame);
+    })
+}
+
+pub(crate) fn frame_callback(
+    deliver: impl Fn(VideoFrame) + Send + Sync + 'static,
+) -> Result<gst::Element, String> {
     let appsink = gst::ElementFactory::make("appsink")
         .build()
         .map_err(|_| "the media component `appsink` is unavailable".to_owned())?;
@@ -951,7 +959,7 @@ pub(crate) fn frame_appsink(sink: FrameSink) -> Result<gst::Element, String> {
         let this = values[0].get::<gst::Element>().ok()?;
         let sample = this.emit_by_name::<gst::Sample>("pull-sample", &[]);
         if let Some(frame) = frame_from_sample(&sample) {
-            *sink.lock().expect("frame lock") = Some(frame);
+            deliver(frame);
         }
         Some(gst::FlowReturn::Ok.to_value())
     });

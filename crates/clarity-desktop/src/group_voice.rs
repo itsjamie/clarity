@@ -1,5 +1,6 @@
 //! Private voice controls stay above the scrolling management view.
 use crate::theme::Palette;
+use clarity_client::voice::{RemoteScreen, WATCH_LIMIT};
 use clarity_client::{
     presence::PresenceConfig,
     voice::{RemoteMic, VoiceCall, VoiceCommand, VoiceEvent, VoiceInput, VoiceOutput, VoicePeer},
@@ -7,6 +8,8 @@ use clarity_client::{
 use clarity_protocol::{GroupChannel, GroupSnapshot};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TryRecvError;
+#[path = "group_screens.rs"]
+mod screens;
 #[path = "talk.rs"]
 mod talk;
 
@@ -23,6 +26,7 @@ pub(super) struct Session {
 
 struct Peer {
     member: VoicePeer,
+    display: screens::Display,
     volume: Volume,
     activity: Activity,
 }
@@ -64,6 +68,7 @@ fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
                 .filter(|p| p.member == member && member.microphone == RemoteMic::Open)
                 .map_or(Activity::Quiet, |p| p.activity);
             Peer {
+                display: screens::Display::restore(prior, &member.screen),
                 member,
                 volume: prior.map_or(Volume::Playing(100), |p| p.volume),
                 activity,
@@ -431,6 +436,8 @@ impl Panel {
                 Ok(VoiceEvent::Recovering) => {
                     session.talk.interrupt();
                     for peer in &mut session.peers {
+                        peer.member.screen = RemoteScreen::None;
+                        peer.display = screens::Display::default();
                         peer.volume.restore(session.call.level(&peer.member));
                     }
                     VoiceEvent::Recovering
@@ -547,6 +554,7 @@ impl Panel {
             if let Some(session) = self.session()
                 && !session.peers.is_empty()
             {
+                let watching = screens::gallery(ui, &mut session.peers);
                 let sent = egui::ScrollArea::vertical()
                     .id_salt("voice-participants")
                     .max_height(128.0)
@@ -554,8 +562,12 @@ impl Panel {
                         for peer in &mut session.peers {
                             let request = ui
                                 .push_id(peer.member.sid.clone(), |ui| {
-                                    ui.horizontal_wrapped(|ui| peer.controls(ui, listening))
-                                        .inner
+                                    ui.horizontal_wrapped(|ui| {
+                                        let volume = peer.controls(ui, listening);
+                                        screens::controls(ui, &peer.member, watching < WATCH_LIMIT)
+                                            .or(volume)
+                                    })
+                                    .inner
                                 })
                                 .inner;
                             if let Some(command) = request
@@ -571,7 +583,7 @@ impl Panel {
                     self.transition(Action::Event(VoiceEvent::Ended));
                 }
             }
-            ui.small("Leaving Groups ends voice. The voice server can access call audio.");
+            ui.small("Leaving Groups ends voice. The voice server can access audio and video.");
         });
     }
 }
@@ -775,6 +787,7 @@ mod tests {
     fn remote_mute_clears_speech_without_resetting_personal_volume() {
         let now = Instant::now();
         let mut peer = VoicePeer {
+            screen: RemoteScreen::None,
             sid: "sid".into(),
             code: "friend".into(),
             microphone: RemoteMic::Open,
@@ -797,6 +810,7 @@ mod tests {
     #[test]
     fn roster_changes_keep_local_mix_only_for_the_same_participant() {
         let peer = |sid: &str, code: &str| VoicePeer {
+            screen: RemoteScreen::None,
             sid: sid.into(),
             code: code.into(),
             microphone: RemoteMic::Open,
@@ -838,6 +852,7 @@ mod tests {
         call.transition(Event(E::Publishing));
         call.transition(Event(E::Speech {
             peer: VoicePeer {
+                screen: RemoteScreen::None,
                 sid: "a".into(),
                 code: "alice".into(),
                 microphone: RemoteMic::Open,

@@ -630,6 +630,18 @@ There is no automatic redial. The next user action can open a new socket.
   connection empty with automatic subscriptions disabled. Join and
   participant updates request each new microphone audio SID once,
   including muted microphones. Unpublish and departure retire those SIDs.
+- [Native screen selection](../crates/clarity-client/src/voice/screens.rs)
+  moves from None to Available on publication. Watch selects up to two
+  current publications. Watching retains its frame slot across pause and
+  resume. Stop requires the same slot and returns to Available. Replacement
+  or removal retires the slot. Recovery never replays Watch.
+  [Media routing](../crates/clarity-media/src/voice_rx/screens.rs) checks
+  both the latest subscriber offer and the selected participant and
+  publication before delivering a decoded frame.
+- [Desktop screen placement](../crates/clarity-desktop/src/group_screens.rs)
+  starts Inline for each subscription. Pop out opens Window. Return or
+  window close restores Inline. Pause clears the texture but preserves
+  placement. The subscription owns both and discards them on retirement.
 - [Browser share](../web/src/features/voice/share-publisher-machine.ts)
   starts idle. A user gesture requests a picker from idle or failed.
   Publication success goes live. Pause and resume keep the source.
