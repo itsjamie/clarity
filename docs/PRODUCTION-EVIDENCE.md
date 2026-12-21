@@ -1028,6 +1028,13 @@ refresh. These delays remain visible even when recovery succeeds.
   missing, failed, future and stale receipts and recovery. Windows server
   tests checked parsing and the private scrape. The operator schedule,
   off-host verification and external notification remain untested.
+- [x] Phase 6. [Backup monitoring through Grafana](MONITORING.md#check-the-provisioned-stack).
+  A disposable Hetzner project ran a local Linux build with groups enabled,
+  Prometheus and Grafana on loopback. The deployment check rejected a
+  missing receipt, passed after a simulated success, rejected a failed
+  job and passed after retry. Both healthy checks verified 29 dashboard
+  queries and 10 inactive rules. The drill used synthetic job results
+  without sending notifications or transferring backup data.
 - [x] Phase 6. [Optional voice overlay](DEPLOYMENT.md#optional-group-voice).
   In a disposable Hetzner project on 2026-12-21, ten Chromium profiles
   on one Windows host exchanged synthetic audio and watched two shares

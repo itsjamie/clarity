@@ -24,6 +24,11 @@ def verify_dashboard(expected, actual):
         sys.exit("Provisioned panels differ from this checkout")
 
 
+def verify_backup(ages):
+    if len(ages) != 1 or not -60 <= ages[0] <= 26 * 3600:
+        sys.exit("Missing, failed or stale backup verification. Check the job, mount and clock")
+
+
 def check(port, groups, voice, alerting):
     password = os.environ["GRAFANA_ADMIN_PASSWORD"]
     auth = base64.b64encode(("admin:" + password).encode()).decode()
@@ -69,6 +74,9 @@ def check(port, groups, voice, alerting):
     for expr in required:
         if values(expr) != [1]:
             sys.exit(f"Missing or unhealthy: {expr}")
+    if groups or voice:
+        # Use the scrape server's clock. Do not wait for rule evaluation.
+        verify_backup(values("time() - (clarity_group_backup_verified_timestamp_seconds > 0)"))
     checked = 0
     for panel, uid, expr in expected:
         if "clarity_group_" in expr and not (groups or voice):

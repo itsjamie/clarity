@@ -145,6 +145,19 @@ names with the checkout. It queries Prometheus through Grafana and
 requires finite samples, healthy scrapes and inactive rules. A pending
 alert also fails the check.
 
+With `--groups` or `--voice`, the check also queries the latest backup
+receipt directly. It requires one positive timestamp within the last
+26 hours and tolerates up to 60 seconds of forward clock skew. This
+catches a failed job as soon as Prometheus scrapes it, even before the
+next alert evaluation. After a successful retry, allow the alert to clear.
+
+To rehearse this on Linux, cache the Prometheus and Grafana images from
+`deploy/monitoring.yaml`, `python:3.13-alpine` and a local Clarity app
+image. Run `bash scripts/test-backup-stack.sh clarity-share:ci` with
+your app image name. The disposable project uses loopback only and
+checks missing, successful, failed and recovered job results through
+Grafana. The job commands simulate outcomes without copying any data.
+
 Add `--alerting` if the operator webhook is enabled. For example, use
 `python3 scripts/check-monitoring.py --voice --alerting` with the password
 provided as above. This requires a single local Alertmanager destination,

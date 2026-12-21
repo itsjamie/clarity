@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 - <<'PY'
+import runpy
+verify = runpy.run_path("scripts/check-monitoring.py")["verify_backup"]
+for age in (-60, 0, 26 * 3600):
+    verify([age])
+for ages in ([], [1, 2], [-61], [26 * 3600 + 1], [float("nan")], [float("inf")]):
+    try:
+        verify(ages)
+    except SystemExit as error:
+        if not error.code:
+            raise
+    else:
+        raise RuntimeError("Accepted invalid backup age")
+PY
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
 export CLARITY_BACKUP_STATUS_DIR="$dir" GRAFANA_ADMIN_PASSWORD=unused
