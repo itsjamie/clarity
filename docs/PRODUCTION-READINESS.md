@@ -305,8 +305,12 @@ do not establish a public concurrency or bandwidth guarantee.
   continued playback of the other share and voice. The final run
   measured 0.925 glyph fidelity and 28 fps. This exercises the browser
   API and page controls, leaving OS window interaction unverified.
-- [ ] Phase 4. Exercise desktop pop-out windows and browser
-  window controls interactively. Verify audio isolation with real
+- [x] Phase 4. The interactive Windows gallery test found a visible
+  native pop-out, posted a close request and confirmed both synthetic
+  screens consumed new frames inline with the same distinct textures.
+  It starts with the window selected and bypasses the network.
+- [ ] Phase 4. Check Linux pop-outs and browser OS window controls
+  interactively. Verify audio isolation with real
   applications in the Windows and Linux group pickers.
   Measure text, motion and voice under gaming load and constrained
   bandwidth.

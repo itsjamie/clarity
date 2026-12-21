@@ -310,6 +310,10 @@ pub(super) fn controls(ui: &mut egui::Ui, peer: &VoicePeer, space: bool) -> Opti
         })
 }
 
+#[cfg(all(test, windows))]
+#[path = "group_popout_test.rs"]
+mod popout;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,9 +387,8 @@ mod tests {
         assert_eq!(returned[0].volume, Volume::Muted(80));
     }
 
-    #[test]
-    fn simultaneous_screens_upload_separate_textures_and_pause_clears_only_one() {
-        let peer = |sid: &str| VoicePeer {
+    pub(super) fn peer(sid: &str) -> VoicePeer {
+        VoicePeer {
             sid: sid.into(),
             code: sid.into(),
             microphone: RemoteMic::Silent,
@@ -402,7 +405,11 @@ mod tests {
                     data: vec![255; 8],
                 }))),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn simultaneous_screens_upload_separate_textures_and_pause_clears_only_one() {
         let mut first = peer("alice");
         let second = peer("bob");
         let mut rows = roster(&[], vec![first.clone(), second.clone()]);

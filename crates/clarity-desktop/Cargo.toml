@@ -31,6 +31,9 @@ windows = { version = "0.62", features = ["ApplicationModel", "UI_Notifications"
 arboard = { version = "3.6", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+winit = { version = "0.30", default-features = false }
+
 [[bin]]
 name = "clarity-gui"
 path = "src/main.rs"

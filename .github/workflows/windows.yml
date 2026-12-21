@@ -136,4 +136,6 @@ jobs:
           $env:PKG_CONFIG_PATH = "$env:GSTREAMER_1_0_ROOT_MSVC_X86_64\lib\pkgconfig"
           cargo test --locked -p clarity-media --test windows_capture -- --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p clarity-client --test presenter edge_viewer_stays_connected_when_a_shared_window_closes -- --ignored --nocapture

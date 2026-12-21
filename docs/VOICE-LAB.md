@@ -279,6 +279,18 @@ Opus tracks use payload type 111.
 A separate mapping of 112 for screen audio passed local negotiation
 but failed the Chromium tone check through LiveKit.
 
+The Windows interactive workflow also runs a native gallery check.
+On an unlocked desktop with the GStreamer environment configured, run
+
+```powershell
+cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
+```
+
+The test opens two synthetic screens in the gallery, one in a separate
+window. It finds the visible shared screen on the test thread, sends
+a Windows close request and verifies that both textures still receive
+frames inline. It needs no account, network, microphone or capture grant.
+
 The Windows application exclusion test runs two real playback processes.
 It checks that the group picker offers the music process and excludes
 the simulated Clarity call. It separately measures decoded tones through
