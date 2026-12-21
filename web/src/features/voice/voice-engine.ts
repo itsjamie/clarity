@@ -407,6 +407,8 @@ export class VoiceEngine {
       const devices = await navigator.mediaDevices.enumerateDevices();
       if (ticket !== this.#enumeration) return;
       this.#devices = devices;
+      this.#playback.selectOutput(this.#preferences.output, devices);
+      this.#session?.viewer.audio.selectOutput(this.#preferences.output, devices);
       if (this.#preferences.input && !devices.some((d) =>
         d.kind === 'audioinput' && d.deviceId === this.#preferences.input)) {
         this.#error = 'Selected microphone unavailable. Choose a new input.';
@@ -446,10 +448,12 @@ export class VoiceEngine {
   }
 
   selectOutput(id: string) {
-    if (!this.snapshot.supportsOutput) return;
+    if (!this.snapshot.supportsOutput || this.#preferences.output === id) return;
     this.#preferences.output = id;
+    this.#enumeration = undefined;
     this.#playback.selectOutput(id);
     this.#session?.viewer.audio.selectOutput(id);
+    if (this.#state.kind === 'connected') void this.#devicesChanged();
     this.#emit();
   }
 

@@ -225,6 +225,12 @@ do not establish a public concurrency or bandwidth guarantee.
   one audio element remained playing. Explicit retry restored both
   with zero additional play calls on the healthy element. This measures
   browser playback state, not sound at the physical speakers.
+- [x] Two consecutive local ten-profile Chromium runs passed the simulated
+  speaker loss check. Nine voice elements and one screen audio element
+  disconnected on device loss and reconnected to the same output ID on
+  return. The 440 Hz screen tone decoded again. The viewer retained one
+  active microphone with a visible warning. An earlier run timed out
+  on screen statistics during frontend edits after passing the audio check.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

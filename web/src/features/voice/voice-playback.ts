@@ -1,5 +1,5 @@
 import { Track, type RemoteTrack } from 'livekit-client';
-import { transition, type Playback } from './voice-playback-machine';
+import { outputRoute, transition, type Playback } from './voice-playback-machine';
 
 export type Settings = { volume: number; locallyMuted: boolean };
 // Groups hold at most 32 members. Keep spare room for membership churn.
@@ -12,7 +12,9 @@ export class VoicePlayback {
   readonly #settings: Map<string, Settings>;
   readonly #sinks = new Map<RemoteTrack, Sink>();
   readonly #changed: () => void;
-  output = '';
+  #route = outputRoute('');
+
+  get output() { return this.#route.id; }
 
   constructor(changed: () => void, settings = new Map<string, Settings>(), source = Track.Source.Microphone) {
     this.#source = source;
@@ -55,6 +57,10 @@ export class VoicePlayback {
         this.#sinks.has(track)) return;
     const audio = new Audio();
     audio.muted = true;
+    if (this.#route.kind === 'missing') {
+      this.#sinks.set(track, { audio, identity, state: { kind: 'waiting' } });
+      return;
+    }
     audio.srcObject = new MediaStream([track.mediaStreamTrack]);
     const ticket = Symbol();
     const sink: Sink = { audio, identity, state: { kind: 'routing', ticket } };
@@ -95,14 +101,15 @@ export class VoicePlayback {
     if (kind === 'retry' && sink.state === next) this.#changed();
   }
 
-  selectOutput(id: string) {
-    this.output = id;
+  selectOutput(id: string, devices?: readonly MediaDeviceInfo[]) {
+    const route = outputRoute(id, devices);
+    if (route.id === this.#route.id && route.kind === this.#route.kind) return;
+    this.#route = route;
     // A previous setSinkId cannot be cancelled. Replace the element so a
     // late completion cannot route audio back to the previous speakers.
-    for (const [track, { identity }] of [...this.#sinks]) {
-      this.detach(track);
-      this.attach(track, identity);
-    }
+    const previous = [...this.#sinks];
+    this.clear();
+    for (const [track, { identity }] of previous) this.attach(track, identity);
   }
 
   async #play(sink: Sink, ticket: symbol) {

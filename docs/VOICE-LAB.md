@@ -221,6 +221,14 @@ leaves. At 640 by 360 one viewer requests the lower layer on the first
 screen, checks decoded dimensions and statistics, checks full size on the
 second screen, then restores Auto.
 
+The ordinary local run also selects a Chromium audio output and checks
+nine voices and one screen audio track on that device. It hides outputs
+from device enumeration and dispatches a device change. All observed
+elements must release their streams and the UI must warn that the mic
+is still live. Restoring the list must route all ten tracks to the same
+output and restore the decoded 440 Hz screen tone. This simulates the
+browser event, not OS routing during a physical unplug.
+
 For a more demanding local check, set both `CLARITY_VOICE_TEN=1` and
 `CLARITY_VOICE_QUALITY=1`. The ten profiles share two 1920 × 1080 sources.
 The Text source includes 14 px monospace text. The test compares a decoded

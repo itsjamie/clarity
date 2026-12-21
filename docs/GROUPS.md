@@ -494,6 +494,11 @@ If a selected microphone or speaker becomes unavailable, reconnect it
 or choose another device under **Audio devices**. Choose **System default**
 to follow the operating system again. Changing microphones leaves you
 muted until you unmute or press the talk key.
+When the browser reports a missing selected speaker, Clarity disconnects
+both incoming voice and screen audio until that output returns or you
+choose another. Losing only the speaker leaves your microphone unchanged.
+Mute it if you need privacy. With **System default**, the operating
+system decides where audio goes when you unplug a headset.
 
 - Use **Unmute microphone** to speak or enable **Push to talk** and hold
   V outside text fields while the tab has focus. A denied microphone

@@ -881,6 +881,11 @@ There is no automatic redial. The next user action can open a new socket.
   previously playing elements that paused. Retry leaves healthy streams
   alone. Switching outputs detaches the old elements permanently. Tickets
   prevent stale completions from affecting a newer attempt.
+  When a scan loses the named output, both mixers detach their streams.
+  Existing and newly subscribed tracks wait without a media source.
+  The same output ID returning or a new selection creates fresh elements
+  with current mute and volume settings. Identical scans do nothing.
+  An empty selection follows the system default throughout.
 - [Local microphone test](../web/src/features/groups/mic-test-machine.ts)
   starts from idle or failed on an explicit request. The first sample
   changes requesting to measuring. Stop, expiry or hiding the page returns

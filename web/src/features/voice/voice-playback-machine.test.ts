@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { transition, type Playback } from './voice-playback-machine';
+import { outputRoute, transition, type Playback } from './voice-playback-machine';
 
 const ticket = Symbol();
 const routing: Playback = { kind: 'routing', ticket };
@@ -8,6 +8,21 @@ const playing = transition(starting, { kind: 'started', ticket });
 const blocked = transition(starting, { kind: 'failed', ticket });
 
 describe('audio playback transitions', () => {
+  it('waits for the exact speaker and never substitutes an input or system default', () => {
+    expect(outputRoute('', [])).toEqual({ kind: 'available', id: '' });
+    expect(outputRoute('usb')).toEqual({ kind: 'available', id: 'usb' });
+    expect(outputRoute('usb', [
+      { deviceId: 'usb', kind: 'audioinput' }, { deviceId: 'default', kind: 'audiooutput' },
+    ])).toEqual({ kind: 'missing', id: 'usb' });
+    expect(outputRoute('usb', [{ deviceId: 'usb', kind: 'audiooutput' }]))
+      .toEqual({ kind: 'available', id: 'usb' });
+    const waiting = { kind: 'waiting' } as const;
+    for (const kind of ['retry', 'paused', 'routed', 'started', 'failed'] as const) {
+      expect(transition(waiting, { kind, ticket })).toBe(waiting);
+    }
+    expect(transition(waiting, { kind: 'detach' })).toEqual({ kind: 'detached' });
+  });
+
   it('allows wake recovery only after successful playback', () => {
     expect(starting).toEqual({ kind: 'starting', ticket });
     expect(playing).toEqual({ kind: 'playing' });

@@ -1281,6 +1281,36 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     // The display oscillator is 440 Hz. Require decoded PCM at that
     // frequency on a playing sink, independent of the speech tracks.
     await expect.poll(() => tone(440), { timeout: 10_000, message: 'Expected a decoded 440 Hz display tone' }).toBe(true);
+    if (!duration && !link && !process.env.CLARITY_VOICE_REMOTE_IP) {
+      await viewer.getByText('Audio devices', { exact: true }).click();
+      const speakers = viewer.getByRole('combobox', { name: 'Speakers', exact: true });
+      const [output] = await speakers.selectOption({ index: 1 });
+      expect(output).toBeTruthy();
+      const routed = () => sinks.evaluate((elements, id) => elements.filter(el =>
+        el.srcObject && !el.paused && !el.muted && el.sinkId === id).length, output);
+      await expect.poll(routed).toBe(10);
+      await viewer.evaluate(() => {
+        const devices = navigator.mediaDevices;
+        const enumerate = devices.enumerateDevices.bind(devices);
+        devices.enumerateDevices = async () => (await enumerate()).filter(d => d.kind !== 'audiooutput');
+        devices.dispatchEvent(new Event('devicechange'));
+        window.addEventListener('restore-output', () => {
+          devices.enumerateDevices = enumerate;
+          devices.dispatchEvent(new Event('devicechange'));
+        }, { once: true });
+      });
+      await expect(speakers.locator('option:checked')).toHaveText('Selected speakers unavailable');
+      const warning = viewer.getByText(/Reconnect your speakers/);
+      await expect(warning).toContainText('Your microphone is still on.');
+      expect(await liveMics(viewer)).toBe(1);
+      await expect.poll(() => sinks.evaluate(elements => elements.every(el => el.muted && !el.srcObject))).toBe(true);
+      await viewer.evaluate(() => { window.dispatchEvent(new Event('restore-output')); });
+      await expect.poll(routed).toBe(10);
+      await expect(warning).toHaveCount(0);
+      await expect.poll(() => tone(440)).toBe(true);
+      await speakers.selectOption({ value: '' });
+      await viewer.getByText('Audio devices', { exact: true }).click();
+    }
     await volume.press('Home');
     await expect(volume).toHaveValue('0');
     await expect(voiceVolume).toHaveValue(original);

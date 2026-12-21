@@ -1086,6 +1086,8 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
   const supported = navigator.mediaDevices?.getSupportedConstraints?.();
   const [test, dispatch] = useReducer(micTestTransition, { kind: 'idle' });
   const testing = 'ticket' in test;
+  const missingOutput = snapshot.supportsOutput && snapshot.output &&
+    !snapshot.outputs.some(device => device.id === snapshot.output);
   const ticket = testing ? test.ticket : undefined;
   const constraints = testing ? test.constraints : undefined;
   useEffect(() => {
@@ -1141,6 +1143,8 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
       </div>
       {pushToTalk && <p className="shell-panel__note">Hold V in this tab outside text fields, or press and hold the talk button. Switching tabs releases the microphone.</p>}
       {snapshot.error && <p role="alert">{snapshot.error}</p>}
+      {missingOutput && <p role="status">Reconnect your speakers or choose another output under Audio devices.
+        {!snapshot.muted && ' Your microphone is still on.'}</p>}
       {snapshot.playbackBlocked && <button className={ghost} onClick={() => engine.resumeAudio()}>Enable voice playback</button>}
       {testing && <div className="groups-row">
         {test.kind === 'measuring'
@@ -1164,7 +1168,7 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
           {snapshot.supportsOutput ? <label className="shell-field">Speakers
             <select value={snapshot.output} onChange={event => engine.selectOutput(event.target.value)}>
               <option value="">System default</option>
-              {snapshot.output && !snapshot.outputs.some(device => device.id === snapshot.output) &&
+              {missingOutput &&
                 <option disabled value={snapshot.output}>Selected speakers unavailable</option>}
               {snapshot.outputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || 'Speakers ' + (index + 1)}</option>)}
             </select>

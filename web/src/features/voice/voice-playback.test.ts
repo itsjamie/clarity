@@ -30,6 +30,32 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('voice playback', () => {
+  it('holds new tracks and discards late routes during speaker loss, preserving local mute', async () => {
+    let finish!: () => void;
+    Sink.route.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    playback.selectOutput('usb');
+    playback.attach(mic, 'first');
+    playback.selectOutput('usb', []);
+    playback.attach({ ...mic } as RemoteTrack, 'second');
+    playback.update('second', { locallyMuted: true }, false);
+    playback.resume();
+    playback.resumePaused();
+    finish();
+    await Promise.resolve();
+    expect(Sink.instances.every(el => el.muted && !el.srcObject)).toBe(true);
+    expect(Sink.play).not.toHaveBeenCalled();
+    const devices = [{ kind: 'audiooutput', deviceId: 'usb' } as MediaDeviceInfo];
+    playback.selectOutput('usb', devices);
+    await Promise.resolve();
+    playback.selectOutput('usb', devices);
+    expect(Sink.play).toHaveBeenCalledTimes(2);
+    expect(Sink.instances.slice(-2).map(el => el.muted)).toEqual([false, true]);
+    playback.selectOutput('usb', []);
+    playback.selectOutput('');
+    expect(Sink.play).toHaveBeenCalledTimes(4);
+    expect(Sink.instances.slice(-2).map(el => el.muted)).toEqual([false, true]);
+  });
+
   it('retries only the blocked peer without muting or rerouting healthy speech', async () => {
     playback.selectOutput('headset');
     playback.attach(mic, 'healthy');
