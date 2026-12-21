@@ -33,6 +33,30 @@ fn only_message(groups: &Groups) -> Option<&ChannelMessage> {
 }
 
 impl Pair {
+    // Observe the worker's preview cursor without giving the standby
+    // desktop a frame to consume the actual alert mailbox.
+    fn wait_without_frame(&mut self, unread: u32) {
+        let Monitor::Standby(session) = &mut self.fixture.readers[1].0.alerts else {
+            panic!("expected the linked desktop to be on standby");
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(groups) = session.pending_roster()
+                && groups
+                    .iter()
+                    .flat_map(|g| &g.channels)
+                    .any(|c| c.id == self.fixture.channel_id && c.unread == Some(unread))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing standby update with {unread} unread"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn wait(
         &mut self,
         label: &str,
@@ -174,11 +198,16 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
     });
     assert_eq!(pair.alerts, [0]);
     pair.fixture.readers[0].1.settings.group_alerts = GroupAlerts::Quiet;
-    pair.wait("handoff", false, |_, b, _| {
-        matches!(b.alerts, Monitor::Following(..))
-    });
-    assert_eq!(pair.alerts, [0]);
+    let (primary, store) = &mut pair.fixture.readers[0];
+    assert!(!primary.check_alerts(&pair.contexts[0], store, pair.fixture.runtime.handle()));
+    pair.wait_without_frame(0);
     pair.post("second");
+    pair.wait_without_frame(1);
+    pair.wait("first frame after handoff", false, |_, linked, alerts| {
+        assert!(matches!(linked.alerts, Monitor::Following(..)));
+        assert_eq!(alerts, [0, 1], "first post after handoff was lost");
+        true
+    });
     pair.wait("post after handoff", false, |a, b, alerts| {
         alerts == [0, 1]
             && [a, b]

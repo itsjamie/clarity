@@ -140,7 +140,9 @@ The first connected desktop with alerts enabled handles notices for your
 account. Other enabled desktops on the same server wait on standby and
 still show unread counts in chat. Pausing alerts or quitting lets another
 desktop take over. It starts quietly, so check unread badges for activity
-during the switch. If you want notices on a specific desktop, enable them
+before the server confirms the switch. A new unread post after that
+confirmation can trigger a notice even if the app has yet to repaint.
+If you want notices on a specific desktop, enable them
 only there. Older clients or servers can still send duplicate notices.
 
 ## Managing a group

@@ -223,7 +223,9 @@ cargo test --locked -p clarity-desktop --bin clarity-gui linked_desktops_sync --
 Both readers must see the post, read marker, edit and deletion. The
 linked reader keeps its draft until revocation. Alert requests must
 move from the primary to the linked reader and back to the primary
-without replaying old activity. Check actual notification delivery,
+without replaying old activity. The test withholds linked desktop frames
+until the socket has received both the handoff and a subsequent post.
+The first frame must request one alert. Check actual notification delivery,
 suppression and lock-screen visibility separately on installed clients.
 
 Use an unlocked Windows desktop with Explorer running and notifications

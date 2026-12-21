@@ -50,7 +50,9 @@ fn counts(groups: &[GroupSnapshot]) -> Counts {
 /// Dormant starts a socket on opt-in. Opening owns one List receiver.
 /// Conflict enters Standby on the same socket while another device owns
 /// alerts. From Opening or Standby the first snapshot enters Following
-/// silently. Subsequent snapshots replace all counts and emit at most
+/// silently. Standby consumes the preserved promotion snapshot before
+/// checking the latest update in the same frame, even after a delay.
+/// Subsequent snapshots replace all counts and emit at most
 /// one alert on a same-mode increase in count or alert revision with
 /// matching unread activity. Older servers supply counts alone.
 /// An authorization denial during List enters Denied until disabled or
@@ -172,9 +174,14 @@ impl Monitor {
             },
             _ => {}
         }
+        if let Self::Standby(session) = self
+            && let Some(baseline) = session.take_promotion()
+        {
+            self.observe(&baseline);
+        }
         match self {
             Self::Backoff(at) => ctx.request_repaint_after(at.saturating_duration_since(now)),
-            Self::Following(s, _) | Self::Standby(s) => {
+            Self::Following(s, _) => {
                 if let Some(groups) = s.take_roster() {
                     return self.observe(&groups);
                 }

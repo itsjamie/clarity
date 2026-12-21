@@ -501,6 +501,12 @@ refresh. These delays remain visible even when recovery succeeds.
   changes in a single snapshot, the 100-post cap, deletion, mentions,
   muting and a block against the linked signer. Ordinary rosters omitted
   the alert revision. Older peers still depend on badge increases.
+- [x] Phase 5 [delayed desktop handoff](TESTING.md#desktop-acceptance).
+  At `68688b0` the standby worker received the handoff and a new post
+  before the next desktop frame. Only the second snapshot survived and
+  the first alert was lost. With a separate one-use handoff snapshot,
+  the next frame requested exactly one alert in three consecutive
+  Windows loopback runs. The test checks requests before OS delivery.
 - [x] Phase 3 browser chat refresh. With polling disabled, five consecutive
   Chromium runs delivered two posts apiece in 0.87 to 1.39 seconds without
   losing the recipient's draft. The server refreshes the reading socket's

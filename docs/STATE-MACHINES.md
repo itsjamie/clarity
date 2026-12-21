@@ -373,7 +373,12 @@ Detached starts a [GroupSession](../crates/clarity-client/src/presence/group_ses
 on the first command. Attached retains that worker for this view, signing
 key and account. Its bounded queue serializes commands. The worker answers
 idle pings. Only a matching increasing ID completes a command. Snapshot
-zero replaces a single socket-local mailbox entry even during a command.
+  zero replaces a single socket-local mailbox entry even during a command.
+  On an alert socket, Handoff starts Opening. A List conflict moves
+  it to Standby. The first push after that conflict also goes to a
+  one-use receiver and ends Handoff in Inactive. All other initial
+  replies enter Inactive directly. Ordinary sessions stay Inactive.
+  Closing the socket retires the receiver with its session.
 A separate watch cursor lets the desktop preview changes while waiting.
 This keeps a push received just after a reply available until the UI has
 applied that reply. Snapshot and invitation replies supersede earlier
@@ -425,6 +430,9 @@ There is no automatic redial. The next user action can open a new socket.
   starts Dormant. Enabled opens an independent GroupSession for List.
   Conflict moves Opening to Standby until a pushed snapshot arrives.
   The first snapshot in Opening or Standby establishes a silent baseline.
+  Standby consumes the preserved handoff snapshot before checking the
+  latest roster in the same frame. A later post cannot replace the baseline
+  while the desktop is waiting to repaint.
   Following compares counts and optional alert revisions per group,
   channel and mode. A positive matching count with a count increase
   or an advancing revision emits one generic alert per update. Both

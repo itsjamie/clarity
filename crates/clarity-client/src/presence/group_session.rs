@@ -18,12 +18,45 @@ const DEADLINE: Duration = Duration::from_secs(15);
 type Reply = Result<GroupReply, GroupError>;
 type Request = (GroupCommand, oneshot::Sender<Reply>);
 
+/// Ordinary sessions start Inactive. An alert List starts Opening and
+/// only Conflict enters Standby. The first subsequent push releases
+/// the baseline sender exactly once. Other replies while Opening and
+/// promotion end in Inactive. Dropping the socket retires the sender.
+enum Handoff<T> {
+    Inactive,
+    Opening(T),
+    Standby(T),
+}
+
+impl<T> Handoff<T> {
+    fn reply(&mut self, reply: &Reply) {
+        *self = match std::mem::replace(self, Self::Inactive) {
+            Self::Opening(sender) if matches!(reply, Err(GroupError::Conflict)) => {
+                Self::Standby(sender)
+            }
+            Self::Opening(_) => Self::Inactive,
+            other => other,
+        };
+    }
+
+    fn promote(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Inactive) {
+            Self::Standby(sender) => Some(sender),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
 /// One outstanding command at a time. The worker owns the authenticated
 /// socket. Dropping the handle cancels even a pending dial or write.
 /// Notifications only wake the owner, never publish data from a prior socket.
 pub struct GroupSession {
     roster: watch::Receiver<Option<Vec<GroupSnapshot>>>,
     preview: watch::Receiver<Option<Vec<GroupSnapshot>>>,
+    promotion: Option<oneshot::Receiver<Vec<GroupSnapshot>>>,
     sender: mpsc::Sender<Request>,
     worker: JoinHandle<()>,
     ended: Shared<oneshot::Receiver<GroupError>>,
@@ -65,11 +98,17 @@ impl GroupSession {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(1);
         let (updates, roster) = watch::channel(None);
+        let (handoff, promotion) = if alerts {
+            let (tx, rx) = oneshot::channel();
+            (Handoff::Opening(tx), Some(rx))
+        } else {
+            (Handoff::Inactive, None)
+        };
         let (finish, ended) = oneshot::channel();
         let worker = rt.spawn(async move {
             // Spawned workers do not inherit the caller's trace suppression.
             // Group frames contain invitation, recovery and voice credentials.
-            let reason = serve(config, primary, receiver, updates, &wake, alerts)
+            let reason = serve(config, primary, receiver, updates, &wake, handoff)
                 .with_subscriber(tracing::subscriber::NoSubscriber::default())
                 .await;
             let _ = finish.send(reason);
@@ -77,6 +116,7 @@ impl GroupSession {
         });
         Self {
             preview: roster.clone(),
+            promotion,
             roster,
             sender,
             worker,
@@ -92,6 +132,12 @@ impl GroupSession {
         self.sender
             .try_send((command, reply))
             .map_err(|_| GroupError::Unavailable)
+    }
+
+    /// After an alert List conflict, take the silent baseline before
+    /// consuming the latest roster. A delayed frame can receive both.
+    pub fn take_promotion(&mut self) -> Option<Vec<GroupSnapshot>> {
+        self.promotion.as_mut()?.try_recv().ok()
     }
 
     /// Consume at most the latest update from this socket.
@@ -130,8 +176,9 @@ async fn serve(
     mut requests: mpsc::Receiver<Request>,
     updates: watch::Sender<Option<Vec<GroupSnapshot>>>,
     wake: &(impl Fn() + Sync),
-    alerts: bool,
+    mut handoff: Handoff<oneshot::Sender<Vec<GroupSnapshot>>>,
 ) -> GroupError {
+    let alerts = matches!(handoff, Handoff::Opening(_));
     config.url.push_str("?watch=roster&archives=1");
     let Ok(Some(mut socket)) =
         timeout(DEADLINE, authenticate_with_limits(config, None, alerts)).await
@@ -151,6 +198,9 @@ async fn serve(
                         }) = serde_json::from_str(&text) else {
                             return GroupError::Unavailable;
                         };
+                        if let Some(baseline) = handoff.promote() {
+                            let _ = baseline.send(groups.clone());
+                        }
                         updates.send_replace(Some(groups));
                         wake();
                     }
@@ -188,10 +238,27 @@ async fn serve(
         ) {
             updates.send_replace(None);
         }
+        handoff.reply(&result);
         if reply.send(result).is_err() {
             return GroupError::Unavailable;
         }
         wake();
     }
     GroupError::Unavailable
+}
+
+#[test]
+fn only_a_standby_alert_session_preserves_the_first_push_once() {
+    let mut regular = Handoff::<u8>::Inactive;
+    regular.reply(&Err(GroupError::Conflict));
+    assert_eq!(regular.promote(), None);
+    let mut owner = Handoff::Opening(1);
+    owner.reply(&Ok(GroupReply::Snapshot { groups: vec![] }));
+    assert!(matches!(owner, Handoff::Inactive));
+    assert_eq!(owner.promote(), None);
+    let mut standby = Handoff::Opening(2);
+    assert_eq!(standby.promote(), None);
+    standby.reply(&Err(GroupError::Conflict));
+    assert_eq!(standby.promote(), Some(2));
+    assert_eq!(standby.promote(), None);
 }
