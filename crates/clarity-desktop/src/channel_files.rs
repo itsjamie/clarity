@@ -120,6 +120,15 @@ impl State {
 pub(super) struct Files(State);
 
 impl Files {
+    #[cfg(test)]
+    pub(super) fn with_preview(message: &ChannelMessage, texture: egui::TextureHandle) -> Self {
+        Self(State::Preview(
+            message.id.clone(),
+            message.attachment.clone().unwrap(),
+            texture,
+        ))
+    }
+
     pub(super) fn poll(&mut self, chat: &ChatState) {
         self.0.reconcile(match chat {
             ChatState::Ready { page, .. }

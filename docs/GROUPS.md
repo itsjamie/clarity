@@ -288,8 +288,9 @@ original send ID after a change while it still retains the record.
 Unread badges count visible, retained posts by other accounts, up to **99+**.
 Opening an older page leaves the count alone. A focused chat at the bottom
 of the latest page with unread posts automatically marks through its last
-displayed message. If you zoom in, bring the bottom of the conversation
-into view to mark it read automatically. **Mark read** also covers
+displayed message. Bring the bottom of the final post into view,
+including any file controls, open preview and reactions. You can leave
+attachments unopened. **Mark read** also covers
 earlier pages. A post arriving
 after that message stays unread. Linked devices share one position for
 the selected account. Each device's blocks still affect which posts it

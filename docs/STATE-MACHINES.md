@@ -585,7 +585,10 @@ There is no automatic redial. The next user action can open a new socket.
   unread message on that page. The browser checks the marker's full
   height and horizontal midpoint against the visual viewport before
   hit testing. Panning and resizing that viewport recheck the marker,
-  including changes that leave the page layout unchanged. Explicit marks can cover older unread
+  including changes that leave the page layout unchanged. Desktop checks
+  the lower edge after attachments, inline previews and reactions against
+  the panel's clip rectangle. Seeing the caption alone cannot advance
+  the shared read position. Explicit marks can cover older unread
   messages. A pending mark preserves the draft and suppresses duplicate
   writes. The browser allows manual retry for an unchanged submitted
   marker. Desktop retries a failed mark by fetching fresh history.

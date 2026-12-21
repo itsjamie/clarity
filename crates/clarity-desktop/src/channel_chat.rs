@@ -187,7 +187,8 @@ pub(super) fn conversation_label(name: &str, unread: Option<u32>, mentions: Opti
 /// Initial requests the latest page. Ready accepts older/latest, search, send or
 /// timed refresh of the displayed page. Only Ready on the latest page can
 /// mark through its last ID. Auto-mark requires an unread post on that
-/// page and a focused view at the visible bottom. An explicit mark can
+/// page and a focused view of the final post's lower edge, including
+/// attachments, expanded previews and reactions. An explicit mark can
 /// cover unread posts on earlier pages. Pending owns a unique receiver.
 /// Only a matching channel and ack enter Ready. Transient failure clears
 /// history and enters Retry, preserving an unconfirmed post's nonce and
@@ -882,7 +883,7 @@ impl Conversation {
                         self.reply.select(message);
                         focus_composer = true;
                     }
-                    let body = ui.add(egui::Label::new(&message.body).wrap());
+                    ui.add(egui::Label::new(&message.body).wrap());
                     if writable
                         && let Some(request) = ui
                             .push_id((&message.id, message.revision), |ui| {
@@ -899,8 +900,10 @@ impl Conversation {
                         action = Some(selection);
                     }
                     if i + 1 == page.messages.len() {
-                        last_visible = ui.is_rect_visible(body.rect)
-                            && ui.clip_rect().contains(body.rect.center_bottom());
+                        // The inner list can be at its end while the outer
+                        // panel clips the file or reactions below the caption.
+                        last_visible = ui.is_visible()
+                            && ui.clip_rect().contains(ui.min_rect().center_bottom());
                     }
                     ui.add_space(6.0);
                 }
@@ -1605,6 +1608,88 @@ mod tests {
         page.messages.push(msg);
         assert_eq!(page.first_unread(), Some(1));
         c
+    }
+
+    #[test]
+    fn a_visible_caption_does_not_mark_a_clipped_attachment_read() {
+        let mut c = open();
+        let State::Ready { page, .. } = &mut c.state else {
+            panic!()
+        };
+        let post = &mut page.messages[0];
+        post.unread = Some(true);
+        post.attachment = Some(clarity_protocol::Attachment::Available {
+            kind: clarity_protocol::FileKind::Png,
+            name: "map.png".into(),
+            size: 128,
+            expires_at: 123,
+        });
+        let ctx = egui::Context::default();
+        let groups = counts(1);
+        let contacts = clarity_identity::Contacts::default();
+        let now = Instant::now();
+        let draw = |c: &mut Conversation, clip_bottom: f32| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(640.0);
+                    let mut clip = ui.clip_rect();
+                    clip.max.y = clip_bottom;
+                    ui.set_clip_rect(clip);
+                    action = c.panel(
+                        ui,
+                        &contacts,
+                        "me",
+                        now,
+                        (&groups[0], &groups[0].channels[0]),
+                        &mut None,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            (action, output.shapes)
+        };
+        // Use the actual layout to clip the parent between caption and controls.
+        let (_, shapes) = draw(&mut c, 800.0);
+        let label = |name: &str| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let caption = label("hello");
+        let download = label("Download");
+        assert!(caption.bottom() < download.top());
+        assert!(
+            draw(&mut c, (caption.bottom() + download.top()) / 2.0)
+                .0
+                .is_none()
+        );
+        // Seeing the download label alone still hides the reaction row.
+        assert!(draw(&mut c, download.bottom()).0.is_none());
+        assert!(matches!(draw(&mut c, 800.0).0, Some(Request::Mark(id)) if id == "old"));
+
+        // A preview taller than the list pushes the caption above the
+        // viewport. The end of the post must still be reachable.
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        let image = egui::ColorImage::filled([320, 384], egui::Color32::BLUE);
+        c.files = files::Files::with_preview(
+            &page.messages[0],
+            ctx.load_texture("map", image, Default::default()),
+        );
+        assert!(draw(&mut c, 800.0).0.is_none());
+        assert!(matches!(draw(&mut c, 800.0).0, Some(Request::Mark(id)) if id == "old"));
     }
 
     #[test]

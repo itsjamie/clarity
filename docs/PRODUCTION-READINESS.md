@@ -374,6 +374,11 @@ do not establish a public concurrency or bandwidth guarantee.
   a pending request preserved 42, Latest and an acknowledged post reached
   580, and Older opened at zero. A failed search refresh retried the
   displayed filter and cursor without marking messages read.
+- [x] Phase 3. Reproduced a premature desktop read update when the
+  caption was visible but the download control was clipped. A headless
+  egui regression test now verifies that the read position waits for
+  the end of the reaction row and can advance after a tall preview
+  scrolls the caption out of view.
 - [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
   Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).
