@@ -951,10 +951,20 @@ Keep the original timeouts and capture a native backtrace if it recurs.
   Docker inspection data. The current branch still needs a hosted build
   and a real image load on the deployment host.
 
+- [x] [Release CLI over UDP-only TURN](RELAY.md#release-cli-over-udp-only-turn)
+  on 2026-12-21. The Windows presenter and viewer from `f162598` used
+  unmodified release binaries and the full server ICE list. Both forced
+  relay through an isolated Hetzner coturn 4.14.0 container exposing
+  UDP 17882 only. The second run also checked for conflicting TCP
+  listeners and Docker publications on 17882 and 17883 before startup.
+  Five three-second samples per run counted 451 and 450 decoded 640×360
+  VP8 frames respectively, with 3,115–3,201 kbps reported. The earlier
+  Windows loopback failure reproduced locally. This verifies the remote
+  path with synthetic video on one Windows machine. It excludes the
+  signed installer, physical capture, relay rotation and independent peers.
+
 ## External release gates
 
-- [ ] Confirm native UDP relay selection with the unmodified shipping
-  client on a network where TCP and TLS relay paths are unavailable.
 - [ ] Repeat CI and candidate verification for a changed commit. Exercise
   physical network handoffs, sustained high-bitrate
   ten-viewer load across independent networks and relay headroom.

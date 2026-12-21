@@ -56,6 +56,39 @@ reports from the native viewer. Each report requires changing video and
 at least ten additional decoded audio buffers. This validates delivery and
 does not measure latency or establish that a new allocation was needed.
 
+## Release CLI over UDP-only TURN
+
+Use an isolated coturn fixture on another machine with a fresh REST
+secret. Configure one IPv4 listener with `no-tcp`, `no-tls`, `no-dtls`,
+`use-auth-secret` and `fingerprint`. Allow only the relay's own IP as a
+peer. Both allocations are on that relay. Publish only the UDP listener
+to the test machine. Confirm there is no TCP listener or forwarding rule
+on either advertised port. Windows GStreamer can fail to gather UDP
+relay candidates against a loopback listener.
+
+Build the web assets, then run from the repository root with Node 24
+and the native GStreamer runtime. Set `TURN_SHARED_SECRET` through the
+test environment. Use the fixture's reachable IPv4 address for
+`TURN_HOST`, its UDP port for `TURN_PORT` and an unused TCP port for
+`TURNS_PORT`. Never use a production secret.
+
+```sh
+cargo build --locked --release -p clarity-client --bin clarity -p clarity-server --bin clarity-server
+CLARITY_UDP_LAB=1 node scripts/test-native-udp.mjs
+```
+
+The [test](../scripts/test-native-udp.mjs) starts local signaling and
+two release CLI processes with `--force-relay`. Signaling advertises
+STUN, TURN over UDP and TCP, and TURNS over TCP. The clients receive
+the complete list. With both TCP paths unavailable, video delivery
+requires UDP TURN. The script relies on the operator to enforce that
+network condition. It checks positive VP8 bitrate reports and counts
+GStreamer video decoder completions in five consecutive three-second
+windows. GStreamer must support the `videodecoder` debug category.
+Child logs stay in memory. The synthetic invitation is briefly visible
+in the viewer command line, so use a private test machine. Discard the
+relay and secret after testing. This check covers video delivery only.
+
 ## Ten-viewer and outage checks
 
 The mesh run forces UDP relay. First it closes both signaling sockets while
