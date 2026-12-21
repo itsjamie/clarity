@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { ViewerDownlink } from '../src/testing/viewer-downlink';
 import { motionPattern, movingDetail } from '../src/testing/motion-pattern';
+import { worstConcealment } from '../src/testing/microphone-quality';
 
 // An isolated downstream bottleneck shared by one viewer's transports.
 // Only accept loopback clients. Remote trials use separate connected
@@ -311,12 +312,13 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
         concealed: row.concealed - old.concealed, lost: Math.max(0, row.lost - old.lost), jitter: row.jitter };
     });
     const emitted = next.emitted - previous.emitted;
+    const concealment = worstConcealment(delta);
     const point = {
       kbps, dropped: next.dropped - previous.dropped,
       active: delta.filter(row => row.energy > 0 && row.samples > 0).length,
       lost: delta.reduce((n, row) => n + row.lost, 0),
       maxJitterMs: Math.round(1000 * Math.max(...delta.map(row => row.jitter))),
-      maxConcealPct: Math.round(1000 * Math.max(...delta.map(row => row.concealed / row.samples))) / 10,
+      maxConcealPct: concealment.percent,
       limited: await viewer.getByText(/Reduced to protect voice|Reduced after video loss/).count(),
       speech: await viewer.getByText('Reduced to protect voice').count(),
       text: next.text.width, motion: next.motion.width,
@@ -337,6 +339,7 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
     previous = next;
     console.log('viewer link', JSON.stringify(point));
     expect(point.active).toBe(9);
+    expect.soft(concealment.excessive, 'At least 10% concealed samples on a microphone').toBe(false);
     return point;
   };
 

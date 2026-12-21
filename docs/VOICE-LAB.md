@@ -349,7 +349,13 @@ Use the same relay, clients and proxy settings when comparing runs.
 The test identifies all nine incoming microphones before subscribing
 to shared audio. Every two seconds it requires fresh decoded energy and
 samples from each and reports microphone packet loss, worst jitter and
-the highest fraction of concealed samples. These intervals detect
+the highest fraction of concealed samples. The lab fails if any one
+microphone has at least 10% concealment in any baseline, capped or
+recovery interval. It compares the unrounded fraction and keeps
+collecting recovery evidence. This lab threshold flags roughly 200 ms
+of substituted samples per two seconds of audio. They can be scattered
+throughout the interval. It is not a measure of perceived quality or
+the duration of a single dropout. These intervals detect
 sustained silence but can miss shorter dropouts. A moving counter and
 14 px text test the Text layer. Both frame rates use played frames
 excluding drops, rounded to the nearest fps. Compare the Text sender's
@@ -541,6 +547,33 @@ In a local Chromium test, holding a list request disabled both invitation
 actions. Releasing it and clicking once issued one code that a second
 profile redeemed. The staging timeout did not capture request timing,
 so its precise cause remains unconfirmed.
+
+Both Hetzner repeats at `97be4f0` completed the nine redemptions and
+joined ten profiles with incoming audio. The lab checked the served
+JavaScript entry against the local release build. Each trial used a
+fresh database and keys. All nine microphones advanced in every capped
+interval. Both modes sustained 1080p playback again after 10.11 seconds.
+
+| Probe | Passes per window | Motion freeze time | Intervals without new Text | Mic packets lost | Peak concealment |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Media | 3, 5, 5, 4, 3 | 15.73 s | 2 | 64 | 4.9% |
+| Padding | 4, 5, 3, 5, 3 | 7.60 s | 3 | 100 | 4.4% |
+
+The window check alone can pass with substantial freezes. In the media
+run, loss bursts coincided with the viewer releasing its quality limits.
+An experiment requiring five healthy samples after immediate renewed
+loss recorded 6.54 seconds of freezes and recovered in 8.09 seconds,
+but no interval passed in window two. That change was discarded.
+
+A second experiment delayed one screen by a sample when both would
+upgrade together. With media probes, two runs passed every video window
+and recovered in 8.10 and 10.12 seconds. Completed freezes totaled 5.96
+and 10.90 seconds. Microphones lost 137 and 129 packets respectively.
+One microphone in the second run had 26.4% concealment in one interval
+even though all nine still had decoded energy. This prompted the 10%
+lab check above. The original runs predate that check. Both timing
+experiments were removed pending evidence of a voice-safe improvement.
+The small sample cannot establish the cause of the loss.
 
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example

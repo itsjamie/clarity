@@ -513,11 +513,15 @@ do not establish a public concurrency or bandwidth guarantee.
   a minute. The optional overlay now uses media probes. Its embedded
   configuration passed a local LiveKit startup check with loopback
   addresses and disposable credentials.
-- [ ] Phase 4. Resolve the [sustained congestion failure](VOICE-LAB.md#sustained-congestion-on-hetzner).
-  On Hetzner the media configuration passed four of five windows and
-  recovered in 14.18 seconds. Padding passed all five but lost more
-  microphone packets. Repeat both modes and recheck ten-profile setup
-  on staging after the browser invitation fix.
+- [x] Phase 4. Both [Hetzner retests](VOICE-LAB.md#sustained-congestion-on-hetzner)
+  at `97be4f0` redeemed nine invitations, joined ten profiles with audio,
+  passed all five playback windows and recovered in 10.11 seconds.
+  Three further experimental calls also completed onboarding. The
+  original invitation timeout's cause remains unconfirmed.
+- [ ] Phase 4. Make sustained congestion handling reliable. An earlier
+  media run missed a window. The repeat recorded 15.73 seconds of
+  freezes during the minute-long cap. Recheck both modes with the new
+  per-microphone concealment limit and independent client networks.
 - [x] Browser invitation controls during polling. A pending list request
   could swallow clicks on an enabled button. Route tests cover preserved
   input and expiry, and Chromium verified exactly one invitation issued

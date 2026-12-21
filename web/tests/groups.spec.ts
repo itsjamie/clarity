@@ -1297,6 +1297,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       await expect(user.getByRole('slider', { name: /Volume for/ })).toHaveCount(9);
       await expect.poll(() => receivedEnergy(user), { timeout: 10_000 }).toBeGreaterThan(0);
     }));
+    console.log('Ten profiles joined voice after nine invitation redemptions and received audio');
     const second = peers[1]!;
     const viewer = peers[2]!;
     const listener = peers[3]!;
