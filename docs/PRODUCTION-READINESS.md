@@ -603,7 +603,15 @@ do not establish a public concurrency or bandwidth guarantee.
   controlled load before treating layer recovery as reliable.
 - [x] Phase 6. [Group metrics and dashboard](MONITORING.md#private-group-workload).
   The worker test exercised full and closed queues and unavailable replies.
-  Promtool 3.5.0 checked eight rules and synthetic alert firing and recovery.
+  Promtool 3.5.0 checked nine rules and synthetic alert firing and recovery.
+- [x] Phase 6. [Unconfirmed voice removals](MONITORING.md#responding-to-an-unconfirmed-voice-removal).
+  Three Windows Chromium drills kept the authenticated room-list gauge
+  healthy during six failed removal requests. Each run counted two
+  unconfirmed grants. After restoring the endpoint, both callers left,
+  task count reached zero and the counter stayed flat. A separate isolated
+  Hetzner run with a Linux debug server returned all 30 dashboard queries
+  through Grafana and nine inactive rules after scrape warm-up. The new
+  alert's firing and resolution were tested with Promtool only.
 - [x] Phase 6. [Monitoring data path](MONITORING.md#check-the-provisioned-stack).
   On 2026-12-21 a second isolated Hetzner run with Grafana and Prometheus
   passed the ten-profile browser call in 57.3 seconds. All 29 panel

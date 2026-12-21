@@ -320,6 +320,11 @@
           "expr": "increase(clarity_group_rate_limited_total[5m])",
           "refId": "E",
           "legendFormat": "Rate limited commands"
+        },
+        {
+          "expr": "increase(clarity_group_voice_unconfirmed_evictions_total[5m])",
+          "refId": "F",
+          "legendFormat": "Unconfirmed voice removals"
         }
       ]
     }

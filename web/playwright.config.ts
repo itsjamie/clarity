@@ -60,6 +60,8 @@ export default defineConfig({
         PUBLIC_BASE_URL: testServerOrigin,
         ALLOWED_ORIGINS: allowedOrigins.join(','),
         AUTH_RATE_LIMIT: '100',
+        ...(voiceTest && process.env.CLARITY_EVICTION_OUTAGE === '1'
+          ? { METRICS_BIND_ADDRESS: '127.0.0.1:3189' } : {}),
         VOICE_ADDRESS: soak ? '127.0.0.1:17980' : !voiceTest ? '' :
           process.env.CLARITY_EVICTION_OUTAGE === '1' ? '127.0.0.1:17881' : '127.0.0.1:17880',
         VOICE_API_KEY: 'localtest',

@@ -3,7 +3,7 @@ import { advancingMics, checkTextSwitch, exerciseLink, glyphFidelity, identifyMi
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { resolve } from 'node:path';
 import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, replaceRoutes, voicePath } from './voice-helper';
@@ -549,11 +549,25 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
 test('voice eviction outage retires the call and lets the owner rejoin muted', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_EVICTION_OUTAGE !== '1', 'Requires the isolated --eviction-outage lab');
   test.setTimeout(60_000);
-  // Only the private control RPCs fail. Pass signaling through to the
-  // loopback relay without recording headers, tokens or messages.
+  // Keep ListRooms and signaling healthy while removal fails.
+  // Never record headers, tokens or messages.
   let attempts = 0;
+  let rejectRemoval = true;
   const proxy = createServer((request, response) => {
-    if (request.url === '/twirp/livekit.RoomService/RemoveParticipant') attempts++;
+    const removal = request.url === '/twirp/livekit.RoomService/RemoveParticipant';
+    if (request.method === 'POST' &&
+        (request.url === '/twirp/livekit.RoomService/ListRooms' || (removal && !rejectRemoval))) {
+      const check = httpRequest({
+        host: '127.0.0.1', port: 17880, method: 'POST', path: request.url, headers: request.headers,
+      }, result => {
+        response.writeHead(result.statusCode ?? 502, result.headers);
+        result.pipe(response);
+      });
+      check.on('error', () => response.destroy());
+      request.pipe(check);
+      return;
+    }
+    if (removal) attempts++;
     request.resume();
     response.writeHead(503).end();
   });
@@ -572,6 +586,18 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
   });
   const banned = await browser.newPage({ baseURL });
   const next = await browser.newPage({ baseURL });
+  async function voiceMetrics() {
+    const response = await fetch('http://127.0.0.1:3189/metrics', { signal: AbortSignal.timeout(2000) });
+    expect(response.ok).toBe(true);
+    const metrics = (await response.text()).split('\n');
+    expect(metrics.includes('clarity_voice_control_up 1')).toBe(true);
+    const name = 'clarity_group_voice_unconfirmed_evictions_total';
+    expect(metrics.includes('# TYPE ' + name + ' counter')).toBe(true);
+    const samples = metrics.filter(line => line.startsWith(name));
+    expect(samples.length).toBe(1);
+    expect(samples[0]?.startsWith(name + ' ')).toBe(true);
+    return { failures: Number(samples[0]?.split(' ')[1]), idle: metrics.includes('clarity_group_voice_tasks 0') };
+  }
   const name = randomUUID();
   const group = page.getByRole('region', { name });
   const connected = (user: Page) => user.getByText('Voice connected', { exact: true });
@@ -609,6 +635,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
     page.once('dialog', dialog => dialog.accept());
     const before = await recoveryCounts(page);
     expect(attempts).toBe(0);
+    expect(await voiceMetrics()).toEqual({ failures: 0, idle: false });
     const start = performance.now();
     await group.getByRole('button', { name: 'Ban', exact: true }).click();
     await expect(banned.getByText(/Your access changed/)).toBeVisible();
@@ -619,6 +646,8 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
     expect(attempts).toBeGreaterThanOrEqual(3);
     await expect(connected(page)).toBeVisible({ timeout: 20_000 });
     const after = await recoveryCounts(page);
+    await expect.poll(voiceMetrics).toEqual({ failures: 2, idle: false });
+    expect(attempts).toBe(6);
     expect(after.sockets).toBe(before.sockets);
     expect(after.peers).toBeGreaterThan(before.peers);
     expect(after.captures).toBe(before.captures);
@@ -628,10 +657,12 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
     await expect(connected(banned)).toHaveCount(0);
     expect(await receivedEnergy(banned)).toBe(0);
     console.log('Failed eviction ms', { revoked: Math.round(revoked - start), stopped: Math.round(stopped - start) });
+    rejectRemoval = false;
     for (const user of [page, next]) {
       await user.getByRole('button', { name: 'Leave voice' }).click();
       await expect(connected(user)).toHaveCount(0);
     }
+    await expect.poll(voiceMetrics, { timeout: 8000 }).toEqual({ failures: 2, idle: true });
   } finally {
     proxy.close();
     proxy.closeAllConnections();

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -116,11 +117,16 @@ struct Inner {
 
     seats: Mutex<HashMap<Uuid, Seat>>,
     budget: Arc<Semaphore>,
+    unconfirmed_evictions: AtomicU64,
     client: reqwest::Client,
 }
 
 const TASK_BUDGET: usize = 128;
 impl Voice {
+    pub(super) fn unconfirmed_evictions(&self) -> u64 {
+        self.0.unconfirmed_evictions.load(Relaxed)
+    }
+
     pub(super) fn tasks(&self) -> u64 {
         (TASK_BUDGET - self.0.budget.available_permits()) as u64
     }
@@ -174,6 +180,7 @@ impl Voice {
 
             seats: Mutex::default(),
             budget: Arc::new(Semaphore::new(TASK_BUDGET)),
+            unconfirmed_evictions: AtomicU64::new(0),
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -439,6 +446,9 @@ impl Voice {
             let mut seats = voice.0.seats.lock().expect("voice seats");
             seats.remove(&id);
             if !removed {
+                // One per claimed grant after all attempts, including peers
+                // retired when the first failed eviction closes their room.
+                voice.0.unconfirmed_evictions.fetch_add(1, Relaxed);
                 for seat in seats.values().filter(|s| s.room == room) {
                     seat.stop.cancel();
                 }

@@ -1,6 +1,10 @@
 groups:
   - name: clarity
     rules:
+      - alert: ClarityVoiceEvictionUnconfirmed
+        expr: increase(clarity_group_voice_unconfirmed_evictions_total[5m]) > 0
+        annotations:
+          summary: Check relay removal permissions and isolate affected calls if media persists
       - alert: ClarityVoiceControlUnavailable
         expr: clarity_voice_control_up == 0
         for: 1m

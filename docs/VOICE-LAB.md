@@ -150,14 +150,20 @@ exclude physical microphone, output and WAN behavior.
 ### Failed participant removal
 
 Run `node scripts/test-voice.mjs --eviction-outage` from `web/` without
-other lab switches. Leave TCP port 17881 free for an extra loopback
-proxy. It passes voice signaling to the real relay and returns HTTP 503
-for control requests. Media continues over UDP. The owner bans a member
+other lab switches. Leave TCP ports 17881 and 3189 free for the loopback
+proxy and private metrics listener. The proxy passes voice signaling and
+room listing to the real relay and returns HTTP 503 for participant
+removal. Media continues over UDP. The owner bans a member
 while both are sending and receiving synthetic audio. The test checks
 that the member loses access and the owner stops capture after failed
 eviction attempts. The owner must recover muted with the original Groups
 socket. After explicit unmute a newly invited listener must receive audio
 while the banned browser stays disconnected.
+
+The authenticated control gauge must stay healthy while six failed
+requests produce two unconfirmed removals. The proxy then resumes
+forwarding removal requests. Both remaining callers leave and the drill
+checks that all voice tasks finish without another counter increase.
 
 The timings start just before clicking Ban and include UI and polling
 delays. They measure the behavior of standard Clarity clients. The

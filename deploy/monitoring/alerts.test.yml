@@ -4,6 +4,27 @@ evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
+      - series: clarity_group_voice_unconfirmed_evictions_total
+        values: '4 0 1x6'
+      - series: clarity_voice_control_up
+        values: '1x8'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ClarityVoiceEvictionUnconfirmed
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityVoiceEvictionUnconfirmed
+        exp_alerts:
+          - exp_annotations:
+              summary: Check relay removal permissions and isolate affected calls if media persists
+      - eval_time: 2m
+        alertname: ClarityVoiceControlUnavailable
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ClarityVoiceEvictionUnconfirmed
+        exp_alerts: []
+  - interval: 1m
+    input_series:
       - series: clarity_voice_control_up
         values: '1 0 0 1'
     alert_rule_test:

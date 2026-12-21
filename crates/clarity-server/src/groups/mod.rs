@@ -160,6 +160,7 @@ async fn group_metrics_remain_available_when_the_worker_stalls_or_stops() {
     assert_eq!(read("group_queue_depth"), 1);
     assert_eq!(read("group_file_transfers"), 1);
     assert_eq!(read("group_worker_up"), 1);
+    assert_eq!(read("group_voice_unconfirmed_evictions_total"), 0);
     drop(permit);
     jobs.recv().await.unwrap();
     let (reply, _) = tokio::join!(list(), async {
@@ -198,7 +199,7 @@ enum Job {
 
 impl Groups {
     // Never enqueue a database read to diagnose a blocked worker.
-    pub(crate) fn metrics(&self) -> [(&'static str, u64); 11] {
+    pub(crate) fn metrics(&self) -> [(&'static str, u64); 12] {
         let limit = self.queue.max_capacity();
         [
             (
@@ -229,6 +230,10 @@ impl Groups {
                 self.counters.transfers_full.load(Relaxed),
             ),
             ("group_voice_enabled", u64::from(self.voice.is_some())),
+            (
+                "group_voice_unconfirmed_evictions_total",
+                self.voice.as_ref().map_or(0, Voice::unconfirmed_evictions),
+            ),
             (
                 "group_voice_tasks",
                 self.voice.as_ref().map_or(0, Voice::tasks),

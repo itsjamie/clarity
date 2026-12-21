@@ -1254,13 +1254,16 @@ mod tests {
         hub.revalidate(&db);
         assert!(revoked.is_cancelled());
         assert!(!lease.is_cancelled());
+        assert_eq!(hub.unconfirmed_evictions(), 0);
         assert_eq!(join(&db, 3), Err(GroupError::Unavailable));
         tokio::time::timeout(Duration::from_secs(5), lease.cancelled())
             .await
             .unwrap();
         assert!(hub.roster().is_empty());
+        assert_eq!(hub.unconfirmed_evictions(), 1);
         hub.shutdown().await;
         assert_eq!(hub.tasks(), 0);
+        assert_eq!(hub.unconfirmed_evictions(), 2);
         assert_ne!(join(&db, 3).unwrap().0, old);
         assert!(join(&db, 2).is_err());
     }

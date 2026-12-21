@@ -143,6 +143,30 @@ the intended instance is serving groups before interpreting a quiet graph.
   `clarity_group_voice_tasks` counts held permits out of 128 including
   admission and eviction work. Verify SFU health and eviction if it stays
   high after users leave. It cannot establish successful audio delivery.
+- `clarity_group_voice_unconfirmed_evictions_total` counts claimed voice
+  grants for which all removal attempts failed to confirm departure.
+  It includes follow-on removals when Clarity retires the rest of a room.
+  One incident can affect several grants. The counter carries no labels.
+  A positive increase over five minutes triggers
+  `ClarityVoiceEvictionUnconfirmed` even if the room-list probe succeeds.
+  See **Private group errors over 5 minutes** in Grafana.
+
+### Responding to an unconfirmed voice removal
+
+Treat the old media room as potentially active. Clarity closes its
+signaling connections and moves future admissions to a fresh room.
+Standard clients stop capture and authorized users can rejoin muted.
+If continued media access is unacceptable, stop the voice service using
+the active Compose overlays. This interrupts every voice channel and
+shared screen on the relay. Keep the app running for chat.
+
+Check the app's `Voice eviction could not be confirmed` warnings, relay
+availability, credentials, room administration permissions and timeouts
+on `RemoveParticipant`. Keep requests, tokens and participant details
+out of logs. After remediation, start the relay if stopped, run the
+[voice probe](DEPLOYMENT.md#optional-group-voice) and check a disposable
+call through join and leave. Confirm the counter stays flat after
+cleanup. A cleared alert only means the recent increase aged out.
 
 Run `promtool test rules deploy/monitoring/alerts.test.yml` from the
 repository root to check firing and recovery without sending notifications.
