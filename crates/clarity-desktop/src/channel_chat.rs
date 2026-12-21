@@ -133,16 +133,15 @@ impl Page {
         self.messages.iter().position(|m| m.unread == Some(true))
     }
 
-    fn missing_unread(&self, count: u32) -> bool {
-        count > 0
-            && self.before.is_none()
+    fn unread_mismatch(&self, count: u32) -> bool {
+        self.before.is_none()
             && matches!(self.filter, Filter::All)
             && self
                 .messages
                 .iter()
                 .filter(|m| m.unread == Some(true))
                 .count()
-                < count as usize
+                != count as usize
     }
 
     fn mark(&self, include_older: bool) -> Option<Request> {
@@ -189,9 +188,10 @@ pub(super) fn conversation_label(name: &str, unread: Option<u32>, mentions: Opti
 /// Reactions require a visible revision. Success refreshes the same page
 /// without resetting the composer. Failure retries history, never a write.
 /// Searches keep their filter on refresh and older pages and never mark read.
-/// A rising roster count brings the next latest-page read forward. Pending
+/// A changed roster count brings the next latest-page read forward. Pending
 /// coalesces the count until the reply and schedules at most one follow-up
-/// if that reply still lacks unread messages. No hint replays a mutation.
+/// if that reply still disagrees, including a linked read to zero.
+/// No hint replays a mutation.
 /// Archives allow only latest, search and older reads. All failures there are
 /// terminal and the view has no automatic refresh or retry.
 #[derive(Default)]
@@ -205,7 +205,7 @@ enum State {
     Pending {
         request: Request,
         previous: Option<Page>,
-        unread_hint: u32,
+        unread_hint: Option<u32>,
         rx: oneshot::Receiver<Reply>,
     },
     Retry {
@@ -350,11 +350,11 @@ impl Chat {
         let count = unread(group);
         let previous = previous_group.map_or(0, unread);
         match &mut chat.state {
-            State::Ready { page, due } if count > previous && page.missing_unread(count) => {
+            State::Ready { page, due } if count != previous && page.unread_mismatch(count) => {
                 *due = now;
             }
-            State::Pending { unread_hint, .. } if count > previous || *unread_hint > 0 => {
-                *unread_hint = count;
+            State::Pending { unread_hint, .. } if count != previous => {
+                *unread_hint = Some(count);
             }
             _ => {}
         }
@@ -554,7 +554,7 @@ impl Conversation {
         self.state = State::Pending {
             request,
             previous,
-            unread_hint: 0,
+            unread_hint: None,
             rx,
         };
         Some(command)
@@ -633,7 +633,7 @@ impl Conversation {
                     return;
                 }
                 State::Ready {
-                    due: if page.missing_unread(unread_hint) {
+                    due: if unread_hint.is_some_and(|count| page.unread_mismatch(count)) {
                         now
                     } else {
                         now + REFRESH
@@ -1278,6 +1278,29 @@ mod tests {
     }
 
     #[test]
+    fn linked_read_clears_stale_markers_without_replaying_the_draft() {
+        let mut c = open();
+        c.draft = "still typing".into();
+        let State::Ready { page, .. } = &mut c.state else {
+            panic!()
+        };
+        page.messages[0].unread = Some(true);
+        let mut chat = Chat::Open(c);
+        let now = Instant::now();
+        chat.roster_changed(&counts(1), &counts(0), now);
+        let Chat::Open(c) = &mut chat else { panic!() };
+        assert!(matches!(c.state, State::Ready { due, .. } if due == now));
+        c.begin(Request::Read(None), oneshot::channel().1).unwrap();
+        c.finish(reply(None), now);
+        let State::Ready { page, due } = &c.state else {
+            panic!()
+        };
+        assert_eq!(*due, now + REFRESH);
+        assert_eq!(page.first_unread(), None);
+        assert_eq!(c.draft, "still typing");
+    }
+
+    #[test]
     fn pending_post_consumes_coalesced_hints_only_after_its_ack() {
         for count in [0, 1, 2] {
             let mut c = open();
@@ -1304,7 +1327,7 @@ mod tests {
             messages[0].unread = Some(true);
             c.finish(response, now);
             assert!(c.draft.is_empty());
-            let expected = if count > 1 { now } else { now + REFRESH };
+            let expected = if count != 1 { now } else { now + REFRESH };
             assert!(matches!(c.state, State::Ready { due, .. } if due == expected));
         }
     }

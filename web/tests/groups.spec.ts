@@ -3,6 +3,8 @@ import { advancingMics, checkTextSwitch, exerciseLink, glyphFidelity, identifyMi
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { resolve } from 'node:path';
@@ -404,6 +406,131 @@ test('recover a membership on a fresh profile and retire the old primary', async
   } finally {
     await old.close();
     await fresh.close();
+  }
+});
+
+test('linked readers synchronize offline history across server restarts', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_GROUPS_RESTART !== '1', 'Owns a disposable release server');
+  test.setTimeout(60_000);
+  const origin = new URL(baseURL!);
+  expect(origin.hostname).toBe('127.0.0.1');
+  const probe = createServer();
+  await once(probe.listen(Number(origin.port), origin.hostname), 'listening');
+  const closed = once(probe, 'close');
+  probe.close();
+  await closed;
+  const primary = await browser.newPage({ baseURL });
+  const linked = await browser.newPage({ baseURL });
+  const readers = [primary, linked];
+  const name = randomUUID();
+  const group = (user: Page) => user.getByRole('region', { name });
+  const badge = (user: Page) => group(user).getByText(/^\d+ unread$/u);
+  const chat = (user: Page) => group(user).getByRole('region', { name: 'Messages in general' });
+  const boundary = (user: Page) => chat(user).getByRole('separator', { name: 'New messages' });
+  const open = (user: Page) => group(user).getByRole('button', { name: 'Open general' }).click();
+  const root = await mkdtemp(resolve(tmpdir(), 'clarity-linked-'));
+  const binary = resolve('../target/release', process.platform === 'win32' ? 'clarity-server.exe' : 'clarity-server');
+  const launch = () => spawn(binary, [], {
+    cwd: root, windowsHide: true, stdio: 'ignore',
+    env: {
+      ...process.env, APP_ENV: 'development', APP_BIND_ADDRESS: origin.host,
+      PUBLIC_BASE_URL: origin.origin, ALLOWED_ORIGINS: origin.origin,
+      GROUPS_DB_PATH: resolve(root, 'groups.db'), METRICS_BIND_ADDRESS: '', VOICE_ADDRESS: '',
+      GROUPS_CREATOR_KEY: Buffer.from((JSON.parse(process.env.CLARITY_TEST_GROUP_KEY!) as JsonWebKey).x!, 'base64url').toString('base64'),
+    },
+  });
+  let child = launch();
+  async function ready() {
+    await once(child, 'spawn');
+    await expect.poll(async () => {
+      if (child.exitCode !== null) throw new Error('Test server exited');
+      return fetch(new URL('/readyz', origin), { signal: AbortSignal.timeout(500) })
+        .then(response => response.ok).catch(() => false);
+    }).toBe(true);
+    expect(child.exitCode).toBeNull();
+  }
+  async function stop() {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+  }
+  async function restart() {
+    await Promise.all([page, ...readers].map(user => user.goto('about:blank')));
+    await stop();
+    child = launch();
+    await ready();
+    await Promise.all(readers.map(user => user.goto('/groups')));
+  }
+  try {
+    await ready();
+    await openCreator(page);
+    await page.getByLabel('Group name', { exact: true }).first().fill(name);
+    await page.getByRole('button', { name: 'Create group' }).click();
+    await group(page).getByRole('button', { name: 'Create invitation' }).click();
+    const invite = await group(page).locator('[role=status] input[readonly]').inputValue();
+    for (const user of readers) {
+      await user.goto('/onboarding');
+      await user.getByRole('button', { name: 'Create my identity' }).click();
+      await expect(user).toHaveURL('/');
+      await user.goto('/groups');
+    }
+    await primary.getByLabel('Invitation code', { exact: true }).fill(invite);
+    await primary.getByRole('button', { name: 'Join group' }).click();
+    await expect(group(primary)).toBeVisible();
+    for (const user of readers) await user.getByText('Linked devices', { exact: true }).click();
+    const key = await primary.getByLabel('This device public key').inputValue();
+    await primary.getByLabel('New device public key').fill(await linked.getByLabel('This device public key').inputValue());
+    primary.once('dialog', dialog => dialog.accept());
+    await primary.getByRole('button', { name: 'Authorize device' }).click();
+    await expect(primary.getByRole('button', { name: 'Revoke device' })).toBeVisible();
+    await linked.getByLabel('Primary public key').fill(key);
+    await linked.getByRole('button', { name: 'Use linked identity' }).click();
+    await expect(group(linked)).toBeVisible();
+    for (const user of readers) {
+      await user.goto('about:blank');
+      await user.addInitScript(() => {
+        Object.defineProperty(document, 'hasFocus', { value: () => false });
+        Object.defineProperty(window, 'setInterval', { value: () => 0 });
+      });
+    }
+    await open(page);
+    const posts = ['Game tonight?', 'Starting at eight'];
+    async function verifyHistory(user: Page) {
+      for (const text of posts) await expect(chat(user).getByText(text, { exact: true })).toBeVisible();
+      await expect(chat(user)).toContainText(/Game tonight\?[\s\S]*Starting at eight/u);
+    }
+    for (const text of posts) {
+      await chat(page).getByRole('textbox', { name: 'Message', exact: true }).fill(text);
+      await chat(page).getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(chat(page).getByText(text, { exact: true })).toBeVisible();
+    }
+    await restart();
+    for (const user of readers) {
+      await expect(badge(user)).toHaveText('2 unread');
+      await open(user);
+      await verifyHistory(user);
+      await expect(boundary(user)).toBeVisible();
+    }
+    const draft = chat(primary).getByRole('textbox', { name: 'Message', exact: true });
+    await draft.fill('Still typing');
+    await chat(linked).getByRole('button', { name: 'Mark read' }).click();
+    for (const user of readers) {
+      await expect(badge(user)).toHaveCount(0);
+      await expect(boundary(user)).toHaveCount(0);
+    }
+    await expect(draft).toHaveValue('Still typing');
+    await restart();
+    for (const user of readers) {
+      await open(user);
+      await verifyHistory(user);
+      await expect(badge(user)).toHaveCount(0);
+      await expect(boundary(user)).toHaveCount(0);
+    }
+  } finally {
+    await stop();
+    await Promise.all(readers.map(user => user.close()));
+    await rm(root, { recursive: true, force: true });
   }
 });
 

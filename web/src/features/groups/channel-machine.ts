@@ -64,7 +64,8 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * A reaction refreshes its source page without consuming a draft or changing filters.
  * Search pages retain the filter during refresh and pagination and never mark read.
  * Only an explicit history request can open the read-only archive.
- * An idle latest page requests history on new or unaccounted unread messages
+ * An idle latest page requests history on new or unaccounted unread messages,
+ * or when a linked read leaves more visible unread posts than the shared count,
  * after a roster push or a completed non-channel command. A channel reply
  * never triggers another read. Pending requests keep exclusive socket use.
  * The parent socket machine owns request serialization and expiry.
@@ -88,7 +89,8 @@ export function unreadRefresh(chat: ChannelState, prior: GroupsState, next: Grou
   // A push during a command already updated prior.groups. Compare with
   // the page too, but don't chase unread messages on older pages.
   const visible = chat.page.messages.filter(m => m.unread).length;
-  if (count > unread(prior.groups) || (count > visible && (!visible || !chat.page.hasOlder))) return chat.query;
+  if (count < visible || count > unread(prior.groups) ||
+      (count > visible && (!visible || !chat.page.hasOlder))) return chat.query;
 }
 
 export function canRead(groups: GroupSnapshot[], target: ChannelCommand) {

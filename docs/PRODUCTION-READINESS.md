@@ -252,6 +252,12 @@ do not establish a public concurrency or bandwidth guarantee.
   after sending. Separate React keys fixed the regression and the lab passed.
   Desktop transitions passed on Windows. Linux desktop was cross-checked only.
   Manual retries after retention can post again. Both clients warn before retry.
+- [x] Phase 3 offline chat and linked read positions. Three consecutive local
+  [Chromium runs](TESTING.md#private-groups) used fresh databases and the
+  Windows release server. Two linked profiles recovered both messages in
+  order after an abrupt restart. Marking them read on one cleared the badge
+  and stale divider on the other without losing its draft. The read position
+  survived a second restart. Desktop coverage here is limited to unit tests.
 - [x] Phase 3 browser chat refresh. With polling disabled, five consecutive
   Chromium runs delivered two posts apiece in 0.87 to 1.39 seconds without
   losing the recipient's draft. The server refreshes the reading socket's

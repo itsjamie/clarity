@@ -17,6 +17,19 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('refreshes stale unread markers after a linked read, even with older history', () => {
+    const messages = ['a', 'b'].map(id => ({ id, author: 'friend', body: id, sentAt: 1, unread: true }));
+    const chat: ChannelState = { kind: 'page', query: history, read: { kind: 'none' },
+      page: { ...page, messages, hasOlder: true } };
+    const roster = (unread: number): GroupsState => ({ ...ready,
+      groups: [{ ...group, channels: [{ ...group.channels[0]!, unread }] }] });
+    expect(unreadRefresh(chat, roster(2), roster(1))).toBe(history);
+    expect(unreadRefresh(chat, roster(2), ready)).toBe(history);
+    expect(unreadRefresh(chat, roster(3), roster(2))).toBeUndefined();
+    expect(unreadRefresh(chat, request(history), ready)).toBeUndefined();
+    expect(unreadRefresh({ ...chat, query: { ...history, before: 'old' } }, roster(2), ready)).toBeUndefined();
+  });
+
   it('refreshes only idle latest history on rising or unaccounted unread messages', () => {
     const chat = channelAfter(closed, request(history), ready, reply());
     if (chat.kind !== 'page') throw Error('Expected open history');

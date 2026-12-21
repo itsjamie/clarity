@@ -10,6 +10,21 @@ a disposable owner and a second Chromium profile. It creates a channel,
 redeems a code, reloads and verifies removal on refresh. No real user keys
 or invitations are needed.
 
+To check offline delivery and linked read positions, run the following from
+the repository root with Chromium installed and loopback port 3196 free.
+
+```sh
+pnpm --dir web build
+cargo build --locked --release -p clarity-server
+pnpm --dir web exec cross-env CLARITY_TEST_GROUPS=1 CLARITY_GROUPS_RESTART=1 CLARITY_TEST_SERVER_PORT=3196 playwright test groups.spec.ts --grep "linked readers"
+```
+
+The test launches a disposable server with a temporary SQLite database.
+One Chromium profile sends messages while two linked profiles are offline.
+The test kills and restarts its own server twice, once after sending and
+once after marking the messages read. It disables reader focus and periodic
+polling so a stale divider cannot disappear through an incidental refresh.
+
 ## General setup
 
 Use an isolated profile, local test content and disposable credentials. Do

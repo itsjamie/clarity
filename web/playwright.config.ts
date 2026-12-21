@@ -6,6 +6,7 @@ const testServerOrigin = `http://127.0.0.1:${testServerPort}`;
 const testWebPort = process.env.CLARITY_TEST_WEB_PORT ?? '5173';
 const testWebOrigin = `http://127.0.0.1:${testWebPort}`;
 const groupTest = process.env.CLARITY_TEST_GROUPS === '1';
+const restartGroups = groupTest && process.env.CLARITY_GROUPS_RESTART === '1';
 const voiceTest = groupTest && process.env.CLARITY_TEST_VOICE === '1';
 const soak = voiceTest && /^[a-f0-9]{12}$/.test(process.env.CLARITY_SOAK_ID ?? '');
 const remote = (soak && process.env.CLARITY_SOAK_REMOTE === '1') ||
@@ -32,7 +33,7 @@ export default defineConfig({
   workers: 1,
   reporter: [['list'], ['html', { open: 'never' }]],
   use: {
-    baseURL: soak || remote ? testServerOrigin : testWebOrigin,
+    baseURL: soak || remote || restartGroups ? testServerOrigin : testWebOrigin,
     trace: isolated ? 'off' : 'on-first-retry',
     video: soak ? 'off' : 'retain-on-failure',
     permissions: [],
@@ -82,5 +83,5 @@ export default defineConfig({
         CLARITY_DEV_WEB_PORT: testWebPort,
       },
     },
-  ].slice(0, remote ? 0 : soak ? 1 : 2),
+  ].slice(0, remote || restartGroups ? 0 : soak ? 1 : 2),
 });
