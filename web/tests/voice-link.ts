@@ -209,16 +209,23 @@ async function sample(link: Link, motion: Locator) {
         screen.jitterBufferDelay === undefined || screen.jitterBufferEmittedCount === undefined) {
       throw new Error('Missing Motion receiver statistics');
     }
-    const audio = w.microphones!.map(id => {
+    const audioCounters = (id: string) => {
       const row = rows.get(id);
       if (!row || row.totalAudioEnergy === undefined || row.totalSamplesReceived === undefined ||
+          row.bytesReceived === undefined || row.headerBytesReceived === undefined ||
           row.concealedSamples === undefined || row.packetsLost === undefined || row.jitter === undefined) {
-        throw new Error('Missing microphone statistics');
+        throw new Error('Missing audio receiver statistics');
       }
-      return { energy: row.totalAudioEnergy, samples: row.totalSamplesReceived,
+      return { bytes: row.bytesReceived + row.headerBytesReceived,
+        energy: row.totalAudioEnergy, samples: row.totalSamplesReceived,
         concealed: row.concealedSamples, lost: row.packetsLost, jitter: row.jitter };
-    });
-    return { audio, decoded: screen.framesDecoded, keys: screen.keyFramesDecoded,
+    };
+    const mics = w.microphones!;
+    const audio = mics.map(audioCounters);
+    // Only the Text presenter shares sound. Exclude all nine pinned mics.
+    const others = [...rows.keys()].filter(id => rows.get(id)?.kind === 'audio' && !mics.includes(id));
+    const shared = others.length === 1 ? audioCounters(others[0]!) : undefined;
+    return { audio, shared, decoded: screen.framesDecoded, keys: screen.keyFramesDecoded,
       delay: screen.jitterBufferDelay, emitted: screen.jitterBufferEmittedCount,
       pli: screen.pliCount, frozen: screen.totalFreezesDuration,
       lost: screen.packetsLost, received: screen.packetsReceived };
@@ -257,6 +264,17 @@ export async function verifyMediaPath(link: Link, motion: Locator) {
     return after.audio.filter((row, i) => row.energy > before.audio[i]!.energy &&
       row.samples > before.audio[i]!.samples).length;
   }, { timeout: 10_000 }).toBe(9);
+}
+
+// The muted share remains subscribed. Check actual receiver traffic, not
+// the muted element, and require the microphones to keep advancing.
+export async function mutedShareBytes(link: Link, motion: Locator) {
+  const before = await sample(link, motion);
+  await motion.page().waitForTimeout(1000);
+  const after = await sample(link, motion);
+  if (!before.shared || !after.shared) throw new Error('Missing muted display receiver');
+  expect(after.audio.every((row, i) => row.energy > before.audio[i]!.energy)).toBe(true);
+  return after.shared.bytes - before.shared.bytes;
 }
 
 async function readPattern(motion: Locator) {
@@ -306,11 +324,15 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
     samples.push(last);
     const elapsed = next.time - previous.time;
     const kbps = Math.round((next.delivered - previous.delivered) * 8 / elapsed);
-    const delta = next.audio.map((row, i) => {
-      const old = previous.audio[i]!;
-      return { energy: row.energy - old.energy, samples: row.samples - old.samples,
+    const difference = (row: typeof next.audio[number], old: typeof next.audio[number]) => {
+      if (row.bytes < old.bytes) throw new Error('Audio byte counter reset');
+      return { bytes: row.bytes - old.bytes, energy: row.energy - old.energy, samples: row.samples - old.samples,
         concealed: row.concealed - old.concealed, lost: Math.max(0, row.lost - old.lost), jitter: row.jitter };
-    });
+    };
+    const delta = next.audio.map((row, i) => difference(row, previous.audio[i]!));
+    if (!next.shared || !previous.shared) throw new Error('Expected one shared audio track');
+    const sound = difference(next.shared, previous.shared);
+    const soundQuality = worstConcealment([sound]);
     const emitted = next.emitted - previous.emitted;
     const concealment = worstConcealment(delta);
     const point = {
@@ -319,6 +341,9 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
       lost: delta.reduce((n, row) => n + row.lost, 0),
       maxJitterMs: Math.round(1000 * Math.max(...delta.map(row => row.jitter))),
       maxConcealPct: concealment.percent,
+      microphoneKbps: Math.round(delta.reduce((sum, mic) => sum + mic.bytes, 0) * 8 / elapsed),
+      sharedAudioKbps: Math.round(sound.bytes * 8 / elapsed),
+      sharedConcealPct: soundQuality.percent,
       limited: await viewer.getByText(/Reduced to protect voice|Reduced after video loss/).count(),
       speech: await viewer.getByText('Reduced to protect voice').count(),
       text: next.text.width, motion: next.motion.width,
@@ -339,6 +364,8 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
     previous = next;
     console.log('viewer link', JSON.stringify(point));
     expect(point.active).toBe(9);
+    expect.soft(sound.energy, 'Shared audio must advance').toBeGreaterThan(0);
+    expect.soft(soundQuality.excessive, 'At least 10% concealed shared audio samples').toBe(false);
     expect.soft(concealment.excessive, 'At least 10% concealed samples on a microphone').toBe(false);
     return point;
   };

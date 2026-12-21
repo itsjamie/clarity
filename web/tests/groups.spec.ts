@@ -1,5 +1,5 @@
 import { sustainCall } from './voice-soak';
-import { advancingMics, checkTextSwitch, exerciseLink, glyphFidelity, identifyMics, verifyMediaPath, viewerLink } from './voice-link';
+import { advancingMics, checkTextSwitch, exerciseLink, glyphFidelity, identifyMics, mutedShareBytes, verifyMediaPath, viewerLink } from './voice-link';
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -1397,6 +1397,12 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     }
     if (link && replacement) {
       await verifyMediaPath(link, motion);
+      const mutedBytes = await mutedShareBytes(link, motion);
+      console.log('Bytes received in one second of muted display audio', mutedBytes);
+      expect(mutedBytes).toBe(0);
+      await volume.press('End');
+      await expect.poll(() => tone(440), { timeout: 10_000 }).toBe(true);
+      await expect(voiceVolume).toHaveValue(original);
       await expect.poll(() => advancingMics(listener)).toBe(9);
       const before = await recoveryCounts(viewer);
       expect(before.peers).toBeGreaterThan(0);

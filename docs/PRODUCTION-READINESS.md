@@ -518,6 +518,10 @@ do not establish a public concurrency or bandwidth guarantee.
   passed all five playback windows and recovered in 10.11 seconds.
   Three further experimental calls also completed onboarding. The
   original invitation timeout's cause remains unconfirmed.
+- [x] Phase 4. In the [constrained viewer lab](VOICE-LAB.md#constrained-viewer),
+  muting a screen paused its audio forwarding while nine microphones
+  continued. The tone returned on unmute. With sound restored, all five
+  windows passed on Windows loopback. Independent networks remain untested.
 - [ ] Phase 4. Make sustained congestion handling reliable. An earlier
   media run missed a window. The repeat recorded 15.73 seconds of
   freezes during the minute-long cap. Recheck both modes with the new

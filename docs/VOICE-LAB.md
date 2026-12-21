@@ -347,10 +347,18 @@ packets per window. The recovery clock starts after the final window.
 Use the same relay, clients and proxy settings when comparing runs.
 
 The test identifies all nine incoming microphones before subscribing
-to shared audio. Every two seconds it requires fresh decoded energy and
-samples from each and reports microphone packet loss, worst jitter and
+to shared audio. Before the cap, it sets screen volume to zero and
+checks that one second delivers zero screen audio RTP bytes while all
+nine microphones advance. Restoring volume must bring back the 440 Hz
+tone. In a Windows loopback comparison the muted second went from
+13,209 bytes to zero when the viewer paused forwarding at the relay.
+
+Shared audio is on during the cap. Every two seconds the test reports
+received RTP rates including headers for the microphones together and
+screen sound separately. It requires fresh decoded energy and samples
+from each stream and reports microphone packet loss, worst jitter and
 the highest fraction of concealed samples. The lab fails if any one
-microphone has at least 10% concealment in any baseline, capped or
+microphone or screen sound has at least 10% concealment in any baseline, capped or
 recovery interval. It compares the unrounded fraction and keeps
 collecting recovery evidence. This lab threshold flags roughly 200 ms
 of substituted samples per two seconds of audio. They can be scattered
@@ -360,6 +368,12 @@ sustained silence but can miss shorter dropouts. A moving counter and
 14 px text test the Text layer. Both frame rates use played frames
 excluding drops, rounded to the nearest fps. Compare the Text sender's
 layer counters with the viewer's played rate to identify an encoder stall.
+
+In a ten-profile Windows loopback run with the minute-long cap, the
+37 intervals across baseline, cap and recovery averaged 643 kbps for
+microphones and 104 kbps for shared sound. Peak concealment was 3.9%
+and 2.9% respectively. All five windows passed, with 7.38 seconds of
+completed Motion freezes in total. Both shares recovered in 12.14 seconds.
 
 The constrained test also draws six pairs of black and white stripes on
 the moving rectangle. Four times per interval it reads two decoded video

@@ -482,7 +482,7 @@ export class VoiceEngine {
 
   screenVolume(id: string, percent: number) {
     if (!Number.isFinite(percent)) return;
-    this.#session?.viewer.audio.update(id, { volume: Math.min(100, Math.max(0, percent)) }, this.snapshot.deafened);
+    this.#session?.viewer.volume(id, Math.min(100, Math.max(0, percent)), this.snapshot.deafened);
     this.#emit();
   }
 

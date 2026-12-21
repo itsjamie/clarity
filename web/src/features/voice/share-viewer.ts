@@ -52,6 +52,21 @@ export class ShareViewer {
     }
   }
 
+  volume(id: string, volume: number, deafened: boolean) {
+    this.audio.update(id, { volume }, deafened);
+    for (const [publication, screen] of this.#requested) {
+      if (screen === id) this.#routeSound(publication, id);
+    }
+  }
+
+  // Local silence takes effect immediately. Keep the subscription so
+  // restoring volume can resume forwarding without replacing the sink.
+  #routeSound(publication: RemoteTrackPublication, id: string) {
+    if (publication.source !== Track.Source.ScreenShareAudio) return;
+    const enabled = this.audio.settings(id).volume > 0;
+    if (publication.isEnabled !== enabled) publication.setEnabled(enabled);
+  }
+
   #apply(publication: RemoteTrackPublication, monitor: Monitor, event: Parameters<typeof adapt>[1]) {
     const previous = monitor.quality;
     monitor.quality = adapt(previous, event);
@@ -147,6 +162,7 @@ export class ShareViewer {
           publication.setVideoQuality(VideoQuality.HIGH);
         }
       }
+      this.#routeSound(publication, id);
       if (publication.track) this.audio.attach(publication.track, id);
     }
   }

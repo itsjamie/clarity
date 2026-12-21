@@ -31,6 +31,37 @@ function watchingBoth() {
   return { viewer, a, b, mic };
 }
 
+it('pauses only silent display audio and applies the volume to a replacement publication', () => {
+  const video = screen('a');
+  const sound = () => ({
+    source: Track.Source.ScreenShareAudio, kind: Track.Kind.Audio, isEnabled: true,
+    setSubscribed: vi.fn(), setEnabled: vi.fn(function (this: { isEnabled: boolean }, value: boolean) {
+      this.isEnabled = value;
+    }),
+  });
+  const first = sound();
+  const tracks = new Map<string, unknown>([['video', video], ['audio', first]]);
+  const room = { remoteParticipants: new Map([['alice', { trackPublications: tracks }]]) } as unknown as Room;
+  const viewer = new ShareViewer(room, vi.fn());
+  viewer.watch('a', true);
+  viewer.volume('a', 50, false);
+  expect(first.setEnabled).not.toHaveBeenCalled();
+  viewer.volume('a', 0, false);
+  viewer.sync();
+  expect(first.setEnabled.mock.calls).toEqual([[false]]);
+  const replacement = sound();
+  tracks.set('audio', replacement);
+  viewer.sync();
+  expect(first.setSubscribed).toHaveBeenLastCalledWith(false);
+  viewer.volume('a', 1, false);
+  expect(replacement.setEnabled.mock.calls).toEqual([[false], [true]]);
+  expect(first.setEnabled.mock.calls).toEqual([[false]]);
+  expect(video.setSubscribed.mock.calls).toEqual([[true]]);
+  viewer.watch('a', false);
+  viewer.volume('a', 0, false);
+  expect(replacement.setEnabled).toHaveBeenCalledTimes(2);
+});
+
 it('starts a fresh loss interval when rewatching one of two screens', () => {
   const { viewer, a, b } = watchingBoth();
   viewer.watch('b', false);

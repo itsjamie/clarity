@@ -865,6 +865,10 @@ There is no automatic redial. The next user action can open a new socket.
   Watch selects up to two current video publication IDs and their display
   audio. Stop, departure and publication loss remove selections. A new
   publication requires a fresh choice. Leaving closes the viewer permanently.
+  Zero screen volume mutes the local sink and requests a forwarding pause
+  for only its display audio. Positive volume resumes that publication.
+  The selected video ID owns the volume across audio track replacement.
+  Microphones and video stay subscribed throughout.
   The native browser dialog owns expanded viewing. Opening reuses the
   selected video stream. Closing detaches the expanded player. Replacing
   or removing the track retires both players and closes the dialog.
