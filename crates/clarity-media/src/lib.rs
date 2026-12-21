@@ -45,6 +45,7 @@ pub use voice_devices::{AudioDevice, VoiceDevices};
 mod voice_processing;
 pub use voice_processing::VoiceProcessing;
 mod voice_rx;
+mod voice_speech;
 mod voice_test;
 mod voice_tx;
 pub use voice_rx::{VoiceOutput, VoiceReceiver, VoiceRxEvent};

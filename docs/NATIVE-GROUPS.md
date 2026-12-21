@@ -97,9 +97,11 @@ restores incoming voice and keeps your microphone muted. Adjust each
 participant's slider between 0% and 200% or choose **Mute for me**.
 Release the slider to apply the level. **Unmute for me** restores the
 previous level. These controls affect only your playback and reset
-when you or the participant leave. **Audio active** marks recent audible
-output for that participant after your local volume adjustment. Music
-and background noise can also trigger it. It fades after 600 ms.
+when you or the participant leave. **Speaking** marks recent speech
+detected locally after your volume adjustment. The label fades after
+600 ms. Quiet voices can go undetected and background voices can
+trigger the label. Detection never controls microphone access or
+suppresses playback.
 
 The controls stay above the group list, including during refresh.
 Select **Leave voice** before joining a different channel. Leaving Groups

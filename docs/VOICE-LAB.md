@@ -309,3 +309,26 @@ measure the browser app's redundancy settings. The helper verifies
 the Linux archive digest and caps the transient unit at one CPU,
 512 MiB and three minutes. Its private directory, process and listeners
 should be gone after exit. Check the host after interrupted runs.
+
+## Native speech detection
+
+Each incoming track sends a bounded copy of post-volume audio to a local
+Earshot detector. The playback path retains its own format. The detector
+uses 16 kHz mono PCM and requires two consecutive 16 ms frames with a
+score of at least 0.95 and an absolute peak above 128 in signed 16-bit
+samples. The threshold favors fewer false positives. The indicator does
+not gate the call or send speech activity to the service.
+
+Run `cargo test --locked -p clarity-media --lib voice_speech` for the
+frame tests. To check the complete Opus path, set
+`CLARITY_TEST_SPEECH_WAV` to the absolute path of a local 5 to 10 second
+synthesized speech WAV and run the following from the repository root.
+
+```sh
+cargo test --locked -p clarity-media --lib speech_survives_opus -- --ignored --nocapture
+```
+
+The Windows run used 16 kHz, mono, signed 16-bit speech from the local
+system synthesizer. The test repeats the same file with gain set to
+zero. It exercises the production decoder and detector, discarding all
+output. The test does not need a microphone, speakers or a voice server.

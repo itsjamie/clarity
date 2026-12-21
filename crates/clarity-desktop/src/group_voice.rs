@@ -27,27 +27,27 @@ struct Peer {
     activity: Activity,
 }
 
-/// Quiet becomes Audible for 600 ms after a post-gain audio sample.
+/// Quiet becomes Speaking for 600 ms after confirmed post-gain speech.
 /// A newer sample extends the deadline. Late samples cannot bring back
 /// expired activity. Disconnect discards this participant incarnation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Activity {
     #[default]
     Quiet,
-    Audible(Instant),
+    Speaking(Instant),
 }
 
 impl Activity {
     fn sample(&mut self, at: Instant) {
         let until = at + Duration::from_millis(600);
-        if !matches!(*self, Self::Audible(deadline) if deadline >= until) {
-            *self = Self::Audible(until);
+        if !matches!(*self, Self::Speaking(deadline) if deadline >= until) {
+            *self = Self::Speaking(until);
         }
     }
 
     fn remaining(self, now: Instant) -> Option<Duration> {
         match self {
-            Self::Audible(until) if until > now => Some(until - now),
+            Self::Speaking(until) if until > now => Some(until - now),
             _ => None,
         }
     }
@@ -115,14 +115,22 @@ impl Volume {
 }
 
 impl Peer {
-    fn controls(&mut self, ui: &mut egui::Ui) -> Option<VoiceCommand> {
+    fn controls(&mut self, ui: &mut egui::Ui, listening: bool) -> Option<VoiceCommand> {
         let muted = matches!(self.volume, Volume::Muted(_));
         let mut value = self.volume.percent();
         ui.monospace(&self.member.code);
-        if let Some(left) = self.activity.remaining(Instant::now()) {
+        let speaking = self
+            .activity
+            .remaining(Instant::now())
+            .filter(|_| listening && !muted && value > 0);
+        if let Some(left) = speaking {
             ui.ctx().request_repaint_after(left);
-            ui.strong("Audio active");
         }
+        // Reserve space so a changing label never shifts the slider under the pointer.
+        ui.add_visible(
+            speaking.is_some(),
+            egui::Label::new(egui::RichText::new("Speaking").strong()),
+        );
         let response = ui.add_enabled(
             !muted,
             egui::Slider::new(&mut value, 0..=200).show_value(false),
@@ -296,7 +304,7 @@ impl Panel {
                     session.peers = roster(&session.peers, peers);
                     continue;
                 }
-                Ok(VoiceEvent::Audio { peer, at }) => {
+                Ok(VoiceEvent::Speech { peer, at }) => {
                     if let Some(row) = session.peers.iter_mut().find(|row| row.member == peer) {
                         row.activity.sample(at);
                     }
@@ -389,6 +397,10 @@ impl Panel {
                     self.leave();
                 }
             });
+            let listening = !matches!(
+                self,
+                Self::Deafening(_) | Self::Deafened(_) | Self::Restoring(_)
+            );
             if let Some(session) = self.session()
                 && !session.peers.is_empty()
             {
@@ -399,7 +411,8 @@ impl Panel {
                         for peer in &mut session.peers {
                             let request = ui
                                 .push_id(peer.member.sid.clone(), |ui| {
-                                    ui.horizontal_wrapped(|ui| peer.controls(ui)).inner
+                                    ui.horizontal_wrapped(|ui| peer.controls(ui, listening))
+                                        .inner
                                 })
                                 .inner;
                             if let Some(command) = request
@@ -545,7 +558,7 @@ mod tests {
         assert!(matches!(call, Call::Opening(1)));
         assert!(call.transition(Unmute(VoiceInput::DEFAULT)).is_none());
         call.transition(Event(E::Publishing));
-        call.transition(Event(E::Audio {
+        call.transition(Event(E::Speech {
             peer: VoicePeer {
                 sid: "a".into(),
                 code: "alice".into(),

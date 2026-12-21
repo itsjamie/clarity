@@ -77,8 +77,19 @@ impl VoiceOutput {
 
 pub enum VoiceRxEvent {
     Connected,
-    Candidate { line: u32, value: String },
-    Audio { track: String, at: Instant },
+    Candidate {
+        line: u32,
+        value: String,
+    },
+    /// Raw audibility for the synthetic media lab only.
+    Audio {
+        track: String,
+        at: Instant,
+    },
+    Speech {
+        track: String,
+        at: Instant,
+    },
     Failed,
 }
 
@@ -439,45 +450,15 @@ fn attach(
     events: UnboundedSender<VoiceRxEvent>,
     mix: &Mutex<Mix>,
 ) -> Result<(), ()> {
-    let tail = if output.echo() {
-        r#"audioresample ! capsfilter caps="audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved""#
-            .to_owned()
-    } else {
-        format!("audioresample ! {} name=output", output.sink())
-    };
-    let branch=gst::parse::bin_from_description(&format!(
-      "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay ! opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! volume name=gain ! audioconvert ! {tail}"
-    ),true).map_err(|_|())?;
-    if !output.echo() {
-        output.configure(&branch)?;
-    }
+    let branch = decoder(output)?;
     branch.set_property("name", branch_name(pad));
     let gain = branch.by_name("gain").ok_or(())?;
-    // Meter after the local gain so mute and deafen also suppress activity.
-    {
-        let track = owner(pad);
-        let reports = Mutex::new(None);
-        gain.static_pad("src")
-            .ok_or(())?
-            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                let now = Instant::now();
-                let mut last = reports.lock().expect("voice sample clock");
-                if last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
-                    && let Some(buffer) = info.buffer()
-                    && let Ok(map) = buffer.map_readable()
-                    && audible(map.as_slice())
-                {
-                    let _ = events.send(VoiceRxEvent::Audio {
-                        track: track.clone(),
-                        at: now,
-                    });
-                    *last = Some(now);
-                }
-                gst::PadProbeReturn::Ok
-            });
+    let sid = owner(pad);
+    crate::voice_speech::monitor(&branch, sid.clone(), events.clone())?;
+    if matches!(output, VoiceOutput::Test { .. }) {
+        monitor_audio(&gain, sid.clone(), events)?;
     }
     pipe.add(&branch).map_err(|_| ())?;
-    let sid = owner(pad);
     gain.set_property("volume", mix.lock().expect("voice mix").gain(&sid));
     let sink = branch.static_pad("sink").ok_or(())?;
     pad.link(&sink).map_err(|_| ())?;
@@ -485,6 +466,50 @@ fn attach(
         link_mixer(pipe, &branch)?;
     }
     branch.sync_state_with_parent().map_err(|_| ())
+}
+
+fn decoder(output: &VoiceOutput) -> Result<gst::Bin, ()> {
+    let tail = if output.echo() {
+        r#"audioresample ! capsfilter caps="audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved""#
+            .to_owned()
+    } else {
+        format!("audioresample ! {} name=output", output.sink())
+    };
+    let branch=gst::parse::bin_from_description(&format!(
+      "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay ! opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! volume name=gain ! tee name=tracks tracks. ! {} tracks. ! queue max-size-time=80000000 leaky=downstream ! audioconvert ! {tail}", crate::voice_speech::BRANCH
+    ),true).map_err(|_|())?;
+    if !output.echo() {
+        output.configure(&branch)?;
+    }
+    Ok(branch)
+}
+
+fn monitor_audio(
+    gain: &gst::Element,
+    track: String,
+    events: UnboundedSender<VoiceRxEvent>,
+) -> Result<(), ()> {
+    let reports = Mutex::new(None);
+    gain.static_pad("src")
+        .ok_or(())?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let now = Instant::now();
+            let mut last = reports.lock().expect("voice sample clock");
+            if last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
+                && let Some(buffer) = info.buffer()
+                && let Ok(map) = buffer.map_readable()
+                && audible(map.as_slice())
+            {
+                let _ = events.send(VoiceRxEvent::Audio {
+                    track: track.clone(),
+                    at: now,
+                });
+                *last = Some(now);
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .ok_or(())?;
+    Ok(())
 }
 
 fn audible(pcm: &[u8]) -> bool {
@@ -631,7 +656,7 @@ mod tests {
                 tokio::select! {
                     event = incoming.recv() => match event.unwrap() {
                         VoiceRxEvent::Candidate { line, value } => publisher.candidate(line, &value),
-                        VoiceRxEvent::Connected => {},
+                        VoiceRxEvent::Connected | VoiceRxEvent::Speech { .. } => {},
                         VoiceRxEvent::Failed => panic!("subscriber failed"),
                         VoiceRxEvent::Audio { track, .. } => break track,
                     },
@@ -723,6 +748,51 @@ mod tests {
         drop(publisher);
         assert!(crate::drain_teardowns(Duration::from_secs(10)));
     }
+    #[test]
+    #[ignore = "requires CLARITY_TEST_SPEECH_WAV pointing to several seconds of synthesized speech"]
+    fn speech_survives_opus_and_disappears_on_local_mute() {
+        ensure_gstreamer().unwrap();
+        let path = std::env::var("CLARITY_TEST_SPEECH_WAV").unwrap();
+        for muted in [false, true] {
+            let pipe = gst::Pipeline::new();
+            let source = gst::parse::bin_from_description(
+                "filesrc name=file ! wavparse ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=1 ! opusenc bitrate=32000 audio-type=voice ! rtpopuspay pt=111 ! identity sync=true",
+                true,
+            ).unwrap();
+            source
+                .by_name("file")
+                .unwrap()
+                .set_property("location", &path);
+            let branch = decoder(&VoiceOutput::Test { echo_cancel: false }).unwrap();
+            branch
+                .by_name("gain")
+                .unwrap()
+                .set_property("volume", if muted { 0.0f64 } else { 1.0 });
+            let (events, mut reports) = mpsc::unbounded_channel();
+            crate::voice_speech::monitor(&branch, "test".into(), events).unwrap();
+            pipe.add_many([&source, &branch]).unwrap();
+            source.link(&branch).unwrap();
+            pipe.set_state(gst::State::Playing).unwrap();
+            let result = pipe.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(20),
+                &[gst::MessageType::Error, gst::MessageType::Eos],
+            );
+            pipe.set_state(gst::State::Null).unwrap();
+            assert_eq!(result.unwrap().type_(), gst::MessageType::Eos);
+            let mut count = 0;
+            while let Ok(event) = reports.try_recv() {
+                assert!(matches!(event, VoiceRxEvent::Speech {track, ..} if track == "test"));
+                count += 1;
+            }
+            println!("muted={muted}, speech reports={count}");
+            if muted {
+                assert_eq!(count, 0);
+            } else {
+                assert!(count >= 4);
+            }
+        }
+    }
+
     #[test]
     fn silence_and_quantization_noise_do_not_count_as_voice() {
         assert!(!audible(&[0, 0, 1, 0, 255, 255]));

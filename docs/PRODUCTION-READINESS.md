@@ -99,7 +99,11 @@ do not establish a public concurrency or bandwidth guarantee.
 - [x] Desktop per-person audio activity. The local Chromium and native
   test matched decoded samples to a current peer, stopped reporting
   after local mute and resumed after restore. Unit tests covered expiry
-  and participant replacement. The meter includes non-speech audio.
+  and participant replacement. Raw audio checks remain in the test peer.
+- [x] Desktop speaking indicators use per-track voice detection. Windows
+  synthetic speech passed through Opus and triggered 12 reports at unity
+  gain and none on mute. The detector rejected silence, a 440 Hz tone and
+  seeded white noise in the unit test. See [voice lab](VOICE-LAB.md#native-speech-detection).
 - [x] Desktop input and output selection before joining and a local
   microphone test. Windows enumerated two inputs and three outputs.
   All IDs round-tripped in NULL state without opening devices. Synthetic
@@ -120,7 +124,7 @@ do not establish a public concurrency or bandwidth guarantee.
   after processing versus 4716.5 before. These are synthetic PCM levels.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
-  real speakers, speech detection,
+  real speakers, detection across speakers and noise levels,
   automatic recovery, forced TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,

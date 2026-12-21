@@ -371,9 +371,14 @@ There is no automatic redial. The next user action can open a new socket.
   separate Volume. Dragging previews the value until release. Muted
   retains the previous percentage and restores it on local unmute.
   The mix applies only to the current participant session.
-- Desktop participant activity starts Quiet. An audible post-gain sample
-  marks that participant Audible for 600 ms from decoding. A newer
-  timestamp extends the deadline. The UI derives silence at expiry,
+- [Native speech detection](../crates/clarity-media/src/voice_speech.rs)
+  runs separately on each post-volume track. Two consecutive voiced
+  16 ms frames take Quiet through Confirming to Reported. A miss clears
+  confirmation. Reports are suppressed for 250 ms before a fresh pair
+  is required. A gap or discontinuity resets the detector and frame buffer.
+- Desktop participant activity starts Quiet. A report marks that peer
+  Speaking for 600 ms. A newer timestamp extends the deadline. The UI
+  hides the label while muted or deafened, derives silence at expiry,
   retains activity across roster refreshes and discards it on departure.
 
 - [Desktop push-to-talk](../crates/clarity-desktop/src/talk.rs) starts

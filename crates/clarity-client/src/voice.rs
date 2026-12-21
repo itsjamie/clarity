@@ -91,6 +91,10 @@ pub enum VoiceEvent {
     Connected,
     Publishing,
     Muted,
+    Speech {
+        peer: VoicePeer,
+        at: std::time::Instant,
+    },
     Audio {
         peer: VoicePeer,
         at: std::time::Instant,
@@ -721,6 +725,14 @@ async fn drive(
                 VoiceRxEvent::Connected => {
                     if call.connected() {
                         events.emit(VoiceEvent::Connected)
+                    }
+                }
+                VoiceRxEvent::Speech { track, at } => {
+                    if let Some(peer) = roster.peers.get(&track) {
+                        events.emit(VoiceEvent::Speech {
+                            peer: peer.clone(),
+                            at,
+                        });
                     }
                 }
                 VoiceRxEvent::Audio { track, at } => {
