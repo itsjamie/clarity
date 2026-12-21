@@ -220,6 +220,11 @@ do not establish a public concurrency or bandwidth guarantee.
   list stopped capture. Selecting **System default** kept capture off
   until explicit unmute. Unit tests covered delayed scans, matching
   input and output IDs, and missing microphone and speaker selections.
+- [x] Windows Chromium [touch check](VOICE-LAB.md) with simultaneous
+  microphone and screen audio. After a simulated browser rejection,
+  one audio element remained playing. Explicit retry restored both
+  with zero additional play calls on the healthy element. This measures
+  browser playback state, not sound at the physical speakers.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

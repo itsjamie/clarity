@@ -30,10 +30,41 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('voice playback', () => {
+  it('retries only the blocked peer without muting or rerouting healthy speech', async () => {
+    playback.selectOutput('headset');
+    playback.attach(mic, 'healthy');
+    await Promise.resolve();
+    Sink.play.mockRejectedValueOnce(Error('gesture required'));
+    playback.attach({ ...mic } as RemoteTrack, 'blocked');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(playback.blocked).toBe(true);
+    playback.resume();
+    expect(Sink.instances[0]!.muted).toBe(false);
+    expect(Sink.route).toHaveBeenCalledTimes(3);
+    await Promise.resolve();
+    expect(Sink.play).toHaveBeenCalledTimes(3);
+    expect(playback.blocked).toBe(false);
+  });
+
+  it('does not offer a retry or restart routing while a device switch is pending', async () => {
+    let finish!: () => void;
+    Sink.route.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    playback.selectOutput('headset');
+    playback.attach(mic, 'peer');
+    expect(playback.blocked).toBe(false);
+    playback.resume();
+    expect(Sink.route).toHaveBeenCalledOnce();
+    finish();
+    await Promise.resolve();
+    expect(Sink.play).toHaveBeenCalledOnce();
+  });
+
   it('resumes interrupted audio once and leaves blocked playback for a user gesture', async () => {
     playback.attach(mic, 'peer');
     playback.resumePaused();
     expect(Sink.play).toHaveBeenCalledOnce();
+    await Promise.resolve();
     Sink.instances[0]!.paused = true;
     Sink.play.mockRejectedValueOnce(Error('gesture required'));
     playback.resumePaused();

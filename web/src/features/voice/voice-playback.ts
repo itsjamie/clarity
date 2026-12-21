@@ -1,9 +1,10 @@
 import { Track, type RemoteTrack } from 'livekit-client';
+import { transition, type Playback } from './voice-playback-machine';
 
 export type Settings = { volume: number; locallyMuted: boolean };
 // Groups hold at most 32 members. Keep spare room for membership churn.
 const MAX_SETTINGS = 64;
-type Sink = { audio: HTMLAudioElement; identity: string; attempt?: symbol; blocked: boolean };
+type Sink = { audio: HTMLAudioElement; identity: string; state: Playback };
 
 /** Each mixer accepts one audio source. Sinks stay silent until routed to the chosen output. */
 export class VoicePlayback {
@@ -24,7 +25,7 @@ export class VoicePlayback {
   }
 
   get blocked() {
-    return [...this.#sinks.values()].some((sink) => sink.blocked);
+    return [...this.#sinks.values()].some((sink) => sink.state.kind === 'blocked');
   }
 
   update(identity: string, change: Partial<Settings>, deafened: boolean) {
@@ -41,10 +42,11 @@ export class VoicePlayback {
   }
 
   sync(deafened: boolean) {
-    for (const { audio, identity, blocked } of this.#sinks.values()) {
+    for (const { audio, identity, state } of this.#sinks.values()) {
       const { locallyMuted, volume } = this.settings(identity);
       audio.volume = volume / 100;
-      audio.muted = deafened || locallyMuted || blocked || !volume;
+      audio.muted = deafened || locallyMuted || !volume ||
+        (state.kind !== 'starting' && state.kind !== 'playing');
     }
   }
 
@@ -54,15 +56,16 @@ export class VoicePlayback {
     const audio = new Audio();
     audio.muted = true;
     audio.srcObject = new MediaStream([track.mediaStreamTrack]);
-    const sink = { audio, identity, blocked: true };
+    const ticket = Symbol();
+    const sink: Sink = { audio, identity, state: { kind: 'routing', ticket } };
     this.#sinks.set(track, sink);
-    void this.#play(sink);
+    void this.#play(sink, ticket);
   }
 
   detach(track: RemoteTrack) {
     const sink = this.#sinks.get(track);
     if (!sink) return;
-    sink.attempt = undefined;
+    sink.state = transition(sink.state, { kind: 'detach' });
     sink.audio.muted = true;
     sink.audio.pause();
     sink.audio.srcObject = null;
@@ -75,12 +78,21 @@ export class VoicePlayback {
 
   resumePaused() {
     for (const sink of this.#sinks.values()) {
-      if (sink.audio.paused && !sink.blocked) void this.#play(sink);
+      if (sink.audio.paused) this.#restart(sink, 'paused');
     }
   }
 
   resume() {
-    for (const sink of this.#sinks.values()) void this.#play(sink);
+    for (const sink of this.#sinks.values()) this.#restart(sink, 'retry');
+  }
+
+  #restart(sink: Sink, kind: 'paused' | 'retry') {
+    const ticket = Symbol();
+    const next = transition(sink.state, { kind, ticket });
+    if (next === sink.state) return;
+    sink.state = next;
+    void this.#play(sink, ticket);
+    if (kind === 'retry' && sink.state === next) this.#changed();
   }
 
   selectOutput(id: string) {
@@ -93,20 +105,21 @@ export class VoicePlayback {
     }
   }
 
-  async #play(sink: Sink) {
-    const attempt = Symbol();
-    sink.attempt = attempt;
-    sink.blocked = true;
+  async #play(sink: Sink, ticket: symbol) {
     sink.audio.muted = true;
     try {
-      if (this.output || sink.audio.sinkId) await sink.audio.setSinkId(this.output);
-      if (sink.attempt !== attempt) return;
-      sink.blocked = false;
+      if (this.output !== (sink.audio.sinkId ?? '')) await sink.audio.setSinkId(this.output);
+      const next = transition(sink.state, { kind: 'routed', ticket });
+      if (next === sink.state) return;
+      sink.state = next;
       this.#changed();
+      if (sink.state !== next) return;
       await sink.audio.play();
+      sink.state = transition(sink.state, { kind: 'started', ticket });
     } catch {
-      if (sink.attempt !== attempt) return;
-      sink.blocked = true;
+      const next = transition(sink.state, { kind: 'failed', ticket });
+      if (next === sink.state) return;
+      sink.state = next;
       this.#changed();
     }
   }

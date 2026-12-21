@@ -180,8 +180,13 @@ chat, audio and moving video. The test pauses the viewer's JavaScript
 during a post, searches after resuming, checks screen pixels and frame
 progress, and verifies expanded playback and return to the call. It
 simulates missing capture and output selection APIs, a denied microphone,
-a late grant while hidden and a blocked audio restart. It disconnects
-media while expanded and checks muted recovery and touch cancellation.
+a late grant while hidden and a blocked audio restart. With both voice
+and screen audio playing, the test pauses one element and rejects its
+first restart. A tap must restore both streams without calling play on
+the healthy element. The test also removes the selected microphone from
+the device list and checks that choosing the system default stays muted
+until explicit unmute. It disconnects media while expanded and checks
+muted recovery and touch cancellation.
 
 This lab cannot establish phone behavior during actual OS suspension.
 A Chromium lifecycle freeze command did not produce a freeze event in

@@ -2070,6 +2070,7 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
     await expect.poll(() => receivedEnergy(phone), { timeout: 10_000 }).toBeGreaterThan(0);
     await installDisplay(page, 'red');
+    await page.getByRole('checkbox', { name: 'Include computer audio' }).check();
     await page.getByRole('button', { name: 'Share screen', exact: true }).click();
     const watch = phone.getByRole('button', { name: /^Watch / });
     const presenter = (await watch.innerText()).slice('Watch '.length);
@@ -2129,23 +2130,38 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await expect(unmute).toBeVisible();
     await expect.poll(() => recoveryCounts(phone).then(count => count.captures)).toBe(1);
     await expect.poll(() => liveMics(phone)).toBe(0);
-    await sinks.evaluate(elements => {
-      const speaker = elements.find(element => element.srcObject && !element.muted && !element.paused);
-      if (!speaker) throw Error('Expected playing microphone audio');
+    const playing = () => sinks.evaluate(elements =>
+      elements.filter(el => el.srcObject && !el.paused && !el.muted).length);
+    await expect.poll(playing).toBe(2);
+    const healthy = await sinks.evaluateHandle(elements => {
+      const [speaker, other] = elements.filter(element => element.srcObject && !element.muted && !element.paused);
+      if (!speaker || !other) throw Error('Expected playing microphone and screen audio');
+      const original = other.play.bind(other);
+      const stats = { restarts: 0 };
+      other.play = () => {
+        stats.restarts++;
+        return original();
+      };
       speaker.pause();
       const play = speaker.play.bind(speaker);
       speaker.play = () => {
         speaker.play = play;
         return Promise.reject(new DOMException('Gesture required', 'NotAllowedError'));
       };
+      return stats;
     });
     await video.evaluate((v: HTMLVideoElement) => {
       v.pause();
       Reflect.deleteProperty(document, 'hidden');
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    await phone.getByRole('button', { name: 'Enable voice playback' }).tap();
-    await expect.poll(() => sinks.evaluate(elements => elements.some(el => el.srcObject && !el.paused && !el.muted))).toBe(true);
+    const retry = phone.getByRole('button', { name: 'Enable voice playback' });
+    await expect(retry).toBeVisible();
+    expect(await playing()).toBe(1);
+    await retry.tap();
+    await expect.poll(playing).toBe(2);
+    expect(await healthy.evaluate(stats => stats.restarts)).toBe(0);
+    await healthy.dispose();
     await decodedScreen(phone, presenter, 0);
     const input = phone.getByRole('combobox', { name: 'Microphone', exact: true });
     await input.selectOption({ index: 1 });

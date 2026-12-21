@@ -874,6 +874,13 @@ There is no automatic redial. The next user action can open a new socket.
   This supersedes stale selected pairs until the next healthy sample.
   Temporary loss alone leaves the existing capture controls available.
   A session failure stops capture and hands off to voice recovery.
+- [Browser audio playback](../web/src/features/voice/voice-playback-machine.ts)
+  tracks each voice or screen audio element separately. Routing keeps it
+  silent. Starting and playing respect volume, local mute and deafen.
+  A failed route or play requires an explicit retry. Wake resumes only
+  previously playing elements that paused. Retry leaves healthy streams
+  alone. Switching outputs detaches the old elements permanently. Tickets
+  prevent stale completions from affecting a newer attempt.
 - [Local microphone test](../web/src/features/groups/mic-test-machine.ts)
   starts from idle or failed on an explicit request. The first sample
   changes requesting to measuring. Stop, expiry or hiding the page returns
