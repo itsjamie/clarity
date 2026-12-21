@@ -165,15 +165,24 @@ while in voice because it can include the call.
 
 #### Share a screen
 
+Sharing starts with **Video only**. To include sound, play audio in
+the application and choose **Find app audio** before sharing. Select
+one entry. The sound selection is independent of the window you pick.
+On supported Windows systems the selected process and its children
+are audible, potentially including other tabs. Linux shares one PipeWire
+playback stream. Clarity and Discord are filtered from the list. If the
+selection disappears before capture starts, choose a source again.
+
 Choose **Text** or **Motion** and select **Share screen**. Pick a
 display or window on Windows or use the system picker on Linux.
-Everyone in the call can watch. The desktop sends video only.
+Everyone in the call can watch and hear included sound.
 You can share without opening a microphone. Muting or deafening
-leaves the screen visible.
+leaves both screen and application audio running.
 
-**Pause share** stops sending frames while retaining capture.
+**Pause share** stops sending frames and sound while retaining capture.
 **Resume share** continues with the same source. **Switch source**
-stops the old share before opening the picker. Cancelling leaves
+stops the old share and clears audio before opening the picker. To
+choose new audio, stop sharing and start again. Cancelling leaves
 sharing off. **Stop sharing** releases capture. After reconnecting,
 choose a source again.
 

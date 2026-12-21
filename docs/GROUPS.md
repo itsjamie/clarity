@@ -411,8 +411,8 @@ lower the delivered quality further. The readout shows received dimensions,
 decoded frames per second, incoming video payload rate and packet loss
 when available. These measurements stay on your device.
 
-The [desktop client](NATIVE-GROUPS.md#watch-a-screen) can share video and
-receive screens with optional computer audio. Switching on desktop stops
+The [desktop client](NATIVE-GROUPS.md#share-a-screen) can share video
+with one selected application audio source and receive screens with sound. Switching on desktop stops
 the current share before opening the picker. Upgrade older clients before
 enabling shares to avoid automatic screen downloads.
 - The SFU operator can access the audio. Avoid sharing system audio in

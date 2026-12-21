@@ -279,10 +279,16 @@ do not establish a public concurrency or bandwidth guarantee.
   The second ran with microphone audio. Windows media, client and desktop
   suites passed 390 tests with 14 ignored. Linux desktop cross-check,
   workspace Clippy, browser type checking and test lint passed.
+- [x] Opt-in application audio for desktop group shares. The native
+  [interoperability lab](VOICE-LAB.md#native-interoperability) detected
+  separate application and microphone tones through LiveKit and verified
+  screen mute, pause, resume and stop. Windows process discovery offered
+  the music fixture and excluded the simulated call. The Linux desktop
+  target passed cross-compilation checks.
 - [ ] Phase 4. Exercise desktop pop-out windows and browser
-  picture-in-picture interactively. Verify real window audio isolation.
-  Verify the Windows and Linux group pickers. Add native shared audio and
-  hardware encoding. Check repeated source switches for accumulating
+  picture-in-picture interactively. Verify audio isolation with real
+  applications in the Windows and Linux group pickers.
+  Add native hardware encoding. Check repeated source switches for accumulating
   inactive SDP entries. Measure text, motion and voice under
   gaming load and constrained bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.

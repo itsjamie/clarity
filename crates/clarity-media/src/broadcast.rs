@@ -4816,7 +4816,7 @@ fn system_audio_source() -> Result<gst::Element, String> {
 }
 
 #[cfg(not(windows))]
-fn application_source(target_object: &str) -> Result<gst::Element, String> {
+pub(super) fn application_source(target_object: &str) -> Result<gst::Element, String> {
     gst::ElementFactory::make("pipewiresrc")
         .property("target-object", target_object)
         .property("do-timestamp", true)
@@ -4828,7 +4828,7 @@ fn application_source(target_object: &str) -> Result<gst::Element, String> {
 /// capture takes the process's whole tree (its children too), which is why
 /// the caller's exclusion policy checks trees before naming a target.
 #[cfg(windows)]
-fn application_source(target_object: &str) -> Result<gst::Element, String> {
+pub(super) fn application_source(target_object: &str) -> Result<gst::Element, String> {
     let process: u32 = target_object
         .parse()
         .map_err(|_| format!("`{target_object}` is not a process id"))?;

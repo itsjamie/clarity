@@ -40,7 +40,7 @@ const WAIT: Duration = Duration::from_secs(15);
 
 mod share;
 use share::Share;
-pub use share::ShareStatus;
+pub use share::{ShareAudio, ShareStatus, share_applications};
 mod quality;
 pub use clarity_media::ScreenStats;
 pub use quality::ScreenQuality;
@@ -54,6 +54,7 @@ pub enum VoiceCommand {
     Share {
         source: Box<crate::SourceConfig>,
         motion: bool,
+        audio: ShareAudio,
     },
     PauseShare(bool),
     StopShare,
@@ -1088,21 +1089,23 @@ async fn drive(
                     events.emit(VoiceEvent::Sharing(share.status()));
                 }
                 VoiceCommand::PauseShare(paused) => {
-                    if let Some((sid, track)) = share.pause(paused) {
+                    if let Some((tracks, track)) = share.pause(paused) {
                         track.pause(paused);
-                        send(socket, Out::Mute(lk::MuteTrackRequest { sid: sid.into(), muted: paused })).await?;
+                        for sid in tracks.ids() {
+                            send(socket, Out::Mute(lk::MuteTrackRequest { sid: sid.into(), muted: paused })).await?;
+                        }
                     }
                     events.emit(VoiceEvent::Sharing(share.status()));
                 }
                 command @ (VoiceCommand::Unmute | VoiceCommand::Hold(_) | VoiceCommand::Share { .. }) => {
                     let dormant = matches!(command, VoiceCommand::Share { .. });
                     let mut mode = match command {
-                        VoiceCommand::Share { source, motion } => {
+                        VoiceCommand::Share { source, motion, audio } => {
                             if !matches!(share, Share::Idle) {
                                 events.emit(VoiceEvent::Sharing(share.status()));
                                 continue;
                             }
-                            share = Share::Waiting(source, motion);
+                            share = Share::Waiting(source, motion, audio);
                             events.emit(VoiceEvent::Sharing(ShareStatus::Starting));
                             if let Ok(sender) = call.sender() {
                                 if matches!(sender.state, Publication::Active { .. } | Publication::Silent { .. }) {
@@ -1426,12 +1429,12 @@ async fn drive(
                 }
                 In::TrackPublished(track) => {
                     let sid = track.track.ok_or(INVALID)?.sid;
-                    let sdp = if matches!(share, Share::Announcing { .. }) {
-                        share.published(&track.cid, sid)?
+                    if matches!(share, Share::Announcing { .. }) {
+                        send(socket, share.published(&track.cid, sid)?).await?;
                     } else {
-                        call.sender()?.state.published(&track.cid, sid)?
-                    };
-                    share::send_offer(socket, sdp).await?;
+                        let sdp = call.sender()?.state.published(&track.cid, sid)?;
+                        share::send_offer(socket, sdp).await?;
+                    }
                 }
                 In::Answer(answer) => {
                     let sender = call.sender()?;

@@ -1,6 +1,7 @@
 use clarity_client::{
     CaptureError, CaptureRequest, CaptureStream, SourceConfig,
-    voice::{ShareStatus, VoiceCommand},
+    audio_apps::AudioApplication,
+    voice::{ShareAudio, ShareStatus, VoiceCommand, share_applications},
 };
 use clarity_identity::CaptureProfile;
 use tokio::{runtime::Handle, sync::oneshot};
@@ -71,10 +72,118 @@ impl<P> Phase<P> {
 }
 
 type Ticket = oneshot::Receiver<Result<CaptureStream, CaptureError>>;
+type Snapshot = Result<Vec<AudioApplication>, ()>;
+
+/// Off is the default for every choice. Find enters Loading, whose receiver
+/// owns the sole discovery result. A snapshot becomes Available or Unavailable.
+/// An explicit choice from that snapshot enters Selected. Reset (including
+/// cancel, switch completion or failure) drops any ticket and returns to Off.
+#[derive(Default)]
+enum Sound {
+    #[default]
+    Off,
+    Loading(oneshot::Receiver<Snapshot>),
+    Available(Vec<AudioApplication>),
+    Selected(AudioApplication),
+    Unavailable,
+}
+
+enum Choice {
+    Find(oneshot::Receiver<Snapshot>),
+    Found(Snapshot),
+    Pick(usize),
+    Reset,
+}
+
+impl Sound {
+    fn apply(&mut self, choice: Choice) {
+        *self = match (std::mem::take(self), choice) {
+            (_, Choice::Reset) => Self::Off,
+            (_, Choice::Find(rx)) => Self::Loading(rx),
+            (Self::Loading(_), Choice::Found(Ok(apps))) => Self::Available(apps),
+            (Self::Loading(_), Choice::Found(Err(_))) => Self::Unavailable,
+            (Self::Available(mut apps), Choice::Pick(i)) if i < apps.len() => {
+                Self::Selected(apps.remove(i))
+            }
+            (state, _) => state,
+        };
+    }
+
+    fn selection(&self) -> Option<&AudioApplication> {
+        match self {
+            Self::Selected(app) => Some(app),
+            _ => None,
+        }
+    }
+
+    fn label(&self) -> String {
+        self.selection().map_or_else(
+            || "Video only".into(),
+            |app| format!("Audio from {}", app.display_name()),
+        )
+    }
+
+    fn picker(&mut self, ui: &mut egui::Ui, rt: &Handle) {
+        if let Self::Loading(rx) = self {
+            match rx.try_recv() {
+                Ok(result) => self.apply(Choice::Found(result)),
+                Err(oneshot::error::TryRecvError::Closed) => self.apply(Choice::Found(Err(()))),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.label());
+            if matches!(self, Self::Loading(_)) {
+                ui.spinner();
+            } else if ui.button("Find app audio").clicked() {
+                let (tx, rx) = oneshot::channel();
+                self.apply(Choice::Find(rx));
+                let wake = ui.ctx().clone();
+                rt.spawn_blocking(move || {
+                    let _ = tx.send(share_applications().ok_or(()));
+                    wake.request_repaint();
+                });
+            }
+            if !matches!(self, Self::Off) && ui.button("Use video only").clicked() {
+                self.apply(Choice::Reset);
+            }
+        });
+        if let Self::Available(apps) = self {
+            if apps.is_empty() {
+                ui.small("Play sound in the app, then search again.");
+                return;
+            }
+            #[cfg(windows)]
+            ui.small("Shares all sound from the selected process and its children, including other tabs.");
+            #[cfg(not(windows))]
+            ui.small("Choose one playback stream to share.");
+            let mut pick = None;
+            egui::ScrollArea::vertical()
+                .id_salt("group-share-sound")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for (i, app) in apps.iter().enumerate() {
+                        if ui
+                            .button(format!("{} · {}", app.display_name(), app.serial))
+                            .clicked()
+                        {
+                            pick = Some(i);
+                        }
+                    }
+                });
+            if let Some(i) = pick {
+                self.apply(Choice::Pick(i));
+            }
+        } else if matches!(self, Self::Unavailable) {
+            ui.small("App audio unavailable. You can still share video.");
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Controls {
     phase: Phase<Ticket>,
+    sound: Sound,
     profile: CaptureProfile,
 }
 
@@ -85,6 +194,14 @@ impl Controls {
 
     pub(super) fn update(&mut self, status: ShareStatus) {
         self.phase.apply(Event::Status(status));
+        if matches!(status, ShareStatus::Idle | ShareStatus::Failed) {
+            self.sound.apply(Choice::Reset);
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.phase.apply(Event::Cancel);
+        self.sound.apply(Choice::Reset);
     }
 
     pub(super) fn label(&self) -> &'static str {
@@ -123,17 +240,25 @@ impl Controls {
             if matches!(self.phase, Phase::Failed) {
                 ui.label("Screen sharing failed. Choose a source to try again.");
             }
+            self.sound.picker(ui, rt);
             ui.horizontal_wrapped(|ui| {
                 for profile in [CaptureProfile::Text, CaptureProfile::Motion] {
                     ui.selectable_value(&mut self.profile, profile, profile.title());
                 }
                 if ui
-                    .add_enabled(stable, egui::Button::new("Share screen"))
+                    .add_enabled(
+                        stable
+                            && matches!(
+                                self.sound,
+                                Sound::Off | Sound::Selected(_) | Sound::Unavailable
+                            ),
+                        egui::Button::new("Share screen"),
+                    )
                     .clicked()
                 {
                     self.phase.apply(Event::Choose);
                 }
-                ui.small("Video only · Visible to everyone in this call");
+                ui.small("Visible to everyone in this call");
             });
         }
         if matches!(self.phase, Phase::Choosing) {
@@ -186,11 +311,11 @@ impl Controls {
                 self.phase
                     .apply(Event::List(clarity_client::capture_sources()));
             } else if ui.button("Cancel selection").clicked() {
-                self.phase.apply(Event::Cancel);
+                self.cancel();
             }
         }
         if matches!(self.phase, Phase::Opening(_)) && ui.button("Cancel selection").clicked() {
-            self.phase.apply(Event::Cancel);
+            self.cancel();
         }
         if let Phase::Opening(rx) = &mut self.phase {
             match rx.try_recv() {
@@ -200,9 +325,14 @@ impl Controls {
                     return Some(VoiceCommand::Share {
                         source: Box::new(SourceConfig::Screen(stream)),
                         motion: self.profile == CaptureProfile::Motion,
+                        audio: self
+                            .sound
+                            .selection()
+                            .cloned()
+                            .map_or(ShareAudio::Off, ShareAudio::Application),
                     });
                 }
-                Ok(Err(CaptureError::Cancelled)) => self.phase.apply(Event::Cancel),
+                Ok(Err(CaptureError::Cancelled)) => self.cancel(),
                 Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
                     self.update(ShareStatus::Failed)
                 }
@@ -215,9 +345,10 @@ impl Controls {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
-                "{}{} · Video only",
+                "{}{} · {}",
                 self.profile.title(),
-                self.label()
+                self.label(),
+                self.sound.label()
             ));
             if matches!(self.phase, Phase::Live | Phase::Paused) {
                 let pause = matches!(self.phase, Phase::Live);
@@ -253,6 +384,56 @@ mod tests {
     use super::*;
     use Event::*;
     use ShareStatus as S;
+
+    fn application() -> AudioApplication {
+        AudioApplication {
+            serial: 42,
+            binary: Some("media".into()),
+            label: "Music".into(),
+        }
+    }
+
+    #[test]
+    fn sound_requires_an_explicit_choice_from_the_current_snapshot() {
+        let mut sound = Sound::default();
+        assert!(sound.selection().is_none());
+        let (tx, rx) = oneshot::channel();
+        sound.apply(Choice::Find(rx));
+        sound.apply(Choice::Reset);
+        assert!(tx.send(Ok(vec![application()])).is_err());
+        sound.apply(Choice::Found(Ok(vec![application()])));
+        assert!(matches!(sound, Sound::Off));
+        sound.apply(Choice::Find(oneshot::channel().1));
+        sound.apply(Choice::Found(Err(())));
+        assert!(matches!(sound, Sound::Unavailable));
+        sound.apply(Choice::Find(oneshot::channel().1));
+        sound.apply(Choice::Found(Ok(vec![application()])));
+        sound.apply(Choice::Pick(1));
+        assert!(sound.selection().is_none());
+        sound.apply(Choice::Pick(0));
+        assert_eq!(sound.selection(), Some(&application()));
+        sound.apply(Choice::Find(oneshot::channel().1));
+        assert!(sound.selection().is_none());
+    }
+
+    #[test]
+    fn switch_cancel_and_failure_clear_audio_consent() {
+        let mut controls = Controls {
+            phase: Phase::Live,
+            sound: Sound::Selected(application()),
+            ..Default::default()
+        };
+        controls.phase.apply(Switch);
+        controls.update(S::Stopping);
+        controls.update(S::Idle);
+        assert!(matches!(controls.sound, Sound::Off));
+        controls.sound = Sound::Selected(application());
+        controls.cancel();
+        assert!(matches!(controls.sound, Sound::Off));
+        controls.sound = Sound::Selected(application());
+        controls.update(S::Failed);
+        assert!(matches!(controls.sound, Sound::Off));
+    }
 
     #[test]
     fn switch_waits_for_stop_and_never_reuses_a_permission() {

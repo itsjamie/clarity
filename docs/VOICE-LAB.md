@@ -246,9 +246,24 @@ The native peer begins listening with no publisher. After 21 seconds
 it requests fresh TURN credentials for a screen-first publisher.
 Chromium checks decoded synthetic Text frames with zero audio energy,
 pause, resume and removal. A second Motion share exercises the same
-connection with an active microphone. Both stops must leave voice
-connected. These checks use software VP8 and bypass the system picker. The
-initial credentials lived for 20 seconds. The browser
+connection with an active microphone. A third share includes a separate
+880 Hz Opus track. Chromium checks decoded sound on playing elements, turns the
+screen volume down and up, pauses and resumes, then stops the share.
+The 440 Hz microphone must stay audible when the screen is silent.
+The microphone has automatic gain and noise suppression when supported.
+The test requires a peak above -55 dB and 15 dB above nearby bins on a
+playing, unmuted sink. The display tone must exceed -32 dB.
+All stops must leave voice connected. These checks use software VP8
+and bypass the system picker. Both Opus tracks use payload type 111.
+A separate mapping of 112 for screen audio passed local negotiation
+but failed the Chromium tone check through LiveKit.
+
+The Windows application exclusion test runs two real playback processes.
+It checks that the group picker offers the music process and excludes
+the simulated Clarity call. It separately measures decoded tones through
+the guest broadcast path. This does not exercise the group picker UI.
+
+The initial credentials lived for 20 seconds. The browser
 observed silence on native mute and deafen, continued silence on
 undeafen and new audio after explicit unmute. Native sample checks
 verified local volume zero and restoration. The native peer also observed

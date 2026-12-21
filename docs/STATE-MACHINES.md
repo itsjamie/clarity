@@ -559,8 +559,10 @@ There is no automatic redial. The next user action can open a new socket.
   A direct local candidate ends the attempt. Relay candidate notifications
   are diagnostic only and never advance the ICE state.
 - [Native share](../crates/clarity-client/src/voice/share.rs) waits for
-  publisher ICE, announces the screen ID and sends its offer after the
-  matching acknowledgement. The answer makes it Live. Pause gates frames
+  publisher ICE and revalidates any selected audio source. Pending Video
+  waits for a matching acknowledgement. With sound, Pending Sound retains
+  the video ID while registering a second track. Both use the same
+  deadline. The final acknowledgement sends a single offer. The answer makes it Live. Pause gates frames
   and resume keeps the same track. Stop discards a waiting source or
   silences a pending offer until its answer, then removes the track.
   The removal answer returns to Idle. Negotiation timeout retires the
@@ -570,6 +572,10 @@ There is no automatic redial. The next user action can open a new socket.
   Starting. Cancel discards the picker receiver. Only the current call
   can report Live or Paused. Switch waits for Idle after stopping before
   choosing again. Stop ignores late successful starts.
+  Sound starts Off. Find enters Loading with a dedicated receiver,
+  then Available or Unavailable. An explicit choice enters Selected.
+  Cancel, failure, switching or stopping clears the choice and retires
+  outstanding discovery. Pause gates both tracks and retains the choice.
 - [Native voice rate](../crates/clarity-media/src/voice_tx/rate.rs)
   starts Initial at 32 kbps. Full keeps that target while recording the
   last receiver report. Loss of at least 13/256 lowers the target by

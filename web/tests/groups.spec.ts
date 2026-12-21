@@ -556,6 +556,50 @@ async function decodedScreen(viewer: Page, account: string, channel: 0 | 1 | 2) 
   await expect.poll(frames).toBeGreaterThan(await frames());
 }
 
+async function observeSinks(viewer: Page) {
+  // Observe the actual HTML sinks before requesting display audio.
+  const sinks = await viewer.evaluateHandle(() => {
+    const elements: HTMLAudioElement[] = [];
+    window.Audio = new Proxy(window.Audio, {
+      construct(target, args) {
+        const element = Reflect.construct(target, args) as HTMLAudioElement;
+        elements.push(element);
+        return element;
+      },
+    });
+    return elements;
+  });
+  const measure = (hz: number) => sinks.evaluate(async (elements, frequency) => {
+    const context = new AudioContext();
+    try {
+      const analysers = elements.flatMap(element => {
+        if (element.muted || element.paused || !(element.srcObject instanceof MediaStream)) return [];
+        const analyser = context.createAnalyser();
+        analyser.smoothingTimeConstant = 0;
+        context.createMediaStreamSource(element.srcObject).connect(analyser);
+        return [analyser];
+      });
+      await new Promise(resolve => setTimeout(resolve, 180));
+      return analysers.map(analyser => {
+        const bins = new Float32Array(analyser.frequencyBinCount);
+        analyser.getFloatFrequencyData(bins);
+        const index = Math.round(frequency * analyser.fftSize / context.sampleRate);
+        return { peak: bins[index]!, side: Math.max(bins[index - 5]!, bins[index + 5]!) };
+      });
+    } finally {
+      await context.close();
+    }
+  }, hz);
+  const tone = async (hz: number) => (await measure(hz)).some(({ peak }) => peak > -32);
+  // The native mic passes through echo and noise suppression and automatic
+  // gain. Check for a distinct 440 Hz peak above the surrounding spectrum.
+  const expectMic = () => expect.poll(async () => {
+    const levels = await measure(440);
+    return levels.some(({ peak, side }) => peak > -55 && peak > side + 15) || levels;
+  }, { message: 'Expected a distinct decoded microphone tone' }).toBe(true);
+  return { sinks, tone, expectMic };
+}
+
 async function watchNewShare(viewer: Page) {
   const button = viewer.getByRole('button', { name: /^Watch / });
   await expect(button).toHaveCount(1);
@@ -604,18 +648,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     const second = peers[1]!;
     const viewer = peers[2]!;
     const listener = peers[3]!;
-    // Observe the actual HTML sinks before requesting display audio.
-    const sinks = await viewer.evaluateHandle(() => {
-      const elements: HTMLAudioElement[] = [];
-      window.Audio = new Proxy(window.Audio, {
-        construct(target, args) {
-          const element = Reflect.construct(target, args) as HTMLAudioElement;
-          elements.push(element);
-          return element;
-        },
-      });
-      return elements;
-    });
+    const { sinks, tone } = await observeSinks(viewer);
     await installDisplay(page, 'red');
     await installDisplay(second, 'lime');
     await page.getByRole('checkbox', { name: 'Include computer audio' }).check();
@@ -628,26 +661,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     const original = await voiceVolume.inputValue();
     // The display oscillator is 440 Hz. Require decoded PCM at that
     // frequency on a playing sink, independent of the speech tracks.
-    await expect.poll(() => sinks.evaluate(async elements => {
-      const context = new AudioContext();
-      try {
-        const analysers = elements.flatMap(element => {
-          if (element.muted || element.paused || !(element.srcObject instanceof MediaStream)) return [];
-          const analyser = context.createAnalyser();
-          analyser.smoothingTimeConstant = 0;
-          context.createMediaStreamSource(element.srcObject).connect(analyser);
-          return [analyser];
-        });
-        await new Promise(resolve => setTimeout(resolve, 180));
-        return analysers.some(analyser => {
-          const bins = new Float32Array(analyser.frequencyBinCount);
-          analyser.getFloatFrequencyData(bins);
-          return bins[Math.round(440 * analyser.fftSize / context.sampleRate)]! > -32;
-        });
-      } finally {
-        await context.close();
-      }
-    }), { timeout: 10_000, message: 'Expected a decoded 440 Hz display tone' }).toBe(true);
+    await expect.poll(() => tone(440), { timeout: 10_000, message: 'Expected a decoded 440 Hz display tone' }).toBe(true);
     await volume.press('Home');
     await expect(volume).toHaveValue('0');
     await expect(voiceVolume).toHaveValue(original);
@@ -828,7 +842,8 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await expect.poll(() => current().includes(event) || current().includes('Ended') || current().includes('Sharing(Failed)'), { timeout: 18_000, message: 'Expected ' + event }).toBe(true);
     expect(current()).toContain(event);
   };
-  const nativeScreen = async (command: 'share' | 'motion') => {
+  const { tone, expectMic } = await observeSinks(page);
+  const nativeScreen = async (command: 'share' | 'motion' | 'sound') => {
     const mark = read().length;
     peer.stdin.write(command + '\n');
     await wait('Sharing(Live)', mark);
@@ -837,19 +852,42 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     const frames = () => video.evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);
     await expect(video).toBeVisible();
     await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
-    if (command === 'share') {
-      expect(await receivedEnergy(page)).toBe(0);
+    if (command === 'sound') {
+      const volume = page.getByRole('slider', { name: 'Screen volume for ' + account });
+      const speech = page.getByRole('slider', { name: 'Volume for ' + account, exact: true });
+      const before = await speech.inputValue();
+      // The synthetic microphone is 440 Hz and the selected app is 880 Hz.
+      await expect.poll(() => tone(880), { timeout: 10_000, message: 'Expected decoded native app audio' }).toBe(true);
+      await volume.press('Home');
+      await expect(volume).toHaveValue('0');
+      await expect.poll(() => tone(880)).toBe(false);
+      await expectMic();
+      await expect(speech).toHaveValue(before);
+      await volume.press('End');
+      await expect.poll(() => tone(880)).toBe(true);
+    }
+    if (command !== 'motion') {
+      if (command === 'share') expect(await receivedEnergy(page)).toBe(0);
       peer.stdin.write('pause-screen\n');
       await wait('Sharing(Paused)', mark);
       await expect(video).toHaveCount(0);
+      if (command === 'sound') {
+        await expect.poll(() => tone(880)).toBe(false);
+        await expectMic();
+      }
       peer.stdin.write('resume-screen\n');
       await expect(video).toBeVisible();
       await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
     }
+    if (command === 'sound') await expect.poll(() => tone(880)).toBe(true);
     peer.stdin.write('stop-screen\n');
     await wait('Sharing(Idle)', mark);
     await expect(video).toHaveCount(0);
     await expect(page.getByRole('button', { name: /^Watch / })).toHaveCount(0);
+    if (command === 'sound') {
+      await expect.poll(() => tone(880)).toBe(false);
+      await expectMic();
+    }
     expect(read().slice(mark)).not.toContain('Recovering');
   };
   try {
@@ -1023,6 +1061,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
     const talking = await receivedEnergy(page);
     await nativeScreen('motion');
+    await nativeScreen('sound');
     await expect.poll(() => receivedEnergy(page)).toBeGreaterThan(talking);
     const remoteMuted = group.locator('span').filter({ hasText: /^Muted$/u });
     await expect(remoteMuted).toHaveCount(0);
