@@ -260,6 +260,31 @@ These checks exercise stored permissions. Repeat authorization checks
 with signed-in test accounts before cutover. The temporary passphrase
 and local copy do not exercise operator key custody or off-host storage.
 
+### Two-host encrypted recovery drill
+
+Use an authorized Linux test host with batch SSH access and executable
+temporary storage under `/var/tmp`. Both systems need Python 3.10+ with
+SQLite 3.37+, GnuPG 2.2+ and `gpgconf`. The source needs tar and gzip.
+Build the Linux and destination servers from the same checkout. On
+Windows with OpenSSH and GnuPG on PATH, substitute the SSH alias and
+binary paths in this example.
+
+```powershell
+python scripts/test-offhost-recovery.py staging target/x86_64-unknown-linux-gnu/release/clarity-server target/debug/clarity-server.exe
+```
+
+The script sends the Linux binary, synthetic fixture, migrations and a
+one-time public key to the host. The source snapshots a database with
+an open WAL connection, verifies it and encrypts it for the destination.
+The destination checks the decrypted bytes and restores to a fresh file,
+then checks message and attachment contents, roles, a ban and code retirement.
+Both temporary directories are removed on normal exit.
+
+Use only synthetic data. The disposable private key has no passphrase and
+the digest travels over the same SSH connection as the encrypted archive.
+This tests transfer and portability. Operator recovery still requires
+independent backup records, retained keys and actual off-host storage.
+
 ### Live writes when disk space runs out
 
 On Linux with local Docker, run the following from the repository root.

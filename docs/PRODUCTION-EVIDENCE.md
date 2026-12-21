@@ -1035,6 +1035,14 @@ refresh. These delays remain visible even when recovery succeeds.
   job and passed after retry. Both healthy checks verified 29 dashboard
   queries and 10 inactive rules. The drill used synthetic job results
   without sending notifications or transferring backup data.
+- [x] Phase 6. [Two-host encrypted recovery](GROUP-RECOVERY.md#two-host-encrypted-recovery-drill).
+  A Linux server build on Hetzner snapshotted synthetic schema 15 data
+  with an open WAL connection. Windows decrypted the archive, verified
+  its digest and restored it with the native server CLI. The message,
+  294,912-byte attachment, owner, moderator and ban survived. One invitation
+  and one recovery code were present before restore and absent afterwards.
+  Both hosts discarded their temporary directories. The drill used a
+  disposable recipient key and did not access operator backups.
 - [x] Phase 6. [Optional voice overlay](DEPLOYMENT.md#optional-group-voice).
   In a disposable Hetzner project on 2026-12-21, ten Chromium profiles
   on one Windows host exchanged synthetic audio and watched two shares
