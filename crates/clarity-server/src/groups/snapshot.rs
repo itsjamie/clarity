@@ -28,8 +28,15 @@ pub fn command(args: &[OsString]) -> Result<()> {
             dst.as_ref(),
             hash.to_str().context("invalid SHA-256")?,
         )?,
+        [flag, src, dst, hash] if flag == "--groups-restore-retire-codes" => {
+            restore_retiring_codes(
+                src.as_ref(),
+                dst.as_ref(),
+                hash.to_str().context("invalid SHA-256")?,
+            )?
+        }
         _ => anyhow::bail!(
-            "expected --groups-backup SOURCE NEW_FILE, --groups-verify SNAPSHOT SHA256 or --groups-restore SNAPSHOT NEW_FILE SHA256"
+            "expected --groups-backup SOURCE NEW_FILE, --groups-verify SNAPSHOT SHA256, --groups-restore SNAPSHOT NEW_FILE SHA256 or --groups-restore-retire-codes SNAPSHOT NEW_FILE SHA256"
         ),
     };
     println!("{digest}");
@@ -140,7 +147,7 @@ pub(super) fn backup(source: &Path, destination: &Path) -> Result<String> {
     stage.publish(destination, None)
 }
 
-pub(super) fn restore(source: &Path, destination: &Path, expected: &str) -> Result<String> {
+fn stage_restore(source: &Path, destination: &Path, expected: &str) -> Result<Stage> {
     validate_digest(expected)?;
     ensure!(source.is_file(), "missing backup");
     standalone(source)?;
@@ -148,8 +155,30 @@ pub(super) fn restore(source: &Path, destination: &Path, expected: &str) -> Resu
     let mut input = File::open(source)?;
     let mut output = OpenOptions::new().write(true).open(&stage.0)?;
     io::copy(&mut input, &mut output)?;
-    drop(output);
-    stage.publish(destination, Some(expected))
+    Ok(stage)
+}
+
+pub(super) fn restore(source: &Path, destination: &Path, expected: &str) -> Result<String> {
+    stage_restore(source, destination, expected)?.publish(destination, Some(expected))
+}
+
+/// A one-use code spent after backup would otherwise become usable again.
+/// Verify the staged bytes before mutation. Never publish a partially
+/// reconciled copy or change the operator's original snapshot.
+fn restore_retiring_codes(source: &Path, destination: &Path, expected: &str) -> Result<String> {
+    let stage = stage_restore(source, destination, expected)?;
+    verify_archive(&stage.0, expected)?;
+    let mut db = open(&stage.0, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM invites", [])?;
+    // Recovery tokens first appeared in schema 3. Do not migrate during restore.
+    if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, usize>(0))? >= 3 {
+        tx.execute("DELETE FROM recovery_tokens", [])?;
+    }
+    tx.commit()?;
+    db.close().map_err(|(_, error)| error)?;
+    stage.publish(destination, None)
 }
 
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -259,6 +288,13 @@ mod tests {
                 verify_archive(&dest, &digest.to_uppercase()).unwrap(),
                 digest
             );
+            let restored = source.with_extension("retired");
+            let output = restore_retiring_codes(&dest, &restored, &digest).unwrap();
+            let (copy, version) = verified_snapshot(&restored).unwrap();
+            assert_eq!(version, index + 1);
+            drop(copy);
+            assert_eq!(verify_archive(&restored, &output).unwrap(), output);
+            fs::remove_file(restored).unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -294,6 +330,9 @@ mod tests {
         let digest = backup(&db, &archive).unwrap();
         assert!(backup(&db, &archive).is_err());
         assert!(restore(&archive, &db, &digest).is_err());
+        assert!(restore_retiring_codes(&archive, &db, &digest).is_err());
+        assert!(restore_retiring_codes(&archive, &dest, &"0".repeat(64)).is_err());
+        assert!(!dest.exists());
         for suffix in SIDECARS {
             let stale = sidecar(&dest, suffix);
             fs::write(&stale, b"preserve").unwrap();

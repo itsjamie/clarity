@@ -1,6 +1,6 @@
 # Backing up and restoring private groups
 
-The server binary includes three offline commands. They run without a web
+The server binary includes four offline commands. They run without a web
 server or service credentials. Use the binary from a verified release
 that includes these commands and supports the database version.
 
@@ -19,8 +19,16 @@ that includes these commands and supports the database version.
 - `clarity-server --groups-restore SNAPSHOT NEW_FILE SHA256` copies a
   standalone snapshot and checks its SHA-256 against the trusted backup
   record. A copy of a live main file can omit committed transactions.
-  Only use output from the backup command.
-- All three check the expected schema, SQLite integrity and foreign
+  Only use output from the backup command. This exact copy retains codes
+  that might have been consumed or revoked after the snapshot. Keep it
+  isolated for inspection.
+- `clarity-server --groups-restore-retire-codes SNAPSHOT NEW_FILE SHA256`
+  verifies a private copy including attachment checks, then removes all
+  pending group invitations and account recovery codes in one transaction
+  before publishing it. Use this mode for service recovery. Its printed
+  digest identifies the new file and can differ from the backup digest.
+  Keep both digests. The original backup remains unchanged.
+- All four check the expected schema, SQLite integrity and foreign
   keys. They print the file's lowercase SHA-256 on success.
   Restore preserves the exact schema version. Normal app startup migrates it.
 
@@ -111,7 +119,10 @@ monthly. Never print credentials or database rows into CI logs.
    `image` to the tool image ID and `digest` to the separately recorded
    checksum. For a clean host, load and verify the matching release
    bundles using [the release guide](RELEASING.md).
-2. Verify the retrieved snapshot and restore to a new named volume.
+2. Confirm account owners still have a trusted primary or replacement
+   device. Retiring codes also invalidates unused recovery codes. Someone
+   who lost their only controlling key may need a new account and a fresh
+   invitation. Verify the retrieved snapshot and restore to a new named volume.
    The runtime image supplies the private
    /data directory owned by 10001. Verify ownership before proceeding
    if using another volume driver.
@@ -128,8 +139,11 @@ docker volume create "$fresh"
 restored=$(docker run --rm --network none --read-only --cap-drop ALL \
   --mount "type=volume,src=$fresh,dst=/data" \
   --mount "type=bind,src=$out,dst=/backup,readonly" \
-  "$image" --groups-restore /backup/groups.db /data/groups.sqlite3 "$digest")
-test "$restored" = "$digest"
+  "$image" --groups-restore-retire-codes /backup/groups.db /data/groups.sqlite3 "$digest")
+verified=$(docker run --rm --network none --read-only --cap-drop ALL \
+  --mount "type=volume,src=$fresh,dst=/data,readonly" \
+  "$image" --groups-verify /data/groups.sqlite3 "$restored")
+test "$verified" = "$restored"
 ```
 
 3. Export `CLARITY_GROUPS_VOLUME="$fresh"` and use the checked-in
@@ -147,9 +161,12 @@ test "$restored" = "$digest"
    message search, attachment download and a rejected unauthorized read
    with designated test identities. Check deletion and expiry. A snapshot
    predating a ban, block, revocation or recovery can restore old authority.
-   Reconcile changes with the operator's incident record, retire outstanding
-   invitations and recovery codes and reapply removals **before** opening
-   access. Keep the service private if you cannot establish current access.
+   Retiring codes does not change existing controllers, linked devices,
+   memberships or bans. A key replaced after the snapshot can control the
+   account again. Reconcile changes with the operator's incident record
+   and reapply removals **before** opening access. Keep the service private
+   if you cannot establish current access. Ask verified account owners to
+   issue fresh recovery codes and replace any invitations still needed.
    A restored member can download an old file immediately with its message
    ID, even without a new invitation. For a designated test account removed
    after the backup, repeat the denial checks after reapplying the removal
@@ -185,14 +202,16 @@ the operator's off-host keys or replace an actual release rehearsal.
 
 ### Authenticated recovery drill
 
-Run `cargo test --locked -p clarity-server --test presence restored_access`.
+Run `cargo test --locked -p clarity-server --test presence attachments::recovery`.
 The [test](../crates/clarity-server/tests/presence/recovery.rs) signs in
 four disposable identities over loopback. It snapshots the live database
 with the CLI, bans a second member, shuts down, verifies the snapshot and
 restores it to a new file. A ban recorded before the backup still applies.
 The later ban only takes effect on the restored server when a moderator
 reapplies it. The test checks an existing connection, fresh sign-ins,
-file access by message ID and a second restart. No production data or
+file access by message ID and a second restart. A second scenario spends
+an invitation and recovery code after backup, rejects both after restore
+and exercises newly issued replacements. No production data or
 credentials are required.
 
 ### Disposable Compose recovery drill

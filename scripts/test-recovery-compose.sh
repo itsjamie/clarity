@@ -57,6 +57,7 @@ start() {
   return 1
 }
 restore() {
+  local digest restored checked
   CLARITY_GROUPS_VOLUME="$project-$1"
   if docker volume inspect "$CLARITY_GROUPS_VOLUME" >/dev/null 2>&1; then exit 1; fi
   docker volume create "$CLARITY_GROUPS_VOLUME" >/dev/null
@@ -66,7 +67,9 @@ restore() {
   chmod 644 "$work/input.db"
   digest=$(cat "$work/$2.sha")
   test "$(tool --groups-verify /input.db "$digest")" = "$digest"
-  test "$(tool --groups-restore /input.db /data/groups.sqlite3 "$digest")" = "$digest"
+  restored=$(tool --groups-restore-retire-codes /input.db /data/groups.sqlite3 "$digest")
+  checked=$(tool --groups-verify /data/groups.sqlite3 "$restored")
+  test "$checked" = "$restored"
 }
 snapshot() {
   local digest
@@ -80,6 +83,8 @@ db = sqlite3.connect(sys.argv[1])
 version = db.execute("PRAGMA user_version").fetchone()[0]
 if version != int(sys.argv[2]):
     sys.exit("Wrong schema after startup")
+if db.execute("SELECT 1 FROM invites UNION ALL SELECT 1 FROM recovery_tokens").fetchone():
+    sys.exit("Restored a stale invitation or recovery code")
 if db.execute("SELECT body FROM channel_messages").fetchall() != [("synthetic post",)]:
     sys.exit("Lost history")
 if db.execute("SELECT owner FROM groups").fetchall() != [("clr-AAAA-AAAA",)] or \
@@ -105,6 +110,9 @@ for version in (14, 15):
         db.execute("INSERT INTO identities VALUES(?,?)", (code, os.urandom(32)))
     db.execute("INSERT INTO members VALUES('group','clr-BBBB-BBBB',1)")
     db.execute("INSERT INTO bans VALUES('group','clr-CCCC-CCCC')")
+    db.execute("""INSERT INTO invites(id,group_id,issuer,digest,expires_at)
+        VALUES('pending','group','clr-AAAA-AAAA',?,4102444800)""", (os.urandom(32),))
+    db.execute("INSERT INTO recovery_tokens VALUES('clr-BBBB-BBBB',?)", (os.urandom(32),))
     db.commit()
     db.close()
     path.with_suffix(".sha").write_text(hashlib.sha256(path.read_bytes()).hexdigest())

@@ -607,6 +607,16 @@ do not establish a public concurrency or bandwidth guarantee.
   ban needed replay. Until then the member could read and download again.
   After replay both bans survived a restart and the moderator still received
   the original file bytes. These checks used synthetic identities and data.
+- [x] Phase 6. [Retire codes on restore](GROUP-RECOVERY.md).
+  The service restore command passed all 15 schema versions. Authenticated
+  test clients on Windows spent an invitation and an account recovery code
+  after backup. The restored server rejected both and accepted fresh
+  replacements. The original archive still verified. On isolated Hetzner
+  storage the Linux build rejected damaged input without publishing a file,
+  failed safely on a full 64 KiB volume and succeeded on an 8 MiB retry.
+  The Compose drill cleared codes while retaining history, roles, bans
+  and attachment bytes. Existing devices and controllers still require
+  reconciliation against the operator's records.
 - [ ] Phase 6. Rehearse a clean host with the operator's encrypted backup and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and

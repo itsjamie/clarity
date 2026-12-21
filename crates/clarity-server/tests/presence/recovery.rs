@@ -30,16 +30,90 @@ fn backup(live: &Path, archive: &Path) -> String {
 }
 
 fn restore(archive: &Path, fresh: &Path, digest: &str) {
-    for action in ["--groups-verify", "--groups-restore"] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_clarity-server"));
-        command.arg(action).arg(archive);
-        if action == "--groups-restore" {
-            command.arg(fresh);
-        }
-        let result = command.arg(digest).output().unwrap();
-        assert!(result.status.success(), "{action} failed");
-        assert_eq!(std::str::from_utf8(&result.stdout).unwrap().trim(), digest);
+    let cli = || Command::new(env!("CARGO_BIN_EXE_clarity-server"));
+    let result = cli()
+        .arg("--groups-restore-retire-codes")
+        .arg(archive)
+        .arg(fresh)
+        .arg(digest)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "restore failed");
+    let output = std::str::from_utf8(&result.stdout).unwrap().trim();
+    for (path, hash) in [(archive, digest), (fresh, output)] {
+        let check = cli()
+            .arg("--groups-verify")
+            .arg(path)
+            .arg(hash)
+            .output()
+            .unwrap();
+        assert!(check.status.success(), "verification failed");
+        assert_eq!(std::str::from_utf8(&check.stdout).unwrap().trim(), hash);
     }
+}
+
+async fn recovery(owner: &mut ClientWebSocket) -> Cmd {
+    let GroupReply::RecoveryIssued { token } = run(owner, Cmd::IssueRecovery).await.unwrap() else {
+        panic!("missing recovery code")
+    };
+    Cmd::Recover { token }
+}
+
+#[tokio::test]
+async fn restore_retires_spent_codes_and_accepts_only_fresh_ones() {
+    let root = std::env::temp_dir().join(format!("clarity-codes-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let live = root.join("live.db");
+    let archive = root.join("snapshot.db");
+    let fresh = root.join("restored.db");
+    let [owner, guest, replacement] = std::array::from_fn(|_| Identity::new());
+    let (server, state) = start(&live, &owner).await;
+    let mut admin = login(&server, &owner).await;
+    run(
+        &mut admin,
+        Cmd::Create {
+            name: "Friends".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let group = list(&mut admin).await.remove(0).id;
+    let join = Cmd::Redeem {
+        token: invite(&mut admin, &group).await,
+    };
+    let recover = recovery(&mut admin).await;
+    let digest = backup(&live, &archive);
+    run(&mut login(&server, &guest).await, join.clone())
+        .await
+        .unwrap();
+    run(&mut login(&server, &replacement).await, recover.clone())
+        .await
+        .unwrap();
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
+    drop((server, state, admin));
+
+    restore(&archive, &fresh, &digest);
+    let (server, state) = start(&fresh, &owner).await;
+    let mut visitor = login(&server, &guest).await;
+    let mut device = login(&server, &replacement).await;
+    assert_eq!(
+        run(&mut visitor, join).await,
+        Err(GroupError::InvalidInvite)
+    );
+    assert_eq!(run(&mut device, recover).await, Err(GroupError::Forbidden));
+    let mut admin = login(&server, &owner).await;
+    assert!(list(&mut admin).await[0].invites.is_empty());
+    let token = invite(&mut admin, &group).await;
+    run(&mut visitor, Cmd::Redeem { token }).await.unwrap();
+    let reply = run(&mut device, recovery(&mut admin).await).await.unwrap();
+    assert!(
+        matches!(reply, GroupReply::Recovered { public_key } if public_key == owner.public_key_b64())
+    );
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
+    drop((server, state, admin, visitor, device));
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn search(fetch: &FileRequest) -> Cmd {

@@ -45,9 +45,9 @@ def schema(db, through=None):
 
 def disk_full(image, source, digest):
     """Exercise actual ENOSPC without filling a host filesystem."""
-    for action in ("backup", "restore"):
+    for action in ("backup", "restore", "restore-retire-codes"):
         args = ["--groups-" + action, "/source.db", "/out/result.db"]
-        if action == "restore":
+        if action != "backup":
             args.append(digest)
         for size in ("64k", "8m"):
             result = subprocess.run([
@@ -103,6 +103,15 @@ def verify_contents(binary, archive, digest):
             elif (result.returncode != 1 or result.stdout or
                   result.stderr.strip() != b"Error: " + reason):
                 raise RuntimeError("unexpected snapshot verification failure mode")
+            if reason is not None:
+                dest = copy.with_name("rejected.db")
+                rejected = subprocess.run(
+                    [binary, "--groups-restore-retire-codes", copy, dest, expected],
+                    capture_output=True, timeout=30)
+                if (rejected.returncode != 1 or rejected.stdout or dest.exists() or
+                        rejected.stderr.strip() != b"Error: " + reason or
+                        list(copy.parent.glob(".clarity-*"))):
+                    raise RuntimeError("restore failed to reject invalid input cleanly")
             if copy.read_bytes() != before or list(copy.parent.glob("check.db-*")):
                 raise RuntimeError("verification modified the snapshot or created sidecars")
     print("Passed read-only checks for checksum, attachments, expiry and conflicting access")

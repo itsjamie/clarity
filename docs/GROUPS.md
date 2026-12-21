@@ -79,6 +79,11 @@ configured for creation could then create new groups. Leaving the last
 group invalidates the recovery code. Without a valid code or the primary
 key, access to the account cannot be recovered through this flow.
 
+After a server restore, the [service recovery procedure](GROUP-RECOVERY.md)
+invalidates pending invitations and recovery codes across all groups.
+Confirm your linked devices and create a new recovery code from your
+trusted primary. Ask a group manager for a fresh invitation if needed.
+
 ## Online roster
 
 **Show me online from this device** is off by default. Enable it separately
