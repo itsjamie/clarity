@@ -193,6 +193,13 @@ do not establish a public concurrency or bandwidth guarantee.
   scans retired the call. Synthetic GStreamer capture errors closed gain
   before error delivery with and without the shared echo pipeline. A late
   open could not restore gain. See [desktop routing](NATIVE-GROUPS.md#voice).
+- [x] Phase 2. Three Windows loopback [relay process restarts](VOICE-LAB.md#relay-process-restart)
+  with two Chromium profiles stopped both synthetic microphone tracks
+  and cleared connected indicators in 14–16 ms. Both profiles rejoined
+  muted in 3,965–3,991 ms including a deliberate three-second hold.
+  Group sockets stayed open. No fresh capture occurred before manual
+  unmute. Both unmute actions and detection of rising received audio
+  energy in both directions took another 442–460 ms.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

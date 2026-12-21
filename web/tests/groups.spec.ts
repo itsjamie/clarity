@@ -2,6 +2,7 @@ import { sustainCall } from './voice-soak';
 import { advancingMics, checkTextSwitch, exerciseLink, glyphFidelity, identifyMics, verifyMediaPath, viewerLink } from './voice-link';
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, replaceRoutes, voicePath } from './voice-helper';
 import { expect, test, type Page } from '@playwright/test';
@@ -540,6 +541,98 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
   } finally {
     await friend.close();
+  }
+});
+
+test('voice relay process restart releases both microphones until explicit unmute', async ({ page, browser, baseURL }) => {
+  const config = process.env.CLARITY_RESTART_CONFIG;
+  test.skip(!config, 'Requires the isolated --restart lab');
+  test.setTimeout(100_000);
+  const binary = resolve('../target/voice-lab', process.platform === 'win32' ? 'livekit-server.exe' : 'livekit-server');
+  const start = () => spawn(binary, ['--bind', '127.0.0.1'], {
+    windowsHide: true, stdio: 'ignore', env: { ...process.env, LIVEKIT_CONFIG: config },
+  });
+  const other = await browser.newPage({ baseURL });
+  const users = [page, other];
+  let relay = start();
+  async function ready() {
+    await once(relay, 'spawn');
+    await expect.poll(async () => {
+      if (relay.exitCode !== null) throw new Error('Disposable voice relay exited');
+      return fetch('http://127.0.0.1:17880/', { signal: AbortSignal.timeout(500) })
+        .then(response => response.ok).catch(() => false);
+    }, { timeout: 12_000 }).toBe(true);
+  }
+  async function stop() {
+    if (relay.exitCode !== null || relay.signalCode !== null) return;
+    const exited = once(relay, 'exit');
+    relay.kill('SIGKILL');
+    await exited;
+  }
+  const connected = (user: Page) => user.getByText('Voice connected', { exact: true });
+  async function talk() {
+    for (const user of users) {
+      await user.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    }
+    await Promise.all(users.map(async user => {
+      const baseline = await receivedEnergy(user);
+      await expect.poll(() => receivedEnergy(user), { timeout: 12_000 }).toBeGreaterThan(baseline + 0.0001);
+      expect(await liveMics(user)).toBe(1);
+    }));
+  }
+  try {
+    await ready();
+    for (const user of users) {
+      await observeVoice(user);
+      await observeSignaling(user);
+    }
+    await openCreator(page);
+    const name = randomUUID();
+    await page.getByLabel('Group name', { exact: true }).first().fill(name);
+    await page.getByRole('button', { name: 'Create group' }).click();
+    const group = page.getByRole('region', { name });
+    await group.getByRole('button', { name: 'Create invitation' }).click();
+    const invite = await group.locator('[role=status] input[readonly]').inputValue();
+    await other.goto('/onboarding');
+    await other.getByRole('button', { name: 'Create my identity' }).click();
+    await expect(other).toHaveURL('/');
+    await other.goto('/groups');
+    await other.getByLabel('Invitation code', { exact: true }).fill(invite);
+    await other.getByRole('button', { name: 'Join group' }).click();
+    for (const user of users) {
+      await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
+      await expect(connected(user)).toBeVisible({ timeout: 12_000 });
+    }
+    await talk();
+    const snapshots = await Promise.all(users.map(async user => ({ user, before: await recoveryCounts(user) })));
+    const cut = performance.now();
+    await stop();
+    await Promise.all(users.map(async user => {
+      await expect.poll(() => liveMics(user), { timeout: 15_000 }).toBe(0);
+      await expect(connected(user)).toHaveCount(0);
+    }));
+    const muted = performance.now();
+    // Keep the process down through the first 1.5 second recovery attempt.
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    relay = start();
+    await ready();
+    await Promise.all(snapshots.map(async ({ user, before }) => {
+      await expect(connected(user)).toBeVisible({ timeout: 40_000 });
+      const after = await recoveryCounts(user);
+      expect(after.sockets).toBe(before.sockets);
+      expect(after.peers).toBeGreaterThan(before.peers);
+      expect(after.captures).toBe(before.captures);
+      expect(await liveMics(user)).toBe(0);
+      await expect(user.getByRole('button', { name: 'Unmute microphone', exact: true })).toBeVisible();
+    }));
+    const restored = performance.now();
+    expect(restored - cut).toBeLessThan(60_000);
+    await talk();
+    console.log('Relay restart ms', { muted: Math.round(muted - cut), rejoined: Math.round(restored - cut),
+      unmuteAndAudio: Math.round(performance.now() - restored) });
+  } finally {
+    await stop();
+    await other.close();
   }
 });
 

@@ -67,6 +67,11 @@ if (process.env.CLARITY_SOAK_REMOTE === '1' && (!duration || !process.env.CLARIT
   throw new Error('Remote runs require a duration and a disposable group creator key');
 }
 const remote = !!remoteLab || process.env.CLARITY_SOAK_REMOTE === '1';
+const restart = process.argv.includes('--restart');
+if (restart && (remote || duration || relay || process.env.CLARITY_VOICE_NATIVE === '1' ||
+    process.env.CLARITY_VOICE_MOBILE === '1' || process.env.CLARITY_VOICE_TEN === '1')) {
+  throw new Error('Run the restart test separately with a local browser lab');
+}
 if (remoteLab) {
   const page = await fetch('http://127.0.0.1:3187/onboarding', {
     signal: AbortSignal.timeout(5000), redirect: 'error',
@@ -91,7 +96,7 @@ const ready = () => fetch('http://127.0.0.1:' + port + '/', { signal: AbortSigna
 if (!remote && await ready()) throw new Error('Voice lab port already in use');
 const bin = resolve('../target/voice-lab', process.platform === 'win32' ? 'livekit-server.exe' : 'livekit-server');
 await mkdir(resolve('../target/voice-lab'), { recursive: true });
-const server = remote ? undefined : spawn(bin, ['--bind', '127.0.0.1'], { windowsHide: true, stdio: 'ignore',
+const server = remote || restart ? undefined : spawn(bin, ['--bind', '127.0.0.1'], { windowsHide: true, stdio: 'ignore',
   env: { ...process.env, LIVEKIT_CONFIG: JSON.stringify(config) } });
 if (server) await once(server, 'spawn');
 const microphone = resolve('../target/voice-lab', 'mic-' + randomBytes(12).toString('hex') + '.wav');
@@ -119,13 +124,15 @@ try {
   // budgets. All clients share one IP and the creator key across tests.
   const calls = 'private voice|voice reauthorizes|switching channel|touch viewer|native voice peer';
   const ten = 'ten profiles exchange audio';
-  const runs = process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
+  const runs = restart ? [['--grep', 'voice relay process restart']] :
+    process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
     process.env.CLARITY_VOICE_MOBILE === '1' ? [['--grep', 'touch viewer']] :
     relay ? [['--grep', 'private voice forced relay']] : process.env.CLARITY_VOICE_TEN === '1' ? [['--grep', ten]] :
       [['--grep-invert', ten + '|' + calls], ['--grep', calls], ['--grep', ten]];
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
+        CLARITY_RESTART_CONFIG: restart ? JSON.stringify(config) : '',
         CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: duration && !remote ? '3190' : '3187',
         CLARITY_TEST_WEB_PORT: '5317', TURN_CREDENTIAL_TTL_SECONDS: relay || process.env.CLARITY_VOICE_NATIVE === '1' ? '20' : '3600' },
     });

@@ -120,8 +120,28 @@ tests. Both runs launch a fresh Clarity server, so a burst of loopback
 sign-ins in earlier scenarios does not count against the ten callers.
 The benchmark's standalone SDK download is unnecessary for this test.
 
+### Relay process restart
+
+From `web/`, run `node scripts/test-voice.mjs --restart` without other
+lab switches. Two Chromium profiles join the same channel and unmute.
+Once both report increasing received audio energy, the test kills its
+own loopback LiveKit child. It waits for both microphones to stop and
+both connected indicators to clear, then leaves the relay down for
+another three seconds. It launches a new process with the same settings.
+Both profiles must replace their media connections within one minute,
+keep the original group sockets and remain muted without acquiring any
+new microphone tracks. The final check unmutes both profiles and requires
+increasing audio energy in both directions.
+
+The reported times start at the request to kill the relay. The last
+interval starts when both profiles have rejoined and includes the two
+unmute clicks and polling for audio. These are browser observations on
+one host. They exclude physical microphone, output and WAN behavior.
+
+### Touch viewer
+
 Set `CLARITY_VOICE_MOBILE=1` to isolate the Chromium touch check.
-Run the same command without other lab switches. The viewer starts at
+Run `node scripts/test-voice.mjs` without other lab switches. The viewer starts at
 360 by 800 and rotates to 800 by 360. A separate desktop profile sends
 chat, audio and moving video. The test pauses the viewer's JavaScript
 during a post, searches after resuming, checks screen pixels and frame

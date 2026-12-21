@@ -179,6 +179,7 @@ jobs:
         run: |
           bash ../scripts/install-voice-lab.sh
           node scripts/test-voice.mjs
+          node scripts/test-voice.mjs --restart
 
       - name: Verify browser and native voice after credential expiry
         working-directory: web
