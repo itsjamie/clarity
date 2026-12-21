@@ -24,6 +24,7 @@ const REACTIONS: [(Reaction, &str); 5] = [
     (Reaction::Surprised, "Surprised"),
 ];
 const REFRESH: Duration = Duration::from_secs(5);
+const HISTORY_SCROLL: &str = "channel history";
 
 /// Closed opens one channel on selection. The inline toggle closes it
 /// on reselection. Sidebar focus on the same conversation keeps the draft.
@@ -99,7 +100,6 @@ impl ReplyChoice {
     }
 }
 
-#[derive(Hash)]
 enum Filter {
     All,
     Matching(String),
@@ -115,10 +115,21 @@ impl std::fmt::Debug for Filter {
 }
 
 struct Page {
+    position: Position,
     filter: Filter,
     messages: Vec<ChannelMessage>,
     has_older: bool,
     before: Option<String>,
+}
+
+/// Navigation and post acknowledgements start a fresh scroll area.
+/// Rendering consumes Reset once. Preserve leaves egui in control across
+/// refreshes and in-place changes. Dropping the page retires the effect.
+#[derive(Default)]
+enum Position {
+    Reset,
+    #[default]
+    Preserve,
 }
 
 impl Page {
@@ -188,6 +199,8 @@ pub(super) fn conversation_label(name: &str, unread: Option<u32>, mentions: Opti
 /// Reactions require a visible revision. Success refreshes the same page
 /// without resetting the composer. Failure retries history, never a write.
 /// Searches keep their filter on refresh and older pages and never mark read.
+/// Refresh repeats the displayed query without repositioning. Explicit
+/// navigation and successful sends reposition only after a matching reply.
 /// A changed roster count brings the next latest-page read forward. Pending
 /// coalesces the count until the reply and schedules at most one follow-up
 /// if that reply still disagrees, including a linked read to zero.
@@ -217,6 +230,7 @@ enum State {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Request {
+    Refresh,
     Apply(Target),
     React(String, u32, Reaction),
     Read(Option<String>),
@@ -471,9 +485,21 @@ impl Conversation {
             State::Retry { request: saved, .. } if saved == &request => {}
             _ => return None,
         }
+        // Send the same wire query as navigation, but keep Refresh in
+        // Pending so the matching reply preserves the reader's position.
+        let refresh;
+        let query = if request == Request::Refresh {
+            let State::Ready { page, .. } = &self.state else {
+                return None;
+            };
+            refresh = page.fetch(page.before.clone());
+            &refresh
+        } else {
+            &request
+        };
         let group_id = self.group.clone();
         let channel_id = self.channel.clone();
-        let command = match &request {
+        let command = match query {
             Request::React(id, revision, reaction) if self.change.idle() => {
                 let State::Ready { page, .. } = &self.state else {
                     return None;
@@ -591,7 +617,9 @@ impl Conversation {
         };
         let (before, expected) = match &request {
             Request::Read(before) | Request::Search(_, before) => (before.clone(), None),
-            Request::React(..) => (previous.as_ref().and_then(|page| page.before.clone()), None),
+            Request::Refresh | Request::React(..) => {
+                (previous.as_ref().and_then(|page| page.before.clone()), None)
+            }
             Request::Mark(_) | Request::Apply(_) => (None, None),
             Request::Send(nonce) => (None, Some(nonce)),
         };
@@ -612,8 +640,23 @@ impl Conversation {
                     self.search_input.clear();
                 }
                 let page = Page {
+                    position: match request {
+                        Request::Refresh | Request::React(..) | Request::Mark(_) => {
+                            Position::Preserve
+                        }
+                        Request::Apply(_)
+                            if previous.as_ref().is_some_and(|p| {
+                                p.before.is_none() && matches!(p.filter, Filter::All)
+                            }) =>
+                        {
+                            Position::Preserve
+                        }
+                        _ => Position::Reset,
+                    },
                     filter: match &request {
-                        Request::React(..) => previous.expect("reaction requires a page").filter,
+                        Request::Refresh | Request::React(..) => {
+                            previous.expect("refresh requires a page").filter
+                        }
                         Request::Search(term, _) => Filter::Matching(term.clone()),
                         _ => Filter::All,
                     },
@@ -654,6 +697,10 @@ impl Conversation {
             {
                 self.change.cancel();
                 let request = match request {
+                    Request::Refresh => {
+                        let page = previous.expect("refresh requires a page");
+                        page.fetch(page.before.clone())
+                    }
                     Request::Mark(_) | Request::Apply(_) | Request::React(..) => {
                         Request::Read(None)
                     }
@@ -680,6 +727,14 @@ impl Conversation {
         (group, channel): (&GroupSnapshot, &clarity_protocol::GroupChannel),
         transfer: &mut Option<files::Job>,
     ) -> Option<Request> {
+        if let State::Ready { page, .. } = &mut self.state
+            && matches!(std::mem::take(&mut page.position), Position::Reset)
+        {
+            egui::scroll_area::State::default().store(
+                ui.ctx(),
+                ui.make_persistent_id(egui::IdSalt::new(HISTORY_SCROLL)),
+            );
+        }
         let (page, idle) = match &self.state {
             State::Initial => return Some(Request::Read(None)),
             State::Pending {
@@ -707,7 +762,8 @@ impl Conversation {
                         ui.label(&self.draft);
                         "Retry send"
                     }
-                    Request::Read(_)
+                    Request::Refresh
+                    | Request::Read(_)
                     | Request::Search(..)
                     | Request::Mark(_)
                     | Request::React(..)
@@ -772,9 +828,9 @@ impl Conversation {
         });
         let mut last_visible = false;
         let scroll = egui::ScrollArea::vertical()
-            .id_salt((&page.filter, &page.before))
+            .id_salt(HISTORY_SCROLL)
             .max_height(260.0)
-            .stick_to_bottom(true)
+            .stick_to_bottom(page.before.is_none())
             .show(ui, |ui| {
                 if page.messages.is_empty() {
                     ui.label("No messages here yet.");
@@ -932,7 +988,7 @@ impl Conversation {
                 return Some(mark);
             }
             if now >= due {
-                return Some(page.fetch(page.before.clone()));
+                return Some(Request::Refresh);
             }
             ui.ctx().request_repaint_after(due - now);
         }
@@ -1194,6 +1250,103 @@ mod tests {
     }
 
     #[test]
+    fn latest_returns_to_the_tail_after_scrolling_up() {
+        let mut c = open();
+        let now = Instant::now();
+        let ctx = egui::Context::default();
+        let contacts = clarity_identity::Contacts::default();
+        let groups = counts(0);
+        let long_page = |ack: Option<&str>| {
+            let mut result = reply(ack);
+            let Ok(GroupReply::Messages { messages, .. }) = &mut result else {
+                panic!()
+            };
+            messages[0].body = "line\n".repeat(50);
+            result
+        };
+        let frame = |c: &mut Conversation, scroll_up: bool| {
+            let mut offset = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let salt = HISTORY_SCROLL;
+                if scroll_up {
+                    // Put the same egui scroll area at a non-sticky offset.
+                    egui::ScrollArea::vertical()
+                        .id_salt(salt)
+                        .max_height(260.0)
+                        .vertical_scroll_offset(42.0)
+                        .show(ui, |ui| ui.add_space(1000.0));
+                } else {
+                    c.panel(
+                        ui,
+                        &contacts,
+                        "me",
+                        now,
+                        (&groups[0], &groups[0].channels[0]),
+                        &mut None,
+                    );
+                }
+                offset = egui::scroll_area::State::load(
+                    &ctx,
+                    ui.make_persistent_id(egui::IdSalt::new(salt)),
+                )
+                .unwrap()
+                .offset
+                .y;
+            });
+            output.textures_delta.clear();
+            offset
+        };
+        c.begin(Request::Read(None), oneshot::channel().1).unwrap();
+        c.finish(long_page(None), now);
+        let bottom = frame(&mut c, false);
+        assert!(bottom > 200.0);
+        frame(&mut c, true);
+        assert_eq!(frame(&mut c, false), 42.0);
+        c.draft = "unsent".into();
+        assert!(matches!(
+            c.begin(Request::Refresh, oneshot::channel().1),
+            Some(GroupCommand::History { before: None, .. })
+        ));
+        c.finish(long_page(None), now);
+        assert_eq!(frame(&mut c, false), 42.0);
+        c.begin(Request::Read(None), oneshot::channel().1).unwrap();
+        assert_eq!(frame(&mut c, false), 42.0);
+        c.finish(long_page(None), now);
+        assert_eq!(frame(&mut c, false), bottom);
+        assert_eq!(c.draft, "unsent");
+        frame(&mut c, true);
+        c.begin(Request::Send("nonce".into()), oneshot::channel().1)
+            .unwrap();
+        c.finish(long_page(Some("nonce")), now);
+        assert_eq!(frame(&mut c, false), bottom);
+        assert!(c.draft.is_empty());
+        c.begin(Request::Read(Some("old".into())), oneshot::channel().1)
+            .unwrap();
+        c.finish(long_page(None), now);
+        assert_eq!(frame(&mut c, false), 0.0);
+    }
+
+    #[test]
+    fn failed_refresh_retries_the_displayed_search_cursor() {
+        let mut c = open();
+        let query = Request::Search("hello".into(), Some("old".into()));
+        c.begin(query.clone(), oneshot::channel().1).unwrap();
+        c.finish(reply(None), Instant::now());
+        assert!(matches!(c.begin(Request::Refresh, oneshot::channel().1),
+            Some(GroupCommand::SearchMessages { query, before: Some(id), .. })
+                if query == "hello" && id == "old"));
+        c.finish(Err(GroupError::Unavailable), Instant::now());
+        assert!(matches!(&c.state, State::Retry { request, .. } if request == &query));
+        c.begin(query, oneshot::channel().1).unwrap();
+        c.finish(reply(None), Instant::now());
+        c.begin(Request::Refresh, oneshot::channel().1).unwrap();
+        c.finish(reply(None), Instant::now());
+        assert!(matches!(&c.state, State::Ready {page,..}
+            if matches!(&page.filter, Filter::Matching(term) if term == "hello")
+            && page.before.as_deref() == Some("old") && page.mark(true).is_none()));
+    }
+
+    #[test]
     fn desktop_panel_requests_latest_on_the_first_frame_after_a_roster_refresh() {
         use super::super::{Groups, View};
         let mut conversation = open();
@@ -1227,7 +1380,7 @@ mod tests {
             );
         });
         output.textures_delta.clear();
-        assert!(matches!(action, Some(Request::Read(None))));
+        assert!(matches!(action, Some(Request::Refresh)));
         assert_eq!(c.draft, "still typing");
     }
 

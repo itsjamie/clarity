@@ -369,6 +369,11 @@ do not establish a public concurrency or bandwidth guarantee.
   from a scrolled history and from search without clearing a draft.
   In a second profile at 390 by 480, both a pushed message and a
   requested roster refresh preserved the reader's position and draft.
+- [x] Phase 3. A headless desktop frame reproduced Latest leaving the
+  chat at offset 42 with the tail at 580. After the fix a refresh and
+  a pending request preserved 42, Latest and an acknowledged post reached
+  580, and Older opened at zero. A failed search refresh retried the
+  displayed filter and cursor without marking messages read.
 - [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
   Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).

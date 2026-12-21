@@ -555,7 +555,16 @@ There is no automatic redial. The next user action can open a new socket.
   Pending coalesces the count, including zero after a linked device
   marks the conversation read, and checks the matching reply before
   scheduling one follow-up read. Older pages, searches and archives
-  ignore this hint. New visible blocks retire the page and outstanding
+  ignore this hint. Refresh repeats the displayed filter and cursor.
+  A transient refresh failure saves that exact query for Retry.
+  Each page carries a one-use Position. Explicit navigation and an
+  acknowledged send enter Reset only on the matching reply. The first
+  render resets the conversation's scroll area and consumes Reset into
+  Preserve. Latest and fresh searches start at the bottom, Older at
+  the top. Refresh, reactions, read markers and changes within the
+  latest page preserve the reader's position. Leaving a filtered or
+  older view after a successful edit or deletion resets to latest.
+  New visible blocks retire the page and outstanding
   receiver before rendering. Failed transport and throttling enter Retry with the
   original request. A denial or malformed reply clears the draft and enters
   terminal Denied until a new conversation opens.
