@@ -116,6 +116,16 @@ physical keystrokes or existing desktop session. Also exercise the
 real portal, window manager, background shortcut and microphone during
 interactive acceptance.
 
+For the GTK file chooser check, use the same unprivileged Linux test
+binary with `xdg-desktop-portal`, `xdg-desktop-portal-gtk`, `dbus-run-session`,
+`xdotool`, `xauth`, Xvfb and a desktop font installed. Run
+`bash scripts/test-linux-picker.sh "$binary"`. The script starts a private
+display and session bus with a temporary home and an XDG Downloads path
+containing a space. It selects the generated text file, checks its bytes,
+then dismisses separate dialogs with Cancel and Escape. It needs no
+existing user session. Repeat on a real Wayland desktop to verify window
+parenting, focus and access through a sandboxed document portal.
+
 Run the following on an interactive Windows test machine. The process-mix
 test uses muted fixture applications and inserts known signals before mixing.
 Run without an `XDG_DOWNLOAD_DIR` override. The picker test creates one

@@ -58,30 +58,12 @@ pub(super) async fn pick() -> Result<Option<PathBuf>, ()> {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "channel_picker_linux.rs"]
+mod linux;
+
+#[cfg(target_os = "linux")]
 pub(super) async fn pick() -> Result<Option<PathBuf>, ()> {
-    use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
-    let request = SelectedFiles::open_file()
-        .title("Attach a file")
-        .multiple(false)
-        .filter(
-            FileFilter::new("Images and text")
-                .mimetype("image/png")
-                .mimetype("image/jpeg")
-                .mimetype("text/plain"),
-        )
-        .send()
-        .await
-        .map_err(|_| ())?;
-    let Ok(selection) = request.response() else {
-        return Ok(None);
-    };
-    let Some(uri) = selection.uris().first() else {
-        return Ok(None);
-    };
-    url::Url::parse(uri.as_str())
-        .map_err(|_| ())?
-        .to_file_path()
-        .map(Some)
+    linux::pick().await
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

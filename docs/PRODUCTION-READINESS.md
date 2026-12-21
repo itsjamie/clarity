@@ -443,8 +443,13 @@ do not establish a public concurrency or bandwidth guarantee.
   the real common dialog and system Downloads folder. It saved a synthetic
   text attachment, selected and read it, cancelled another dialog, checked
   the working directory and removed the file.
-- [ ] Phase 5. Exercise the file chooser portal and Downloads folder on
-  an interactive Linux desktop. Verify actual notification
+- [x] Phase 5. The cross-compiled Linux picker and download modules ran
+  against the GTK file chooser portal on private Xvfb displays in a
+  disposable Debian container on Hetzner. Selection from an XDG path with
+  spaces preserved the file bytes. Cancel and Escape both dismissed the
+  chooser. A separate test rejected a missing or empty response.
+- [ ] Phase 5. Verify file dialog parenting, focus and sandboxed document
+  access on a Wayland desktop. Verify actual notification
   delivery while minimized, OS suppression, Windows tray controls and
   Linux portal behavior. Check duplicate delivery with multiple subscribed
   desktops. Run the physical iOS and Android trial for permission prompts,

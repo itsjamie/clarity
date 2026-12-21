@@ -443,6 +443,10 @@ There is no automatic redial. The next user action can open a new socket.
   Each job owns a unique receiver. Dismissal or loss of history drops
   that receiver and any draft or texture. A missing or expired attachment
   retires its read and preview when the page refreshes.
+  The Linux chooser accepts exactly one local file URI. Cancel and
+  Escape return to Idle. GTK can report Escape as the generic portal
+  response Other, so that response also dismisses the picker. Transport
+  errors and invalid selections enter Notice.
 
 - [Browser Transfer, Selection and FileView](../web/src/features/groups/file-machine.ts).
   Selection keeps a file local until submission, binds a send nonce and
