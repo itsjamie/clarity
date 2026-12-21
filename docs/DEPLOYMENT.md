@@ -22,6 +22,14 @@ on loopback. Clarity authorizes signaling through the existing HTTPS
 origin. The LiveKit operator can access media. Explain that to members.
 Keep coturn configured for clients that cannot use direct UDP.
 
+The optional voice overlay and the local call lab enable LiveKit's
+[send-side bandwidth estimation](https://github.com/livekit/livekit/blob/v1.14.1/config-sample.yaml#L125-L141).
+This improved [recovery after congestion](VOICE-LAB.md#constrained-viewer)
+in local tests. Apply the overlay during a planned call drain. Confirm
+playback and microphone continuity on the target networks. To revert
+this tuning alone, remove the `rtc.congestion_control` block from the
+voice configuration and recreate the voice service after draining calls.
+
 From the repository root on a new host, after configuring the base stack,
 build the separate checksum-pinned LiveKit 1.14.1 image and start both
 services with the overlay. For existing hosts first drain calls and follow

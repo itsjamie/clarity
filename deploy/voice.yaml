@@ -37,6 +37,8 @@ services:
         keys:
           clarity: "${VOICE_API_SECRET:?Set a dedicated random hex voice secret}"
         rtc:
+          congestion_control:
+            use_send_side_bwe: true
           node_ip: "${VOICE_MEDIA_IP:?Set the public IPv4 assigned to this host}"
           use_external_ip: false
           tcp_port: 0

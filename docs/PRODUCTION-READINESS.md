@@ -395,13 +395,25 @@ do not establish a public concurrency or bandwidth guarantee.
   a sample. After the cap lifted, both screens reached 1080p with
   advancing Text and Motion above 20 fps after 2.03 and 28.30 seconds.
   The second run still showed only 10 new Text frames in two seconds.
+- [x] Phase 4. [Sustained automatic recovery](VOICE-LAB.md#constrained-viewer)
+  on Windows loopback. With an ordered viewer queue, the default relay
+  estimator missed the one-minute deadline. Four ten-profile calls with
+  send-side estimation restored both 1080p streams at the target rates
+  for two consecutive samples in 8.08–14.14 seconds. All nine microphones
+  advanced in every sample. Peak jitter was 9 ms and worst microphone
+  concealment was 5.1% in one interval. The largest completed Motion
+  freeze total in a sample was 1.58 seconds. Text stalled in two capped
+  intervals on the fourth run. The synthetic native peer and browser
+  also passed audio exchange, muted recovery and removal. The optional
+  Compose overlay resolved locally. Deployment remains unverified.
 - [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
   links. Reduce freeze time during abrupt drops without degrading voice,
   full-rate Motion or text legibility. Confirm the 15-second Auto target
-  across real capture sources and networks. Verify full Text frame rate
-  after automatic recovery from congestion separately from manual switches.
+  across real capture sources and networks. Repeat the sustained Text
+  and Motion recovery checks on the deployed relay and measure Text
+  stalls during congestion.
 - [x] Phase 5. Channel, DM and archive search on browser and desktop.
   Store tests cover paging, revoked access, blocks, edits, deletion and unread
   counts. Client tests cover filter preservation and read suppression.

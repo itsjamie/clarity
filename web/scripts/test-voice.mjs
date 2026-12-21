@@ -64,7 +64,11 @@ if (remote && (!duration || !process.env.CLARITY_TEST_GROUP_KEY)) {
 const port = duration ? 17980 : 17880;
 const config = {
   port, bind_addresses: ['127.0.0.1'], keys: { localtest: secret },
-  rtc: { ...(process.env.CLARITY_VOICE_LINK === '1' ? { use_ice_lite: true } : {}), node_ip: '127.0.0.1', use_external_ip: false, enable_loopback_candidate: true,
+  rtc: {
+    // Match the optional voice overlay's congestion control.
+    congestion_control: { use_send_side_bwe: true },
+    ...(process.env.CLARITY_VOICE_LINK === '1' ? { use_ice_lite: true } : {}),
+    node_ip: '127.0.0.1', use_external_ip: false, enable_loopback_candidate: true,
     ips: { includes: ['127.0.0.1/32'] }, tcp_port: 0, udp_port: port + 2 },
 };
 const ready = () => fetch('http://127.0.0.1:' + port + '/', { signal: AbortSignal.timeout(500) })

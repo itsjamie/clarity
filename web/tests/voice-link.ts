@@ -1,26 +1,22 @@
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { expect, type Locator, type Page } from '@playwright/test';
+import { ViewerDownlink } from '../src/testing/viewer-downlink';
 
 // An isolated downstream bottleneck shared by one viewer's transports.
 // Only loopback UDP to the disposable SFU is allowed. Forward encrypted
 // datagrams unchanged, dropping arrivals beyond 80 ms of queued traffic.
 export async function viewerLink() {
   const sockets = [createSocket('udp4'), createSocket('udp4')];
-  const timers = new Set<NodeJS.Timeout>();
+  const downlink = new ViewerDownlink();
   const disconnect = () => {
-    timers.forEach(clearTimeout);
-    timers.clear();
+    downlink.discard();
     for (const socket of sockets) socket.removeAllListeners('message');
   };
   const close = () => {
     disconnect();
     for (const socket of sockets) socket.close();
   };
-  let kbps = 0;
-  let available = 0;
-  let delivered = 0;
-  let dropped = 0;
   const host = '127.0.0.1';
   const sfu = 17882;
   try {
@@ -34,23 +30,7 @@ export async function viewerLink() {
           return;
         }
         if (!client) return;
-        const send = () => {
-          delivered += packet.length;
-          socket.send(packet, client, host);
-        };
-        if (!kbps) return send();
-        const now = performance.now();
-        const finish = Math.max(now, available) + packet.length * 8 / kbps;
-        if (finish - now > 80) {
-          dropped++;
-          return;
-        }
-        available = finish;
-        const timer = setTimeout(() => {
-          timers.delete(timer);
-          send();
-        }, finish - now);
-        timers.add(timer);
+        downlink.receive(packet.length, () => socket.send(packet, client, host));
       });
       socket.bind(0, host);
       await once(socket, 'listening');
@@ -63,8 +43,8 @@ export async function viewerLink() {
     ports: sockets.map(socket => socket.address().port),
     disconnect,
     close,
-    limit(rate: number) { kbps = rate; },
-    counters: () => ({ delivered, dropped, time: performance.now() }),
+    limit: (rate: number) => downlink.limit(rate),
+    counters: () => downlink.counters(),
   };
 }
 
@@ -251,13 +231,14 @@ export async function verifyMediaPath(link: Link, motion: Locator) {
   }, { timeout: 10_000 }).toBe(9);
 }
 
-export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator) {
+export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator, presenter: Page) {
   const video = (locator: Locator) => locator.evaluate((v: HTMLVideoElement) => {
     const { totalVideoFrames, droppedVideoFrames } = v.getVideoPlaybackQuality();
-    return { width: v.videoWidth, frames: totalVideoFrames - droppedVideoFrames };
+    return { width: v.videoWidth, height: v.videoHeight, frames: totalVideoFrames - droppedVideoFrames };
   });
   const snapshot = async () => ({
     ...await sample(link, motion), text: await video(text), motion: await video(motion),
+    sender: await textLayers(presenter),
   });
   let previous = await snapshot();
   const interval = async () => {
@@ -279,6 +260,9 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
       limited: await viewer.getByText(/Reduced to protect voice|Reduced after video loss/).count(),
       speech: await viewer.getByText('Reduced to protect voice').count(),
       text: next.text.width, motion: next.motion.width,
+      textHeight: next.text.height, motionHeight: next.motion.height,
+      textFps: Math.round((next.text.frames - previous.text.frames) * 1000 / elapsed),
+      sender: next.sender,
       textFrames: next.text.frames - previous.text.frames,
       motionFps: Math.round((next.motion.frames - previous.motion.frames) * 1000 / elapsed),
       motionReceived: next.received - previous.received, motionLost: next.lost - previous.lost,
@@ -298,16 +282,22 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
   const limited = [];
   for (let i = 0; i < 6; i++) limited.push(await interval());
   link.limit(0);
-  expect(limited.some(p => p.dropped > 0)).toBe(true);
-  expect(limited.some(p => p.limited > 0)).toBe(true);
-  expect(limited.every(p => p.kbps <= 1260)).toBe(true);
-  expect(limited.every(p => p.text === 1920 && p.fidelity > 0.8)).toBe(true);
-  expect(limited.filter(p => p.motion === 960 && p.motionFps >= 10 && p.textFrames > 0).length).toBeGreaterThanOrEqual(2);
+  // Keep collecting recovery evidence even when the capped phase fails.
+  expect.soft(limited.some(p => p.dropped > 0)).toBe(true);
+  expect.soft(limited.some(p => p.limited > 0)).toBe(true);
+  expect.soft(limited.every(p => p.kbps <= 1260)).toBe(true);
+  expect.soft(limited.every(p => p.text === 1920 && p.textHeight === 1080 && p.fidelity > 0.8)).toBe(true);
+  expect.soft(limited.filter(p => p.motion === 960 && p.motionFps >= 10 && p.textFrames > 0).length).toBeGreaterThanOrEqual(2);
   const start = performance.now();
+  let consecutive = 0;
   while (performance.now() - start < 60_000) {
     const p = await interval();
-    if (p.text === 1920 && p.motion === 1920 && !p.limited && p.fidelity > 0.8 && p.motionFps > 20 && p.textFrames > 0) {
-      console.log('Both resolutions and motion recovered after', Math.round(performance.now() - start), 'ms');
+    const elapsed = performance.now() - start;
+    const full = p.text === 1920 && p.textHeight === 1080 && p.motion === 1920 && p.motionHeight === 1080 &&
+      !p.limited && p.fidelity > 0.8 && p.motionFps > 20 && p.textFps >= 8 && p.textFps <= 12;
+    consecutive = full ? consecutive + 1 : 0;
+    if (consecutive === 2 && elapsed <= 60_000) {
+      console.log('Both screens sustained full resolution and frame rate after', Math.round(elapsed), 'ms');
       return;
     }
   }

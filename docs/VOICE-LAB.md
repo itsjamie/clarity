@@ -242,7 +242,9 @@ stop all capture. A replacement session always starts with capture off.
 
 After recovery and manual layer checks, the replacement path uses
 a 1.2 Mbps downstream queue for twelve seconds. Arrivals exceeding
-80 ms of queued traffic are dropped. The limit counts UDP payload
+80 ms of queued traffic are dropped. Both viewer transports share one
+FIFO. Lifting the limit releases queued packets before later traffic.
+Cutting a route discards its backlog. The limit counts UDP payload
 bytes, including encrypted media and control traffic. The uplink,
 signaling and the other nine browsers remain unrestricted.
 
@@ -251,11 +253,35 @@ to shared audio. Every two seconds it requires fresh decoded energy and
 samples from each and reports microphone packet loss, worst jitter and
 the highest fraction of concealed samples. These intervals detect
 sustained silence but can miss shorter dropouts. A moving counter and
-14 px text test the Text layer. The viewer measures Motion using video
-frame counts excluding dropped frames. After releasing the cap the lab
-allows one minute for both screens to reach 1080p with advancing text,
-a glyph score above 0.80 and motion over 20 fps. This does not require
-the relay to restore the higher frame rate on the text layer.
+14 px text test the Text layer. Both frame rates use played frames
+excluding drops, rounded to the nearest fps. Compare the Text sender's
+layer counters with the viewer's played rate to identify an encoder stall.
+
+After the cap lifts, two consecutive two-second samples must pass
+within one minute. Both streams must be 1920 × 1080 with no automatic
+quality reduction, a glyph score above 0.80, Text at 8–12 fps and Motion
+above 20 fps. The test reports the end of the second passing interval.
+Failed capped playback checks still fail the run while allowing recovery
+measurements to continue. Earlier runs that required only an advancing
+Text frame cannot establish full-rate recovery.
+
+The local server and optional Compose overlay enable
+`rtc.congestion_control.use_send_side_bwe`. In one ordered-queue
+Windows loopback run with the default estimator, the publisher kept
+encoding about 10 fps while the viewer still played about 5 fps after a
+minute. The last sample showed Motion at 29 fps, Text at 5 fps and no
+active client limit. Four runs with send-side estimation passed in
+8.09, 8.08, 8.08 and 14.14 seconds. The final two used the overlay's
+`GOMAXPROCS=2` and `GOMEMLIMIT=320MiB`. These runs used one Windows
+machine and synthetic sources. Capacity and latency on a deployed
+Linux host can differ.
+
+An earlier send-side trial missed the capped Motion target with the
+old proxy. That proxy used independent timers and could release new
+packets ahead of queued packets when the cap lifted. The current test
+retains the capped playback target and reports recovery even if that
+target fails. During the fourth passing run two capped intervals had
+no new Text frames. A legible crop alone can come from a frozen frame.
 
 For Motion, compare played fps with the receiver's packet, decoded
 frame, decoded keyframe and picture loss indication (PLI) deltas.
