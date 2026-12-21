@@ -311,8 +311,93 @@ async function readPattern(motion: Locator) {
   return rows && motionPattern(rows.marker, rows.stripes);
 }
 
+async function monitorGaps(viewer: Page) {
+  // The packaged server permits only same-origin scripts. Test builds
+  // emit the meter as a static asset. Vite serves its source directly.
+  const moduleUrl = process.env.CLARITY_VOICE_REMOTE_IP ? '/assets/voice-gaps.js' : '/scripts/voice-gaps.mjs';
+  return viewer.evaluateHandle(async url => {
+    const w = window as unknown as LabWindow;
+    // A send-only transceiver can have a live but unused receiver.
+    const tracks: MediaStreamTrack[] = [];
+    for (const peer of w.peers) {
+      if (peer.connectionState !== 'connected') continue;
+      const inbound = new Set<string>();
+      (await peer.getStats()).forEach((row: RTCInboundRtpStreamStats) => {
+        if (row.type === 'inbound-rtp' && row.kind === 'audio' && (row.totalAudioEnergy ?? 0) > 0) {
+          inbound.add(row.trackIdentifier);
+        }
+      });
+      for (const { track } of peer.getReceivers()) {
+        if (track.readyState === 'live' && inbound.has(track.id)) tracks.push(track);
+      }
+    }
+    const mics = w.microphones!;
+    if (tracks.length !== 10 || mics.length !== 9 || !mics.every(id => tracks.some(t => t.id === id))) {
+      throw new Error('Expected nine pinned microphones and one display track, received ' + tracks.length);
+    }
+    const context = new AudioContext();
+    try {
+      await context.audioWorklet.addModule(url);
+      await context.resume();
+      const meter = new AudioWorkletNode(context, 'voice-gaps', { numberOfInputs: 11 });
+      meter.connect(context.destination); // Processor outputs silence.
+      for (const track of tracks) {
+        const index = mics.indexOf(track.id);
+        context.createMediaStreamSource(new MediaStream([track])).connect(meter, 0, index < 0 ? 9 : index);
+      }
+      type Reading = { gaps: number[]; elapsed: number };
+      const read = (command: 'read' | 'reset') => new Promise<Reading>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Audio meter stalled')), 2000);
+        meter.port.onmessage = (event: MessageEvent<Reading>) => {
+          clearTimeout(timer);
+          resolve(event.data);
+        };
+        meter.port.postMessage(command);
+      });
+      // A separate reference never enters the call. Silence it for 200 ms
+      // to check the meter and audio clock before recording actual gaps.
+      const tone = context.createOscillator();
+      const gain = context.createGain();
+      tone.connect(gain).connect(meter, 0, 10);
+      tone.start();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      await read('reset');
+      const start = context.currentTime + 0.1;
+      gain.gain.setValueAtTime(0, start);
+      gain.gain.setValueAtTime(1, start + 0.2);
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const calibration = (await read('reset')).gaps[10]!;
+      if (Math.abs(calibration - 200) > 6) throw new Error('Invalid gap calibration ' + calibration);
+      return { calibration, close: () => context.close(), sample: async () => {
+        const { gaps, elapsed } = await read('read');
+        if (elapsed < 1.8 || gaps[10] !== 0) throw new Error('Interrupted audio meter');
+        return { micGapMs: Math.max(...gaps.slice(0, 9)), displayGapMs: gaps[9] };
+      } };
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+  }, moduleUrl);
+}
+
 export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator,
   textPresenter: Page, motionPresenter: Page, windows: 1 | 5) {
+  const meter = process.env.CLARITY_VOICE_GAPS === '1' ? await monitorGaps(viewer) : undefined;
+  try {
+    if (meter) console.log('Reference silence ms', await meter.evaluate(m => m.calibration));
+    await measureLink(viewer, link, text, motion, textPresenter, motionPresenter, windows, meter);
+  } finally {
+    if (meter) {
+      // Navigation or a closed page already destroyed the context. Avoid
+      // replacing a measurement failure with a stale handle error.
+      await meter.evaluate(m => m.close()).catch(() => {});
+      await meter.dispose();
+    }
+  }
+}
+
+async function measureLink(viewer: Page, link: Link, text: Locator, motion: Locator,
+  textPresenter: Page, motionPresenter: Page, windows: 1 | 5, meter?: Awaited<ReturnType<typeof monitorGaps>>) {
   const video = (locator: Locator) => locator.evaluate((v: HTMLVideoElement) => {
     const { totalVideoFrames, droppedVideoFrames } = v.getVideoPlaybackQuality();
     return { width: v.videoWidth, height: v.videoHeight, frames: totalVideoFrames - droppedVideoFrames };
@@ -353,6 +438,7 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
     const emitted = next.emitted - previous.emitted;
     const concealment = worstConcealment(delta);
     const point = {
+      ...await meter?.evaluate(m => m.sample()),
       kbps, dropped: next.dropped - previous.dropped,
       active: delta.filter(row => row.energy > 0 && row.samples > 0).length,
       lost: delta.reduce((n, row) => n + row.lost, 0),

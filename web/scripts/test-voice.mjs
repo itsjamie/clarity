@@ -9,7 +9,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 // Chromium's brief default beep can fall between SFU activity samples.
 // Supply a repeating, voiced harmonic sweep with a short quiet tail.
-function microphoneWave() {
+function microphoneWave(continuous) {
   const rate = 48000;
   const bytes = rate * 2;
   const wave = Buffer.alloc(44 + bytes);
@@ -25,7 +25,7 @@ function microphoneWave() {
   wave.writeUInt16LE(16, 34);
   wave.write('data', 36);
   wave.writeUInt32LE(bytes, 40);
-  for (let i = 0; i < rate * 0.85; i++) {
+  for (let i = 0; i < rate * (continuous ? 1 : 0.85); i++) {
     const t = i / rate;
     const phase = 2 * Math.PI * (145 * t + 60 * t * t);
     const gain = 0.7 + 0.3 * Math.sin(8 * Math.PI * t);
@@ -55,6 +55,10 @@ if (process.env.CLARITY_VOICE_LINK === '1' && (relay || process.env.CLARITY_VOIC
 if (process.env.CLARITY_VOICE_LONG_CAP !== undefined &&
     (process.env.CLARITY_VOICE_LONG_CAP !== '1' || process.env.CLARITY_VOICE_LINK !== '1')) {
   throw new Error('Set CLARITY_VOICE_LONG_CAP=1 only with the constrained viewer');
+}
+const continuous = process.env.CLARITY_VOICE_GAPS === '1';
+if (process.env.CLARITY_VOICE_GAPS !== undefined && (!continuous || process.env.CLARITY_VOICE_LINK !== '1')) {
+  throw new Error('Set CLARITY_VOICE_GAPS=1 only with the constrained viewer');
 }
 const duration = Number(process.env.CLARITY_VOICE_SOAK_SECONDS ?? 0);
 if (process.env.CLARITY_VOICE_SOAK_SECONDS !== undefined &&
@@ -129,7 +133,7 @@ try {
     });
     console.log('Mixed media lab', name, duration, 'seconds');
   }
-  await writeFile(microphone, microphoneWave(), { flag: 'wx' });
+  await writeFile(microphone, microphoneWave(continuous), { flag: 'wx' });
   for (let i = 0; server && !(await ready()); i++) {
     if (i >= 60 || server.exitCode !== null) throw new Error('Voice lab did not start');
     await wait(200);

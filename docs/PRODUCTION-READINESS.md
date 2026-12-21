@@ -526,6 +526,10 @@ do not establish a public concurrency or bandwidth guarantee.
   muting a screen paused its audio forwarding while nine microphones
   continued. The tone returned on unmute. With sound restored, all five
   windows passed on Windows loopback. Independent networks remain untested.
+- [x] Phase 6. Measured [decoded audio gaps](VOICE-LAB.md#constrained-viewer)
+  in a ten-profile Chromium call under a minute of congestion. The
+  longest quiet run was 8 ms on both microphone and display audio.
+  This synthetic loopback check leaves real device quality open.
 - [ ] Phase 4. Make sustained congestion handling reliable. An earlier
   media run missed a window. The repeat recorded 15.73 seconds of
   freezes during the minute-long cap. Recheck both modes with the new

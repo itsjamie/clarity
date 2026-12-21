@@ -378,7 +378,35 @@ sustained silence but can miss shorter dropouts. A moving counter and
 excluding drops, rounded to the nearest fps. Compare the Text sender's
 layer counters with the viewer's played rate to identify an encoder stall.
 
-In a ten-profile Windows loopback run with the minute-long cap, the
+For short audio dropouts, add `CLARITY_VOICE_GAPS=1` to the viewer link
+command. This replaces the sweep's intentional 150 ms pause every second
+with continuous input. Compare runs using the same fixture. A browser
+AudioWorklet reads decoded audio from each receiver separately. It counts
+consecutive render blocks below -60 dBFS RMS, carrying unfinished runs
+across reporting boundaries. Each interval reports the longest quiet run
+on any microphone (`micGapMs`) and on the display (`displayGapMs`).
+Do not sum overlapping intervals. A separate oscillator checks a known
+200 ms silence within 6 ms before measurement and stays on as a reference.
+The meter outputs silence and sends only durations to the test runner.
+These results include browser audio processing. Concealment can fill a
+gap with non-silent samples. Neither metric measures intelligibility or
+physical speaker output.
+
+For a disposable remote relay with a packaged app, rebuild the test
+frontend with `vite build --mode test` before embedding it. The test
+asset loads from the same origin. The production distribution check
+rejects it.
+
+With continuous input on Windows loopback, ten profiles passed all five
+windows at 1.2 Mbps. The reference measured 197 ms. Across 35 intervals,
+only capped interval 14 registered quiet blocks, with an 8 ms peak on
+both microphone and display audio. The simultaneous readings could
+reflect a local rendering interruption. Peak concealment reached 4.0%
+on a microphone and 2.7% on display sound. Motion accumulated 5.56 s
+of completed freezes and both shares recovered after 8.11 s.
+
+In a separate ten-profile Windows loopback run with the default sweep
+and the minute-long cap, the
 37 intervals across baseline, cap and recovery averaged 643 kbps for
 microphones and 104 kbps for shared sound. Peak concealment was 3.9%
 and 2.9% respectively. All five windows passed, with 7.38 seconds of
