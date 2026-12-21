@@ -75,8 +75,8 @@ pub(super) fn show(
     store: &Store,
     chat: &mut Chat,
     runtime: Option<&tokio::runtime::Handle>,
-    primary: Option<[u8; 32]>,
-    actor: &str,
+    (primary, actor): (Option<[u8; 32]>, &str),
+    jump: Option<&super::Jump>,
 ) -> Option<GroupCommand> {
     let mut action = None;
     ui.separator();
@@ -92,6 +92,12 @@ pub(super) fn show(
             continue;
         }
         let peer = &direct.peer;
+        if jump.is_some_and(|target| {
+            target.group(&group.id)
+                || channel(group).is_some_and(|c| target.channel(&group.id, &c.id))
+        }) {
+            ui.scroll_to_cursor(Some(egui::Align::Min));
+        }
         ui.push_id(&group.id, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if let Some(name) = store.contacts.name_of(peer) {

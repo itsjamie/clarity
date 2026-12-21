@@ -315,7 +315,13 @@ fn search_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
     resp
 }
 
-pub fn sidebar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
+pub fn sidebar(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    state: &mut AppState,
+    groups: &mut crate::groups::Groups,
+) -> Option<crate::groups::Jump> {
+    let mut jump = None;
     egui::Panel::left("sidebar")
         .exact_size(SIDEBAR_W)
         .resizable(false)
@@ -369,6 +375,9 @@ pub fn sidebar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+                                    if state.on_screen(Screen::Groups) {
+                                        jump = groups.sidebar(ui, pal, &state.store.contacts);
+                                    }
                                     live_now(ui, pal, state);
                                     ui.add_space(4.0);
                                     friends_list(ui, pal, state);
@@ -376,6 +385,7 @@ pub fn sidebar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                         });
                 });
         });
+    jump
 }
 
 /// The bottom-of-sidebar identity card: this device's name and friend code, a

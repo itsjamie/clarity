@@ -25,7 +25,8 @@ const REACTIONS: [(Reaction, &str); 5] = [
 ];
 const REFRESH: Duration = Duration::from_secs(5);
 
-/// Closed opens one channel on selection. Selecting again closes it.
+/// Closed opens one channel on selection. The inline toggle closes it
+/// on reselection. Sidebar focus on the same conversation keeps the draft.
 /// Switching replaces the worker, draft and reply receiver. Disappearing
 /// membership, channel or account also closes. A change to or from archive
 /// access closes even if the IDs match. A newly visible block in this
@@ -156,10 +157,14 @@ impl Page {
 }
 
 pub(super) fn channel_label(name: &str, unread: Option<u32>, mentions: Option<u32>) -> String {
+    conversation_label(&format!("# {name}"), unread, mentions)
+}
+
+pub(super) fn conversation_label(name: &str, unread: Option<u32>, mentions: Option<u32>) -> String {
     let label = match unread {
-        None | Some(0) => format!("# {name}"),
-        Some(100..) => format!("# {name}  ·  99+ unread"),
-        Some(count) => format!("# {name}  ·  {count} unread"),
+        None | Some(0) => name.to_owned(),
+        Some(100..) => format!("{name}  ·  99+ unread"),
+        Some(count) => format!("{name}  ·  {count} unread"),
     };
     match mentions {
         None | Some(0) => label,
@@ -275,6 +280,12 @@ impl Chat {
 
     pub(super) fn toggle(&mut self, group: &str, channel: &str) {
         self.select(group, channel, Access::Writable);
+    }
+
+    pub(super) fn focus(&mut self, group: &str, channel: &str) {
+        if !self.selected(channel) {
+            self.toggle(group, channel);
+        }
     }
 
     pub(super) fn toggle_archive(&mut self, group: &str, channel: &str) {
@@ -964,6 +975,21 @@ mod tests {
         ));
         c.finish(reply(None), Instant::now());
         c
+    }
+
+    #[test]
+    fn sidebar_refocus_preserves_draft_and_switch_opens_a_fresh_conversation() {
+        let mut chat = Chat::Closed;
+        chat.focus("group", "general");
+        let Chat::Open(c) = &mut chat else { panic!() };
+        c.draft = "in progress".into();
+        let editor = c.editor;
+        chat.focus("group", "general");
+        assert!(matches!(&chat, Chat::Open(c) if c.editor == editor && c.draft == "in progress"));
+        chat.focus("group", "other");
+        assert!(
+            matches!(&chat, Chat::Open(c) if c.editor != editor && c.draft.is_empty() && c.channel == "other")
+        );
     }
 
     #[test]

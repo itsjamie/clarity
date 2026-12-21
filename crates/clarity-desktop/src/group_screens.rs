@@ -290,17 +290,21 @@ pub(super) fn gallery(
     Some(count)
 }
 
-pub(super) fn controls(ui: &mut egui::Ui, peer: &VoicePeer, space: bool) -> Option<VoiceCommand> {
-    let (enable, paused) = match &peer.screen {
+pub(super) fn status(screen: &RemoteScreen) -> Option<&'static str> {
+    let paused = match screen {
         RemoteScreen::None => return None,
-        RemoteScreen::Available { paused, .. } => (true, *paused),
-        RemoteScreen::Watching { paused, .. } => (false, *paused),
+        RemoteScreen::Available { paused, .. } | RemoteScreen::Watching { paused, .. } => *paused,
     };
-    ui.label(if paused {
+    Some(if paused {
         "Screen paused"
     } else {
         "Sharing screen"
-    });
+    })
+}
+
+pub(super) fn controls(ui: &mut egui::Ui, peer: &VoicePeer, space: bool) -> Option<VoiceCommand> {
+    ui.label(status(&peer.screen)?);
+    let enable = matches!(peer.screen, RemoteScreen::Available { .. });
     let button = egui::Button::new(if enable { "Watch" } else { "Stop watching" });
     ui.add_enabled(!enable || space, button)
         .clicked()
@@ -405,6 +409,30 @@ mod tests {
                     data: vec![255; 8],
                 }))),
             },
+        }
+    }
+
+    #[test]
+    fn roster_reports_sharing_and_pause_regardless_of_subscription() {
+        assert_eq!(status(&RemoteScreen::None), None);
+        let mut watched = peer("alice").screen;
+        for paused in [false, true] {
+            let available = RemoteScreen::Available {
+                sid: "screen".into(),
+                paused,
+                audio: None,
+            };
+            let RemoteScreen::Watching { paused: flag, .. } = &mut watched else {
+                panic!()
+            };
+            *flag = paused;
+            let expected = if paused {
+                "Screen paused"
+            } else {
+                "Sharing screen"
+            };
+            assert_eq!(status(&available), Some(expected));
+            assert_eq!(status(&watched), Some(expected));
         }
     }
 

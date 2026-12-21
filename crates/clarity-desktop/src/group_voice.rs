@@ -355,7 +355,7 @@ impl Panel {
     pub(super) fn joined_roster(
         &mut self,
         ui: &mut egui::Ui,
-        store: &clarity_identity::Store,
+        contacts: &clarity_identity::Contacts,
     ) -> bool {
         let local = match self {
             Self::Live(_) => "Mic on",
@@ -373,16 +373,17 @@ impl Panel {
         let session = self.session().expect("connected session");
         ui.label(format!("You  -  {local}{}", session.share.label()));
         for peer in &session.peers {
-            let name = store
-                .contacts
+            let name = contacts
                 .name_of(&peer.member.code)
                 .unwrap_or(&peer.member.code);
             let (status, speaking) = peer.status(listening, Instant::now());
+            let screen =
+                screens::status(&peer.member.screen).map_or(String::new(), |s| format!(" · {s}"));
             if let Some(left) = speaking {
                 ui.ctx().request_repaint_after(left);
-                ui.strong(format!("{name}  -  {status}"));
+                ui.strong(format!("{name}  -  {status}{screen}"));
             } else {
-                ui.label(format!("{name}  -  {status}"));
+                ui.label(format!("{name}  -  {status}{screen}"));
             }
         }
         true

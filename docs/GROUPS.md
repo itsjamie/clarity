@@ -111,6 +111,14 @@ listen-only participants. **Mic on** indicates an open microphone and
 Your personal playback volume and mute controls remain separate. Leaving
 returns you to the group-wide list. No speech updates go over Groups.
 
+On desktop, open **Private groups** to see conversations, groups and
+channels in the sidebar. Expand **Online** to see visible members.
+Selecting an active DM or text channel opens its history. Selecting it
+again in the sidebar keeps your draft. Switching conversations clears it.
+Requests and archives link to their controls. Selecting a voice channel
+scrolls to its controls without joining. Only the joined roster shows
+speech, mute and screen sharing or pause status.
+
 While Groups is open, current clients request live updates on the authenticated
 socket with `?watch=roster&archives=1`. The server batches activity once per second and
 checks membership and visibility again before sending a changed list.

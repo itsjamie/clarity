@@ -18,6 +18,9 @@ mod channel_notifications;
 mod direct;
 #[path = "group_voice.rs"]
 mod group_voice;
+#[path = "group_sidebar.rs"]
+mod sidebar;
+pub use sidebar::Jump;
 #[path = "voice_setup.rs"]
 mod voice_setup;
 
@@ -166,7 +169,8 @@ impl Groups {
         self.alerts.poll(ctx, store, rt, self.primary)
     }
 
-    pub fn voice_logic(&mut self, ctx: &egui::Context, allowed: bool) {
+    pub fn logic(&mut self, ctx: &egui::Context, allowed: bool) {
+        self.poll_roster();
         if !allowed {
             self.setup.cancel();
         }
@@ -214,18 +218,8 @@ impl Groups {
         }
     }
 
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        pal: &Palette,
-        store: &Store,
-        runtime: Option<&tokio::runtime::Handle>,
-        voice_allowed: bool,
-    ) {
-        if !voice_allowed || runtime.is_none() || store.identity.is_none() {
-            self.setup.cancel();
-            self.voice.leave();
-        }
+    // Apply revocations and socket retirement before either surface renders.
+    fn poll_roster(&mut self) {
         if matches!(&self.binding, Binding::Attached(session) if session.is_closed()) {
             self.binding.retire(&mut self.view);
         }
@@ -244,6 +238,21 @@ impl Groups {
         {
             self.chat.roster_changed(old, &groups, Instant::now());
             self.view.update_roster(groups);
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        store: &Store,
+        runtime: Option<&tokio::runtime::Handle>,
+        voice_allowed: bool,
+        jump: Option<&Jump>,
+    ) {
+        if !voice_allowed || runtime.is_none() || store.identity.is_none() {
+            self.setup.cancel();
+            self.voice.leave();
         }
         let Some(identity) = store.identity.as_ref() else {
             return;
@@ -508,6 +517,9 @@ impl Groups {
                 }
             };
             self.chat.reconcile(groups);
+            if let Some(target) = jump {
+                target.focus(groups, &mut self.chat);
+            }
             if let Some(command) = channel_notifications::show(
                 ui,
                 groups,
@@ -522,8 +534,8 @@ impl Groups {
                 store,
                 &mut self.chat,
                 runtime,
-                self.primary,
-                &code,
+                (self.primary, &code),
+                jump,
             ) {
                 action = Some(command);
             }
@@ -534,6 +546,9 @@ impl Groups {
                 .retain(|id, _| groups.iter().any(|g| g.direct.is_none() && &g.id == id));
             for group in groups.iter().filter(|g| g.direct.is_none()) {
                 ui.push_id(&group.id, |ui| {
+                    if jump.is_some_and(|target| target.group(&group.id)) {
+                        ui.scroll_to_cursor(Some(egui::Align::Min));
+                    }
                     ui.separator();
                     ui.label(heading(&group.name, 20.0, pal.text_bright));
                     // Only the server snapshot persists the choice. A failed
@@ -560,6 +575,9 @@ impl Groups {
                         .find(|m| m.code == code)
                         .map(|m| m.role);
                     for channel in &group.channels {
+                        if jump.is_some_and(|target| target.channel(&group.id, &channel.id)) {
+                            ui.scroll_to_cursor(Some(egui::Align::Min));
+                        }
                         if channel.kind == ChannelKind::Text {
                             ui.push_id(&channel.id, |ui| {
                                 if ui.selectable_label(self.chat.selected(&channel.id), channel_chat::channel_label(&channel.name, channel.unread,channel.mentions)).clicked() {
@@ -583,7 +601,7 @@ impl Groups {
                                 egui::Button::new(format!("{} · {}", destination.label(),channel.name)),
                             );
                             if destination != group_voice::Destination::Current
-                                || !self.voice.joined_roster(ui, store)
+                                || !self.voice.joined_roster(ui, &store.contacts)
                             {
                                 for member in group.members.iter().filter(|m| listed_in(m, &channel.id)) {
                                     let label = if member.code == code { "You" } else { store.contacts.name_of(&member.code).unwrap_or(&member.code) };

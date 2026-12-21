@@ -507,8 +507,12 @@ There is no automatic redial. The next user action can open a new socket.
   clears the view. Stale request IDs cannot replace a page.
 - [Desktop Chat](../crates/clarity-desktop/src/channel_chat.rs) starts
   Closed. Selecting a channel opens a fresh Conversation and authenticated
-  worker. Switching discards the previous receiver and draft. Reselecting,
-  hiding, changing accounts or losing access closes it. Initial requests
+  worker. Switching discards the previous receiver and draft. The Groups
+  sidebar passes a single-frame Jump with group and optional channel IDs.
+  Only a current text channel or active unblocked DM can open a chat.
+  Targeting the open conversation keeps its draft. Voice links scroll
+  without joining or switching calls. Reselecting the inline chat control,
+  hiding, changing accounts or losing access closes chat. Initial requests
   latest. Pending owns one reply receiver. Only the correct channel and
   acknowledgement enter Ready. Ready accepts older, latest, a five-second
   refresh or a post. A pushed or requested roster with a rising unread

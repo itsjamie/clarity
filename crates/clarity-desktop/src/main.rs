@@ -492,7 +492,7 @@ impl eframe::App for ClarityApp {
         ) {
             self.groups.hide();
         } else {
-            self.groups.voice_logic(
+            self.groups.logic(
                 ctx,
                 matches!(self.state.overlay, Overlay::None)
                     && matches!(self.state.session, Session::None)
@@ -619,9 +619,11 @@ impl eframe::App for ClarityApp {
 
         chrome::title_bar(ui, &self.pal, &mut self.state);
 
-        if self.state.shows_sidebar() {
-            chrome::sidebar(ui, &self.pal, &mut self.state);
-        }
+        let jump = if self.state.shows_sidebar() {
+            chrome::sidebar(ui, &self.pal, &mut self.state, &mut self.groups)
+        } else {
+            None
+        };
 
         // With a hole, nothing opaque may cover the stage: the room's own
         // panels fill themselves, and `viewer_stage` covers the rest.
@@ -650,6 +652,7 @@ impl eframe::App for ClarityApp {
                             &self.state.store,
                             runtime,
                             matches!(self.state.session, Session::None),
+                            jump.as_ref(),
                         );
                     }
                     Screen::Settings => screens::settings(ui, &self.pal, &mut self.state),

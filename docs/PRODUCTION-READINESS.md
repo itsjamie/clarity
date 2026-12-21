@@ -56,8 +56,11 @@ do not establish a public concurrency or bandwidth guarantee.
   Workspace Clippy, Linux desktop cross-check, frontend lint, types and
   production build passed. Interactive hardware and Linux runtime checks
   remain open.
-- [ ] Sharing indicators, sidebar integration, desktop
-  interaction, production volume and restore verification.
+- [x] Desktop Groups sidebar with conversation shortcuts, unread counts,
+  visible members and voice rosters. Headless tests cover navigation,
+  draft preservation, blocked members and sharing or pause labels.
+- [ ] Browser sidebar integration, installed desktop interaction across
+  devices, production volume and restore verification.
 - [x] Phase 2 [local ten-peer comparison](VOICE-LAB.md). One upstream
   per speaker reduced measured ICE upload from 470 to 48 kbps per person.
 - [x] Opt-in [browser voice](VOICE-LAB.md#opt-in-clarity-integration).
