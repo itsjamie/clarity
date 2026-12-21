@@ -964,6 +964,36 @@ also passed in one process. libnice warned once that component 1 in stream
 tests can return early. This run did not exercise Windows capture or audio
 exclusion and does not establish the cause of the Linux unit-test abort.
 
+The Linux workspace test step now uses a [GDB runner](TESTING.md#linux-media-crash-diagnostics)
+for the media unit binary. In a disposable Ubuntu 24.04 container, GDB
+15.1 preserved a normal exit and code 101, captured a deliberate abort
+without the argument marker, and printed the waiting thread's stack on
+timeout with exit 124. The original allocator abort remains unexplained.
+
+### Native group media on GStreamer 1.22
+
+Reproduced a separate screen restart failure on Debian Bookworm with and
+without GDB. After stopping a share, webrtcbin rejected the change from
+inactive back to receiving. The compatibility path keeps the internal
+direction stable while the wire still reports the stop. The twelve-round
+synthetic share test and two SDP checks also passed on Ubuntu 24.04 with
+GStreamer 1.24.2 after changing the screen encoder's EOS handling.
+
+The same investigation caught a mute hang before negotiation completed.
+GDB showed the source waiting on a queue query while mute waited for
+`gst_pad_stop_task`. The raw audio source can now use the default allocator
+without waiting on the transport. The RTP decoder fixture now paces its
+400 ms video sample at 30 fps to avoid flooding a 200 ms queue. The
+production buffer limits and five-second frame deadline are unchanged.
+
+With GLib critical errors fatal and four test threads, the media library
+passed 132 tests under GDB on Debian (GStreamer 1.22.0, seven ignored)
+and 139 on Windows (1.28.9, eight ignored). On Debian the rapid mute,
+explicit unmute and RTP decoder cases also passed ten consecutive runs
+without the debugger. The separate Windows synthetic speech test passed
+with local mute. These checks used synthetic sources, without a physical
+microphone or a live group relay.
+
 ## Staging relay monitoring
 
 - [x] Verified a local authenticated allocation and release against the

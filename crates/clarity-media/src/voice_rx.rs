@@ -23,6 +23,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 mod audio;
 mod metrics;
 mod screens;
+use crate::voice_sdp::{self, Endpoint};
 use audio::{Binding, Routing};
 pub use metrics::ScreenStats;
 use screens::Screens;
@@ -351,7 +352,7 @@ impl VoiceReceiver {
     /// The caller discards the entire receiver if negotiation fails or is cancelled.
     pub async fn answer(&self, offer: &str) -> Result<String, String> {
         let _guard = self.negotiation.lock().await;
-        let message =
+        let mut message =
             SDPMessage::parse_buffer(offer.as_bytes()).map_err(|_| "Invalid voice offer")?;
         if message
             .medias()
@@ -361,6 +362,11 @@ impl VoiceReceiver {
         }
         self.screens.offer(&message);
         self.update_mix(|mix| mix.offer(&message));
+        let parked = if voice_sdp::legacy() {
+            voice_sdp::transport_offer(&mut message, Endpoint::Subscriber)?
+        } else {
+            Vec::new()
+        };
         let offer = WebRTCSessionDescription::new(WebRTCSDPType::Offer, message);
         self.apply("set-remote-description", &offer).await?;
         {
@@ -380,9 +386,15 @@ impl VoiceReceiver {
             .and_then(|s| s.get::<WebRTCSessionDescription>("answer").ok())
             .ok_or("Cannot answer voice offer")?;
         self.apply("set-local-description", &answer).await?;
-        answer
-            .sdp()
-            .as_text()
+        if parked.is_empty() {
+            return answer
+                .sdp()
+                .as_text()
+                .map_err(|_| "Cannot serialize voice answer".into());
+        }
+        let mut wire = answer.sdp().to_owned();
+        voice_sdp::answer(&parked, &mut wire, Endpoint::Subscriber)?;
+        wire.as_text()
             .map_err(|_| "Cannot serialize voice answer".into())
     }
 

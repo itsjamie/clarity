@@ -759,7 +759,9 @@ There is no automatic redial. The next user action can open a new socket.
   routes capture errors to that sender and excludes another publisher
   until teardown removes its bin. Leaving removes the session
   settings. The [publisher](../crates/clarity-media/src/voice_tx.rs)
-  gates audio before suspending capture. Both reuse CandidateQueue to
+  gates audio before suspending capture. The input queue answers allocation
+  queries locally so stopping the source never needs a remote answer.
+  Both reuse CandidateQueue to
   hold early ICE candidates until the remote description is installed.
 - [Native audio routing](../crates/clarity-media/src/voice_rx/audio.rs)
   begins Direct for standalone playback. Installing a roster permanently
@@ -820,6 +822,13 @@ There is no automatic redial. The next user action can open a new socket.
   The decoder is isolated from the voice bus and replaced when the
   publication or encoding changes. Late frames keep the original
   publication identity. Keyframe requests travel back to WebRTC.
+- [GStreamer 1.22 screen negotiation](../crates/clarity-media/src/voice_sdp.rs)
+  keeps source-free, stopped media lines reusable inside webrtcbin. The
+  publisher unlinks capture before marking the pending local offer. It
+  sends the original offer on the wire. The subscriber derives routes from
+  the original offer and answers inactive for those lines. Its mapping
+  lasts only for that negotiation. A remote marker cannot select a line.
+  GStreamer 1.24 and newer use normal direction changes.
 - [Native screen quality](../crates/clarity-client/src/voice/quality.rs)
   starts Auto for each new subscription. A loss estimate of at least 5%
   limits that screen, or all automatic screens for audible microphone

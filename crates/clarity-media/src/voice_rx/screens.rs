@@ -485,7 +485,9 @@ mod tests {
                 continue;
             };
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let pipe = gst::parse::launch(&format!("videotestsrc num-buffers=12 pattern=red ! video/x-raw,width=160,height=96,format=I420 ! {chain} ! identity ! fakesink name=out sync=false")).unwrap().downcast::<gst::Pipeline>().unwrap();
+            // Pace the 400 ms fixture like live RTP. Bursting it into the
+            // 200 ms leaky queue can evict the only keyframe before decode.
+            let pipe = gst::parse::launch(&format!("videotestsrc is-live=true num-buffers=12 pattern=red ! video/x-raw,width=160,height=96,format=I420,framerate=30/1 ! {chain} ! identity ! fakesink name=out sync=false")).unwrap().downcast::<gst::Pipeline>().unwrap();
             let pad = pipe.by_name("out").unwrap().static_pad("sink").unwrap();
             let decoder = Decoder::new(encoding, &pad, move |frame| {
                 let _ = tx.try_send(frame);

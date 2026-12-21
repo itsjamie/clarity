@@ -428,7 +428,9 @@ impl VoicePublisher {
                     .event()
                     .is_some_and(|e| e.type_() == gst::EventType::Eos)
                 {
-                    gst::PadProbeReturn::Drop
+                    // Consume EOS here. On 1.22 returning Drop makes the
+                    // event path try to unref the already consumed event.
+                    gst::PadProbeReturn::Handled
                 } else {
                     gst::PadProbeReturn::Ok
                 }

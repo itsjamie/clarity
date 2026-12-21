@@ -2,6 +2,7 @@
 mod screen;
 pub use screen::{ScreenEncoder, ScreenEncoding, ScreenSender};
 mod rate;
+use crate::voice_sdp::{self, Endpoint};
 use crate::{VoiceProcessing, broadcast::CandidateQueue, ice::ice_endpoints};
 use clarity_protocol::IceConfiguration;
 use gstreamer::{self as gst, prelude::*};
@@ -269,6 +270,26 @@ impl VoicePublisher {
             standalone.use_clock(Some(&gst::SystemClock::obtain()));
             standalone.upcast::<gst::Bin>()
         };
+        // A leaky queue still serializes allocation queries behind RTP.
+        // Before the answer arrives that can leave the source waiting on
+        // webrtcbin while mute waits for the source task to stop. Raw mic
+        // audio needs no downstream pool. Answer with the default allocator.
+        pipeline
+            .by_name("input_queue")
+            .and_then(|queue| queue.static_pad("sink"))
+            .and_then(|pad| {
+                pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+                    if info
+                        .query()
+                        .is_some_and(|q| matches!(q.view(), gst::QueryView::Allocation(_)))
+                    {
+                        gst::PadProbeReturn::Handled
+                    } else {
+                        gst::PadProbeReturn::Ok
+                    }
+                })
+            })
+            .ok_or(START_ERROR)?;
         let peer = pipeline.by_name("peer").ok_or(START_ERROR)?;
         if force_relay {
             peer.set_property_from_str("ice-transport-policy", "relay");
@@ -537,9 +558,13 @@ impl VoicePublisher {
                 video.add_attribute("rtcp-fb", Some("96 nack pli"));
             }
         }
+        let wire = message.as_text().map_err(|_| SDP_ERROR.to_string())?;
+        if voice_sdp::legacy() {
+            voice_sdp::transport_offer(&mut message, Endpoint::Publisher)?;
+        }
         let offer = WebRTCSessionDescription::new(rtc::WebRTCSDPType::Offer, message);
         self.describe("set-local-description", &offer).await?;
-        offer.sdp().as_text().map_err(|_| SDP_ERROR.to_string())
+        Ok(wire)
     }
 
     async fn describe(
@@ -561,7 +586,18 @@ impl VoicePublisher {
     }
 
     pub async fn answer(&self, answer: &str) -> Result<(), String> {
-        let sdp = SDPMessage::parse_buffer(answer.as_bytes()).map_err(|_| SDP_ERROR)?;
+        let mut sdp = SDPMessage::parse_buffer(answer.as_bytes()).map_err(|_| SDP_ERROR)?;
+        if voice_sdp::legacy()
+            && let Some(offer) = self
+                .peer
+                .property::<Option<WebRTCSessionDescription>>("pending-local-description")
+        {
+            voice_sdp::answer(
+                &voice_sdp::publisher_lines(offer.sdp()),
+                &mut sdp,
+                Endpoint::Publisher,
+            )?;
+        }
         let description = WebRTCSessionDescription::new(rtc::WebRTCSDPType::Answer, sdp);
         self.describe("set-remote-description", &description)
             .await?;
@@ -701,6 +737,28 @@ mod tests {
         assert!(matches!(*source, Source::Dormant { .. }));
         assert_eq!(source.element().factory().unwrap().name(), "audiotestsrc");
         assert_eq!(source.element().current_state(), gst::State::Null);
+    }
+
+    #[tokio::test]
+    async fn rapid_mute_releases_the_source_without_waiting_for_a_remote_answer() {
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let (publisher, _events) =
+            VoicePublisher::build(&ice, VoiceInput::TEST, false, None, true).unwrap();
+        publisher.offer().await.unwrap();
+        publisher.set_muted(true);
+        for _ in 0..12 {
+            publisher.set_muted(false);
+            let source = publisher.source.lock().unwrap().element().clone();
+            assert_eq!(source.current_state(), gst::State::Playing);
+            // Give the source thread a chance to start its allocation query.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            publisher.set_muted(true);
+            assert_eq!(source.current_state(), gst::State::Null);
+            assert!(publisher.capture.gain.property::<bool>("mute"));
+        }
     }
 
     #[tokio::test]
