@@ -23,6 +23,9 @@ in the same group. On acceptance, the worker creates a separate two-account
 membership with a single text channel. It excludes that pair from ordinary
 role checks, invitations, voice, presence and group management. A request
 or conversation appears only in that pair's authorized projections.
+Ending a DM replaces the pair with one archive membership in the same
+transaction. The remaining account can only read history and erase the
+archive. Both active and archived spaces are excluded from group roles.
 Text channel history lives in the same database. The worker filters by
 membership, channel and blocks before paginating by insertion order.
 Each membership has a read position per text channel. Advances require

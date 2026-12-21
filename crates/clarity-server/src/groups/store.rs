@@ -63,7 +63,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=11).contains(&version),
+            (0..=12).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -98,6 +98,9 @@ impl Store {
         }
         if version < 11 {
             tx.execute_batch(include_str!("mentions.sql"))?;
+        }
+        if version < 12 {
+            tx.execute_batch(include_str!("archives.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db, 1000))
@@ -343,6 +346,8 @@ fn authorize_device(
         }
         // List filters each row. Redemption checks the group after token lookup.
         AcceptDirect { .. }
+        | EndDirect { .. }
+        | EraseArchive { .. }
         | DismissDirect { .. }
         | RefreshVoice
         | LeaveVoice
@@ -617,7 +622,7 @@ fn member(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
 fn role(db: &Connection, group: &str, actor: &str) -> DbResult<GroupRole> {
     db.query_row(
         "SELECT code,code=owner,moderator,0 FROM members JOIN groups ON id=group_id
-         WHERE group_id=?1 AND code=?2 AND NOT EXISTS (SELECT 1 FROM direct_pairs WHERE id=?1)",
+         WHERE group_id=?1 AND code=?2 AND NOT EXISTS (SELECT 1 FROM direct_spaces WHERE id=?1)",
         [group, actor],
         member,
     )
@@ -643,7 +648,7 @@ fn manager(db: &Connection, group: &str, actor: &str) -> DbResult<GroupRole> {
 fn join(db: &Connection, group: &str, actor: &str) -> DbResult<()> {
     capacity(
         db,
-        "SELECT count(*) FROM members WHERE code=?1 AND NOT EXISTS (SELECT 1 FROM direct_pairs WHERE id=members.group_id)",
+        "SELECT count(*) FROM members WHERE code=?1 AND NOT EXISTS (SELECT 1 FROM direct_spaces WHERE id=members.group_id)",
         [actor],
         MAX_MEMBERSHIPS,
     )?;
@@ -720,6 +725,8 @@ fn apply(
         )?,
         RequestDirect { group_id, code } => direct::request(db, actor, key, &group_id, &code)?,
         AcceptDirect { id } => direct::accept(db, actor, key, &id)?,
+        EndDirect { id } => direct::end(db, actor, &code::encode(key), &id, now)?,
+        EraseArchive { id } => direct::erase(db, actor, &code::encode(key), &id)?,
         DismissDirect { id } => direct::dismiss(db, actor, &id)?,
         List => (),
         SetPresence {
@@ -761,7 +768,7 @@ fn apply(
         Create { name: title } => {
             capacity(
                 db,
-                "SELECT count(*) FROM groups WHERE NOT EXISTS (SELECT 1 FROM direct_pairs WHERE id=groups.id)",
+                "SELECT count(*) FROM groups WHERE NOT EXISTS (SELECT 1 FROM direct_spaces WHERE id=groups.id)",
                 [],
                 MAX_GROUPS,
             )?;
@@ -994,7 +1001,7 @@ fn snapshot(
     let memberships = rows(
         db,
         "SELECT id,name,code=owner OR moderator FROM groups JOIN members ON id=group_id
-         WHERE code=?1 AND NOT EXISTS (SELECT 1 FROM direct_pairs WHERE id=groups.id) AND NOT EXISTS (SELECT 1 FROM bans WHERE bans.group_id=groups.id AND bans.code=?2)
+         WHERE code=?1 AND NOT EXISTS (SELECT 1 FROM direct_spaces WHERE id=groups.id) AND NOT EXISTS (SELECT 1 FROM bans WHERE bans.group_id=groups.id AND bans.code=?2)
          ORDER BY groups.rowid",
         [actor, signer],
         |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
@@ -1734,7 +1741,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            11
+            12
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -2047,7 +2054,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=12").unwrap();
+        db.0.execute_batch("PRAGMA user_version=13").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

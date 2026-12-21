@@ -90,8 +90,17 @@ pub(super) fn accept(db: &Connection, actor: &str, key: &[u8], id: &str) -> DbRe
     if blocked(db, actor, &signer, &sender, &origin)? {
         return Err(GroupError::Forbidden.into());
     }
+    // Reserve space at acceptance so ending a DM never depends on an
+    // available archive slot. Only the keeper consumes an archived slot.
+    capacity(db, "SELECT count(*) FROM direct_spaces", [], 2048)?;
     capacity(db, "SELECT count(*) FROM direct_pairs", [], 1024)?;
     for member in [actor, sender.as_str()] {
+        capacity(
+            db,
+            "SELECT count(*) FROM members m JOIN direct_spaces d ON d.id=m.group_id WHERE m.code=?1",
+            [member],
+            128,
+        )?;
         capacity(
             db,
             "SELECT count(*) FROM direct_pairs WHERE first_code=?1 OR second_code=?1",
@@ -115,28 +124,77 @@ pub(super) fn accept(db: &Connection, actor: &str, key: &[u8], id: &str) -> DbRe
     add_channel(db, id, "messages", ChannelKind::Text)
 }
 
-// Share one access check between the roster and every message command.
-// Nonmembers fail even if they obtained an ID from another client.
+fn active_peer(db: &Connection, id: &str, actor: &str) -> DbResult<Option<String>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT CASE WHEN first_code=?2 THEN second_code ELSE first_code END
+         FROM direct_pairs WHERE id=?1 AND ?2 IN (first_code,second_code)",
+        )?
+        .query_row([id, actor], |r| r.get(0))
+        .optional()?)
+}
+
+fn archive_peer(db: &Connection, id: &str, actor: &str) -> DbResult<Option<String>> {
+    Ok(db
+        .prepare_cached("SELECT peer FROM direct_archives WHERE id=?1 AND keeper=?2")?
+        .query_row([id, actor], |r| r.get(0))
+        .optional()?)
+}
+
+fn check_pair(db: &Connection, actor: &str, signer: &str, peer: &str) -> DbResult<()> {
+    if blocked(db, actor, signer, peer, peer)? {
+        return Err(GroupError::Forbidden.into());
+    }
+    Ok(())
+}
+
+pub(super) fn end(db: &Connection, actor: &str, signer: &str, id: &str, now: i64) -> DbResult<()> {
+    let keeper = active_peer(db, id, actor)?.ok_or(GroupError::NotFound)?;
+    check_pair(db, actor, signer, &keeper)?;
+    // The original owner may be the one leaving. Move the internal group
+    // reference before dropping their membership and associated grants.
+    db.execute("UPDATE groups SET owner=?1 WHERE id=?2", [&keeper, id])?;
+    require_found(db.execute("DELETE FROM direct_pairs WHERE id=?1", [id])?)?;
+    db.execute(
+        "INSERT INTO direct_archives(id,keeper,peer,ended_at) VALUES(?1,?2,?3,?4)",
+        params![id, keeper, actor, now],
+    )?;
+    require_found(db.execute(
+        "DELETE FROM members WHERE group_id=?1 AND code=?2",
+        [id, actor],
+    )?)?;
+    db.execute("DELETE FROM channel_reads WHERE group_id=?1", [id])?;
+    db.execute("DELETE FROM mentions WHERE group_id=?1", [id])?;
+    Ok(())
+}
+
+pub(super) fn erase(db: &Connection, actor: &str, signer: &str, id: &str) -> DbResult<()> {
+    let peer = archive_peer(db, id, actor)?.ok_or(GroupError::NotFound)?;
+    check_pair(db, actor, signer, &peer)?;
+    require_found(db.execute("DELETE FROM groups WHERE id=?1", [id])?)
+}
+
+pub(super) enum Access {
+    Read,
+    Write,
+}
+
 pub(super) fn authorize_history(
     db: &Connection,
     group: &str,
     actor: &str,
     signer: &str,
+    access: Access,
 ) -> DbResult<()> {
-    let peer = db
-        .prepare_cached(
-            "SELECT CASE WHEN first_code=?2 THEN second_code ELSE first_code END
-        FROM direct_pairs WHERE id=?1 AND ?2 IN (first_code,second_code)",
-        )?
-        .query_row([group, actor], |r| r.get::<_, String>(0))
-        .optional()?;
-    match peer {
-        None => role(db, group, actor).map(|_| ()),
-        Some(peer) if blocked(db, actor, signer, &peer, &peer)? => {
-            Err(GroupError::Forbidden.into())
-        }
-        Some(_) => Ok(()),
+    if let Some(peer) = active_peer(db, group, actor)? {
+        return check_pair(db, actor, signer, &peer);
     }
+    if matches!(access, Access::Read)
+        && let Some(peer) = archive_peer(db, group, actor)?
+    {
+        return check_pair(db, actor, signer, &peer);
+    }
+    role(db, group, actor).map(|_| ())
 }
 
 fn entry(
@@ -148,7 +206,11 @@ fn entry(
     GroupSnapshot {
         id,
         name: "Direct messages".into(),
-        direct: Some(DirectConversation { peer, state }),
+        direct: Some(DirectConversation {
+            peer,
+            state,
+            ended_at: None,
+        }),
         voice_enabled: None,
         show_presence: false,
         show_voice: None,
@@ -208,6 +270,30 @@ pub(super) fn append(
         };
         messages::decorate(db, &mut channel, actor, signer)?;
         out.push(entry(id, peer, DirectState::Active, vec![channel]));
+    }
+    let mut archives = db.prepare_cached(
+        "SELECT a.id,a.peer,a.ended_at,c.id FROM direct_archives a
+         JOIN channels c ON c.group_id=a.id WHERE a.keeper=?1 ORDER BY a.rowid DESC",
+    )?;
+    let mut rows = archives.query([actor])?;
+    while let Some(row) = rows.next()? {
+        let peer: String = row.get(1)?;
+        if blocked(db, actor, signer, &peer, &peer)? {
+            continue;
+        }
+        let channel = GroupChannel {
+            id: row.get(3)?,
+            name: "messages".into(),
+            kind: ChannelKind::Text,
+            unread: None,
+            mentions: None,
+            notification_mode: None,
+        };
+        let mut archive = entry(row.get(0)?, peer, DirectState::Archived, vec![channel]);
+        if let Some(dm) = &mut archive.direct {
+            dm.ended_at = Some(row.get(2)?);
+        }
+        out.push(archive);
     }
     Ok(())
 }

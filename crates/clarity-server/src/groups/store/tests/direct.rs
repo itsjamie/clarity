@@ -9,7 +9,15 @@ fn request(group: &str, n: u8) -> GroupCommand {
 }
 fn pair(db: &mut Store, group: &str) -> Channel {
     db.act(1, request(group, 2)).unwrap();
-    let pending = db.groups(2).pop().unwrap();
+    let pending = db
+        .groups(2)
+        .into_iter()
+        .find(|g| {
+            g.direct
+                .as_ref()
+                .is_some_and(|d| d.state == DirectState::Incoming)
+        })
+        .unwrap();
     assert!(matches!(
         pending.direct.unwrap().state,
         DirectState::Incoming
@@ -21,7 +29,11 @@ fn pair(db: &mut Store, group: &str) -> Channel {
         },
     )
     .unwrap();
-    let active = db.groups(1).pop().unwrap();
+    let active = db
+        .groups(1)
+        .into_iter()
+        .find(|g| g.id == pending.id)
+        .unwrap();
     assert_eq!(active.id, pending.id);
     assert!(matches!(active.direct.unwrap().state, DirectState::Active));
     assert_eq!(active.channels.len(), 1);
@@ -250,4 +262,159 @@ fn request_limit_counts_distinct_peers_and_cancel_frees_one_slot() {
     db.act(1, request(&g, 18)).unwrap();
     assert_eq!(db.groups(2).len(), 1);
     assert_eq!(db.groups(18).len(), 2);
+}
+
+#[test]
+fn ending_removes_all_sender_devices_and_leaves_a_read_only_archive_after_restart() {
+    let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
+    let mut db = Store::open(&path).unwrap();
+    let g = db.create();
+    db.add(2, &g);
+    db.add(3, &g);
+    db.act(1, link(4)).unwrap();
+    db.act(2, link(5)).unwrap();
+    let old = pair(&mut db, &g);
+    let (items, _) = page(db.act(1, old.post("from keeper")).unwrap());
+    let first = &items[0].id;
+    let post = old.post("old private post");
+    db.act(2, post.clone()).unwrap();
+    let end = EndDirect {
+        id: old.group.clone(),
+    };
+    let erase = EraseArchive {
+        id: old.group.clone(),
+    };
+    assert!(db.act(3, end.clone()).is_err());
+    assert!(db.act(1, erase.clone()).is_err());
+    db.delegated(5, 2, end.clone()).unwrap();
+    drop(db);
+    let mut db = Store::open(&path).unwrap();
+    for n in [2, 3] {
+        assert_eq!(db.groups(n).len(), 1);
+        assert!(db.act(n, old.history(None)).is_err());
+        assert!(db.act(n, erase.clone()).is_err());
+    }
+    assert!(db.delegated(5, 2, old.history(None)).is_err());
+    let archived = db.groups(1).pop().unwrap();
+    let dm = archived.direct.unwrap();
+    assert_eq!(dm.state, DirectState::Archived);
+    assert_eq!(dm.ended_at, Some(100));
+    assert_eq!(dm.peer, identity(2));
+    assert!(archived.channels[0].notification_mode.is_none());
+    let (saved, _) = page(db.delegated(4, 1, old.history(None)).unwrap());
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[1].body, "old private post");
+    assert!(
+        saved
+            .iter()
+            .all(|m| m.unread.is_none() && m.mentioned.is_none())
+    );
+    for cmd in [
+        end.clone(),
+        post,
+        old.mark(first),
+        old.delete(first, 0),
+        old.edit(first, 0, "new"),
+        SetNotifications {
+            group_id: old.group.clone(),
+            channel_id: old.id.clone(),
+            mode: clarity_protocol::NotificationMode::All,
+        },
+        CreateInvite {
+            group_id: old.group.clone(),
+            ttl_seconds: 60,
+        },
+        Delete {
+            group_id: old.group.clone(),
+        },
+    ] {
+        assert!(db.act(1, cmd).is_err());
+    }
+    let fresh = pair(&mut db, &g);
+    assert_ne!(old.group, fresh.group);
+    assert_ne!(old.id, fresh.id);
+    assert!(page(db.act(2, fresh.history(None)).unwrap()).0.is_empty());
+    assert!(db.act(2, end).is_err());
+    db.act(2, Block { code: identity(1) }).unwrap();
+    assert_eq!(db.groups(1).len(), 1);
+    assert!(db.act(1, old.history(None)).is_err());
+    assert!(db.act(1, erase.clone()).is_err());
+    db.act(2, Unblock { code: identity(1) }).unwrap();
+    db.delegated(4, 1, erase.clone()).unwrap();
+    assert!(db.act(1, erase).is_err());
+    assert!(db.act(1, old.history(None)).is_err());
+    assert_eq!(
+        db.0.query_row(
+            "SELECT count(*) FROM channel_messages WHERE channel=?1",
+            [&old.id],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.act(1, fresh.post("independent")).unwrap();
+    assert_eq!(
+        page(db.act(2, fresh.history(None)).unwrap()).0[0].body,
+        "independent"
+    );
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn retired_last_memberships_revoke_grants_and_archived_history_paginates() {
+    let mut db = Store::memory();
+    let g = db.create();
+    db.add(2, &g);
+    let old = pair(&mut db, &g);
+    db.act(1, link(3)).unwrap();
+    db.act(2, link(4)).unwrap();
+    for i in 0..31 {
+        db.act(1, old.post(&format!("post {i}"))).unwrap();
+    }
+    db.act(1, Delete { group_id: g }).unwrap();
+    db.act(
+        1,
+        EndDirect {
+            id: old.group.clone(),
+        },
+    )
+    .unwrap();
+    assert!(db.delegated(3, 1, List).is_err());
+    let (latest, more) = page(db.delegated(4, 2, old.history(None)).unwrap());
+    assert!(more);
+    let (first, more) = page(db.act(2, old.history(Some(latest[0].id.clone()))).unwrap());
+    assert!(!more);
+    assert_eq!(first[0].body, "post 0");
+    db.act(2, EraseArchive { id: old.group }).unwrap();
+    assert!(db.delegated(4, 2, List).is_err());
+    assert_eq!(
+        db.0.query_row("SELECT count(*) FROM identities", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn ending_always_frees_the_active_slot_and_erasing_frees_archive_capacity() {
+    let mut db = Store::memory();
+    let g = db.create();
+    db.add(2, &g);
+    // Exercise the actual acceptance limits rather than changing them for tests.
+    for _ in 0..128 {
+        let dm = pair(&mut db, &g);
+        db.act(1, EndDirect { id: dm.group }).unwrap();
+    }
+    assert_eq!(db.groups(1).len(), 1);
+    let archive = db.groups(2).pop().unwrap();
+    db.act(1, request(&g, 2)).unwrap();
+    let accept = AcceptDirect {
+        id: db.groups(1).pop().unwrap().id,
+    };
+    assert_eq!(db.act(2, accept.clone()), Err(GroupError::LimitReached));
+    db.act(2, EraseArchive { id: archive.id }).unwrap();
+    db.act(2, accept).unwrap();
+    assert_eq!(db.groups(1).len(), 2);
+    assert_eq!(db.groups(2).len(), 129);
 }

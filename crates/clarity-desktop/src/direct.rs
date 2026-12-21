@@ -18,7 +18,7 @@ pub(super) fn has_membership(view: &View, actor: &str) -> bool {
             GroupReply::InviteCreated { groups, .. } | GroupReply::Snapshot { groups },
         ) => groups.iter().any(|group| match &group.direct {
             // Direct snapshots intentionally have no public member list.
-            Some(direct) => direct.state == DirectState::Active,
+            Some(direct) => matches!(direct.state, DirectState::Active | DirectState::Archived),
             None => group.members.iter().any(|member| member.code == actor),
         }),
         View::Loaded(GroupReply::Devices { .. }) => true,
@@ -32,17 +32,41 @@ pub(super) fn can_request(groups: &[GroupSnapshot], actor: &str, member: &GroupM
         && !groups
             .iter()
             .filter_map(|g| g.direct.as_ref())
-            .any(|d| d.peer == member.code)
+            .any(|d| d.peer == member.code && d.state != DirectState::Archived)
 }
 
 pub(super) fn channel(group: &GroupSnapshot) -> Option<&GroupChannel> {
+    text_channel(group, DirectState::Active)
+}
+
+pub(super) fn archive(group: &GroupSnapshot) -> Option<&GroupChannel> {
+    text_channel(group, DirectState::Archived)
+}
+
+fn text_channel(group: &GroupSnapshot, expected: DirectState) -> Option<&GroupChannel> {
     let [channel] = group.channels.as_slice() else {
         return None;
     };
-    (matches!(group.direct.as_ref()?.state, DirectState::Active)
+    (group.direct.as_ref()?.state == expected
         && channel.kind == ChannelKind::Text
         && !group.members.iter().any(|member| member.blocked))
     .then_some(channel)
+}
+
+fn archive_label(ended_at: Option<u64>) -> String {
+    let Some(stamp) = ended_at
+        .and_then(|s| i64::try_from(s).ok())
+        .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
+    else {
+        return "Read-only archive".into();
+    };
+    format!(
+        "Read-only archive · {} {:02}:{:02}:{:02} UTC",
+        stamp.date(),
+        stamp.hour(),
+        stamp.minute(),
+        stamp.second()
+    )
 }
 
 pub(super) fn show(
@@ -62,8 +86,9 @@ pub(super) fn show(
         let Some(direct) = &group.direct else {
             continue;
         };
-        let active = channel(group);
-        if direct.state == DirectState::Active && active.is_none() {
+        let history = channel(group).or_else(|| archive(group));
+        if matches!(direct.state, DirectState::Active | DirectState::Archived) && history.is_none()
+        {
             continue;
         }
         let peer = &direct.peer;
@@ -96,7 +121,7 @@ pub(super) fn show(
                         }
                     }
                     DirectState::Active => {
-                        if let Some(channel) = active {
+                        if let Some(channel) = history {
                             let selected = chat.selected(&channel.id);
                             if ui
                                 .selectable_label(
@@ -116,10 +141,32 @@ pub(super) fn show(
                         ) {
                             action = Some(GroupCommand::Block { code: peer.clone() });
                         }
+                        let warning = format!(
+                            "End DM with {peer}?\nYou lose access. They keep a read-only archive."
+                        );
+                        if confirmed(ui, "End DM", &warning) {
+                            action = Some(GroupCommand::EndDirect { id: group.id.clone() });
+                        }
+                    }
+                    DirectState::Archived => {
+                        let label = archive_label(direct.ended_at);
+                        if let Some(channel) = history {
+                            let selected = chat.selected(&channel.id);
+                            if ui.selectable_label(selected, &label).clicked() {
+                                chat.toggle_archive(&group.id, &channel.id);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        let warning = format!(
+                            "Erase the remaining server history with {peer}?\n{label}\nThis cannot be undone."
+                        );
+                        if confirmed(ui, "Erase archive", &warning) {
+                            action = Some(GroupCommand::EraseArchive { id: group.id.clone() });
+                        }
                     }
                 }
             });
-            if let Some(channel) = active
+            if let Some(channel) = history
                 && chat.selected(&channel.id)
             {
                 chat.show(ui, store, runtime, primary, actor, (group, channel));
@@ -151,6 +198,7 @@ mod tests {
             direct: Some(DirectConversation {
                 peer: "friend".into(),
                 state,
+                ended_at: None,
             }),
             members: vec![],
             channels: vec![],
@@ -171,6 +219,35 @@ mod tests {
             });
         }
         g
+    }
+
+    #[test]
+    fn archive_requires_fresh_selection_and_permits_new_consent() {
+        let mut dm = conversation(DirectState::Active);
+        let mut chat = Chat::Closed;
+        chat.toggle("dm", "messages");
+        dm.direct.as_mut().unwrap().state = DirectState::Archived;
+        dm.direct.as_mut().unwrap().ended_at = Some(60);
+        let groups = vec![dm];
+        chat.reconcile(&groups);
+        assert!(matches!(chat, Chat::Closed));
+        assert!(can_request(&groups, "me", &member("friend")));
+        assert!(channel(&groups[0]).is_none());
+        assert!(archive(&groups[0]).is_some());
+        chat.toggle_archive("dm", "messages");
+        chat.reconcile(&groups);
+        assert!(chat.selected("messages"));
+        assert!(has_membership(
+            &View::Roster {
+                groups,
+                due: std::time::Instant::now()
+            },
+            "me"
+        ));
+        chat.reconcile(&[conversation(DirectState::Active)]);
+        assert!(matches!(chat, Chat::Closed));
+        assert!(archive_label(Some(60)).contains("1970-01-01 00:01:00 UTC"));
+        assert_eq!(archive_label(Some(u64::MAX)), "Read-only archive");
     }
 
     #[test]

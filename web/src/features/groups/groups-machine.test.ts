@@ -43,9 +43,21 @@ describe('private group state', () => {
     const active = view({ ...direct, direct: { peer, state: 'active' } });
     expect(request(active, dismiss)).toBe(active);
     expect(request(active, accept)).toBe(active);
+    const end = { type: 'endDirect', id: direct.id } as const;
+    const erase = { type: 'eraseArchive', id: direct.id } as const;
+    expect(request(active, end)).toMatchObject({ kind: 'pending' });
+    expect(request(active, erase)).toBe(active);
+    const archive = { ...direct, direct: { peer, state: 'archived' as const } };
+    const retired = view(archive);
+    expect(request(retired, end)).toBe(retired);
+    expect(request(retired, dismiss)).toBe(retired);
+    expect(request(retired, accept)).toBe(retired);
+    expect(request(retired, erase)).toMatchObject({ kind: 'pending' });
+    expect(request(view(shared, archive), requestDm)).toMatchObject({ kind: 'pending' });
     const blocked = view({ ...shared, members: shared.members.map(member => ({ ...member, blocked: true })) });
     expect(request(blocked, requestDm)).toBe(blocked);
     const recovery = reply(request(ready, { type: 'issueRecovery' }), { type: 'ok', reply: { type: 'recoveryIssued', token: 'secret' } });
+    expect(reply(recovery, { type: 'ok', reply: { type: 'snapshot', groups: [archive] } }, 0)).toMatchObject({ notice: { kind: 'recovery' } });
     expect(reply(recovery, { type: 'ok', reply: { type: 'snapshot', groups: [direct] } }, 0)).toMatchObject({ notice: { kind: 'none' } });
   });
 

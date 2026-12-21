@@ -35,7 +35,16 @@ async fn start_configured(
 }
 
 async fn hello(server: &TestServer, identity: &Identity, context: &str) -> ClientWebSocket {
-    let mut request = format!("ws://{}/api/v1/groups", server.host())
+    hello_with_query(server, identity, context, "").await
+}
+
+async fn hello_with_query(
+    server: &TestServer,
+    identity: &Identity,
+    context: &str,
+    query: &str,
+) -> ClientWebSocket {
+    let mut request = format!("ws://{}/api/v1/groups{query}", server.host())
         .into_client_request()
         .unwrap();
     request
@@ -492,4 +501,81 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
     state.lifecycle.stop();
     state.shutdown_presence().await;
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_group_sockets_keep_working_after_dm_retirement() {
+    let owner = Identity::new();
+    let peer = Identity::new();
+    let (server, state) = start(":memory:".as_ref(), &owner).await;
+    let mut a = login(&server, &owner).await;
+    let mut b = login(&server, &peer).await;
+    run(
+        &mut a,
+        Cmd::Create {
+            name: "Friends".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let group_id = list(&mut a).await[0].id.clone();
+    let GroupReply::InviteCreated { token, .. } = run(
+        &mut a,
+        Cmd::CreateInvite {
+            group_id: group_id.clone(),
+            ttl_seconds: 60,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    run(&mut b, Cmd::Redeem { token }).await.unwrap();
+    run(
+        &mut a,
+        Cmd::RequestDirect {
+            group_id: group_id.clone(),
+            code: peer.code(),
+        },
+    )
+    .await
+    .unwrap();
+    let id = list(&mut b).await[1].id.clone();
+    run(&mut b, Cmd::AcceptDirect { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(list(&mut a).await.len(), 2);
+    run(&mut b, Cmd::EndDirect { id: id.clone() })
+        .await
+        .unwrap();
+    let legacy = list(&mut a).await;
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].id, group_id);
+    let GroupReply::InviteCreated { groups, .. } = run(
+        &mut a,
+        Cmd::CreateInvite {
+            group_id,
+            ttl_seconds: 60,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(groups.len(), 1);
+    let mut recent =
+        hello_with_query(&server, &owner, IDENTITY_CONTEXT_GROUPS, "?archives=1").await;
+    assert!(matches!(
+        recv(&mut recent).await,
+        PresenceServerMessage::Ready { .. }
+    ));
+    let current = list(&mut recent).await;
+    assert_eq!(current.len(), 2);
+    assert_eq!(current[1].id, id);
+    assert!(matches!(
+        current[1].direct.as_ref().unwrap().state,
+        clarity_protocol::DirectState::Archived
+    ));
+    state.lifecycle.stop();
+    state.shutdown_presence().await;
 }

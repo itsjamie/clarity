@@ -235,9 +235,15 @@ do not establish a public concurrency or bandwidth guarantee.
   passed 386 web tests, 366 Rust tests (five ignored), nine Chromium
   scenarios, the native lab, Clippy, Linux desktop cross-check, lint,
   types and production browser build.
-- [ ] Phase 3. Define how to retire accepted DMs and free their slots
-  without losing others' history.
-  Exercise the desktop UI.
+- [x] Phase 3 [ending DMs](GROUPS.md#direct-messages). Schema 12 tests
+  covered slot recovery, private read-only history after restart, erasure,
+  fresh consent, blocks and device revocation. Legacy clients received
+  compatible group lists. During a local voice call Chromium ended a DM
+  and the native peer read and erased the archive. Nine Chromium scenarios
+  passed, including a ten-profile call. Local checks passed
+  388 web tests, 373 Rust tests (five ignored), workspace Clippy, Linux
+  desktop cross-check, lint, types and the production browser build.
+- [ ] Phase 3. Exercise the desktop UI.
   Run the consenting friend trial and record feedback.
 - [ ] Phase 4. Two concurrent shares inside a ten-person call.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.

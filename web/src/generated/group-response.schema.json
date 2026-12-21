@@ -73,6 +73,14 @@
     "DirectConversation": {
       "type": "object",
       "properties": {
+        "endedAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "peer": {
           "type": "string"
         },
@@ -90,7 +98,8 @@
       "enum": [
         "incoming",
         "outgoing",
-        "active"
+        "active",
+        "archived"
       ]
     },
     "GroupChannel": {

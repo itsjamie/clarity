@@ -619,6 +619,11 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await expect(inbox.getByText('Private native reply')).toBeVisible({ timeout: 12_000 });
     await expect(inbox.getByText('Mentioned you')).toBeVisible();
     await inbox.getByRole('button', { name: 'Close chat' }).click();
+    page.once('dialog', dialog => dialog.accept());
+    await inbox.getByRole('button', { name: 'End DM' }).click();
+    await expect(inbox.getByRole('button', { name: 'End DM' })).toHaveCount(0);
+    peer.stdin.write('archive\n');
+    await wait('Archive cleared');
     // Exceed both the first signaling heartbeat deadline and the lab's
     // initial TURN lifetime before starting native capture.
     await page.waitForTimeout(21_000);
@@ -837,6 +842,34 @@ test('direct chat needs consent, survives offline delivery and closes on either 
     await page.reload();
     await expect(group).toBeVisible();
     await expect(sender.getByRole('button', { name: 'Open DM' })).toHaveCount(0);
+    friend.once('dialog', dialog => dialog.accept());
+    await friend.getByRole('button', { name: 'Unblock', exact: true }).first().click();
+    await sender.getByRole('button', { name: 'Open DM' }).click();
+    await recipient.getByRole('button', { name: 'Open DM' }).click();
+    await expect(recipient.getByText(body)).toBeVisible();
+    await recipient.getByRole('textbox').fill('private unfinished draft');
+    page.once('dialog', dialog => dialog.accept());
+    await sender.getByRole('button', { name: 'End DM' }).click();
+    await expect(sender.getByText(body)).toHaveCount(0);
+    await expect(recipient.getByRole('button', { name: 'Open archive' })).toBeVisible();
+    await expect(recipient.getByRole('textbox')).toHaveCount(0);
+    await expect(recipient.getByText(body)).toHaveCount(0);
+    await recipient.getByRole('button', { name: 'Open archive' }).click();
+    await expect(recipient.getByText(body)).toBeVisible();
+    await expect(recipient.getByRole('textbox')).toHaveCount(0);
+    await expect(preference).toHaveCount(0);
+    await group.getByRole('button', { name: 'Request DM' }).click();
+    await recipient.getByRole('button', { name: 'Accept DM' }).click();
+    await recipient.getByRole('button', { name: 'Open DM' }).click();
+    await expect(recipient.getByRole('textbox')).toHaveValue('');
+    await expect(recipient.getByText(body)).toHaveCount(0);
+    await expect(recipient.getByText('No messages on this page.')).toBeVisible();
+    friend.once('dialog', dialog => dialog.accept());
+    await recipient.getByRole('button', { name: 'Erase archive' }).click();
+    await expect(recipient.getByText('Read-only archive')).toHaveCount(0);
+    await friend.reload();
+    await expect(recipient.getByRole('button', { name: 'Open DM' })).toBeVisible();
+    await expect(recipient.getByRole('button', { name: 'Open archive' })).toHaveCount(0);
   } finally {
     await friend.close();
   }

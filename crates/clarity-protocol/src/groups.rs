@@ -89,12 +89,16 @@ pub enum DirectState {
     Incoming,
     Outgoing,
     Active,
+    Archived,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct DirectConversation {
     pub peer: String,
     pub state: DirectState,
+    #[serde(default, rename = "endedAt", skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub ended_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -183,6 +187,12 @@ pub enum GroupCommand {
         code: String,
     },
     AcceptDirect {
+        id: String,
+    },
+    EndDirect {
+        id: String,
+    },
+    EraseArchive {
         id: String,
     },
     DismissDirect {

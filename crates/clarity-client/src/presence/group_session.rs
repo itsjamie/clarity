@@ -96,7 +96,7 @@ async fn serve(
     updates: watch::Sender<Option<Vec<GroupSnapshot>>>,
     wake: &(impl Fn() + Sync),
 ) -> GroupError {
-    config.url.push_str("?watch=roster");
+    config.url.push_str("?watch=roster&archives=1");
     let Ok(Some(mut socket)) = timeout(DEADLINE, authenticate_groups(config)).await else {
         return GroupError::Unavailable;
     };

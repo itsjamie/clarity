@@ -17,7 +17,9 @@ const REFRESH: Duration = Duration::from_secs(5);
 
 /// Closed opens one channel on selection. Selecting again closes it.
 /// Switching replaces the worker, draft and reply receiver. Disappearing
-/// membership, channel or account also closes. No terminal states.
+/// membership, channel or account also closes. A change to or from archive
+/// access closes even if the IDs match. Reopening requires a new selection.
+/// No terminal states.
 #[derive(Default)]
 pub(super) enum Chat {
     #[default]
@@ -26,6 +28,7 @@ pub(super) enum Chat {
 }
 
 pub(super) struct Conversation {
+    access: Access,
     group: String,
     channel: String,
     editor: Uuid,
@@ -33,6 +36,13 @@ pub(super) struct Conversation {
     change: Change,
     binding: Binding<GroupSession>,
     state: State,
+}
+
+/// Immutable for one open conversation. Archives only permit history reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Writable,
+    Archive,
 }
 
 struct Page {
@@ -83,6 +93,8 @@ pub(super) fn channel_label(name: &str, unread: Option<u32>, mentions: Option<u3
 /// Retry after a failed mark, edit or delete reads fresh history instead.
 /// Only explicit retry resends. Denial or malformed replies
 /// enter terminal Denied, scrubbing the draft. Reopen to start over.
+/// Archives allow only latest and older reads. All failures there are
+/// terminal and the view has no automatic refresh or retry.
 #[derive(Default)]
 enum State {
     #[default]
@@ -125,10 +137,19 @@ impl Chat {
     }
 
     pub(super) fn toggle(&mut self, group: &str, channel: &str) {
+        self.select(group, channel, Access::Writable);
+    }
+
+    pub(super) fn toggle_archive(&mut self, group: &str, channel: &str) {
+        self.select(group, channel, Access::Archive);
+    }
+
+    fn select(&mut self, group: &str, channel: &str, access: Access) {
         *self = if self.selected(channel) {
             Self::Closed
         } else {
             Self::Open(Box::new(Conversation {
+                access,
                 group: group.into(),
                 channel: channel.into(),
                 editor: Uuid::new_v4(),
@@ -144,7 +165,12 @@ impl Chat {
         if let Self::Open(chat) = self
             && !groups.iter().any(|g| {
                 g.id == chat.group
-                    && (g.direct.is_none() || super::direct::channel(g).is_some())
+                    && match chat.access {
+                        Access::Writable => {
+                            g.direct.is_none() || super::direct::channel(g).is_some()
+                        }
+                        Access::Archive => super::direct::archive(g).is_some(),
+                    }
                     && g.channels
                         .iter()
                         .any(|c| c.id == chat.channel && c.kind == ChannelKind::Text)
@@ -208,7 +234,12 @@ impl Chat {
 impl Conversation {
     fn auto_mark(&self, focused: bool, bottom_visible: bool) -> Option<Request> {
         match &self.state {
-            State::Ready { page, .. } if focused && bottom_visible && self.change.idle() => {
+            State::Ready { page, .. }
+                if self.access == Access::Writable
+                    && focused
+                    && bottom_visible
+                    && self.change.idle() =>
+            {
                 page.mark(false)
             }
             _ => None,
@@ -216,6 +247,9 @@ impl Conversation {
     }
 
     fn begin(&mut self, request: Request, rx: oneshot::Receiver<Reply>) -> Option<GroupCommand> {
+        if self.access == Access::Archive && !matches!(request, Request::Read(_)) {
+            return None;
+        }
         match &self.state {
             State::Initial if request == Request::Read(None) => {}
             State::Ready { .. } => {}
@@ -271,9 +305,13 @@ impl Conversation {
             self.finish(Err(GroupError::Unavailable), now);
         } else if matches!(self.state, State::Ready { .. }) {
             self.change.cancel();
-            self.state = State::Retry {
-                request: Request::Read(None),
-                error: GroupError::Unavailable,
+            self.state = if self.access == Access::Archive {
+                State::Denied(GroupError::Unavailable)
+            } else {
+                State::Retry {
+                    request: Request::Read(None),
+                    error: GroupError::Unavailable,
+                }
             };
         }
     }
@@ -333,7 +371,9 @@ impl Conversation {
                     error,
                 }
             }
-            Err(error @ (GroupError::Unavailable | GroupError::RateLimited)) => {
+            Err(error @ (GroupError::Unavailable | GroupError::RateLimited))
+                if self.access == Access::Writable =>
+            {
                 self.change.cancel();
                 let request = match request {
                     Request::Mark(_) | Request::Apply(_) => Request::Read(None),
@@ -390,6 +430,7 @@ impl Conversation {
             }
         };
         let mut action = None;
+        let writable = self.access == Access::Writable;
         self.change.notice(ui);
         let navigate = idle && self.change.idle();
         ui.horizontal_wrapped(|ui| {
@@ -406,14 +447,19 @@ impl Conversation {
             {
                 action = Some(Request::Read(None));
             }
-            if let Some(mark) = page.mark(channel.unread.unwrap_or_default() > 0)
+            if writable
+                && let Some(mark) = page.mark(channel.unread.unwrap_or_default() > 0)
                 && ui
                     .add_enabled(navigate, egui::Button::new("Mark read"))
                     .clicked()
             {
                 action = Some(mark);
             }
-            ui.small("Saved on this server. Members can read retained history.");
+            ui.small(if writable {
+                "Saved on this server. Members can read retained history."
+            } else {
+                "Only you retain access. A new DM requires a fresh request."
+            });
         });
         let mut last_visible = false;
         let scroll = egui::ScrollArea::vertical()
@@ -426,7 +472,7 @@ impl Conversation {
                 }
                 let first_unread = page.first_unread();
                 for (i, message) in page.messages.iter().enumerate() {
-                    if Some(i) == first_unread {
+                    if writable && Some(i) == first_unread {
                         ui.separator();
                         ui.strong("Unread messages");
                     }
@@ -440,7 +486,7 @@ impl Conversation {
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(author);
-                        if message.mentioned == Some(true) {
+                        if writable && message.mentioned == Some(true) {
                             ui.strong("Mentioned you");
                         }
                         if message.revision.is_some_and(|revision| revision > 0) {
@@ -458,11 +504,12 @@ impl Conversation {
                         }
                     });
                     let body = ui.add(egui::Label::new(&message.body).wrap());
-                    if let Some(request) = ui
-                        .push_id((&message.id, message.revision), |ui| {
-                            self.change.row(ui, message, code, idle)
-                        })
-                        .inner
+                    if writable
+                        && let Some(request) = ui
+                            .push_id((&message.id, message.revision), |ui| {
+                                self.change.row(ui, message, code, idle)
+                            })
+                            .inner
                     {
                         action = Some(request);
                     }
@@ -473,6 +520,9 @@ impl Conversation {
                     ui.add_space(6.0);
                 }
             });
+        if !writable {
+            return action;
+        }
         let can_type = !matches!(
             self.state,
             State::Pending {
@@ -568,6 +618,79 @@ mod tests {
         ));
         c.finish(reply(None), Instant::now());
         c
+    }
+
+    #[test]
+    fn archiving_retires_an_unconfirmed_send_and_its_draft_even_for_the_same_ids() {
+        use clarity_protocol::{DirectConversation, DirectState, GroupChannel};
+        let mut c = open();
+        c.draft = "pending".into();
+        let (tx, rx) = oneshot::channel();
+        c.begin(Request::Send("n".into()), rx).unwrap();
+        let mut chat = Chat::Open(c);
+        let groups = [GroupSnapshot {
+            id: "group".into(),
+            name: String::new(),
+            voice_enabled: None,
+            show_presence: false,
+            show_voice: None,
+            members: vec![],
+            bans: vec![],
+            invites: vec![],
+            direct: Some(DirectConversation {
+                peer: "friend".into(),
+                state: DirectState::Archived,
+                ended_at: Some(1),
+            }),
+            channels: vec![GroupChannel {
+                id: "text".into(),
+                name: "messages".into(),
+                kind: ChannelKind::Text,
+                unread: None,
+                mentions: None,
+                notification_mode: None,
+            }],
+        }];
+        chat.reconcile(&groups);
+        assert!(matches!(chat, Chat::Closed));
+        chat.toggle_archive("group", "text");
+        assert!(tx.send(reply(Some("n"))).is_err());
+        assert!(
+            matches!(chat,Chat::Open(c) if c.draft.is_empty() && matches!(c.state,State::Initial))
+        );
+    }
+
+    #[test]
+    fn archives_only_allow_history_and_never_retry_or_auto_mark() {
+        let mut chat = Chat::Closed;
+        chat.toggle_archive("group", "text");
+        let Chat::Open(mut c) = chat else { panic!() };
+        let now = Instant::now();
+        assert!(matches!(
+            c.begin(Request::Read(None), oneshot::channel().1),
+            Some(GroupCommand::History { before: None, .. })
+        ));
+        let mut incoming = reply(None);
+        if let Ok(GroupReply::Messages { messages, .. }) = &mut incoming {
+            messages[0].unread = Some(true);
+        }
+        c.finish(incoming, now);
+        assert!(c.auto_mark(true, true).is_none());
+        assert!(
+            c.begin(Request::Mark("old".into()), oneshot::channel().1)
+                .is_none()
+        );
+        c.draft = "never send".into();
+        assert!(
+            c.begin(Request::Send("nonce".into()), oneshot::channel().1)
+                .is_none()
+        );
+        assert!(
+            matches!(c.begin(Request::Read(Some("old".into())),oneshot::channel().1),Some(GroupCommand::History{before:Some(cursor),..}) if cursor=="old")
+        );
+        c.lost(now);
+        assert!(matches!(c.state, State::Denied(_)));
+        assert!(c.begin(Request::Read(None), oneshot::channel().1).is_none());
     }
 
     #[test]

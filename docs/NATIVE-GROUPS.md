@@ -47,6 +47,11 @@ another authorized device can see and change your messages. **Block**
 hides the conversation for both participants. Leaving the group does
 not end an accepted conversation. See [DM privacy](GROUPS.md#direct-messages).
 
+Confirm **End DM** to give up your account's access. The other person
+keeps a read-only archive labeled with its UTC end time. Open the archive
+to page through retained history. Confirm **Erase archive** to remove it
+from the live server. A new DM requires fresh consent and starts empty.
+
 ## Reading and sending messages
 
 Select a text channel marked **#**. Select it again to close. Open one

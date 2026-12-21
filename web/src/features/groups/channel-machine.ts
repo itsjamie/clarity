@@ -37,7 +37,8 @@ type ReadMarker = { kind: 'none' } | { kind: 'available' | 'manual' | 'submitted
 
 function marker(chat: ChannelState, page: Messages, query: History, groups: GroupSnapshot[]): ReadMarker {
   const tail = page.messages.at(-1);
-  if (query.before !== undefined || !tail) return { kind: 'none' };
+  if (query.before !== undefined || !tail ||
+      groups.some(group => group.id === page.groupId && group.direct?.state === 'archived')) return { kind: 'none' };
   const { groupId, channelId } = page;
   const command = { type: 'markRead', groupId, channelId, through: tail.id } as const;
   const submitted = chat.kind === 'page' && chat.read.kind === 'submitted' && chat.read.command.through === tail.id &&
@@ -57,15 +58,20 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * last confirmed nonce resets the composer. Interrupted sends retain just the
  * original post for explicit retry on the same account after reauthorization.
  * Close, policy denial, removal and blocks discard the page and any retry.
+ * Active to archived closes the view. An outstanding request for the old
+ * conversation enters retired until its response drains, then closes.
+ * Only an explicit history request can open the read-only archive.
  * The parent socket machine owns request serialization and expiry.
  */
 export type ChannelState =
   | { kind: 'closed' }
+  | { kind: 'retired'; requestId: number }
   | { kind: 'page'; page: Messages; query: History; lastSent?: string; read: ReadMarker }
   | { kind: 'retry'; post: Post };
 
 export function canRead(groups: GroupSnapshot[], target: ChannelCommand) {
-  return groups.some(group => group.id === target.groupId && (!group.direct || group.direct.state === 'active') &&
+  return groups.some(group => group.id === target.groupId && (!group.direct || group.direct.state === 'active' ||
+      (group.direct.state === 'archived' && target.type === 'history')) &&
     group.channels.some(channel => channel.id === target.channelId && channel.kind === 'text'));
 }
 
@@ -78,6 +84,7 @@ export function matchesPage(command: ChannelCommand, reply: GroupReply): reply i
 export function channelAfter(chat: ChannelState, prior: GroupsState, next: GroupsState,
   response?: GroupResponse): ChannelState {
   const closed = { kind: 'closed' } as const;
+  if (chat.kind === 'retired') return next.kind === 'pending' && next.requestId === chat.requestId ? chat : closed;
   if (next.kind === 'failed') {
     if (next.error !== 'connection') return closed;
     if (prior.kind === 'pending' && prior.command.type === 'postMessage' && canRead(prior.groups, prior.command)) {
@@ -88,11 +95,24 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
   if (next.kind === 'recovered') return closed;
   if (next.kind !== 'ready' && next.kind !== 'pending') return chat.kind === 'retry' ? chat : closed;
   if (next.kind === 'pending' && next.command.type === 'block') return closed;
+  if (next.kind === 'pending' && (next.command.type === 'endDirect' || next.command.type === 'eraseArchive') &&
+      (chat.kind === 'page' || chat.kind === 'retry')) {
+    const target = chat.kind === 'page' ? chat.query : chat.post;
+    if (target.groupId === next.command.id) return closed;
+  }
+  if (prior.kind === 'pending' && next.kind === 'pending' && isChannelCommand(prior.command)) {
+    const target = prior.command.groupId;
+    if (prior.groups.find(group => group.id === target)?.direct?.state !==
+        next.groups.find(group => group.id === target)?.direct?.state) {
+      return { kind: 'retired', requestId: prior.requestId };
+    }
+  }
   if (chat.kind !== 'closed' && (prior.kind === 'ready' || prior.kind === 'pending') && prior.groups !== next.groups) {
     const target = chat.kind === 'page' ? chat.query : chat.post;
-    const members = prior.groups.find(group => group.id === target.groupId)?.members;
-    const current = next.groups.find(group => group.id === target.groupId)?.members;
-    if (current?.some(member => member.blocked && !members?.some(old => old.code === member.code && old.blocked))) {
+    const previous = prior.groups.find(group => group.id === target.groupId);
+    const current = next.groups.find(group => group.id === target.groupId);
+    if (previous?.direct?.state !== current?.direct?.state ||
+        current?.members.some(member => member.blocked && !previous?.members.some(old => old.code === member.code && old.blocked))) {
       return closed;
     }
   }

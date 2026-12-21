@@ -153,6 +153,10 @@ async fn main() {
                     call = connect(&target.id,Some(call));
                     println!("Switching");
                 }
+                Some("archive")=>{
+                    check_archive(config()).await;
+                    println!("Archive cleared");
+                }
                 Some("direct")=>{
                     let GroupReply::Snapshot{groups}=group_command(config(),GroupCommand::List).await.unwrap() else {panic!("snapshot")};
                     let dm=groups.iter().find(|g| g.direct.is_some()).expect("direct conversation");
@@ -220,4 +224,45 @@ async fn main() {
             }
         }
     }
+}
+
+// Verify that browser retirement persists through fresh native logins,
+// then clear the private archive while the independent call keeps running.
+async fn check_archive(config: PresenceConfig) {
+    let GroupReply::Snapshot { groups } = group_command(config.clone(), GroupCommand::List)
+        .await
+        .unwrap()
+    else {
+        panic!("snapshot")
+    };
+    let dm = groups
+        .iter()
+        .find(|g| {
+            g.direct.as_ref().is_some_and(|d| {
+                d.state == clarity_protocol::DirectState::Archived && d.ended_at.is_some()
+            })
+        })
+        .expect("archive");
+    let [channel] = dm.channels.as_slice() else {
+        panic!("one archive channel")
+    };
+    let GroupReply::Messages { messages, .. } = group_command(
+        config.clone(),
+        GroupCommand::History {
+            group_id: dm.id.clone(),
+            channel_id: channel.id.clone(),
+            before: None,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("archive history")
+    };
+    assert!(
+        matches!(messages.as_slice(),[first,last] if first.body.starts_with("Private browser note @") && last.body.starts_with("Private native reply @"))
+    );
+    let result = group_command(config, GroupCommand::EraseArchive { id: dm.id.clone() })
+        .await
+        .unwrap();
+    assert!(matches!(result,GroupReply::Snapshot{groups} if groups.iter().all(|g|g.id!=dm.id)));
 }

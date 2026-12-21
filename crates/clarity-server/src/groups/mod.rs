@@ -367,10 +367,11 @@ pub(crate) async fn upgrade(
             "Too many group connections.",
         ));
     }
-    let watch = if query.as_deref() == Some("watch=roster") {
-        Watch::Waiting
-    } else {
-        Watch::Disabled
+    let (watch, archives) = match query.as_deref() {
+        Some("watch=roster&archives=1") => (Watch::Waiting, true),
+        Some("watch=roster") => (Watch::Waiting, false),
+        Some("archives=1") => (Watch::Disabled, true),
+        _ => (Watch::Disabled, false),
     };
     let handshake = state.sockets.reserve(true)?;
     let size = state.config.websocket_max_message_bytes.min(4096);
@@ -380,7 +381,7 @@ pub(crate) async fn upgrade(
         .on_upgrade(move |socket| async move {
             tokio::select! {
                 _ = state.lifecycle.stopping() => {},
-                _ = serve(socket, &state, handshake, ip, watch) => {},
+                _ = serve(socket, &state, handshake, ip, watch, archives) => {},
             }
         })
         .into_response())
@@ -398,12 +399,25 @@ async fn send(
         .ok()
 }
 
+// Older DM clients reject unknown DirectState variants. Project before
+// hashing as well as sending, so archive changes never trigger legacy pushes.
+fn project_archives(groups: &mut Vec<clarity_protocol::GroupSnapshot>, archives: bool) {
+    if !archives {
+        groups.retain(|g| {
+            !g.direct
+                .as_ref()
+                .is_some_and(|d| d.state == clarity_protocol::DirectState::Archived)
+        });
+    }
+}
+
 async fn serve(
     mut socket: WebSocket,
     state: &AppState,
     handshake: crate::limits::Handshake,
     ip: String,
     mut watch: Watch,
+    archives: bool,
 ) -> Option<()> {
     let groups = state.groups.as_ref()?;
     let config = &state.config;
@@ -496,7 +510,8 @@ async fn serve(
                 let read = groups.execute(&session, &code, key, account.clone(), GroupCommand::List);
                 let reply = tokio::time::timeout_at(until, read).await.ok()?;
                 match reply {
-                    Ok(GroupReply::Snapshot { groups }) => {
+                    Ok(GroupReply::Snapshot { mut groups }) => {
+                        project_archives(&mut groups, archives);
                         if watch.changed(&groups, current) && !session.end.is_cancelled() {
                             let result = GroupResult::Ok { reply: GroupReply::Snapshot { groups } };
                             let frame = GroupResponse { request_id: 0, result };
@@ -533,20 +548,26 @@ async fn serve(
         let respond = async {
             let revision = changes.revision();
             let selected = request.acting_for.clone();
-            let result = if state
-                .rate_limits
-                .check("group-commands", &ip, config.signal_rate_limit)
-                && (!matches!(request.command, GroupCommand::Recover { .. })
-                    || state
-                        .rate_limits
-                        .check("group-recovery", &ip, config.auth_rate_limit))
+            let mut result =
+                if state
+                    .rate_limits
+                    .check("group-commands", &ip, config.signal_rate_limit)
+                    && (!matches!(request.command, GroupCommand::Recover { .. })
+                        || state
+                            .rate_limits
+                            .check("group-recovery", &ip, config.auth_rate_limit))
+                {
+                    groups
+                        .execute(&session, &code, key, request.acting_for, request.command)
+                        .await
+                } else {
+                    Err(GroupError::RateLimited)
+                };
+            if let Ok(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) =
+                &mut result
             {
-                groups
-                    .execute(&session, &code, key, request.acting_for, request.command)
-                    .await
-            } else {
-                Err(GroupError::RateLimited)
-            };
+                project_archives(groups, archives);
+            }
             watch.observe(selected, result.as_ref().ok(), revision);
             let result = match result {
                 Ok(reply) => GroupResult::Ok { reply },

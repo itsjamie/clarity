@@ -240,11 +240,15 @@ mod tests {
         g.direct = Some(DirectConversation {
             peer: "dm".into(),
             state: DirectState::Incoming,
+            ended_at: None,
         });
         assert!(peers(&g, "me").is_empty());
         g.direct.as_mut().unwrap().state = DirectState::Active;
         assert_eq!(peers(&g, "me"), ["dm"]);
         assert!(peers(&g, "dm").is_empty());
+        g.direct.as_mut().unwrap().state = DirectState::Archived;
+        assert!(peers(&g, "me").is_empty());
+        assert!(channels(&[g]).next().is_none());
     }
 
     #[test]

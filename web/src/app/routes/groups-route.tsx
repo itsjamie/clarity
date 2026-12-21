@@ -105,7 +105,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const snapshots = state.kind === 'ready' || state.kind === 'pending' ? state.groups : [];
   const groups = snapshots.filter(group => !group.direct);
   const directs = snapshots.filter(group => group.direct);
-  const peers = new Set(directs.flatMap(group => group.direct ? [group.direct.peer] : []));
+  const peers = new Set(directs.flatMap(group => group.direct && group.direct.state !== 'archived' ? [group.direct.peer] : []));
   const member = hasMembership(snapshots);
   const notifications = attention(snapshots);
   const accountCode = account.kind === 'local' ? code : account.resolved;
@@ -542,6 +542,7 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
   const { contacts } = useSessionState(contactsStore);
   const groupId = group.id;
   const peer = group.direct?.peer;
+  const archived = group.direct?.state === 'archived';
   const channelId = channel.id;
   const latest = () => send({ type: 'history', groupId, channelId });
   const active = chat.kind === 'page' ? chat.query : chat.kind === 'retry' ? chat.post : null;
@@ -551,14 +552,17 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
   const position = useCallback((list: HTMLOListElement | null) => {
     if (list) list.scrollTop = before ? 0 : list.scrollHeight;
   }, [before]);
-  if (chat.kind === 'closed' || active?.channelId !== channelId || active.groupId !== groupId) {
+  if (chat.kind === 'closed' || chat.kind === 'retired' || (archived && chat.kind === 'retry') ||
+      active?.channelId !== channelId || active.groupId !== groupId) {
+    const label = archived ? 'Open archive' : peer ? 'Open DM' : 'Open chat';
     return <button disabled={busy} className={ghost} onClick={latest}
-      aria-label={peer ? 'Open DM' : 'Open ' + channel.name}>{peer ? 'Open DM' : 'Open chat'}</button>;
+      aria-label={peer ? label : 'Open ' + channel.name}>{label}</button>;
   }
-  const firstUnread = chat.kind === 'page' ? chat.page.messages.findIndex(message => message.unread) : -1;
-  const read = chat.kind === 'page' ? chat.read : { kind: 'none' as const };
+  const firstUnread = !archived && chat.kind === 'page' ? chat.page.messages.findIndex(message => message.unread) : -1;
+  const read = !archived && chat.kind === 'page' ? chat.read : { kind: 'none' as const };
   return (
-    <section className="groups-chat" aria-label={peer ? 'Messages with ' + peer : 'Messages in ' + channel.name}>
+    <section className="groups-chat" aria-label={archived ? 'Archived messages with ' + peer :
+      peer ? 'Messages with ' + peer : 'Messages in ' + channel.name}>
       <div className="groups-row">
         {chat.kind === 'page' && <>
           {chat.page.hasOlder && chat.page.messages.length > 0 &&
@@ -585,7 +589,7 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
               {' '}<time>{new Date(message.sentAt * 1000).toLocaleString()}</time>
               {!!message.revision && <small> Edited</small>}
               {message.mentioned && <small className="groups-mention-label">Mentioned you</small>}
-              {message.author === code && message.revision !== undefined
+              {!archived && message.author === code && message.revision !== undefined
                 ? <OwnMessage key={message.revision} groupId={groupId} channelId={channelId} messageId={message.id}
                     revision={message.revision} body={message.body} send={send} busy={busy} />
                 : <p dir="auto">{message.body}</p>}
@@ -594,8 +598,8 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
             </li>
           ))}
         </ol>
-        <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
-          key={'composer-' + (lastSent ?? 'initial')} groupId={groupId} channelId={channelId} send={send} />
+        {!archived && <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
+          key={'composer-' + (lastSent ?? 'initial')} groupId={groupId} channelId={channelId} send={send} />}
       </>}
     </section>
   );
@@ -607,19 +611,37 @@ function Direct({ group, send, code, busy, chat, closeChat, index }: {
 }) {
   const { contacts } = useSessionState(contactsStore);
   if (!group.direct) return null;
-  const { peer, state } = group.direct;
+  const { peer, state, endedAt } = group.direct;
+  const ended = endedAt === undefined ? '' : new Date(endedAt * 1000).toLocaleString();
   const channel = group.channels.find(item => item.kind === 'text');
   const name = contacts.find(contact => contact.code === peer)?.name;
   return (
-    <section aria-label={'DM with ' + peer} className="groups-row" id={channel && anchor(index, group.channels.indexOf(channel))}>
+    <section aria-label={(state === 'archived' ? 'Archive with ' : 'DM with ') + peer}
+      className="groups-row" id={channel && anchor(index, group.channels.indexOf(channel))}>
       <strong>{name} {peer}</strong>
-      {state === 'active' ? <>
+      {state === 'archived' ? <>
+        <span>Read-only archive</span>
+        {ended && <time>Ended {ended}</time>}
+        <button className={danger} disabled={busy} onClick={() => {
+          if (window.confirm('Erase the archive with ' + peer + (ended ? ' from ' + ended : '') +
+              '? This permanently removes its remaining history from the live server.')) {
+            send({ type: 'eraseArchive', id: group.id });
+          }
+        }}>Erase archive</button>
+        {channel && <TextChannel group={group} channel={channel} code={code} chat={chat}
+          busy={busy} send={send} closeChat={closeChat} />}
+      </> : state === 'active' ? <>
         {channel && <NotificationControls groupId={group.id} channel={channel} send={send} busy={busy} />}
         <button className={danger} disabled={busy} onClick={() => {
           if (window.confirm('Block ' + peer + '? This hides the conversation for both people and disconnects shared voice.')) {
             send({ type: 'block', code: peer });
           }
         }}>Block</button>
+        <button className={danger} disabled={busy} onClick={() => {
+          if (window.confirm('End this DM with ' + peer + '? You immediately lose access. They keep a read-only archive. A new conversation requires a fresh request and acceptance.')) {
+            send({ type: 'endDirect', id: group.id });
+          }
+        }}>End DM</button>
         {channel && <TextChannel group={group} channel={channel} code={code} chat={chat}
           busy={busy} send={send} closeChat={closeChat} />}
       </> : <>

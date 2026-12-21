@@ -56,7 +56,7 @@ pub(super) fn set_notifications(
     signer: &str,
     mode: NotificationMode,
 ) -> DbResult<()> {
-    authorize(db, group, channel, actor, signer)?;
+    authorize(db, group, channel, actor, signer, direct::Access::Write)?;
     let value = match mode {
         NotificationMode::All => "all",
         NotificationMode::Mentions => "mentions",
@@ -250,8 +250,9 @@ fn authorize(
     channel: &str,
     actor: &str,
     signer: &str,
+    access: direct::Access,
 ) -> DbResult<()> {
-    direct::authorize_history(db, group, actor, signer)?;
+    direct::authorize_history(db, group, actor, signer, access)?;
     if !exists(
         db,
         "SELECT 1 FROM channels WHERE id=?1 AND group_id=?2 AND kind='text'",
@@ -310,7 +311,11 @@ pub(super) fn execute(
         } => (group_id, channel_id, Action::Post(nonce, body)),
         _ => return Err(GroupError::Invalid.into()),
     };
-    authorize(db, &group_id, &channel_id, actor, signer)?;
+    let access = match action {
+        Action::Read(_) => direct::Access::Read,
+        _ => direct::Access::Write,
+    };
+    authorize(db, &group_id, &channel_id, actor, signer, access)?;
     let upper = match &action {
         Action::Change(id, revision, change) => {
             change_message(db, &channel_id, actor, signer, id, *revision, change)?;
@@ -372,6 +377,7 @@ pub(super) fn execute(
     };
 
     let (through, _) = reader(db, &channel_id, actor)?;
+    let archived = exists(db, "SELECT 1 FROM direct_archives WHERE id=?1", [&group_id])?;
     let mut messages = rows(
         db,
         visible!(
@@ -387,9 +393,9 @@ pub(super) fn execute(
                 author: row.get(1)?,
                 body: row.get(2)?,
                 sent_at: row.get(3)?,
-                unread: Some(row.get(4)?),
-                revision: Some(row.get(5)?),
-                mentioned: Some(row.get(6)?),
+                unread: (!archived).then_some(row.get(4)?),
+                revision: (!archived).then_some(row.get(5)?),
+                mentioned: (!archived).then_some(row.get(6)?),
             })
         },
     )?;

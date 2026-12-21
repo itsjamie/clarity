@@ -280,6 +280,56 @@ describe('Groups route', () => {
     unmount();
   });
 
+  it('requires a fresh archive open after retirement, hides mutations and confirms erasure', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const peer = 'clr-CCCC-DDDD';
+    const shared = { ...group, members: [...group.members, { code: peer, role: 'member', blocked: false, online: false }] };
+    const direct = { ...group, id: 'dm', members: [], channels: [{ id: 't', kind: 'text', name: 'messages' }] };
+    const snapshot = (requestId: number, state: string) => socket.receive({
+      requestId, result: { type: 'ok', reply: { type: 'snapshot', groups: [
+        shared, { ...direct, direct: { peer, state, endedAt: state === 'archived' ? 100 : undefined } },
+      ] } },
+    });
+    const history = (requestId: number) => socket.receive({ requestId, result: { type: 'ok', reply: {
+      type: 'messages', groupId: 'dm', channelId: 't', hasOlder: true,
+      messages: [{ id: 'm', author: identity.friendCode, body: 'Retained', revision: 1, sentAt: 40 }],
+    } } });
+    snapshot(1, 'active');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    fireEvent.click(screen.getByText('End DM'));
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 1 });
+    fireEvent.click(screen.getByText('Open DM'));
+    history(2);
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Private draft' } });
+    fireEvent.click(screen.getByText('Latest messages'));
+    snapshot(0, 'archived');
+    history(3);
+    expect(screen.queryByText('Retained')).toBeNull();
+    expect(screen.queryByDisplayValue('Private draft')).toBeNull();
+    expect(screen.getByText('Request DM')).toBeVisible();
+    expect(screen.getByText(/^Ended /)).toBeVisible();
+    fireEvent.click(screen.getByText('Open archive'));
+    history(4);
+    expect(screen.getByText('Retained')).toBeVisible();
+    expect(screen.getByText('Older messages')).toBeVisible();
+    expect(screen.queryByLabelText('Message')).toBeNull();
+    for (const action of ['End DM', 'Edit message', 'Delete message', 'Mark read', 'Notifications', 'Send']) {
+      expect(screen.queryByText(action)).toBeNull();
+    }
+    fireEvent.click(screen.getByText('Erase archive'));
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 4 });
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getByText('Erase archive'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'eraseArchive', id: 'dm' } });
+    expect(screen.queryByText('Retained')).toBeNull();
+    confirm.mockRestore();
+    unmount();
+  });
+
   const voiceSnapshot = { type: 'ok', reply: { type: 'snapshot', groups: [{
     ...group, voiceEnabled: true, channels: [{ id: 'c', kind: 'voice', name: 'Hangout' }, { id: 'd', kind: 'voice', name: 'Games' }],
   }] } };

@@ -14,6 +14,8 @@ fn upgrading_existing_members_preserves_their_offline_backlog() {
         DROP TRIGGER cancel_banned_requests;
         DROP TRIGGER cancel_blocked_requests;
         DROP TRIGGER prevent_direct_join;
+        DROP VIEW direct_spaces;
+        DROP TABLE direct_archives;
         DROP TABLE direct_requests;
         DROP TABLE direct_pairs;
         DROP TRIGGER initialize_reads;

@@ -17,6 +17,28 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('retires an active DM and ignores its delayed history before explicitly opening the same-ID archive', () => {
+    const active: GroupsState = { ...ready, groups: [{ ...group, direct: { state: 'active', peer: 'friend' } }] };
+    const archived: GroupsState = { ...ready, groups: [{ ...group, direct: { state: 'archived', peer: 'friend' } }] };
+    const pending = transition(active, { kind: 'request', requestId: 2, command: history });
+    const open = channelAfter(closed, pending, active, reply());
+    expect(channelAfter(open, active, archived)).toEqual(closed);
+    expect(channelAfter({ kind: 'retry', post }, active, archived)).toEqual(closed);
+    const pushed = transition(pending, { kind: 'response', response: { requestId: 0, result: {
+      type: 'ok', reply: { type: 'snapshot', groups: archived.groups },
+    } } });
+    const retired = channelAfter(open, pending, pushed);
+    expect(retired).toEqual({ kind: 'retired', requestId: 2 });
+    expect(channelAfter(retired, pushed, pushed)).toBe(retired);
+    expect(channelAfter(retired, pushed, archived, reply())).toEqual(closed);
+    const reading = transition(archived, { kind: 'request', requestId: 2, command: history });
+    expect(channelAfter(closed, reading, archived, reply())).toMatchObject({ kind: 'page', read: { kind: 'none' } });
+    expect(transition(archived, { kind: 'request', requestId: 3, command: post })).toBe(archived);
+    expect(transition(archived, { kind: 'request', requestId: 3, command: {
+      ...history, type: 'markRead', through: 'm',
+    } })).toBe(archived);
+  });
+
   it('starts, changes and cancels an independent revision draft', () => {
     const reading = { kind: 'reading' } as const;
     const input = { kind: 'input', body: 'edited' } as const;

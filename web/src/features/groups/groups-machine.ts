@@ -11,19 +11,24 @@ type Notice =
 
 /** Pending DM requests do not confer group membership or account privileges. */
 export function hasMembership(groups: GroupSnapshot[]) {
-  return groups.some(group => !group.direct || group.direct.state === 'active');
+  return groups.some(group => !group.direct || group.direct.state === 'active' || group.direct.state === 'archived');
 }
 
 function permitsDirect(groups: GroupSnapshot[], command: GroupCommand) {
   switch (command.type) {
     case 'requestDirect':
-      return !groups.some(group => group.direct?.peer === command.code) &&
+      return !groups.some(group => group.direct?.peer === command.code && group.direct.state !== 'archived') &&
         groups.some(group => !group.direct && group.id === command.groupId &&
           group.members.some(member => member.code === command.code && !member.blocked));
     case 'acceptDirect':
       return groups.some(group => group.id === command.id && group.direct?.state === 'incoming');
     case 'dismissDirect':
-      return groups.some(group => group.id === command.id && group.direct && group.direct.state !== 'active');
+      return groups.some(group => group.id === command.id &&
+        (group.direct?.state === 'incoming' || group.direct?.state === 'outgoing'));
+    case 'endDirect':
+      return groups.some(group => group.id === command.id && group.direct?.state === 'active');
+    case 'eraseArchive':
+      return groups.some(group => group.id === command.id && group.direct?.state === 'archived');
     default:
       return true;
   }
@@ -58,6 +63,8 @@ interface View {
  * DM requests require a shared group and no existing pair. Only an incoming
  * request can be accepted. Dismiss applies only to pending pairs. The server
  * snapshot owns these transitions. Block replies immediately remove matching DMs.
+ * End requires an active pair. Erase requires an archive. A separate archive
+ * never grants consent for another pair and does not prevent a new request.
  * Only text channels with a server preference may change notification mode.
  * Matching snapshots replace preferences and counts without queuing alerts.
  * Dismiss clears a notice. Recovered is terminal and requests an account switch.
@@ -129,7 +136,8 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
       const command = state.kind === 'pending' ? state.command.type : 'list';
-      if (['requestDirect', 'acceptDirect', 'dismissDirect', 'setNotifications'].includes(command) && result.reply.type !== 'snapshot') {
+      if (['requestDirect', 'acceptDirect', 'dismissDirect', 'endDirect', 'eraseArchive', 'setNotifications'].includes(command) &&
+          result.reply.type !== 'snapshot') {
         return { kind: 'failed', error: 'connection' };
       }
       if (state.kind === 'pending' && isChannelCommand(state.command)) {

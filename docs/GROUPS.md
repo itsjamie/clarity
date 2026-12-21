@@ -47,8 +47,8 @@ request, including on an existing connection. Revocation cancels unclaimed
 invitations issued through that grant. It cannot undo previous role changes,
 ownership transfers or independent memberships. Audit those separately.
 A group ban covers both the acting account and the signing key in that
-group. Losing the final membership clears all device grants. Accepted
-direct conversations count as memberships, including when hidden by a block. Keep the
+group. Losing the final membership clears all device grants. Active DMs and your
+read-only archives count as memberships, even when hidden by a block. Keep the
 primary secure. A linked device cannot recover its signing key.
 
 ## Recover a group identity
@@ -112,10 +112,10 @@ Your personal playback volume and mute controls remain separate. Leaving
 returns you to the group-wide list. No speech updates go over Groups.
 
 While Groups is open, current clients request live updates on the authenticated
-socket with `?watch=roster`. The server batches activity once per second and
+socket with `?watch=roster&archives=1`. The server batches activity once per second and
 checks membership and visibility again before sending a changed list.
 An update uses a snapshot with request ID zero. Ordinary requests start at
-one. Older clients receive only solicited replies.
+one. Clients that omit the watch option receive only solicited replies.
 
 Both clients also refresh every 30 seconds to cover older servers and missed
 updates. Select **Refresh** to check immediately. Desktop updates apply
@@ -143,8 +143,24 @@ the database and backups as you would for channel messages.
 directions. Blocking a specific signing device restricts that identity.
 Unblocking may reveal retained history again. A block does not delete
 history or revoke your device grants. You can still review and revoke
-devices even if all your conversations are hidden. Accepted conversations
-currently have no end action and occupy a slot until removed from storage.
+devices even if all your conversations are hidden.
+
+**End DM** requires confirmation. It removes the conversation from your
+account and all its devices. You lose access to the retained messages,
+including your own. The other account keeps a read-only archive, even
+if you leave your last shared group. Either account can request a new DM
+from a shared group. It requires fresh acceptance and starts empty.
+A block hides both active conversations and archives. Ending a DM is
+separate from blocking someone.
+
+Choose **Open archive** to read older messages. Archives have no unread
+counts or notification settings. Only the remaining account and its
+authorized devices can open or erase the archive. **Erase archive** asks
+for confirmation before deleting its remaining live history. Backups and
+copies on other devices may still exist. The per-channel retention limit
+continues to apply. An archive receives no new posts, so it can remain
+indefinitely unless erased or the retention limit is lowered. Ending or
+erasing your last membership revokes linked devices and recovery codes.
 
 ## Text channels
 
@@ -248,7 +264,7 @@ membership, kick anyone or invalidate guest invitations. Existing contacts
 and subscriptions stay in place. Removing the last block between two people
 allows ordinary presence updates to resume.
 
-Adding a block requires a group membership or an accepted DM. Blocks persist after leaving
+Adding a block requires membership in a group, DM or archive. Blocks persist after leaving
 the last group and retain the account pin. Review and remove them under
 **Review blocks** even after leaving. Up to 64 per account and 8,192 per
 server are stored. Keep the same database path when disabling group
@@ -293,6 +309,14 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 12 adds DM archives. An account can have 128 active DMs and
+archives combined, with at most 64 active. The server allows 2,048
+combined, with at most 1,024 active. Ending a conversation releases
+both active slots. Only the remaining account keeps a storage slot,
+which it can release by erasing the archive. Older clients receive lists without
+archives. Upgrade the server first. New clients connected to older servers
+may fall back to a periodic refresh until the server supports both options.
 
 Schema 11 adds per-channel notification modes and a mention index. The
 default is **All messages**. Earlier posts are not scanned for mentions

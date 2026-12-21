@@ -140,7 +140,7 @@ export class GroupsClient {
     const url = groupsUrl();
     let socket: WebSocket;
     try {
-      socket = new WebSocket(url + '?watch=roster');
+      socket = new WebSocket(url + '?watch=roster&archives=1');
     } catch {
       this.#fail();
       return;

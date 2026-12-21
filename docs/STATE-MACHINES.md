@@ -319,6 +319,8 @@ Once per second a changed revision triggers at most one authorized List per
 following socket through the ordinary bounded queue and heartbeat deadline.
 A busy queue retries next tick. Access denial closes the socket. Only a
 changed recipient roster produces a snapshot with request ID zero.
+The server filters archives before comparing or sending lists unless the
+socket requested archive support. This also applies to invitation replies.
 The comparison excludes invitation metadata so expiry alone cannot reveal
 the timing of unrelated activity. No revision or source identity is sent.
 
@@ -393,10 +395,19 @@ There is no automatic redial. The next user action can open a new socket.
   Active persists independently of the source group. There is no transition
   back to pending. Blocks suppress visibility and access without changing
   consent. Shared group commands cannot alter the pair.
+- Either participant can confirm EndDirect on an Active ID. The caller
+  loses its membership. The peer transitions to Archived, preserving
+  only read access and the right to confirm EraseArchive. Erasure is
+  terminal. New consent creates a separate pair and channel. Losing a
+  final membership retires grants and recovery codes in the transaction.
 - Both clients derive controls from the projected state. A pending request
   cannot open chat or confer account privileges. Active uses the ordinary
   channel machine. Losing the projection closes the conversation. The
   roster watch includes the peer and consent state in its comparison.
+  Active becoming Archived discards the editor, draft and retry even
+  though the IDs stay the same. Desktop drops the receiver. Browser
+  ChannelState enters retired until an outstanding reply drains or its
+  socket ends. Opening an archive requires a new explicit history request.
 
 ## Text channel history
 

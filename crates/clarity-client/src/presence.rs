@@ -70,10 +70,11 @@ pub async fn group_command_as(
 }
 
 async fn group_exchange(
-    config: PresenceConfig,
+    mut config: PresenceConfig,
     primary: Option<[u8; 32]>,
     command: GroupCommand,
 ) -> Option<Result<GroupReply, GroupError>> {
+    config.url.push_str("?archives=1");
     let mut socket = authenticate_groups(config).await?;
     Some(
         group_reply(&mut socket, primary, 1, command, false)
