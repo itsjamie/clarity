@@ -19,6 +19,9 @@ jobs:
   native:
     runs-on: windows-2025
     timeout-minutes: 60
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+      certificate: ${{ steps.pack.outputs.certificate }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -80,15 +83,26 @@ jobs:
           CLARITY_MEDIA_HEADLESS: '1'
         run: cargo test --locked -p clarity-media --lib broadcast::audio_quality -- --ignored --skip wasapi --test-threads=1 --nocapture
       - name: Validate update metadata and development isolation
-        run: ./deploy/windows/test-feed.ps1
-      - name: Build and self-sign the test installer
-        run: ./deploy/windows/package.ps1 -SelfSign
+        run: |
+          ./deploy/windows/test-feed.ps1
+          ./deploy/windows/test-upgrade.ps1
+      - name: Build and self-sign consecutive test installers
+        id: pack
+        run: |
+          ./deploy/windows/package.ps1 -SelfSign
+          ./deploy/windows/package.ps1 -SelfSign -Revision 1
+          $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq clarity-desktop).version
+          $cert = Get-FileHash "target/windows-package/ClarityShare-$version-x64-development.cer" -Algorithm SHA256
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "certificate=$($cert.Hash)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
           name: clarity-windows-x64-test
           path: |
-            target/windows-package/*.msix
-            target/windows-package/*.cer
+            target/windows-package/*-x64-development.msix
+            target/windows-package/*-x64-development.msix.sha256
+            target/windows-package/*-x64-development.cer
           if-no-files-found: error
 
   install:
@@ -96,29 +110,44 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: clarity-windows-x64-test
           path: installer
-      - name: Install on a fresh VM and verify the Start entry and bundled client
+      - name: Verify, install and upgrade the desktop client on a fresh VM
         shell: pwsh
+        env:
+          VERSION: ${{ needs.native.outputs.version }}
+          CERTIFICATE_HASH: ${{ needs.native.outputs.certificate }}
         run: |
-          $cert = Get-Item installer/*.cer
-          $package = Get-Item installer/*.msix
-          Import-Certificate -FilePath $cert.FullName -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
-          if ((Get-AuthenticodeSignature $package.FullName).Status -ne 'Valid') { throw 'Invalid package signature' }
-          Add-AppxPackage -Path $package.FullName
-          $installed = Get-AppxPackage -Name ClarityShare.Desktop.Development
-          if (!$installed) { throw 'Missing package registration' }
-          $appId = $installed.PackageFamilyName + '!Clarity'
-          if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Missing Start menu entry' }
+          $prefix = "installer/ClarityShare-$env:VERSION"
+          $pair = ./deploy/windows/check-upgrade.ps1 "$prefix-x64-development.msix" "$prefix.1-x64-development.msix"
+          $cert = Get-Item -LiteralPath "$prefix-x64-development.cer"
+          if ((Get-FileHash $cert.FullName -Algorithm SHA256).Hash -cne $env:CERTIFICATE_HASH) {
+            throw 'Unexpected development certificate'
+          }
+          $trusted = Import-Certificate -FilePath $cert.FullName -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+          foreach ($package in $pair) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $package.Path
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $trusted.Thumbprint) {
+              throw 'Invalid package signature or signer'
+            }
+            Add-AppxPackage -Path $package.Path
+            $installed = Get-AppxPackage -Name ClarityShare.Desktop.Development
+            if (!$installed -or [version]$installed.Version -ne $package.Version) { throw 'Wrong installed version' }
+            $appId = $installed.PackageFamilyName + '!Clarity'
+            if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Missing Start menu entry' }
+          }
           # Only the GUI is registered for activation. WindowsApps can deny
           # direct execution of the bundled CLI, so test the same signed payload.
           $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
               Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
           if (!$sdk) { throw 'Missing Windows SDK packaging tools' }
           $unpacked = Join-Path $env:RUNNER_TEMP 'clarity-unpacked'
-          & $sdk.FullName unpack /p $package.FullName /d $unpacked
+          & $sdk.FullName unpack /p ($pair[1].Path) /d $unpacked
           if ($LASTEXITCODE) { throw 'Could not unpack the signed MSIX' }
           & (Join-Path $unpacked 'bin\clarity.exe') --help
           if ($LASTEXITCODE) { throw 'Packaged CLI failed to launch' }

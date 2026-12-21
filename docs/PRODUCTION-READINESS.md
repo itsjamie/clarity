@@ -752,6 +752,15 @@ do not establish a public concurrency or bandwidth guarantee.
   runtime missing the Opus plugin each failed their corresponding checks.
   Repacking the same files produced identical bytes. Independent rebuild
   reproducibility, hosted packaging and real desktop interaction remain open.
+- [x] Phase 6. Windows packaging produced unsigned revisions 23 and 24
+  with SHA-256 files. [Upgrade checks](WINDOWS-RELEASE.md#check-an-upgrade)
+  passed before and after rebuilding revision 24. PowerShell 5.1 and 7
+  fixtures rejected altered bytes, filename and publisher mismatches,
+  equal versions and downgrades. Two existing development packages
+  (0.1.0.0 and 0.1.0.1) passed offline checks with locally calculated
+  checksums and valid signatures from the same development signer.
+  The new two-install VM workflow has not run. Publisher-signed upgrades
+  with existing profiles remain unverified.
 - [ ] Phase 6. Rehearse a clean host with the operator's encrypted backup and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and
