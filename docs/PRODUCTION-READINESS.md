@@ -578,6 +578,14 @@ do not establish a public concurrency or bandwidth guarantee.
   passed five consecutive windows and the per-track concealment checks
   at `ca70f2e`. Both had 8 ms peak quiet runs on continuous synthetic
   input. All ten browsers shared one Windows machine.
+- [x] Phase 4. Native packet tracking now waits for a second sequential
+  packet before accepting a discontinuity on the same source. Replaying
+  packet 35 after 100 and then receiving 101 previously reported 97%
+  loss on a complete stream. It now reports zero. Losing one of 99
+  packets also breaks the recovery streak, even though the UI displays
+  1.0%. Seven deterministic RTP tests passed, along with the Windows
+  native and Chromium loopback call covering independent screen quality,
+  audio, muted recovery and removal. This does not measure WAN freezes.
 - [ ] Phase 4. Make sustained congestion handling reliable. An earlier
   media run missed a window. The latest minute-long caps still recorded
   9.18 seconds of Motion freezes with media and 5.65 with padding.

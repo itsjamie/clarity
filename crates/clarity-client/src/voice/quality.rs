@@ -17,13 +17,13 @@ pub enum ScreenQuality {
 }
 
 impl ScreenQuality {
-    fn sample(self, speech: bool, loss: Option<u16>) -> Self {
+    fn sample(self, speech: bool, loss: Option<f64>) -> Self {
         match self {
             Self::Saving => self,
-            _ if speech || loss.is_some_and(|n| n >= 50) => Self::Limited { speech, healthy: 0 },
+            _ if speech || loss.is_some_and(|n| n >= 0.05) => Self::Limited { speech, healthy: 0 },
             Self::Auto => self,
             Self::Limited { speech, healthy } => {
-                if loss.is_none_or(|n| n > 10) {
+                if loss.is_none_or(|n| n > 0.01) {
                     Self::Limited { speech, healthy: 0 }
                 } else if healthy >= 2 {
                     Self::Auto
@@ -98,7 +98,10 @@ impl Roster {
             let next = readings
                 .iter()
                 .find_map(|(id, sample)| (!*paused && id == sid).then_some(*sample));
-            let decision = quality.sample(speech, next.and_then(|sample| sample.loss_permille));
+            let decision = quality.sample(
+                speech,
+                next.and_then(|sample| sample.loss.map(super::PacketLoss::fraction)),
+            );
             if decision.layer() != quality.layer() {
                 requests.push(decision.request(sid.clone()));
             }
@@ -116,7 +119,7 @@ mod tests {
 
     #[test]
     fn speech_overrides_video_and_recovery_requires_three_consecutive_healthy_samples() {
-        let video = Auto.sample(false, Some(50));
+        let video = Auto.sample(false, Some(0.050));
         assert_eq!(
             video,
             Limited {
@@ -132,8 +135,10 @@ mod tests {
                 healthy: 0
             }
         );
-        assert_eq!(Auto.sample(true, Some(0)), limited);
-        let almost = limited.sample(false, Some(10)).sample(false, Some(0));
+        assert_eq!(Auto.sample(true, Some(0.000)), limited);
+        let almost = limited
+            .sample(false, Some(0.010))
+            .sample(false, Some(0.000));
         assert_eq!(
             almost,
             Limited {
@@ -142,10 +147,10 @@ mod tests {
             }
         );
         assert_eq!(almost.sample(false, None), limited);
-        assert_eq!(almost.sample(false, Some(11)), limited);
-        assert_eq!(almost.sample(false, Some(10)), Auto);
-        assert_eq!(Auto.sample(false, Some(49)), Auto);
-        assert_eq!(Saving.sample(true, Some(90)), Saving);
-        assert_eq!(Saving.sample(false, Some(0)), Saving);
+        assert_eq!(almost.sample(false, Some(1.0 / 99.0)), limited);
+        assert_eq!(almost.sample(false, Some(0.010)), Auto);
+        assert_eq!(Auto.sample(false, Some(0.049)), Auto);
+        assert_eq!(Saving.sample(true, Some(0.090)), Saving);
+        assert_eq!(Saving.sample(false, Some(0.000)), Saving);
     }
 }

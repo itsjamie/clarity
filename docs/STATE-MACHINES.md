@@ -883,10 +883,14 @@ There is no automatic redial. The next user action can open a new socket.
   Only commands matching the participant and live frame slot apply.
   Stop, replacement and recovery discard quality and measurements.
 - [Native RTP intervals](../crates/clarity-media/src/voice_rx/metrics.rs)
-  start empty. The first packet begins sequence tracking. A changed SSRC
-  or discontinuity resets sequence tracking. A 64-packet window corrects
-  late arrivals once. Sampling every two seconds drains counts and retains
-  the highest sequence. Loss requires at least ten expected packets.
+  start empty. The first packet begins tracking. A changed SSRC resets
+  tracking. A packet more than 64 behind or 3,000 ahead enters Confirming.
+  A second consecutive outlier with the next sequence number starts a
+  new window at that second packet. A different outlier replaces the
+  candidate and normal traffic cancels it. A 64-packet window corrects
+  late arrivals once. Sampling every two seconds drains counts and gaps,
+  retaining the high sequence and any candidate. Loss requires at least
+  ten expected packets. Layer decisions use the unrounded loss fraction.
   Replacing a subscription discards its counters.
 - [Desktop screen placement](../crates/clarity-desktop/src/group_screens.rs)
   starts Inline for each subscription. Pop out opens Window. Return or

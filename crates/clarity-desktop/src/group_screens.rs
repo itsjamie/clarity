@@ -202,8 +202,8 @@ fn readout(stats: &ScreenStats) -> String {
         "{}×{} · {} fps · {} kbps",
         stats.width, stats.height, stats.fps, stats.kbps
     );
-    if let Some(loss) = stats.loss_permille {
-        text.push_str(&format!(" · {:.1}% loss", f64::from(loss) / 10.0));
+    if let Some(loss) = stats.loss {
+        text.push_str(&format!(" · {:.1}% loss", loss.fraction() * 100.0));
     }
     text
 }
@@ -330,10 +330,10 @@ mod tests {
             height: 360,
             fps: 26,
             kbps: 980,
-            loss_permille: None,
+            loss: None,
         };
         assert_eq!(readout(&stats), "640×360 · 26 fps · 980 kbps");
-        stats.loss_permille = Some(7);
+        stats.loss = clarity_client::voice::PacketLoss::new(7, 1000);
         assert_eq!(readout(&stats), "640×360 · 26 fps · 980 kbps · 0.7% loss");
     }
 
@@ -375,7 +375,7 @@ mod tests {
             height: 180,
             fps: 10,
             kbps: 400,
-            loss_permille: Some(65),
+            loss: clarity_client::voice::PacketLoss::new(65, 1000),
         });
         let during = roster(&first, vec![update]);
         assert!(during[0].display.placement == Placement::Window);

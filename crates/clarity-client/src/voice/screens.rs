@@ -285,7 +285,7 @@ mod tests {
         let readings = [(
             "a".into(),
             ScreenStats {
-                loss_permille: Some(55),
+                loss: clarity_media::PacketLoss::new(55, 1000),
                 ..Default::default()
             },
         )];

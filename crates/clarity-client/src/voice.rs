@@ -43,7 +43,7 @@ pub use clarity_media::ScreenEncoding;
 use share::Share;
 pub use share::{ShareAudio, ShareStatus, share_applications};
 mod quality;
-pub use clarity_media::ScreenStats;
+pub use clarity_media::{PacketLoss, ScreenStats};
 pub use quality::ScreenQuality;
 mod screens;
 pub use screens::{RemoteScreen, WATCH_LIMIT};

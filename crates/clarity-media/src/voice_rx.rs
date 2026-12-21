@@ -25,7 +25,7 @@ mod metrics;
 mod screens;
 use crate::voice_sdp::{self, Endpoint};
 use audio::{Binding, Routing};
-pub use metrics::ScreenStats;
+pub use metrics::{PacketLoss, ScreenStats};
 use screens::Screens;
 
 #[derive(Clone)]
@@ -308,7 +308,8 @@ impl VoiceReceiver {
         let mix = self.mix.lock().expect("voice mix");
         for (pad, metrics) in &mix.microphones {
             let stats = metrics.lock().expect("microphone stats").sample();
-            if mix.branch_gain(pad) > 0.0 && stats.loss_permille.is_some_and(|loss| loss >= 50) {
+            if mix.branch_gain(pad) > 0.0 && stats.loss.is_some_and(|loss| loss.fraction() >= 0.05)
+            {
                 speech_loss = true;
             }
         }

@@ -9,7 +9,25 @@ pub struct ScreenStats {
     pub height: u32,
     pub fps: u32,
     pub kbps: u32,
-    pub loss_permille: Option<u16>,
+    pub loss: Option<PacketLoss>,
+}
+
+/// Keep counts exact until the UI formats a percentage. An interval
+/// needs at least ten expected packets to guide layer selection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PacketLoss {
+    lost: u64,
+    expected: u64,
+}
+
+impl PacketLoss {
+    pub fn new(lost: u64, expected: u64) -> Option<Self> {
+        (expected >= 10 && lost <= expected).then_some(Self { lost, expected })
+    }
+
+    pub fn fraction(self) -> f64 {
+        self.lost as f64 / self.expected as f64
+    }
 }
 
 pub(super) struct Packet {
@@ -35,19 +53,28 @@ pub(super) fn probe(pad: &gst::Pad, submit: impl Fn(Packet) + Send + Sync + 'sta
     });
 }
 
-/// Empty starts tracking on the first RTP packet. A new SSRC or a large
-/// discontinuity restarts the window. A 64-bit gap mask accepts late
+/// Empty starts tracking on the first RTP packet. A new SSRC restarts
+/// immediately. A discontinuity needs the next sequential packet to
+/// confirm a restart. Normal traffic cancels the candidate, another
+/// outlier replaces it. A 64-bit gap mask accepts late
 /// arrivals once. Sampling drains counters, retaining the high sequence
 /// number for the next interval. Dropping a track discards its window.
 #[derive(Default)]
 enum Sequence {
     #[default]
     Empty,
-    Tracking {
-        ssrc: u32,
-        high: u16,
-        gaps: u64,
+    Tracking(Window),
+    Confirming {
+        prior: Window,
+        next: u16,
     },
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    ssrc: u32,
+    high: u16,
+    gaps: u64,
 }
 
 pub(super) struct Interval {
@@ -83,40 +110,54 @@ impl Interval {
     }
 
     pub(super) fn packet(&mut self, p: Packet) {
-        if let Sequence::Tracking { ssrc, high, gaps } = &mut self.sequence
-            && *ssrc == p.ssrc
+        if let Sequence::Tracking(prior) | Sequence::Confirming { prior, .. } = &self.sequence
+            && prior.ssrc == p.ssrc
         {
-            let delta = p.seq.wrapping_sub(*high) as i16;
+            let delta = p.seq.wrapping_sub(prior.high) as i16;
+            let mut window = *prior;
             match delta {
-                0 => return,
+                0 => {}
                 -64..=-1 => {
                     let bit = 1u64 << (-delta - 1);
-                    if *gaps & bit == 0 {
-                        return;
+                    if window.gaps & bit != 0 {
+                        window.gaps &= !bit;
+                        self.lost -= 1;
+                        self.bytes += p.bytes;
                     }
-                    *gaps &= !bit;
-                    self.lost -= 1;
-                    self.bytes += p.bytes;
-                    return;
                 }
                 1..=3000 => {
                     let step = delta as u32;
-                    *gaps = gaps.checked_shl(step).unwrap_or(0)
+                    window.gaps = window.gaps.checked_shl(step).unwrap_or(0)
                         | 1u64.checked_shl(step - 1).unwrap_or(0).wrapping_sub(1);
-                    *high = p.seq;
+                    window.high = p.seq;
                     self.expected += u64::from(step);
                     self.lost += u64::from(step - 1);
                     self.bytes += p.bytes;
+                }
+                _ => {
+                    if matches!(self.sequence, Sequence::Confirming { next, .. } if next == p.seq) {
+                        self.restart(p);
+                    } else {
+                        self.sequence = Sequence::Confirming {
+                            prior: window,
+                            next: p.seq.wrapping_add(1),
+                        };
+                    }
                     return;
                 }
-                _ => {}
             }
+            self.sequence = Sequence::Tracking(window);
+            return;
         }
-        self.sequence = Sequence::Tracking {
+        self.restart(p);
+    }
+
+    fn restart(&mut self, p: Packet) {
+        self.sequence = Sequence::Tracking(Window {
             ssrc: p.ssrc,
             high: p.seq,
             gaps: 0,
-        };
+        });
         self.expected = 1;
         self.lost = 0;
         self.bytes += p.bytes;
@@ -133,10 +174,12 @@ impl Interval {
             height: self.height,
             fps: (self.frames as f64 / seconds).round() as u32,
             kbps: (self.bytes as f64 * 0.008 / seconds).round() as u32,
-            loss_permille: (self.expected >= 10).then(|| (self.lost * 1000 / self.expected) as u16),
+            loss: PacketLoss::new(self.lost, self.expected),
         };
-        if let Sequence::Tracking { gaps, .. } = &mut self.sequence {
-            *gaps = 0;
+        if let Sequence::Tracking(window) | Sequence::Confirming { prior: window, .. } =
+            &mut self.sequence
+        {
+            window.gaps = 0;
         }
         self.bytes = 0;
         self.frames = 0;
@@ -177,7 +220,7 @@ mod tests {
                 height: 360,
                 fps: 24,
                 kbps: 40,
-                loss_permille: Some(0)
+                loss: PacketLoss::new(0, 10)
             }
         );
         assert_eq!(
@@ -191,22 +234,81 @@ mod tests {
     }
 
     #[test]
+    fn an_old_duplicate_cannot_manufacture_a_burst_of_loss() {
+        let mut window = Interval::default();
+        for seq in 0..=100 {
+            window.packet(packet(seq));
+        }
+        window.packet(packet(35));
+        window.packet(packet(101));
+        assert_eq!(window.sample().loss, PacketLoss::new(0, 102));
+    }
+
+    #[test]
+    fn an_outlier_does_not_reopen_a_previous_intervals_gaps() {
+        let mut window = Interval::default();
+        for seq in [10, 20, 4000] {
+            window.packet(packet(seq));
+        }
+        assert_eq!(window.sample().loss, PacketLoss::new(9, 11));
+        window.packet(packet(19));
+        for seq in 21..=30 {
+            window.packet(packet(seq));
+        }
+        assert_eq!(window.sample().loss, PacketLoss::new(0, 10));
+    }
+
+    #[test]
+    fn only_the_latest_restart_candidate_can_confirm_across_wrap() {
+        let mut window = Interval::default();
+        for seq in [5000, 5010, 20000, 30000, 20001, 65535] {
+            window.packet(packet(seq));
+        }
+        assert_eq!(window.sample().loss, PacketLoss::new(9, 11));
+        for seq in 0..10 {
+            window.packet(packet(seq));
+        }
+        assert_eq!(window.sample().loss, PacketLoss::new(0, 10));
+        window.packet(packet(5000));
+        window.packet(Packet {
+            ssrc: 2,
+            ..packet(100)
+        });
+        for seq in 101..110 {
+            window.packet(Packet {
+                ssrc: 2,
+                ..packet(seq)
+            });
+        }
+        assert_eq!(window.sample().loss, PacketLoss::new(0, 10));
+    }
+
+    #[test]
+    fn one_lost_packet_in_99_is_above_the_recovery_threshold() {
+        let mut window = Interval::default();
+        for seq in (0..99).filter(|n| *n != 1) {
+            window.packet(packet(seq));
+        }
+        assert!(window.sample().loss.unwrap().fraction() > 0.01);
+    }
+
+    #[test]
     fn interval_boundary_keeps_sequence_but_not_old_gaps() {
         let mut window = Interval::default();
         window.packet(packet(10));
         for seq in 12..30 {
             window.packet(packet(seq));
         }
-        assert_eq!(window.sample().loss_permille, Some(50));
+        assert_eq!(window.sample().loss, PacketLoss::new(1, 20));
         window.packet(packet(11));
         for seq in 31..40 {
             window.packet(packet(seq));
         }
-        assert_eq!(window.sample().loss_permille, Some(100));
+        assert_eq!(window.sample().loss, PacketLoss::new(1, 10));
         for seq in 40..49 {
             window.packet(packet(seq));
         }
-        assert_eq!(window.sample().loss_permille, None);
+        assert_eq!(window.sample().loss, None);
     }
 
     #[test]
@@ -217,12 +319,14 @@ mod tests {
         window.packet(packet(36));
         assert_eq!(window.lost, 97);
         window.packet(packet(4000));
+        assert_eq!(window.lost, 97);
+        window.packet(packet(4001));
         assert_eq!(window.lost, 0);
         window.packet(packet(4020));
         window.packet(Packet {
             ssrc: 2,
             ..packet(4030)
         });
-        assert_eq!(window.sample().loss_permille, None);
+        assert_eq!(window.sample().loss, None);
     }
 }
