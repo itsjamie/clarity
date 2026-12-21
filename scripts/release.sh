@@ -88,6 +88,7 @@ case "$1" in
     mkdir -p "$candidate"
     docker image inspect "$image" --format '{{.Id}}' > "$candidate/IMAGE_ID"
     docker save "$image" | gzip -n > "$candidate/$archive"
+    python3 scripts/check-loaded-image.py --require-oci "$candidate/$archive" "$image" "$(cat "$candidate/IMAGE_ID")"
     ;;
   package)
     test -s "$candidate/$archive"

@@ -39,9 +39,13 @@ bash scripts/release.sh verify "$bundle" "$SIGNING_FINGERPRINT" &&
 ```
 
 Stop on any error. Only a successful chain exports `CLARITY_IMAGE`.
-If the loaded ID differs from IMAGE_ID, the helper requires the loaded
-manifest in the signed archive's OCI index, verifies the manifest and
-configuration digests, and checks the ordered filesystem layer IDs.
+Docker can identify an image by its configuration, manifest or image
+index. If the loaded ID differs from IMAGE_ID, the helper requires both
+IDs on the same path through the signed archive's OCI index. It verifies
+the digests along that path and checks the ordered filesystem layer IDs.
+The archive must have one exported image. An inner index containing
+attestations must identify exactly one Linux amd64 manifest. Older
+archives without an OCI index require matching Docker IDs.
 Never accept the tag alone or skip signature verification.
 
 Create a local Compose override named `deploy/release.local.yaml` with the following content.
@@ -92,6 +96,6 @@ switching back.
 
 Build the desktop with Cargo's standard release profile and keep debug assertions off. The GUI ignores screenshot, scene, demo identity, automatic viewer join and synthetic presenter environment variables in this profile. Use the debug build and a disposable `CLARITY_CONFIG_DIR` for screenshot fixtures. The CLI's explicit synthetic media options remain available for interoperability testing. Review [desktop identity migration](IDENTITY.md) before testing an upgrade or downgrade.
 
-Start on a clean checkout with an empty target/candidate directory. Use Ubuntu 24.04, the native packages listed in the workflow, Rust 1.96.0, Docker with BuildKit, OpenSSL, Bash and GNU tar, gzip and coreutils. Run `bash scripts/release.sh image`, `bash scripts/release.sh save`, then `bash scripts/release.sh package`. The server container runs with temporary credentials and no published ports during smoke tests. The Linux archive includes the CLI and GUI and requires system GStreamer and desktop libraries. Rehearsal does not run hosted validation or advisory checks.
+Start on a clean checkout with an empty target/candidate directory. Use Ubuntu 24.04, the native packages listed in the workflow, Rust 1.96.0, Docker with BuildKit and OCI-compatible `docker save`, Python 3, OpenSSL, Bash and GNU tar, gzip and coreutils. Run `bash scripts/release.sh image`, `bash scripts/release.sh save`, then `bash scripts/release.sh package`. Stop on any failure. The save step validates the OCI archive against the builder's image ID and layers before handing it to packaging. The server container runs with temporary credentials and no published ports during smoke tests. The Linux archive includes the CLI and GUI and requires system GStreamer and desktop libraries. Rehearsal does not run hosted validation or advisory checks.
 
 Dependency maintenance uses weekly [Dependabot updates](../.github/dependabot.yml) for Cargo, pnpm, Dockerfile base images and GitHub Actions. Review Compose service versions and external native installers during release preparation.

@@ -47,6 +47,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Check image identity across Docker stores
+        run: python3 scripts/test-loaded-image.py
       - name: Check signed release verification with disposable keys
         shell: bash
         run: |

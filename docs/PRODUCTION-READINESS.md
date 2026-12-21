@@ -831,6 +831,14 @@ Keep the original timeouts and capture a native backtrace if it recurs.
   returned 486 at quota and 508 on port exhaustion, and accepted new
   allocations after cleanup. See [monitoring](MONITORING.md).
 
+## Release image verification
+
+- [x] Release image verification passed seven isolated Linux tests.
+  The saved `c88303a` archive also passed the builder check and both
+  directions of configuration and manifest ID comparison using simulated
+  Docker inspection data. The current branch still needs a hosted build
+  and a real image load on the deployment host.
+
 ## External release gates
 
 - [ ] Confirm native UDP relay selection with the unmodified shipping
