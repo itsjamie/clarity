@@ -367,6 +367,30 @@ There is no automatic redial. The next user action can open a new socket.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
 
+## Text channel history
+
+- [Browser ChannelState](../web/src/features/groups/channel-machine.ts)
+  starts closed. A matching History or PostMessage response with the right
+  channel, group and acknowledgement opens one page. GroupsState serializes
+  all commands. A five-second refresh replaces the same page. Sending
+  returns to latest. On a transport loss or transient post failure Retry
+  retains the unconfirmed post for an explicit retry after authorization.
+  Closing, denial, losing the channel or account, or a new visible block
+  clears the view. Stale request IDs cannot replace a page.
+- [Desktop Chat](../crates/clarity-desktop/src/channel_chat.rs) starts
+  Closed. Selecting a channel opens a fresh Conversation and authenticated
+  worker. Switching discards the previous receiver and draft. Reselecting,
+  hiding, changing accounts or losing access closes it. Initial requests
+  latest. Pending owns one reply receiver. Only the correct channel and
+  acknowledgement enter Ready. Ready accepts older, latest, a five-second
+  refresh or a post. Failed transport and throttling enter Retry with the
+  original request. A denial or malformed reply clears the draft and enters
+  terminal Denied until a new conversation opens.
+- SQLite serializes membership checks and writes. Retained posts are
+  unique by channel, selected account and client nonce. Replays require
+  identical content. History uses the oldest visible ID as an exclusive
+  cursor and sorts by insertion order independently of wall-clock changes.
+
 ## Group voice
 
 - [Desktop audio setup](../crates/clarity-desktop/src/voice_setup.rs)

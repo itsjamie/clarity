@@ -24,6 +24,32 @@
         "voice"
       ]
     },
+    "ChannelMessage": {
+      "description": "A retained text-channel message. Opaque IDs are pagination cursors.\nAuthor is the selected account, never the underlying signing device.",
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sentAt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "author",
+        "body",
+        "sentAt"
+      ]
+    },
     "GroupChannel": {
       "type": "object",
       "properties": {
@@ -105,6 +131,43 @@
     },
     "GroupReply": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ack": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "hasOlder": {
+              "type": "boolean"
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ChannelMessage"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "messages"
+            }
+          },
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messages",
+            "hasOlder"
+          ]
+        },
         {
           "type": "object",
           "properties": {

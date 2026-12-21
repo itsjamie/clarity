@@ -72,6 +72,39 @@ describe('Groups route', () => {
     vi.spyOn(identityStore, 'sign').mockResolvedValue(new Uint8Array([1]));
   });
 
+  it('pages channel history and clears the draft only when a matching post is acknowledged', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+      ...group, channels: [{ id: 't', kind: 'text', name: 'general' }],
+    }] } } });
+    fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
+    const target = { groupId: 'g', channelId: 't' };
+    const message = { author: identity.friendCode, id: 'm', body: '<hello>', sentAt: 100 };
+    const page = { type: 'messages', ...target, messages: [message], hasOlder: true };
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: page } });
+    expect(screen.getByText('<hello>')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Draft' } });
+    fireEvent.click(screen.getByText('Older messages'));
+    expect(screen.getByLabelText('Message')).toBeEnabled();
+    expect(screen.getByText('Send')).toBeDisabled();
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'history', ...target, before: 'm' } });
+    socket.receive({ requestId: 3, result: { type: 'ok', reply: { ...page, hasOlder: false, messages: [] } } });
+    expect(screen.getByLabelText('Message')).toHaveValue('Draft');
+    fireEvent.click(screen.getByText('Send'));
+    const sent = socket.sent.at(-1) as { command: { nonce: string } };
+    expect(sent).toMatchObject({ command: { type: 'postMessage', ...target, body: 'Draft' } });
+    expect(screen.getByLabelText('Message')).toHaveValue('Draft');
+    socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, ack: sent.command.nonce } } });
+    expect(screen.getByLabelText('Message')).toHaveValue('');
+    fireEvent.click(screen.getByText('Close chat'));
+    expect(screen.queryByLabelText('Message')).toBeNull();
+    unmount();
+  });
+
   const voiceSnapshot = { type: 'ok', reply: { type: 'snapshot', groups: [{
     ...group, voiceEnabled: true, channels: [{ id: 'c', kind: 'voice', name: 'Hangout' }, { id: 'd', kind: 'voice', name: 'Games' }],
   }] } };

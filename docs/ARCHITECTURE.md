@@ -18,7 +18,11 @@ The [optional group service](GROUPS.md) uses a separate authenticated
 WebSocket and a single bounded worker thread for SQLite. Each request
 executes in an immediate transaction. The response snapshot reflects that
 transaction and is sent only after commit. No socket holds a cached role.
-Guest rooms, presence, media and room chat remain ephemeral.
+Text channel history lives in the same database. The worker filters by
+membership, channel and blocks before paginating by insertion order.
+Message bodies are returned only to a requesting client. Live group
+roster updates never include channel messages. Guest rooms, presence,
+media and guest room chat remain ephemeral.
 
 ## Rust workspace
 

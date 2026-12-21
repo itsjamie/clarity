@@ -8,6 +8,8 @@ use clarity_protocol::{
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+#[path = "channel_chat.rs"]
+mod channel_chat;
 #[path = "group_voice.rs"]
 mod group_voice;
 #[path = "voice_setup.rs"]
@@ -127,6 +129,7 @@ impl<T> Binding<T> {
 
 #[derive(Default)]
 pub struct Groups {
+    chat: channel_chat::Chat,
     voice: group_voice::Panel,
     setup: voice_setup::Setup,
     binding: Binding<GroupSession>,
@@ -230,6 +233,14 @@ impl Groups {
             self.setup.show(ui, rt);
         }
         let routes = self.setup.routes();
+        if !matches!(
+            self.view,
+            View::Roster { .. }
+                | View::Refreshing { .. }
+                | View::Loaded(GroupReply::InviteCreated { .. })
+        ) {
+            self.chat = channel_chat::Chat::default();
+        }
         crate::screens::scrolled_page(ui, pal, |ui| {
             ui.label(heading("Private groups", 30.0, pal.text_bright));
             ui.label(format!("Group identity: {code}"));
@@ -389,6 +400,7 @@ impl Groups {
             let groups = match &self.view {
                 View::Loaded(
                     GroupReply::VoiceJoined { .. }
+                    | GroupReply::Messages { .. }
                     | GroupReply::VoiceRefreshed { .. }
                     | GroupReply::RecoveryIssued { .. }
                     | GroupReply::Recovered { .. },
@@ -460,6 +472,7 @@ impl Groups {
             if groups.is_empty() {
                 ui.label("Ask a friend for an invite to get started.");
             }
+            self.chat.reconcile(groups);
             self.channels
                 .retain(|id, _| groups.iter().any(|g| &g.id == id));
             for group in groups {
@@ -490,6 +503,18 @@ impl Groups {
                         .find(|m| m.code == code)
                         .map(|m| m.role);
                     for channel in &group.channels {
+                        if channel.kind == ChannelKind::Text {
+                            ui.push_id(&channel.id, |ui| {
+                                if ui.selectable_label(self.chat.selected(&channel.id), format!("# {}", channel.name)).clicked() {
+                                    self.chat.toggle(&group.id, &channel.id);
+                                    ui.ctx().request_repaint();
+                                }
+                                if self.chat.selected(&channel.id) {
+                                    self.chat.show(ui, store, runtime, self.primary, &code);
+                                }
+                            });
+                            continue;
+                        }
                         if channel.kind != ChannelKind::Voice || group.voice_enabled != Some(true) {
                             ui.label(format!("{:?}   {}", channel.kind, channel.name));
                             continue;

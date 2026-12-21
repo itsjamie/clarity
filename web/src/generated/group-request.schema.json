@@ -37,6 +37,62 @@
         {
           "type": "object",
           "properties": {
+            "body": {
+              "type": "string"
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "nonce": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "postMessage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "nonce",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "history"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "channelId": {
               "type": "string"
             },

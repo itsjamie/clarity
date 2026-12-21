@@ -5,12 +5,12 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use clarity_protocol::{
-    ApiError, ChannelKind, ChatMessage, ClientMessage, CreateRoomRequest, CreateRoomResponse,
-    ErrorCode, FriendPresence, GroupChannel, GroupCommand, GroupError, GroupInvite, GroupMember,
-    GroupReply, GroupRequest, GroupResponse, GroupResult, GroupRole, GroupSnapshot, HostedRoom,
-    IceConfiguration, IceServer, PeerRole, PeerSnapshot, PresenceClientMessage,
-    PresenceServerMessage, ProtocolInfo, RoomAccessPolicy, RoomLifecycle, RoomSnapshot,
-    ServerMessage, SharingState, ViewerState,
+    ApiError, ChannelKind, ChannelMessage, ChatMessage, ClientMessage, CreateRoomRequest,
+    CreateRoomResponse, ErrorCode, FriendPresence, GroupChannel, GroupCommand, GroupError,
+    GroupInvite, GroupMember, GroupReply, GroupRequest, GroupResponse, GroupResult, GroupRole,
+    GroupSnapshot, HostedRoom, IceConfiguration, IceServer, PeerRole, PeerSnapshot,
+    PresenceClientMessage, PresenceServerMessage, ProtocolInfo, RoomAccessPolicy, RoomLifecycle,
+    RoomSnapshot, ServerMessage, SharingState, ViewerState,
 };
 use schemars::schema_for;
 use ts_rs::TS;
@@ -67,6 +67,7 @@ fn export_protocol() -> Result<()> {
         GroupMember::decl(),
         GroupInvite::decl(),
         GroupSnapshot::decl(),
+        ChannelMessage::decl(),
         GroupCommand::decl(),
         GroupRequest::decl(),
         GroupError::decl(),

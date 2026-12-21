@@ -96,6 +96,24 @@ pub struct GroupRequest {
     pub command: GroupCommand,
 }
 
+/// A retained text-channel message. Opaque IDs are pagination cursors.
+/// Author is the selected account, never the underlying signing device.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelMessage {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    #[ts(type = "number")]
+    pub sent_at: u64,
+}
+
+impl std::fmt::Debug for ChannelMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelMessage { .. }")
+    }
+}
+
 /// The verified socket signer acts only for itself or an authorized account.
 /// A command's code identifies the target of a membership operation.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -106,6 +124,19 @@ pub struct GroupRequest {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    PostMessage {
+        group_id: String,
+        channel_id: String,
+        nonce: String,
+        body: String,
+    },
+    History {
+        group_id: String,
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before: Option<String>,
+    },
     JoinVoice {
         group_id: String,
         channel_id: String,
@@ -215,6 +246,18 @@ pub enum GroupError {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum GroupReply {
+    Messages {
+        #[serde(rename = "groupId")]
+        group_id: String,
+        #[serde(rename = "channelId")]
+        channel_id: String,
+        messages: Vec<ChannelMessage>,
+        #[serde(rename = "hasOlder")]
+        has_older: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ack: Option<String>,
+    },
     VoiceRefreshed {
         #[serde(rename = "serverTimestamp")]
         server_timestamp: String,

@@ -392,14 +392,55 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
     run(&mut b, Cmd::Redeem { token }).await.unwrap();
     let before = list(&mut b).await;
     assert_eq!(before[0].channels.len(), 2);
+    let channel_id = before[0]
+        .channels
+        .iter()
+        .find(|c| c.kind == clarity_protocol::ChannelKind::Text)
+        .unwrap()
+        .id
+        .clone();
+    let linked = Identity::new();
+    run(
+        &mut b,
+        Cmd::LinkDevice {
+            public_key: linked.public_key_b64(),
+        },
+    )
+    .await
+    .unwrap();
+    drop(b);
+    let post = Cmd::PostMessage {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        body: "offline delivery".into(),
+        nonce: uuid::Uuid::new_v4().to_string(),
+    };
+    let sent = run(&mut a, post.clone()).await.unwrap();
     state.lifecycle.stop();
     state.shutdown_presence().await;
-    drop((a, b, server, state));
+    drop((a, server, state));
 
     let (server, state) = start(&path, &owner).await;
     let mut a = login(&server, &owner).await;
     let mut b = login(&server, &member).await;
     assert_eq!(list(&mut b).await, before);
+    assert_eq!(run(&mut a, post).await.unwrap(), sent);
+    let history = Cmd::History {
+        group_id: group_id.clone(),
+        channel_id,
+        before: None,
+    };
+    let received = run(&mut b, history.clone()).await.unwrap();
+    let mut c = login(&server, &linked).await;
+    assert_eq!(
+        run_as(&mut c, history.clone(), Some(member.public_key_b64()))
+            .await
+            .unwrap(),
+        received
+    );
+    assert!(
+        matches!(received,GroupReply::Messages {messages,ack:None,..} if messages.len()==1 && messages[0].body=="offline delivery" && messages[0].author==owner.code())
+    );
     run(
         &mut a,
         Cmd::Ban {
@@ -410,6 +451,14 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
     .await
     .unwrap();
     assert!(list(&mut b).await.is_empty());
+    assert_eq!(
+        run(&mut b, history.clone()).await,
+        Err(GroupError::Forbidden)
+    );
+    assert_eq!(
+        run_as(&mut c, history, Some(member.public_key_b64())).await,
+        Err(GroupError::Forbidden)
+    );
     assert!(list(&mut login(&server, &member).await).await.is_empty());
     state.lifecycle.stop();
     state.shutdown_presence().await;

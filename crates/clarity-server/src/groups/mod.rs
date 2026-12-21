@@ -109,7 +109,7 @@ enum Job {
         code: String,
         acting_for: Option<String>,
         key: [u8; 32],
-        command: GroupCommand,
+        command: Box<GroupCommand>,
         response: oneshot::Sender<Result<GroupReply, GroupError>>,
     },
     Shutdown,
@@ -163,6 +163,16 @@ impl Groups {
     ) -> anyhow::Result<Self> {
         let hub = voice.clone();
         let mut store = store::Store::open(path)?;
+        let keep = std::env::var_os("GROUPS_HISTORY_LIMIT")
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .context("Invalid GROUPS_HISTORY_LIMIT")
+            })
+            .transpose()?
+            .unwrap_or(1000);
+        store.configure_history(keep)?;
         presence
             .initialize_blocks(store.blocks()?)
             .map_err(|_| anyhow::anyhow!("Cannot initialize presence blocks"))?;
@@ -186,6 +196,7 @@ impl Groups {
                 }) = jobs.blocking_recv()
                 {
                     if !response.is_closed() {
+                        let command = *command;
                         if matches!(command, GroupCommand::RefreshVoice) {
                             let result =
                                 hub.as_ref().ok_or(GroupError::Unavailable).and_then(|v| {
@@ -213,6 +224,8 @@ impl Groups {
                         let check = !matches!(
                             command,
                             GroupCommand::List
+                                | GroupCommand::History { .. }
+                                | GroupCommand::PostMessage { .. }
                                 | GroupCommand::ListDevices
                                 | GroupCommand::ListBlocks
                                 | GroupCommand::SetPresence { .. }
@@ -294,7 +307,7 @@ impl Groups {
                 code: code.to_owned(),
                 acting_for,
                 key,
-                command,
+                command: Box::new(command),
                 response,
             })
             .map_err(|_| GroupError::Unavailable)?;

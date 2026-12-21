@@ -79,6 +79,54 @@ test('create a group, join from another profile and revoke live access', async (
   }
 });
 
+test('channel history survives offline delivery and live access removal closes chat', async ({ page, browser, baseURL }) => {
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const token = await page.locator('[role=status] input[readonly]').inputValue();
+  const friend = await browser.newPage({ baseURL });
+  const open = async (user: Page) => {
+    const selected = user.getByRole('region', { name });
+    await selected.getByRole('button', { name: 'Open general' }).click();
+    const chat = selected.getByRole('region', { name: 'Messages in general' });
+    await expect(chat).toBeVisible();
+    return chat;
+  };
+  try {
+    await friend.goto('/onboarding');
+    await friend.getByRole('button', { name: 'Create my identity' }).click();
+    await expect(friend).toHaveURL('/');
+    await friend.goto('/groups');
+    await friend.getByLabel('Invitation code', { exact: true }).fill(token);
+    await friend.getByRole('button', { name: 'Join group' }).click();
+    await expect(friend.getByRole('region', { name })).toBeVisible();
+    await friend.goto('about:blank');
+    const sender = await open(page);
+    const text = '<b>Game night?</b> ' + randomUUID();
+    await sender.getByRole('textbox', { name: 'Message', exact: true }).fill(text);
+    await sender.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(sender.getByText(text, { exact: true })).toHaveCount(1);
+    await expect(sender.getByRole('textbox')).toHaveValue('');
+    await friend.goto('/groups');
+    const recipient = await open(friend);
+    await expect(recipient.getByText(text, { exact: true })).toBeVisible();
+    const response = 'See you there ' + randomUUID();
+    await recipient.getByRole('textbox').fill(response);
+    await recipient.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(recipient.getByText(response)).toBeVisible();
+    await expect(sender.getByText(response)).toBeVisible({ timeout: 12_000 });
+    page.once('dialog', dialog => dialog.accept());
+    await group.getByRole('button', { name: 'Ban', exact: true }).click();
+    await expect(recipient).toHaveCount(0);
+    await expect(friend.getByText(response)).toHaveCount(0);
+  } finally {
+    await friend.close();
+  }
+});
+
 test('recover a membership on a fresh profile and retire the old primary', async ({ page, browser, baseURL }) => {
   await openCreator(page);
   const title = randomUUID();
@@ -407,8 +455,11 @@ test('ten profiles exchange audio after the first speaker leaves', async ({ page
         await user.getByRole('button', { name: 'Create my identity' }).click();
         await expect(user).toHaveURL('/');
         await user.goto('/groups');
-        await user.getByLabel('Invitation code', { exact: true }).fill(token);
+        const invitation = user.getByLabel('Invitation code', { exact: true });
+        await expect(invitation, 'Groups ready for participant ' + (i + 1)).toBeVisible({ timeout: 12_000 });
+        await invitation.fill(token);
         await user.getByRole('button', { name: 'Join group' }).click();
+        await expect(user.getByRole('region', { name })).toBeVisible({ timeout: 12_000 });
       }
       await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
       await expect(user.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
@@ -471,8 +522,13 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   const invitation = await page.locator('[role=status] input[readonly]').inputValue();
   await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
   await expect(page.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+  await group.getByRole('button', { name: 'Open general' }).click();
+  const chat = group.getByRole('region', { name: 'Messages in general' });
+  await chat.getByRole('textbox').fill('Browser ready');
+  await chat.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(chat.getByText('Browser ready')).toBeVisible();
   const suffix = process.platform === 'win32' ? '.exe' : '';
-  const peer = spawn(resolve('../target/debug/examples/voice_peer' + suffix), [], { windowsHide: true });
+  const peer = spawn(resolve('../target/debug/examples/voice_peer' + suffix), [], { windowsHide: true, env: { ...process.env, CLARITY_TEST_CHANNEL: '1' } });
   let output = '';
   let failure: Error | undefined;
   peer.on('error', (error) => { failure = error; });
@@ -494,6 +550,8 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   try {
     peer.stdin.write(invitation + '\n');
     await wait('Connected');
+    await expect(chat.getByText('Native ready')).toBeVisible({ timeout: 12_000 });
+    await chat.getByRole('button', { name: 'Close chat' }).click();
     // Exceed both the first signaling heartbeat deadline and the lab's
     // initial TURN lifetime before starting native capture.
     await page.waitForTimeout(21_000);

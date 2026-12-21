@@ -1,7 +1,7 @@
 # Private groups
 
-Groups are optional. They currently organize people and named channels.
-Text messages are pending. Browser voice is experimental. For a live share and its temporary
+Groups are optional. They support retained text channels and experimental
+group voice. For a live share and its temporary
 chat, use the existing guest room flow. A guest link grants no group access.
 
 ## First group
@@ -72,7 +72,8 @@ Recovery is scoped to this server's group account. It cannot restore a
 signing key, guest identity, presence or local contacts. Audit any other
 accounts the lost key could access. For a lost server creator key, immediately
 rotate `GROUPS_CREATOR_KEY` and restart the app. Removing the last membership
-and ban deletes the account pin and its replacement record. A lost key still
+and ban deletes the account pin and its replacement record once no outgoing
+block or retained message still needs that pin. A lost key still
 configured for creation could then create new groups. Leaving the last
 group invalidates the recovery code. Without a valid code or the primary
 key, access to the account cannot be recovered through this flow.
@@ -119,6 +120,44 @@ Both clients also refresh every 30 seconds to cover older servers and missed
 updates. Select **Refresh** to check immediately. Desktop updates apply
 only to ordinary lists, so they cannot dismiss invitations or recovery codes.
 
+## Text channels
+
+Choose **Open chat** beside a text channel. Desktop users select **#**
+followed by the channel name. Each message can contain up to 1,500 UTF-8
+bytes, including line breaks and tabs. Content is plain text. The server
+assigns the author from the authenticated account and timestamps each
+message in UTC. Current members can read retained messages, including
+ones posted before they joined. Leaving, removal, a ban or device revocation
+ends access on the next request. Previously delivered copies may remain
+on other devices. Removing a member does not erase their messages.
+
+Either person's block hides messages in both directions. Reads check
+the selected accounts and the signing identities on both sides. A shared
+channel stays writable for everyone with membership. Other members can
+still see those posts. Unblocking can make retained messages visible
+again. The currently displayed page refreshes about every five seconds.
+Another member's block may take that long to affect your view. A hidden
+browser tab or a busy connection can delay a refresh.
+
+**Older messages** pages backwards in batches of up to 30 visible messages.
+**Latest messages** returns to the newest page. If the cursor has expired,
+reopen the channel. After the SQLite transaction commits, the sender gets
+an acknowledgement with its random send ID. A retry with the same ID,
+account, channel and content returns the latest page without inserting a
+second copy while the original is retained. Changed content with that ID
+is rejected. Retry is manual. Check history before resending if the
+channel has turned over or a backup was restored. Drafts and unconfirmed
+sends are in memory only. Closing the view or changing account can discard
+them. No direct messages, editing, individual deletion or unread tracking yet.
+
+The server operator can read message content, account and signing codes,
+timestamps and send IDs. The application does not encrypt SQLite or provide
+end-to-end encryption for these messages. Deleting a channel or group
+deletes its history. Retention and deletion remove live rows, without
+guaranteeing erasure from disk, WAL, devices or previous backups. Set an
+encrypted backup expiry policy separately. Restoring an older copy can
+resurrect deleted content. Guest room chat stays ephemeral and separate.
+
 ## Personal blocks
 
 Select **Block** beside another member or enter a friend code in Groups.
@@ -154,11 +193,11 @@ rights are invalidated. Revoking an invitation does not remove its redeemer.
 
 Group requests use a separate WebSocket at `/api/v1/groups`. The server
 issues a random challenge and verifies a host-bound Ed25519 signature with
-the `groups` context. It pins full public keys while memberships or bans
+the `groups` context. It pins full public keys while memberships, bans, outgoing blocks or retained posts
 exist. Each transaction checks the current permissions before returning a
 snapshot. A removed user may retain an old view but gets no further access.
-There is no background stream of group events. Socket budgets are shared
-with presence, so a browser on Groups can occupy two presence slots.
+Live roster updates never contain message text. Socket budgets are shared
+with presence. Desktop chat uses a separate authenticated Groups connection.
 
 The operator can read names, membership, public keys, roles, channels,
 invitation IDs, expiry times, invitation digests and bans. SQLite is not
@@ -174,6 +213,12 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 7 adds text channel history. Set `GROUPS_HISTORY_LIMIT` to the
+maximum retained messages **per channel** (1 to 10,000, default 1,000).
+Lowering the limit permanently prunes older rows when Groups starts.
+Each new message also enforces this cap. A count limit does not enforce
+a maximum age or a disk quota. Monitor the database, WAL and backup sizes.
 
 Schema 6 adds a per-device voice visibility option to roster consent.
 Existing rows migrate with this option off. Older servers reject the newer

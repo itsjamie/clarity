@@ -38,6 +38,15 @@ latest channel lists, online count and **Online** labels immediately.
 An absent label can mean offline, private or blocked. A personal block hides
 online status in both directions.
 
+## Reading and sending messages
+
+Select a text channel marked **#**. Select it again to close. Open one
+channel at a time. The displayed page refreshes every five seconds while
+you are in Groups. Times are UTC. Send returns to the latest page.
+**Retry send** uses the original ID after an interrupted request. Leaving
+Groups or starting a management action can discard an unsent draft.
+Review [who can read stored messages](GROUPS.md#text-channels) before posting.
+
 ## Managing a group
 
 Under **Members**, use the controls for your role to manage membership,

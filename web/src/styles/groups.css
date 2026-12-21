@@ -34,6 +34,28 @@
 .groups-row .shell-field { flex: 1 1 120px; min-width: 0; }
 .groups-row .shell-field input { box-sizing: border-box; min-width: 0; }
 .groups-row .shell-button { min-height: 40px; }
+.groups-chat { flex-basis: 100%; min-width: 0; }
+.groups-chat ol {
+  list-style: none;
+  padding: 0;
+  max-height: min(48vh, 480px);
+  overflow-y: auto;
+}
+.groups-chat li { padding-block: 6px; }
+.groups-chat time { font-size: 12px; }
+.groups-chat p { white-space: pre-wrap; margin: 4px 0; }
+.groups-chat textarea {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  background: transparent;
+  color: var(--sh-text-strong);
+  border: 1px solid var(--sh-text-mid);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 16px;
+  padding: 10px;
+}
 .groups-row h2, .groups-row strong { margin: 0 auto 0 0; }
 .groups h2, .groups h3, .groups strong { color: var(--sh-text-strong); }
 .groups h3 { margin: 24px 0 8px; font-size: 15px; }

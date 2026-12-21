@@ -2,6 +2,7 @@
 //! authorization and builds its caller's snapshot in the same transaction.
 use std::{path::Path, time::Duration};
 
+mod messages;
 use super::Online;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clarity_protocol::{
@@ -21,7 +22,7 @@ const MAX_INVITES: usize = 32;
 const MAX_BANS: usize = 128;
 const MAX_DEVICES: usize = 8;
 
-pub(super) struct Store(Connection);
+pub(super) struct Store(Connection, usize);
 
 pub(super) struct Commit {
     pub reply: GroupReply,
@@ -61,7 +62,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=6).contains(&version),
+            (0..=7).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -82,8 +83,31 @@ impl Store {
         if version < 6 {
             tx.execute_batch(include_str!("voice_roster.sql"))?;
         }
+        if version < 7 {
+            tx.execute_batch(include_str!("messages.sql"))?;
+        }
         tx.commit()?;
-        Ok(Self(db))
+        Ok(Self(db, 1000))
+    }
+
+    pub(super) fn configure_history(&mut self, keep: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=10000).contains(&keep),
+            "GROUPS_HISTORY_LIMIT must be between 1 and 10000"
+        );
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let channels = tx
+            .prepare("SELECT id FROM channels WHERE kind='text'")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for channel in channels {
+            messages::prune(&tx, &channel, keep)?;
+        }
+        tx.commit()?;
+        self.1 = keep;
+        Ok(())
     }
 
     pub(super) fn blocks(&self) -> rusqlite::Result<Vec<(String, String)>> {
@@ -133,6 +157,14 @@ impl Store {
         let signer = actor;
         let account = principal(&tx, actor, key, acting_for, &command)?;
         let actor = account.as_str();
+        if matches!(
+            command,
+            GroupCommand::History { .. } | GroupCommand::PostMessage { .. }
+        ) {
+            let reply = messages::execute(&tx, actor, signer, command, now, self.1)?;
+            tx.commit()?;
+            return Ok(reply.into());
+        }
         if matches!(
             command,
             GroupCommand::Block { .. } | GroupCommand::Unblock { .. } | GroupCommand::ListBlocks
@@ -302,7 +334,9 @@ fn authorize_device(
         | ListBlocks => {
             return Ok(());
         }
-        JoinVoice { group_id, .. }
+        History { group_id, .. }
+        | PostMessage { group_id, .. }
+        | JoinVoice { group_id, .. }
         | SetPresence { group_id, .. }
         | Rename { group_id, .. }
         | Delete { group_id }
@@ -637,7 +671,9 @@ fn apply(
 ) -> DbResult<Option<(String, String)>> {
     use GroupCommand::*;
     match command {
-        JoinVoice { .. } | RefreshVoice | LeaveVoice => return Err(GroupError::Invalid.into()),
+        History { .. } | PostMessage { .. } | JoinVoice { .. } | RefreshVoice | LeaveVoice => {
+            return Err(GroupError::Invalid.into());
+        }
         List => (),
         SetPresence {
             group_id,
@@ -1008,6 +1044,7 @@ fn snapshot(
 
 #[cfg(test)]
 mod tests {
+    mod messages;
     use super::*;
     use GroupCommand::*;
 
@@ -1547,21 +1584,38 @@ mod tests {
     #[test]
     fn migration_never_expands_v5_presence_consent_to_voice() {
         let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
-        let mut db = Store::open(&path).unwrap();
-        let group_id = db.create();
-        db.act(
-            1,
-            SetPresence {
-                group_id,
-                visible: true,
-                include_voice: None,
-            },
+        let mut db = Connection::open(&path).unwrap();
+        let tx = db.transaction().unwrap();
+        for migration in [
+            include_str!("schema.sql"),
+            include_str!("devices.sql"),
+            include_str!("recovery.sql"),
+            include_str!("blocks.sql"),
+            include_str!("roster.sql"),
+        ] {
+            tx.execute_batch(migration).unwrap();
+        }
+        tx.execute(
+            "INSERT INTO identities VALUES(?1,?2)",
+            params![identity(1), [1u8; 32]],
         )
         .unwrap();
-        db.0.execute_batch(
-            "ALTER TABLE roster_consent DROP COLUMN include_voice; PRAGMA user_version=5;",
+        tx.execute(
+            "INSERT INTO groups VALUES('friends','Friends',?1)",
+            [identity(1)],
         )
         .unwrap();
+        tx.execute(
+            "INSERT INTO members(group_id,code) VALUES('friends',?1)",
+            [identity(1)],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO roster_consent VALUES('friends',?1,?2,?1)",
+            params![identity(1), [1u8; 32]],
+        )
+        .unwrap();
+        tx.commit().unwrap();
         drop(db);
         let mut db = Store::open(&path).unwrap();
         let snapshot = db.groups(1).pop().unwrap();
@@ -1574,7 +1628,7 @@ mod tests {
     #[test]
     fn migration_preserves_v1_groups_and_revoked_devices_stay_revoked_after_restart() {
         let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
-        let old = Store(Connection::open(&path).unwrap());
+        let old = Store(Connection::open(&path).unwrap(), 1000);
         old.0.execute_batch(include_str!("schema.sql")).unwrap();
         let id = "existing".to_string();
         let tx = old.0.unchecked_transaction().unwrap();
@@ -1617,7 +1671,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            7
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -1930,7 +1984,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=7").unwrap();
+        db.0.execute_batch("PRAGMA user_version=8").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

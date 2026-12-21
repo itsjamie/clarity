@@ -5,6 +5,7 @@ import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState } from './groups-machine';
+import { channelAfter, type ChannelState } from './channel-machine';
 import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
 import { voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
 
@@ -107,10 +108,18 @@ export class GroupsClient {
   }
 
   #state: GroupsState = { kind: 'connecting' };
+  #chat: ChannelState = { kind: 'closed' };
+  get chat() { return this.#chat; }
+  closeChat = () => {
+    if (this.#state.kind !== 'ready') return;
+    this.#chat = { kind: 'closed' };
+    this.#notify();
+  };
   #socket?: WebSocket;
   #requestId = 0;
   #timeout?: number;
   #refresh?: number;
+  #poll?: number;
   readonly #listeners = new Set<() => void>();
 
   getSnapshot() { return this.#state; }
@@ -152,6 +161,11 @@ export class GroupsClient {
     this.#refresh = window.setInterval(() => {
       if (socket === this.#socket && this.#state.kind === 'ready') this.send({ type: 'list' });
     }, 30_000);
+    this.#poll = window.setInterval(() => {
+      if (socket === this.#socket && this.#state.kind === 'ready' && this.#chat.kind === 'page') {
+        this.send(this.#chat.query);
+      }
+    }, 5_000);
   }
 
   async #receive(socket: WebSocket, url: string, identity: Identity, data: unknown) {
@@ -213,7 +227,7 @@ export class GroupsClient {
         }
       }
     }
-    this.#update(next);
+    this.#update(next, response);
   }
 
   send = (command: GroupCommand) => {
@@ -247,6 +261,7 @@ export class GroupsClient {
     this.#socket = undefined;
     this.#voiceEvent({ kind: 'disconnect' });
     window.clearInterval(this.#refresh);
+    window.clearInterval(this.#poll);
     window.clearTimeout(this.#timeout);
     socket?.close();
   }
@@ -267,7 +282,8 @@ export class GroupsClient {
     this.#update(transition(this.#state, { kind }));
   }
 
-  #update(state: GroupsState) {
+  #update(state: GroupsState, response?: GroupResponse) {
+    this.#chat = channelAfter(this.#chat, this.#state, state, response);
     this.#state = state;
     if (state.kind === 'ready') {
       const voice = this.#voice;

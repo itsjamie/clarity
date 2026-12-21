@@ -58,15 +58,23 @@ try {
     if (i >= 60 || server.exitCode !== null) throw new Error('Voice lab did not start');
     await wait(200);
   }
-  const selection = process.env.CLARITY_VOICE_NATIVE === '1' ? ['--grep', 'native voice peer'] :
-    relay ? ['--grep', 'private voice forced relay'] : [];
-  const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
-    windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
-      CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: '3187',
-      CLARITY_TEST_WEB_PORT: '5317', TURN_CREDENTIAL_TTL_SECONDS: relay || process.env.CLARITY_VOICE_NATIVE === '1' ? '20' : '3600' },
-  });
-  const [code] = await once(suite, 'exit');
-  process.exitCode = code ?? 1;
+  // The ten-profile run must start with a fresh group database and full
+  // loopback connection budget. Keep production rate limits in both runs.
+  const ten = 'ten profiles exchange audio';
+  const runs = process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
+    relay ? [['--grep', 'private voice forced relay']] : [['--grep-invert', ten], ['--grep', ten]];
+  for (const selection of runs) {
+    const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
+      windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
+        CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: '3187',
+        CLARITY_TEST_WEB_PORT: '5317', TURN_CREDENTIAL_TTL_SECONDS: relay || process.env.CLARITY_VOICE_NATIVE === '1' ? '20' : '3600' },
+    });
+    const [code] = await once(suite, 'exit');
+    if (code !== 0) {
+      process.exitCode = code ?? 1;
+      break;
+    }
+  }
 } finally {
   if (server.exitCode === null && server.signalCode === null) {
     const exited = once(server, 'exit');

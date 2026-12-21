@@ -182,7 +182,25 @@ do not establish a public concurrency or bandwidth guarantee.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
   forced TURN, sustained WAN quality, headroom and actual plan costs.
-- [ ] Phase 3. Durable channels and DMs, offline delivery and read state.
+- [x] Phase 3 increment. Schema 7 [channel messages](GROUPS.md#text-channels)
+  use authenticated Groups requests. Windows server tests covered a restart
+  while a member was offline, identical history for their primary and linked
+  device, denial on both sockets after a ban, pagination, count retention,
+  signer and account blocks, and retry deduplication while retained. Two
+  Chromium profiles verified offline delivery, automatic reply refresh,
+  plain-text rendering and closing the chat after removal. The desktop
+  transitions passed unit tests. Interactive desktop chat is still unverified.
+  Chromium and the native peer exchanged retained messages alongside voice.
+  Two combined lab runs stalled before the tenth caller joined. The harness
+  now gives the ten-profile scenario a fresh server and connection budget.
+  All eight enabled browser scenarios passed across the separate runs.
+  Local Rust checks passed 334 tests across client, protocol, server and
+  desktop with 14 ignored. Workspace Clippy, Linux desktop cross-check,
+  375 web tests, frontend lint, types and the production build passed.
+- [ ] Phase 3. Add synchronized read positions and unread counts, DMs,
+  editing and deletion, mentions and notification preferences. Verify
+  recovery after an interrupted send across real clients and define retry
+  behavior past the retention boundary. Exercise the desktop UI.
   Run the consenting friend trial and record feedback.
 - [ ] Phase 4. Two concurrent shares inside a ten-person call.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.

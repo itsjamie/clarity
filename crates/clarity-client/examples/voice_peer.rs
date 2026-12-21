@@ -43,6 +43,33 @@ async fn main() {
         panic!("expected group")
     };
     let group = groups.first().unwrap();
+    if std::env::var_os("CLARITY_TEST_CHANNEL").is_some() {
+        let text = group
+            .channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Text && c.name == "general")
+            .expect("general channel");
+        let history = GroupCommand::History {
+            group_id: group.id.clone(),
+            channel_id: text.id.clone(),
+            before: None,
+        };
+        let GroupReply::Messages { messages, .. } =
+            group_command(config(), history).await.expect("history")
+        else {
+            panic!("expected history")
+        };
+        assert!(matches!(messages.as_slice(), [message] if message.body == "Browser ready"));
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let post = GroupCommand::PostMessage {
+            group_id: group.id.clone(),
+            channel_id: text.id.clone(),
+            nonce: nonce.clone(),
+            body: "Native ready".into(),
+        };
+        let result = group_command(config(), post).await.expect("post");
+        assert!(matches!(result, GroupReply::Messages {ack:Some(id),..} if id==nonce));
+    }
     let voice = group
         .channels
         .iter()

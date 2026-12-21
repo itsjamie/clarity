@@ -1,4 +1,5 @@
 import type { GroupCommand, GroupError, GroupResponse, GroupSnapshot } from '@/generated/protocol';
+import { canRead, matchesPage } from './channel-machine';
 
 type Notice =
   | { kind: 'none' }
@@ -32,7 +33,8 @@ interface View {
  * at a time. Refresh keeps the previous view and never replays a mutation.
  * Only matching block, device and issuance commands reveal private lists or codes.
  * Socket-local snapshot zero updates ready or pending groups only. It never
- * resolves a request or reveals a new notice.
+ * resolves a request or reveals a new notice. Channel commands preserve
+ * notices and only accept pages for the requested channel and send nonce.
  * Dismiss clears a notice. Recovered is terminal and requests an account switch.
  * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. Failed is terminal for this socket. Retry starts a new one.
@@ -64,9 +66,10 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'loading', requestId };
       }
       if (state.kind !== 'ready') return state;
+      if ((command.type === 'history' || command.type === 'postMessage') && !canRead(state.groups, command)) return state;
       return {
         kind: 'pending', requestId, command, groups: state.groups,
-        notice: command.type === 'list' || command.type === 'refreshVoice' ? state.notice : { kind: 'none' },
+        notice: ['list', 'refreshVoice', 'history', 'postMessage'].includes(command.type) ? state.notice : { kind: 'none' },
       };
     }
     case 'response': {
@@ -96,6 +99,11 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
       const command = state.kind === 'pending' ? state.command.type : 'list';
+      if (state.kind === 'pending' && (state.command.type === 'history' || state.command.type === 'postMessage')) {
+        if (!matchesPage(state.command, result.reply)) return { kind: 'failed', error: 'connection' };
+        return { kind: 'ready', groups: state.groups, notice: state.notice };
+      }
+      if (result.reply.type === 'messages') return { kind: 'failed', error: 'connection' };
       if (result.reply.type === 'voiceRefreshed') return { kind: 'failed', error: 'connection' };
       if (result.reply.type === 'voiceJoined') {
         if (state.kind !== 'pending' || state.command.type !== 'joinVoice' ||

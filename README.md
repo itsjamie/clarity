@@ -22,7 +22,7 @@ Clarity Share is an open-source screen-sharing application for one presenter and
 
 There is nothing for viewers to install and no meeting UI to work around. Send an expiring link; the viewer opens a focused, full-window canvas containing your share and only the controls they need.
 
-> Present from a supported browser, the native desktop app or the CLI. Viewers can join in a browser without installing software. Optional device identities enable contacts, presence and friends-only rooms. Text chat travels over the peer data channel.
+> Present from a supported browser, the native desktop app or the CLI. Viewers can join in a browser without installing software. Optional device identities enable contacts, presence and friends-only rooms. Guest chat travels over the peer data channel. Optional [private group text channels](docs/GROUPS.md#text-channels) retain history on the server.
 
 ## Why Clarity Share?
 

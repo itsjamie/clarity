@@ -111,7 +111,10 @@ and uses Chromium fake devices. The microphone loops a temporary 48 kHz
 mono WAV with an 850 ms harmonic sweep and a short quiet interval. This
 gives the SFU multiple opportunities to sample activity. The test checks
 the listener's speaking and muted labels as well as incoming audio energy.
-It disables traces and video recordings.
+It disables traces and video recordings. The default lab uses separate
+Playwright invocations for the ten-profile scenario and the other Groups
+tests. Both runs launch a fresh Clarity server, so a burst of loopback
+sign-ins in earlier scenarios does not count against the ten callers.
 The benchmark's standalone SDK download is unnecessary for this test.
 
 For a local manual test, enable [groups](GROUPS.md) and set
@@ -185,7 +188,10 @@ since it skips if the plugins are absent. This measures a simulated
 speech separately.
 
 The Windows loopback run paired Chromium and a native GStreamer peer
-through the Clarity proxy. Both decoded synthetic audio. The native
+through the Clarity proxy. The browser also posts to general while joined.
+The native peer reads the retained text and posts its own acknowledgement.
+The browser verifies delivery without a manual refresh. Both clients
+decoded synthetic audio. The native
 peer began listening with no publisher. After 21 seconds it requested
 fresh TURN credentials before starting the microphone pipeline. The
 initial credentials lived for 20 seconds. The browser

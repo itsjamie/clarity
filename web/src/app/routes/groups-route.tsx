@@ -7,6 +7,7 @@ import type { GroupCommand, GroupError, GroupSnapshot, IceConfiguration } from '
 import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { GroupsClient } from '@/features/groups/groups-client';
+import { validMessage, type ChannelState } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
@@ -99,6 +100,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const [media] = useState(() => new GroupMedia());
   const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary, media));
   const state = useSessionState(client);
+  const chat = useSyncExternalStore(listener => client.subscribe(listener), () => client.chat);
   const recovery = useSyncExternalStore(listener => client.subscribe(listener), () => client.recovery);
   const voice = useSyncExternalStore(listener => client.subscribe(listener), () => client.voice);
   useEffect(() => {
@@ -148,7 +150,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
         <>
         <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />
         <fieldset
-          disabled={state.kind === 'pending' && state.command.type !== 'list'}
+          disabled={state.kind === 'pending' && !['list', 'history'].includes(state.command.type)}
           aria-busy={state.kind === 'pending'}
           onClickCapture={event => {
             if (state.kind === 'pending' && event.target instanceof Element && event.target.closest('button')) {
@@ -284,7 +286,8 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </div>
           )}
           {state.groups.map(group => (
-            <Group key={group.id} media={media} group={group} voice={voice} busy={state.kind === 'pending'} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
+            <Group key={group.id} media={media} group={group} voice={voice} chat={chat} closeChat={client.closeChat}
+              busy={state.kind === 'pending'} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
                   <CopyValue label={'Invitation ' + state.notice.inviteId.slice(0, 8) + ' · share this code privately'} value={state.notice.token} />
@@ -359,7 +362,79 @@ function JoinedRoster({ media }: { media: GroupMedia }) {
   });
 }
 
-function Group({ group, send, code, busy, children, voice, media }: {
+function Composer({ groupId, channelId, send, busy }: { groupId: string; channelId: string; send: Send; busy: boolean }) {
+  const [body, setBody] = useState('');
+  const valid = validMessage(body);
+  return (
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (valid && !busy) send({ type: 'postMessage', groupId, channelId, body, nonce: crypto.randomUUID() });
+    }}>
+      <label className="shell-field">Message
+        <textarea rows={3} maxLength={1500} value={body} onChange={event => setBody(event.target.value)} />
+      </label>
+      <div className="groups-row">
+        <span>{new TextEncoder().encode(body).length} / 1,500 bytes</span>
+        <button type="submit" className={accent} disabled={busy || !valid}>Send</button>
+      </div>
+      <p className="shell-panel__note">Stored on this server. The operator and current and future group members can read retained messages.</p>
+    </form>
+  );
+}
+
+function TextChannel({ groupId, channel, code, chat, send, closeChat, busy }: {
+  busy: boolean;
+  groupId: string; channel: GroupSnapshot['channels'][number]; code: string;
+  chat: ChannelState; send: Send; closeChat: () => void;
+}) {
+  const { contacts } = useSessionState(contactsStore);
+  const channelId = channel.id;
+  const latest = () => send({ type: 'history', groupId, channelId });
+  const active = chat.kind === 'page' ? chat.query : chat.kind === 'retry' ? chat.post : null;
+  // Jump to latest on open or acknowledgement. Polling never moves a reader.
+  const before = chat.kind === 'page' ? chat.query.before : undefined;
+  const lastSent = chat.kind === 'page' ? chat.lastSent : undefined;
+  const position = useCallback((list: HTMLOListElement | null) => {
+    if (list) list.scrollTop = before ? 0 : list.scrollHeight;
+  }, [before]);
+  if (chat.kind === 'closed' || active?.channelId !== channelId || active.groupId !== groupId) {
+    return <button disabled={busy} className={ghost} onClick={latest} aria-label={'Open ' + channel.name}>Open chat</button>;
+  }
+  return (
+    <section className="groups-chat" aria-label={'Messages in ' + channel.name}>
+      <div className="groups-row">
+        {chat.kind === 'page' && <>
+          {chat.page.hasOlder && chat.page.messages.length > 0 &&
+            <button disabled={busy} className={ghost} onClick={() => send({
+              type: 'history', groupId, channelId, before: chat.page.messages[0]!.id,
+            })}>Older messages</button>}
+          <button disabled={busy} className={ghost} onClick={latest}>Latest messages</button>
+        </>}
+        <button disabled={busy} className={ghost} onClick={closeChat}>Close chat</button>
+      </div>
+      {chat.kind === 'retry' ? <>
+        <p role="alert">Delivery unconfirmed. Retrying uses the same message ID.</p>
+        <p dir="auto">{chat.post.body}</p>
+        <button disabled={busy} className={accent} onClick={() => send(chat.post)}>Retry send</button>
+      </> : <>
+        {chat.page.messages.length === 0 && <p>No messages on this page.</p>}
+        <ol ref={position} key={lastSent} aria-label="Channel history">
+          {chat.page.messages.map(message => (
+            <li key={message.id}>
+              <strong>{message.author === code ? 'You' : contacts.find(person => person.code === message.author)?.name ?? message.author}</strong>
+              {' '}<time>{new Date(message.sentAt * 1000).toLocaleString()}</time>
+              <p dir="auto">{message.body}</p>
+            </li>
+          ))}
+        </ol>
+        <Composer busy={busy} key={chat.lastSent} groupId={groupId} channelId={channelId} send={send} />
+      </>}
+    </section>
+  );
+}
+
+function Group({ group, send, code, busy, children, voice, media, chat, closeChat }: {
+  chat: ChannelState; closeChat: () => void;
   media: GroupMedia;
   group: GroupSnapshot; send: Send; code: string; busy: boolean; children: React.ReactNode; voice: VoiceSession;
 }) {
@@ -421,6 +496,8 @@ function Group({ group, send, code, busy, children, voice, media }: {
       {group.channels.map(channel => (
         <div key={channel.id} className="groups-row">
           <strong>{channel.name}</strong> {channel.kind}
+          {channel.kind === 'text' && <TextChannel busy={busy} groupId={groupId} channel={channel} code={code}
+            chat={chat} send={send} closeChat={closeChat} />}
           {group.voiceEnabled && channel.kind === 'voice' && (
             'channelId' in voice && voice.channelId === channel.id && voice.groupId === groupId
               ? <span className="groups-online">{voice.kind === 'connected' ? 'Connected' : 'Joining…'}</span>
