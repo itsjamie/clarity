@@ -2,6 +2,7 @@
 //! but carries no role or cached group grants across requests.
 mod file_socket;
 mod roster;
+pub mod snapshot;
 mod store;
 mod voice;
 pub(crate) mod voice_proxy;

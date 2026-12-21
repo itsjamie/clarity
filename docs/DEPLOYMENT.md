@@ -9,7 +9,7 @@ and extract on Linux. Keep the host's private environment file separate.
 
 Follow [Groups setup and recovery](GROUPS.md) to configure the creator's
 public key and protect the persistent `groups_data` volume. The default
-configuration leaves group access disabled. Never use `down -v` on a host
+configuration leaves group access disabled. Set up [group backups and restore drills](GROUP-RECOVERY.md) before inviting members. Never use `down -v` on a host
 with persistent data.
 
 ## Room admission

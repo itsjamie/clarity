@@ -16,6 +16,26 @@ use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, param
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+// The index is the version before applying the script. Backup validation
+// replays the same prefix in memory, never migrating the operator's file.
+pub(super) const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("devices.sql"),
+    include_str!("recovery.sql"),
+    include_str!("blocks.sql"),
+    include_str!("roster.sql"),
+    include_str!("voice_roster.sql"),
+    include_str!("messages.sql"),
+    include_str!("read_positions.sql"),
+    include_str!("message_changes.sql"),
+    include_str!("direct.sql"),
+    include_str!("mentions.sql"),
+    include_str!("archives.sql"),
+    include_str!("replies.sql"),
+    include_str!("reactions.sql"),
+    include_str!("attachments.sql"),
+];
+
 const MAX_GROUPS: usize = 128;
 const MAX_MEMBERSHIPS: usize = 16;
 const MAX_MEMBERS: usize = 32;
@@ -62,55 +82,12 @@ impl Store {
         );
         db.execute_batch("PRAGMA synchronous=FULL;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        anyhow::ensure!(
-            (0..=15).contains(&version),
-            "unsupported groups database version"
-        );
-        if version == 0 {
-            tx.execute_batch(include_str!("schema.sql"))?;
-        }
-        if version < 2 {
-            tx.execute_batch(include_str!("devices.sql"))?;
-        }
-        if version < 3 {
-            tx.execute_batch(include_str!("recovery.sql"))?;
-        }
-        if version < 4 {
-            tx.execute_batch(include_str!("blocks.sql"))?;
-        }
-        if version < 5 {
-            tx.execute_batch(include_str!("roster.sql"))?;
-        }
-        if version < 6 {
-            tx.execute_batch(include_str!("voice_roster.sql"))?;
-        }
-        if version < 7 {
-            tx.execute_batch(include_str!("messages.sql"))?;
-        }
-        if version < 8 {
-            tx.execute_batch(include_str!("read_positions.sql"))?;
-        }
-        if version < 9 {
-            tx.execute_batch(include_str!("message_changes.sql"))?;
-        }
-        if version < 10 {
-            tx.execute_batch(include_str!("direct.sql"))?;
-        }
-        if version < 11 {
-            tx.execute_batch(include_str!("mentions.sql"))?;
-        }
-        if version < 12 {
-            tx.execute_batch(include_str!("archives.sql"))?;
-        }
-        if version < 13 {
-            tx.execute_batch(include_str!("replies.sql"))?;
-        }
-        if version < 14 {
-            tx.execute_batch(include_str!("reactions.sql"))?;
-        }
-        if version < 15 {
-            tx.execute_batch(include_str!("attachments.sql"))?;
+        let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let pending = MIGRATIONS
+            .get(version..)
+            .ok_or_else(|| anyhow::anyhow!("unsupported groups database version"))?;
+        for sql in pending {
+            tx.execute_batch(sql)?;
         }
         tx.commit()?;
         Ok(Self(db, 1000))

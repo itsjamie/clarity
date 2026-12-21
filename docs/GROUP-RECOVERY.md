@@ -1,0 +1,154 @@
+# Backing up and restoring private groups
+
+The server binary includes two offline commands. Neither starts the web
+server or needs service credentials. Use the binary from a verified release
+that includes these commands and supports the database version.
+
+- `clarity-server --groups-backup SOURCE NEW_FILE` takes one SQLite
+  snapshot, including committed WAL frames. Uncommitted changes stay out.
+  The source database opens read-only. SQLite may need to create WAL and
+  shared-memory sidecars in its directory. Keep the live sidecars together.
+- `clarity-server --groups-restore SNAPSHOT NEW_FILE SHA256` copies a
+  standalone snapshot and checks its SHA-256 against the trusted backup
+  record. A copy of a live main file can omit committed transactions.
+  Only use output from the backup command.
+- Both commands verify the expected schema, SQLite integrity and foreign
+  keys before publishing. They print the file's lowercase SHA-256 on success.
+  Restore preserves the exact schema version. Normal app startup migrates it.
+
+A snapshot contains group membership, grants, bans, blocks, invitation
+digests, messages, reads, attachments and thumbnails. It may include old
+bytes in free pages. Treat it as sensitive even after retention cleanup.
+Guest rooms, in-flight uploads, live calls, device identity keys, service
+configuration and TLS state are separate. See [deployment](DEPLOYMENT.md)
+for other files to protect.
+
+## Storage and schedule
+
+Use a private directory on an encrypted local filesystem with hard links.
+Only the operator and server UID should have access. Never use a shared
+writable directory. The commands stage a sibling file and publish with a
+non-overwriting hard link. Use a unique destination each time. No other
+process may open the destination or create sidecars during publication.
+On Linux the file mode is 0600. On Windows restrict the parent ACL.
+
+As an initial operating policy, schedule daily backups and an extra one
+before upgrades or retention changes. Keep seven daily copies and one
+pre-upgrade copy for up to 14 days. Communicate that window to members.
+Expire remote versions and temporary decrypted copies too. Adjust the
+schedule if losing up to one day of messages is unacceptable.
+
+Budget for the entire database including unused pages, WAL growth during
+the read, one staged copy and any retained copies on that disk. A restore
+also needs a fresh volume and space for migrations and indexes. Check
+available space and quota on each filesystem. Alert on a failed backup,
+a last verified off-host copy older than 26 hours, or less than twice the
+current database size free plus the peak WAL and migration allowance.
+Test the allowance with real usage. A long backup can hold WAL pages.
+If space is tight, drain and stop writes first.
+
+## Take a snapshot with Compose
+
+Run as a host operator with Docker access. Use the running app's exact
+image if it includes the commands. For the first migration from an older
+release, use the verified candidate's image ID as the tool and keep the
+previous image for rollback. Check the actual mount and image IDs.
+
+```sh
+set -eu
+umask 077
+app=clarity-share-app-1
+image=$(docker inspect --format '{{.Image}}' "$app")
+volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$app")
+test -n "$volume"
+docker volume inspect "$volume" >/dev/null
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+out="/srv/clarity-backups/$stamp"
+install -d -m 0700 -o 10001 -g 10001 "$out"
+digest=$(docker run --rm --network none --read-only --cap-drop ALL \
+  --mount "type=volume,src=$volume,dst=/data" \
+  --mount "type=bind,src=$out,dst=/backup" \
+  "$image" --groups-backup /data/groups.sqlite3 /backup/groups.db)
+test "${#digest}" -eq 64
+printf '%s  groups.db\n' "$digest" > "$out/SHA256SUMS"
+(cd "$out" && sha256sum -c SHA256SUMS)
+```
+
+Keep the digest, UTC time, original image ID, tool image ID, schema
+version and history limit in a protected operator record separate from
+the snapshot. A checksum stored next to a file cannot authenticate it.
+Use your encrypted backup repository to transfer the directory off-host
+with authenticated encryption and a recovery key held outside the VPS.
+The commands produce plaintext. Confirm retrieval and decryption on a
+separate host before counting the backup as successful. Test restoration
+monthly. Never print credentials or database rows into CI logs.
+
+## Restore and rehearse an upgrade
+
+1. Drain and stop the app for cutover. Keep the original volume intact.
+   Rehearse on a separate host or isolated project with public traffic
+   disabled. Recover the verified tool image, previous release image,
+   settings and encrypted backup. Decrypt into a dedicated private
+   directory readable by UID 10001. Set `out` to that directory,
+   `image` to the tool image ID and `digest` to the separately recorded
+   checksum. For a clean host, load and verify the matching release
+   bundles using [the release guide](RELEASING.md).
+2. Restore to a new named volume. The runtime image supplies the private
+   /data directory owned by 10001. Verify ownership before proceeding
+   if using another volume driver.
+
+```sh
+set -eu
+fresh="clarity-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+if docker volume inspect "$fresh" >/dev/null 2>&1; then exit 1; fi
+docker volume create "$fresh"
+restored=$(docker run --rm --network none --read-only --cap-drop ALL \
+  --mount "type=volume,src=$fresh,dst=/data" \
+  --mount "type=bind,src=$out,dst=/backup,readonly" \
+  "$image" --groups-restore /backup/groups.db /data/groups.sqlite3 "$digest")
+test "$restored" = "$digest"
+```
+
+3. Point the isolated project's Compose configuration at the new
+   volume. Keep this override alongside the release image override for
+   every subsequent Compose invocation. Review the resolved mounts
+   privately before starting. An example override follows.
+
+```yaml
+volumes:
+  groups_data:
+    external: true
+    name: ${CLARITY_RESTORED_VOLUME:?Set this to the new volume name}
+```
+
+4. Export `CLARITY_RESTORED_VOLUME="$fresh"`. Start only the app in
+   isolation with the desired verified release and original history
+   limit. A lower limit prunes messages on startup. Confirm readiness,
+   restart, then verify membership, moderator rights, DM visibility,
+   message search, attachment download and a rejected unauthorized read
+   with designated test identities. Check deletion and expiry. A snapshot
+   predating a ban, block, revocation or recovery can restore old authority.
+   Reconcile changes with the operator's incident record, retire outstanding
+   invitations and recovery codes and reapply removals **before** opening
+   access. Keep the service private if you cannot establish current access.
+5. If migration or validation fails, retain the failed volume for private
+   diagnosis. Fix the cause, then retry on another fresh restoration.
+   For rollback use the previous verified image and the untouched
+   pre-upgrade volume or another restoration of its snapshot. Never edit
+   the version number or point an older binary at the upgraded volume.
+   Record and communicate any writes lost after the snapshot.
+
+A failed command may leave an unpublished `.clarity-*.partial` after
+a crash or a complete file after a directory sync failure. Quarantine
+those files, check free space, permissions and sidecars, then retry with
+a new name. Never delete live SQLite sidecars to clear an error.
+
+## Reproducible checks
+
+Run `cargo test --locked -p clarity-server`. On Linux, build the server
+and run `python3 scripts/test-groups-recovery.py target/debug/clarity-server`
+with Python 3 and SQLite 3.37 or newer. The CLI rehearsal uses temporary
+synthetic data and a child process file size limit. The Rust tests also
+exercise SQLite's page limit, an open write transaction, schema conflict,
+migration retry, rollback and access checks. These checks do not verify
+the operator's off-host keys or replace an actual release rehearsal.

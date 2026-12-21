@@ -4,6 +4,7 @@ pub mod app;
 mod client_ip;
 pub mod config;
 mod groups;
+pub use groups::snapshot;
 pub mod lifecycle;
 pub mod limits;
 pub mod metrics;

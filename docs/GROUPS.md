@@ -437,7 +437,11 @@ Schema 6 adds a per-device voice visibility option to roster consent.
 Existing rows migrate with this option off. Older servers reject the newer
 schema. For rollback, restore a pre-upgrade backup.
 
-Before upgrades, drain and stop the app. Back up the entire named volume
+Use the [verified snapshot and restore procedure](GROUP-RECOVERY.md)
+for scheduled backups, upgrades and rollback. The server includes
+committed WAL data, messages and attachments in one snapshot.
+
+For a cold volume backup, drain and stop the app. Back up the entire named volume
 including any SQLite sidecars, preserving ownership (UID/GID 10001 in
 Compose). Encrypt the backup and keep it separate from the host. Never
 copy only the main database while the service is writing. Never remove

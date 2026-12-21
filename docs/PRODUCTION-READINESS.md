@@ -379,7 +379,21 @@ do not establish a public concurrency or bandwidth guarantee.
   Linux portal behavior. Check duplicate delivery with multiple subscribed
   desktops. Run the physical iOS and Android trial for permission prompts,
   keyboard overlap, audio routing, lock, sleep and network changes.
-- [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
+- [x] Phase 6. [Snapshot and restore commands](GROUP-RECOVERY.md).
+  Windows tests and an isolated Linux run on Hetzner with synthetic data
+  covered all 15 schema versions, broken references, corrupted input,
+  stale sidecars, no-overwrite publication, WAL and an open transaction.
+  A fresh directory retained group history, member access, a ban and
+  original and preview bytes. A failed migration left schema 14 intact.
+  A restored copy upgraded to 15 and a second restore recovered 14.
+  SQLite page limits rolled back an upload and allowed retry. The Linux
+  CLI drill limited backup and restore writes to 64 KiB, verified cleanup
+  and retried successfully. The running staging stack stayed in place.
+- [ ] Phase 6. Rehearse a clean-host encrypted off-site restore and actual
+  previous and candidate release images through Compose. Reconcile access
+  changes after the snapshot before reopening. Verify scheduling and
+  alert delivery, real filesystem exhaustion and concurrent load limits.
+- [ ] Phase 6. Monitoring, cost, network handoff and endurance evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a
 group voice capacity, trial outcome or cost.

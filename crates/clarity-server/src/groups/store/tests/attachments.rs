@@ -183,3 +183,112 @@ fn quota_rejection_rolls_back_the_message_and_delete_frees_space() {
     db.act(1, chat.delete(&messages[0].id, 0)).unwrap();
     db.transfer(publish(&request, b"x"), 100).unwrap();
 }
+
+#[test]
+fn live_snapshot_restores_committed_history_permissions_and_file_bytes_on_clean_storage() {
+    use crate::groups::snapshot::{backup, restore};
+    let root = std::env::temp_dir().join(format!("clarity-{}", Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let live = root.join("live.db");
+    let archive = root.join("snapshot.db");
+    let fresh = root.join("new");
+    std::fs::create_dir(&fresh).unwrap();
+    let restored = fresh.join("groups.sqlite3");
+    let mut db = Store::open(&live).unwrap();
+    db.0.execute_batch("PRAGMA wal_autocheckpoint=0").unwrap();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    db.add(3, &chat.group);
+    db.act(
+        1,
+        Ban {
+            group_id: chat.group.clone(),
+            code: identity(3),
+        },
+    )
+    .unwrap();
+    db.act(2, chat.post("before backup")).unwrap();
+    let data = image(ImageFormat::Png);
+    let request = upload(&chat, "game.png", &data);
+    db.transfer(publish(&request, &data), 100).unwrap();
+    let expected = db.groups(1);
+    let history = db.act(2, chat.history(None)).unwrap();
+    let (messages, _) = page(history.clone());
+    assert_eq!(messages.len(), 2);
+    let id = &messages.last().unwrap().id;
+    let thumb = db.transfer(fetch(&chat, id, 2, true), 101).unwrap().1;
+    assert!(root.join("live.db-wal").metadata().unwrap().len() > 0);
+
+    // Leave a write transaction open on the original connection. Only
+    // committed rows should appear, including the uncheckpointed image.
+    let tx = db.0.transaction().unwrap();
+    tx.execute("DELETE FROM attachments", []).unwrap();
+    let digest = backup(&live, &archive).unwrap();
+    tx.commit().unwrap();
+    db.act(1, chat.post("after backup")).unwrap();
+    drop(db);
+    std::fs::remove_file(live).unwrap();
+
+    assert_eq!(restore(&archive, &restored, &digest).unwrap(), digest);
+    let mut copy = Store::open(&restored).unwrap();
+    assert_eq!(copy.groups(1), expected);
+    assert_eq!(copy.act(2, chat.history(None)).unwrap(), history);
+    assert_eq!(
+        copy.transfer(fetch(&chat, id, 2, false), 101).unwrap().1,
+        data
+    );
+    assert_eq!(
+        copy.transfer(fetch(&chat, id, 2, true), 101).unwrap().1,
+        thumb
+    );
+    for denied in [3, 4] {
+        assert!(copy.act(denied, chat.history(None)).is_err());
+        assert!(copy.transfer(fetch(&chat, id, denied, false), 101).is_err());
+        assert!(copy.transfer(fetch(&chat, id, denied, true), 101).is_err());
+    }
+    copy.act(2, chat.post("fresh host")).unwrap();
+    drop(copy);
+    let mut reopened = Store::open(&restored).unwrap();
+    let (history, _) = page(reopened.act(2, chat.history(None)).unwrap());
+    assert_eq!(history.last().unwrap().body, "fresh host");
+    drop(reopened);
+    std::fs::remove_file(restored).unwrap();
+    std::fs::remove_file(archive).unwrap();
+    std::fs::remove_dir(fresh).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn full_sqlite_file_rolls_back_attachment_and_accepts_retry_after_space_returns() {
+    let path = std::env::temp_dir().join(format!("clarity-{}.db", Uuid::new_v4()));
+    let mut db = Store::open(&path).unwrap();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    db.act(2, chat.post("retained")).unwrap();
+    let initial = db.act(2, chat.history(None)).unwrap();
+    let bytes = vec![b'x'; 512 * 1024];
+    let request = upload(&chat, "large.txt", &bytes);
+    let pages: u32 =
+        db.0.query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+    db.0.pragma_update(None, "max_page_count", pages).unwrap();
+    assert!(db.transfer(publish(&request, &bytes), 100).is_err());
+    assert_eq!(db.act(2, chat.history(None)).unwrap(), initial);
+    assert!(!exists(&db.0, "SELECT 1 FROM attachments", []).unwrap());
+    db.0.pragma_update(None, "max_page_count", pages + 1024)
+        .unwrap();
+    db.transfer(publish(&request, &bytes), 100).unwrap();
+    drop(db);
+    let mut reopened = Store::open(&path).unwrap();
+    let (history, _) = page(reopened.act(2, chat.history(None)).unwrap());
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        reopened
+            .transfer(fetch(&chat, &history[1].id, 2, false), 101)
+            .unwrap()
+            .1,
+        bytes
+    );
+    drop(reopened);
+    std::fs::remove_file(path).unwrap();
+}

@@ -596,3 +596,72 @@ fn reaction_migration_rolls_back_on_conflict_and_preserves_history_across_restar
     drop(db);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn snapshot_upgrade_failure_and_rollback_keep_v14_history_and_access() {
+    use crate::groups::snapshot::{backup, restore};
+    let dir = std::env::temp_dir().join(format!("clarity-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let live = dir.join("live.db");
+    let archive = dir.join("pre-upgrade.db");
+    let retry = dir.join("retry.db");
+    let rollback = dir.join("rollback.db");
+    let mut db = Store::open(&live).unwrap();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    db.act(1, chat.post("prior version")).unwrap();
+    let history = db.act(2, chat.history(None)).unwrap();
+    db.0.execute_batch(
+        "DROP TRIGGER clear_attachment; DROP TABLE attachments; PRAGMA user_version=14;",
+    )
+    .unwrap();
+    let digest = backup(&live, &archive).unwrap();
+    // Rehearse a DDL collision after CREATE TABLE has run.
+    db.0.execute_batch("CREATE INDEX attachment_expiry ON channel_messages(channel)")
+        .unwrap();
+    drop(db);
+    assert!(Store::open(&live).is_err());
+    let version = |db: &Connection| {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
+            .unwrap()
+    };
+    let failed = Connection::open(&live).unwrap();
+    assert_eq!(version(&failed), 14);
+    assert!(
+        !exists(
+            &failed,
+            "SELECT 1 FROM sqlite_schema WHERE name='attachments'",
+            []
+        )
+        .unwrap()
+    );
+    drop(failed);
+    restore(&archive, &retry, &digest).unwrap();
+    let mut upgraded = Store::open(&retry).unwrap();
+    assert_eq!(version(&upgraded.0), MIGRATIONS.len());
+    assert_eq!(upgraded.act(2, chat.history(None)).unwrap(), history);
+    assert!(upgraded.act(3, chat.history(None)).is_err());
+    upgraded.act(2, chat.post("after upgrade")).unwrap();
+    drop(upgraded);
+    restore(&archive, &rollback, &digest).unwrap();
+    let prior = Connection::open(&rollback).unwrap();
+    assert_eq!(version(&prior), 14);
+    assert_eq!(
+        prior
+            .query_row("SELECT COUNT(*) FROM channel_messages", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        prior
+            .query_row("SELECT COUNT(*) FROM members", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    drop(prior);
+    for file in [live, archive, retry, rollback] {
+        std::fs::remove_file(file).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}

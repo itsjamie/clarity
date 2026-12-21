@@ -111,6 +111,9 @@ jobs:
       - name: Rust release build
         run: cargo build --release --locked -p clarity-server
 
+      - name: Rehearse Groups backup and restore with interrupted writes
+        run: python3 scripts/test-groups-recovery.py target/release/clarity-server
+
       - name: Install Playwright Chromium
         working-directory: web
         run: pnpm exec playwright install --with-deps chromium
