@@ -94,6 +94,70 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires the private PulseAudio server from scripts/test-linux-voice-devices.sh"]
+    async fn losing_a_named_pulse_route_stops_the_call_and_blocks_stale_rejoin() {
+        use std::process::Command;
+
+        let socket = std::env::var("CLARITY_TEST_PULSE_SOCKET").expect("private test socket");
+        assert_eq!(
+            std::env::var("PULSE_SERVER").unwrap(),
+            format!("unix:{socket}")
+        );
+        let pactl = |args: &[&str]| {
+            let result = Command::new("pactl").args(args).output().unwrap();
+            assert!(result.status.success(), "virtual audio setup failed");
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        let initial = VoiceDevices::discover().unwrap();
+        // The null sink also exposes a monitor. It must never be a microphone.
+        assert_eq!((initial.inputs.len(), initial.outputs.len()), (1, 1));
+        for (module, name) in [
+            ("module-null-source", "source_name=clarity_mic"),
+            ("module-null-sink", "sink_name=clarity_speakers"),
+        ] {
+            let load = || pactl(&["load-module", module, name]);
+            let id = load();
+            let devices = VoiceDevices::discover().unwrap();
+            let added = |now: &[AudioDevice], before: &[AudioDevice]| {
+                now.iter().find(|d| !before.contains(d)).cloned()
+            };
+            let mic = added(&devices.inputs, &initial.inputs);
+            let speakers = added(&devices.outputs, &initial.outputs);
+            assert_eq!(mic.is_some(), module == "module-null-source");
+            assert_eq!(speakers.is_some(), module == "module-null-sink");
+            let input = VoiceInput::Microphone {
+                device: mic,
+                processing: VoiceProcessing::OFF,
+            };
+            let output = VoiceOutput::Speakers {
+                device: speakers,
+                echo_cancel: false,
+            };
+            let removed = Cell::new(false);
+            let call = async {
+                pactl(&["unload-module", &id]);
+                removed.set(true);
+                pending().await
+            };
+            let reason = timeout(Duration::from_secs(10), guard(&input, &output, call))
+                .await
+                .expect("selected route vanished");
+            assert!(removed.get(), "preflight must succeed before removal");
+            assert_eq!(reason, Failure::Audio);
+            let remaining = VoiceDevices::discover().unwrap();
+            assert!(remaining.inputs == initial.inputs && remaining.outputs == initial.outputs);
+            assert_eq!(
+                guard(&input, &output, async { panic!("dial with stale route") }).await,
+                Failure::Audio
+            );
+            let restored = load();
+            assert_eq!(guard(&input, &output, async { LOST }).await, LOST);
+            pactl(&["unload-module", &restored]);
+        }
+    }
+
     #[test]
     fn voice_device_never_falls_back_to_another_endpoint() {
         assert!(present(None, &[2]));

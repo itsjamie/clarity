@@ -46,6 +46,7 @@ jobs:
             gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good \
+            gstreamer1.0-pulseaudio \
             gstreamer1.0-tools \
             gstreamer1.0-x \
             libglib2.0-dev \
@@ -55,6 +56,8 @@ jobs:
             libwayland-dev \
             libxkbcommon-x11-0 \
             mesa-vulkan-drivers \
+            pulseaudio \
+            pulseaudio-utils \
             python3-dbus \
             python3-gi \
             xauth \
@@ -125,6 +128,17 @@ jobs:
 
       - name: Exercise native group screen pop-out and return under X11
         run: bash scripts/test-linux-popout.sh
+
+      - name: Exercise Linux voice device discovery and loss
+        run: |
+          set -euo pipefail
+          unit_binary() {
+            cargo test --locked --all-features -p "$1" --lib --no-run --message-format=json |
+              jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'
+          }
+          media=$(unit_binary clarity-media)
+          client=$(unit_binary clarity-client)
+          bash scripts/test-linux-voice-devices.sh "$media" "$client"
 
       - name: Verify speech detection before and after local mute
         run: |

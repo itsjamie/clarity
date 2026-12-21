@@ -240,8 +240,16 @@ do not establish a public concurrency or bandwidth guarantee.
   return. The 440 Hz screen tone decoded again. The viewer retained one
   active microphone with a visible warning. An earlier run timed out
   on screen statistics during frontend edits after passing the audio check.
+- [x] [Native endpoint discovery and route checks](VOICE-LAB.md#named-audio-device-recovery).
+  Windows enumerated two inputs and three outputs and applied their IDs
+  with all elements in NULL. Three named route checks took 118–122 ms.
+  An isolated Debian Bookworm PulseAudio 16.1 server exposed one virtual
+  input and one output to Clarity. The output monitor stayed out of the
+  microphone picker. Removing a second, selected input or output ended
+  the simulated call despite an available default. Both stale selections
+  blocked rejoin until the endpoint returned.
 - [ ] Verify real microphone and speaker routing, device loss, denied
-  permissions and Linux discovery. Check speech quality, acoustic echo with
+  permissions and physical Linux device discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,
   recovery across real network changes, WAN TURN and Linux playback.
   Exercise the GUI with actual input and output devices.

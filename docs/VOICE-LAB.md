@@ -634,6 +634,29 @@ checks. Neither changes the endpoint state from NULL.
     cargo test --locked -p clarity-media --lib enumerated_endpoints_round_trip_without_starting_capture -- --ignored --nocapture
     cargo test --locked -p clarity-client --lib named_voice_routes -- --ignored --nocapture
 
+Linux CI also exercises the call supervisor with a private PulseAudio
+server. To repeat as an ordinary user, install the Linux build dependencies,
+`pulseaudio`, `pulseaudio-utils`, `gstreamer1.0-pulseaudio` and `jq`.
+From the repository root, run the following in Bash.
+
+```bash
+set -euo pipefail
+unit_binary() {
+  cargo test --locked --all-features -p "$1" --lib --no-run --message-format=json |
+    jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'
+}
+media=$(unit_binary clarity-media)
+client=$(unit_binary clarity-client)
+bash scripts/test-linux-voice-devices.sh "$media" "$client"
+```
+
+The script starts a server with only virtual devices on a private Unix
+socket. It verifies the monitor is excluded, then removes and restores
+an explicitly selected input and output in turn. A different default
+remains available throughout. The test substitutes a pending future for
+the call so the real device guard can cancel it without dialing or
+capturing sound. This leaves hardware routing and actual playback open.
+
 For a hardware check, select a headset by name, join a private test
 channel and have a consenting peer verify speech and silence. Unplug
 the headset during a held push-to-talk press and verify silence, release
