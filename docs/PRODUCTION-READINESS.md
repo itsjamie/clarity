@@ -389,6 +389,9 @@ do not establish a public concurrency or bandwidth guarantee.
   SQLite page limits rolled back an upload and allowed retry. The Linux
   CLI drill limited backup and restore writes to 64 KiB, verified cleanup
   and retried successfully. The running staging stack stayed in place.
+- [x] Phase 6. [Concurrent writes](CAPACITY.md#concurrent-group-messages).
+  Fifteen local writers received 150 acknowledgements. Replaying 15
+  nonces after restart left every message in history exactly once.
 - [ ] Phase 6. Rehearse a clean-host encrypted off-site restore and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and

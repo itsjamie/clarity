@@ -3,6 +3,26 @@
 The [voice experiment](VOICE-LAB.md) records the separate ten-peer local
 mesh and forwarding results and the [Hetzner WAN trial](VOICE-LAB.md#hetzner-staging-comparison). The room limits below apply to guest shares.
 
+## Concurrent group messages
+
+Run `cargo test --locked -p clarity-server --test presence fifteen_writers -- --nocapture`.
+Fifteen authenticated loopback clients post ten batches of fifteen messages
+to a single text channel backed by a temporary SQLite file. Each client
+waits for its own acknowledgement and each batch waits for all replies.
+After a graceful restart each client replays its first nonce. A reader
+walks every history page and checks each acknowledged ID, author and body
+exactly once.
+
+On Windows the debug test completed 150 writes in 173 ms with 9.4 ms
+median, 16.9 ms p95 and 17.7 ms maximum request-to-reply time. The mixed
+media test was running in a separate instance. This short burst measures
+local acknowledgements. It excludes UI polling and WAN delay.
+The default group command budget is 240 per source per minute. Fifteen
+browser tabs behind one address polling history every five seconds and
+membership every thirty seconds can consume about 210 commands per minute
+before user actions. Leave headroom for joins, refresh and retries.
+The write trial uses the default command budget without background polls.
+
 ## Admission limits
 
 All budgets are per server process. Rate limits use an IPv4 address or
