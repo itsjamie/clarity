@@ -137,14 +137,17 @@ Use an unlocked Windows desktop with Explorer running and notifications
 allowed for the tray checks. The menu test invokes the real popup via
 Windows accessibility and verifies Pause and Resume in a temporary
 profile. With alerts off, neither action should be present. The delivery
-test minimizes a small eframe window and wakes its event loop with
-synthetic activity. It requires Windows to report a displayed silent
-notification while the window remains minimized. Separately check Do
-Not Disturb and the installed app with an actual incoming message.
+test starts the sibling debug server on loopback with a temporary database
+and minimizes a small eframe window. A third identity posts to two linked
+readers. The primary must request the first notice. After it goes quiet,
+the linked reader must request the second notice on a new post. Windows
+must report both notices displayed while the window remains minimized.
+Separately check Do Not Disturb and delivery across two installed apps.
 
 ```sh
 cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
 cargo test --locked -p clarity-desktop --bin clarity-gui windows_attachment_picker_selects_and_cancels -- --ignored --test-threads=1
+cargo build --locked -p clarity-server
 cargo test --locked -p clarity-desktop --bin clarity-gui tray::interactive:: -- --ignored --test-threads=1
 cargo test --locked -p clarity-desktop --bin clarity-gui global_f8_detects_a_conflict -- --ignored --test-threads=1
 cargo test --locked -p clarity-media --test windows_capture -- --test-threads=1

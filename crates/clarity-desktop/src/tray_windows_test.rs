@@ -1,5 +1,5 @@
 //! Observe Windows callbacks on a disposable tray worker. No global input,
-//! real identity, room or persisted settings are needed.
+//! personal identity or existing profile is needed.
 use super::*;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -102,11 +102,7 @@ fn invoke(worker: &Worker, popup: isize, label: &str) {
     }
 }
 
-#[test]
-#[ignore = "opens a temporary Windows tray menu on the interactive desktop"]
-fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
-    use GroupAlerts::*;
-    use clarity_identity::Store;
+fn run_in_disposable_profile() -> bool {
     const CHILD: &str = "CLARITY_TRAY_TEST";
     if std::env::var_os(CHILD).is_none() {
         let dir = std::env::temp_dir().join(format!("clarity-tray-{}", uuid::Uuid::new_v4()));
@@ -122,12 +118,23 @@ fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
             .status();
         std::fs::remove_dir_all(dir).unwrap();
         assert!(result.unwrap().success());
-        return;
+        return true;
     }
     assert_eq!(
         std::env::var_os(CHILD),
         std::env::var_os("CLARITY_CONFIG_DIR")
     );
+    false
+}
+
+#[test]
+#[ignore = "opens a temporary Windows tray menu on the interactive desktop"]
+fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
+    use GroupAlerts::*;
+    use clarity_identity::Store;
+    if run_in_disposable_profile() {
+        return;
+    }
     let ctx = egui::Context::default();
     let mut state = AppState::new(Store::open().unwrap());
     assert_eq!(state.store.settings.group_alerts, Off);
@@ -192,26 +199,32 @@ fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
 }
 
 #[test]
-#[ignore = "shows a silent local test notification and requires Windows notifications enabled"]
+#[ignore = "shows two silent local test notifications and requires Windows notifications enabled"]
 fn windows_shell_reports_showing_a_notification_while_minimized() {
+    if run_in_disposable_profile() {
+        return;
+    }
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::platform::windows::EventLoopBuilderExtWindows;
 
     struct TestApp {
         tray: Tray,
         activity: Receiver<()>,
+        requested: Sender<()>,
+        fixture: crate::groups::alert_fixture::Fixture,
     }
     impl eframe::App for TestApp {
-        fn logic(&mut self, _: &egui::Context, _: &mut eframe::Frame) {
-            if self.activity.try_recv().is_ok() {
-                self.tray
-                    .notify("Clarity minimized notification test. No action needed.".into());
+        fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+            if self.fixture.poll(ctx, self.activity.try_recv().is_ok()) {
+                self.requested.send(()).unwrap();
+                self.tray.notify(crate::groups::ALERT_MESSAGE.into());
             }
         }
         fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
             ui.label("Testing a silent notification while minimized");
         }
     }
+    let fixture = crate::groups::alert_fixture::Fixture::new();
     let (result, checked) = mpsc::channel();
     let options = eframe::NativeOptions {
         persist_window: false,
@@ -233,6 +246,7 @@ fn windows_shell_reports_showing_a_notification_while_minimized() {
             let (tx, events) = mpsc::channel();
             worker.send(Update::Observe(tx));
             let (trigger, activity) = mpsc::channel();
+            let (requested, notices) = mpsc::channel();
             std::thread::spawn(move || {
                 let hwnd = window.hwnd.get() as HWND;
                 // SAFETY: target only the test application's own window. The
@@ -255,7 +269,10 @@ fn windows_shell_reports_showing_a_notification_while_minimized() {
                         ctx.request_repaint();
                     }
                     let shown = minimized
-                        && events.recv_timeout(Duration::from_secs(12)) == Ok(Event::Shown);
+                        && (0..2).all(|_| {
+                            notices.recv_timeout(Duration::from_secs(12)).is_ok()
+                                && events.recv_timeout(Duration::from_secs(12)) == Ok(Event::Shown)
+                        });
                     let _ = result.send((minimized, shown, IsIconic(hwnd) != 0));
                     if GetWindowThreadProcessId(hwnd, null_mut()) == thread {
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -268,6 +285,8 @@ fn windows_shell_reports_showing_a_notification_while_minimized() {
                     ..Default::default()
                 },
                 activity,
+                requested,
+                fixture,
             }))
         }),
     )

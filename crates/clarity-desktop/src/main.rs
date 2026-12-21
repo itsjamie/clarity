@@ -486,7 +486,7 @@ impl eframe::App for ClarityApp {
                 .groups
                 .check_alerts(ctx, &self.state.store, rt.handle())
         {
-            const MESSAGE: &str = "New activity in Groups. Open Clarity to read it.";
+            use groups::ALERT_MESSAGE as MESSAGE;
             #[cfg(windows)]
             self.state.tray.notify(MESSAGE.into());
             #[cfg(target_os = "linux")]

@@ -457,6 +457,12 @@ do not establish a public concurrency or bandwidth guarantee.
   synchronization and takeover after disconnect or revocation. Alert
   sockets rejected account changes. Desktop tests verified silent takeover
   followed by a notice on the next increase.
+- [x] Phase 5. The [interactive Windows test](TESTING.md) used a temporary
+  server database, a sender and two linked readers in one minimized eframe
+  app. The primary requested a notice on the first post. After it entered
+  Quiet the linked reader took over silently and requested a notice on the
+  second post. Explorer reported both notices displayed via NIN_BALLOONSHOW.
+  The delivery test passed in 4.60 seconds on the final run.
 - [ ] Phase 5. Verify file dialog parenting, focus and sandboxed document
   access on a Wayland desktop. Verify installed desktop notification
   delivery from a real message, OS suppression and Linux portal behavior.
