@@ -644,6 +644,17 @@ async fn roster_pushes_do_not_claim_pending_replies_or_survive_a_new_list() {
             Some(Ok(Message::Text(_)))
         ));
         socket.send(snapshot(0)).await.unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            while session.pending_roster().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("revocations must reach the desktop before the reply");
+        assert!(session.pending_roster().is_none());
+        assert!(session.take_roster().is_some());
+        assert!(session.pending_roster().is_none());
+        socket.send(snapshot(0)).await.unwrap();
         socket.send(snapshot(id)).await.unwrap();
         assert!(matches!(
             tokio::time::timeout(TIMEOUT, rx).await.unwrap().unwrap(),

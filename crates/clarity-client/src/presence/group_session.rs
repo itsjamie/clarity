@@ -23,6 +23,7 @@ type Request = (GroupCommand, oneshot::Sender<Reply>);
 /// Notifications only wake the owner, never publish data from a prior socket.
 pub struct GroupSession {
     roster: watch::Receiver<Option<Vec<GroupSnapshot>>>,
+    preview: watch::Receiver<Option<Vec<GroupSnapshot>>>,
     sender: mpsc::Sender<Request>,
     worker: JoinHandle<()>,
     ended: Shared<oneshot::Receiver<GroupError>>,
@@ -75,6 +76,7 @@ impl GroupSession {
             wake();
         });
         Self {
+            preview: roster.clone(),
             roster,
             sender,
             worker,
@@ -95,7 +97,19 @@ impl GroupSession {
     /// Consume at most the latest update from this socket.
     pub fn take_roster(&mut self) -> Option<Vec<GroupSnapshot>> {
         if self.roster.has_changed().ok()? {
-            self.roster.borrow_and_update().clone()
+            let groups = self.roster.borrow_and_update().clone();
+            self.preview.clone_from(&self.roster);
+            groups
+        } else {
+            None
+        }
+    }
+
+    /// A push can arrive just after a reply that the UI has yet to poll.
+    /// Preview each change once without consuming it ahead of its reply.
+    pub fn pending_roster(&mut self) -> Option<Vec<GroupSnapshot>> {
+        if self.preview.has_changed().ok()? {
+            self.preview.borrow_and_update().clone()
         } else {
             None
         }
@@ -149,11 +163,14 @@ async fn serve(
                 }
             }
         };
-        updates.send_replace(None);
+        let push = |groups| {
+            updates.send_replace(Some(groups));
+            wake();
+        };
         let result = tokio::select! {
             biased;
             _ = reply.closed() => return GroupError::Unavailable,
-            result = timeout(DEADLINE, group_reply(&mut socket, primary, id, command,true)) => result,
+            result = timeout(DEADLINE, group_reply(&mut socket, primary, id, command,Some(&push))) => result,
         };
         let result = match result {
             Ok(Ok(reply)) => reply,
@@ -165,6 +182,12 @@ async fn serve(
             }
             Err(_) => return GroupError::Unavailable,
         };
+        if matches!(
+            result,
+            Ok(GroupReply::Snapshot { .. } | GroupReply::InviteCreated { .. })
+        ) {
+            updates.send_replace(None);
+        }
         if reply.send(result).is_err() {
             return GroupError::Unavailable;
         }

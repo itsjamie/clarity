@@ -77,7 +77,7 @@ async fn group_exchange(
     config.url.push_str("?archives=1");
     let mut socket = authenticate_groups(config).await?;
     Some(
-        group_reply(&mut socket, primary, 1, command, false)
+        group_reply(&mut socket, primary, 1, command, None)
             .await
             .unwrap_or_else(Err),
     )
@@ -158,7 +158,7 @@ async fn group_reply(
     primary: Option<[u8; 32]>,
     request_id: u32,
     command: GroupCommand,
-    watching: bool,
+    push: Option<&(dyn Fn(Vec<clarity_protocol::GroupSnapshot>) + Sync)>,
 ) -> Result<Result<GroupReply, GroupError>, GroupError> {
     let lost = GroupError::Unavailable;
     let request = GroupRequest {
@@ -177,17 +177,16 @@ async fn group_reply(
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Text(text) => {
                 let response: GroupResponse = serde_json::from_str(&text).map_err(|_| lost)?;
-                // The desktop only renders pushes while idle. Its next
-                // solicited snapshot supersedes any preceding pushes.
-                if watching
-                    && response.request_id == 0
-                    && matches!(
-                        response.result,
-                        GroupResult::Ok {
-                            reply: GroupReply::Snapshot { .. }
-                        }
-                    )
+                if response.request_id == 0
+                    && let Some(push) = push
                 {
+                    let GroupResult::Ok {
+                        reply: GroupReply::Snapshot { groups },
+                    } = response.result
+                    else {
+                        return Err(lost);
+                    };
+                    push(groups);
                     continue;
                 }
                 if response.request_id != request.request_id {

@@ -342,9 +342,11 @@ the timing of unrelated activity. No revision or source identity is sent.
 Opening sends List. Initial, Roster, Loaded and Failed accept a single
 request and move to Waiting. Only the matching reply channel can move
 the view to Roster for a snapshot, Loaded for other replies or Failed.
-Roster alone consumes the latest socket update without moving its deadline.
+Roster consumes the latest socket update without moving its deadline.
+Loaded invitations also accept roster changes. If the invitation is no
+longer listed, discard the token and return to Roster with a fresh deadline.
 After 30 seconds Roster can enter Refreshing if no user command is pending.
-Refreshing retains the prior list read-only. A matching snapshot schedules
+Refreshing retains a read-only list that follows incoming pushes. A matching snapshot schedules
 the next refresh. An unexpected reply or failure clears the old list.
 Loaded never refreshes automatically. Switching group accounts drops outstanding replies and
 forms. Hiding the screen keeps only the selected account until restart or
@@ -358,9 +360,12 @@ public key, then requests a fresh list. Unit tests cover selection and retry.
 Detached starts a [GroupSession](../crates/clarity-client/src/presence/group_session.rs)
 on the first command. Attached retains that worker for this view, signing
 key and account. Its bounded queue serializes commands. The worker answers
-idle pings. Only a matching increasing ID completes a command. Idle snapshot
-zero replaces a single socket-local mailbox entry. A command clears the
-mailbox and ignores pushes preceding its reply. Handshake
+idle pings. Only a matching increasing ID completes a command. Snapshot
+zero replaces a single socket-local mailbox entry even during a command.
+A separate watch cursor lets the desktop preview changes while waiting.
+This keeps a push received just after a reply available until the UI has
+applied that reply. Snapshot and invitation replies supersede earlier
+pushes. Other replies leave the mailbox alone. Handshake
 and individual commands each have a 15-second deadline. Socket loss,
 unexpected data or expiry detaches the binding and fails the view.
 The worker reports policy closes (4003 or 1008) as terminal access denials
@@ -640,7 +645,10 @@ There is no automatic redial. The next user action can open a new socket.
   InputFailed for listen-only retry. Muting waits for the worker to
   confirm mute. Recovering keeps Leave and channel switching, releases any
   held or global shortcut and hides the audio controls. Fresh ICE restores only Muted or Deafened.
-  A lost worker or failed command submission ends the call.
+  A lost worker or failed command submission ends the call. A Groups
+  snapshot that lacks the group, enabled voice or the original voice
+  channel also ends it, including while joining or recovering. Dropping
+  the session retires capture and discards late worker events.
   AudioUnavailable drops the session, including any shortcut, on a
   pipeline error or a missing named device. Invalidate the device list
   once on entry. Preserve both choices so an explicit replacement or

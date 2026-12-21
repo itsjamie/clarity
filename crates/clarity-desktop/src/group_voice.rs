@@ -196,7 +196,8 @@ pub(super) type Panel = Call<Session>;
 /// Undeafen waits in Restoring for Listening and always returns Muted.
 /// Transport loss enters Recovering. Only a fresh connection can restore
 /// Muted or Deafened. Audio loss retires the session in AudioUnavailable
-/// until dismissal or a new muted join. Other failure or denial enters Ended.
+/// until dismissal or a new muted join. Other failure, denial or loss
+/// of the voice destination in a roster enters Ended even while joining.
 /// Leave always returns to Idle. Switching detaches the current session before joining
 /// a different channel. A deafened switch restores Deafened. Each session owns
 /// its receiver, so late events cannot affect a later join. No terminal states.
@@ -352,6 +353,14 @@ impl Destination {
 }
 
 impl Panel {
+    pub(super) fn reconcile(&mut self, groups: &[GroupSnapshot]) {
+        if let Some(session) = self.session()
+            && !voice_available(groups, &session.group_id, &session.channel_id)
+        {
+            self.transition(Action::Event(VoiceEvent::Ended));
+        }
+    }
+
     pub(super) fn joined_roster(
         &mut self,
         ui: &mut egui::Ui,
@@ -620,10 +629,39 @@ impl Panel {
     }
 }
 
+fn voice_available(groups: &[GroupSnapshot], group: &str, channel: &str) -> bool {
+    groups.iter().any(|g| {
+        g.id == group
+            && g.voice_enabled == Some(true)
+            && g.channels
+                .iter()
+                .any(|c| c.id == channel && c.kind == clarity_protocol::ChannelKind::Voice)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Action::*, *};
     use VoiceEvent as E;
+
+    #[test]
+    fn roster_requires_the_original_voice_destination_and_enabled_service() {
+        let mut groups = [super::super::channel_notifications::tests::group()];
+        groups[0].voice_enabled = Some(true);
+        assert!(!voice_available(&groups, "g", "c"));
+        groups[0].channels[0].kind = clarity_protocol::ChannelKind::Voice;
+        assert!(voice_available(&groups, "g", "c"));
+        assert!(!voice_available(&groups, "other", "c"));
+        assert!(!voice_available(&groups, "g", "other"));
+        for enabled in [Some(false), None] {
+            groups[0].voice_enabled = enabled;
+            assert!(!voice_available(&groups, "g", "c"));
+        }
+        let mut call = Call::Joining(1);
+        call.transition(Event(E::Ended));
+        call.transition(Event(E::Connected));
+        assert!(matches!(call, Call::Ended));
+    }
 
     #[test]
     fn switching_compares_both_group_and_channel_ids() {

@@ -255,6 +255,12 @@ do not establish a public concurrency or bandwidth guarantee.
   pace decoding restored continuous output. Direct playback and the echo
   reference mixer passed the gate, mute, deafen and restore checks with
   a silent default speaker. Both used local WebRTC and synthetic input.
+- [x] Phase 2. Desktop Groups checks voice access on roster pushes and
+  replies, including during a pending refresh and while showing an invite.
+  A scripted socket test reproduced the missed push before the fix and
+  now checks delivery before the delayed reply. Desktop unit tests cover
+  destination loss, late connection events and clearing a removed invite.
+  These tests did not measure physical microphone shutdown latency.
 - [x] Phase 2. Browser voice now stops on a roster revocation even with
   a Groups request in flight. Route tests reproduced a delayed capture
   stop, a late grant starting media after channel restoration, a retry

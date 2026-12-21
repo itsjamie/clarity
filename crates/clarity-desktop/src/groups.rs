@@ -49,6 +49,8 @@ type Reply = Result<GroupReply, GroupError>;
 /// last snapshot read-only until the matching list settles or fails.
 /// Notification changes also enter Refreshing, preserving the channel
 /// and composer without optimistically changing the selected mode.
+/// Pushes update the retained list even during refresh. Losing the
+/// displayed invitation clears its secret and resumes ordinary polling.
 /// Other replies (including secrets) never schedule a refresh.
 /// There is no terminal state. Server or key changes drop the whole view,
 /// including the receiver, so an old response cannot enter the new view.
@@ -81,8 +83,24 @@ impl View {
     }
 
     fn update_roster(&mut self, next: Vec<GroupSnapshot>) {
-        if let Self::Roster { groups, .. } = self {
-            *groups = next;
+        match self {
+            Self::Roster { groups, .. } | Self::Refreshing { groups, .. } => *groups = next,
+            Self::Loaded(GroupReply::InviteCreated {
+                groups, invite_id, ..
+            }) => {
+                if next
+                    .iter()
+                    .any(|g| g.invites.iter().any(|i| i.id == *invite_id))
+                {
+                    *groups = next;
+                } else {
+                    *self = Self::Roster {
+                        groups: next,
+                        due: Instant::now() + Duration::from_secs(30),
+                    };
+                }
+            }
+            _ => {}
         }
     }
 
@@ -201,6 +219,12 @@ impl Groups {
     }
 
     fn complete(&mut self, reply: Reply) {
+        if matches!(self.view, View::Waiting(_) | View::Refreshing { .. })
+            && let Ok(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) =
+                &reply
+        {
+            self.voice.reconcile(groups);
+        }
         if let View::Refreshing { groups, .. } = &self.view {
             if let Ok(GroupReply::Snapshot { groups: next }) = &reply {
                 self.chat.roster_changed(groups, next, Instant::now());
@@ -236,9 +260,18 @@ impl Groups {
                 }
             }
         }
-        if let View::Roster { groups: old, .. } = &self.view
-            && let Binding::Attached(session) = &mut self.binding
-            && let Some(groups) = session.take_roster()
+        let Binding::Attached(session) = &mut self.binding else {
+            return;
+        };
+        let update = match self.view {
+            View::Waiting(_) | View::Refreshing { .. } => session.pending_roster(),
+            _ => session.take_roster(),
+        };
+        let Some(groups) = update else { return };
+        self.voice.reconcile(&groups);
+        if let View::Roster { groups: old, .. }
+        | View::Refreshing { groups: old, .. }
+        | View::Loaded(GroupReply::InviteCreated { groups: old, .. }) = &self.view
         {
             self.chat.roster_changed(old, &groups, Instant::now());
             self.view.update_roster(groups);
@@ -1134,6 +1167,31 @@ mod tests {
         assert!(view.refresh(later, oneshot::channel().1));
         view.finish_at(Err(GroupError::Forbidden), later);
         assert!(matches!(view, View::Failed(GroupError::Forbidden)));
+    }
+
+    #[test]
+    fn roster_loss_clears_invite_and_updates_a_pending_refresh() {
+        let mut group = channel_notifications::tests::group();
+        group.invites.push(clarity_protocol::GroupInvite {
+            id: "invite".into(),
+            expires_at: 123,
+        });
+        let mut view = View::Loaded(GroupReply::InviteCreated {
+            groups: vec![group.clone()],
+            token: "secret".into(),
+            invite_id: "invite".into(),
+        });
+        group.name = "updated".into();
+        view.update_roster(vec![group.clone()]);
+        assert!(
+            matches!(&view, View::Loaded(GroupReply::InviteCreated { groups, .. }) if groups[0].name == "updated")
+        );
+        group.invites.clear();
+        view.update_roster(vec![group]);
+        assert!(matches!(&view, View::Roster { groups, .. } if groups.len() == 1));
+        assert!(view.await_snapshot(oneshot::channel().1));
+        view.update_roster(vec![]);
+        assert!(matches!(view, View::Refreshing { groups, .. } if groups.is_empty()));
     }
 
     #[test]
