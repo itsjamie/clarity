@@ -255,6 +255,19 @@ do not establish a public concurrency or bandwidth guarantee.
   pace decoding restored continuous output. Direct playback and the echo
   reference mixer passed the gate, mute, deafen and restore checks with
   a silent default speaker. Both used local WebRTC and synthetic input.
+- [x] Phase 2. Browser voice now stops on a roster revocation even with
+  a Groups request in flight. Route tests reproduced a delayed capture
+  stop, a late grant starting media after channel restoration, a retry
+  after voice was disabled and a queued leave stuck on recovery loss.
+  In the [loopback lab](VOICE-LAB.md#opt-in-clarity-integration), a
+  simulated roster loss stopped the synthetic microphone before the
+  delayed refresh returned. Exactly one leave followed. The actual ban,
+  ten-profile call, relay restart, eviction outage, browser and native
+  recovery and linked-reader restart tests passed. Browser TURN tests
+  passed over local Pion UDP and TCP with 20-second credentials.
+  TLS and physical networks were outside this run. The DM reload test
+  hit HTTP 429 after other profiles used the same loopback address.
+  Running it on a fresh server passed without changing rate limits.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and physical Linux device discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

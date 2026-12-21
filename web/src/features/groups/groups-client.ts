@@ -7,7 +7,7 @@ import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState } from './groups-machine';
 import { channelAfter, unreadRefresh, type ChannelState } from './channel-machine';
 import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
-import { voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
+import { voiceAvailable, voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
 
 const clock = () => ({ wall: Date.now(), monotonic: performance.now() });
 
@@ -236,6 +236,7 @@ export class GroupsClient {
   }
 
   send = (command: GroupCommand) => {
+    if (command.type === 'joinVoice' && (this.#state.kind !== 'ready' || !voiceAvailable(this.#state.groups, command))) return;
     // Observer callbacks belong to the exact page that installed them.
     if (command.type === 'markRead' && (this.#state.kind !== 'ready' || this.#chat.kind !== 'page' ||
         this.#chat.read.kind === 'none' || this.#chat.read.command !== command)) return;
@@ -301,24 +302,24 @@ export class GroupsClient {
       state = transition(state, { kind: 'dismiss' });
     }
     this.#state = state;
-    if (state.kind === 'ready') {
-      const voice = this.#voice;
-      const recovery = this.#recovery;
-      if (recovery.kind !== 'inactive') {
-        const { groupId, channelId } = recovery.target;
-        if (!state.groups.some(group => group.id === groupId && group.voiceEnabled &&
-            group.channels.some(channel => channel.kind === 'voice' && channel.id === channelId))) {
-          this.leaveVoice();
-          return;
-        }
-        if (recovery.kind === 'attempting' && (voice.kind === 'idle' || voice.kind === 'failed')) {
-          this.send({ type: 'joinVoice', groupId, channelId });
-          return;
-        }
-      }
-      if ('channelId' in voice && !state.groups.some(group => group.id === voice.groupId &&
-          group.channels.some(channel => channel.kind === 'voice' && channel.id === voice.channelId))) {
+    const voice = this.#voice;
+    const recovery = this.#recovery;
+    // Roster pushes can revoke a grant before the command slot is free.
+    // Only the leave command waits for the pending response.
+    if ((state.kind === 'ready' || state.kind === 'pending') &&
+        (('channelId' in voice && !voiceAvailable(state.groups, voice)) ||
+         (recovery.kind !== 'inactive' && !voiceAvailable(state.groups, recovery.target)))) {
+      if (voice.kind !== 'releasing') {
         this.leaveVoice();
+        return;
+      }
+      // A media failure may already have queued leave behind this reply.
+      // Stop recovery without losing the first chance to send that leave.
+      this.#recover({ kind: 'stop' });
+    }
+    if (state.kind === 'ready') {
+      if (recovery.kind === 'attempting' && (voice.kind === 'idle' || voice.kind === 'failed')) {
+        this.send({ type: 'joinVoice', ...recovery.target });
         return;
       }
       if (voice.kind === 'releasing') {

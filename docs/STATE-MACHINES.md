@@ -817,8 +817,12 @@ There is no automatic redial. The next user action can open a new socket.
 - [Browser session](../web/src/features/groups/voice-session-machine.ts)
   moves from idle through requesting and connecting to connected. A matching
   group request ID ties the grant to one media instance. Cancellation or
-  failure stops media immediately. Releasing waits for the group command
-  slot before returning to idle or failed. Socket loss resets to idle.
+  failure stops media immediately. A roster that loses the group, voice
+  capability or selected channel cancels both the session and recovery,
+  even while another request is pending. Releasing ignores a late grant
+  even if access returns. Only the leave command waits for the group
+  command slot. A queued release still drains if the response freeing
+  the slot cancels recovery. Socket loss resets to idle.
   The [ICE scheduler](../web/src/lib/webrtc/ice-refresh-scheduler.ts)
   uses server time and requests renewal 60 seconds before expiry or
   halfway through a shorter lifetime, whichever comes later. A busy

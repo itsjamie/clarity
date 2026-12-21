@@ -192,7 +192,11 @@ jobs:
           CLARITY_NATIVE_TESTS: '1'
           CLARITY_TEST_GROUPS: '1'
         working-directory: web
-        run: pnpm playwright
+        # The DM scenario makes repeated connections from the same IP as
+        # all the other profiles. Run it on a fresh server at normal limits.
+        run: |
+          pnpm exec playwright test --grep-invert 'direct chat needs consent'
+          pnpm exec playwright test groups.spec.ts --grep 'direct chat needs consent'
 
       - name: Verify linked readers across release server restarts
         working-directory: web

@@ -1,13 +1,23 @@
+import type { GroupSnapshot } from '@/generated/protocol';
+
 export interface VoiceTarget {
   groupId: string;
   channelId: string;
+}
+
+/** Every authoritative roster must still contain the exact voice target,
+ * even while a command owns the socket or a recovery timer is armed. */
+export function voiceAvailable(groups: GroupSnapshot[], target: VoiceTarget) {
+  return groups.some(group => group.id === target.groupId && group.voiceEnabled &&
+    group.channels.some(channel => channel.kind === 'voice' && channel.id === target.channelId));
 }
 
 /**
  * Join/switch requests a new grant. The group request id identifies the media
  * instance too. A matching grant starts connecting, media readiness connects.
  * Leave (including cancellation), media failure or lost access stops audio
- * immediately. Releasing waits for the socket's command slot before returning
+ * immediately, including access loss during a pending request. Releasing
+ * ignores restored access and late grants, waiting for the command slot before returning
  * to idle or failed. A denied request needs no release. Disconnect ends the
  * session in idle. Retired media callbacks and grants have no authority.
  * Tokens never belong to state.

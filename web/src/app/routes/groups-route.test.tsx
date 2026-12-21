@@ -607,6 +607,65 @@ describe('Groups route', () => {
     expect(audio.start).not.toHaveBeenCalled();
   });
 
+  it('stops voice on a membership push before the outstanding refresh returns', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    fireEvent.click(screen.getByText('Refresh'));
+    socket.receive({ requestId: 0, result: { type: 'ok', reply: { type: 'snapshot', groups: [] } } });
+    expect(audio.stop).toHaveBeenCalledOnce();
+    expect(socket.sent).toHaveLength(4);
+    socket.receive({ requestId: 3, result: voiceSnapshot });
+    expect(socket.sent[4]).toMatchObject({ command: { type: 'leaveVoice' } });
+    socket.receive({ requestId: 4, result: voiceSnapshot });
+    expect(screen.queryByText('Voice connected')).toBeNull();
+    expect(audio.start).toHaveBeenCalledOnce();
+  });
+
+  it('drains a queued leave when the refresh that frees the socket also cancels recovery', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    fireEvent.click(screen.getByText('Refresh'));
+    act(() => audio.changed({ kind: 'failed' }));
+    expect(audio.stop).toHaveBeenCalledOnce();
+    expect(socket.sent).toHaveLength(4);
+    socket.receive({ requestId: 3, result: { type: 'ok', reply: { type: 'snapshot', groups: [] } } });
+    expect(socket.sent[4]).toMatchObject({ command: { type: 'leaveVoice' } });
+    socket.receive({ requestId: 4, result: voiceSnapshot });
+    expect(screen.queryByText('Reconnecting voice…')).toBeNull();
+  });
+
+  it('discards a grant across channel removal and restoration before admission', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 0, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+      ...group, voiceEnabled: true, channels: [{ id: 'd', kind: 'voice', name: 'Games' }],
+    }] } } });
+    socket.receive({ requestId: 0, result: voiceSnapshot });
+    socket.receive({ requestId: 2, result: grant() });
+    await vi.dynamicImportSettled();
+    expect(audio.start).not.toHaveBeenCalled();
+    expect(socket.sent[3]).toMatchObject({ command: { type: 'leaveVoice' } });
+  });
+
+  it('cancels voice recovery when a push disables voice during the retry list request', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    vi.useFakeTimers();
+    act(() => audio.changed({ kind: 'failed' }));
+    socket.receive({ requestId: 3, result: voiceSnapshot });
+    act(() => { vi.advanceTimersByTime(1500); });
+    expect(socket.sent[4]).toMatchObject({ command: { type: 'list' } });
+    socket.receive({ requestId: 0, result: { type: 'ok', reply: { type: 'snapshot', groups: [
+      { ...voiceSnapshot.reply.groups[0], voiceEnabled: false },
+    ] } } });
+    socket.receive({ requestId: 4, result: voiceSnapshot });
+    act(() => { vi.advanceTimersByTime(5000); });
+    expect(socket.sent).toHaveLength(5);
+    expect(screen.queryByText('Reconnecting voice…')).toBeNull();
+  });
+
   it('stops locally during a pending refresh and sends leave as soon as the socket is free', async () => {
     const { socket } = await join();
     socket.receive({ requestId: 2, result: grant() });

@@ -114,10 +114,16 @@ and uses Chromium fake devices. The microphone loops a temporary 48 kHz
 mono WAV with an 850 ms harmonic sweep and a short quiet interval. This
 gives the SFU multiple opportunities to sample activity. The test checks
 the listener's speaking and muted labels as well as incoming audio energy.
+The roster-loss scenario stalls a Groups refresh and injects an empty
+roster while the real relay still admits the caller. It requires capture
+to stop within five seconds, before releasing the delayed request.
+Restoring the actual roster must send exactly one leave and keep the
+microphone closed. A separate ban test exercises real server eviction.
 It disables traces and video recordings. The default lab uses separate
-Playwright invocations for the ten-profile scenario and the other Groups
-tests. Both runs launch a fresh Clarity server, so a burst of loopback
-sign-ins in earlier scenarios does not count against the ten callers.
+Playwright invocations for group management and chat, direct messages,
+voice calls and the ten-profile scenario. Each run launches a fresh
+Clarity server, so earlier loopback connections cannot consume the
+allowance needed for repeated DM reloads or the ten callers.
 The benchmark's standalone SDK download is unnecessary for this test.
 
 ### Relay process restart

@@ -1,4 +1,4 @@
-import { voiceTransition as step, type VoiceSession } from './voice-session-machine';
+import { voiceAvailable, voiceTransition as step, type VoiceSession } from './voice-session-machine';
 
 const idle: VoiceSession = { kind: 'idle' };
 const request = { kind: 'join', groupId: 'g', channelId: 'c', id: 1 } as const;
@@ -8,6 +8,17 @@ const connected = step(connecting, { kind: 'connected', id: 1 });
 const denied = { kind: 'denied', id: 1, message: 'unavailable' } as const;
 
 describe('voice grant lifetime', () => {
+  it('requires enabled voice and the same group, channel and channel type on every roster', () => {
+    const channel = { id: 'c', name: 'Hangout', kind: 'voice' as const };
+    const group = { id: 'g', name: 'Group', members: [], bans: [], invites: [], showPresence: false,
+      channels: [channel], voiceEnabled: true };
+    expect(voiceAvailable([group], request)).toBe(true);
+    expect(voiceAvailable([{ ...group, voiceEnabled: false }], request)).toBe(false);
+    expect(voiceAvailable([{ ...group, voiceEnabled: undefined }], request)).toBe(false);
+    expect(voiceAvailable([{ ...group, channels: [{ ...channel, kind: 'text' }] }], request)).toBe(false);
+    expect(voiceAvailable([{ ...group, channels: [] }, { ...group, id: 'other' }], request)).toBe(false);
+  });
+
   it('binds grants, readiness, failure and denial to the current request', () => {
     expect(pending.kind).toBe('requesting');
     expect(connecting.kind).toBe('connecting');

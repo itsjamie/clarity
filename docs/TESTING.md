@@ -4,8 +4,16 @@
 
 Run `cargo test --locked -p clarity-server` for permission, restart, ban,
 expiry, migration and simultaneous redemption coverage. In `web/`, run
-`pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts`
-with the test ports free. The test uses a fresh SQLite file in `target/`,
+both batches with the test ports free. Repeated direct-message reloads
+share a single IP with all other profiles and can otherwise exhaust
+the connection allowance in under a minute.
+
+```sh
+pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts --grep-invert "direct chat needs consent"
+pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts --grep "direct chat needs consent"
+```
+
+Each batch uses a fresh SQLite file in `target/`,
 a disposable owner and a second Chromium profile. It creates a channel,
 redeems a code, reloads and verifies removal on refresh. No real user keys
 or invitations are needed.

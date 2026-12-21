@@ -1629,6 +1629,51 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
   }
 });
 
+test('private voice closes capture on roster loss while a refresh is stalled', async ({ page }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  await observeVoice(page);
+  let hold = false;
+  let release: (() => void) | undefined;
+  let leaves = 0;
+  await page.routeWebSocket('**/api/v1/groups*', socket => {
+    const server = socket.connectToServer();
+    socket.onMessage(data => {
+      const command = typeof data === 'string'
+        ? (JSON.parse(data) as { command?: { type: string } }).command?.type : undefined;
+      if (command === 'leaveVoice') leaves++;
+      if (hold && command === 'list') {
+        hold = false;
+        // Keep the real call alive at the relay. Only the pushed roster
+        // tells the browser to stop before the delayed list restores access.
+        release = () => server.send(data);
+        socket.send(JSON.stringify({ requestId: 0, result: {
+          type: 'ok', reply: { type: 'snapshot', groups: [] },
+        } }));
+        return;
+      }
+      server.send(data);
+    });
+  });
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  const join = group.getByRole('button', { name: /Join voice.*Lounge/ });
+  await join.click();
+  await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+  await expect.poll(() => liveMics(page)).toBe(1);
+  hold = true;
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect.poll(() => typeof release).toBe('function');
+  await expect.poll(() => liveMics(page), { timeout: 5000 }).toBe(0);
+  expect(leaves).toBe(0);
+  release!();
+  await expect(join).toBeEnabled();
+  expect(leaves).toBe(1);
+  expect(await liveMics(page)).toBe(0);
+});
+
 test('switching channel releases the microphone and requires a fresh unmute', async ({ page }) => {
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
   await observeVoice(page);

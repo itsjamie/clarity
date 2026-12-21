@@ -526,6 +526,9 @@ system decides where audio goes when you unplug a headset.
   volumes stay in memory for this Groups view. Press the talk key again
   or unmute explicitly after recovery.
 - **Leave voice** cancels recovery. Leaving Groups ends the call.
+  When a roster update removes the group or voice channel or disables
+  voice, the browser stops media even if another request is pending.
+  If access returns, join again to start a new call.
   A server policy eviction ends automatic retries. Other members can
   continue talking. If a group change was interrupted, check the refreshed
   snapshot before retrying it. Clarity never replays that change.
