@@ -177,7 +177,9 @@ Set `CLARITY_VOICE_MOBILE=1` to isolate the Chromium touch check.
 Run `node scripts/test-voice.mjs` without other lab switches. The viewer starts at
 360 by 800 and rotates to 800 by 360. A separate desktop profile sends
 chat, audio and moving video. The test pauses the viewer's JavaScript
-during a post, searches after resuming, checks screen pixels and frame
+during a post. After resuming it zooms to 160% and checks that a message
+below the visible screen stays unread until zooming out reveals it.
+It then searches, checks screen pixels and frame
 progress, and verifies expanded playback and return to the call. It
 simulates missing capture and output selection APIs, a denied microphone,
 a late grant while hidden and a blocked audio restart. With both voice

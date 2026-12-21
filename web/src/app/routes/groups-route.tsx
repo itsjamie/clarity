@@ -15,6 +15,7 @@ import { FileContext } from '@/features/groups/file-transfer';
 import { GroupsClient } from '@/features/groups/groups-client';
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
+import { readPoint } from '@/features/groups/read-boundary';
 import { reactionCommand, chooseReply, resolveReply, editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
@@ -536,19 +537,23 @@ function ReadBoundary({ command, send }: { command: Extract<GroupCommand, { type
     const node = end.current;
     const list = node?.closest('ol');
     if (!node || !list) return;
+    const viewport = window.visualViewport;
     const cancel = new AbortController();
     const check = () => {
       if (cancel.signal.aborted || document.visibilityState !== 'visible' || !document.hasFocus() ||
           list.scrollHeight - list.scrollTop - list.clientHeight > 1) return;
-      const rect = node.getBoundingClientRect();
-      if (!rect.width || !rect.height || rect.top < 0 || rect.bottom > window.innerHeight) return;
+      const point = readPoint(node.getBoundingClientRect(), viewport ?? {
+        offsetLeft: 0, offsetTop: 0, width: window.innerWidth, height: window.innerHeight,
+      });
       // Hit testing also excludes clipping by scrolling ancestors and overlays.
-      if (document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === node) send(command);
+      if (point && document.elementFromPoint(point.x, point.y) === node) send(command);
     };
     const options = { signal: cancel.signal, capture: true };
     window.addEventListener('focus', check, options);
     window.addEventListener('scroll', check, options);
     window.addEventListener('resize', check, options);
+    viewport?.addEventListener('resize', check, options);
+    viewport?.addEventListener('scroll', check, options);
     document.addEventListener('visibilitychange', check, options);
     const observer = typeof IntersectionObserver === 'undefined' ? undefined : new IntersectionObserver(check);
     observer?.observe(node);

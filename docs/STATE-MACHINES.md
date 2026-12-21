@@ -564,7 +564,10 @@ There is no automatic redial. The next user action can open a new socket.
   revision has no effect. Deleted posts remain hidden until pruned.
 - Both clients advance only through the last displayed ID of the latest
   page. Automatic submission requires focus, the bottom in view and an
-  unread message on that page. Explicit marks can cover older unread
+  unread message on that page. The browser checks the marker's full
+  height and horizontal midpoint against the visual viewport before
+  hit testing. Panning and resizing that viewport recheck the marker,
+  including changes that leave the page layout unchanged. Explicit marks can cover older unread
   messages. A pending mark preserves the draft and suppresses duplicate
   writes. The browser allows manual retry for an unchanged submitted
   marker. Desktop retries a failed mark by fetching fresh history.

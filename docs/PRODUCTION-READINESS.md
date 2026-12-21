@@ -341,6 +341,14 @@ do not establish a public concurrency or bandwidth guarantee.
   post, older pages, searches, archives and late replies after a visible
   block or removal. Windows passed 144 desktop tests, desktop Clippy
   and workspace formatting. The two interactive tests were skipped.
+- [x] Phase 3. Chromium at 160% zoom reproduced an automatic read
+  advance when the marker was below the visible screen but still in
+  the layout viewport. After the fix, the marker remained unread on
+  focus and cleared after zooming out. Unit tests covered keyboard-sized
+  viewport changes and panning. A separate Windows release server test
+  verified offline delivery and linked read positions across two restarts.
+  A draft survived the other device marking the conversation read.
+  Physical mobile keyboard testing remains open.
 - [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
   Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).

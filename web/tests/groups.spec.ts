@@ -2066,6 +2066,9 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await phone.getByRole('button', { name: 'Join group' }).tap();
     const { sinks } = await observeSinks(phone);
     const member = phone.getByRole('region', { name });
+    await phone.evaluate(() => {
+      Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
+    });
     await member.getByRole('button', { name: 'Open general' }).tap();
     await group.getByRole('button', { name: 'Open general' }).click();
     const chat = group.getByRole('region', { name: 'Messages in general' });
@@ -2086,6 +2089,29 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     }
     const messages = member.getByRole('region', { name: 'Messages in general' });
     await expect(messages.getByText('Game starts at seven')).toBeVisible({ timeout: 12_000 });
+    const unread = messages.getByRole('separator', { name: 'New messages' });
+    await expect(unread).toBeVisible();
+    const zoom = await phone.context().newCDPSession(phone);
+    try {
+      await zoom.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1.6 });
+      const marker = messages.locator('.groups-read-boundary');
+      await marker.evaluate(node => window.scrollBy(0, node.getBoundingClientRect().top - 640));
+      await expect.poll(() => marker.evaluate(node => {
+        const rect = node.getBoundingClientRect();
+        const viewport = window.visualViewport!;
+        return rect.top > viewport.offsetTop + viewport.height && rect.bottom < innerHeight &&
+          document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === node;
+      })).toBe(true);
+      await phone.evaluate(() => {
+        Reflect.deleteProperty(document, 'hasFocus');
+        window.dispatchEvent(new Event('focus'));
+      });
+      await expect(marker).toHaveCount(1);
+      await zoom.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 });
+      await expect(unread).toHaveCount(0);
+    } finally {
+      await zoom.detach();
+    }
     await messages.getByRole('searchbox').fill('starts');
     await messages.getByRole('button', { name: 'Search', exact: true }).tap();
     await expect(messages.getByText('Results for', { exact: false })).toBeVisible();
