@@ -16,7 +16,7 @@ function report(step: number, losses: number[]) {
   }])) as unknown as RTCStatsReport];
 }
 
-it('caps just the affected publication for video loss and both for microphone loss', () => {
+function watchingBoth() {
   const a = screen('a');
   const b = screen('b');
   const mic = { ...screen('mic'), kind: Track.Kind.Audio, source: Track.Source.Microphone };
@@ -28,6 +28,36 @@ it('caps just the affected publication for video loss and both for microphone lo
   viewer.watch('a', true);
   viewer.watch('b', true);
   viewer.sampler()!(report(1, [0, 0, 0]));
+  return { viewer, a, b, mic };
+}
+
+it('starts a fresh loss interval when rewatching one of two screens', () => {
+  const { viewer, a, b } = watchingBoth();
+  viewer.watch('b', false);
+  viewer.watch('b', true);
+  viewer.sampler()!(report(2, [10, 10, 0]));
+  expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+  expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  viewer.sampler()!(report(3, [10, 20, 0]));
+  expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+});
+
+it('ignores counters from replaced tracks even when the browser reuses IDs and SSRCs', () => {
+  const { viewer, a, b, mic } = watchingBoth();
+  const late = viewer.sampler()!;
+  b.track = screen('b').track;
+  mic.track = screen('mic').track;
+  late(report(2, [0, 10, 10]));
+  expect(viewer.snapshot.find(s => s.id === 'b')?.stats).toBeUndefined();
+  expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  viewer.sampler()!(report(3, [0, 20, 20]));
+  expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+});
+
+it('caps just the affected publication for video loss and both for microphone loss', () => {
+  const { viewer, a, b } = watchingBoth();
   viewer.sampler()!(report(2, [10, 0, 0]));
   expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
   expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);

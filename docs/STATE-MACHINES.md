@@ -814,7 +814,9 @@ There is no automatic redial. The next user action can open a new socket.
   limits all automatic screens. Three consecutive video samples with at
   most one percent loss lift the cap. A sample needs at least ten packets.
   Manual saving keeps the low layer until Auto. Removing the subscription
-  discards the monitor. A delayed sample cannot affect a replacement.
+  discards the monitor and its counters, even if another screen stays
+  open. Samples compare the same track object across reads. Reusing a
+  track ID and SSRC cannot carry old loss across track replacement.
 - [Browser media](../web/src/features/voice/voice-machine.ts) joins muted.
   A manual action or push-to-talk press requests capture. Only the current
   request can open the microphone. Hiding the page cancels pending

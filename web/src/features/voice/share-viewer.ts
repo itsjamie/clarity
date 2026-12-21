@@ -5,6 +5,7 @@ import { VoicePlayback } from './voice-playback';
 
 type Monitor = {
   quality: ShareQuality;
+  previous?: { track: MediaStreamTrack; counters: Counters };
   stats?: ReturnType<typeof interval> & { width?: number; height?: number };
 };
 
@@ -23,7 +24,7 @@ export class ShareViewer {
   readonly audio: VoicePlayback;
   readonly #room: Room;
   readonly #monitors = new Map<RemoteTrackPublication, Monitor>();
-  #previous = new Map<string, Counters>();
+  #microphones = new Map<MediaStreamTrack, Counters>();
   #state: Viewing = { kind: 'empty' };
   #requested = new Map<RemoteTrackPublication, string>();
 
@@ -62,35 +63,52 @@ export class ShareViewer {
   // Snapshot the subscription identities before the asynchronous stats read.
   sampler() {
     if (!this.#monitors.size) return;
-    const selected = [...this.#monitors];
+    const microphones = new Set<MediaStreamTrack>();
+    this.#room.remoteParticipants.forEach(person => person.trackPublications.forEach(p => {
+      if (p.source === Track.Source.Microphone && p.track && !p.isMuted) microphones.add(p.track.mediaStreamTrack);
+    }));
+    const selected = [...this.#monitors].map(([publication, monitor]) => ({
+      publication, monitor, track: publication.track?.mediaStreamTrack,
+    }));
     return (reports: RTCStatsReport[]) => {
-      if (!selected.some(([p, m]) => this.#monitors.get(p) === m)) return;
+      if (!selected.some(({ publication, monitor }) => this.#monitors.get(publication) === monitor)) return;
       const rows = new Map<string, RTCInboundRtpStreamStats>();
       for (const report of reports) report.forEach((row: RTCInboundRtpStreamStats) => {
         if (row.type === 'inbound-rtp' && row.trackIdentifier) rows.set(row.trackIdentifier, row);
       });
-      const next = new Map<string, Counters>();
-      const sample = (id: string) => {
-        const row = rows.get(id);
-        if (!row) return;
+      const counters = (row: RTCInboundRtpStreamStats): Counters => {
         const { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, framesDecoded } = row;
-        const current = { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, framesDecoded };
-        next.set(id, current);
-        return interval(current, this.#previous.get(id));
+        return { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, framesDecoded };
       };
+      const next = new Map<MediaStreamTrack, Counters>();
       let speech = false;
       this.#room.remoteParticipants.forEach(person => person.trackPublications.forEach(p => {
-        if (p.source === Track.Source.Microphone && p.track && !p.isMuted &&
-          (sample(p.track.mediaStreamTrack.id)?.loss ?? 0) >= 0.05) speech = true;
+        if (p.source !== Track.Source.Microphone || !p.track || p.isMuted) return;
+        const track = p.track.mediaStreamTrack;
+        if (!microphones.has(track)) return;
+        const row = rows.get(track.id);
+        if (!row) return;
+        const current = counters(row);
+        next.set(track, current);
+        if ((interval(current, this.#microphones.get(track)).loss ?? 0) >= 0.05) speech = true;
       }));
-      for (const [publication, monitor] of selected) {
+      this.#microphones = next;
+      for (const { publication, monitor, track } of selected) {
         if (this.#monitors.get(publication) !== monitor) continue;
-        const id = publication.track?.mediaStreamTrack.id;
-        const row = id && !publication.isMuted ? rows.get(id) : undefined;
-        monitor.stats = row ? { ...sample(row.trackIdentifier), width: row.frameWidth, height: row.frameHeight } : undefined;
+        const row = track && track === publication.track?.mediaStreamTrack && !publication.isMuted
+          ? rows.get(track.id) : undefined;
+        if (track && row) {
+          const current = counters(row);
+          const prior = monitor.previous;
+          const rates = interval(current, prior?.track === track ? prior.counters : undefined);
+          monitor.stats = { ...rates, width: row.frameWidth, height: row.frameHeight };
+          monitor.previous = { track, counters: current };
+        } else {
+          monitor.previous = undefined;
+          monitor.stats = undefined;
+        }
         this.#apply(publication, monitor, { kind: 'sample', speech, loss: monitor.stats?.loss });
       }
-      this.#previous = next;
     };
   }
 
@@ -110,7 +128,7 @@ export class ShareViewer {
       next.set(video, id);
       if (audio) next.set(audio, id);
     }
-    if (!next.size) this.#previous.clear();
+    if (!next.size) this.#microphones.clear();
     const previous = this.#requested;
     this.#requested = next;
     for (const [publication, id] of previous) {
@@ -135,7 +153,7 @@ export class ShareViewer {
     this.#state = viewing(this.#state, { kind: 'leave' });
     this.#requested.clear();
     this.#monitors.clear();
-    this.#previous.clear();
+    this.#microphones.clear();
     this.audio.clear();
   }
 }
