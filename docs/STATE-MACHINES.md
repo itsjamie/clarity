@@ -323,3 +323,27 @@ public key, then requests a fresh list. Unit tests cover selection and retry.
 - Only matching block, unblock or list-blocks replies show the selected account's private block list. The list survives ordinary refresh and membership loss until dismissal, another command, disconnect or account switch.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
+
+## Group voice
+
+- [Server admission](../crates/clarity-server/src/groups/voice.rs) starts in
+  `Issued` after a membership check. A matching, unexpired token upgrades
+  once to `Connected`. Expiry, socket loss, leave, switch, revoked authority
+  or shutdown retires the grant. The cleanup task uses its unique grant ID.
+  A channel with an outstanding removal blocks new occupants until the SFU
+  confirms eviction. An empty channel always gets a fresh media room.
+- [Browser session](../web/src/features/groups/voice-session-machine.ts)
+  moves from idle through requesting and connecting to connected. A matching
+  group request ID ties the grant to one media instance. Cancellation or
+  failure stops media immediately. Releasing waits for the group command
+  slot before returning to idle or failed. Socket loss resets to idle.
+- [Browser media](../web/src/features/voice/voice-machine.ts) joins muted.
+  A manual action or push-to-talk press requests capture. Only the current
+  request can open the microphone. Release, loss of focus in push-to-talk,
+  device loss or deafen stops capture. A failed or interrupted connection
+  requires a new join. Session identities reject late callbacks.
+- [Local microphone test](../web/src/features/groups/mic-test-machine.ts)
+  starts from idle or failed on an explicit request. The first sample
+  changes requesting to measuring. Stop, expiry or hiding the page returns
+  to idle. Denial, timeout or device loss fails the attempt. Only matching
+  tickets publish levels. Closing the panel releases the local track.

@@ -67,6 +67,7 @@ impl AppState {
             path,
             creator,
             self.presence.clone(),
+            None,
         )?);
         Ok(self)
     }
@@ -166,6 +167,7 @@ impl AppState {
 struct FrontendAssets;
 
 pub fn build_router(state: AppState) -> Router {
+    let voice_enabled = state.groups.as_ref().is_some_and(|g| g.voice.is_some());
     let maximum_body = state.config.websocket_max_message_bytes;
     let production = state.config.environment == Environment::Production;
     let metrics = state.metrics.clone();
@@ -177,6 +179,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/presence", get(crate::presence_ws::upgrade));
     if state.groups.is_some() {
         router = router.route("/api/v1/groups", get(crate::groups::upgrade));
+        if voice_enabled {
+            router = router
+                .route(
+                    "/api/v1/voice/rtc",
+                    get(crate::groups::voice_proxy::upgrade),
+                )
+                .route(
+                    "/api/v1/voice/rtc/v1",
+                    get(crate::groups::voice_proxy::upgrade),
+                );
+        }
     }
     if state.playback_reports {
         router = router.route(
@@ -209,7 +222,7 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::HeaderName::from_static("permissions-policy"),
-            HeaderValue::from_static("camera=(), microphone=(), display-capture=(self)"),
+            HeaderValue::from_static(if voice_enabled { "camera=(), microphone=(self), display-capture=(self)" }else{ "camera=(), microphone=(), display-capture=(self)" }),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,

@@ -36,7 +36,22 @@ do not establish a public concurrency or bandwidth guarantee.
   interaction, production volume and restore verification.
 - [x] Phase 2 [local ten-peer comparison](VOICE-LAB.md). One upstream
   per speaker reduced measured ICE upload from 470 to 48 kbps per person.
-- [ ] Phase 2. Implement and authorize voice. Validate ten participants,
+- [x] Opt-in [browser voice](VOICE-LAB.md#opt-in-clarity-integration).
+  Ten isolated Chromium profiles on Windows joined muted and published
+  synthetic microphone audio through Clarity and a loopback LiveKit server.
+  All ten received audio and saw nine peers. After the first left, all
+  nine remaining profiles saw eight peers and received more audio.
+  A separate two-profile run checked deafen, push-to-talk release on blur,
+  and stopping capture on ban. Server tests exercise replay, device
+  revocation, blocks, text channel denial and bans. The microphone
+  level test produced no incoming audio at the listener. Switching
+  channels stopped the active input and required a new unmute.
+- [x] Voice milestone on Windows. The workspace passed 459 Rust tests
+  with ten ignored. The web suite passed 354 tests, lint, types, the
+  production build and six Chromium scenarios. Workspace Clippy passed.
+  The final voice availability flag was checked separately with focused
+  tests. The Linux voice CI step still needs a hosted run.
+- [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
   TURN, WAN quality, host capacity and cost on staging.
 - [ ] Phase 3. Durable channels and DMs, offline delivery and read state.

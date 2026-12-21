@@ -60,12 +60,24 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return state;
       }
       if (result.type === 'error') {
+        if (state.kind === 'pending' && state.command.type === 'joinVoice' && !(event.linked && result.error === 'forbidden')) {
+          return { kind: 'ready', groups: state.groups, notice: { kind: 'none' } };
+        }
         if (state.kind === 'loading' || state.command.type === 'list' || (event.linked && result.error === 'forbidden')) {
           return { kind: 'failed', error: result.error };
         }
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
       const command = state.kind === 'pending' ? state.command.type : 'list';
+      if (result.reply.type === 'voiceJoined') {
+        if (state.kind !== 'pending' || state.command.type !== 'joinVoice' ||
+            state.command.channelId !== result.reply.channelId || state.command.groupId !== result.reply.groupId ||
+            !result.reply.token) return { kind: 'failed', error: 'connection' };
+        return { kind: 'ready', groups: state.groups, notice: { kind: 'none' } };
+      }
+      if (command === 'joinVoice' || (command === 'leaveVoice' && result.reply.type !== 'snapshot')) {
+        return { kind: 'failed', error: 'connection' };
+      }
       if (result.reply.type === 'recovered') {
         if (command !== 'recover' || event.linked) return { kind: 'failed', error: 'connection' };
         return { kind: 'recovered', publicKey: result.reply.publicKey };

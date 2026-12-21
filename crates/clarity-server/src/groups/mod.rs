@@ -1,6 +1,9 @@
 //! Membership is checked inside each transaction. A socket proves a key once
 //! but carries no role or cached group grants across requests.
 mod store;
+mod voice;
+pub(crate) mod voice_proxy;
+use voice::{Session, Voice};
 
 use crate::{
     AppState,
@@ -35,6 +38,7 @@ pub(crate) struct Groups {
     creator: [u8; 32],
     queue: mpsc::Sender<Job>,
     online: Online,
+    pub(crate) voice: Option<Voice>,
 }
 
 /// Live presence sockets by verified signing key. Concurrent tabs hold
@@ -87,6 +91,7 @@ fn online_status_ends_when_the_last_matching_socket_drops() {
 
 enum Job {
     Execute {
+        session: Session,
         code: String,
         acting_for: Option<String>,
         key: [u8; 32],
@@ -132,14 +137,16 @@ impl Groups {
             durable_path(path),
             "GROUPS_DB_PATH must be a persistent filesystem path"
         );
-        Self::open(path, key, presence).map(Some)
+        Self::open(path, key, presence, Voice::from_env()?).map(Some)
     }
 
     pub(crate) fn open(
         path: &Path,
         creator: [u8; 32],
         presence: clarity_core::PresenceRegistry,
+        voice: Option<Voice>,
     ) -> anyhow::Result<Self> {
+        let hub = voice.clone();
         let mut store = store::Store::open(path)?;
         presence
             .initialize_blocks(store.blocks()?)
@@ -152,6 +159,7 @@ impl Groups {
             .name("groups-sqlite".into())
             .spawn(move || {
                 while let Some(Job::Execute {
+                    session,
                     code,
                     acting_for,
                     key,
@@ -160,6 +168,29 @@ impl Groups {
                 }) = jobs.blocking_recv()
                 {
                     if !response.is_closed() {
+                        if matches!(command, GroupCommand::JoinVoice { .. }) {
+                            let result =
+                                hub.as_ref().ok_or(GroupError::Unavailable).and_then(|v| {
+                                    v.join(&store, session, key, acting_for, command, &runtime)
+                                });
+                            let _ = response.send(result);
+                            continue;
+                        }
+                        let command = if matches!(command, GroupCommand::LeaveVoice) {
+                            if let Some(v) = &hub {
+                                v.leave(&session)
+                            }
+                            GroupCommand::List
+                        } else {
+                            command
+                        };
+                        let check = !matches!(
+                            command,
+                            GroupCommand::List
+                                | GroupCommand::ListDevices
+                                | GroupCommand::ListBlocks
+                                | GroupCommand::SetPresence { .. }
+                        );
                         let now = time::OffsetDateTime::now_utc().unix_timestamp();
                         let result = store.execute_as(
                             &code,
@@ -171,7 +202,18 @@ impl Groups {
                         );
                         // Serialize policy changes with writes. A successful response
                         // means live sessions have also had their visibility updated.
-                        let result = result.and_then(|commit| {
+                        let result = result.and_then(|mut commit| {
+                            if hub.is_some()
+                                && let GroupReply::Snapshot { groups }
+                                | GroupReply::InviteCreated { groups, .. } = &mut commit.reply
+                            {
+                                for group in groups {
+                                    group.voice_enabled = Some(true);
+                                }
+                            }
+                            if check && let Some(v) = &hub {
+                                v.revalidate(&store);
+                            }
                             if let Some(blocks) = commit.blocks {
                                 runtime
                                     .block_on(presence.replace_blocks(blocks))
@@ -188,16 +230,21 @@ impl Groups {
             creator,
             queue,
             online,
+            voice,
         })
     }
 
     pub(crate) async fn shutdown(&self) {
         let _ = self.queue.send(Job::Shutdown).await;
         self.queue.closed().await;
+        if let Some(v) = &self.voice {
+            v.shutdown().await;
+        }
     }
 
     async fn execute(
         &self,
+        session: &Session,
         code: &str,
         key: [u8; 32],
         acting_for: Option<String>,
@@ -209,6 +256,7 @@ impl Groups {
         let (response, result) = oneshot::channel();
         self.queue
             .try_send(Job::Execute {
+                session: session.clone(),
                 code: code.to_owned(),
                 acting_for,
                 key,
@@ -326,12 +374,15 @@ async fn serve(
     )
     .await?;
 
+    let session = Session::new();
+    let _guard = session.end.clone().drop_guard();
     let interval = config.websocket_heartbeat_interval;
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut deadline = tokio::time::Instant::now() + interval + timeout;
     loop {
         let frame = tokio::select! {
+            _=session.end.cancelled()=>return None,
             _ = tokio::time::sleep_until(deadline) => return None,
             _ = ping.tick() => {
                 tokio::time::timeout(timeout, socket.send(Message::Ping(Vec::new().into()))).await.ok()?.ok()?;
@@ -355,7 +406,7 @@ async fn serve(
                     .check("group-recovery", &ip, config.auth_rate_limit))
         {
             groups
-                .execute(&code, key, request.acting_for, request.command)
+                .execute(&session, &code, key, request.acting_for, request.command)
                 .await
         } else {
             Err(GroupError::RateLimited)

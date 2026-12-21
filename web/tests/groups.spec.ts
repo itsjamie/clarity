@@ -1,3 +1,4 @@
+import { liveMics, observeVoice, receivedEnergy } from './voice-helper';
 import { expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 
@@ -155,4 +156,134 @@ test('link a second signing key, reconnect and revoke it', async ({ page, browse
   } finally {
     await other.close();
   }
+});
+
+test('private voice carries audio and a ban stops capture', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(60_000);
+  const response = await page.request.get('http://127.0.0.1:' + process.env.CLARITY_TEST_SERVER_PORT + '/groups');
+  expect(response.headers()['permissions-policy']).toContain('microphone=(self)');
+  await observeVoice(page);
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const token = await page.locator('[role=status] input[readonly]').inputValue();
+  const friend = await browser.newPage({ baseURL });
+  try {
+    await observeVoice(friend);
+    await friend.goto('/onboarding');
+    await friend.getByRole('button', { name: 'Create my identity' }).click();
+    await expect(friend).toHaveURL('/');
+    await friend.goto('/groups');
+    await friend.getByLabel('Invitation code', { exact: true }).fill(token);
+    await friend.getByRole('button', { name: 'Join group' }).click();
+    for (const user of [page, friend]) {
+      await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
+      await expect(user.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+      expect(await liveMics(user)).toBe(0);
+    }
+    await friend.getByText('Audio devices', { exact: true }).click();
+    await friend.getByRole('button', { name: 'Test microphone' }).click();
+    await expect(friend.getByRole('meter', { name: 'Microphone level' })).toBeVisible();
+    expect(await receivedEnergy(page)).toBe(0);
+    await friend.getByRole('button', { name: 'Stop test' }).click();
+    await expect.poll(() => liveMics(friend)).toBe(0);
+    await friend.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    await expect.poll(() => liveMics(friend)).toBe(1);
+    await friend.getByRole('button', { name: 'Deafen', exact: true }).click();
+    await expect.poll(() => liveMics(friend)).toBe(0);
+    await friend.getByRole('button', { name: 'Undeafen' }).click();
+    await friend.getByRole('checkbox', { name: 'Push to talk' }).check();
+    await friend.keyboard.down('v');
+    await expect.poll(() => liveMics(friend)).toBe(1);
+    await friend.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await expect.poll(() => liveMics(friend)).toBe(0);
+    await friend.keyboard.up('v');
+    await friend.getByRole('checkbox', { name: 'Push to talk' }).uncheck();
+    await friend.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    await expect.poll(() => liveMics(friend)).toBe(1);
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    page.once('dialog', dialog => dialog.accept());
+    await group.getByRole('button', { name: 'Ban', exact: true }).click();
+    await expect(group.getByRole('button', { name: 'Unban' })).toBeVisible();
+    await expect.poll(() => liveMics(friend)).toBe(0);
+    await expect(friend.getByText('Voice connected', { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Leave voice' }).click();
+    await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
+  } finally {
+    await friend.close();
+  }
+});
+
+test('ten profiles exchange audio after the first speaker leaves', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(150_000);
+  const peers = [page];
+  try {
+    await observeVoice(page);
+    await openCreator(page);
+    const name = randomUUID();
+    await page.getByLabel('Group name', { exact: true }).first().fill(name);
+    await page.getByRole('button', { name: 'Create group' }).click();
+    const group = page.getByRole('region', { name });
+    for (let i = 0; i < 10; i++) {
+      const user = i ? await browser.newPage({ baseURL }) : page;
+      if (i) {
+        peers.push(user);
+        await observeVoice(user);
+        await group.getByRole('button', { name: 'Create invitation' }).click();
+        const token = await page.locator('[role=status] input[readonly]').inputValue();
+        await user.goto('/onboarding');
+        await user.getByRole('button', { name: 'Create my identity' }).click();
+        await expect(user).toHaveURL('/');
+        await user.goto('/groups');
+        await user.getByLabel('Invitation code', { exact: true }).fill(token);
+        await user.getByRole('button', { name: 'Join group' }).click();
+      }
+      await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
+      await expect(user.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+      await user.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+      await expect(user.getByText('Microphone on', { exact: true })).toBeVisible();
+    }
+    await Promise.all(peers.map(async user => {
+      await expect(user.getByRole('slider', { name: /Volume for/ })).toHaveCount(9);
+      await expect.poll(() => receivedEnergy(user), { timeout: 10_000 }).toBeGreaterThan(0);
+    }));
+    await page.getByRole('button', { name: 'Leave voice' }).click();
+    await expect.poll(() => liveMics(page)).toBe(0);
+    await Promise.all(peers.slice(1).map(async user => {
+      await expect(user.getByRole('slider', { name: /Volume for/ })).toHaveCount(8);
+      const baseline = await receivedEnergy(user);
+      await expect.poll(() => receivedEnergy(user), { timeout: 10_000 }).toBeGreaterThan(baseline);
+    }));
+  } finally {
+    await Promise.all(peers.slice(1).map(p => p.close()));
+  }
+});
+
+test('switching channel releases the microphone and requires a fresh unmute', async ({ page }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  await observeVoice(page);
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByLabel('New channel').fill('Study');
+  await group.getByRole('combobox', { name: 'Type' }).selectOption('voice');
+  await group.getByRole('button', { name: 'Add channel' }).click();
+  await expect(group.getByText('Study', { exact: true })).toBeVisible();
+  await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
+  await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+  await expect.poll(() => liveMics(page)).toBe(1);
+  await group.getByRole('button', { name: /Switch voice.*Study/ }).click();
+  await expect(page.getByText('Voice connected', { exact: true })).toBeVisible();
+  await expect(group.getByRole('button', { name: /Switch voice.*Lounge/ })).toBeVisible();
+  await expect.poll(() => liveMics(page)).toBe(0);
+  await page.getByRole('button', { name: 'Leave voice' }).click();
+  await expect(page.getByRole('region', { name: 'Voice session' })).toHaveCount(0);
 });

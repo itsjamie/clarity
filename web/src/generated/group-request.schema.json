@@ -37,6 +37,40 @@
         {
           "type": "object",
           "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "joinVoice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "leaveVoice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "groupId": {
               "type": "string"
             },

@@ -36,8 +36,8 @@ Under **Members**, use the controls for your role to manage membership,
 transfer ownership or leave. Under **Manage channels and invites**, type
 a new name and select Rename beside a channel or Rename group. See
 [group permissions](GROUPS.md) for the effects of removal and transfer.
-Text and voice channel names are for organizing the group. Messaging and
-voice calls are still pending. Guest screen sharing uses the existing room flow.
+The desktop client manages channels. Messaging and native voice are pending.
+Experimental [browser voice](GROUPS.md#browser-voice) requires a separate SFU. Guest screen sharing uses the existing room flow.
 
 ## Personal blocks
 

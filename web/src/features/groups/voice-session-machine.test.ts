@@ -1,0 +1,53 @@
+import { voiceTransition as step, type VoiceSession } from './voice-session-machine';
+
+const idle: VoiceSession = { kind: 'idle' };
+const request = { kind: 'join', groupId: 'g', channelId: 'c', id: 1 } as const;
+const pending = step(idle, request);
+const connecting = step(pending, { kind: 'grant', id: 1 });
+const connected = step(connecting, { kind: 'connected', id: 1 });
+const denied = { kind: 'denied', id: 1, message: 'unavailable' } as const;
+
+describe('voice grant lifetime', () => {
+  it('binds grants, readiness, failure and denial to the current request', () => {
+    expect(pending.kind).toBe('requesting');
+    expect(connecting.kind).toBe('connecting');
+    expect(connected.kind).toBe('connected');
+    const switched = step(connected, { ...request, id: 2, channelId: 'other' });
+    expect(switched).toMatchObject({ kind: 'requesting', channelId: 'other' });
+    expect(step(switched, { kind: 'grant', id: 1 })).toBe(switched);
+    expect(step(switched, denied)).toBe(switched);
+    const next = step(switched, { kind: 'grant', id: 2 });
+    expect(step(next, { kind: 'connected', id: 1 })).toBe(next);
+    expect(step(next, { kind: 'failure', id: 1 })).toBe(next);
+    const failed = step(pending, denied);
+    expect(failed).toEqual({ kind: 'failed', message: denied.message });
+    expect(step(failed, request)).toEqual(pending);
+    expect(step(failed, { kind: 'leave' })).toEqual(idle);
+  });
+
+  it('cancels an outstanding grant without opening media', () => {
+    const cancelled = step(pending, { kind: 'leave' });
+    expect(cancelled.kind).toBe('releasing');
+    expect(step(cancelled, request)).toBe(cancelled);
+    expect(step(cancelled, { kind: 'grant', id: 1 })).toBe(cancelled);
+    expect(step(cancelled, { kind: 'leave' })).toBe(cancelled);
+    expect(step(cancelled, { ...denied, id: 2 })).toBe(cancelled);
+    expect(step(cancelled, denied)).toEqual(idle);
+    expect(step(cancelled, { kind: 'released' })).toEqual(idle);
+    expect(step(connected, { kind: 'released' })).toBe(connected);
+  });
+
+  it('releases on leave or failure and retires all callbacks on socket loss', () => {
+    for (const state of [connecting, connected]) {
+      const leaving = step(state, { kind: 'leave' });
+      expect(step(leaving, { kind: 'released' })).toEqual(idle);
+      const failing = step(state, { kind: 'failure', id: 1 });
+      expect(step(failing, { kind: 'released' }).kind).toBe('failed');
+      for (const prior of [pending, state, leaving, failing]) {
+        const retired = step(prior, { kind: 'disconnect' });
+        expect(retired).toEqual(idle);
+        expect(step(retired, { kind: 'connected', id: 1 })).toBe(retired);
+      }
+    }
+  });
+});

@@ -264,7 +264,11 @@ impl Groups {
             });
             ui.add_space(14.0);
             let groups = match &self.view {
-                View::Loaded(GroupReply::RecoveryIssued { .. } | GroupReply::Recovered { .. }) => {
+                View::Loaded(
+                    GroupReply::VoiceJoined { .. }
+                    | GroupReply::RecoveryIssued { .. }
+                    | GroupReply::Recovered { .. },
+                ) => {
                     return;
                 }
                 View::Initial | View::Waiting(_) => return,

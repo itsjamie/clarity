@@ -64,3 +64,10 @@
   .groups .shell-button { min-height: 44px; }
   .groups .friends-grid { gap: 0; margin-top: 8px; }
 }
+
+.groups-voice .shell-field select { min-width: 0; max-width: 100%; }
+.groups-hold { touch-action: none; user-select: none; }
+.groups-volume { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+.groups-volume input { max-width: 34vw; accent-color: var(--sh-accent); }
+.groups-voice [role="alert"] { color: var(--sh-danger); }
+.groups-voice meter { flex: 1 1 160px; min-width: 0; height: 24px; }

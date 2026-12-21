@@ -1,0 +1,86 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Track, type RemoteTrack } from 'livekit-client';
+import { VoicePlayback } from './voice-playback';
+
+class Sink {
+  static instances: Sink[] = [];
+  static play = vi.fn<() => Promise<void>>();
+  static route = vi.fn<(id: string) => Promise<void>>();
+  srcObject: unknown;
+  muted = false;
+  volume = 1;
+  play = Sink.play;
+  pause = vi.fn();
+  setSinkId = Sink.route;
+  constructor() { Sink.instances.push(this); }
+}
+
+const mic = { kind: Track.Kind.Audio, source: Track.Source.Microphone } as RemoteTrack;
+let playback: VoicePlayback;
+
+beforeEach(() => {
+  Sink.instances = [];
+  Sink.play.mockReset().mockResolvedValue();
+  Sink.route.mockReset().mockResolvedValue();
+  vi.stubGlobal('Audio', Sink);
+  vi.stubGlobal('MediaStream', class {});
+  playback = new VoicePlayback(() => playback.sync(false));
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe('voice playback', () => {
+  it('bounds inactive settings without ever evicting a playing muted peer', () => {
+    playback.attach(mic, 'playing');
+    playback.update('playing', { locallyMuted: true }, false);
+    for (let i = 0; i < 64; i++) playback.update(String(i), { volume: 1 }, false);
+    expect(playback.settings('0').volume).toBe(100);
+    expect(playback.settings('1').volume).toBe(1);
+    expect(playback.settings('playing').locallyMuted).toBe(true);
+    expect(Sink.instances[0]!.muted).toBe(true);
+  });
+
+  it('silences on mute and deafen, restores volume, detaches immediately', () => {
+    playback.attach(mic, 'peer');
+    const audio = Sink.instances[0]!;
+    playback.update('peer', { volume: 30, locallyMuted: true }, false);
+    expect(audio.muted).toBe(true);
+    playback.update('peer', { locallyMuted: false }, true);
+    expect(audio.muted).toBe(true);
+    playback.sync(false);
+    expect(audio.muted).toBe(false);
+    expect(audio.volume).toBe(0.3);
+    playback.clear();
+    expect(audio.srcObject).toBeNull();
+    expect(audio.muted).toBe(true);
+    expect(audio.pause).toHaveBeenCalledOnce();
+  });
+
+  it('never plays on a stale output or after a rejected output switch', async () => {
+    let finish = () => {};
+    Sink.route.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }))
+      .mockRejectedValueOnce(Error('unavailable'));
+    playback.selectOutput('headset');
+    playback.attach(mic, 'peer');
+    playback.selectOutput('monitor');
+    finish();
+    await Promise.resolve();
+    expect(Sink.play).not.toHaveBeenCalled();
+    expect(playback.blocked).toBe(true);
+    expect(Sink.instances.every((audio) => audio.muted)).toBe(true);
+    playback.selectOutput('');
+    expect(Sink.play).toHaveBeenCalledOnce();
+    expect(playback.blocked).toBe(false);
+  });
+
+  it('supports explicit retry after rejected autoplay and ignores non-mic tracks', async () => {
+    playback.attach({ ...mic, source: Track.Source.ScreenShareAudio } as RemoteTrack, 'peer');
+    expect(Sink.instances).toHaveLength(0);
+    Sink.play.mockRejectedValueOnce(Error('blocked'));
+    playback.attach(mic, 'peer');
+    await Promise.resolve();
+    expect(playback.blocked).toBe(true);
+    playback.resume();
+    expect(playback.blocked).toBe(false);
+    expect(Sink.play).toHaveBeenCalledTimes(2);
+  });
+});

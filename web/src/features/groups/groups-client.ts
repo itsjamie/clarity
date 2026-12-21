@@ -4,6 +4,12 @@ import type { GroupCommand, GroupRequest, GroupResponse, PresenceClientMessage, 
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState } from './groups-machine';
+import { voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
+
+interface VoiceMedia {
+  start(url: string, token: string, update: (kind: 'connected' | 'failure') => void): void;
+  stop(): void;
+}
 
 interface Identity {
   publicKeyBase64: string;
@@ -12,7 +18,23 @@ interface Identity {
 }
 
 export class GroupsClient {
-  constructor(private readonly actingFor?: string) {}
+  constructor(private readonly actingFor?: string, private readonly media?: VoiceMedia) {}
+
+  #voice: VoiceSession = { kind: 'idle' };
+  get voice() { return this.#voice; }
+
+  leaveVoice = () => this.#voiceEvent({ kind: 'leave' });
+
+  #voiceEvent(event: VoiceEvent) {
+    const prior = this.#voice;
+    this.#voice = voiceTransition(prior, event);
+    if (prior === this.#voice) return;
+    if ((prior.kind === 'connecting' || prior.kind === 'connected') && event.kind !== 'connected') {
+      this.media?.stop();
+    }
+    // Join, grant, denial and disconnect are published with their socket transition.
+    if (event.kind === 'leave' || event.kind === 'connected' || event.kind === 'failure') this.#update(this.#state);
+  }
 
   #state: GroupsState = { kind: 'connecting' };
   #socket?: WebSocket;
@@ -79,10 +101,27 @@ export class GroupsClient {
       return this.#fail();
     }
     if (!validate(message)) return this.#fail();
-    const next = transition(this.#state, { kind: 'response', response: message as GroupResponse, linked: !!this.actingFor });
+    const response = message as GroupResponse;
+    const next = transition(this.#state, { kind: 'response', response, linked: !!this.actingFor });
     if (next === this.#state) return;
     window.clearTimeout(this.#timeout);
     if (next.kind === 'failed' || next.kind === 'recovered') this.close();
+    if (next.kind === 'ready' && this.#state.kind === 'pending' && this.#state.command.type === 'joinVoice') {
+      const { result, requestId: id } = response;
+      if (result.type === 'error') {
+        const message = result.error === 'unavailable' ? 'Voice is unavailable. Ask the server operator to enable voice.'
+          : result.error === 'rateLimited' ? 'Too many voice requests. Wait a moment and try again.'
+          : 'Could not join voice. Refresh your groups and check channel access.';
+        this.#voiceEvent({ kind: 'denied', id, message });
+      } else if (result.reply.type === 'voiceJoined') {
+        this.#voiceEvent({ kind: 'grant', id });
+        if (this.#voice.kind === 'connecting' && this.#voice.id === id) {
+          const update = (kind: 'connected' | 'failure') => this.#voiceEvent({ kind, id });
+          if (this.media) this.media.start(new URL('/api/v1/voice', url).href, result.reply.token, update);
+          else update('failure');
+        }
+      }
+    }
     this.#update(next);
   }
 
@@ -92,6 +131,9 @@ export class GroupsClient {
     const requestId = ++this.#requestId;
     const next = transition(this.#state, { kind: 'request', command, requestId });
     if (next === this.#state) return;
+    if (command.type === 'joinVoice') {
+      this.#voiceEvent({ kind: 'join', id: requestId, groupId: command.groupId, channelId: command.channelId });
+    }
     this.#update(next);
     this.#deadline(socket);
     try {
@@ -106,6 +148,7 @@ export class GroupsClient {
   close() {
     const socket = this.#socket;
     this.#socket = undefined;
+    this.#voiceEvent({ kind: 'disconnect' });
     window.clearInterval(this.#refresh);
     window.clearTimeout(this.#timeout);
     socket?.close();
@@ -128,6 +171,19 @@ export class GroupsClient {
 
   #update(state: GroupsState) {
     this.#state = state;
+    if (state.kind === 'ready') {
+      const voice = this.#voice;
+      if ('channelId' in voice && !state.groups.some(group => group.id === voice.groupId &&
+          group.channels.some(channel => channel.kind === 'voice' && channel.id === voice.channelId))) {
+        this.leaveVoice();
+        return;
+      }
+      if (voice.kind === 'releasing') {
+        this.#voice = voiceTransition(voice, { kind: 'released' });
+        this.send({ type: 'leaveVoice' });
+        return;
+      }
+    }
     this.#listeners.forEach(listener => listener());
   }
 }

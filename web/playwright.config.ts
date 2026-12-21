@@ -6,6 +6,7 @@ const testServerOrigin = `http://127.0.0.1:${testServerPort}`;
 const testWebPort = process.env.CLARITY_TEST_WEB_PORT ?? '5173';
 const testWebOrigin = `http://127.0.0.1:${testWebPort}`;
 const groupTest = process.env.CLARITY_TEST_GROUPS === '1';
+const voiceTest = groupTest && process.env.CLARITY_TEST_VOICE === '1';
 const isolated = groupTest || process.env.CLARITY_FORCE_RELAY === '1' || process.env.CLARITY_TEST_ROTATION === '1';
 // Generate a disposable signing identity once for this isolated run. Workers
 // inherit it so the browser can import it into its test-only IndexedDB.
@@ -26,6 +27,8 @@ export default defineConfig({
     trace: isolated ? 'off' : 'on-first-retry',
     video: 'retain-on-failure',
     permissions: [],
+    launchOptions: voiceTest ? { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
+      '--autoplay-policy=no-user-gesture-required', '--mute-audio'] } : {},
   },
   projects: crossBrowser ? [
     { name: 'firefox', testMatch: '**/admission.spec.ts', use: devices['Desktop Firefox'] },
@@ -47,6 +50,9 @@ export default defineConfig({
         PUBLIC_BASE_URL: testServerOrigin,
         ALLOWED_ORIGINS: [testWebOrigin, testServerOrigin].join(','),
         AUTH_RATE_LIMIT: '100',
+        VOICE_ADDRESS: voiceTest ? '127.0.0.1:17880' : '',
+        VOICE_API_KEY: 'localtest',
+        VOICE_API_SECRET: voiceTest ? process.env.CLARITY_LAB_SECRET! : '',
         GROUPS_DB_PATH: `target/groups-test-${randomUUID()}.sqlite3`,
         GROUPS_CREATOR_KEY: groupTest ? Buffer.from((JSON.parse(process.env.CLARITY_TEST_GROUP_KEY!) as { x: string }).x, 'base64url').toString('base64') : '',
       },

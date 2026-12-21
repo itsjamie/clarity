@@ -127,46 +127,9 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if exists(
-            &tx,
-            "SELECT 1 FROM identities WHERE code=?1 AND public_key<>?2",
-            params![actor, key],
-        )? {
-            return Err(GroupError::Forbidden.into());
-        }
         let signer = actor;
-        let account;
-        let actor = if let Some(root) = acting_for {
-            let root = decode_key(root)?;
-            account = code::encode(&root);
-            let replacement = exists(
-                &tx,
-                "SELECT 1 FROM primary_replacements JOIN identities ON account=code
-                 WHERE public_key=?1 AND signer=?2",
-                params![root, key],
-            )?;
-            if !replacement
-                && !exists(
-                    &tx,
-                    "SELECT 1 FROM device_grants JOIN identities ON account=code
-                 WHERE public_key=?1 AND device_key=?2",
-                    params![root, key],
-                )?
-            {
-                return Err(GroupError::Forbidden.into());
-            }
-            authorize_device(&tx, signer, replacement, &command)?;
-            account.as_str()
-        } else {
-            if exists(
-                &tx,
-                "SELECT 1 FROM primary_replacements WHERE account=?1",
-                [actor],
-            )? {
-                return Err(GroupError::Forbidden.into());
-            }
-            actor
-        };
+        let account = principal(&tx, actor, key, acting_for, &command)?;
+        let actor = account.as_str();
         if matches!(
             command,
             GroupCommand::Block { .. } | GroupCommand::Unblock { .. } | GroupCommand::ListBlocks
@@ -224,6 +187,87 @@ impl Store {
     }
 }
 
+fn principal(
+    tx: &Connection,
+    actor: &str,
+    key: &[u8],
+    acting_for: Option<&str>,
+    command: &GroupCommand,
+) -> DbResult<String> {
+    if exists(
+        tx,
+        "SELECT 1 FROM identities WHERE code=?1 AND public_key<>?2",
+        params![actor, key],
+    )? {
+        return Err(GroupError::Forbidden.into());
+    }
+    let signer = actor;
+    let account;
+    let actor = if let Some(root) = acting_for {
+        let root = decode_key(root)?;
+        account = code::encode(&root);
+        let replacement = exists(
+            tx,
+            "SELECT 1 FROM primary_replacements JOIN identities ON account=code
+                 WHERE public_key=?1 AND signer=?2",
+            params![root, key],
+        )?;
+        if !replacement
+            && !exists(
+                tx,
+                "SELECT 1 FROM device_grants JOIN identities ON account=code
+                 WHERE public_key=?1 AND device_key=?2",
+                params![root, key],
+            )?
+        {
+            return Err(GroupError::Forbidden.into());
+        }
+        authorize_device(tx, signer, replacement, command)?;
+        account.as_str()
+    } else {
+        if exists(
+            tx,
+            "SELECT 1 FROM primary_replacements WHERE account=?1",
+            [actor],
+        )? {
+            return Err(GroupError::Forbidden.into());
+        }
+        actor
+    };
+
+    Ok(actor.to_owned())
+}
+
+impl Store {
+    pub(super) fn voice_member(
+        &self,
+        key: &[u8; 32],
+        acting_for: Option<&str>,
+        command: &GroupCommand,
+    ) -> Result<String, GroupError> {
+        let GroupCommand::JoinVoice {
+            group_id,
+            channel_id,
+        } = command
+        else {
+            return Err(GroupError::Invalid);
+        };
+        let actor =
+            principal(&self.0, &code::encode(key), key, acting_for, command).map_err(|e| e.0)?;
+        role(&self.0, group_id, &actor).map_err(|e| e.0)?;
+        if !exists(
+            &self.0,
+            "SELECT 1 FROM channels WHERE group_id=?1 AND id=?2 AND kind='voice'",
+            params![group_id, channel_id],
+        )
+        .map_err(|e| e.0)?
+        {
+            return Err(GroupError::NotFound);
+        }
+        Ok(actor)
+    }
+}
+
 // Check the signing identity as well as the account. Enumerate commands
 // explicitly so future operations must choose a delegation policy.
 fn authorize_device(
@@ -246,8 +290,11 @@ fn authorize_device(
             return Err(GroupError::Forbidden.into());
         }
         // List filters each row. Redemption checks the group after token lookup.
-        List | Redeem { .. } | Block { .. } | Unblock { .. } | ListBlocks => return Ok(()),
-        SetPresence { group_id, .. }
+        LeaveVoice | List | Redeem { .. } | Block { .. } | Unblock { .. } | ListBlocks => {
+            return Ok(());
+        }
+        JoinVoice { group_id, .. }
+        | SetPresence { group_id, .. }
         | Rename { group_id, .. }
         | Delete { group_id }
         | CreateChannel { group_id, .. }
@@ -580,6 +627,7 @@ fn apply(
 ) -> DbResult<Option<(String, String)>> {
     use GroupCommand::*;
     match command {
+        JoinVoice { .. } | LeaveVoice => return Err(GroupError::Invalid.into()),
         List => (),
         SetPresence { group_id, visible } => {
             role(db, &group_id, actor)?;
@@ -893,6 +941,7 @@ fn snapshot(
             member.online = active.contains(&member.code);
         }
         let mut group = GroupSnapshot {
+            voice_enabled: None,
             show_presence,
             id,
             name,
@@ -1001,6 +1050,86 @@ mod tests {
             let token = self.invite(1, id);
             self.act(n, Redeem { token }).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn voice_grants_require_current_membership_and_die_with_the_signing_device() {
+        use super::super::voice::{Session, Voice};
+        let mut db = Store::memory();
+        let id = db.create();
+        let channels = db.groups(1).pop().unwrap().channels;
+        let channel = |kind| JoinVoice {
+            group_id: id.clone(),
+            channel_id: channels.iter().find(|c| c.kind == kind).unwrap().id.clone(),
+        };
+        let hub = Voice::new(
+            "127.0.0.1:1".parse().unwrap(),
+            "test".into(),
+            "a".repeat(32),
+        )
+        .unwrap();
+        let session = Session::new();
+        let join = |db: &Store, session: &Session, n, root: Option<u8>| {
+            hub.join(
+                db,
+                session.clone(),
+                [n; 32],
+                root.map(key),
+                channel(ChannelKind::Voice),
+                &tokio::runtime::Handle::current(),
+            )
+        };
+        assert!(join(&db, &session, 2, None).is_err());
+        db.add(2, &id);
+        assert_eq!(
+            db.voice_member(&[2; 32], None, &channel(ChannelKind::Text)),
+            Err(GroupError::NotFound)
+        );
+        db.act(2, link(3)).unwrap();
+        let GroupReply::VoiceJoined { token, .. } = join(&db, &session, 3, Some(2)).unwrap() else {
+            panic!()
+        };
+        assert!(hub.authorize("unexpected").is_none());
+        let lease = hub.authorize(&token).unwrap();
+        assert!(hub.authorize(&token).is_none());
+        let listener = Session::new();
+        join(&db, &listener, 1, None).unwrap();
+        db.add(4, &id);
+        db.act(2, RevokeDevice { public_key: key(3) }).unwrap();
+        hub.revalidate(&db);
+        // Even another authorized member cannot enter a room that still
+        // has an unconfirmed eviction. Emptying it creates a new generation.
+        assert_eq!(
+            join(&db, &Session::new(), 4, None),
+            Err(GroupError::Unavailable)
+        );
+        hub.leave(&listener);
+        assert!(lease.is_cancelled() && session.end.is_cancelled());
+        assert!(join(&db, &Session::new(), 3, Some(2)).is_err());
+
+        let first = Session::new();
+        let second = Session::new();
+        join(&db, &first, 1, None).unwrap();
+        let GroupReply::VoiceJoined { token, .. } = join(&db, &second, 2, None).unwrap() else {
+            panic!()
+        };
+        db.act(1, Block { code: identity(2) }).unwrap();
+        hub.revalidate(&db);
+        assert!(first.end.is_cancelled() && second.end.is_cancelled());
+        assert!(hub.authorize(&token).is_none());
+        join(&db, &Session::new(), 2, None).unwrap();
+        assert!(join(&db, &Session::new(), 1, None).is_err());
+        db.act(
+            1,
+            Ban {
+                group_id: id.clone(),
+                code: identity(2),
+            },
+        )
+        .unwrap();
+        hub.revalidate(&db);
+        assert!(join(&db, &Session::new(), 2, None).is_err());
+        join(&db, &Session::new(), 1, None).unwrap();
     }
 
     #[test]
@@ -1282,6 +1411,7 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         let before = vec![GroupSnapshot {
+            voice_enabled: None,
             id: id.clone(),
             name: "Existing".into(),
             show_presence: false,

@@ -995,6 +995,7 @@ dependencies = [
  "clarity-core",
  "clarity-protocol",
  "futures-util",
+ "hmac",
  "http",
  "mime_guess",
  "reqwest",

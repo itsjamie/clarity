@@ -3,6 +3,36 @@ import { webcrypto } from 'node:crypto';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import { identityStore } from '@/lib/presence/presence-service';
 import { GroupsRoute } from './groups-route';
+import type { VoiceSnapshot } from '@/features/voice/voice-engine';
+
+const audio = vi.hoisted(() => ({
+  start: vi.fn(), stop: vi.fn(), mute: vi.fn(), down: vi.fn(), up: vi.fn(), setProcessing: vi.fn(),
+  changed: vi.fn<(snapshot: Partial<VoiceSnapshot>) => void>(),
+}));
+
+vi.mock('@/features/voice/voice-engine', () => ({
+  VoiceEngine: class {
+    snapshot = {
+      kind: 'connected', muted: true, inputs: [], outputs: [], participants: [],
+      pushToTalk: false, deafened: false, input: '',
+      processing: { echoCancellation: true, autoGainControl: true, noiseSuppression: true },
+    };
+    constructor(change: (value: unknown) => void) {
+      audio.changed = vi.fn((snapshot: Partial<VoiceSnapshot>) => change({ ...this.snapshot, ...snapshot }));
+    }
+    join(url: string, token: string) {
+      audio.start(url, token);
+      audio.changed({});
+      return Promise.resolve();
+    }
+    leave() { audio.stop(); return Promise.resolve(); }
+    mute = audio.mute;
+    setProcessing = audio.setProcessing;
+    keyDown = audio.down;
+    keyUp = audio.up;
+    pushToTalk(value: boolean) { audio.changed({ pushToTalk: value }); }
+  },
+}));
 
 class Socket {
   static OPEN = 1;
@@ -33,9 +63,150 @@ const group = {
 
 describe('Groups route', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     vi.stubGlobal('WebSocket', Socket);
     vi.spyOn(identityStore, 'getSnapshot').mockReturnValue(identity);
     vi.spyOn(identityStore, 'sign').mockResolvedValue(new Uint8Array([1]));
+  });
+
+  const voiceSnapshot = { type: 'ok', reply: { type: 'snapshot', groups: [{
+    ...group, voiceEnabled: true, channels: [{ id: 'c', kind: 'voice', name: 'Hangout' }, { id: 'd', kind: 'voice', name: 'Games' }],
+  }] } };
+  const grant = (channelId = 'c') => ({
+    type: 'ok', reply: { type: 'voiceJoined', token: 'test-token', channelId, groupId: 'g' },
+  });
+  async function join() {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    socket.receive({ requestId: 1, result: voiceSnapshot });
+    fireEvent.click(screen.getByText('Join voice · Hangout'));
+    expect(socket.sent[2]).toMatchObject({ command: { type: 'joinVoice', groupId: 'g', channelId: 'c' } });
+    return { socket, unmount };
+  }
+
+  it('starts muted, releases push to talk, switches engines and stops on socket loss', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    expect(audio.start).toHaveBeenCalledWith('ws://' + location.host + '/api/v1/voice', 'test-token');
+    expect(document.body.textContent).not.toContain('test-token');
+    expect(screen.getByText('Unmute microphone')).toBeEnabled();
+    expect(audio.mute).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Push to talk'));
+    fireEvent.keyDown(screen.getByLabelText('Invitation code'), { code: 'KeyV' });
+    expect(audio.down).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { code: 'KeyV' });
+    fireEvent.keyUp(window, { code: 'KeyV' });
+    expect(audio.down).toHaveBeenCalledOnce();
+    expect(audio.up).toHaveBeenCalledOnce();
+    const stale = audio.changed;
+    fireEvent.click(screen.getByText('Switch voice · Games'));
+    expect(audio.stop).toHaveBeenCalledOnce();
+    socket.receive({ requestId: 3, result: grant('d') });
+    await screen.findByText('Voice connected');
+    act(() => stale({ kind: 'failed' }));
+    expect(screen.getByText('Voice connected')).toBeVisible();
+    act(() => socket.close());
+    expect(audio.stop).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('Voice connected')).toBeNull();
+  });
+
+  it('shows supported audio settings and prevents publishing during a local test', async () => {
+    const { socket } = await join();
+    const close = vi.fn().mockResolvedValue(undefined);
+    const stop = vi.fn();
+    const track = Object.assign(new EventTarget(), { stop, readyState: 'live' });
+    const getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [track], getAudioTracks: () => [track] });
+    vi.stubGlobal('AudioContext', class {
+      resume() { return Promise.resolve(); }
+      close = close;
+      createMediaStreamSource() { return { connect: vi.fn() }; }
+      createAnalyser() { return { fftSize: 64, getFloatTimeDomainData: vi.fn() }; }
+    });
+    vi.stubGlobal('navigator', { mediaDevices: {
+      getUserMedia, getSupportedConstraints: () => ({ noiseSuppression: true, echoCancellation: true }),
+    } });
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    fireEvent.click(screen.getByText('Audio devices'));
+    expect(screen.queryByText('Automatic gain control')).toBeNull();
+    expect(screen.getByLabelText('Echo cancellation')).toBeChecked();
+    fireEvent.click(screen.getByLabelText('Noise suppression'));
+    expect(audio.setProcessing).toHaveBeenCalledWith({ noiseSuppression: false, echoCancellation: true, autoGainControl: true });
+    expect(getUserMedia).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Test microphone'));
+    expect(await screen.findByLabelText('Microphone level')).toBeVisible();
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(screen.getByText('Unmute microphone')).toBeDisabled();
+    expect(screen.getByLabelText('Push to talk')).toBeDisabled();
+    expect(screen.getByLabelText('Echo cancellation')).toBeDisabled();
+    expect(audio.mute).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Stop test'));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(screen.getByText('Unmute microphone')).toBeEnabled();
+    fireEvent.click(screen.getByText('Test microphone'));
+    await screen.findByLabelText('Microphone level');
+    act(() => socket.close());
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a cancelled grant, releases it and explains disabled voice', async () => {
+    const { socket } = await join();
+    fireEvent.click(screen.getByText('Leave voice'));
+    socket.receive({ requestId: 2, result: grant() });
+    expect(audio.start).not.toHaveBeenCalled();
+    expect(socket.sent[3]).toMatchObject({ command: { type: 'leaveVoice' } });
+    socket.receive({ requestId: 3, result: voiceSnapshot });
+    fireEvent.click(screen.getByText('Join voice · Hangout'));
+    socket.receive({ requestId: 4, result: { type: 'error', error: 'unavailable' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/Voice is unavailable/);
+  });
+
+  it('does not open media if the socket closes while the voice SDK loads', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    act(() => socket.close());
+    await vi.dynamicImportSettled();
+    expect(audio.start).not.toHaveBeenCalled();
+  });
+
+  it('stops locally during a pending refresh and sends leave as soon as the socket is free', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    fireEvent.click(screen.getByText('Refresh'));
+    fireEvent.click(screen.getByText('Leave voice'));
+    expect(audio.stop).toHaveBeenCalledOnce();
+    expect(socket.sent).toHaveLength(4);
+    socket.receive({ requestId: 3, result: voiceSnapshot });
+    expect(socket.sent[4]).toMatchObject({ command: { type: 'leaveVoice' } });
+  });
+
+  it('stops on media failure, membership loss and unmount', async () => {
+    const { socket, unmount } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    act(() => audio.changed({ kind: 'failed' }));
+    expect(audio.stop).toHaveBeenCalledOnce();
+    expect(socket.sent[3]).toMatchObject({ command: { type: 'leaveVoice' } });
+    socket.receive({ requestId: 3, result: voiceSnapshot });
+    fireEvent.click(screen.getByText('Join voice · Hangout'));
+    socket.receive({ requestId: 4, result: grant() });
+    await screen.findByText('Voice connected');
+    fireEvent.click(screen.getByText('Refresh'));
+    socket.receive({ requestId: 5, result: { type: 'ok', reply: { type: 'snapshot', groups: [] } } });
+    expect(audio.stop).toHaveBeenCalledTimes(2);
+    socket.receive({ requestId: 6, result: voiceSnapshot });
+    fireEvent.click(screen.getByText('Join voice · Hangout'));
+    socket.receive({ requestId: 7, result: grant() });
+    await screen.findByText('Voice connected');
+    unmount();
+    expect(audio.stop).toHaveBeenCalledTimes(3);
   });
   afterEach(() => {
     localStorage.removeItem('clarity:groups:primary:' + identity.publicKeyBase64);

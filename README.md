@@ -50,7 +50,7 @@ Presenter browser <-----------> clarity-server <-----------> Viewer browser
 4. The Rust server coordinates room policy and signaling. Media goes directly between browsers or through coturn as encrypted packets.
 5. Connection metrics drive per-viewer quality adaptation without degrading every other viewer.
 
-System audio is included only when the browser and selected source provide it. Clarity Share never requests microphone or camera access.
+System audio is included only when the browser and selected source provide it. Guest sharing never requests microphone or camera access. Optional [group voice](docs/GROUPS.md#browser-voice) asks for microphone access when you choose to speak or test your input.
 
 ## What you get
 
@@ -188,7 +188,7 @@ This design does not provide verified viewer identity or application-layer end-t
 - Relayed sessions consume VPS ingress and egress and add latency.
 - Presentation requires a supported desktop browser or the native Linux or Windows client. Mobile browsers may view, but are not part of the tested support matrix.
 - Resolution, frame rate, codecs, hardware encoding, and system audio depend on the browser, operating system, source, and network.
-- Optional [private groups](docs/GROUPS.md) persist memberships, channel names and moderation data in SQLite. Guest rooms still expire. There is no recording, remote control, voice calling, SFU, or server-side transcoding.
+- Optional [private groups](docs/GROUPS.md) persist memberships, channel names and moderation data in SQLite. Guest rooms still expire. Experimental browser group voice requires a [private LiveKit server](docs/VOICE-LAB.md). The SFU can access audio. There is no recording, remote control or server-side transcoding.
 
 ## Development
 

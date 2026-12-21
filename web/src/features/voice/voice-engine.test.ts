@@ -1,0 +1,218 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RoomEvent, Track } from 'livekit-client';
+import type * as LiveKit from 'livekit-client';
+import { VoiceEngine } from './voice-engine';
+
+const sdk = vi.hoisted(() => ({
+  connect: vi.fn<() => Promise<void>>(),
+  disconnect: vi.fn<() => Promise<void>>(),
+  publishTrack: vi.fn<() => Promise<void>>(),
+  unpublishTrack: vi.fn<() => Promise<void>>(),
+  events: new Map<string, (...args: unknown[]) => void>(),
+  peers: new Map<string, { identity: string; name?: string; isMicrophoneEnabled: boolean;
+    isSpeaking: boolean; trackPublications: Map<string, unknown> }>(),
+}));
+vi.mock('livekit-client', async (importOriginal) => ({
+  ...await importOriginal<typeof LiveKit>(),
+  Room: class {
+    connect = sdk.connect;
+    disconnect = sdk.disconnect;
+    localParticipant = { ...sdk, identity: 'me' };
+    remoteParticipants = sdk.peers;
+    on(name: string, listener: (...args: unknown[]) => void) {
+      sdk.events.set(name, listener);
+      return this;
+    }
+  },
+}));
+
+function microphone() {
+  const track = Object.assign(new EventTarget(), { enabled: true, stop: vi.fn() });
+  const stream = { getAudioTracks: () => [track], getTracks: () => [track] };
+  return { stream, track };
+}
+const capture = vi.fn<() => Promise<ReturnType<typeof microphone>['stream']>>();
+let engine: VoiceEngine;
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.useFakeTimers();
+  sdk.connect.mockResolvedValue();
+  sdk.disconnect.mockResolvedValue();
+  sdk.publishTrack.mockResolvedValue();
+  sdk.unpublishTrack.mockResolvedValue();
+  sdk.peers.clear();
+  sdk.peers.set('peer', {
+    identity: 'peer', isMicrophoneEnabled: true, isSpeaking: true, trackPublications: new Map(),
+  });
+  vi.stubGlobal('navigator', {
+    mediaDevices: Object.assign(new EventTarget(), {
+      getUserMedia: capture, enumerateDevices: () => Promise.resolve([]),
+    }),
+  });
+  engine = new VoiceEngine(() => {});
+});
+afterEach(async () => {
+  await engine.leave();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('voice engine', () => {
+  it('listens without requesting permission, including after a denial', async () => {
+    await engine.join('wss://voice', 'private');
+    expect(sdk.connect).toHaveBeenCalledWith('wss://voice', 'private', { autoSubscribe: false, maxRetries: 0 });
+    expect(engine.snapshot).toMatchObject({ kind: 'connected', muted: true });
+    expect(capture).not.toHaveBeenCalled();
+    capture.mockRejectedValue(Error('private'));
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot).toMatchObject({ kind: 'connected', muted: true, requesting: false });
+    expect(engine.snapshot.error).not.toContain('private');
+    expect(sdk.publishTrack).not.toHaveBeenCalled();
+  });
+
+  it.each(['blur', 'pointercancel'])('drops late PTT permission after %s', async (event) => {
+    const { track, stream } = microphone();
+    capture.mockResolvedValue(stream);
+    await engine.join('wss://voice', 'private');
+    engine.pushToTalk(true);
+    engine.keyDown();
+    expect(engine.snapshot.requesting).toBe(true);
+    window.dispatchEvent(new Event(event));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(track.stop).toHaveBeenCalled();
+    expect(sdk.publishTrack).not.toHaveBeenCalled();
+  });
+
+  it('stops a live mic synchronously and never adopts stale disconnect events', async () => {
+    const { track, stream } = microphone();
+    capture.mockResolvedValue(stream);
+    await engine.join('wss://voice', 'private');
+    const stale = sdk.events.get(RoomEvent.Disconnected);
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot.muted).toBe(false);
+    expect(sdk.publishTrack).toHaveBeenCalledWith(track, expect.objectContaining({ source: Track.Source.Microphone }));
+    sdk.events.get(RoomEvent.Reconnecting)?.();
+    expect(track.enabled).toBe(false);
+    expect(track.stop).toHaveBeenCalled();
+    expect(engine.snapshot.kind).toBe('failed');
+    await engine.join('wss://voice', 'new');
+    stale?.();
+    expect(engine.snapshot).toMatchObject({ kind: 'connected', muted: true });
+  });
+
+  it('bounds join and disconnect and handles cancellation before connect returns', async () => {
+    sdk.connect.mockReturnValue(new Promise(() => {}));
+    sdk.disconnect.mockReturnValue(new Promise(() => {}));
+    const joining = engine.join('wss://voice', 'private');
+    await vi.advanceTimersByTimeAsync(20_000);
+    await joining;
+    expect(engine.snapshot.kind).toBe('failed');
+    const retry = engine.join('wss://voice', 'private');
+    const leave = engine.leave();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await Promise.all([retry, leave]);
+    expect(engine.snapshot.kind).toBe('idle');
+  });
+
+  it('closes the previous input before switching and requires fresh consent on device loss', async () => {
+    const first = microphone();
+    const second = microphone();
+    capture.mockResolvedValueOnce(first.stream).mockResolvedValueOnce(second.stream);
+    await engine.join('wss://voice', 'private');
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    engine.selectInput('other');
+    expect(first.track.stop).toHaveBeenCalledOnce();
+    expect(engine.snapshot.muted).toBe(true);
+    expect(capture).toHaveBeenCalledOnce();
+    engine.selectInput('');
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    first.track.dispatchEvent(new Event('ended'));
+    expect(engine.snapshot.muted).toBe(false);
+    second.track.dispatchEvent(new Event('ended'));
+    expect(engine.snapshot.muted).toBe(true);
+    expect(second.track.stop).toHaveBeenCalledOnce();
+    expect(capture).toHaveBeenCalledTimes(2);
+  });
+
+  it('discards a microphone granted after the prompt timed out', async () => {
+    const { track, stream } = microphone();
+    let grant = () => {};
+    capture.mockReturnValue(new Promise((resolve) => { grant = () => resolve(stream); }));
+    await engine.join('wss://voice', 'private');
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(engine.snapshot.requesting).toBe(false);
+    grant();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(sdk.publishTrack).not.toHaveBeenCalled();
+  });
+
+  it('applies processing on explicit capture only and cancels pending and live mics on change', async () => {
+    const first = microphone();
+    const second = microphone();
+    capture.mockResolvedValueOnce(first.stream).mockResolvedValueOnce(second.stream);
+    await engine.join('wss://voice', 'private');
+    const defaults = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    expect(engine.snapshot.processing).toEqual(defaults);
+    engine.setProcessing({ ...defaults, echoCancellation: false });
+    expect(capture).not.toHaveBeenCalled();
+    engine.mute(false);
+    const off = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    engine.setProcessing(off);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.track.stop).toHaveBeenCalledOnce();
+    expect(sdk.publishTrack).not.toHaveBeenCalled();
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(capture).toHaveBeenLastCalledWith({
+      audio: { ...off, channelCount: 1, deviceId: undefined }, video: false,
+    });
+    engine.setProcessing(off);
+    expect(engine.snapshot.muted).toBe(false);
+    engine.setProcessing(defaults);
+    expect(second.track.stop).toHaveBeenCalledOnce();
+    expect(engine.snapshot.muted).toBe(true);
+    expect(capture).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves individual volume across local mute and deafen', async () => {
+    await engine.join('wss://voice', 'private');
+    engine.volume('peer', 42);
+    engine.localMute('peer', true);
+    engine.deafen(true);
+    expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: true, speaking: true });
+    engine.localMute('peer', false);
+    engine.deafen(false);
+    expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: false });
+  });
+
+  it('only subscribes to audio tagged as microphone', async () => {
+    await engine.join('wss://voice', 'private');
+    const setSubscribed = vi.fn();
+    for (const source of [Track.Source.ScreenShareAudio, Track.Source.Unknown, Track.Source.Microphone]) {
+      sdk.events.get(RoomEvent.TrackPublished)?.({ kind: Track.Kind.Audio, source, setSubscribed });
+    }
+    expect(setSubscribed).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('retains mute and volume across remote rejoin with a fresh grant UUID', async () => {
+    const peer = sdk.peers.get('peer')!;
+    peer.name = 'account-code';
+    await engine.join('wss://voice', 'private');
+    engine.volume('peer', 15);
+    engine.localMute('peer', true);
+    sdk.peers.delete('peer');
+    sdk.peers.set('new-id', { ...peer, identity: 'new-id' });
+    engine.localMute('peer', false);
+    expect(engine.snapshot.participants[1]).toMatchObject({
+      identity: 'new-id', locallyMuted: true, volume: 15,
+    });
+    engine.localMute('new-id', false);
+    expect(engine.snapshot.participants[1]).toMatchObject({ locallyMuted: false, volume: 15 });
+  });
+});

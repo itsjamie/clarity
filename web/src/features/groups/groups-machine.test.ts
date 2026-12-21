@@ -125,3 +125,26 @@ describe('private group state', () => {
     }
   });
 });
+
+describe('voice grant validation', () => {
+  const command = { type: 'joinVoice', groupId: 'g', channelId: 'c' } as const;
+  const grant = { type: 'voiceJoined', groupId: 'g', channelId: 'c', token: 'secret' } as const;
+  const result = { type: 'ok', reply: grant } as const;
+  const joining = request(ready, command);
+  it('never puts the token in view state and rejects unexpected or mismatched grants', () => {
+    expect(reply(joining, result)).toEqual(ready);
+    expect(reply(joining, result, 2)).toBe(joining);
+    expect(reply(joining, snapshot).kind).toBe('failed');
+    expect(reply(loading, result).kind).toBe('failed');
+    expect(reply(pending, result).kind).toBe('failed');
+    for (const mismatch of [{ groupId: 'other' }, { channelId: 'other' }, { token: '' }]) {
+      expect(reply(joining, { type: 'ok', reply: { ...grant, ...mismatch } }).kind).toBe('failed');
+    }
+    expect(reply(request(ready, { type: 'leaveVoice' }), snapshot)).toEqual(ready);
+    expect(reply(request(ready, { type: 'leaveVoice' }), result).kind).toBe('failed');
+  });
+  it('keeps group access on voice failure but still discards a revoked linked view', () => {
+    expect(reply(joining, { type: 'error', error: 'unavailable' })).toEqual(ready);
+    expect(transition(joining, { kind: 'response', linked: true, response: { requestId: 1, result: error } }).kind).toBe('failed');
+  });
+});

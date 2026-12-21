@@ -1,4 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { micTestTransition } from '@/features/groups/mic-test-machine';
+import { measureMicrophone } from '@/features/groups/mic-test';
+import type { VoiceEngine, VoiceSnapshot } from '@/features/voice/voice-engine';
+import type { VoiceSession } from '@/features/groups/voice-session-machine';
 import type { GroupCommand, GroupError, GroupSnapshot } from '@/generated/protocol';
 import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
@@ -91,8 +95,10 @@ type Account =
   | { kind: 'linked' | 'recovered'; primary: string; resolved: string };
 
 function GroupSession({ publicKey, code, account }: LocalIdentity & { account: Account }) {
-  const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary));
+  const [media] = useState(() => new GroupMedia());
+  const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary, media));
   const state = useSessionState(client);
+  const voice = useSyncExternalStore(listener => client.subscribe(listener), () => client.voice);
   useEffect(() => {
     if (state.kind === 'recovered' && account.kind === 'local') account.select(state.publicKey, true);
   }, [state, account]);
@@ -123,6 +129,8 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           <button className={accent} onClick={connect}>Reconnect</button>
         </section>
       ) : state.kind === 'ready' || state.kind === 'pending' ? (
+        <>
+        <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />
         <fieldset
           disabled={state.kind === 'pending' && state.command.type !== 'list'}
           aria-busy={state.kind === 'pending'}
@@ -221,7 +229,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           </div>
           <section className="shell-panel" aria-label="Personal blocks">
             <h3>Personal blocks</h3>
-            <p>Blocking hides presence, friend requests and hosting updates in both directions for {account.kind === 'local' ? code : account.resolved}. Other device identities are separate. Shared groups stay visible and guest links still work.</p>
+            <p>Blocking hides presence, friend requests and hosting updates in both directions for {account.kind === 'local' ? code : account.resolved}. It disconnects both people from voice and prevents sharing a voice channel. Other device identities are separate. Shared groups stay visible and guest links still work.</p>
             <p>Blocks stay in effect after you leave your last group. You can block up to 64 codes.</p>
             {state.groups.length > 0 ? <Entry label="Friend code to block" action="Block friend" onSubmit={value => {
               const target = normalizeFriendCode(value);
@@ -260,7 +268,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </div>
           )}
           {state.groups.map(group => (
-            <Group key={group.id} group={group} busy={state.kind === 'pending'} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
+            <Group key={group.id} group={group} voice={voice} busy={state.kind === 'pending'} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
                   <CopyValue label={'Invitation ' + state.notice.inviteId.slice(0, 8) + ' · share this code privately'} value={state.notice.token} />
@@ -270,6 +278,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </Group>
           ))}
         </fieldset>
+        </>
       ) : <p role="status">Connecting to Groups…</p>}
     </div>
   );
@@ -316,8 +325,8 @@ function Entry({ label, action, onSubmit, secret = false, initial = '', children
   );
 }
 
-function Group({ group, send, code, busy, children }: {
-  group: GroupSnapshot; send: Send; code: string; busy: boolean; children: React.ReactNode;
+function Group({ group, send, code, busy, children, voice }: {
+  group: GroupSnapshot; send: Send; code: string; busy: boolean; children: React.ReactNode; voice: VoiceSession;
 }) {
   const { contacts } = useSessionState(contactsStore);
   const groupId = group.id;
@@ -358,10 +367,21 @@ function Group({ group, send, code, busy, children }: {
         </details>
       )}
       <h3>Channels</h3>
+      {group.channels.some(channel => channel.kind === 'voice') && (group.voiceEnabled ?
+        <p className="shell-panel__note">Join muted. People in the channel see you even with presence hidden. Blocks prevent joining the same channel. Leaving Groups closes voice.</p>
+        : <p className="shell-panel__note">Voice calling is disabled on this server.</p>
+      )}
       {group.channels.length === 0 && <p>No channels yet.</p>}
       {group.channels.map(channel => (
         <div key={channel.id} className="groups-row">
           <strong>{channel.name}</strong> {channel.kind}
+          {group.voiceEnabled && channel.kind === 'voice' && (
+            'channelId' in voice && voice.channelId === channel.id && voice.groupId === groupId
+              ? <span className="groups-online">{voice.kind === 'connected' ? 'Connected' : 'Joining…'}</span>
+              : <button className={ghost} disabled={busy} onClick={() => send({ type: 'joinVoice', groupId, channelId: channel.id })}>
+                  {'channelId' in voice ? 'Switch voice' : 'Join voice'} · {channel.name}
+                </button>
+          )}
           {manage && (
             <details>
               <summary>Manage {channel.name}</summary>
@@ -416,7 +436,7 @@ function Group({ group, send, code, busy, children }: {
             <span>{member.role}</span>
             {!self && (member.blocked ? <span>Blocked</span> : (
               <button className={ghost} onClick={() => confirm(
-                'Block presence and friend requests with ' + member.code + '? Shared groups stay visible.',
+                'Block presence and friend requests with ' + member.code + '? This disconnects both of you from voice. Shared groups stay visible.',
                 { type: 'block', code: member.code },
               )}>Block</button>
             ))}
@@ -445,5 +465,212 @@ function Group({ group, send, code, busy, children }: {
       ))}
       {!owner && <button className={danger} onClick={() => confirm('Leave ' + group.name + '? You will need a new invitation to return.', { type: 'leave', groupId })}>Leave group</button>}
     </section>
+  );
+}
+
+/** A fresh engine for each grant. Dispose before starting the next one. */
+class GroupMedia {
+  #current: { engine: VoiceEngine; snapshot: VoiceSnapshot } | null = null;
+  #ticket?: symbol;
+  readonly #listeners = new Set<() => void>();
+
+  getSnapshot() { return this.#current; }
+  subscribe(listener: () => void) {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  start(url: string, token: string, update: (kind: 'connected' | 'failure') => void) {
+    const ticket = this.#ticket = Symbol();
+    void this.#load(ticket, url, token, update).catch(() => {
+      if (this.#ticket === ticket) update('failure');
+    });
+  }
+
+  async #load(ticket: symbol, url: string, token: string, update: (kind: 'connected' | 'failure') => void) {
+    // Keep the voice SDK out of the guest and screen-sharing startup paths.
+    const { VoiceEngine } = await import('@/features/voice/voice-engine');
+    if (this.#ticket !== ticket) return;
+    const engine = new VoiceEngine(snapshot => {
+      if (this.#current?.engine !== engine) return;
+      this.#current = { engine, snapshot };
+      if (snapshot.kind === 'failed' || snapshot.kind === 'idle') update('failure');
+      else if (snapshot.kind === 'connected') update('connected');
+      this.#listeners.forEach(listener => listener());
+    });
+    this.#current = { engine, snapshot: engine.snapshot };
+    this.#listeners.forEach(listener => listener());
+    await engine.join(url, token);
+  }
+
+  stop() {
+    this.#ticket = undefined;
+    const previous = this.#current;
+    this.#current = null;
+    if (previous) void previous.engine.leave().catch(() => undefined);
+    this.#listeners.forEach(listener => listener());
+  }
+}
+
+function VoicePanel({ media, voice, groups, leave }: {
+  media: GroupMedia; voice: VoiceSession; groups: GroupSnapshot[]; leave: () => void;
+}) {
+  const current = useSessionState(media);
+  if (voice.kind === 'idle') return null;
+  if (voice.kind === 'failed') return (
+    <div className="shell-panel groups-row groups-notice" role="alert">
+      {voice.message}
+      <button className={ghost} onClick={leave}>Dismiss</button>
+    </div>
+  );
+  if (voice.kind === 'releasing') return <p role="status">Leaving voice…</p>;
+  const group = groups.find(entry => entry.id === voice.groupId);
+  const channel = group?.channels.find(entry => entry.id === voice.channelId);
+  return (
+    <section className="shell-panel groups-voice" aria-label="Voice session">
+      <div className="groups-row">
+        <h2>{group?.name} · {channel?.name}</h2>
+        <span role="status" className={voice.kind === 'connected' ? 'groups-online' : undefined}>
+          {voice.kind === 'connected' ? 'Voice connected' : 'Joining voice…'}
+        </span>
+        <button className={danger} onClick={leave}>Leave voice</button>
+      </div>
+      {current && voice.kind === 'connected' && <VoiceControls key={voice.id} {...current} />}
+    </section>
+  );
+}
+
+const processingLabels = {
+  echoCancellation: 'Echo cancellation',
+  noiseSuppression: 'Noise suppression',
+  autoGainControl: 'Automatic gain control',
+} as const;
+
+function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: VoiceSnapshot }) {
+  const { muted, deafened, pushToTalk, requesting } = snapshot;
+  const supported = navigator.mediaDevices?.getSupportedConstraints?.();
+  const [test, dispatch] = useReducer(micTestTransition, { kind: 'idle' });
+  const testing = 'ticket' in test;
+  const ticket = testing ? test.ticket : undefined;
+  const constraints = testing ? test.constraints : undefined;
+  useEffect(() => {
+    if (ticket && constraints) return measureMicrophone(ticket, constraints, dispatch);
+  }, [ticket, constraints]);
+  useEffect(() => {
+    if (!pushToTalk || deafened) return;
+    function down(event: KeyboardEvent) {
+      if (event.code !== 'KeyV' || event.repeat || event.isComposing ||
+          event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+          document.hidden) return;
+      if (event.target instanceof Element && event.target.closest('input:not([type="checkbox"]), select, textarea, [contenteditable]')) return;
+      engine.keyDown();
+    }
+    function up(event: KeyboardEvent) {
+      if (event.code === 'KeyV') engine.keyUp();
+    }
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+      engine.keyUp();
+    };
+  }, [engine, pushToTalk, deafened]);
+
+  return (
+    <>
+      <div className="groups-row">
+        <strong>{testing ? 'Local microphone test' : deafened ? 'Deafened' : requesting ? 'Opening microphone…' : muted ? 'Microphone off' : 'Microphone on'}</strong>
+        {!pushToTalk && <button disabled={deafened || testing} className={muted && !requesting ? accent : danger}
+          onClick={() => engine.mute(requesting || !muted)}>
+          {requesting ? 'Cancel microphone' : muted ? 'Unmute microphone' : 'Mute microphone'}
+        </button>}
+        <button disabled={testing} className={ghost} onClick={() => engine.deafen(!deafened)}>{deafened ? 'Undeafen' : 'Deafen'}</button>
+        <label className="groups-visibility">
+          <input type="checkbox" checked={pushToTalk} disabled={deafened || testing} onChange={event => engine.pushToTalk(event.target.checked)} />
+          Push to talk
+        </label>
+        {pushToTalk && <button className={accent + ' groups-hold'} disabled={deafened}
+          onPointerDown={event => {
+            if (!event.isPrimary || event.button !== 0) return;
+            event.currentTarget.setPointerCapture(event.pointerId);
+            engine.keyDown();
+          }}
+          onPointerUp={() => engine.keyUp()} onPointerCancel={() => engine.keyUp()}
+          onLostPointerCapture={() => engine.keyUp()} onBlur={() => engine.keyUp()}
+          onKeyDown={event => {
+            if (!event.repeat && (event.key === ' ' || event.key === 'Enter')) engine.keyDown();
+          }}
+          onKeyUp={event => { if (event.key === ' ' || event.key === 'Enter') engine.keyUp(); }}
+        >Hold to talk</button>}
+      </div>
+      {pushToTalk && <p className="shell-panel__note">Hold V in this tab outside text fields, or press and hold the talk button. Switching tabs releases the microphone.</p>}
+      {snapshot.error && <p role="alert">{snapshot.error}</p>}
+      {snapshot.playbackBlocked && <button className={ghost} onClick={() => engine.resumeAudio()}>Enable voice playback</button>}
+      {testing && <div className="groups-row">
+        {test.kind === 'measuring'
+          ? <meter aria-label="Microphone level" min={0} max={100} value={test.level}>{test.level}%</meter>
+          : <span role="status">Waiting for microphone permission…</span>}
+        <span>Only you can see this level. No audio is sent.</span>
+        <button className={danger} onClick={() => dispatch({ kind: 'stop', ticket: test.ticket })}>Stop test</button>
+      </div>}
+      {test.kind === 'failed' && <p role="alert">Microphone test failed. Check your input and browser permissions. You can still listen.</p>}
+      <details>
+        <summary>Audio devices</summary>
+        <div className="groups-row">
+          <label className="shell-field">Microphone
+            <select disabled={testing} value={snapshot.input} onChange={event => engine.selectInput(event.target.value)}>
+              <option value="">System default</option>
+              {snapshot.inputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || 'Microphone ' + (index + 1)}</option>)}
+            </select>
+          </label>
+          {snapshot.supportsOutput ? <label className="shell-field">Speakers
+            <select value={snapshot.output} onChange={event => engine.selectOutput(event.target.value)}>
+              <option value="">System default</option>
+              {snapshot.outputs.map((device, index) => <option key={device.id} value={device.id}>{device.label || 'Speakers ' + (index + 1)}</option>)}
+            </select>
+          </label> : <p>This browser uses the system audio output.</p>}
+        </div>
+        <div className="groups-row">
+          {(Object.keys(processingLabels) as (keyof typeof processingLabels)[]).map(key => supported?.[key] && (
+            <label className="groups-visibility" key={key}>
+              <input type="checkbox" checked={snapshot.processing[key]} disabled={testing}
+                onChange={event => engine.setProcessing({ ...snapshot.processing, [key]: event.target.checked })} />
+              {processingLabels[key]}
+            </label>
+          ))}
+        </div>
+        <p className="shell-panel__note">Some devices appear only after microphone permission. Changing input or processing mutes you. Processing options depend on browser and device support.</p>
+        {!testing && <div className="groups-row">
+          <button className={ghost} disabled={deafened || pushToTalk || requesting || !muted}
+            onClick={() => dispatch({ kind: 'start', ticket: Symbol(), constraints: {
+              deviceId: snapshot.input ? { exact: snapshot.input } : undefined, channelCount: 1, ...snapshot.processing,
+            } })}>Test microphone</button>
+          <span>{deafened || pushToTalk || requesting || !muted
+            ? 'To test, mute your microphone and turn off deafen and push to talk.'
+            : 'Check your level locally for 10 seconds without sending audio.'}</span>
+        </div>}
+      </details>
+      {snapshot.participants.map(person => {
+        const name = person.local ? 'You' : person.name || person.identity;
+        return (
+          <div className="groups-row" key={person.identity}>
+            <strong>{name}</strong>
+            {person.muted ? <span>Muted</span> : person.speaking && <span className="groups-online">Speaking</span>}
+            {!person.local && <>
+              <button className={ghost} aria-label={(person.locallyMuted ? 'Unmute ' : 'Mute ') + name + ' for me'}
+                onClick={() => engine.localMute(person.identity, !person.locallyMuted)}>
+                {person.locallyMuted ? 'Unmute for me' : 'Mute for me'}
+              </button>
+              <label className="groups-volume">
+                <input type="range" aria-label={'Volume for ' + name} min="0" max="100" value={person.volume}
+                  onChange={event => engine.volume(person.identity, event.target.valueAsNumber)} />
+                {person.volume}%
+              </label>
+            </>}
+          </div>
+        );
+      })}
+    </>
   );
 }

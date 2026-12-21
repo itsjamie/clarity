@@ -108,7 +108,7 @@ export function SettingsRoute() {
             <span>
               <span>Include system audio when the source allows it</span>
               <span className="settings-check__note">
-                Clarity never asks for your microphone or camera.
+                Screen sharing never asks for your microphone or camera. Group voice requests microphone access only when you speak or test it.
               </span>
             </span>
           </label>

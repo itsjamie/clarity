@@ -102,6 +102,30 @@
         {
           "type": "object",
           "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "voiceJoined"
+            }
+          },
+          "required": [
+            "type",
+            "token",
+            "channelId",
+            "groupId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "codes": {
               "type": "array",
               "items": {
@@ -297,6 +321,12 @@
         "showPresence": {
           "type": "boolean",
           "default": false
+        },
+        "voiceEnabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

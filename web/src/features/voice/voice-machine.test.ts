@@ -1,0 +1,74 @@
+import { describe, expect, it } from 'vitest';
+import { transition, type VoiceEvent, type VoiceState } from './voice-machine';
+
+const idle: VoiceState = { kind: 'idle' };
+const session = Symbol();
+const joining = transition(idle, { kind: 'join', session });
+function connected(state: VoiceState) {
+  if (state.kind !== 'connected') throw Error('expected connected');
+  return state;
+}
+const muted = connected(transition(joining, { kind: 'connected', session }));
+const step = (state: VoiceState, event: VoiceEvent) => connected(transition(state, event));
+const ptt = step(muted, { kind: 'mode', mode: 'ptt' });
+const pending = step(muted, { kind: 'unmute' });
+const held = step(ptt, { kind: 'down' });
+const grant = (state: typeof muted) => step(state, { kind: 'granted', mic: state.mic });
+const open = grant(pending);
+const talking = grant(held);
+
+describe('voice session', () => {
+  it('only joins explicitly and rejects stale connection events', () => {
+    expect(joining.kind).toBe('joining');
+    expect(transition(idle, { kind: 'connected', session })).toBe(idle);
+    expect(transition(joining, { kind: 'unmute' })).toBe(joining);
+    expect(transition(joining, { kind: 'connected', session: Symbol() })).toBe(joining);
+    expect(transition(open, { kind: 'failed', session: Symbol() })).toBe(open);
+    expect(transition(open, { kind: 'connected', session })).toBe(open);
+    expect(muted.mic).toEqual({ kind: 'muted', mode: 'manual' });
+  });
+
+  it.each([joining, muted, open])('disconnect is terminal and leave resets', (state) => {
+    const failed = transition(state, { kind: 'failed', session });
+    expect(failed.kind).toBe('failed');
+    expect(transition(failed, { kind: 'connected', session })).toBe(failed);
+    expect(transition(failed, { kind: 'join', session })).toEqual(joining);
+    expect(transition(state, { kind: 'leave' })).toEqual(idle);
+  });
+
+  it('manual mode ignores shortcuts and mutes synchronously', () => {
+    expect(step(muted, { kind: 'down' })).toBe(muted);
+    expect(pending.mic.kind).toBe('requesting');
+    expect(open.mic.kind).toBe('open');
+    expect(step(open, { kind: 'up' })).toBe(open);
+    expect(step(open, { kind: 'mute' })).toEqual(muted);
+    expect(step(open, { kind: 'mode', mode: 'ptt' })).toEqual(ptt);
+  });
+
+  it('PTT only opens while held and changing mode always closes it', () => {
+    expect(step(ptt, { kind: 'unmute' })).toBe(ptt);
+    expect(step(held, { kind: 'down' })).toBe(held);
+    expect(talking.mic.kind).toBe('open');
+    expect(step(talking, { kind: 'up' })).toEqual(ptt);
+    expect(step(talking, { kind: 'mode', mode: 'manual' })).toEqual(muted);
+    expect(step(talking, { kind: 'mode', mode: 'ptt' })).toBe(talking);
+  });
+
+  it('ignores late permission and device loss from a previous press', () => {
+    const cancelled = step(held, { kind: 'up' });
+    const retry = step(cancelled, { kind: 'down' });
+    expect(step(retry, { kind: 'granted', mic: held.mic })).toBe(retry);
+    expect(step(retry, { kind: 'lost', mic: held.mic })).toBe(retry);
+    expect(step(retry, { kind: 'lost', mic: retry.mic })).toEqual(ptt);
+    expect(step(open, { kind: 'lost', mic: open.mic })).toEqual(muted);
+  });
+
+  it('deafen blocks all capture and undeafen never reopens the mic', () => {
+    const deaf = step(open, { kind: 'deafen' });
+    expect(step(deaf, { kind: 'unmute' })).toBe(deaf);
+    const switched = step(deaf, { kind: 'mode', mode: 'ptt' });
+    expect(step(switched, { kind: 'down' })).toBe(switched);
+    expect(step(switched, { kind: 'undeafen' })).toEqual(ptt);
+    expect(step(open, { kind: 'undeafen' })).toBe(open);
+  });
+});

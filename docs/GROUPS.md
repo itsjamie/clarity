@@ -1,7 +1,7 @@
 # Private groups
 
 Groups are optional. They currently organize people and named channels.
-Text and voice are channel types only. For a live share and its temporary
+Text messages are pending. Browser voice is experimental. For a live share and its temporary
 chat, use the existing guest room flow. A guest link grants no group access.
 
 ## First group
@@ -161,3 +161,21 @@ It can re-enable spent recovery codes and invitations. Reconcile account
 authority and membership, rotate codes and invalidate outstanding invites
 before allowing traffic.
 A tested operator restore drill remains a release gate.
+
+## Browser voice
+
+Enable the [local voice integration](VOICE-LAB.md#opt-in-clarity-integration)
+before using **Join voice**. Joining starts in listen-only mode. Other
+participants see your account code even with online status hidden.
+Choose **Audio devices** to check the input level locally before speaking.
+Supported processing options depend on the browser and hardware.
+
+- Use **Unmute microphone** to speak or enable **Push to talk** and hold
+  V outside text fields while the tab has focus. A denied microphone
+  request still lets you listen. **Deafen** mutes your input and output.
+- Adjust each person's volume or use **Mute for me** to silence only
+  that participant. A personal block prevents joining the same channel.
+- Switching channels starts muted. Leaving Groups or losing the connection
+  ends the call. Rejoin explicitly. Other members can continue talking.
+- The SFU operator can access the audio. Avoid sharing system audio in
+  another tab or application during calls. It may capture other speakers.

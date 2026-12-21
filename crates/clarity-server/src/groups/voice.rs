@@ -1,0 +1,384 @@
+//! Private LiveKit admission. Only the SQLite worker grants or changes
+//! membership. The proxy consumes an issued ticket exactly once.
+use super::store::Store;
+use anyhow::Context;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use clarity_protocol::{GroupCommand, GroupError, GroupReply, code};
+use hmac::{Hmac, Mac};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub(super) struct Session {
+    id: Uuid,
+    pub(super) end: CancellationToken,
+}
+impl Session {
+    pub(super) fn new() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            end: CancellationToken::new(),
+        }
+    }
+}
+
+/// Issued tickets accept one matching upgrade before expiry. Connected is
+/// terminal until removal. A mismatch leaves the ticket unchanged.
+enum Admission {
+    Issued { digest: [u8; 32], until: Instant },
+    Connected,
+}
+impl Admission {
+    fn claim(&mut self, hash: &[u8; 32], now: Instant) -> bool {
+        if matches!(self, Self::Issued { digest, until } if digest == hash && now < *until) {
+            *self = Self::Connected;
+            true
+        } else {
+            false
+        }
+    }
+}
+struct Seat {
+    ticket: Admission,
+    session: Session,
+    stop: CancellationToken,
+    signer: [u8; 32],
+    acting_for: Option<String>,
+    codes: [String; 2],
+    command: GroupCommand,
+    room: String,
+}
+impl Seat {
+    fn active(&self) -> bool {
+        !self.session.end.is_cancelled() && !self.stop.is_cancelled()
+    }
+    fn allowed(&self, store: &Store) -> bool {
+        store
+            .voice_member(&self.signer, self.acting_for.as_deref(), &self.command)
+            .as_ref()
+            == Ok(&self.codes[0])
+    }
+    fn conflicts(&self, other: &Self, blocks: &[(String, String)]) -> bool {
+        self.room == other.room
+            && blocks.iter().any(|(a, b)| {
+                (self.codes.contains(a) && other.codes.contains(b))
+                    || (self.codes.contains(b) && other.codes.contains(a))
+            })
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Voice(Arc<Inner>);
+struct Inner {
+    addr: SocketAddr,
+    key: String,
+    secret: SecretString,
+
+    seats: Mutex<HashMap<Uuid, Seat>>,
+    budget: Arc<Semaphore>,
+    client: reqwest::Client,
+}
+
+impl Voice {
+    pub(super) fn from_env() -> anyhow::Result<Option<Self>> {
+        let Some(raw) = std::env::var_os("VOICE_ADDRESS").filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let addr = raw.to_str().context("Invalid VOICE_ADDRESS")?.parse()?;
+        Self::new(
+            addr,
+            std::env::var("VOICE_API_KEY")?,
+            std::env::var("VOICE_API_SECRET")?,
+        )
+        .map(Some)
+    }
+    pub(super) fn new(addr: SocketAddr, key: String, secret: String) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            addr.ip().is_loopback() && addr.port() != 0,
+            "Voice signaling must be private on loopback"
+        );
+        anyhow::ensure!(
+            !key.is_empty() && secret.len() >= 32,
+            "Invalid voice credentials"
+        );
+        Ok(Self(Arc::new(Inner {
+            addr,
+            key,
+            secret: secret.into(),
+
+            seats: Mutex::default(),
+            budget: Arc::new(Semaphore::new(128)),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_millis(650))
+                .build()?,
+        })))
+    }
+    pub(super) fn address(&self) -> SocketAddr {
+        self.0.addr
+    }
+    fn sign(&self, mut claims: Value) -> String {
+        claims["iss"] = json!(self.0.key);
+        claims["exp"] = json!(time::OffsetDateTime::now_utc().unix_timestamp() + 30);
+        let body = format!(
+            "{}.{}",
+            B64.encode(br#"{"alg":"HS256","typ":"JWT"}"#),
+            B64.encode(claims.to_string())
+        );
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.0.secret.expose_secret().as_bytes())
+            .expect("HMAC key");
+        mac.update(body.as_bytes());
+        format!("{body}.{}", B64.encode(mac.finalize().into_bytes()))
+    }
+    pub(super) fn authorize(&self, token: &str) -> Option<CancellationToken> {
+        let hash = Sha256::digest(token).into();
+        let mut seats = self.0.seats.lock().expect("voice seats");
+        seats.values_mut().find_map(|s| {
+            (!s.session.end.is_cancelled()
+                && !s.stop.is_cancelled()
+                && s.ticket.claim(&hash, Instant::now()))
+            .then(|| s.stop.clone())
+        })
+    }
+    pub(super) fn leave(&self, session: &Session) {
+        self.0.seats.lock().expect("voice seats").retain(|_, s| {
+            if s.session.id == session.id {
+                s.stop.cancel();
+                matches!(s.ticket, Admission::Connected)
+            } else {
+                true
+            }
+        });
+    }
+    pub(super) fn revalidate(&self, store: &Store) {
+        let mut seats = self.0.seats.lock().expect("voice seats");
+        if seats.is_empty() {
+            return;
+        }
+        let blocks = store.blocks().ok();
+        // Both sides of a new block must observe the same occupancy,
+        // regardless of which session is cancelled first.
+        let active: Vec<_> = seats.values().filter(|s| s.active()).collect();
+        for seat in &active {
+            if !seat.allowed(store)
+                || blocks.as_ref().is_none_or(|list| {
+                    active
+                        .iter()
+                        .any(|s| s.session.id != seat.session.id && seat.conflicts(s, list))
+                })
+            {
+                seat.session.end.cancel();
+                seat.stop.cancel();
+            }
+        }
+        seats.retain(|_, s| s.active() || matches!(s.ticket, Admission::Connected));
+    }
+    pub(super) fn join(
+        &self,
+        store: &Store,
+        session: Session,
+        signer: [u8; 32],
+        acting_for: Option<String>,
+        command: GroupCommand,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<GroupReply, GroupError> {
+        self.leave(&session);
+        let account = store.voice_member(&signer, acting_for.as_deref(), &command)?;
+        let GroupCommand::JoinVoice {
+            group_id,
+            channel_id,
+        } = &command
+        else {
+            return Err(GroupError::Invalid);
+        };
+        // Only the serial database worker can issue grants. A room is never
+        // reused once its final live seat is gone. Hold admission while any
+        // retired participant could still receive audio in a populated room.
+        let room = {
+            let seats = self.0.seats.lock().expect("voice seats");
+            let live = seats.values().find(|s| s.active() && s.command == command);
+            match live {
+                Some(s) if seats.values().any(|x| x.room == s.room && !x.active()) => {
+                    return Err(GroupError::Unavailable);
+                }
+                Some(s) => s.room.clone(),
+                None => Uuid::new_v4().to_string(),
+            }
+        };
+        let id = Uuid::new_v4();
+        let token = self.sign(json!({
+            "sub": id.to_string(), "name": account,
+            "video": {
+                "roomJoin": true, "room": room, "canSubscribe": true,
+                "canPublish": true, "canPublishSources": ["microphone"],
+                "canPublishData": false, "canUpdateOwnMetadata": false
+            }
+        }));
+        let reply = GroupReply::VoiceJoined {
+            group_id: group_id.clone(),
+            channel_id: channel_id.clone(),
+            token: token.clone(),
+        };
+        let stop = CancellationToken::new();
+        let until = Instant::now() + Duration::from_secs(30);
+        let seat = Seat {
+            ticket: Admission::Issued {
+                digest: Sha256::digest(token).into(),
+                until,
+            },
+            session: session.clone(),
+            stop: stop.clone(),
+            signer,
+            acting_for,
+            codes: [account, code::encode(&signer)],
+            room: room.clone(),
+            command,
+        };
+        let blocks = store.blocks().map_err(|_| GroupError::Unavailable)?;
+        let permit = self
+            .0
+            .budget
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| GroupError::LimitReached)?;
+        {
+            let mut seats = self.0.seats.lock().expect("voice seats");
+            if session.end.is_cancelled()
+                || seats
+                    .values()
+                    .any(|s| s.active() && s.conflicts(&seat, &blocks))
+            {
+                return Err(GroupError::Forbidden);
+            }
+            if seats
+                .values()
+                .any(|s| s.active() && s.codes[0] == seat.codes[0])
+            {
+                return Err(GroupError::Conflict);
+            }
+            if seats.len() >= 64 || seats.values().filter(|s| s.room == room).count() >= 10 {
+                return Err(GroupError::LimitReached);
+            }
+            // A socket may have closed during signing.
+            if seats.values().any(|s| s.room == room && !s.active()) {
+                return Err(GroupError::Unavailable);
+            }
+            seats.insert(id, seat);
+        }
+        let voice = self.clone();
+        rt.spawn(async move {
+            let _permit = permit;
+            let expiry = async {
+                tokio::time::sleep_until(until.into()).await;
+                let connected = voice
+                    .0
+                    .seats
+                    .lock()
+                    .expect("voice seats")
+                    .get(&id)
+                    .is_some_and(|s| matches!(s.ticket, Admission::Connected));
+                if connected {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = session.end.cancelled() => {},
+                _ = stop.cancelled() => {},
+                _ = expiry => {},
+            }
+            stop.cancel();
+            let claimed = voice
+                .0
+                .seats
+                .lock()
+                .expect("voice seats")
+                .get(&id)
+                .is_some_and(|s| matches!(s.ticket, Admission::Connected));
+            let removed = !claimed || voice.remove(&room, id).await;
+            let mut seats = voice.0.seats.lock().expect("voice seats");
+            seats.remove(&id);
+            if !removed {
+                for seat in seats.values().filter(|s| s.room == room) {
+                    seat.stop.cancel();
+                }
+            }
+        });
+        Ok(reply)
+    }
+    pub(super) async fn shutdown(&self) {
+        for seat in self.0.seats.lock().expect("voice seats").values() {
+            seat.stop.cancel();
+        }
+        // The worker has stopped granting. All permits return after eviction.
+        if tokio::time::timeout(Duration::from_secs(4), self.0.budget.acquire_many(128))
+            .await
+            .is_err()
+        {
+            tracing::warn!("Voice cleanup timed out");
+        }
+    }
+    async fn remove(&self, room: &str, id: Uuid) -> bool {
+        // A cancellation can race an in-flight upgrade. Retry absent participants
+        // as well as transport failures. Identities are unique per admission.
+        for delay in [0, 200, 850] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let token = self.sign(json!({"video":{"roomAdmin":true,"room":room}}));
+            let result = self
+                .0
+                .client
+                .post(format!(
+                    "http://{}/twirp/livekit.RoomService/RemoveParticipant",
+                    self.address()
+                ))
+                .bearer_auth(token)
+                .json(&json!({"room":room,"identity":id.to_string()}))
+                .send()
+                .await;
+            if let Ok(response) = result {
+                if response.status().is_success() {
+                    return true;
+                }
+                // A graceful SDK departure can beat the RPC. Only trust
+                // Twirp's explicit absence after the upgrade race window.
+                if delay == 850
+                    && response.status() == reqwest::StatusCode::NOT_FOUND
+                    && response
+                        .json::<Value>()
+                        .await
+                        .is_ok_and(|v| v["code"] == "not_found")
+                {
+                    return true;
+                }
+            }
+        }
+        tracing::warn!("Voice eviction could not be confirmed");
+        false
+    }
+}
+
+#[test]
+fn only_the_first_matching_unexpired_ticket_connects() {
+    let now = Instant::now();
+    let mut ticket = Admission::Issued {
+        digest: [1; 32],
+        until: now + Duration::from_secs(1),
+    };
+    assert!(!ticket.claim(&[2; 32], now));
+    assert!(ticket.claim(&[1; 32], now));
+    assert!(!ticket.claim(&[1; 32], now));
+    let mut expired = Admission::Issued {
+        digest: [1; 32],
+        until: now,
+    };
+    assert!(!expired.claim(&[1; 32], now));
+}

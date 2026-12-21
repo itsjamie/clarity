@@ -56,6 +56,14 @@ pub struct GroupInvite {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct GroupSnapshot {
+    // Only present when the server has a private voice backend configured.
+    #[serde(
+        default,
+        rename = "voiceEnabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub voice_enabled: Option<bool>,
     #[serde(default, rename = "showPresence")]
     pub show_presence: bool,
     pub id: String,
@@ -88,6 +96,11 @@ pub struct GroupRequest {
     deny_unknown_fields
 )]
 pub enum GroupCommand {
+    JoinVoice {
+        group_id: String,
+        channel_id: String,
+    },
+    LeaveVoice,
     SetPresence {
         group_id: String,
         visible: bool,
@@ -188,6 +201,13 @@ pub enum GroupError {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum GroupReply {
+    VoiceJoined {
+        token: String,
+        #[serde(rename = "channelId")]
+        channel_id: String,
+        #[serde(rename = "groupId")]
+        group_id: String,
+    },
     Blocks {
         codes: Vec<String>,
     },

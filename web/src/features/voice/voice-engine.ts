@@ -1,0 +1,336 @@
+import {
+  LogLevel, Room, RoomEvent, Track, setLogLevel,
+  type Participant, type RemoteParticipant, type RemoteTrackPublication,
+} from 'livekit-client';
+import { transition, type VoiceEvent, type VoiceState } from './voice-machine';
+import { VoicePlayback } from './voice-playback';
+
+type Device = { id: string; label: string };
+export type VoiceSnapshot = {
+  kind: VoiceState['kind'];
+  error?: string;
+  muted: boolean;
+  deafened: boolean;
+  pushToTalk: boolean;
+  requesting: boolean;
+  playbackBlocked: boolean;
+  processing: { echoCancellation: boolean; noiseSuppression: boolean; autoGainControl: boolean };
+  participants: Array<{
+    identity: string; name: string; local: boolean; speaking: boolean;
+    muted: boolean; volume: number; locallyMuted: boolean;
+  }>;
+  input: string;
+  output: string;
+  inputs: Device[];
+  outputs: Device[];
+  supportsOutput: boolean;
+};
+
+type Session = { id: symbol; room: Room; cancel: AbortController };
+
+// The server signs the account code as name and denies metadata changes.
+// LiveKit identity is a fresh UUID for each grant, including rejoins.
+function account(participant: Participant) {
+  return participant.name || participant.identity;
+}
+
+export class VoiceEngine {
+  readonly #changed: (snapshot: VoiceSnapshot) => void;
+  readonly #playback = new VoicePlayback(() => this.#emit());
+  #state: VoiceState = { kind: 'idle' };
+  #session?: Session;
+  #track?: MediaStreamTrack;
+  #requestTimer?: ReturnType<typeof setTimeout>;
+  #input = '';
+  #processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  #devices: MediaDeviceInfo[] = [];
+  #enumeration?: symbol;
+  #error?: string;
+
+  constructor(onChange: (snapshot: VoiceSnapshot) => void) {
+    this.#changed = onChange;
+  }
+
+  get snapshot(): VoiceSnapshot {
+    const mic = this.#state.kind === 'connected' ? this.#state.mic : undefined;
+    const room = mic && this.#session?.room;
+    const participants = room ? [room.localParticipant, ...room.remoteParticipants.values()] : [];
+    const devices = (kind: MediaDeviceKind) => this.#devices
+      .filter((device) => device.kind === kind && device.deviceId)
+      .map(({ deviceId: id, label }) => ({ id, label }));
+    return {
+      kind: this.#state.kind,
+      muted: mic?.kind !== 'open',
+      deafened: mic?.kind === 'deafened',
+      pushToTalk: mic?.mode === 'ptt',
+      requesting: mic?.kind === 'requesting',
+      playbackBlocked: this.#playback.blocked,
+      processing: { ...this.#processing },
+      error: this.#error,
+      participants: participants.map((participant: Participant) => {
+        const local = participant === room?.localParticipant;
+        const muted = local ? mic?.kind !== 'open' : !participant.isMicrophoneEnabled;
+        return {
+          identity: participant.identity,
+          name: account(participant),
+          local, muted, speaking: !muted && participant.isSpeaking,
+          ...this.#playback.settings(account(participant)),
+        };
+      }),
+      input: this.#input,
+      output: this.#playback.output,
+      inputs: devices('audioinput'),
+      outputs: devices('audiooutput'),
+      supportsOutput: typeof HTMLAudioElement !== 'undefined' && 'setSinkId' in HTMLAudioElement.prototype,
+    };
+  }
+
+  #emit() {
+    const snapshot = this.snapshot;
+    this.#playback.sync(snapshot.deafened);
+    this.#changed(snapshot);
+  }
+
+  async join(url: string, token: string): Promise<void> {
+    if (this.#session) void this.leave();
+    setLogLevel(LogLevel.silent);
+    const room = new Room({ reconnectPolicy: { nextRetryDelayInMs: () => null } });
+    const session = { room, id: Symbol(), cancel: new AbortController() };
+    this.#session = session;
+    this.#error = undefined;
+    this.#state = transition(this.#state, { kind: 'join', session: session.id });
+    this.#listen(session);
+    this.#emit();
+    if (this.#session !== session) return;
+    const timeout = setTimeout(() => this.#fail(session), 20_000);
+    try {
+      const cancelled = new Promise<void>((resolve) => {
+        session.cancel.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      const connect = room.connect(url, token, { autoSubscribe: false, maxRetries: 0 })
+        .then(() => {
+          if (this.#session !== session) void room.disconnect().catch(() => {});
+        });
+      await Promise.race([connect, cancelled]);
+      if (this.#session !== session) return;
+      this.#state = transition(this.#state, { kind: 'connected', session: session.id });
+      room.remoteParticipants.forEach((participant) => participant.trackPublications.forEach(subscribe));
+      this.#emit();
+      void this.#devicesChanged();
+    } catch {
+      this.#fail(session);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  #listen(session: Session) {
+    const { room, cancel } = session;
+    const options = { signal: cancel.signal };
+    const release = () => this.keyUp();
+    window.addEventListener('blur', release, options);
+    window.addEventListener('pointercancel', release, options);
+    document.addEventListener('visibilitychange', release, options);
+    window.addEventListener('pagehide', () => { if (this.#session === session) void this.leave(); }, options);
+    navigator.mediaDevices?.addEventListener('devicechange', () => { void this.#devicesChanged(); }, options);
+    const changed = () => { if (this.#session === session) this.#emit(); };
+    const fail = () => this.#fail(session);
+    room.on(RoomEvent.Disconnected, fail)
+      .on(RoomEvent.SignalReconnecting, fail)
+      .on(RoomEvent.Reconnecting, fail)
+      .on(RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
+        if (this.#session !== session) return;
+        participant.trackPublications.forEach(subscribe);
+        changed();
+      })
+      .on(RoomEvent.ParticipantDisconnected, changed)
+      .on(RoomEvent.TrackPublished, (publication) => {
+        if (this.#session === session) subscribe(publication);
+        changed();
+      })
+      .on(RoomEvent.TrackUnpublished, changed)
+      .on(RoomEvent.TrackMuted, changed)
+      .on(RoomEvent.TrackUnmuted, changed)
+      .on(RoomEvent.ActiveSpeakersChanged, changed)
+      .on(RoomEvent.TrackSubscribed, (track, _, participant) => {
+        if (this.#session === session) this.#playback.attach(track, account(participant));
+      })
+      .on(RoomEvent.TrackUnsubscribed, (track) => {
+        if (this.#session !== session) return;
+        this.#playback.detach(track);
+        changed();
+      });
+  }
+
+  #fail(session: Session) {
+    if (this.#session !== session) return;
+    this.#state = transition(this.#state, { kind: 'failed', session: session.id });
+    this.#error = 'Voice disconnected. Join again to retry.';
+    void this.#dispose();
+  }
+
+  leave(): Promise<void> {
+    this.#state = transition(this.#state, { kind: 'leave' });
+    this.#error = undefined;
+    return this.#dispose();
+  }
+
+  async #dispose() {
+    const session = this.#session;
+    this.#session = undefined;
+    this.#enumeration = undefined;
+    session?.cancel.abort();
+    this.#stop(session);
+    this.#playback.clear();
+    this.#emit();
+    if (!session) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        session.room.disconnect().catch(() => {}),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, 2_000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #stop(session?: Session) {
+    clearTimeout(this.#requestTimer);
+    const track = this.#track;
+    this.#track = undefined;
+    if (!track) return;
+    track.enabled = false;
+    track.stop();
+    void session?.room.localParticipant.unpublishTrack(track, true).catch(() => {});
+  }
+
+  #control(event: VoiceEvent) {
+    const session = this.#session;
+    const next = transition(this.#state, event);
+    if (!session || next === this.#state || next.kind !== 'connected') return;
+    this.#state = next;
+    if (next.mic.kind !== 'open') this.#stop(session);
+    if (next.mic.kind === 'requesting') {
+      this.#error = undefined;
+      void this.#capture(session, next);
+    }
+    this.#emit();
+  }
+
+  async #capture(session: Session, request: Extract<VoiceState, { kind: 'connected' }>) {
+    let owner = request;
+    const lost = () => {
+      if (this.#state !== owner) return;
+      this.#error = 'Microphone unavailable. Check permissions and input, then try again.';
+      this.#control({ kind: 'lost', mic: owner.mic });
+    };
+    this.#requestTimer = setTimeout(lost, 20_000);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          deviceId: this.#input ? { exact: this.#input } : undefined,
+          ...this.#processing, channelCount: 1,
+        },
+        video: false,
+      });
+      const [track] = stream.getAudioTracks();
+      if (this.#state !== request || !track || track.readyState === 'ended') {
+        stream.getTracks().forEach((item) => item.stop());
+        lost();
+        return;
+      }
+      this.#track = track;
+      track.addEventListener('ended', () => {
+        if (this.#track !== track || this.#state.kind !== 'connected') return;
+        this.#error = 'Microphone disconnected. Select an input and try again.';
+        this.#control({ kind: 'lost', mic: this.#state.mic });
+      }, { once: true });
+      const local = session.room.localParticipant;
+      // Treat a live microphone as open before handing it to the SDK.
+      // Publication may start sending before its promise resolves.
+      this.#control({ kind: 'granted', mic: request.mic });
+      if (this.#track !== track || this.#state.kind !== 'connected') return;
+      owner = this.#state;
+      await local.publishTrack(track, {
+        source: Track.Source.Microphone, dtx: true, red: true, audioPreset: { maxBitrate: 32_000 },
+      });
+      if (this.#state !== owner) {
+        await local.unpublishTrack(track, true);
+        return;
+      }
+      clearTimeout(this.#requestTimer);
+      void this.#devicesChanged();
+    } catch {
+      lost();
+    }
+  }
+
+  #devicesChanged = async () => {
+    const ticket = Symbol();
+    this.#enumeration = ticket;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      if (ticket !== this.#enumeration) return;
+      this.#devices = devices;
+      if (this.#input && !devices.some((d) => d.deviceId === this.#input)) {
+        this.#error = 'Selected microphone unavailable. Choose a new input.';
+        this.mute(true);
+      }
+      this.#emit();
+    } catch {
+      // Listen-only still works when device enumeration is restricted.
+    }
+  };
+
+  mute(muted: boolean) { this.#control({ kind: muted ? 'mute' : 'unmute' }); }
+  deafen(deaf: boolean) { this.#control({ kind: deaf ? 'deafen' : 'undeafen' }); }
+  pushToTalk(enabled: boolean) { this.#control({ kind: 'mode', mode: enabled ? 'ptt' : 'manual' }); }
+  keyDown() { this.#control({ kind: 'down' }); }
+  keyUp() { this.#control({ kind: 'up' }); }
+
+  setProcessing(next: VoiceSnapshot['processing']) {
+    const { echoCancellation, noiseSuppression, autoGainControl } = next;
+    if (echoCancellation === this.#processing.echoCancellation &&
+        noiseSuppression === this.#processing.noiseSuppression &&
+        autoGainControl === this.#processing.autoGainControl) return;
+    this.#processing = { echoCancellation, noiseSuppression, autoGainControl };
+    this.mute(true);
+    this.#emit();
+  }
+
+  selectInput(id: string) {
+    if (id === this.#input) return;
+    this.#input = id;
+    this.mute(true);
+    this.#emit();
+  }
+
+  selectOutput(id: string) {
+    if (!this.snapshot.supportsOutput) return;
+    this.#playback.selectOutput(id);
+    this.#emit();
+  }
+
+  resumeAudio() { this.#playback.resume(); }
+
+  volume(identity: string, percent: number) {
+    const participant = this.#session?.room.remoteParticipants.get(identity);
+    if (!participant || !Number.isFinite(percent)) return;
+    this.#playback.update(account(participant), { volume: Math.min(100, Math.max(0, percent)) }, this.snapshot.deafened);
+    this.#emit();
+  }
+
+  localMute(identity: string, muted: boolean) {
+    const participant = this.#session?.room.remoteParticipants.get(identity);
+    if (!participant) return;
+    this.#playback.update(account(participant), { locallyMuted: muted }, this.snapshot.deafened);
+    this.#emit();
+  }
+}
+
+function subscribe(publication: RemoteTrackPublication) {
+  if (publication.kind === Track.Kind.Audio && publication.source === Track.Source.Microphone) {
+    publication.setSubscribed(true);
+  }
+}
