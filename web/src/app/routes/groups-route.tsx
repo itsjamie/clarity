@@ -1081,7 +1081,18 @@ const processingLabels = {
   autoGainControl: 'Automatic gain control',
 } as const;
 
+function editingTarget(target: EventTarget | null) {
+  return target instanceof Element &&
+    target.closest('input:not([type="checkbox"]), select, textarea, [contenteditable], [role="textbox"]');
+}
+
+function talkPress(event: KeyboardEvent) {
+  return !event.defaultPrevented && !event.repeat && !event.isComposing &&
+    !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && !document.hidden;
+}
+
 function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: VoiceSnapshot }) {
+  const hold = useRef<HTMLButtonElement>(null);
   const { muted, deafened, pushToTalk, requesting } = snapshot;
   const supported = navigator.mediaDevices?.getSupportedConstraints?.();
   const [test, dispatch] = useReducer(micTestTransition, { kind: 'idle' });
@@ -1096,20 +1107,26 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
   useEffect(() => {
     if (!pushToTalk || deafened) return;
     function down(event: KeyboardEvent) {
-      if (event.code !== 'KeyV' || event.repeat || event.isComposing ||
-          event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
-          document.hidden) return;
-      if (event.target instanceof Element && event.target.closest('input:not([type="checkbox"]), select, textarea, [contenteditable]')) return;
-      engine.keyDown();
+      if (!talkPress(event) || editingTarget(event.target)) return;
+      if (event.code === 'KeyV' || buttonKey(event)) engine.keyDown();
+    }
+    function buttonKey(event: KeyboardEvent) {
+      return event.target === hold.current && (event.key === ' ' || event.key === 'Enter');
     }
     function up(event: KeyboardEvent) {
-      if (event.code === 'KeyV') engine.keyUp();
+      if (event.code === 'KeyV' || buttonKey(event)) engine.keyUp();
+    }
+    function focus(event: FocusEvent) {
+      if (editingTarget(event.target)) engine.keyUp();
     }
     window.addEventListener('keydown', down);
-    window.addEventListener('keyup', up);
+    // A control may consume the release before it bubbles back to the window.
+    window.addEventListener('keyup', up, true);
+    window.addEventListener('focusin', focus, true);
     return () => {
       window.removeEventListener('keydown', down);
-      window.removeEventListener('keyup', up);
+      window.removeEventListener('keyup', up, true);
+      window.removeEventListener('focusin', focus, true);
       engine.keyUp();
     };
   }, [engine, pushToTalk, deafened]);
@@ -1127,7 +1144,7 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
           <input type="checkbox" checked={pushToTalk} disabled={deafened || testing} onChange={event => engine.pushToTalk(event.target.checked)} />
           Push to talk
         </label>
-        {pushToTalk && <button className={accent + ' groups-hold'} disabled={deafened}
+        {pushToTalk && <button ref={hold} className={accent + ' groups-hold'} disabled={deafened}
           onPointerDown={event => {
             if (!event.isPrimary || event.button !== 0) return;
             event.currentTarget.setPointerCapture(event.pointerId);
@@ -1135,13 +1152,9 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
           }}
           onPointerUp={() => engine.keyUp()} onPointerCancel={() => engine.keyUp()}
           onLostPointerCapture={() => engine.keyUp()} onBlur={() => engine.keyUp()}
-          onKeyDown={event => {
-            if (!event.repeat && (event.key === ' ' || event.key === 'Enter')) engine.keyDown();
-          }}
-          onKeyUp={event => { if (event.key === ' ' || event.key === 'Enter') engine.keyUp(); }}
         >Hold to talk</button>}
       </div>
-      {pushToTalk && <p className="shell-panel__note">Hold V in this tab outside text fields, or press and hold the talk button. Switching tabs releases the microphone.</p>}
+      {pushToTalk && <p className="shell-panel__note">Hold V or the talk button. Moving into a text field or switching tabs releases the microphone.</p>}
       {snapshot.error && <p role="alert">{snapshot.error}</p>}
       {missingOutput && <p role="status">Reconnect your speakers or choose another output under Audio devices.
         {!snapshot.muted && ' Your microphone is still on.'}</p>}

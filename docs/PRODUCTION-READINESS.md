@@ -157,6 +157,12 @@ do not establish a public concurrency or bandwidth guarantee.
   Opus. The receiver reported speech 16 times with gain and zero times
   after local mute. Seven opt-in media or client tests remain outside
   these results.
+- [x] Chromium touch simulation on Windows reproduced a live synthetic
+  microphone after focus moved to a text field during a V hold. After
+  the fix, focus transfer, a key-up consumed by a control, Space release
+  on the talk button and touch cancellation with V held all left zero
+  live microphone tracks. Modified and composing key presses were
+  covered by component tests.
 - [ ] Test a real F8 hold during gaming and Linux global shortcuts,
   including denial, reassignment, background use and portal shutdown.
 - [x] Desktop per-person audio activity. The local Chromium and native

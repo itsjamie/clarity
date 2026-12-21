@@ -428,6 +428,38 @@ describe('Groups route', () => {
     expect(screen.queryByText('Voice connected')).toBeNull();
   });
 
+  it('releases talk on text focus and before a control can swallow key-up', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    fireEvent.click(screen.getByText('Push to talk'));
+    fireEvent.keyDown(window, { code: 'KeyV' });
+    const input = screen.getByLabelText('Invitation code');
+    fireEvent.focusIn(input);
+    expect(audio.up).toHaveBeenCalledOnce();
+    const hold = screen.getByText('Hold to talk');
+    fireEvent.keyDown(hold, { code: 'KeyV' });
+    hold.addEventListener('keyup', event => event.stopPropagation(), { once: true });
+    fireEvent.keyUp(hold, { code: 'KeyV' });
+    expect(audio.up).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not open the microphone for a modified or composing button press', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    fireEvent.click(screen.getByText('Push to talk'));
+    const hold = screen.getByText('Hold to talk');
+    fireEvent.keyDown(hold, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(hold, { key: ' ', ctrlKey: true });
+    fireEvent.keyDown(hold, { key: 'Enter', altKey: true });
+    expect(audio.down).not.toHaveBeenCalled();
+    fireEvent.keyDown(hold, { key: ' ' });
+    expect(audio.down).toHaveBeenCalledOnce();
+    fireEvent.keyUp(hold, { key: ' ' });
+    expect(audio.up).toHaveBeenCalledOnce();
+  });
+
   it('keeps missing audio devices distinct from the selectable system default', async () => {
     const { socket } = await join();
     socket.receive({ requestId: 2, result: grant() });

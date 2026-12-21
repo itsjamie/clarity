@@ -186,7 +186,9 @@ first restart. A tap must restore both streams without calling play on
 the healthy element. The test also removes the selected microphone from
 the device list and checks that choosing the system default stays muted
 until explicit unmute. It disconnects media while expanded and checks
-muted recovery and touch cancellation.
+muted recovery and touch cancellation. The viewer checks for live
+microphone tracks when focus moves to a text field, a control consumes
+key-up, Space drives the talk button, and touch is cancelled with V held.
 
 This lab cannot establish phone behavior during actual OS suspension.
 A Chromium lifecycle freeze command did not produce a freeze event in

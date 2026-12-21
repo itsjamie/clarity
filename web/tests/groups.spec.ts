@@ -2220,8 +2220,29 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     await expect(unmute).toBeVisible();
     expect((await recoveryCounts(phone)).captures).toBe(before.captures);
     await expect(video).toHaveCount(0);
-    await phone.getByRole('checkbox', { name: 'Push to talk' }).tap();
+    const toggle = phone.getByRole('checkbox', { name: 'Push to talk' });
+    await toggle.tap();
     const hold = phone.getByRole('button', { name: 'Hold to talk' });
+    await toggle.focus();
+    await phone.keyboard.down('v');
+    await expect.poll(() => liveMics(phone)).toBe(1);
+    await phone.getByLabel('Invitation code').focus();
+    await expect.poll(() => liveMics(phone)).toBe(0);
+    const released = await recoveryCounts(phone);
+    await toggle.focus();
+    await phone.keyboard.down('v'); // repeat while still physically held
+    await phone.keyboard.up('v');
+    await toggle.evaluate(el => el.addEventListener('keyup', event => event.stopPropagation(), { once: true }));
+    await phone.keyboard.down('v');
+    await expect.poll(() => liveMics(phone)).toBe(1);
+    await phone.keyboard.up('v');
+    await expect.poll(() => liveMics(phone)).toBe(0);
+    expect((await recoveryCounts(phone)).captures).toBe(released.captures + 1);
+    await hold.focus();
+    await phone.keyboard.down('Space');
+    await expect.poll(() => liveMics(phone)).toBe(1);
+    await phone.keyboard.up('Space');
+    await expect.poll(() => liveMics(phone)).toBe(0);
     await hold.scrollIntoViewIfNeeded();
     const point = await hold.evaluate(button => {
       const box = button.getBoundingClientRect();
@@ -2231,8 +2252,13 @@ test('touch viewer searches chat, joins voice and recovers playback after backgr
     try {
       await finger.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
       await expect.poll(() => liveMics(phone)).toBe(1);
+      const held = await recoveryCounts(phone);
+      await phone.keyboard.down('v');
       await finger.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
       await expect.poll(() => liveMics(phone)).toBe(0);
+      await phone.keyboard.down('v');
+      await phone.keyboard.up('v');
+      expect((await recoveryCounts(phone)).captures).toBe(held.captures);
     } finally {
       await finger.detach();
     }

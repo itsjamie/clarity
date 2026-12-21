@@ -501,7 +501,10 @@ Mute it if you need privacy. With **System default**, the operating
 system decides where audio goes when you unplug a headset.
 
 - Use **Unmute microphone** to speak or enable **Push to talk** and hold
-  V outside text fields while the tab has focus. A denied microphone
+  V outside text fields while the tab has focus. You can also hold the
+  talk button by touch, or focus it and hold Space or Enter. Moving
+  into a text field releases push-to-talk. If you hold two talk controls,
+  releasing either mutes you until a fresh press. A denied microphone
   request still lets you listen. **Deafen** mutes your input and output.
 - Adjust each person's volume or use **Mute for me** to silence only
   that participant. A personal block prevents joining the same channel.

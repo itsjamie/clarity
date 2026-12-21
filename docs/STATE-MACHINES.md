@@ -867,6 +867,10 @@ There is no automatic redial. The next user action can open a new socket.
   manual microphone. Release, loss of focus in push-to-talk,
   device loss or deafen stops capture. A failed or interrupted connection
   requires a new join. Session identities reject late callbacks.
+  The browser maps focus entering an editing field and talk-key release
+  to the same up event before controls can stop propagation. Only a fresh,
+  unmodified key outside composition can request capture. Overlapping
+  holds share one request. Releasing or cancelling either closes it.
   Changing inputs mutes capture and invalidates outstanding device scans.
   Only the latest scan can report a missing input. An output with the
   same ID cannot stand in for it. Missing selections remain visible
