@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { ViewerDownlink } from '../src/testing/viewer-downlink';
 import { motionPattern, movingDetail } from '../src/testing/motion-pattern';
-import { worstConcealment } from '../src/testing/microphone-quality';
+import { gapReading, worstConcealment } from '../src/testing/microphone-quality';
 
 // An isolated downstream bottleneck shared by one viewer's transports.
 // Only accept loopback clients. Remote trials use separate connected
@@ -368,11 +368,7 @@ async function monitorGaps(viewer: Page) {
       await new Promise(resolve => setTimeout(resolve, 500));
       const calibration = (await read('reset')).gaps[10]!;
       if (Math.abs(calibration - 200) > 6) throw new Error('Invalid gap calibration ' + calibration);
-      return { calibration, close: () => context.close(), sample: async () => {
-        const { gaps, elapsed } = await read('read');
-        if (elapsed < 1.8 || gaps[10] !== 0) throw new Error('Interrupted audio meter');
-        return { micGapMs: Math.max(...gaps.slice(0, 9)), displayGapMs: gaps[9] };
-      } };
+      return { calibration, close: () => context.close(), sample: () => read('read') };
     } catch (error) {
       await context.close();
       throw error;
@@ -383,10 +379,17 @@ async function monitorGaps(viewer: Page) {
 export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator,
   textPresenter: Page, motionPresenter: Page, windows: 1 | 5) {
   const meter = process.env.CLARITY_VOICE_GAPS === '1' ? await monitorGaps(viewer) : undefined;
+  const traces: Awaited<ReturnType<typeof traceScreen>>[] = [];
   try {
     if (meter) console.log('Reference silence ms', await meter.evaluate(m => m.calibration));
-    await measureLink(viewer, link, text, motion, textPresenter, motionPresenter, windows, meter);
+    traces.push(await traceScreen(text, 'text'));
+    traces.push(await traceScreen(motion, 'motion'));
+    await measureLink(viewer, link, text, motion, textPresenter, motionPresenter, windows, traces, meter);
   } finally {
+    for (const trace of traces) {
+      await trace.evaluate(t => t.stop()).catch(() => {});
+      await trace.dispose();
+    }
     if (meter) {
       // Navigation or a closed page already destroyed the context. Avoid
       // replacing a measurement failure with a stale handle error.
@@ -396,8 +399,53 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
   }
 }
 
+// The receiver's freeze counter updates only when playback resumes.
+// Use compositor timestamps to locate gaps relative to rendered quality
+// changes, on one browser clock. Keep participant IDs out of the trace.
+async function traceScreen(locator: Locator, profile: 'text' | 'motion') {
+  return locator.evaluateHandle((video: HTMLVideoElement, profile) => {
+    const panel = video.parentElement!;
+    if (!panel.querySelector(':scope > label > select')) throw new Error('Missing screen controls');
+    const events: object[] = [];
+    let previous: VideoFrameCallbackMetadata | undefined;
+    let quality: string | undefined;
+    const observe = () => {
+      const labels = Array.from(panel.querySelectorAll(':scope > span'), node => node.textContent);
+      const next = labels.includes('Reduced to protect voice') ? 'speech'
+        : labels.includes('Reduced after video loss') ? 'video' : 'auto';
+      if (next !== quality) events.push({ at: Math.round(performance.now()), quality: next });
+      quality = next;
+    };
+    const observer = new MutationObserver(observe);
+    observer.observe(panel, { subtree: true, childList: true, characterData: true });
+    observe();
+    const frame: VideoFrameRequestCallback = (_, current) => {
+      const at = Math.round(current.presentationTime);
+      if (previous && current.presentationTime - previous.presentationTime >= 300) {
+        events.push({ from: Math.round(previous.presentationTime), at,
+          skippedCallbacks: current.presentedFrames - previous.presentedFrames - 1 });
+      }
+      if (current.width !== previous?.width) events.push({ at, width: current.width });
+      previous = current;
+      ticket = video.requestVideoFrameCallback(frame);
+    };
+    let ticket = video.requestVideoFrameCallback(frame);
+    return {
+      read() {
+        if (!video.isConnected || !previous) throw new Error('Screen trace lost its video');
+        return { profile, at: Math.round(performance.now()), events: events.splice(0) };
+      },
+      stop() {
+        video.cancelVideoFrameCallback(ticket);
+        observer.disconnect();
+      },
+    };
+  }, profile);
+}
+
 async function measureLink(viewer: Page, link: Link, text: Locator, motion: Locator,
-  textPresenter: Page, motionPresenter: Page, windows: 1 | 5, meter?: Awaited<ReturnType<typeof monitorGaps>>) {
+  textPresenter: Page, motionPresenter: Page, windows: 1 | 5,
+  traces: Awaited<ReturnType<typeof traceScreen>>[], meter?: Awaited<ReturnType<typeof monitorGaps>>) {
   const video = (locator: Locator) => locator.evaluate((v: HTMLVideoElement) => {
     const { totalVideoFrames, droppedVideoFrames } = v.getVideoPlaybackQuality();
     return { width: v.videoWidth, height: v.videoHeight, frames: totalVideoFrames - droppedVideoFrames };
@@ -437,8 +485,10 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
     const soundQuality = worstConcealment([sound]);
     const emitted = next.emitted - previous.emitted;
     const concealment = worstConcealment(delta);
+    const gaps = meter && gapReading(await meter.evaluate(m => m.sample()));
     const point = {
-      ...await meter?.evaluate(m => m.sample()),
+      timeline: await Promise.all(traces.map(trace => trace.evaluate(t => t.read()))),
+      ...gaps,
       kbps, dropped: next.dropped - previous.dropped,
       active: delta.filter(row => row.energy > 0 && row.samples > 0).length,
       lost: delta.reduce((n, row) => n + row.lost, 0),
@@ -466,6 +516,9 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
     };
     previous = next;
     console.log('viewer link', JSON.stringify(point));
+    // Fail the run on incomplete coverage but retain subsequent video
+    // evidence. Never substitute zero for an unmeasured audio gap.
+    if (gaps) expect.soft(gaps.micGapMs, 'Interrupted audio meter').not.toBeNull();
     expect(point.active).toBe(9);
     expect.soft(sound.energy, 'Shared audio must advance').toBeGreaterThan(0);
     expect.soft(soundQuality.excessive, 'At least 10% concealed shared audio samples').toBe(false);

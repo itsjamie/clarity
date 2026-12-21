@@ -392,6 +392,14 @@ These results include browser audio processing. Concealment can fill a
 gap with non-silent samples. Neither metric measures intelligibility or
 physical speaker output.
 
+Check `meterMs` and `referenceGapMs` before interpreting silence.
+Less than 1.8 seconds of processed audio per interval or any quiet
+reference block invalidates both gap values. The lab records them as
+`null`, fails the test and continues gathering video recovery evidence.
+Two Windows trials measured only 1,309 and 1,611 ms despite an unbroken
+reference. A separate silent sink also missed the threshold at 1,771 ms.
+The cause remains unknown.
+
 For a disposable remote relay with a packaged app, rebuild the test
 frontend with `vite build --mode test` before embedding it. The test
 asset loads from the same origin. The production distribution check
@@ -456,6 +464,31 @@ no new Text frames. A legible crop alone can come from a frozen frame.
 
 For Motion, compare played fps with the receiver's packet, decoded
 frame, decoded keyframe and picture loss indication (PLI) deltas.
+The `timeline` in each viewer sample records Text and Motion separately
+on the browser's monotonic clock in milliseconds. Quality changes mark
+the displayed reason for limiting a screen or the return to Auto.
+Width changes mark frames submitted for composition. A gap event spans
+two submissions at least 300 ms apart. When `skippedCallbacks` is
+positive, intermediate frames reached the compositor, so the full span
+cannot be attributed to a stall. These events supplement Chromium's
+freeze counter. A low-rate Text stream can legitimately have long gaps.
+
+In a Windows ten-profile continuous-input run with the minute-long cap,
+Motion returned to Auto 20.64 s after the baseline reading. Its first
+1920-wide frame appeared at 26.25 s. A 2.52 s gap began at 26.75 s
+without skipped callbacks. The voice limit appeared at 28.65 s and the
+next frame at 29.27 s was 960 wide. Window three passed only one of six
+intervals. The indicator change followed the start of this gap.
+
+Two discarded browser experiments passed all five windows once each.
+Requiring six healthy samples after microphone loss still produced
+7.22 s of completed Motion freezes. Doubling the minimum retry delay
+after rapid renewed loss reduced microphone packet loss from 245 to
+46 in one comparison, but recorded 5.30 s of freezes versus 4.38 s
+and recovered in 20.28 s versus 14.33 s. Additional calls missed the
+initial 20 fps requirement or had incomplete meter coverage. These
+runs do not establish a reliable improvement.
+
 Each snapshot reads both publishers and the viewer concurrently.
 `sender` reports Text and `motionSender` reports Motion. Compare the
 cumulative encoded frames in each layer with the interval's received

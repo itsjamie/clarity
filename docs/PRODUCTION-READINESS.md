@@ -537,7 +537,9 @@ do not establish a public concurrency or bandwidth guarantee.
 - [ ] Phase 4. Make sustained congestion handling reliable. An earlier
   media run missed a window. The latest minute-long caps still recorded
   9.18 seconds of Motion freezes with media and 5.65 with padding.
-  Check layer changes around stalls and repeat on independent networks.
+  A [frame trace](VOICE-LAB.md#constrained-viewer) on loopback caught a
+  2.52 s gap after a return to 1080p. Neither tested retry policy showed
+  a reliable improvement. Repeat on independent networks.
 - [x] Browser invitation controls during polling. A pending list request
   could swallow clicks on an enabled button. Route tests cover preserved
   input and expiry, and Chromium verified exactly one invitation issued
