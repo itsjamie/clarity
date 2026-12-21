@@ -8,6 +8,7 @@
 
 mod capture;
 mod chrome;
+mod downloads;
 mod groups;
 mod host;
 mod presence;

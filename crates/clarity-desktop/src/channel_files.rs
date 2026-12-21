@@ -315,12 +315,14 @@ async fn perform(job: Job, client: FileClient, ctx: &egui::Context) -> Outcome {
                     egui::TextureOptions::LINEAR,
                 )))
             } else {
-                tokio::task::spawn_blocking(move || io::save(&bytes, kind))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .map(Done::Saved)
-                    .ok_or("Could not save the file. Check your Downloads folder.")
+                tokio::task::spawn_blocking(move || {
+                    crate::downloads::save(crate::downloads::Export::Attachment(kind), &bytes)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(Done::Saved)
+                .ok_or("Could not save the file. Check your Downloads folder.")
             }
         }
     }

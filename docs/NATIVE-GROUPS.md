@@ -94,8 +94,13 @@ the same bytes even if the file on disk changed. Closing the chat drops
 your selection. Cancellation cannot retract a completed upload.
 
 Use **Preview image** to view a thumbnail. **Download** saves the
-original under a new name such as `clarity-<uuid>.png` in Downloads
-(or an existing absolute directory specified by `XDG_DOWNLOAD_DIR`).
+original under a new name such as `clarity-<uuid>.png` in Downloads.
+Attachments and diagnostic exports use the Windows Downloads known folder
+or the Linux XDG download location from `user-dirs.dirs`. Without a system
+location, Clarity looks for an existing `Downloads` folder under your home
+directory. Set `XDG_DOWNLOAD_DIR` to override the destination on either
+platform. The override must be an existing absolute directory. An invalid
+override fails the save. Clarity never replaces an existing file.
 The app shows the saved path and never opens the file automatically.
 See [file limits and retention](GROUPS.md#text-channels).
 

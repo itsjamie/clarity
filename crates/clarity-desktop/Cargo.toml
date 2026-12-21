@@ -10,6 +10,7 @@ clarity-client = { path = "../clarity-client" }
 clarity-core = { path = "../clarity-core" }
 clarity-identity = { path = "../clarity-identity" }
 clarity-protocol = { path = "../clarity-protocol" }
+dirs = "6"
 eframe = "0.36"
 egui = "0.36"
 egui_extras = { version = "0.36", features = ["svg"] }

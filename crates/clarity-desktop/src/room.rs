@@ -561,7 +561,7 @@ fn export_section(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     }
 }
 
-/// Writes the redacted diagnostics report to the downloads (or home) folder.
+/// Writes the redacted diagnostics report to the configured Downloads folder.
 /// Redaction is by construction: only fields listed here are emitted, and the
 /// viewer URL (whose fragment carries the room secret) is never among them.
 fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
@@ -625,34 +625,9 @@ fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
     } else {
         return Err("there is no session to report on".to_owned());
     };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let path = download_dir().join(format!("clarity-report-{stamp}.json"));
     let body = serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?;
-    std::fs::write(&path, body).map_err(|error| error.to_string())?;
-    Ok(path)
-}
-
-/// Where exported reports land: `$XDG_DOWNLOAD_DIR` when set, `~/Downloads`
-/// when it exists, home otherwise (temp as the last resort). Home is
-/// `%USERPROFILE%` on Windows, which usually has no `HOME`.
-fn download_dir() -> std::path::PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR") {
-        let dir = std::path::PathBuf::from(dir);
-        if dir.is_dir() {
-            return dir;
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let downloads = std::path::Path::new(&home).join("Downloads");
-        if downloads.is_dir() {
-            return downloads;
-        }
-        return std::path::PathBuf::from(home);
-    }
-    std::env::temp_dir()
+    crate::downloads::save(crate::downloads::Export::Report, &body)
+        .map_err(|error| format!("Check your Downloads folder ({error})"))
 }
 
 /// A diagnostics tile: a small uppercase label over a large mono value.

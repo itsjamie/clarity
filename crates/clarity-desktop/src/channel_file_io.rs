@@ -1,9 +1,8 @@
 //! Private file selection, bounded local reads and create-only downloads.
 //! Never launch a file or use a remote filename as a filesystem path.
 use clarity_client::presence::MAX_FILE_BYTES;
-use clarity_protocol::FileKind;
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -119,42 +118,6 @@ pub(super) fn read(path: &Path) -> Result<Draft, ()> {
     })
 }
 
-pub(super) fn save(bytes: &[u8], kind: FileKind) -> std::io::Result<PathBuf> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or(std::io::ErrorKind::NotFound)?;
-    let dir = std::env::var_os("XDG_DOWNLOAD_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.is_dir())
-        .unwrap_or_else(|| home.join("Downloads"));
-    let ext = match kind {
-        FileKind::Png => "png",
-        FileKind::Jpeg => "jpg",
-        FileKind::Text => "txt",
-    };
-    let path = dir.join(format!("clarity-{}.{ext}", Uuid::new_v4()));
-    create(&path, bytes)?;
-    Ok(path)
-}
-
-fn create(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(())
-}
-
 pub(super) fn thumbnail(bytes: &[u8]) -> Result<egui::ColorImage, ()> {
     let decoder = png::Decoder::new_with_limits(
         bytes,
@@ -184,10 +147,9 @@ pub(super) fn thumbnail(bytes: &[u8]) -> Result<egui::ColorImage, ()> {
 mod tests {
     use super::*;
     #[test]
-    fn a_selection_is_immutable_and_download_cannot_replace_existing_data() {
+    fn a_selection_is_immutable_and_rejects_oversize_files() {
         let path = std::env::temp_dir().join(format!("{}.txt", Uuid::new_v4()));
-        create(&path, b"before").unwrap();
-        assert!(create(&path, b"after").is_err());
+        std::fs::write(&path, b"before").unwrap();
         let selected = read(&path).unwrap();
         std::fs::write(&path, b"changed").unwrap();
         assert_eq!(&*selected.bytes, b"before");

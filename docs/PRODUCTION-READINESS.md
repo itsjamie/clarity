@@ -434,7 +434,12 @@ do not establish a public concurrency or bandwidth guarantee.
   in landscape. Simulated permission denial, hidden late grant and blocked
   playback recovered. A media interruption closed the expanded view and
   rejoined muted. Cancelling a touch released push to talk.
-- [ ] Phase 5. Exercise the native file dialogs and save locations on
+- [x] Phase 5. Attachment and diagnostic saves to a redirected directory
+  with spaces and accented characters passed on Windows and in an isolated
+  Linux test on Hetzner. The Linux test also verified XDG user directory
+  configuration and owner-only permissions. Repeated reports were distinct
+  and attempts to overwrite an existing file preserved the original bytes.
+- [ ] Phase 5. Exercise native file dialogs and system Downloads folders on
   interactive Windows and Linux desktops. Verify actual notification
   delivery while minimized, OS suppression, Windows tray controls and
   Linux portal behavior. Check duplicate delivery with multiple subscribed
