@@ -2,6 +2,7 @@ import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { ViewerDownlink } from '../src/testing/viewer-downlink';
+import { cappedPlayback } from '../src/testing/capped-playback';
 import { motionPattern, movingDetail } from '../src/testing/motion-pattern';
 import { gapReading, worstConcealment } from '../src/testing/microphone-quality';
 
@@ -540,15 +541,11 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
   expect.soft(limited.every(p => p.text === 1920 && p.textHeight === 1080 && p.fidelity > 0.8)).toBe(true);
   for (let i = 0; i < windows; i++) {
     const samples = limited.slice(i * 6, (i + 1) * 6);
-    const passing = samples.filter(p => p.motion === 960 && p.motionHeight === 540 && p.moving &&
-      p.motionFps >= 10 && p.textFrames > 0).length;
-    console.log('Capped viewer window', i + 1, JSON.stringify({
-      passing, freezeMs: samples.reduce((sum, p) => sum + p.motionFreezeMs, 0),
-      peakConcealPct: Math.max(...samples.map(p => p.maxConcealPct)),
-      lostMicPackets: samples.reduce((sum, p) => sum + p.lost, 0),
-    }));
-    expect.soft(passing, 'Capped playback in window ' + (i + 1)).toBeGreaterThanOrEqual(2);
+    const summary = cappedPlayback(samples);
+    console.log('Capped viewer window', i + 1, JSON.stringify(summary));
+    expect.soft(summary.passing, 'Capped playback in window ' + (i + 1)).toBeGreaterThanOrEqual(2);
   }
+  if (windows > 1) console.log('Capped viewer total', JSON.stringify(cappedPlayback(limited)));
   const start = performance.now();
   let consecutive = 0;
   while (performance.now() - start < 60_000) {

@@ -352,6 +352,35 @@ Motion freeze time, worst microphone concealment and lost microphone
 packets per window. The recovery clock starts after the final window.
 Use the same relay, clients and proxy settings when comparing runs.
 
+The `Capped viewer total` line summarizes the 30 capped intervals only.
+Each window still has to pass separately. The rates are arithmetic
+means of interval RTP rates across all incoming microphones and the
+separate shared sound track. `noNewText` counts intervals without a
+fresh Text frame. Completed Motion freezes count even if enough frames
+played later in that interval to meet the playback target.
+
+#### Browser microphone budget
+
+Two ten-profile Windows loopback calls used the default sweep, media
+probes and the continuous minute at 1.2 Mbps. The second changed only
+the browser microphone Opus ceiling in `VoiceEngine`. Both retained
+redundant audio, passed all five windows and kept nine microphones
+active. Replaying the interval logs reproduced all ten window summaries.
+
+| Ceiling per microphone | Nine microphones | Passing intervals | No new Text | Motion freezes | Lost mic packets | Peak mic concealment | Full recovery |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 kbps | 642 kbps | 23/30 | 4 | 3.924 s | 71 | 4.4% | 10.102 s |
+| 24 kbps | 507 kbps | 28/30 | 1 | 4.645 s | 42 | 4.7% | 6.067 s |
+
+The lower ceiling saved 135 kbps across nine inputs. Shared sound
+averaged 103 and 104 kbps respectively. Both runs reached 3.4% peak
+shared sound concealment. The lower ceiling did not reduce total
+freeze time in this comparison. One call per setting cannot establish
+a consistent effect or whether real speech retains its quality.
+The browser keeps the 32 kbps ceiling.
+
+#### Audio and video checks
+
 The test identifies all nine incoming microphones before subscribing
 to shared audio. Before the cap, it sets screen volume to zero and
 checks that one second delivers zero screen audio RTP bytes while all
