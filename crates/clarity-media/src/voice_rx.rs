@@ -562,7 +562,7 @@ mod tests {
     }
     #[tokio::test]
     async fn native_voice_decodes_opus_without_opening_audio_devices() {
-        loopback(false).await;
+        loopback(false, false).await;
     }
 
     #[test]
@@ -635,11 +635,16 @@ mod tests {
     #[tokio::test]
     async fn echo_playback_receives_mixed_opus_and_respects_local_mute() {
         if crate::VoiceProcessing::echo_supported() {
-            loopback(true).await;
+            loopback(true, false).await;
         }
     }
 
-    async fn loopback(echo_cancel: bool) {
+    #[tokio::test]
+    async fn native_voice_adapts_to_packet_loss_and_recovers() {
+        loopback(false, true).await;
+    }
+
+    async fn loopback(echo_cancel: bool, loss: bool) {
         use crate::{VoiceInput, VoicePublisher, VoiceTxEvent};
         let ice = IceConfiguration {
             ice_servers: vec![],
@@ -689,6 +694,9 @@ mod tests {
             }
         }).await.expect("decoded Opus voice");
         assert!(!sid.is_empty());
+        if loss {
+            publisher.exercise_loss().await;
+        }
         async fn audio(rx: &mut UnboundedReceiver<VoiceRxEvent>) {
             loop {
                 match rx.recv().await.unwrap() {

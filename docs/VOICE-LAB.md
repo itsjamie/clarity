@@ -227,6 +227,28 @@ capture and playback use normal network interfaces. The example uses
 the same client as the desktop controls. It does not exercise the GUI,
 physical devices, room acoustics, interacting applications or an Internet path.
 
+## Native Opus rate under loss
+
+Run the hardware-independent loopback regression with GStreamer installed:
+
+    cargo test --locked -p clarity-media --lib native_voice_adapts -- --nocapture
+
+The test drops every fifth packet after RTP packetization. A real
+WebRTC subscriber sends RTCP receiver reports. The publisher samples
+every two seconds, as in the desktop call. The test waits for the
+16 kbps target, restores delivery and requires recovery to 32 kbps.
+It measures two seconds of encoded Opus before packetization at each
+target and checks that payload throughput increased after recovery.
+
+On Windows the synthetic tone reached the lower target after 12.05 s.
+Restoring delivery took another 32.13 s to reach the upper target.
+The two payload samples were 12,244 and 26,349 bits/s respectively.
+Opus uses variable bitrate. This excludes packet headers and traffic
+in the other direction. Timing depends on RTCP cadence. This test
+exercises the native publisher and receiver directly. Repeat under WAN
+load through the SFU with speech to assess intelligibility. Browser
+voice uses browser congestion control and a 32 kbps audio preset.
+
 ## Named audio device recovery
 
 On a desktop with at least one input and one output, run these local

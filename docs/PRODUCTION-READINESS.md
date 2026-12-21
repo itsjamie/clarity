@@ -133,6 +133,11 @@ do not establish a public concurrency or bandwidth guarantee.
   A separate synthetic 40 ms reflection test reduced echo RMS from
   2373.9 to 123.0. Subsequent independent local noise measured 4534.7
   after processing versus 4716.5 before. These are synthetic PCM levels.
+- [x] [Native Opus rate under loss](VOICE-LAB.md#native-opus-rate-under-loss).
+  Windows GStreamer loopback reduced the encoder target from 32 to
+  16 kbps during 20% synthetic RTP loss and returned to 32 kbps after
+  delivery recovered. Encoded payload rose from 12.2 to 26.3 kbps.
+  Speech quality under gaming load and SFU loss remains unmeasured.
 - [x] Windows named device checks. With no capture, two inputs and three
   outputs round-tripped through GStreamer. Two initial scans took 6.10 and
   6.37 s. Six subsequent checks took 115 to 122 ms each. Simulated removal and stalled

@@ -132,6 +132,12 @@ Push-to-talk stays enabled but returns to focused F8. Release F8 in
 Clarity before pressing it again, or re-enable your global shortcut.
 An initial join failure or denied access ends the attempt.
 
+While you speak, the desktop app checks packet loss reported by the
+voice server every two seconds. The Opus target can fall from 32 to
+24 or 16 kbps and recovers in steps. Missing reports leave the target
+unchanged. This measures the link to the voice server. A listener's
+separate network problems may still interrupt what they hear.
+
 ## Personal blocks
 
 In a group, expand the member list and choose **Block** beside a member.

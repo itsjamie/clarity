@@ -437,6 +437,13 @@ There is no automatic redial. The next user action can open a new socket.
   applies to both GStreamer transports for the life of this connection.
   A direct local candidate ends the attempt. Relay candidate notifications
   are diagnostic only and never advance the ICE state.
+- [Native voice rate](../crates/clarity-media/src/voice_tx/rate.rs)
+  starts Initial at 32 kbps. Full keeps that target while recording the
+  last receiver report. Loss of at least 13/256 lowers the target by
+  8 kbps to Limited, bounded at 16 kbps. Three consecutive fresh reports
+  at or below 2/256 recover one step. Other fresh loss breaks the streak.
+  Only advancing extended RTP sequence numbers for this publisher count.
+  Muted calls stop requesting stats. A new publication starts fresh.
 - [Native recovery](../crates/clarity-client/src/voice/recovery.rs)
   begins Joining. Only an Online call can start a recovery window.
   Signaling loss, missing pongs or lost WebRTC transport enter Waiting.

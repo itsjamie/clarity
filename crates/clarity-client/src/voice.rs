@@ -752,6 +752,7 @@ impl Heartbeat {
 
 enum Input {
     Tick,
+    Feedback,
     Release,
     Command(VoiceCommand),
     Publisher(VoiceTxEvent),
@@ -775,17 +776,27 @@ async fn drive(
     let (port, mut commands) = mpsc::channel(4);
     let mut call = Call::Joining(Instant::now() + WAIT);
     let mut heartbeat = Heartbeat::default();
+    let mut feedback = tokio::time::interval(Duration::from_secs(2));
+    feedback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let input = tokio::select! {
             _ = ping.tick() => Input::Tick,
+            _ = feedback.tick() => Input::Feedback,
             command = commands.recv() => Input::Command(command.ok_or(LOST)?),
             event = call.next() => event?,
             event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
             signal = receive(socket) => Input::Signal(Box::new(signal?)),
         };
         match input {
+            Input::Feedback => {
+                if let Call::Sending(sender) = &call
+                    && matches!(sender.state, Publication::Active { .. })
+                {
+                    sender.media.sample_bitrate();
+                }
+            }
             Input::Tick => {
                 let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
                 if let Some(packet) = heartbeat.tick(Instant::now(), now as i64)? {

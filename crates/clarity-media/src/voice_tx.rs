@@ -1,4 +1,5 @@
 //! A voice-only upstream. No shared audio or video enters this pipeline.
+mod rate;
 use crate::{VoiceProcessing, broadcast::CandidateQueue, ice::ice_endpoints};
 use clarity_protocol::IceConfiguration;
 use gstreamer::{self as gst, prelude::*};
@@ -62,6 +63,7 @@ pub enum VoiceTxEvent {
 /// One publisher created on explicit unmute. Each has its own ICE queue and event
 /// stream so a retired microphone cannot report candidates into a new call.
 pub struct VoicePublisher {
+    rate: rate::Controller,
     capture: Arc<Capture>,
     peer: gst::Element,
     source: gst::Element,
@@ -184,8 +186,8 @@ impl VoicePublisher {
             "webrtcbin name=peer bundle-policy=max-bundle \
              {source} name=input ! queue max-size-buffers=2 leaky=downstream \
              ! {chain} \
-             ! volume name=gain ! opusenc bitrate=32000 audio-type=voice inband-fec=true packet-loss-percentage=10 dtx=true \
-             ! rtpopuspay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,payload=111 \
+             ! volume name=gain ! opusenc name=voice_encoder audio-type=voice inband-fec=true packet-loss-percentage=10 dtx=true \
+             ! rtpopuspay name=voice_pay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,payload=111 \
              ! peer.sink_0"
         );
         let pipeline = if shared.is_some() {
@@ -205,6 +207,7 @@ impl VoicePublisher {
         if matches!(input, VoiceInput::Test(_)) {
             crate::ice::loopback_only(&peer)?;
         }
+        let rate = rate::Controller::new(pipeline.by_name("voice_encoder").ok_or(START_ERROR)?);
         let gain = pipeline.by_name("gain").ok_or(START_ERROR)?;
         gain.set_property("mute", true);
         let source = pipeline.by_name("input").ok_or(START_ERROR)?;
@@ -272,6 +275,7 @@ impl VoicePublisher {
             None
         });
         let publisher = Self {
+            rate,
             capture,
             peer,
             source,
@@ -285,6 +289,82 @@ impl VoicePublisher {
                 .map_err(|_| START_ERROR)?;
         }
         Ok((publisher, rx))
+    }
+
+    /// Request one asynchronous receiver report without delaying microphone controls.
+    pub fn sample_bitrate(&self) {
+        self.rate.sample(&self.peer);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn exercise_loss(&self) {
+        let pay = self
+            .capture
+            .bin
+            .by_name("voice_pay")
+            .unwrap()
+            .static_pad("src")
+            .unwrap();
+        let encoder = self.capture.bin.by_name("voice_encoder").unwrap();
+        // Measure encoded payload directly before the RTP drop probe.
+        let payload = async || {
+            let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let total = bytes.clone();
+            let pad = encoder.static_pad("src").unwrap();
+            let sample = pad
+                .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if let Some(buffer) = info.buffer() {
+                        total.fetch_add(buffer.size() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    gst::PadProbeReturn::Ok
+                })
+                .unwrap();
+            let start = Instant::now();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            pad.remove_probe(sample);
+            bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 * 8.0
+                / start.elapsed().as_secs_f64()
+        };
+        assert_eq!(encoder.property::<i32>("bitrate"), 32_000);
+        let start = Instant::now();
+        let count = std::sync::atomic::AtomicU32::new(0);
+        let probe = pay
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .is_multiple_of(5)
+                {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Ok
+                }
+            })
+            .unwrap();
+        let wait_for = async |target| {
+            loop {
+                self.sample_bitrate();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if encoder.property::<i32>("bitrate") == target {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait_for(16_000))
+            .await
+            .expect("loss should reduce Opus bitrate");
+        let cut = start.elapsed();
+        let low = payload().await;
+        pay.remove_probe(probe);
+        let restored = Instant::now();
+        tokio::time::timeout(Duration::from_secs(75), wait_for(32_000))
+            .await
+            .expect("clean path should restore Opus bitrate");
+        let rise = restored.elapsed();
+        let high = payload().await;
+        println!(
+            "Opus payload {low:.0} bps under loss after {cut:?}, {high:.0} bps on recovery after {rise:?}"
+        );
+        assert!(low > 0.0 && high > low * 1.25);
     }
 
     pub async fn offer(&self) -> Result<String, String> {
