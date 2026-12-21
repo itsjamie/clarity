@@ -140,3 +140,74 @@ The default Compose deployment has no SFU. A separate container's
 loopback interface is unreachable from the app without a shared network
 namespace. Public media ports, TURN, host firewall policy, monitoring,
 native clients and Internet reliability remain unverified.
+
+## Hetzner staging comparison
+
+On 2026-12-20 (Atlantic time), the same Windows Chromium build ran the
+ten synthetic participants with a local mesh, then sent the media to a
+temporary Linux LiveKit 1.14.1 process on the two-vCPU staging VPS.
+Signaling used a private SSH tunnel. All media on the SFU path went over
+the public network using UDP. Local direct traffic stayed on one machine.
+The difference in latency includes geography and network transit.
+This experiment bypassed the Clarity app and measured the media paths.
+
+| Metric | Local direct | Hetzner SFU |
+| --- | ---: | ---: |
+| Continuous Opus per sender, kbps | 32.41 | 32.39 |
+| ICE upload per person, kbps | 470.4 | 48.1 |
+| ICE download per person, kbps | 470.4 | 394.8 |
+| Aggregate Chromium CPU in cores | 0.79 | 0.45 |
+| Median pulse, ms | 57 | 197 |
+| Setup, ms | 350 | 3,736 |
+| Orderly rejoin, ms | 139 | 1,025 |
+| Received packets | 45,674 | 45,018 |
+| Reported lost packets | 0 | 0 |
+| Mean of final stream jitter readings, ms | 0.70 | 0.73 |
+| TURN candidate pairs | 0 | 0 |
+
+All 90 tracks carried audio, 72 remained after departure and 90 returned
+after rejoin. The relay averaged 0.115 CPU cores over the sample with
+131 MiB peak RSS up to the second reading. Whole-host outbound traffic
+averaged 5.49 Mbps, about 2.47 decimal GB per hour if sustained. This
+includes protocol overhead and unrelated host traffic. The staging stack
+remained running and ready. No paid resource was added. Actual monthly
+cost depends on the host plan, included traffic and usage.
+
+### Redundancy and operating cost
+
+With the browser app's redundant audio and discontinuous transmission
+settings enabled, all ten senders negotiated RED alongside Opus. The
+continuous tones leave no silence for DTX to suppress. Chromium reported
+Opus, and RTP rose to 66.80 kbps per publisher. The ten-peer sample
+measured 82.45 kbps up and 704.52 kbps down per person at the ICE layer.
+All 90 tracks were audible. There were 45,023 received packets, zero
+reported losses, 0.24 ms mean final jitter, 197 ms median pulse delay,
+3,703 ms setup and 1,055 ms orderly rejoin. The browser used 0.50 cores
+and the SFU used 0.136 cores with 134 MiB peak RSS at the second sample.
+
+Whole-host egress was 8.59 Mbps, equivalent to 3.86 decimal GB per hour.
+At two hours per day for 30 days that would be approximately 232 GB.
+This is a planning example, excluding screen shares, TURN and backups.
+It does not establish a monthly invoice, peak capacity or performance
+with actual microphones. No test process or lab listeners remained.
+Readiness passed and all five existing containers retained their uptime.
+
+The earlier local result and these two runs support a single upstream
+per speaker. Before a friend trial, measure conversational delay between
+separate physical clients, loss and forced TURN, abrupt reconnects,
+and the effect of gaming and screen sharing. One short, loss-free
+sample cannot establish the benefit of redundancy during packet loss.
+
+### Reproduce with an approved temporary staging host
+
+Use an x86-64 Linux SSH host with a user systemd manager, Python 3.11+,
+curl, an eth0 interface, an assigned public IPv4 address and a free,
+reachable UDP port. Reserve a dedicated port for repeat tests. The test
+does not change the firewall. Check for other users of the port first.
+Set `VOICE_LAB_HOST` to the SSH alias, `VOICE_LAB_IP` to the IPv4 address
+and `VOICE_LAB_PORT` to the UDP port. From `web/`, run
+`node scripts/voice-benchmark.mjs --ssh-lab`. Add `--sfu-only --red` to
+measure the browser app's redundancy settings. The helper verifies
+the Linux archive digest and caps the transient unit at one CPU,
+512 MiB and three minutes. Its private directory, process and listeners
+should be gone after exit. Check the host after interrupted runs.

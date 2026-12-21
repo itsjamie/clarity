@@ -1,7 +1,7 @@
 # Capacity and load tests
 
 The [voice experiment](VOICE-LAB.md) records the separate ten-peer local
-mesh and forwarding results. The room limits below apply to guest shares.
+mesh and forwarding results and the [Hetzner WAN trial](VOICE-LAB.md#hetzner-staging-comparison). The room limits below apply to guest shares.
 
 ## Admission limits
 

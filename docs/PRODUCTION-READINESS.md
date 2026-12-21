@@ -51,9 +51,13 @@ do not establish a public concurrency or bandwidth guarantee.
   production build and six Chromium scenarios. Workspace Clippy passed.
   The final voice availability flag was checked separately with focused
   tests. The Linux voice CI step still needs a hosted run.
+- [x] [Hetzner staging](VOICE-LAB.md#hetzner-staging-comparison) with
+  ten synthetic peers over UDP. With browser redundancy enabled, the SFU
+  used 0.136 cores and the whole host sent 8.59 Mbps. The median synthetic
+  pulse took 197 ms. The isolated server was removed and readiness verified.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
-  TURN, WAN quality, host capacity and cost on staging.
+  forced TURN, sustained WAN quality, headroom and actual plan costs.
 - [ ] Phase 3. Durable channels and DMs, offline delivery and read state.
   Run the consenting friend trial and record feedback.
 - [ ] Phase 4. Two concurrent shares inside a ten-person call.
