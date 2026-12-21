@@ -178,6 +178,30 @@ exercise SQLite's page limit, an open write transaction, schema conflict,
 migration retry, rollback and access checks. These checks do not verify
 the operator's off-host keys or replace an actual release rehearsal.
 
+### Disposable Compose recovery drill
+
+On Linux with Bash, Docker Compose, Python 3, OpenSSL and GnuPG, run
+the following from the repository root with a locally built app image.
+
+```sh
+bash scripts/test-recovery-compose.sh clarity-share:ci
+```
+
+CI runs this against the container build. It migrates synthetic schema 14
+data, takes a live schema 15 snapshot with a text attachment, encrypts it
+using a disposable passphrase and restores it into a fresh volume. Each
+startup checks readiness and the selected mount. A second snapshot checks
+history, owner, moderator, ban and file bytes. The isolated app runs with
+networking disabled. The script removes its temporary project and volumes.
+
+For a two-version rehearsal, supply a trusted local schema 14 app image
+as a second argument. The drill also checks that the older binary rejects
+the upgraded volume and starts from the pre-upgrade snapshot on a separate
+volume. The current image supplies the snapshot tools throughout.
+These checks exercise stored permissions. Repeat authorization checks
+with signed-in test accounts before cutover. The temporary passphrase
+and local copy do not exercise operator key custody or off-host storage.
+
 ### Live writes when disk space runs out
 
 On Linux with local Docker, run the following from the repository root.

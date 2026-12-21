@@ -226,6 +226,8 @@ jobs:
           trap 'docker rm -v "$container" >/dev/null' EXIT
           docker cp "$container:/usr/local/bin/clarity-server" "$RUNNER_TEMP/clarity-server"
           python3 scripts/test-groups-recovery.py "$RUNNER_TEMP/clarity-server" --docker-image clarity-share:ci
+      - name: Rehearse group migration and encrypted recovery on fresh volumes
+        run: bash scripts/test-recovery-compose.sh clarity-share:ci
       - name: Verify private group storage on the read-only runtime
         run: |
           container=$(docker run -d --read-only --cap-drop ALL -v /data \

@@ -30,7 +30,7 @@ def run(binary, *args, limited=False):
     return result.stdout.decode().strip()
 
 
-def schema(db):
+def schema(db, through=None):
     root = Path(__file__).resolve().parents[1] / "crates/clarity-server/src/groups"
     migrations = {}
     for path in root.glob("*.sql"):
@@ -39,7 +39,7 @@ def schema(db):
         if not version or int(version[1]) in migrations:
             raise RuntimeError("missing or duplicate migration version")
         migrations[int(version[1])] = sql
-    for version in range(1, len(migrations) + 1):
+    for version in range(1, (through or len(migrations)) + 1):
         db.executescript(migrations[version])
 
 
@@ -108,15 +108,8 @@ def verify_contents(binary, archive, digest):
     print("Passed read-only checks for checksum, attachments, expiry and conflicting access")
 
 
-def drill(binary, root, image=None):
-    live = root / "live.db"
-    archive = root / "snapshot.db"
-    fresh = root / "new"
-    fresh.mkdir()
-    target = fresh / "restored.db"
-    db = sqlite3.connect(live)
-    db.executescript("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA foreign_keys=ON;")
-    schema(db)
+def seed(db, version=None):
+    schema(db, version)
     payload = b"synthetic content " * 16384
     db.execute("INSERT INTO identities VALUES('clr-AAAA-AAAA',zeroblob(32))")
     db.execute("INSERT INTO groups VALUES('group','Friends','clr-AAAA-AAAA')")
@@ -125,8 +118,21 @@ def drill(binary, root, image=None):
     db.execute("""INSERT INTO channel_messages(id,channel,author,signer,nonce,body,sent_at)
         VALUES(?, 'chat', 'clr-AAAA-AAAA', 'clr-AAAA-AAAA', ?, 'synthetic post', 1)""",
                ("1" * 36, "2" * 36))
-    db.execute("INSERT INTO attachments VALUES(1,4102444800,'test.txt','text',?,NULL)", (payload,))
+    if version is None or version >= 15:
+        db.execute("INSERT INTO attachments VALUES(1,4102444800,'test.txt','text',?,NULL)", (payload,))
     db.commit()
+    return payload
+
+
+def drill(binary, root, image=None):
+    live = root / "live.db"
+    archive = root / "snapshot.db"
+    fresh = root / "new"
+    fresh.mkdir()
+    target = fresh / "restored.db"
+    db = sqlite3.connect(live)
+    db.executescript("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA foreign_keys=ON;")
+    payload = seed(db)
     db.execute("DELETE FROM attachments")
     run(binary, "--groups-backup", live, archive, limited=True)
     if archive.exists() or list(root.glob(".clarity-*")):

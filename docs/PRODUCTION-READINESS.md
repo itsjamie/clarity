@@ -586,6 +586,19 @@ do not establish a public concurrency or bandwidth guarantee.
   then resumed posting on the same sockets. At 600 commands per source
   and 240 per socket all 504 expected deliveries succeeded in 36 rounds.
   The isolated run left staging configuration and service uptime intact.
+- [x] Phase 6. [Disposable Compose recovery](GROUP-RECOVERY.md#disposable-compose-recovery-drill).
+  On 2026-12-21 isolated Hetzner containers ran Linux release builds from
+  `49b19d2` and `e0be510` with synthetic data. The new server migrated
+  schema 14 to 15. The older server rejected the new schema, then passed
+  readiness on a fresh volume restored from the pre-upgrade snapshot.
+  A live schema 15 snapshot survived local GnuPG encryption and recovery
+  on clean storage. A separate copy encrypted for a disposable Windows
+  recipient was retrieved, decrypted, verified and restored on Windows.
+  Both hosts retained the post, owner, moderator, ban and all 294,912
+  attachment bytes. The Windows private key stayed off the VPS. Disk-full
+  tests failed safely at 64 KiB and succeeded on retry at 8 MiB.
+  These were temporary glibc images, with no public ingress, user accounts
+  or signed bundles. Permission checks inspected stored rows only.
 - [ ] Phase 6. Rehearse a clean host with the operator's encrypted backup and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and
