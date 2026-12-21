@@ -12,6 +12,36 @@ public key and protect the persistent `groups_data` volume. The default
 configuration leaves group access disabled. Set up [group backups and restore drills](GROUP-RECOVERY.md) before inviting members. Never use `down -v` on a host
 with persistent data.
 
+## Optional group voice
+
+On Linux amd64, enable private groups first. For a host with a directly
+assigned public IPv4, set `VOICE_MEDIA_IP` to that address and store a new
+`openssl rand -hex 32` value as `VOICE_API_SECRET` in the private .env.
+Allow UDP 17882 through the host and provider firewalls. Keep TCP 17880
+on loopback. Clarity authorizes signaling through the existing HTTPS
+origin. The LiveKit operator can access media. Explain that to members.
+Keep coturn configured for clients that cannot use direct UDP.
+
+From the repository root on a new host, after configuring the base stack,
+build the separate checksum-pinned LiveKit 1.14.1 image and start both
+services with the overlay. For existing hosts first drain calls and follow
+[release instructions](RELEASING.md#running-the-reviewed-server-image).
+
+```bash
+bash scripts/build-voice-image.sh &&
+docker compose --env-file .env -f deploy/compose.yaml -f deploy/voice.yaml up -d --build &&
+docker compose --env-file .env -f deploy/compose.yaml -f deploy/voice.yaml exec -T app /usr/local/bin/clarity-server --probe-voice
+```
+
+Retry the probe after startup. It makes an authenticated, randomly
+filtered room query. Also join with two members on separate networks,
+unmute, share a screen and verify playback in each direction. Check
+[voice monitoring](MONITORING.md#private-group-workload) if the probe fails.
+Keep the overlay on subsequent Compose commands. To disable voice, drain
+calls, run `stop voice` and `rm -f voice` with the overlay, then recreate
+the app and any monitoring services without the voice overlay. Close
+UDP 17882. Preserve the group volume.
+
 ## Room admission
 
 `MAX_ROOMS` defaults to 500 per server, including rooms waiting for a presenter.

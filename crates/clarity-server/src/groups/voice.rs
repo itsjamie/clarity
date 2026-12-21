@@ -195,6 +195,41 @@ impl Voice {
         mac.update(body.as_bytes());
         format!("{body}.{}", B64.encode(mac.finalize().into_bytes()))
     }
+    // Filter to an unused random name. Never fetch or log the live room list.
+    // The shared client disables proxies and redirects and bounds the whole RPC.
+    pub(crate) async fn control_available(&self) -> bool {
+        let token = self.sign(json!({"video":{"roomList":true}}));
+        let Ok(mut response) = self
+            .0
+            .client
+            .post(format!(
+                "http://{}/twirp/livekit.RoomService/ListRooms",
+                self.address()
+            ))
+            .bearer_auth(token)
+            .json(&json!({"names":[Uuid::new_v4().to_string()]}))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if response.status() != reqwest::StatusCode::OK {
+            return false;
+        }
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if body.len() + chunk.len() <= 1024 => {
+                    body.extend_from_slice(&chunk)
+                }
+                Ok(None) => break,
+                _ => return false,
+            }
+        }
+        serde_json::from_slice::<Value>(&body)
+            .is_ok_and(|v| v == json!({"rooms":[]}) || v == json!({}))
+    }
+
     pub(super) fn authorize(&self, token: &str) -> Option<CancellationToken> {
         let hash = Sha256::digest(token).into();
         let mut seats = self.0.seats.lock().expect("voice seats");
@@ -479,4 +514,56 @@ fn only_the_first_matching_unexpired_ticket_connects() {
         until: now,
     };
     assert!(!expired.claim(&[1; 32], now));
+}
+
+#[tokio::test]
+async fn control_probe_requires_authorization_and_an_empty_filtered_response() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+    let turn = Arc::new(TurnCredentialService::new(clarity_core::TurnConfig {
+        urls: Vec::new(),
+        shared_secret: "test".to_owned().into(),
+        credential_ttl: time::Duration::hours(1),
+    }));
+    for (status, response, expected) in [
+        (StatusCode::OK, json!({"rooms":[]}), true),
+        (StatusCode::UNAUTHORIZED, json!({}), false),
+        (
+            StatusCode::OK,
+            json!({"rooms":[{"name":"unexpected"}]}),
+            false,
+        ),
+        (StatusCode::OK, json!({"padding":"x".repeat(2048)}), false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let voice = Voice::new(
+            listener.local_addr().unwrap(),
+            "test".into(),
+            "s".repeat(32),
+            turn.clone(),
+        )
+        .unwrap();
+        let route = post(
+            move |headers: HeaderMap, Json(request): Json<Value>| async move {
+                assert!(
+                    headers["authorization"]
+                        .to_str()
+                        .unwrap()
+                        .starts_with("Bearer ")
+                );
+                assert_eq!(request["names"].as_array().unwrap().len(), 1);
+                assert!(Uuid::parse_str(request["names"][0].as_str().unwrap()).is_ok());
+                (status, Json(response))
+            },
+        );
+        let app = Router::new().route("/twirp/livekit.RoomService/ListRooms", route);
+        // Serve one request at a time on a fresh listener.
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(voice.control_available().await, expected);
+        task.abort();
+        let _ = task.await;
+    }
 }

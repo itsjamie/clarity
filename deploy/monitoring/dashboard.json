@@ -273,6 +273,11 @@
           "expr": "clarity_group_voice_tasks",
           "refId": "C",
           "legendFormat": "Voice tasks"
+        },
+        {
+          "expr": "clarity_voice_control_up",
+          "refId": "D",
+          "legendFormat": "Voice control up (1 = healthy)"
         }
       ]
     },

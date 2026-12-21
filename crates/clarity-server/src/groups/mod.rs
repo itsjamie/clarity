@@ -41,6 +41,17 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+/// Standalone authenticated SFU check. No database or listener is opened.
+pub async fn probe_voice(config: crate::AppConfig) -> anyhow::Result<()> {
+    let turn = Arc::new(clarity_core::TurnCredentialService::new(config.turn));
+    let voice = Voice::from_env(turn)?.context("Voice is disabled")?;
+    anyhow::ensure!(
+        voice.control_available().await,
+        "Voice control check failed"
+    );
+    Ok(())
+}
+
 const TRANSFERS: usize = 4;
 
 #[derive(Default)]

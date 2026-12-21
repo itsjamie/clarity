@@ -1,5 +1,7 @@
 # Ten-person voice experiment
 
+For deployment see [optional group voice](DEPLOYMENT.md#optional-group-voice).
+
 This is an isolated browser benchmark. It does not enable microphone access
 in Clarity or configure a public voice service.
 

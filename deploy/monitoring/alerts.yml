@@ -1,6 +1,11 @@
 groups:
   - name: clarity
     rules:
+      - alert: ClarityVoiceControlUnavailable
+        expr: clarity_voice_control_up == 0
+        for: 1m
+        annotations:
+          summary: Check the voice service, shared network namespace and API credentials
       - alert: ClarityScrapeFailed
         expr: up{job="clarity"} == 0
         for: 1m

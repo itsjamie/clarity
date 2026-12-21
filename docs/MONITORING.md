@@ -56,6 +56,13 @@ the intended instance is serving groups before interpreting a quiet graph.
   `clarity_group_file_busy_total` counts attempts denied a slot. Check for
   slow transfers and retry with backoff.
 - `clarity_group_voice_enabled` reports configuration.
+  When enabled, `clarity_voice_control_up` checks an authenticated
+  loopback request at scrape time. A minute of failures triggers
+  `ClarityVoiceControlUnavailable`. Check the voice container, shared
+  app network namespace and matching credentials. Avoid printing the
+  environment. Repeat the [voice probe](DEPLOYMENT.md#optional-group-voice).
+  Guest readiness stays independent. If control is healthy but audio
+  fails, check the advertised IPv4, UDP 17882 and TURN allocation.
   `clarity_group_voice_tasks` counts held permits out of 128 including
   admission and eviction work. Verify SFU health and eviction if it stays
   high after users leave. It cannot establish successful audio delivery.

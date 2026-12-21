@@ -71,6 +71,16 @@ test -n "${CLARITY_IMAGE:-}" &&
 
 Check a real join and video delivery. To roll back, repeat the verification, load and deployment with the previous bundle and compatible configuration. Restarting discards in-memory rooms. Rebuilding a tag can change bytes because upstream base images and OS packages move. Rollback should reuse the archived bytes.
 
+For [group voice](DEPLOYMENT.md#optional-group-voice), include
+`-f deploy/voice.yaml` before the release override on every command.
+After draining, stop voice before replacing the app. Use the monitored
+command with `--force-recreate app voice prometheus grafana`, omitting
+the monitoring file and last two services on an unmonitored host. This
+rejoins the new app network namespace. Repeat on rollback with compatible
+versions and credentials. Verify `--probe-voice` and media after startup.
+Record and preserve the separate voice image ID and bytes with the
+deployment. The signed Clarity image bundle does not include LiveKit.
+
 ## Rehearsal on Linux amd64
 
 Build the desktop with Cargo's standard release profile and keep debug assertions off. The GUI ignores screenshot, scene, demo identity, automatic viewer join and synthetic presenter environment variables in this profile. Use the debug build and a disposable `CLARITY_CONFIG_DIR` for screenshot fixtures. The CLI's explicit synthetic media options remain available for interoperability testing. Review [desktop identity migration](IDENTITY.md) before testing an upgrade or downgrade.

@@ -148,6 +148,14 @@ async fn scrape(State(state): State<AppState>) -> impl IntoResponse {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         process_gauges(&status, &mut out);
     }
+    if let Some(voice) = state.groups.as_ref().and_then(|g| g.voice.as_ref()) {
+        let up = u8::from(voice.control_available().await);
+        writeln!(
+            out,
+            "# TYPE clarity_voice_control_up gauge\nclarity_voice_control_up {up}"
+        )
+        .unwrap();
+    }
     let counters = &state.metrics.0;
     let (queued, full) = state.registry.queue_depth().await;
     writeln!(out, "# TYPE clarity_playback_total counter").unwrap();

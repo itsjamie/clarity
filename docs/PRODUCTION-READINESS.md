@@ -420,6 +420,16 @@ do not establish a public concurrency or bandwidth guarantee.
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and
   alert delivery, physical storage latency and sustained mixed WAN load.
+- [x] Phase 6. [Optional voice overlay](DEPLOYMENT.md#optional-group-voice).
+  In a disposable Hetzner project on 2026-12-21, ten Chromium profiles
+  on one Windows host exchanged synthetic audio and watched two shares
+  with picture-in-picture and first-speaker departure (49.6 seconds).
+  Signaling used SSH forwarding to a Linux debug app with embedded web
+  assets. Media used UDP 17882. TCP 17880 listened on loopback only.
+  A wrong secret failed the probe. Stopping and restarting LiveKit
+  changed the control gauge from 1 to 0 to 1 while guest readiness held.
+  The test used temporary keys and storage and excluded public HTTPS,
+  TURN fallback and the signed release image.
 - [x] Phase 6. [Mixed-media trial](VOICE-LAB.md#mixed-voice-screen-and-chat-endurance).
   A 30-second Windows loopback pilot delivered all 91 audio paths, two
   1080p shares (median 10.0 and 29.5 fps) and two chat probes (1.90 and
@@ -429,7 +439,7 @@ do not establish a public concurrency or bandwidth guarantee.
   controlled load before treating layer recovery as reliable.
 - [x] Phase 6. [Group metrics and dashboard](MONITORING.md#private-group-workload).
   The worker test exercised full and closed queues and unavailable replies.
-  Promtool 3.5.0 checked seven rules and synthetic alert firing and recovery.
+  Promtool 3.5.0 checked eight rules and synthetic alert firing and recovery.
 - [ ] Phase 6. Verify the dashboard and alerts during a live group workload.
   Measure cost, network handoff and endurance.
 

@@ -1,0 +1,49 @@
+# Opt in with -f deploy/compose.yaml -f deploy/voice.yaml.
+# Keep the SFU control plane inside the app's network namespace.
+services:
+  app:
+    environment:
+      GROUPS_CREATOR_KEY: "${GROUPS_CREATOR_KEY:?Voice needs an enabled group creator}"
+      VOICE_ADDRESS: 127.0.0.1:17880
+      VOICE_API_KEY: clarity
+      VOICE_API_SECRET: "${VOICE_API_SECRET:?Set a dedicated random hex voice secret}"
+    ports:
+      - "${VOICE_MEDIA_IP:?Set the public IPv4 assigned to this host}:17882:17882/udp"
+
+  voice:
+    image: clarity-voice:1.14.1
+    pull_policy: never
+    network_mode: service:app
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 128
+    stop_grace_period: 15s
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    # No persistent access logs, participant identifiers or signaling data.
+    logging:
+      driver: none
+    environment:
+      HOME: /tmp
+      GOMEMLIMIT: 320MiB
+      GOMAXPROCS: "2"
+      LIVEKIT_CONFIG: |
+        port: 17880
+        bind_addresses: ["127.0.0.1"]
+        keys:
+          clarity: "${VOICE_API_SECRET:?Set a dedicated random hex voice secret}"
+        rtc:
+          node_ip: "${VOICE_MEDIA_IP:?Set the public IPv4 assigned to this host}"
+          use_external_ip: false
+          tcp_port: 0
+          udp_port: 17882
+          port_range_start: 0
+          port_range_end: 0
+          advertise_internal_ip: false
+          turn_servers: []
+        turn:
+          enabled: false
