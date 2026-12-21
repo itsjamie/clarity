@@ -11,6 +11,7 @@ pub(super) struct Screens(Arc<Mutex<Routes>>);
 
 #[derive(Default)]
 struct Routes {
+    sources: std::collections::HashSet<(u32, u32)>,
     selected: Vec<(Selection, metrics::Interval)>,
     video: HashMap<u32, Option<(String, String)>>,
 }
@@ -69,6 +70,7 @@ impl Screens {
     }
 
     pub(super) fn offer(&self, message: &SDPMessage) {
+        let mut sources = std::collections::HashSet::new();
         let video = message
             .medias()
             .enumerate()
@@ -77,10 +79,21 @@ impl Screens {
                     return None;
                 }
                 let track = publication(media);
+                for attr in media.attributes().filter(|a| a.key() == "ssrc") {
+                    if let Some(ssrc) = attr
+                        .value()
+                        .and_then(|v| v.split_once(' '))
+                        .and_then(|(id, _)| id.parse().ok())
+                    {
+                        sources.insert((line as u32, ssrc));
+                    }
+                }
                 Some((line as u32, track))
             })
             .collect();
-        self.0.lock().expect("screen routes").video = video;
+        let mut routes = self.0.lock().expect("screen routes");
+        routes.video = video;
+        routes.sources = sources;
     }
 
     fn deliver(&self, line: u32, key: &(String, String), frame: VideoFrame) {
@@ -111,11 +124,28 @@ impl Screens {
             .video
             .get(&line)?
             .clone();
-        if let Some(track) = key.clone() {
+        // Queue before decoder construction so slow plugin startup cannot
+        // hold up the WebRTC streaming thread. Identity flattens RTP lists.
+        let branch = match gst::parse::bin_from_description(
+            "queue leaky=downstream max-size-time=200000000 max-size-buffers=256 ! identity ! fakesink name=drain async=false sync=false",
+            true,
+        ) {
+            Ok(branch) => branch,
+            Err(_) => return Some(Err(())),
+        };
+        let Some(input) = branch.by_name("drain").and_then(|e| e.static_pad("sink")) else {
+            return Some(Err(()));
+        };
+        {
+            let initial = key.clone();
             let monitor = self.clone();
-            metrics::probe(pad, move |packet| {
+            metrics::probe(&input, move |packet| {
                 let mut routes = monitor.0.lock().expect("screen routes");
-                if routes.video.get(&line).and_then(Option::as_ref) == Some(&track)
+                let Some(track) = routes.video.get(&line).cloned().flatten() else {
+                    return;
+                };
+                if (initial.as_ref() == Some(&track)
+                    || routes.sources.contains(&(line, packet.ssrc)))
                     && let Some((_, stats)) = routes
                         .selected
                         .iter_mut()
@@ -126,16 +156,178 @@ impl Screens {
             });
         }
         let routes = self.clone();
-        let decoder =
-            key.and_then(|key| video_decoder(move |frame| routes.deliver(line, &key, frame)).ok());
-        Some(attach_video(pipe, pad, decoder))
+        let current = Mutex::new(None);
+        input.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some(buffer) = info.buffer()
+                && let Some(caps) = pad.current_caps()
+                && let Some(encoding) = codec(&caps)
+                && let Some(id) = routes.packet_key(line, key.as_ref(), buffer)
+            {
+                let next = (encoding, id);
+                let mut decoder = current.lock().expect("screen decoder");
+                if decoder
+                    .as_ref()
+                    .is_none_or(|(previous, _)| previous != &next)
+                {
+                    let sink = routes.clone();
+                    let track = next.1.clone();
+                    let branch = Decoder::new(encoding, pad, move |frame| {
+                        sink.deliver(line, &track, frame)
+                    });
+                    *decoder = Some((next, branch));
+                }
+                if let Some((_, Ok(branch))) = decoder.as_ref() {
+                    branch.push(&caps, buffer);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        Some(attach_video(pipe, pad, branch))
+    }
+
+    fn packet_key(
+        &self,
+        line: u32,
+        initial: Option<&(String, String)>,
+        buffer: &gst::BufferRef,
+    ) -> Option<(String, String)> {
+        let routes = self.0.lock().expect("screen routes");
+        let key = routes.video.get(&line)?.as_ref()?;
+        // Only an explicit SSRC binding can move a retained pad to a
+        // replacement publication. Delayed decoder callbacks keep the old ID.
+        if Some(key) != initial {
+            let map = buffer.map_readable().ok()?;
+            let ssrc = u32::from_be_bytes(map.as_slice().get(8..12)?.try_into().ok()?);
+            if !routes.sources.contains(&(line, ssrc)) {
+                return None;
+            }
+        }
+        routes
+            .selected
+            .iter()
+            .any(|((p, t, _), _)| p == &key.0 && t == &key.1)
+            .then(|| key.clone())
     }
 }
 
-fn video_decoder(deliver: impl Fn(VideoFrame) + Send + Sync + 'static) -> Result<gst::Bin, ()> {
+pub(super) fn append_codecs(caps: &mut gst::CapsRef) {
+    let deny = std::env::var("CLARITY_DECODE_DENY").unwrap_or_default();
+    let available = |name: &str| gst::ElementFactory::find(name).is_some();
+    for (name, supported) in [
+        ("VP8", available("rtpvp8depay") && available("vp8dec")),
+        (
+            "H264",
+            available("rtph264depay")
+                && available("h264parse")
+                && available("decodebin")
+                && [
+                    "vah264dec",
+                    "avdec_h264",
+                    "openh264dec",
+                    "d3d11h264dec",
+                    "nvh264dec",
+                ]
+                .into_iter()
+                .any(available),
+        ),
+    ] {
+        if supported
+            && !deny
+                .split(',')
+                .any(|item| item.trim().eq_ignore_ascii_case(name))
+        {
+            caps.append(
+                gst::Caps::builder("application/x-rtp")
+                    .field("media", "video")
+                    .field("encoding-name", name)
+                    .field("clock-rate", 90000i32)
+                    .build(),
+            );
+        }
+    }
+}
+
+fn codec(caps: &gst::CapsRef) -> Option<&'static str> {
+    match caps.structure(0)?.get::<&str>("encoding-name").ok()? {
+        "VP8" => Some("VP8"),
+        "H264" => Some("H264"),
+        _ => None,
+    }
+}
+
+// Video has a separate bus so decoder or format failures never stop voice.
+struct Decoder {
+    pipe: gst::Pipeline,
+    feed: gst::Element,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let pipe = self.pipe.clone();
+        spawn_teardown("group-video", move || {
+            let _ = pipe.set_state(gst::State::Null);
+        });
+    }
+}
+
+impl Decoder {
+    fn new(
+        encoding: &str,
+        upstream: &gst::Pad,
+        deliver: impl Fn(VideoFrame) + Send + Sync + 'static,
+    ) -> Result<Self, ()> {
+        let pipe = gst::Pipeline::new();
+        let feed = gst::parse::launch(
+            "appsrc is-live=true format=time max-buffers=256 leaky-type=downstream",
+        )
+        .map_err(|_| ())?;
+        let decoder = video_decoder(encoding, deliver)?;
+        let weak = upstream.downgrade();
+        feed.static_pad("src").ok_or(())?.add_probe(
+            gst::PadProbeType::EVENT_UPSTREAM,
+            move |_, info| {
+                if let Some(event) = info.event()
+                    && event
+                        .structure()
+                        .is_some_and(|s| s.name() == "GstForceKeyUnit")
+                    && let Some(pad) = weak.upgrade()
+                {
+                    let _ = pad.push_event(event.clone());
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        pipe.add_many([&feed, decoder.upcast_ref()])
+            .map_err(|_| ())?;
+        feed.link(&decoder).map_err(|_| ())?;
+        let branch = Self { pipe, feed };
+        branch
+            .pipe
+            .bus()
+            .ok_or(())?
+            .set_sync_handler(|_, _| gst::BusSyncReply::Drop);
+        branch.pipe.set_state(gst::State::Playing).map_err(|_| ())?;
+        Ok(branch)
+    }
+    fn push(&self, caps: &gst::Caps, buffer: &gst::Buffer) {
+        let sample = gst::Sample::builder().caps(caps).buffer(buffer).build();
+        let _ = self
+            .feed
+            .emit_by_name::<gst::FlowReturn>("push-sample", &[&sample]);
+    }
+}
+
+fn video_decoder(
+    encoding: &str,
+    deliver: impl Fn(VideoFrame) + Send + Sync + 'static,
+) -> Result<gst::Bin, ()> {
+    let chain = match encoding {
+        "VP8" => "rtpvp8depay request-keyframe=true ! vp8dec",
+        "H264" => "rtph264depay request-keyframe=true ! h264parse ! decodebin",
+        _ => return Err(()),
+    };
     let branch = gst::parse::bin_from_description(
-        "queue name=input leaky=downstream max-size-time=200000000 max-size-buffers=24 \
-         ! rtpvp8depay ! vp8dec ! videoconvert name=convert",
+        &format!("queue name=input leaky=downstream max-size-time=200000000 max-size-buffers=256 ! {chain} ! videoconvert name=convert"),
         false,
     )
     .map_err(|_| ())?;
@@ -156,12 +348,7 @@ fn video_decoder(deliver: impl Fn(VideoFrame) + Send + Sync + 'static) -> Result
     Ok(branch)
 }
 
-fn attach_video(pipe: &gst::Pipeline, pad: &gst::Pad, decoder: Option<gst::Bin>) -> Result<(), ()> {
-    let branch = match decoder {
-        Some(bin) => bin,
-        None => gst::parse::bin_from_description("fakesink async=false sync=false", true)
-            .map_err(|_| ())?,
-    };
+fn attach_video(pipe: &gst::Pipeline, pad: &gst::Pad, branch: gst::Bin) -> Result<(), ()> {
     branch.set_property("name", branch_name(pad));
     let sink = branch.static_pad("sink").ok_or(())?;
     pipe.add(&branch).map_err(|_| ())?;
@@ -234,10 +421,96 @@ mod tests {
     }
 
     #[test]
+    fn reused_line_needs_the_replacement_ssrc() {
+        ensure_gstreamer().unwrap();
+        let routes = Screens::default();
+        let old = ("PA_a".to_string(), "TR_old".to_string());
+        let new = ("PA_b".to_string(), "TR_new".to_string());
+        routes.select(vec![(new.0.clone(), new.1.clone(), FrameSink::default())]);
+        routes.offer(&SDPMessage::parse_buffer(b"v=0\r\nm=video 9 RTP/AVP 102\r\na=msid:PA_b|TR_new\r\na=ssrc:17 cname:replacement\r\n").unwrap());
+        let packet =
+            |last: u8| gst::Buffer::from_slice([128u8, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]);
+        assert!(routes.packet_key(0, Some(&old), &packet(16)).is_none());
+        assert_eq!(routes.packet_key(0, Some(&old), &packet(17)), Some(new));
+    }
+
+    #[test]
+    fn isolated_decoder_forwards_keyframe_requests_to_the_upstream_pad() {
+        ensure_gstreamer().unwrap();
+        let upstream = gst::Pad::builder(gst::PadDirection::Sink).build();
+        let source = gst::Pad::builder(gst::PadDirection::Src).build();
+        upstream.set_active(true).unwrap();
+        source.set_active(true).unwrap();
+        source.link(&upstream).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        source.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+            if info
+                .event()
+                .and_then(|event| event.structure())
+                .is_some_and(|s| s.name() == "GstForceKeyUnit")
+            {
+                let _ = tx.try_send(());
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let decoder = Decoder::new("VP8", &upstream, |_| {}).unwrap();
+        let request = gst::event::CustomUpstream::new(gst::Structure::new_empty("GstForceKeyUnit"));
+        let _ = decoder.feed.static_pad("src").unwrap().send_event(request);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        upstream.set_active(false).unwrap();
+        source.set_active(false).unwrap();
+    }
+
+    #[test]
+    fn isolated_video_accepts_only_supported_rtp() {
+        ensure_gstreamer().unwrap();
+        let caps = gst::Caps::builder("application/x-rtp")
+            .field("encoding-name", "unknown")
+            .build();
+        assert!(codec(&caps).is_none());
+        let mut allowed = gst::Caps::new_empty();
+        append_codecs(allowed.make_mut());
+        for encoding in ["VP8", "H264"] {
+            if !allowed
+                .iter()
+                .any(|item| item.get::<&str>("encoding-name").ok() == Some(encoding))
+            {
+                continue;
+            }
+            let chain = if encoding == "VP8" {
+                "vp8enc deadline=1 ! rtpvp8pay"
+            } else if gst::ElementFactory::find("openh264enc").is_some() {
+                "openh264enc ! h264parse ! rtph264pay config-interval=-1"
+            } else {
+                continue;
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let pipe = gst::parse::launch(&format!("videotestsrc num-buffers=12 pattern=red ! video/x-raw,width=160,height=96,format=I420 ! {chain} ! identity ! fakesink name=out sync=false")).unwrap().downcast::<gst::Pipeline>().unwrap();
+            let pad = pipe.by_name("out").unwrap().static_pad("sink").unwrap();
+            let decoder = Decoder::new(encoding, &pad, move |frame| {
+                let _ = tx.try_send(frame);
+            })
+            .unwrap();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                let caps = pad.current_caps().unwrap();
+                assert_eq!(codec(&caps), Some(encoding));
+                decoder.push(&caps, info.buffer().unwrap());
+                gst::PadProbeReturn::Ok
+            });
+            pipe.set_state(gst::State::Playing).unwrap();
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            pipe.set_state(gst::State::Null).unwrap();
+            let frame = result.expect(encoding);
+            assert_eq!((frame.width, frame.height), (160, 96));
+            assert!(frame.data[0] > 200 && frame.data[1] < 50);
+        }
+    }
+
+    #[test]
     fn vp8_decoder_returns_packed_rgba_without_a_display() {
         ensure_gstreamer().unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let decoder = video_decoder(move |frame| {
+        let decoder = video_decoder("VP8", move |frame| {
             let _ = tx.try_send(frame);
         })
         .unwrap();

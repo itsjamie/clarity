@@ -285,10 +285,18 @@ do not establish a public concurrency or bandwidth guarantee.
   screen mute, pause, resume and stop. Windows process discovery offered
   the music fixture and excluded the simulated call. The Linux desktop
   target passed cross-compilation checks.
+- [x] Native hardware H.264 group sharing and VP8 compatibility. On
+  Windows with an RTX 5090, the [native lab](VOICE-LAB.md#native-interoperability)
+  required hardware H.264 on Auto and verified decoded Chromium RTP
+  codecs through H.264, VP8 and back to H.264 with voice and app audio.
+  Native loopback decoded frames after an injected encoder startup
+  failure and preserved voice after a live encoder error. Windows client,
+  media and desktop suites passed 399 tests with 14 ignored. Workspace
+  and Linux cross-target Clippy, web type checking and test lint passed.
 - [ ] Phase 4. Exercise desktop pop-out windows and browser
   picture-in-picture interactively. Verify audio isolation with real
   applications in the Windows and Linux group pickers.
-  Add native hardware encoding. Check repeated source switches for accumulating
+  Check repeated source switches for accumulating
   inactive SDP entries. Measure text, motion and voice under
   gaming load and constrained bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.

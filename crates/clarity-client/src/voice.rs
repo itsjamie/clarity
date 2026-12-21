@@ -39,6 +39,7 @@ const INVALID: Failure = Failure::Stop("unexpected voice signal");
 const WAIT: Duration = Duration::from_secs(15);
 
 mod share;
+pub use clarity_media::ScreenEncoding;
 use share::Share;
 pub use share::{ShareAudio, ShareStatus, share_applications};
 mod quality;
@@ -55,6 +56,7 @@ pub enum VoiceCommand {
         source: Box<crate::SourceConfig>,
         motion: bool,
         audio: ShareAudio,
+        encoding: ScreenEncoding,
     },
     PauseShare(bool),
     StopShare,
@@ -1100,12 +1102,12 @@ async fn drive(
                 command @ (VoiceCommand::Unmute | VoiceCommand::Hold(_) | VoiceCommand::Share { .. }) => {
                     let dormant = matches!(command, VoiceCommand::Share { .. });
                     let mut mode = match command {
-                        VoiceCommand::Share { source, motion, audio } => {
+                        VoiceCommand::Share { source, motion, audio, encoding } => {
                             if !matches!(share, Share::Idle) {
                                 events.emit(VoiceEvent::Sharing(share.status()));
                                 continue;
                             }
-                            share = Share::Waiting(source, motion, audio);
+                            share = Share::Waiting(source, motion, audio, encoding);
                             events.emit(VoiceEvent::Sharing(ShareStatus::Starting));
                             if let Ok(sender) = call.sender() {
                                 if matches!(sender.state, Publication::Active { .. } | Publication::Silent { .. }) {

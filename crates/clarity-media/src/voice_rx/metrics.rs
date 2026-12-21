@@ -13,7 +13,7 @@ pub struct ScreenStats {
 }
 
 pub(super) struct Packet {
-    ssrc: u32,
+    pub(super) ssrc: u32,
     seq: u16,
     bytes: u64,
 }

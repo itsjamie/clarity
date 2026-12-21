@@ -1,6 +1,6 @@
 //! Group publisher with independently gated microphone and screen capture.
 mod screen;
-pub use screen::ScreenSender;
+pub use screen::{ScreenEncoder, ScreenEncoding, ScreenSender};
 mod rate;
 use crate::{VoiceProcessing, broadcast::CandidateQueue, ice::ice_endpoints};
 use clarity_protocol::IceConfiguration;
@@ -135,6 +135,7 @@ struct Capture {
     gate: Mutex<CaptureGate>,
     bin: gst::Bin,
     failures: mpsc::UnboundedSender<VoiceTxEvent>,
+    screens: Mutex<Vec<Weak<screen::Branch>>>,
 }
 
 impl Capture {
@@ -145,6 +146,23 @@ impl Capture {
         }
         self.gain.set_property("mute", *gate != CaptureGate::Open);
         true
+    }
+
+    // Screen encoders share the transport, but their failures belong only
+    // to the branch that posted them. Retired branches cannot stop a new one.
+    fn bus_error(&self, message: &gst::MessageRef) {
+        if let Some(src) = message.src()
+            && self
+                .screens
+                .lock()
+                .expect("screen branches")
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|branch| branch.report(src))
+        {
+            return;
+        }
+        self.fail();
     }
 
     fn fail(&self) {
@@ -177,7 +195,7 @@ impl Echo {
             && let Some(src) = message.src()
             && (src == owner.bin.upcast_ref::<gst::Object>() || src.has_as_ancestor(&owner.bin))
         {
-            owner.fail();
+            owner.bus_error(message);
             return true;
         }
         false
@@ -281,6 +299,7 @@ impl VoicePublisher {
             gain,
             gate: Mutex::default(),
             failures: tx.clone(),
+            screens: Mutex::default(),
         });
         if let Some((parent, echo)) = shared {
             {
@@ -302,7 +321,7 @@ impl VoicePublisher {
                         gst::MessageView::Error(_) | gst::MessageView::Eos(_)
                     ) && let Some(capture) = owner.upgrade()
                     {
-                        capture.fail();
+                        capture.bus_error(msg);
                     }
                     gst::BusSyncReply::Drop
                 });
@@ -439,6 +458,45 @@ impl VoicePublisher {
             .ok_or(SDP_ERROR)?
             .get::<WebRTCSessionDescription>("offer")
             .map_err(|_| SDP_ERROR)?;
+        let mut message = offer.sdp().to_owned();
+        // SPS/PPS travel in-band on every keyframe. Use the interoperable
+        // constrained-baseline mapping on the wire. With encoder-specific
+        // sprop parameters the SFU can select only VP8 on a mixed offer.
+        const BASELINE: &str =
+            "102 packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1";
+        for media in message.medias_mut().filter(|m| m.media() == Some("video")) {
+            let fmtp = media.attributes().position(|attr| {
+                attr.key() == "fmtp" && attr.value().is_some_and(|v| v.starts_with("102 "))
+            });
+            if let Some(index) = fmtp {
+                media
+                    .remove_attribute(index as u32)
+                    .map_err(|_| SDP_ERROR)?;
+                media.add_attribute("fmtp", Some(BASELINE));
+            }
+        }
+        // LiveKit negotiates the bundled video payload map from the first
+        // video line, even once inactive. Preserve the active format first
+        // and offer the other supported format for future screen switches.
+        if let Some(video) = message
+            .medias_mut()
+            .find(|media| media.media() == Some("video"))
+        {
+            if !video.formats().any(|pt| pt == "102") && crate::broadcast::group_h264_available() {
+                video.add_format("102");
+                video.add_attribute("rtpmap", Some("102 H264/90000"));
+                video.add_attribute("fmtp", Some(BASELINE));
+                video.add_attribute("rtcp-fb", Some("102 nack pli"));
+            }
+            if !video.formats().any(|pt| pt == "96")
+                && gst::ElementFactory::find("vp8enc").is_some()
+            {
+                video.add_format("96");
+                video.add_attribute("rtpmap", Some("96 VP8/90000"));
+                video.add_attribute("rtcp-fb", Some("96 nack pli"));
+            }
+        }
+        let offer = WebRTCSessionDescription::new(rtc::WebRTCSDPType::Offer, message);
         self.describe("set-local-description", &offer).await?;
         offer.sdp().as_text().map_err(|_| SDP_ERROR.to_string())
     }

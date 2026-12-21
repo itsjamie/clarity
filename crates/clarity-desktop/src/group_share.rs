@@ -1,7 +1,7 @@
 use clarity_client::{
-    CaptureError, CaptureRequest, CaptureStream, SourceConfig,
+    CaptureError, CaptureRequest, CaptureStream, SourceConfig, VideoCodecId,
     audio_apps::AudioApplication,
-    voice::{ShareAudio, ShareStatus, VoiceCommand, share_applications},
+    voice::{ScreenEncoding, ShareAudio, ShareStatus, VoiceCommand, share_applications},
 };
 use clarity_identity::CaptureProfile;
 use tokio::{runtime::Handle, sync::oneshot};
@@ -21,8 +21,8 @@ enum Phase<P> {
     Listed(Vec<clarity_client::CaptureSource>),
     Opening(P),
     Starting,
-    Live,
-    Paused,
+    Live(VideoCodecId),
+    Paused(VideoCodecId),
     Stopping,
     Switching,
     Failed,
@@ -55,16 +55,17 @@ impl<P> Phase<P> {
             (Self::Choosing, Open(ticket)) => Self::Opening(ticket),
             (Self::Choosing | Self::Opening(_), Cancel) => Self::Idle,
             (Self::Opening(_), Submit) => Self::Starting,
-            (Self::Starting | Self::Paused, Status(S::Live)) => Self::Live,
-            (Self::Live, Status(S::Paused)) => Self::Paused,
-            (Self::Starting | Self::Live | Self::Paused, Stop | Status(S::Stopping)) => {
+            (Self::Starting | Self::Paused(_), Status(S::Live(codec))) => Self::Live(codec),
+            (Self::Live(_), Status(S::Paused(codec))) => Self::Paused(codec),
+            (Self::Starting | Self::Live(_) | Self::Paused(_), Stop | Status(S::Stopping)) => {
                 Self::Stopping
             }
-            (Self::Live | Self::Paused, Switch) => Self::Switching,
+            (Self::Live(_) | Self::Paused(_), Switch) => Self::Switching,
             (Self::Switching, Status(S::Idle)) => Self::Choosing,
-            (Self::Starting | Self::Live | Self::Paused | Self::Stopping, Status(S::Idle)) => {
-                Self::Idle
-            }
+            (
+                Self::Starting | Self::Live(_) | Self::Paused(_) | Self::Stopping,
+                Status(S::Idle),
+            ) => Self::Idle,
             (_, Status(S::Failed)) => Self::Failed,
             (state, _) => state,
         }
@@ -185,6 +186,7 @@ pub(super) struct Controls {
     phase: Phase<Ticket>,
     sound: Sound,
     profile: CaptureProfile,
+    encoding: ScreenEncoding,
 }
 
 impl Controls {
@@ -206,8 +208,10 @@ impl Controls {
 
     pub(super) fn label(&self) -> &'static str {
         match self.phase {
-            Phase::Live => " · Sharing screen",
-            Phase::Paused => " · Screen paused",
+            Phase::Live(VideoCodecId::H264) => " - Sharing screen (H.264)",
+            Phase::Live(_) => " · Sharing screen (VP8)",
+            Phase::Paused(VideoCodecId::H264) => " - Screen paused (H.264)",
+            Phase::Paused(_) => " · Screen paused (VP8)",
             Phase::Starting => " · Starting share",
             Phase::Stopping | Phase::Switching => " · Stopping share",
             _ => "",
@@ -241,6 +245,13 @@ impl Controls {
                 ui.label("Screen sharing failed. Choose a source to try again.");
             }
             self.sound.picker(ui, rt);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Encoder");
+                ui.selectable_value(&mut self.encoding, ScreenEncoding::Auto, "Auto")
+                    .on_hover_text("Prefer hardware H.264 when available");
+                ui.selectable_value(&mut self.encoding, ScreenEncoding::Vp8, "VP8")
+                    .on_hover_text("Use software encoding if someone cannot watch H.264");
+            });
             ui.horizontal_wrapped(|ui| {
                 for profile in [CaptureProfile::Text, CaptureProfile::Motion] {
                     ui.selectable_value(&mut self.profile, profile, profile.title());
@@ -324,6 +335,7 @@ impl Controls {
                     ui.ctx().request_repaint();
                     return Some(VoiceCommand::Share {
                         source: Box::new(SourceConfig::Screen(stream)),
+                        encoding: self.encoding,
                         motion: self.profile == CaptureProfile::Motion,
                         audio: self
                             .sound
@@ -350,8 +362,8 @@ impl Controls {
                 self.label(),
                 self.sound.label()
             ));
-            if matches!(self.phase, Phase::Live | Phase::Paused) {
-                let pause = matches!(self.phase, Phase::Live);
+            if matches!(self.phase, Phase::Live(_) | Phase::Paused(_)) {
+                let pause = matches!(self.phase, Phase::Live(_));
                 if ui
                     .button(if pause { "Pause share" } else { "Resume share" })
                     .clicked()
@@ -367,8 +379,10 @@ impl Controls {
                     return Some(VoiceCommand::StopShare);
                 }
             }
-            if matches!(self.phase, Phase::Live | Phase::Paused | Phase::Starting)
-                && ui.button("Stop sharing").clicked()
+            if matches!(
+                self.phase,
+                Phase::Live(_) | Phase::Paused(_) | Phase::Starting
+            ) && ui.button("Stop sharing").clicked()
             {
                 self.phase.apply(Event::Stop);
                 return Some(VoiceCommand::StopShare);
@@ -419,7 +433,7 @@ mod tests {
     #[test]
     fn switch_cancel_and_failure_clear_audio_consent() {
         let mut controls = Controls {
-            phase: Phase::Live,
+            phase: Phase::Live(VideoCodecId::Vp8),
             sound: Sound::Selected(application()),
             ..Default::default()
         };
@@ -453,12 +467,12 @@ mod tests {
         phase.apply(Submit);
         phase.apply(Status(S::Starting));
         assert!(matches!(phase, Phase::Starting));
-        phase.apply(Status(S::Live));
-        assert!(matches!(phase, Phase::Live));
-        phase.apply(Status(S::Paused));
-        assert!(matches!(phase, Phase::Paused));
-        phase.apply(Status(S::Live));
-        assert!(matches!(phase, Phase::Live));
+        phase.apply(Status(S::Live(VideoCodecId::H264)));
+        assert!(matches!(phase, Phase::Live(_)));
+        phase.apply(Status(S::Paused(VideoCodecId::H264)));
+        assert!(matches!(phase, Phase::Paused(_)));
+        phase.apply(Status(S::Live(VideoCodecId::H264)));
+        assert!(matches!(phase, Phase::Live(_)));
         phase.apply(Switch);
         phase.apply(Status(S::Stopping));
         assert!(matches!(phase, Phase::Switching));
@@ -477,10 +491,14 @@ mod tests {
         assert!(tx.send(()).is_err());
         phase.apply(Submit);
         assert!(matches!(phase, Phase::Idle));
-        for initial in [Phase::<()>::Starting, Phase::Live, Phase::Paused] {
+        for initial in [
+            Phase::<()>::Starting,
+            Phase::Live(VideoCodecId::Vp8),
+            Phase::Paused(VideoCodecId::Vp8),
+        ] {
             let mut phase = initial;
             phase.apply(Stop);
-            phase.apply(Status(S::Live));
+            phase.apply(Status(S::Live(VideoCodecId::H264)));
             assert!(matches!(phase, Phase::Stopping));
             phase.apply(Status(S::Idle));
             assert!(matches!(phase, Phase::Idle));

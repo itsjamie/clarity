@@ -214,6 +214,7 @@ async fn main() {
                     source:Box::new(clarity_client::SourceConfig::Synthetic(clarity_client::SyntheticSource{
                         width:640,height:360,frame_rate:15
                     })),motion:action=="motion",
+                    encoding:if action=="share" {ScreenEncoding::Vp8} else {ScreenEncoding::Auto},
                     audio:if action=="sound" {ShareAudio::TestTone} else {ShareAudio::Off}
                 })),
                 Some("pause-screen")=>assert!(call.send(VoiceCommand::PauseShare(true))),

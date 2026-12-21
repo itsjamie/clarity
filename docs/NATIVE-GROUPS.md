@@ -173,6 +173,13 @@ are audible, potentially including other tabs. Linux shares one PipeWire
 playback stream. Clarity and Discord are filtered from the list. If the
 selection disappears before capture starts, choose a source again.
 
+Leave **Encoder** on **Auto** to use hardware H.264 where available.
+Clarity probes NVENC and, on Windows, hardware Media Foundation. If
+neither works, or the hardware encoder fails to start sending packets,
+Auto retries with software VP8. If someone cannot decode H.264,
+stop the share, select **VP8** and share again. The call shows the
+active codec during sharing and pause.
+
 Choose **Text** or **Motion** and select **Share screen**. Pick a
 display or window on Windows or use the system picker on Linux.
 Everyone in the call can watch and hear included sound.
@@ -189,7 +196,7 @@ choose a source again.
 #### Watch a screen
 
 Choose **Watch** beside a participant sharing their screen. You can
-watch two screens at once. The desktop client receives VP8 video and
+watch two screens at once. The desktop client receives VP8 or H.264 video and
 optional shared sound alongside the call's microphone audio.
 
 When the presenter includes sound, adjust **Screen audio** between 0%

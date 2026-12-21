@@ -1,6 +1,6 @@
 use super::*;
 use crate::audio_apps::{self, AudioApplication, DefaultAudioDecision, NoAudioReason};
-use clarity_media::{ScreenSender, SourceConfig};
+use clarity_media::{ScreenSender, SourceConfig, VideoCodecId};
 
 /// A group share may include one selected playback stream. Whole-system
 /// audio would include the call itself. TestTone requires synthetic video.
@@ -71,8 +71,8 @@ impl ShareAudio {
 pub enum ShareStatus {
     Idle,
     Starting,
-    Live,
-    Paused,
+    Live(VideoCodecId),
+    Paused(VideoCodecId),
     Stopping,
     Failed,
 }
@@ -86,7 +86,7 @@ pub(super) enum Pending {
 }
 
 impl Pending {
-    fn request(&self) -> Out {
+    fn request(&self, codec: VideoCodecId) -> Out {
         let (cid, name, kind, source) = match self {
             Self::Video { cid, .. } => (
                 cid,
@@ -107,6 +107,15 @@ impl Pending {
             r#type: kind.into(),
             source: source.into(),
             disable_red: kind == lk::TrackType::Audio,
+            simulcast_codecs: if kind == lk::TrackType::Video {
+                vec![lk::SimulcastCodec {
+                    cid: cid.clone(),
+                    codec: codec.id().into(),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         })
     }
@@ -114,6 +123,7 @@ impl Pending {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Tracks {
+    codec: VideoCodecId,
     video: String,
     sound: Option<String>,
 }
@@ -134,8 +144,9 @@ impl Tracks {
 pub(super) enum Share<T = ScreenSender> {
     #[default]
     Idle,
-    Waiting(Box<SourceConfig>, bool, ShareAudio),
+    Waiting(Box<SourceConfig>, bool, ShareAudio, ScreenEncoding),
     Announcing {
+        codec: VideoCodecId,
         pending: Pending,
         offer: String,
         track: Intent<T>,
@@ -171,8 +182,8 @@ impl<T> Share<T> {
                 track: Intent::Publish(_),
                 ..
             } => ShareStatus::Starting,
-            Self::Live(..) => ShareStatus::Live,
-            Self::Paused(..) => ShareStatus::Paused,
+            Self::Live(ids, _) => ShareStatus::Live(ids.codec),
+            Self::Paused(ids, _) => ShareStatus::Paused(ids.codec),
             _ => ShareStatus::Stopping,
         }
     }
@@ -187,7 +198,7 @@ impl<T> Share<T> {
     }
 
     pub(super) fn published(&mut self, id: &str, sid: String) -> Result<Out> {
-        let Self::Announcing { pending, .. } = self else {
+        let Self::Announcing { pending, codec, .. } = self else {
             return Err(INVALID);
         };
         if sid.is_empty() {
@@ -197,14 +208,16 @@ impl<T> Share<T> {
             Pending::Video { cid, sound } if cid == id => {
                 if let Some(cid) = sound.take() {
                     *pending = Pending::Sound { cid, video: sid };
-                    return Ok(pending.request());
+                    return Ok(pending.request(*codec));
                 }
                 Tracks {
+                    codec: *codec,
                     video: sid,
                     sound: None,
                 }
             }
             Pending::Sound { cid, video } if cid == id && video != &sid => Tracks {
+                codec: *codec,
                 video: std::mem::take(video),
                 sound: Some(sid),
             },
@@ -267,11 +280,13 @@ impl<T> Share<T> {
             Self::Waiting(..) => Self::Idle,
             Self::Announcing {
                 pending,
+                codec,
                 offer,
                 track: Intent::Publish(tx),
                 until,
             } => Self::Announcing {
                 pending,
+                codec,
                 offer,
                 track: Intent::Cancel(tx),
                 until,
@@ -302,14 +317,17 @@ impl Share {
         socket: &mut Socket,
         publisher: &VoicePublisher,
     ) -> Result<ShareStatus> {
-        let Self::Waiting(source, motion, audio) = std::mem::take(self) else {
+        let Self::Waiting(source, motion, audio, encoding) = std::mem::take(self) else {
             return Err(INVALID);
+        };
+        let Ok(encoder) = encoding.prepare(motion).await else {
+            return Ok(ShareStatus::Failed);
         };
         let Ok(audio) = audio.target(&source).await else {
             return Ok(ShareStatus::Failed);
         };
         let with_sound = audio.is_some();
-        let Ok((tx, offer)) = publisher.start_screen(*source, motion, audio).await else {
+        let Ok((tx, offer)) = publisher.start_screen(*source, audio, encoder).await else {
             return Ok(ShareStatus::Failed);
         };
         let track = |prefix: &str| {
@@ -327,9 +345,10 @@ impl Share {
                 .then(|| track("msid:clarity-sound "))
                 .transpose()?,
         };
-        send(socket, pending.request()).await?;
+        send(socket, pending.request(tx.codec())).await?;
         *self = Self::Announcing {
             pending,
+            codec: tx.codec(),
             offer,
             track: Intent::Publish(tx),
             until: Instant::now() + WAIT,
@@ -442,6 +461,7 @@ mod tests {
 
     fn announcing(until: Instant) -> Share<u8> {
         Share::Announcing {
+            codec: VideoCodecId::Vp8,
             pending: Pending::Video {
                 cid: "current".into(),
                 sound: None,
@@ -454,7 +474,12 @@ mod tests {
 
     #[test]
     fn cancel_before_ice_discards_the_source() {
-        let mut share = Share::<u8>::Waiting(Box::new(SourceConfig::Idle), false, ShareAudio::Off);
+        let mut share = Share::<u8>::Waiting(
+            Box::new(SourceConfig::Idle),
+            false,
+            ShareAudio::Off,
+            ScreenEncoding::Auto,
+        );
         assert_eq!(share.status(), ShareStatus::Starting);
         assert_eq!(share.cancel(), None);
         assert_eq!(share.status(), ShareStatus::Idle);
@@ -476,7 +501,7 @@ mod tests {
         assert!(share.expired(until));
         assert_eq!(share.status(), ShareStatus::Starting);
         assert_eq!(share.answered().unwrap(), None);
-        assert_eq!(share.status(), ShareStatus::Live);
+        assert_eq!(share.status(), ShareStatus::Live(VideoCodecId::Vp8));
         assert!(share.owns("sid"));
         assert!(!share.owns("old"));
         assert!(!share.expired(until));
@@ -484,25 +509,27 @@ mod tests {
             share.pause(true),
             Some((
                 &Tracks {
+                    codec: VideoCodecId::Vp8,
                     video: "sid".into(),
                     sound: None
                 },
                 &7
             ))
         );
-        assert_eq!(share.status(), ShareStatus::Paused);
+        assert_eq!(share.status(), ShareStatus::Paused(VideoCodecId::Vp8));
         assert_eq!(share.pause(true), None);
         assert_eq!(
             share.pause(false),
             Some((
                 &Tracks {
+                    codec: VideoCodecId::Vp8,
                     video: "sid".into(),
                     sound: None
                 },
                 &7
             ))
         );
-        assert_eq!(share.status(), ShareStatus::Live);
+        assert_eq!(share.status(), ShareStatus::Live(VideoCodecId::Vp8));
         assert_eq!(share.cancel(), Some(7));
     }
 
@@ -511,6 +538,7 @@ mod tests {
         for cancel in [false, true] {
             let until = Instant::now() + WAIT;
             let mut share = Share::Announcing {
+                codec: VideoCodecId::Vp8,
                 pending: Pending::Video {
                     cid: "v".into(),
                     sound: Some("a".into()),

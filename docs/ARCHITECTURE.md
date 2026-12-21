@@ -25,12 +25,15 @@ Both clients request microphone audio explicitly. Both can publish a
 screen on the same connection. Browsers can include display audio. Desktop can
 send one selected application on a separate Opus track. The publisher
 rechecks the selection after ICE and avoids a system mix during calls.
-Desktop uses one software VP8 layer up to 1080p, targeting 30 fps
+Desktop sends one layer using hardware H.264 when available or
+software VP8. The first video line advertises both usable payloads
+because LiveKit derives its bundled codec map from that line even
+after it becomes inactive. Capture supports up to 1080p, targeting 30 fps
 for Text and 60 fps for Motion. A separate capture pipeline isolates
 source loss from the microphone. Each viewer
 selects up to two video publication IDs. Both clients pair audio by
 the presenter's call identity and mix it separately from speech. Native
-viewers request VP8 video and optional Opus sound only for watched
+viewers request VP8 or H.264 video and optional Opus sound only for watched
 screens. The native mixer checks each audio publication against the
 subscriber offer and the current roster. Each decoded frame
 must match the selected participant and publication in the current

@@ -559,7 +559,12 @@ There is no automatic redial. The next user action can open a new socket.
   A direct local candidate ends the attempt. Relay candidate notifications
   are diagnostic only and never advance the ICE state.
 - [Native share](../crates/clarity-client/src/voice/share.rs) waits for
-  publisher ICE and revalidates any selected audio source. Pending Video
+  publisher ICE, prepares the encoder and revalidates any selected audio
+  source. Auto prefers a working hardware H.264 encoder and falls back
+  to VP8. Explicit VP8 stays on software. Live and Paused carry the
+  actual codec. Before announcement, a failed hardware start retries
+  the same source once with software. The first encoded RTP packet
+  confirms startup. Later errors retire only the affected share. Pending Video
   waits for a matching acknowledgement. With sound, Pending Sound retains
   the video ID while registering a second track. Both use the same
   deadline. The final acknowledgement sends a single offer. The answer makes it Live. Pause gates frames
@@ -667,7 +672,11 @@ There is no automatic redial. The next user action can open a new socket.
   Mute preserves the previous level. Audio replacement cancels a drag.
   [Media routing](../crates/clarity-media/src/voice_rx/screens.rs) checks
   both the latest subscriber offer and the selected participant and
-  publication before delivering a decoded frame.
+  publication before delivering a decoded frame. On a retained pad,
+  a replacement publication must match an SSRC in the latest offer.
+  The decoder is isolated from the voice bus and replaced when the
+  publication or encoding changes. Late frames keep the original
+  publication identity. Keyframe requests travel back to WebRTC.
 - [Native screen quality](../crates/clarity-client/src/voice/quality.rs)
   starts Auto for each new subscription. A loss estimate of at least 5%
   limits that screen, or all automatic screens for audible microphone

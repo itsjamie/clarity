@@ -480,13 +480,7 @@ fn wire(
             .field("encoding-name", "OPUS")
             .field("clock-rate", 48000i32)
             .build();
-        caps.make_mut().append(
-            gst::Caps::builder("application/x-rtp")
-                .field("media", "video")
-                .field("encoding-name", "VP8")
-                .field("clock-rate", 90000i32)
-                .build(),
-        );
+        screens::append_codecs(caps.make_mut());
         transceiver.set_property("codec-preferences", caps);
         None
     });

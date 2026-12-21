@@ -1,8 +1,40 @@
 use super::*;
 use crate::{
-    CaptureStream, SourceConfig,
+    CaptureStream, SourceConfig, VideoCodecId,
     broadcast::{build_source_head, wire_caps_notify},
 };
+
+/// Auto prefers a working hardware H.264 encoder. VP8 is available for
+/// calls with viewers that cannot decode H.264.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenEncoding {
+    #[default]
+    Auto,
+    Vp8,
+}
+
+/// Probe on the blocking pool before the final app identity check. The
+/// first offer includes all usable payloads, even when starting on VP8.
+impl ScreenEncoding {
+    pub async fn prepare(self, motion: bool) -> Result<ScreenEncoder, String> {
+        tokio::task::spawn_blocking(move || {
+            let available = crate::broadcast::group_h264_available();
+            let hardware = if available && self == Self::Auto {
+                crate::broadcast::group_h264(if motion { 6000 } else { 4000 })
+            } else {
+                None
+            };
+            ScreenEncoder { motion, hardware }
+        })
+        .await
+        .map_err(|_| ERROR.into())
+    }
+}
+
+pub struct ScreenEncoder {
+    motion: bool,
+    hardware: Option<Vec<gst::Element>>,
+}
 
 const ERROR: &str = "Screen capture unavailable";
 
@@ -11,22 +43,45 @@ const ERROR: &str = "Screen capture unavailable";
 /// Pause closes both the input and RTP gates. Drop retires both branches
 /// before releasing the capture grant, including on a cancelled offer.
 pub struct ScreenSender {
+    codec: VideoCodecId,
     video: Track,
     sound: Option<Track>,
     _grant: Option<CaptureStream>,
     loss: Mutex<mpsc::UnboundedReceiver<crate::BroadcastEvent>>,
 }
 
+pub(super) struct Branch {
+    bin: gst::Bin,
+    faults: mpsc::UnboundedSender<()>,
+}
+
+impl Branch {
+    pub(super) fn report(&self, source: &gst::Object) -> bool {
+        if source == self.bin.upcast_ref::<gst::Object>() || source.has_as_ancestor(&self.bin) {
+            let _ = self.faults.send(());
+            return true;
+        }
+        false
+    }
+}
+
 struct Track {
+    samples: Option<gst::glib::SignalHandlerId>,
+    first: mpsc::Receiver<()>,
     capture: gst::Pipeline,
     parent: gst::Bin,
-    branch: gst::Bin,
+    branch: Arc<Branch>,
+    faults: Mutex<mpsc::UnboundedReceiver<()>>,
     gate: gst::Element,
     peer: gst::Element,
     pad: gst::Pad,
 }
 
 impl ScreenSender {
+    pub fn codec(&self) -> VideoCodecId {
+        self.codec
+    }
+
     pub fn pause(&self, paused: bool) {
         if let Some(sound) = &self.sound {
             sound.gate.set_property("drop", paused);
@@ -50,16 +105,27 @@ impl Drop for ScreenSender {
 
 impl Track {
     fn lost(&self) -> bool {
-        self.capture.bus().is_some_and(|bus| {
-            bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos])
-                .is_some()
-        })
+        self.faults
+            .lock()
+            .expect("screen faults")
+            .try_recv()
+            .is_ok()
+            || self.capture.bus().is_some_and(|bus| {
+                bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos])
+                    .is_some()
+            })
     }
 }
 
 impl Drop for Track {
     fn drop(&mut self) {
         self.gate.set_property("drop", true);
+        if let Some(id) = self.samples.take() {
+            self.capture
+                .by_name("frames")
+                .expect("capture sink")
+                .disconnect(id);
+        }
         self.pad
             .property::<rtc::WebRTCRTPTransceiver>("transceiver")
             .set_property("direction", rtc::WebRTCRTPTransceiverDirection::Inactive);
@@ -67,8 +133,8 @@ impl Drop for Track {
             let _ = src.unlink(&self.pad);
         }
         self.peer.release_request_pad(&self.pad);
-        let _ = self.branch.set_state(gst::State::Null);
-        let _ = self.parent.remove(&self.branch);
+        let _ = self.branch.bin.set_state(gst::State::Null);
+        let _ = self.parent.remove(&self.branch.bin);
         let _ = self.capture.set_state(gst::State::Null);
     }
 }
@@ -116,8 +182,8 @@ impl VoicePublisher {
     pub async fn start_screen(
         &self,
         source: SourceConfig,
-        motion: bool,
         audio: Option<String>,
+        encoder: ScreenEncoder,
     ) -> Result<(ScreenSender, String), String> {
         if matches!(source, SourceConfig::Idle)
             || self
@@ -125,8 +191,9 @@ impl VoicePublisher {
                 .property::<rtc::WebRTCPeerConnectionState>("connection-state")
                 != rtc::WebRTCPeerConnectionState::Connected
         {
-            return Err(ERROR.into());
+            return Err("Screen requires connected publisher".into());
         }
+        let ScreenEncoder { motion, hardware } = encoder;
         let input = audio
             .as_deref()
             .map(|target| sound_source(matches!(source, SourceConfig::Synthetic(_)), target))
@@ -148,47 +215,103 @@ impl VoicePublisher {
             .ok_or(ERROR)?
             .link(&capture.by_name("raw").ok_or(ERROR)?)
             .map_err(|_| ERROR)?;
+        let kbps = if motion { 6000 } else { 4000 };
         wire_caps_notify(
             &head,
             &capture.by_name("normalize").ok_or(ERROR)?,
-            "I420",
+            if hardware.is_some() { "NV12" } else { "I420" },
             (1920, 1080),
             fps,
         )
         .map_err(|_| ERROR)?;
-        let branch = gst::parse::bin_from_description(
-            "appsrc name=feed is-live=true format=time do-timestamp=true max-buffers=2 leaky-type=downstream \
-             ! vp8enc name=encoder deadline=1 cpu-used=8 threads=4 end-usage=cbr keyframe-max-dist=60 \
-             ! rtpvp8pay pt=96 picture-id-mode=15-bit \
-             ! application/x-rtp,media=video,encoding-name=VP8,clock-rate=90000,payload=96 \
-             ! valve name=gate",
-            true,
-        ).map_err(|_| ERROR)?;
-        branch.by_name("encoder").ok_or(ERROR)?.set_property(
-            "target-bitrate",
-            if motion { 6_000_000i32 } else { 4_000_000i32 },
-        );
-        let video = self.attach(capture, branch, "clarity-screen")?;
+        // A probe cannot reserve a hardware session. If the driver
+        // refuses this encoder, retire it before announcing any track.
+        // Retry the same selected source with software, never a new grant.
+        let accelerated = if let Some(chain) = hardware {
+            self.try_hardware(capture.clone(), chain).await.ok()
+        } else {
+            None
+        };
+        let (codec, video) = if let Some(track) = accelerated {
+            (VideoCodecId::H264, track)
+        } else {
+            let branch = gst::parse::bin_from_description(
+                "appsrc name=feed is-live=true format=time do-timestamp=true max-buffers=2 leaky-type=downstream \
+                 ! videoconvert ! vp8enc name=encoder deadline=1 cpu-used=8 threads=4 end-usage=cbr keyframe-max-dist=60 \
+                 ! rtpvp8pay pt=96 picture-id-mode=15-bit \
+                 ! application/x-rtp,media=video,encoding-name=VP8,clock-rate=90000,payload=96 \
+                 ! valve name=gate",
+                true,
+            ).map_err(|_| ERROR)?;
+            branch
+                .by_name("encoder")
+                .ok_or(ERROR)?
+                .set_property("target-bitrate", kbps * 1000);
+            (
+                VideoCodecId::Vp8,
+                self.attach(capture, branch, "clarity-screen")
+                    .map_err(|_| "VP8 attach failed")?,
+            )
+        };
         let sound = input.map(|input| self.attach_sound(input)).transpose()?;
-        let sender = ScreenSender {
+        let mut sender = ScreenSender {
+            codec,
             video,
             sound,
             _grant: grant,
             loss: Mutex::new(loss),
         };
+        if codec == VideoCodecId::Vp8 {
+            Self::await_rtp(&mut sender.video).await?;
+        }
+        if let Some(sound) = &mut sender.sound {
+            Self::await_rtp(sound).await?;
+        }
+        if sender.lost() {
+            return Err("Screen input lost during startup".into());
+        }
+        Ok((sender, self.offer().await?))
+    }
+
+    async fn await_rtp(track: &mut Track) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while sender.video.pad.current_caps().is_none()
-            || sender
-                .sound
-                .as_ref()
-                .is_some_and(|t| t.pad.current_caps().is_none())
-        {
-            if sender.lost() || Instant::now() >= deadline {
-                return Err(ERROR.into());
+        while track.pad.current_caps().is_none() || track.first.try_recv().is_err() {
+            if track.lost() {
+                return Err("RTP startup failed".into());
+            }
+            if Instant::now() >= deadline {
+                return Err("RTP startup timed out".into());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        Ok((sender, self.offer().await?))
+        Ok(())
+    }
+
+    async fn try_hardware(
+        &self,
+        capture: gst::Pipeline,
+        chain: Vec<gst::Element>,
+    ) -> Result<Track, String> {
+        let bin = gst::Bin::new();
+        let feed = gst::parse::launch("appsrc name=feed is-live=true format=time do-timestamp=true max-buffers=2 leaky-type=downstream").map_err(|_| ERROR)?;
+        let gate = gst::ElementFactory::make("valve")
+            .name("gate")
+            .build()
+            .map_err(|_| ERROR)?;
+        let elements: Vec<_> = std::iter::once(feed)
+            .chain(chain)
+            .chain([gate.clone()])
+            .collect();
+        bin.add_many(&elements).map_err(|_| ERROR)?;
+        gst::Element::link_many(&elements).map_err(|_| ERROR)?;
+        let src = gst::GhostPad::builder_with_target(&gate.static_pad("src").ok_or(ERROR)?)
+            .map_err(|_| ERROR)?
+            .name("src")
+            .build();
+        bin.add_pad(&src).map_err(|_| ERROR)?;
+        let mut track = self.attach(capture, bin, "clarity-screen")?;
+        Self::await_rtp(&mut track).await?;
+        Ok(track)
     }
 
     fn attach_sound(&self, input: gst::Element) -> Result<Track, String> {
@@ -221,7 +344,7 @@ impl VoicePublisher {
         let output = branch.static_pad("src").ok_or(ERROR)?;
         let frames = capture.by_name("frames").ok_or(ERROR)?;
         let input_gate = gate.clone();
-        frames.connect("new-sample", false, move |args| {
+        let samples = frames.connect("new-sample", false, move |args| {
             let sink = args[0].get::<gst::Element>().ok()?;
             let sample = sink.emit_by_name::<gst::Sample>("pull-sample", &[]);
             if !input_gate.property::<bool>("drop")
@@ -238,7 +361,28 @@ impl VoicePublisher {
             Some(gst::FlowReturn::Ok.to_value())
         });
         let pad = self.peer.request_pad_simple("sink_%u").ok_or(ERROR)?;
+        let (first, ready) = mpsc::channel(1);
+        output.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            move |_, _| {
+                let _ = first.try_send(());
+                gst::PadProbeReturn::Remove
+            },
+        );
+        let (faults, rx) = mpsc::unbounded_channel();
+        let branch = Arc::new(Branch {
+            bin: branch,
+            faults,
+        });
+        {
+            let mut screens = self.capture.screens.lock().expect("screen branches");
+            screens.retain(|entry| entry.strong_count() > 0);
+            screens.push(Arc::downgrade(&branch));
+        }
         let sender = Track {
+            samples: Some(samples),
+            first: ready,
+            faults: Mutex::new(rx),
             capture,
             parent: self.capture.bin.clone(),
             branch,
@@ -251,13 +395,17 @@ impl VoicePublisher {
             .pad
             .property::<rtc::WebRTCRTPTransceiver>("transceiver")
             .set_property("direction", rtc::WebRTCRTPTransceiverDirection::Sendonly);
-        sender.parent.add(&sender.branch).map_err(|_| ERROR)?;
+        sender.parent.add(&sender.branch.bin).map_err(|_| ERROR)?;
         output.link(&sender.pad).map_err(|_| ERROR)?;
-        sender.branch.sync_state_with_parent().map_err(|_| ERROR)?;
+        sender
+            .branch
+            .bin
+            .sync_state_with_parent()
+            .map_err(|_| "Screen encoder activation failed")?;
         sender
             .capture
             .set_state(gst::State::Playing)
-            .map_err(|_| ERROR)?;
+            .map_err(|_| "Screen input activation failed")?;
         Ok(sender)
     }
 
@@ -314,27 +462,67 @@ mod tests {
         })
         .await
         .unwrap();
-        for motion in [false, true] {
+        for (motion, simulate_busy) in [(false, false), (true, false), (false, true)] {
             let source = SourceConfig::Synthetic(crate::SyntheticSource {
                 width: 320,
                 height: 180,
                 frame_rate: 15,
             });
+            let preference = if motion {
+                ScreenEncoding::Auto
+            } else {
+                ScreenEncoding::Vp8
+            };
+            let mut encoder = preference.prepare(motion).await.unwrap();
+            if simulate_busy {
+                let failed = gst::parse::bin_from_description(
+                    "identity error-after=1 ! videoconvert ! vp8enc deadline=1 ! rtpvp8pay",
+                    true,
+                )
+                .unwrap();
+                encoder.hardware = Some(vec![failed.upcast()]);
+            }
             let (screen, sdp) = publisher
-                .start_screen(source, motion, motion.then(|| "test-tone".into()))
+                .start_screen(source, motion.then(|| "test-tone".into()), encoder)
                 .await
                 .unwrap();
+            if !motion {
+                assert_eq!(screen.codec(), VideoCodecId::Vp8);
+            }
+            if crate::broadcast::group_h264_available() {
+                let first = sdp.lines().find(|l| l.starts_with("m=video ")).unwrap();
+                assert!(
+                    first.ends_with(" 96 102"),
+                    "first payload map must survive switching"
+                );
+            } else {
+                assert_eq!(screen.codec(), VideoCodecId::Vp8);
+            }
             assert!(sdp.contains("msid:clarity-screen "));
             assert!(sdp.contains("msid:clarity-voice "));
             assert_eq!(sdp.contains("msid:clarity-sound "), motion);
             assert_eq!(
                 sdp.matches("rtpmap:111 OPUS/48000/2").count(),
-                if motion { 2 } else { 1 }
+                if motion || simulate_busy { 2 } else { 1 }
             );
+            // Supply LiveKit's subscriber-side identity while retaining
+            // the negotiated media, payload types and actual SSRCs.
+            let sink = crate::FrameSink::default();
+            viewer.set_screens(vec![("peer".into(), "TR_screen".into(), sink.clone())]);
+            let routed = sdp.replace("msid:clarity-screen ", "msid:peer|TR_screen ");
             publisher
-                .answer(&viewer.answer(&sdp).await.unwrap())
+                .answer(&viewer.answer(&routed).await.unwrap())
                 .await
                 .unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while sink.lock().unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing {:?} frame", screen.codec()));
+            let frame = sink.lock().unwrap().take().unwrap();
+            assert_eq!((frame.width, frame.height), (320, 180));
             screen.pause(true);
             assert!(screen.video.gate.property::<bool>("drop"));
             if let Some(sound) = &screen.sound {
@@ -347,6 +535,10 @@ mod tests {
                 audio.bus().unwrap().post(gst::message::Eos::new()).unwrap();
                 assert!(screen.lost());
             }
+            let encoder = screen.video.branch.bin.by_name("feed").unwrap();
+            gst::element_error!(encoder, gst::StreamError::Encode, ("test screen failure"));
+            assert!(screen.lost());
+            assert!(publisher.open_gain(), "screen failure must preserve voice");
             let sdp = publisher.remove_screen(screen).await.unwrap();
             assert_eq!(pipeline.current_state(), gst::State::Null);
             if let Some(audio) = audio {

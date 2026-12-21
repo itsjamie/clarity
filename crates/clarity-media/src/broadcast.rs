@@ -278,7 +278,6 @@ impl VideoCodec {
 
     /// Some drivers register an encoder even when the adapter cannot open it.
     /// Exercise the same encoder settings, browser profile and packetizer as a viewer.
-    #[cfg(windows)]
     fn probe_h264(self) -> bool {
         let Ok((chain, _)) = self.build_encode(2_000, 96) else {
             return false;
@@ -595,6 +594,47 @@ impl VideoCodec {
         chain.push(caps);
         Ok((chain, encoder))
     }
+}
+
+/// Group publishers use one upstream layer. Use the same constrained
+/// baseline profile, zero-latency settings and SPS/PPS repetition as guest
+/// rooms. Group calls negotiate their own RTP extensions.
+pub(super) fn group_h264_available() -> bool {
+    let codec = VideoCodec::resolve(VideoCodecId::H264);
+    if !codec.is_available() {
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*PROBED.get_or_init(|| codec.probe_h264()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn group_h264(kbps: u32) -> Option<Vec<gst::Element>> {
+    let (chain, encoder) = VideoCodec::resolve(VideoCodecId::H264)
+        .build_encode(kbps, 102)
+        .ok()?;
+    if encoder
+        .find_property("gop-size")
+        .is_some_and(|p| p.value_type() == i32::static_type())
+    {
+        encoder.set_property("gop-size", 60i32);
+    }
+    chain.last()?.set_property(
+        "caps",
+        gst::Caps::builder("application/x-rtp")
+            .field("media", "video")
+            .field("encoding-name", "H264")
+            .field("clock-rate", 90000i32)
+            .field("payload", 102i32)
+            .field("packetization-mode", "1")
+            .build(),
+    );
+    Some(chain)
 }
 
 /// A locally generated test pattern with a burned-in timestamp; everything

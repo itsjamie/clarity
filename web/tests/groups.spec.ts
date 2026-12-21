@@ -846,12 +846,31 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   const nativeScreen = async (command: 'share' | 'motion' | 'sound') => {
     const mark = read().length;
     peer.stdin.write(command + '\n');
-    await wait('Sharing(Live)', mark);
+    await wait('Sharing(Live(', mark);
+    const codec = read().slice(mark).includes('Sharing(Live(H264))') ? 'H264' : 'VP8';
+    if (command === 'share') expect(codec).toBe('VP8');
+    else if (process.env.CLARITY_EXPECT_H264 === '1') expect(codec).toBe('H264');
     const account = await watchNewShare(page);
     const video = page.getByLabel('Screen from ' + account);
     const frames = () => video.evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);
     await expect(video).toBeVisible();
     await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
+    await expect.poll(() => video.evaluate(async (v: HTMLVideoElement) => {
+      const stream = v.srcObject;
+      if (!(stream instanceof MediaStream)) return;
+      const id = stream.getVideoTracks()[0]?.id;
+      for (const pc of (window as unknown as { peers: RTCPeerConnection[] }).peers) {
+        if (pc.connectionState !== 'connected') continue;
+        const stats: ReadonlyMap<string, {
+          type: string; trackIdentifier?: string; framesDecoded?: number; codecId?: string; mimeType?: string;
+        }> = await pc.getStats();
+        for (const row of stats.values()) {
+          if (row.type === 'inbound-rtp' && row.trackIdentifier === id && row.codecId && (row.framesDecoded ?? 0) > 2) {
+            return stats.get(row.codecId)?.mimeType;
+          }
+        }
+      }
+    })).toBe('video/' + codec);
     if (command === 'sound') {
       const volume = page.getByRole('slider', { name: 'Screen volume for ' + account });
       const speech = page.getByRole('slider', { name: 'Volume for ' + account, exact: true });
@@ -869,7 +888,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     if (command !== 'motion') {
       if (command === 'share') expect(await receivedEnergy(page)).toBe(0);
       peer.stdin.write('pause-screen\n');
-      await wait('Sharing(Paused)', mark);
+      await wait('Sharing(Paused(', mark);
       await expect(video).toHaveCount(0);
       if (command === 'sound') {
         await expect.poll(() => tone(880)).toBe(false);
@@ -920,6 +939,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     // Exceed both the first signaling heartbeat deadline and the lab's
     // initial TURN lifetime before starting native capture.
     await page.waitForTimeout(21_000);
+    await nativeScreen('motion');
     await nativeScreen('share');
     await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
     await wait('Audio');
