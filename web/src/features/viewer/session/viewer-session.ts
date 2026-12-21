@@ -338,8 +338,8 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
         this.#dispatch({ type: 'offer' });
         try {
           await this.#peer?.acceptOffer(message.sourcePeerId, message.sdp, message.iceRestart);
-        } catch (error) {
-          this.#diagnostics.record('offer.failed', { message: errorMessage(error) });
+        } catch {
+          this.#diagnostics.record('offer.failed');
         }
         break;
       case 'signal:ice-candidate':
@@ -349,8 +349,8 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
             sdpMid: message.sdpMid,
             sdpMLineIndex: message.sdpMLineIndex,
           });
-        } catch (error) {
-          this.#diagnostics.record('remote-candidate.failed', { message: errorMessage(error) });
+        } catch {
+          this.#diagnostics.record('remote-candidate.failed');
         }
         break;
       case 'ice:configuration':
@@ -413,7 +413,6 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
     const tracked = message.requestId !== null && this.#sentRequestIds.delete(message.requestId);
     this.#diagnostics.record(tracked ? 'signal.rejected' : 'server.error', {
       code: message.code,
-      message: message.message,
     });
   }
 
@@ -535,8 +534,4 @@ function roomOf(snapshot: RoomSnapshot): ViewerRoom {
 
 function identityReady(): boolean {
   return identityStore.getSnapshot().status === 'ready';
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

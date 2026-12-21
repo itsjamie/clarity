@@ -6,7 +6,16 @@ Presenter peer cards show connection/ICE state, direct or TURN relay path, measu
 
 Viewer HUD values come from inbound RTP and the selected ICE candidate pair. `Unavailable` means the browser omitted that statistic; it is not converted into zero. Bitrate is calculated from byte-counter deltas rather than the cumulative counter.
 
-The Advanced diagnostics export is deliberately sanitized. It removes secret/token/credential/SDP/candidate/address/IP/URL-shaped fields and bounds the event history. It is useful for state timelines, not raw ICE troubleshooting.
+Browser diagnostics retain a bounded timeline, event names and signaling
+error codes. They omit free-form browser and server errors, which can echo
+signaling input. The collector also filters sensitive fields such as
+credentials, SDP, candidates, device labels, display names and room IDs.
+
+Desktop **Export redacted report** saves a new JSON file in Downloads.
+The presenter report includes each viewer's transport measurements without
+their names or peer IDs. Neither desktop role exports room codes or invite
+links. Review reports before sharing them. Media dimensions, codecs,
+timing and the number of viewers can still distinguish a session.
 
 ## Troubleshooting order
 

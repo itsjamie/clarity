@@ -545,6 +545,10 @@ group voice capacity, trial outcome or cost.
 
 ## Implemented and reviewed
 
+- [x] [Diagnostic export privacy](WEBRTC-DIAGNOSTICS.md). Desktop tests
+  verified that presenter and viewer reports omit names, peer identifiers
+  and room codes while retaining measurements. Browser tests verified
+  nested identity and error text filtering while retaining error codes.
 - [x] Enforce server-derived room deadlines and a 60-second recovery budget
   in browser and native clients. Detect silent links and release capture,
   replacement tracks, peers and stored credentials on terminal transitions.

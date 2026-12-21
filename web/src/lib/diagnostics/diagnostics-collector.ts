@@ -43,7 +43,8 @@ export interface DiagnosticsExport {
   events: DiagnosticEvent[];
 }
 
-const SENSITIVE_KEY = /secret|token|credential|password|sdp|candidate|address|ip|url/iu;
+// Error text can echo signaling input, SDP lines or local device names.
+const SENSITIVE_KEY = /secret|token|credential|password|sdp|candidate|address|ip|url|message$|name$|deviceLabel$|(?:peer|room|device|group|request)Id$|roomCode$/iu;
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/gu;
 const IPV6 = /\b[\da-f]{0,4}(?::[\da-f]{0,4}){2,}\b/giu;
 

@@ -518,8 +518,7 @@ fn loss_percent(lost: Option<i64>, total: Option<u64>) -> (String, bool) {
     }
 }
 
-/// The diagnostics footer: writes the shareable JSON report — room codes and
-/// transport stats only, no addresses and no secrets — and shows where it went.
+/// The diagnostics footer writes a shareable JSON report and shows where it went.
 fn export_section(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     ui.add_space(12.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
@@ -562,72 +561,78 @@ fn export_section(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 }
 
 /// Writes the redacted diagnostics report to the configured Downloads folder.
-/// Redaction is by construction: only fields listed here are emitted, and the
-/// viewer URL (whose fragment carries the room secret) is never among them.
+/// Both roles export measurements without room codes, URLs or viewer names.
 fn write_report(state: &AppState) -> Result<std::path::PathBuf, String> {
-    let sharing_label = |sharing: SharingState| match sharing {
-        SharingState::Idle => "idle",
-        SharingState::Live => "live",
-        SharingState::Paused => "paused",
-    };
-    let history = |history: &crate::state::BitrateHistory| {
-        history
-            .samples()
-            .iter()
-            .map(|(_, kbps)| *kbps)
-            .collect::<Vec<u32>>()
-    };
-    let report = if let Some(view) = state.session.hosting() {
-        let open = view.open();
-        serde_json::json!({
-            "role": "presenter",
-            "room": open.map(|open| short_code(&open.room_id)),
-            "sharing": view.sharing().map(sharing_label),
-            "expiresInSeconds": view.countdown.as_ref().map(|c| c.remaining_seconds()),
-            "forceRelay": state.store.settings.always_relay,
-            "viewers": view.viewers.values().map(|viewer| serde_json::json!({
-                "name": viewer.name,
-                "connected": viewer.connected,
-                "bitrateKbps": viewer.bitrate_kbps,
-                "targetKbps": viewer.target_kbps,
-                "audioTargetKbps": viewer.audio_target_kbps,
-                "roundTripMs": viewer.round_trip_ms,
-                "packetsLost": viewer.packets_lost,
-                "packetsSent": viewer.packets_sent,
-                "codec": viewer.codec,
-            })).collect::<Vec<_>>(),
-            "outgoingKbpsHistory": history(&view.bitrate_history),
-        })
-    } else if let Some(view) = state.session.watching() {
-        serde_json::json!({
-            "role": "viewer",
-            "room": view.room_code.as_deref().map(short_code),
-            "sharing": view.sharing.map(sharing_label),
-            "connected": view.is_live(),
-            "forceRelay": state.store.settings.always_relay,
-            "stream": {
-                "resolution": view.frame_size.map(|(w, h)| format!("{w}x{h}")),
-                "fps": view.fps,
-                "codec": view.codec,
-                "bitrateKbps": view.bitrate_kbps,
-                "roundTripMs": view.round_trip_ms,
-                "packetsLost": view.packets_lost,
-                "audioPacketsLost": view.audio.packets_lost,
-                "audioJitterMs": view.audio.jitter_ms,
-                "audioConcealedSamples": view.audio.concealed_samples,
-                "audioDecodeGaps": view.audio.gaps,
-                "audioDecodedBuffers": view.audio.decoded_buffers,
-                "packetsReceived": view.packets_received,
-            },
-            "audioHistory": view.audio_history.report(std::time::Instant::now()),
-            "incomingKbpsHistory": history(&view.bitrate_history),
-        })
-    } else {
-        return Err("there is no session to report on".to_owned());
+    let force_relay = state.store.settings.always_relay;
+    let report = match &state.session {
+        Session::Hosting { view, .. } => presenter_report(view, force_relay),
+        Session::Watching { view, .. } => viewer_report(view, force_relay),
+        Session::None => return Err("there is no session to report on".to_owned()),
     };
     let body = serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?;
     crate::downloads::save(crate::downloads::Export::Report, &body)
         .map_err(|error| format!("Check your Downloads folder ({error})"))
+}
+
+fn sharing_label(sharing: SharingState) -> &'static str {
+    match sharing {
+        SharingState::Idle => "idle",
+        SharingState::Live => "live",
+        SharingState::Paused => "paused",
+    }
+}
+
+fn history(history: &crate::state::BitrateHistory) -> Vec<u32> {
+    history
+        .samples()
+        .iter()
+        .map(|(_, kbps)| *kbps)
+        .collect::<Vec<u32>>()
+}
+
+fn presenter_report(view: &crate::host::PresenterView, force_relay: bool) -> serde_json::Value {
+    serde_json::json!({
+        "role": "presenter",
+        "sharing": view.sharing().map(sharing_label),
+        "expiresInSeconds": view.countdown.as_ref().map(|c| c.remaining_seconds()),
+        "forceRelay": force_relay,
+        "viewers": view.viewers.values().map(|viewer| serde_json::json!({
+            "connected": viewer.connected,
+            "bitrateKbps": viewer.bitrate_kbps,
+            "targetKbps": viewer.target_kbps,
+            "audioTargetKbps": viewer.audio_target_kbps,
+            "roundTripMs": viewer.round_trip_ms,
+            "packetsLost": viewer.packets_lost,
+            "packetsSent": viewer.packets_sent,
+            "codec": viewer.codec,
+        })).collect::<Vec<_>>(),
+        "outgoingKbpsHistory": history(&view.bitrate_history),
+    })
+}
+
+fn viewer_report(view: &crate::watch::ViewerView, force_relay: bool) -> serde_json::Value {
+    serde_json::json!({
+        "role": "viewer",
+        "sharing": view.sharing.map(sharing_label),
+        "connected": view.is_live(),
+        "forceRelay": force_relay,
+        "stream": {
+            "resolution": view.frame_size.map(|(w, h)| format!("{w}x{h}")),
+            "fps": view.fps,
+            "codec": view.codec,
+            "bitrateKbps": view.bitrate_kbps,
+            "roundTripMs": view.round_trip_ms,
+            "packetsLost": view.packets_lost,
+            "audioPacketsLost": view.audio.packets_lost,
+            "audioJitterMs": view.audio.jitter_ms,
+            "audioConcealedSamples": view.audio.concealed_samples,
+            "audioDecodeGaps": view.audio.gaps,
+            "audioDecodedBuffers": view.audio.decoded_buffers,
+            "packetsReceived": view.packets_received,
+        },
+        "audioHistory": view.audio_history.report(std::time::Instant::now()),
+        "incomingKbpsHistory": history(&view.bitrate_history),
+    })
 }
 
 /// A diagnostics tile: a small uppercase label over a large mono value.
@@ -2260,6 +2265,32 @@ fn small_button(
 #[cfg(test)]
 mod tests {
     use super::loss_percent;
+
+    #[test]
+    fn reports_keep_metrics_without_viewer_names_peer_ids_or_room_codes() {
+        let mut host = crate::host::PresenterView::creating(4500);
+        host.viewers.insert(
+            "private-peer".into(),
+            crate::state::ViewerCard {
+                name: "Private viewer".into(),
+                bitrate_kbps: Some(1234),
+                ..Default::default()
+            },
+        );
+        let presenter = super::presenter_report(&host, true);
+        assert_eq!(presenter["viewers"][0]["bitrateKbps"], 1234);
+        assert_eq!(presenter["forceRelay"], true);
+        let mut guest =
+            crate::watch::ViewerView::joining("https://example.org/r/private-room#private-secret");
+        guest.room_code = Some("private-room".into());
+        let viewer = super::viewer_report(&guest, false);
+        assert_eq!(viewer["role"], "viewer");
+        assert!(viewer["stream"].is_object());
+        for report in [presenter, viewer] {
+            assert!(report.get("room").is_none());
+            assert!(!report.to_string().to_lowercase().contains("private"));
+        }
+    }
 
     #[test]
     fn loss_percent_formats_and_flags_high_loss() {

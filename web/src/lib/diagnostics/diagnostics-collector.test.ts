@@ -1,6 +1,17 @@
 import { DiagnosticsCollector, mediaSummary } from './diagnostics-collector';
 
 describe('sanitized diagnostics export', () => {
+  it('keeps diagnostic codes while removing free-form errors and nested identities', () => {
+    const collector = new DiagnosticsCollector();
+    collector.record('offer.failed', { message: 'private signaling input', code: 'invalid_message' });
+    const report = collector.export({
+      roomId: 'private room', roomCode: 'private code',
+      peers: [{ peerId: 'private peer', displayName: 'private viewer', deviceLabel: 'private device' }],
+    });
+    expect(report.events[0]).toMatchObject({ type: 'offer.failed', details: { code: 'invalid_message' } });
+    expect(JSON.stringify(report)).not.toContain('private');
+  });
+
   it('reports audio and video health without raw peer or device metadata', () => {
     const sample = {
       sampledAt: 0, candidatePath: 'direct' as const, bitrate: 1_200_000, roundTripTimeMs: 32,
