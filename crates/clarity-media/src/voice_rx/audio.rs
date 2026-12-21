@@ -35,6 +35,18 @@ impl Binding {
 }
 
 impl Mix {
+    pub(super) fn retire_participant(&mut self, sid: &str) {
+        if let Routing::Group {
+            microphones,
+            screens,
+        } = &mut self.routing
+        {
+            microphones.retain(|(peer, _)| peer != sid);
+            screens.retain(|(peer, _, _)| peer != sid);
+            self.levels.remove(sid);
+        }
+    }
+
     pub(super) fn offer(&mut self, message: &SDPMessage) {
         self.lines = message
             .medias()
@@ -144,6 +156,33 @@ mod tests {
         mix.routing = routes(0);
         assert_eq!(mix.branch_gain("screen"), 0.0);
         assert_eq!(mix.branch_gain("mic"), 0.75);
+    }
+
+    #[test]
+    fn departure_cannot_unmute_a_buffered_microphone_before_pad_removal() {
+        let mut mix = Mix::default();
+        offer(&mut mix, "TR_display");
+        mix.routing = Routing::Group {
+            microphones: vec![
+                ("PA_one".into(), "TR_mic".into()),
+                ("PA_two".into(), "TR_other".into()),
+            ],
+            screens: vec![("PA_one".into(), "TR_display".into(), 80)],
+        };
+        mix.lines.insert(2, ("PA_two".into(), "TR_other".into()));
+        for (line, name) in [(0, "mic"), (1, "screen"), (2, "other")] {
+            mix.bindings
+                .insert(name.into(), mix.binding(line, String::new()));
+        }
+        mix.set_volume("PA_one", 0.0);
+        mix.set_volume("PA_two", 0.5);
+        assert_eq!(mix.branch_gain("mic"), 0.0);
+        assert_eq!(mix.branch_gain("screen"), 0.8);
+        mix.update(|m| m.retire_participant("PA_one"));
+        assert!(!mix.levels.contains_key("PA_one"));
+        assert_eq!(mix.branch_gain("mic"), 0.0);
+        assert_eq!(mix.branch_gain("screen"), 0.0);
+        assert_eq!(mix.branch_gain("other"), 0.5);
     }
 
     #[test]

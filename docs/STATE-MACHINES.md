@@ -806,6 +806,13 @@ There is no automatic redial. The next user action can open a new socket.
   begins Direct for standalone playback. Installing a roster permanently
   enters Group. Each pad binds once to its SDP line, participant and track.
   New offers and roster updates silence unknown or retired bindings.
+  Before a mix change can restore a silent microphone, discard its
+  packet counts and sequence history. Local mute, deafen and loss of
+  routing therefore require a fresh loss baseline on resumption.
+  Positive gain changes preserve the interval for audible microphones.
+  On departure, remove both microphone and screen audio routes in the
+  same mix update that forgets the participant's local volume. Pads still
+  waiting for teardown stay silent.
   Screen audio uses its own gain and never feeds the speech indicator.
   The direct speaker paces the decoder through a bounded 80 ms queue.
   The upstream RTP queue can still shed packets during a stall. The

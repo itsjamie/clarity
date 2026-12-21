@@ -123,6 +123,30 @@ struct Mix {
 }
 
 impl Mix {
+    fn update(&mut self, change: impl FnOnce(&mut Self)) {
+        // A muted pad may keep receiving RTP or stop completely. Before
+        // it can become audible again, discard both its accumulated loss
+        // and its last sequence number. Preserve continuous listeners.
+        for (pad, metrics) in &self.microphones {
+            if self.branch_gain(pad) == 0.0 {
+                *metrics.lock().expect("microphone stats") = metrics::Interval::default();
+            }
+        }
+        change(self);
+    }
+
+    fn sample_speech_loss(&self) -> bool {
+        let mut speech_loss = false;
+        for (pad, metrics) in &self.microphones {
+            let stats = metrics.lock().expect("microphone stats").sample();
+            if self.branch_gain(pad) > 0.0 && stats.loss.is_some_and(|loss| loss.fraction() >= 0.05)
+            {
+                speech_loss = true;
+            }
+        }
+        speech_loss
+    }
+
     fn gain(&self, sid: &str) -> f64 {
         match self.mode {
             OutputMode::Listening => self.levels.get(sid).copied().unwrap_or(1.0),
@@ -291,6 +315,12 @@ impl VoiceReceiver {
         self.update_mix(|mix| mix.set_volume(participant_sid, level));
     }
 
+    /// Forget a departing participant's local gain only as part of
+    /// retiring their microphone and display audio routes.
+    pub fn retire_participant(&self, participant_sid: &str) {
+        self.update_mix(|mix| mix.retire_participant(participant_sid));
+    }
+
     pub fn set_deafened(&self, deafened: bool) {
         self.update_mix(|mix| mix.set_deafened(deafened));
     }
@@ -304,16 +334,7 @@ impl VoiceReceiver {
     /// Drain interval diagnostics and flag any audible microphone with
     /// at least five percent packet loss. Screens use publication IDs.
     pub fn screen_stats(&self) -> (bool, Vec<(String, ScreenStats)>) {
-        let mut speech_loss = false;
-        let mix = self.mix.lock().expect("voice mix");
-        for (pad, metrics) in &mix.microphones {
-            let stats = metrics.lock().expect("microphone stats").sample();
-            if mix.branch_gain(pad) > 0.0 && stats.loss.is_some_and(|loss| loss.fraction() >= 0.05)
-            {
-                speech_loss = true;
-            }
-        }
-        drop(mix);
+        let speech_loss = self.mix.lock().expect("voice mix").sample_speech_loss();
         (speech_loss, self.screens.stats())
     }
 
@@ -334,7 +355,7 @@ impl VoiceReceiver {
     }
 
     fn update_mix(&self, change: impl FnOnce(&mut Mix)) {
-        change(&mut self.mix.lock().expect("voice mix"));
+        self.mix.lock().expect("voice mix").update(change);
         for pad in self.peer.src_pads() {
             if let Some(gain) = self
                 .pipeline

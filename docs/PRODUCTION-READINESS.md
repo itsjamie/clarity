@@ -274,6 +274,17 @@ do not establish a public concurrency or bandwidth guarantee.
   TLS and physical networks were outside this run. The DM reload test
   hit HTTP 429 after other profiles used the same loopback address.
   Running it on a fresh server passed without changing rate limits.
+- [x] Phase 2. Native audio tests reproduced a stale loss signal after
+  unmute. Mute, deafen and route removal now require a fresh baseline.
+  A departing participant loses microphone and display audio routes
+  together with their gain, preventing a temporary return to full
+  volume. Tests checked the remaining listener's gain and loss tracking.
+  Windows enumerated two inputs and three outputs without capture.
+  Three repeat route checks took 118–133 ms after 6.29 s initial discovery.
+- [ ] Investigate the Windows native peer access violation during a
+  [live switch](VOICE-LAB.md) before relying on repeated channel changes.
+  No faulting module was available. The single-switch retry and expanded
+  three-switch call passed, leaving the cause unresolved.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and physical Linux device discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

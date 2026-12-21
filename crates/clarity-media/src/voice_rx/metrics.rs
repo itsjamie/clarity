@@ -234,6 +234,60 @@ mod tests {
     }
 
     #[test]
+    fn resumed_microphone_ignores_loss_and_sequence_gaps_while_inaudible() {
+        use super::super::{Binding, Mix, Routing};
+        use std::sync::{Arc, Mutex};
+        let routes = || Routing::Group {
+            microphones: vec![("peer".into(), "track".into())],
+            screens: vec![],
+        };
+        let mut mix = Mix {
+            routing: routes(),
+            ..Default::default()
+        };
+        mix.lines.insert(0, ("peer".into(), "track".into()));
+        mix.bindings.insert(
+            "pad".into(),
+            Binding::Microphone(0, "peer".into(), "track".into()),
+        );
+        let counter = Arc::new(Mutex::new(Interval::default()));
+        mix.microphones.insert("pad".into(), counter.clone());
+        let receive = |seq| counter.lock().unwrap().packet(packet(seq));
+        for (index, base) in [0, 100, 200].into_iter().enumerate() {
+            receive(base);
+            match index {
+                0 => mix.update(|m| m.set_volume("peer", 0.0)),
+                1 => mix.update(|m| m.set_deafened(true)),
+                _ => mix.update(|m| {
+                    m.routing = Routing::Group {
+                        microphones: vec![],
+                        screens: vec![],
+                    }
+                }),
+            }
+            receive(base + 20);
+            if index == 1 {
+                assert!(!mix.sample_speech_loss());
+            }
+            mix.update(|m| {
+                m.set_volume("peer", 1.0);
+                m.set_deafened(false);
+                m.routing = routes();
+            });
+            for seq in base + 40..base + 50 {
+                receive(seq);
+            }
+            assert!(
+                !mix.sample_speech_loss(),
+                "stale loss after resuming case {index}"
+            );
+            receive(base + 59);
+            mix.update(|m| m.set_volume("peer", 0.5));
+            assert!(mix.sample_speech_loss(), "audible gain change erased loss");
+        }
+    }
+
+    #[test]
     fn an_old_duplicate_cannot_manufacture_a_burst_of_loss() {
         let mut window = Interval::default();
         for seq in 0..=100 {

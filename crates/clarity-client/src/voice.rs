@@ -1398,7 +1398,7 @@ async fn drive(
                 In::Update(update) => {
                     for p in &update.participants {
                         if p.state() == lk::participant_info::State::Disconnected {
-                            receiver.set_volume(&p.sid, 1.0);
+                            receiver.retire_participant(&p.sid);
                         }
                     }
                     let prior = roster.screen_tracks();

@@ -2095,21 +2095,29 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
       await wait('SubscriberRelay', secondLoss);
     }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(beforeRestart + 0.0001);
-    // A live native switch must retire the old seat and microphone.
-    const moving = read().length;
-    peer.stdin.write('Lounge\n');
-    await wait('Switching', moving);
-    await wait('Connected', moving);
-    await expect(remoteVolume).toHaveCount(0);
-    await group.getByRole('button', { name: /Switch voice.*Lounge/ }).click();
-    await expect(remoteVolume).toHaveCount(1, { timeout: 12_000 });
-    await page.waitForTimeout(900);
-    expect(read().slice(moving)).not.toContain('Publishing');
-    expect(await receivedEnergy(page)).toBe(0);
-    const fresh = read().length;
-    peer.stdin.write('speak\n');
-    await wait('Publishing', fresh);
-    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    // Exercise overlapping teardown and rejoin with live audio in both
+    // directions. Each switch must retire the old seat and microphone.
+    for (const destination of ['Lounge', 'Study', 'Lounge']) {
+      await test.step('Switch live native call to ' + destination, async () => {
+        const moving = read().length;
+        peer.stdin.write(destination + '\n');
+        await wait('Switching', moving);
+        await wait('Connected', moving);
+        await expect(remoteVolume).toHaveCount(0);
+        await group.getByRole('button', { name: new RegExp('Switch voice.*' + destination) }).click();
+        await expect(remoteVolume).toHaveCount(1, { timeout: 12_000 });
+        await page.waitForTimeout(900);
+        expect(read().slice(moving)).not.toContain('Publishing');
+        expect(await receivedEnergy(page)).toBe(0);
+        const fresh = read().length;
+        peer.stdin.write('speak\n');
+        await wait('Publishing', fresh);
+        await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+        const listening = read().length;
+        await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+        await wait('Audio', listening);
+      });
+    }
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     page.once('dialog', dialog => dialog.accept());
     await group.getByRole('button', { name: 'Ban', exact: true }).click();

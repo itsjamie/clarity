@@ -889,8 +889,19 @@ Chromium observed departure, followed it to Study and published audio.
 Native playback stayed silent until explicit listening resumed. With
 the microphone active, the native peer moved back to Lounge. Chromium
 followed, measured zero incoming audio energy and heard the new
-publication only after a fresh unmute. Banning the participant ended
-its worker and removed the peer from the browser.
+publication only after a fresh unmute. The current test repeats the live
+switch back to Study and once more to Lounge. After each switch it
+checks the previous seat disappeared, native transmission stayed muted
+and both directions delivered audio after explicit unmute. Banning the
+participant ends its worker and removes the peer from the browser.
+
+One Windows run of the single-switch check lost the native process with
+exit code 3221225477 (0xC0000005) after Chromium followed it to Lounge.
+The last successful check saw the participant in Lounge. The next check
+read the process exit after 900 ms. This timing does not locate the
+fault. A fresh single-switch run and a three-switch run passed. If it
+recurs, record the faulting module and native stack on the synthetic
+test host. Keep crash dumps private because they may contain credentials.
 The lab adds the forwarder's authority only during the native scenario because the Groups signature binds the server port. The
 forwarder copies opaque bytes and closes with the test process.
 
