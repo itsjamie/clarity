@@ -203,6 +203,29 @@ allows one minute for both screens to reach 1080p with advancing text,
 a glyph score above 0.80 and motion over 20 fps. This does not require
 the relay to restore the higher frame rate on the text layer.
 
+For Motion, compare played fps with the receiver's packet, decoded
+frame, decoded keyframe and picture loss indication (PLI) deltas.
+`motionFreezeMs` counts completed freezes. A freeze spanning two
+samples can appear in the later sample even when playback has resumed.
+The counters come from the selected video's track. The lab fails if
+Chromium omits them and keeps track IDs inside the browser.
+
+In one Windows run the first capped interval ended at 540p with
+79 packets received and 77 lost on Motion. The next interval saw 92
+received and 17 lost. Three frames decoded but playback rounded to
+0 fps. The following interval had no new loss, one PLI, one decoded
+keyframe and 3,050 ms of completed freezes. Both screens were already
+limited during the stall. Lowering the selected layer again would
+have no effect. These samples associate the stall with burst loss and
+decoder recovery but cannot isolate retransmission and playout delay.
+
+A repeat with subscription-scoped counters passed the recovery check
+after 20.25 seconds. Chromium counted 1,126 ms frozen in the first
+capped interval. Nine microphones advanced throughout, but the worst
+microphone had 8.9% concealed samples in that interval. The runs varied
+in packet loss, so the shorter freeze cannot be attributed to the
+subscription change.
+
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example
 `127.0.0.1:17880`), `VOICE_API_KEY` to the issuer and

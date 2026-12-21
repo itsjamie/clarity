@@ -108,8 +108,8 @@ export async function identifyMics(viewer: Page) {
   }), { timeout: 15_000 }).toBe(9);
 }
 
-async function sample(viewer: Page, link: Link) {
-  const audio = await viewer.evaluate(async ports => {
+async function sample(link: Link, motion: Locator) {
+  const stats = await motion.evaluate(async (video: HTMLVideoElement, ports) => {
     const w = window as unknown as LabWindow;
     const rows = new Map<string, RTCInboundRtpStreamStats>();
     for (const peer of w.peers) {
@@ -122,11 +122,19 @@ async function sample(viewer: Page, link: Link) {
           const remote = report.get(pair.remoteCandidateId) as { port: number; protocol: string };
           verified = pair.state === 'succeeded' && remote.protocol === 'udp' && ports.includes(remote.port);
         }
-        if ('kind' in row && row.type === 'inbound-rtp' && row.kind === 'audio') rows.set(row.trackIdentifier, row);
+        if ('kind' in row && row.type === 'inbound-rtp') rows.set(row.trackIdentifier, row);
       });
       if (!verified) throw new Error('Media bypassed the viewer link');
     }
-    return w.microphones!.map(id => {
+    const stream = video.srcObject;
+    const track = stream instanceof MediaStream && stream.getVideoTracks()[0];
+    const screen = track && rows.get(track.id);
+    if (!screen || screen.framesDecoded === undefined || screen.keyFramesDecoded === undefined ||
+        screen.pliCount === undefined || screen.totalFreezesDuration === undefined ||
+        screen.packetsLost === undefined || screen.packetsReceived === undefined) {
+      throw new Error('Missing Motion receiver statistics');
+    }
+    const audio = w.microphones!.map(id => {
       const row = rows.get(id);
       if (!row || row.totalAudioEnergy === undefined || row.totalSamplesReceived === undefined ||
           row.concealedSamples === undefined || row.packetsLost === undefined || row.jitter === undefined) {
@@ -135,9 +143,12 @@ async function sample(viewer: Page, link: Link) {
       return { energy: row.totalAudioEnergy, samples: row.totalSamplesReceived,
         concealed: row.concealedSamples, lost: row.packetsLost, jitter: row.jitter };
     });
+    return { audio, decoded: screen.framesDecoded, keys: screen.keyFramesDecoded,
+      pli: screen.pliCount, frozen: screen.totalFreezesDuration,
+      lost: screen.packetsLost, received: screen.packetsReceived };
   }, link.ports);
-  expect(audio).toHaveLength(9);
-  return { ...link.counters(), audio };
+  expect(stats.audio).toHaveLength(9);
+  return { ...link.counters(), ...stats };
 }
 
 export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator) {
@@ -146,7 +157,7 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
     return { width: v.videoWidth, frames: totalVideoFrames - droppedVideoFrames };
   });
   const snapshot = async () => ({
-    ...await sample(viewer, link), text: await video(text), motion: await video(motion),
+    ...await sample(link, motion), text: await video(text), motion: await video(motion),
   });
   let previous = await snapshot();
   const interval = async () => {
@@ -170,6 +181,9 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
       text: next.text.width, motion: next.motion.width,
       textFrames: next.text.frames - previous.text.frames,
       motionFps: Math.round((next.motion.frames - previous.motion.frames) * 1000 / elapsed),
+      motionReceived: next.received - previous.received, motionLost: next.lost - previous.lost,
+      motionDecoded: next.decoded - previous.decoded, motionKeys: next.keys - previous.keys,
+      motionPli: next.pli - previous.pli, motionFreezeMs: Math.round(1000 * (next.frozen - previous.frozen)),
       fidelity: Math.round(await glyphFidelity(text) * 1000) / 1000,
     };
     previous = next;

@@ -355,6 +355,12 @@ do not establish a public concurrency or bandwidth guarantee.
   for one interval and then reached 15 fps. Both streams were back at
   1080p with motion above 20 fps 26.2 seconds after the cap lifted.
   The text stream was still updating at about 5 fps at that point.
+- [x] Phase 4. [Motion stall investigation](VOICE-LAB.md#constrained-viewer).
+  The receiver recorded burst loss and a 3.05-second freeze across
+  intervals while already on the low layer. All nine microphones
+  advanced and the recovery check passed 24.3 seconds after uncapping.
+  Separate viewer regressions reproduced stale loss history on rewatch
+  and track replacement. History now follows the subscription and track.
 - [x] Phase 4. The [native pop-out check](TESTING.md#desktop-acceptance)
   passed four times on private Xvfb displays in Debian with Rust 1.96.
   The X11 client found its mapped viewport, requested a window-manager
@@ -363,7 +369,8 @@ do not establish a public concurrency or bandwidth guarantee.
 - [ ] Phase 4. Check Linux compositor pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
   Measure text, motion and voice under gaming load and on real WAN
-  links. Investigate motion stalls during an abrupt bandwidth drop.
+  links. Reduce freeze time during abrupt drops without degrading voice,
+  full-rate Motion or text legibility.
 - [x] Phase 5. Channel, DM and archive search on browser and desktop.
   Store tests cover paging, revoked access, blocks, edits, deletion and unread
   counts. Client tests cover filter preservation and read suppression.
