@@ -9,10 +9,10 @@
 - [ ] Diagnose the [Windows crash during live channel switches](VOICE-LAB.md#repeating-native-voice-switches) and verify repeated switches on the release build.
 - [ ] Resolve the [Linux media test allocator abort](PRODUCTION-EVIDENCE.md#linux-allocator-investigation) and verify parallel runs on Linux CI.
 - [ ] Reduce [screen freezes under sustained congestion](VOICE-LAB.md#constrained-viewer). Verify Auto restores quality within 15 seconds on real displays without sacrificing voice, text clarity or full-rate motion.
-- [ ] Keep the desktop chat draft and scroll position through manual Groups refresh. Verify edits, deletions and access revocation with linked devices.
 
 ## Devices and networks
 
+- [ ] Verify chat refresh, edits, deletion and revocation across two installed desktops with linked accounts.
 - [ ] Complete the [Windows and Linux hardware checks](TESTING.md) with installed clients. Cover denied permissions, device discovery and loss, audio routing and exclusion, echo, speech detection, monitor changes, GPU drivers and suspend through expiry.
 - [ ] Test F8 during gaming and Linux global shortcuts in the background, including reassignment, denial and portal shutdown. Verify PipeWire app audio, pop-outs, browser window controls and Wayland file picker focus and access.
 - [ ] Verify notifications on two installed desktops before and after handoff. Check for duplicates, suppression and lock-screen privacy.

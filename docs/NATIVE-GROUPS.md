@@ -35,6 +35,9 @@ channel can always see you. The list may omit people who chose privacy.
 
 Ordinary group lists follow live updates with a 30-second fallback. **Refresh** requests the
 latest channel lists, online count and **Online** labels immediately.
+If you have the latest chat page open, a successful refresh also loads
+edits and deletions while keeping your draft and scroll position.
+Losing access closes the conversation and clears the draft.
 An absent label can mean offline, private or blocked. A personal block hides
 online status in both directions.
 

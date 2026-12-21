@@ -204,6 +204,124 @@ async fn native_groups_prove_identity_and_redeem_a_single_use_invitation() {
 }
 
 #[tokio::test]
+async fn linked_refresh_reads_edits_and_deletion_at_zero_unread_until_revocation() {
+    use clarity_client::presence::{
+        GroupSession, group_command, group_command_as, group_creator_key,
+    };
+    use clarity_protocol::{ChannelKind, GroupCommand as Cmd, GroupError, GroupReply};
+    let owner = Identity::create("Owner", "primary").unwrap();
+    let device = Identity::create("Owner", "linked").unwrap();
+    let server = spawn_with_creator(Some(owner.public_key())).await;
+    let config = |identity: &Identity| {
+        let mut config = presence_config(&server, identity);
+        config.url = config.url.replace("/presence", "/groups");
+        config
+    };
+    let send = |command| group_command(config(&owner), command);
+    let GroupReply::Snapshot { groups } = send(Cmd::Create {
+        name: "Friends".into(),
+    })
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    let group_id = groups[0].id.clone();
+    let channel_id = groups[0]
+        .channels
+        .iter()
+        .find(|c| c.kind == ChannelKind::Text)
+        .unwrap()
+        .id
+        .clone();
+    let public_key = group_creator_key(device.public_key());
+    send(Cmd::LinkDevice {
+        public_key: public_key.clone(),
+    })
+    .await
+    .unwrap();
+    let primary = Some(owner.public_key());
+    let session = GroupSession::start(
+        &tokio::runtime::Handle::current(),
+        config(&device),
+        primary,
+        || {},
+    );
+    let read = async |command| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        session.submit(command, tx).unwrap();
+        tokio::time::timeout(TIMEOUT, rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    };
+    let history = || Cmd::History {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        before: None,
+    };
+    let refresh = async || {
+        let GroupReply::Snapshot { groups } = read(Cmd::List).await else {
+            panic!()
+        };
+        assert!(
+            groups[0]
+                .channels
+                .iter()
+                .any(|c| c.id == channel_id && c.unread == Some(0))
+        );
+        let GroupReply::Messages { messages, .. } = read(history()).await else {
+            panic!()
+        };
+        messages
+    };
+    send(Cmd::PostMessage {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        body: "original".into(),
+        nonce: uuid::Uuid::new_v4().to_string(),
+        reply_to: None,
+    })
+    .await
+    .unwrap();
+    let original = refresh().await;
+    assert_eq!(original[0].body, "original");
+    let message_id = original[0].id.clone();
+    send(Cmd::EditMessage {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        message_id: message_id.clone(),
+        revision: original[0].revision.unwrap(),
+        body: "updated".into(),
+    })
+    .await
+    .unwrap();
+    let updated = refresh().await;
+    assert_eq!(updated[0].id, message_id);
+    assert_eq!(updated[0].body, "updated");
+    send(Cmd::DeleteMessage {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        message_id,
+        revision: updated[0].revision.unwrap(),
+    })
+    .await
+    .unwrap();
+    assert!(refresh().await.is_empty());
+    send(Cmd::RevokeDevice { public_key }).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, session.closed())
+            .await
+            .unwrap(),
+        GroupError::Forbidden
+    );
+    assert_eq!(
+        group_command_as(config(&device), primary, history()).await,
+        Err(GroupError::Forbidden)
+    );
+}
+
+#[tokio::test]
 async fn recovered_native_controller_can_reopen_the_account_without_replaying_the_secret() {
     use clarity_client::presence::{
         group_command, group_command_as, group_creator_key, group_public_key,

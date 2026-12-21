@@ -298,6 +298,15 @@ groups, voice or combined traffic. Local tests used synthetic content.
 
 ## Persistent conversations
 
+- [x] Manual desktop Groups refresh. A regression test reproduced the
+  transition that discarded an open draft. The desktop suite now covers
+  keeping the editor and scroll position, coalescing a refresh during
+  send, changed messages at zero unread and retiring a pending read on
+  access loss. A local server and two signed identities verified a
+  linked reader saw the original post, edit and deletion at zero unread.
+  Revocation closed the session and denied a new history request.
+  Windows passed 164 desktop tests and 14 native presence tests.
+  Five interactive desktop tests were excluded from this run.
 - [x] Phase 3 increment. Schema 7 [channel messages](GROUPS.md#text-channels)
   use authenticated Groups requests. Windows server tests covered a restart
   while a member was offline, identical history for their primary and linked

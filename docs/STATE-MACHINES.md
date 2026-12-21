@@ -346,6 +346,10 @@ Roster consumes the latest socket update without moving its deadline.
 Loaded invitations also accept roster changes. If the invitation is no
 longer listed, discard the token and return to Roster with a fresh deadline.
 After 30 seconds Roster can enter Refreshing if no user command is pending.
+Manual Refresh from Roster or a displayed invitation enters Refreshing
+with ReloadLatest, dropping the invitation token immediately. Only the
+matching snapshot can trigger the history read after access reconciliation.
+Timed refreshes and notification changes use CheckUnread.
 Refreshing retains a read-only list that follows incoming pushes. A matching snapshot schedules
 the next refresh. An unexpected reply or failure clears the old list.
 Loaded never refreshes automatically. Switching group accounts drops outstanding replies and
@@ -574,8 +578,11 @@ There is no automatic redial. The next user action can open a new socket.
   count moves the latest page's deadline forward on a mismatch.
   Pending coalesces the count, including zero after a linked device
   marks the conversation read, and checks the matching reply before
-  scheduling one follow-up read. Older pages, searches and archives
-  ignore this hint. Refresh repeats the displayed filter and cursor.
+  scheduling one follow-up read. Manual Refresh advances that deadline
+  even when counts match. During a pending command, the manual hint
+  supersedes unread counts and survives later pushes until the reply.
+  Older pages, searches and archives ignore both hints. The normal
+  timer repeats the displayed filter and cursor on writable conversations.
   A transient refresh failure saves that exact query for Retry.
   Each page carries a one-use Position. Explicit navigation and an
   acknowledged send enter Reset only on the matching reply. The first

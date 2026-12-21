@@ -144,17 +144,6 @@ impl Page {
         self.messages.iter().position(|m| m.unread == Some(true))
     }
 
-    fn unread_mismatch(&self, count: u32) -> bool {
-        self.before.is_none()
-            && matches!(self.filter, Filter::All)
-            && self
-                .messages
-                .iter()
-                .filter(|m| m.unread == Some(true))
-                .count()
-                != count as usize
-    }
-
     fn mark(&self, include_older: bool) -> Option<Request> {
         if !matches!(self.filter, Filter::All) || self.before.is_some() {
             return None;
@@ -184,6 +173,30 @@ pub(super) fn conversation_label(name: &str, unread: Option<u32>, mentions: Opti
     }
 }
 
+enum RefreshHint {
+    None,
+    Unread(u32),
+    Manual,
+}
+
+impl RefreshHint {
+    fn needs_read(&self, page: &Page) -> bool {
+        page.before.is_none()
+            && matches!(page.filter, Filter::All)
+            && match self {
+                Self::None => false,
+                Self::Manual => true,
+                Self::Unread(count) => {
+                    page.messages
+                        .iter()
+                        .filter(|m| m.unread == Some(true))
+                        .count()
+                        != *count as usize
+                }
+            }
+    }
+}
+
 /// Initial requests the latest page. Ready accepts older/latest, search, send or
 /// timed refresh of the displayed page. Only Ready on the latest page can
 /// mark through its last ID. Auto-mark requires an unread post on that
@@ -205,6 +218,8 @@ pub(super) fn conversation_label(name: &str, unread: Option<u32>, mentions: Opti
 /// A changed roster count brings the next latest-page read forward. Pending
 /// coalesces the count until the reply and schedules at most one follow-up
 /// if that reply still disagrees, including a linked read to zero.
+/// A confirmed manual refresh takes precedence over counts until the
+/// current reply settles. Only unfiltered latest history is refreshed.
 /// No hint replays a mutation.
 /// Archives allow only latest, search and older reads. All failures there are
 /// terminal and the view has no automatic refresh or retry.
@@ -219,7 +234,7 @@ enum State {
     Pending {
         request: Request,
         previous: Option<Page>,
-        unread_hint: Option<u32>,
+        hint: RefreshHint,
         rx: oneshot::Receiver<Reply>,
     },
     Retry {
@@ -351,9 +366,6 @@ impl Chat {
             *self = Self::Closed;
             return;
         }
-        if chat.access != Access::Writable {
-            return;
-        }
         let unread = |group: &GroupSnapshot| {
             group
                 .channels
@@ -364,12 +376,26 @@ impl Chat {
         };
         let count = unread(group);
         let previous = previous_group.map_or(0, unread);
+        if count != previous {
+            self.hint(RefreshHint::Unread(count), now);
+        }
+    }
+
+    pub(super) fn refresh_latest(&mut self, now: Instant) {
+        self.hint(RefreshHint::Manual, now);
+    }
+
+    fn hint(&mut self, next: RefreshHint, now: Instant) {
+        let Self::Open(chat) = self else { return };
+        if chat.access != Access::Writable {
+            return;
+        }
         match &mut chat.state {
-            State::Ready { page, due } if count != previous && page.unread_mismatch(count) => {
+            State::Ready { page, due } if next.needs_read(page) => {
                 *due = now;
             }
-            State::Pending { unread_hint, .. } if count != previous => {
-                *unread_hint = Some(count);
+            State::Pending { hint, .. } if !matches!(hint, RefreshHint::Manual) => {
+                *hint = next;
             }
             _ => {}
         }
@@ -581,7 +607,7 @@ impl Conversation {
         self.state = State::Pending {
             request,
             previous,
-            unread_hint: None,
+            hint: RefreshHint::None,
             rx,
         };
         Some(command)
@@ -610,7 +636,7 @@ impl Conversation {
         let State::Pending {
             request,
             previous,
-            unread_hint,
+            hint,
             ..
         } = std::mem::take(&mut self.state)
         else {
@@ -677,7 +703,7 @@ impl Conversation {
                     return;
                 }
                 State::Ready {
-                    due: if unread_hint.is_some_and(|count| page.unread_mismatch(count)) {
+                    due: if hint.needs_read(&page) {
                         now
                     } else {
                         now + REFRESH
@@ -1350,6 +1376,66 @@ mod tests {
     }
 
     #[test]
+    fn manual_refresh_keeps_the_draft_and_fetches_edits_and_deletions_at_equal_counts() {
+        use super::super::{Groups, View};
+        let mut desktop = Groups {
+            view: View::Roster {
+                groups: counts(0),
+                due: Instant::now() + REFRESH,
+            },
+            chat: Chat::Open(open()),
+            ..Default::default()
+        };
+        let Chat::Open(c) = &mut desktop.chat else {
+            panic!()
+        };
+        c.draft = "keep typing".into();
+        let editor = c.editor;
+        for deleted in [false, true] {
+            let (tx, rx) = oneshot::channel();
+            assert!(desktop.view.request(&GroupCommand::List, rx));
+            assert!(
+                matches!(desktop.view, View::Refreshing { .. }),
+                "Waiting drops the open conversation"
+            );
+            tx.send(Ok(GroupReply::Snapshot { groups: counts(0) }))
+                .unwrap();
+            desktop.poll_roster();
+            let Chat::Open(c) = &mut desktop.chat else {
+                panic!()
+            };
+            let now = Instant::now();
+            assert!(matches!(c.state, State::Ready { due, .. } if due <= now));
+            assert!(matches!(
+                c.begin(Request::Refresh, oneshot::channel().1),
+                Some(GroupCommand::History { before: None, .. })
+            ));
+            let mut result = reply(None);
+            let Ok(GroupReply::Messages { messages, .. }) = &mut result else {
+                panic!()
+            };
+            if deleted {
+                messages.clear();
+            } else {
+                messages[0].body = "updated".into();
+                messages[0].revision = Some(1);
+            }
+            c.finish(result, now);
+            let State::Ready { page, due } = &c.state else {
+                panic!()
+            };
+            assert_eq!(*due, now + REFRESH);
+            assert_eq!(
+                page.messages.first().map(|m| m.body.as_str()),
+                (!deleted).then_some("updated")
+            );
+            assert!(matches!(page.position, Position::Preserve));
+            assert_eq!(c.draft, "keep typing");
+            assert_eq!(c.editor, editor);
+        }
+    }
+
+    #[test]
     fn desktop_panel_requests_latest_on_the_first_frame_after_a_roster_refresh() {
         use super::super::{Groups, View};
         let mut conversation = open();
@@ -1357,6 +1443,7 @@ mod tests {
         let mut desktop = Groups {
             view: View::Refreshing {
                 groups: counts(0),
+                mode: super::super::RefreshMode::CheckUnread,
                 rx: oneshot::channel().1,
             },
             chat: Chat::Open(conversation),
@@ -1489,6 +1576,60 @@ mod tests {
     }
 
     #[test]
+    fn refresh_during_a_send_survives_later_counts_without_replaying_the_post() {
+        let mut c = open();
+        c.draft = "send once".into();
+        c.begin(Request::Send("nonce".into()), oneshot::channel().1)
+            .unwrap();
+        let mut chat = Chat::Open(c);
+        let now = Instant::now();
+        chat.roster_changed(&counts(0), &counts(1), now);
+        chat.refresh_latest(now);
+        chat.roster_changed(&counts(1), &counts(0), now);
+        let Chat::Open(mut c) = chat else { panic!() };
+        assert_eq!(c.draft, "send once");
+        c.finish(reply(Some("nonce")), now);
+        assert!(c.draft.is_empty());
+        assert!(matches!(c.state, State::Ready { due, .. } if due == now));
+        assert!(matches!(
+            c.begin(Request::Refresh, oneshot::channel().1),
+            Some(GroupCommand::History { before: None, .. })
+        ));
+        c.finish(reply(None), now);
+        assert!(matches!(c.state, State::Ready { due, .. } if due == now + REFRESH));
+    }
+
+    #[test]
+    fn refreshing_an_invite_discards_the_secret_and_retires_a_revoked_chat() {
+        use super::super::{Groups, View};
+        let mut c = open();
+        let (late, pending) = oneshot::channel();
+        c.begin(Request::Refresh, pending).unwrap();
+        let mut desktop = Groups {
+            view: View::Loaded(GroupReply::InviteCreated {
+                groups: counts(0),
+                token: "secret".into(),
+                invite_id: "invite".into(),
+            }),
+            chat: Chat::Open(c),
+            ..Default::default()
+        };
+        let (tx, rx) = oneshot::channel();
+        assert!(desktop.view.request(&GroupCommand::List, rx));
+        assert!(matches!(desktop.view, View::Refreshing { .. }));
+        assert!(
+            !desktop
+                .view
+                .request(&GroupCommand::List, oneshot::channel().1)
+        );
+        tx.send(Ok(GroupReply::Snapshot { groups: vec![] }))
+            .unwrap();
+        desktop.poll_roster();
+        assert!(matches!(desktop.chat, Chat::Closed));
+        assert!(late.send(reply(None)).is_err());
+    }
+
+    #[test]
     fn roster_hints_leave_archives_older_pages_and_searches_alone() {
         for request in [
             Request::Read(Some("old".into())),
@@ -1515,9 +1656,11 @@ mod tests {
             let mut chat = Chat::Open(c);
             let now = Instant::now();
             chat.roster_changed(&groups(0), &groups(1), now);
+            chat.refresh_latest(now);
             let Chat::Open(c) = &mut chat else { panic!() };
             c.finish(reply(None), now);
             chat.roster_changed(&groups(1), &groups(2), now);
+            chat.refresh_latest(now);
             let Chat::Open(c) = chat else { panic!() };
             assert!(matches!(c.state, State::Ready { due, .. } if due == now + REFRESH));
         }

@@ -42,11 +42,18 @@ fn group_config(store: &Store) -> Option<PresenceConfig> {
 
 type Reply = Result<GroupReply, GroupError>;
 
+enum RefreshMode {
+    CheckUnread,
+    ReloadLatest,
+}
+
 /// Initial opens with List. Start moves any idle view to Waiting, which
 /// accepts its own receiver's completion into Roster, Loaded or Failed.
 /// Only Roster accepts socket updates, preserving its fallback deadline.
 /// Roster schedules a read after 30 seconds. Refreshing retains the
 /// last snapshot read-only until the matching list settles or fails.
+/// Manual List from Roster or an invitation retires any token and
+/// requests latest chat history after the matching snapshot confirms access.
 /// Notification changes also enter Refreshing, preserving the channel
 /// and composer without optimistically changing the selected mode.
 /// Pushes update the retained list even during refresh. Losing the
@@ -67,6 +74,7 @@ enum View {
     },
     Refreshing {
         groups: Vec<GroupSnapshot>,
+        mode: RefreshMode,
         rx: oneshot::Receiver<Reply>,
     },
     Loaded(GroupReply),
@@ -74,6 +82,24 @@ enum View {
 }
 
 impl View {
+    fn request(&mut self, command: &GroupCommand, rx: oneshot::Receiver<Reply>) -> bool {
+        if matches!(command, GroupCommand::List)
+            && let Self::Roster { groups, .. }
+            | Self::Loaded(GroupReply::InviteCreated { groups, .. }) = self
+        {
+            *self = Self::Refreshing {
+                groups: std::mem::take(groups),
+                mode: RefreshMode::ReloadLatest,
+                rx,
+            };
+            return true;
+        }
+        if matches!(command, GroupCommand::SetNotifications { .. }) {
+            return self.await_snapshot(rx);
+        }
+        self.start(rx)
+    }
+
     fn start(&mut self, rx: oneshot::Receiver<Reply>) -> bool {
         if matches!(self, Self::Waiting(_) | Self::Refreshing { .. }) {
             return false;
@@ -117,6 +143,7 @@ impl View {
         };
         *self = Self::Refreshing {
             groups: std::mem::take(groups),
+            mode: RefreshMode::CheckUnread,
             rx,
         };
         true
@@ -225,9 +252,13 @@ impl Groups {
         {
             self.voice.reconcile(groups);
         }
-        if let View::Refreshing { groups, .. } = &self.view {
+        if let View::Refreshing { groups, mode, .. } = &self.view {
             if let Ok(GroupReply::Snapshot { groups: next }) = &reply {
-                self.chat.roster_changed(groups, next, Instant::now());
+                let now = Instant::now();
+                self.chat.roster_changed(groups, next, now);
+                if matches!(mode, RefreshMode::ReloadLatest) {
+                    self.chat.refresh_latest(now);
+                }
             }
             self.view.finish(reply);
             return;
@@ -686,14 +717,8 @@ impl Groups {
         }
         let (tx, rx) = oneshot::channel();
         let command = match action {
-            Some(command @ GroupCommand::SetNotifications { .. }) => {
-                if !self.view.await_snapshot(rx) {
-                    return;
-                }
-                command
-            }
             Some(command) => {
-                if !self.view.start(rx) {
+                if !self.view.request(&command, rx) {
                     return;
                 }
                 command
