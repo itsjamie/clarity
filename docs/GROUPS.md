@@ -102,6 +102,13 @@ The list can omit other callers. Joining a channel reveals participants
 to each other regardless of this setting. No voice location is stored
 in SQLite. Turning off online status also clears voice visibility.
 
+While connected, your channel lists everyone in the call, including
+people who keep their activity private outside it. **Muted** includes
+listen-only participants. **Mic on** indicates an open microphone and
+**Speaking** marks detected speech. These labels describe the sender.
+Your personal playback volume and mute controls remain separate. Leaving
+returns you to the group-wide list. No speech updates go over Groups.
+
 While Groups is open, current clients request live updates on the authenticated
 socket with `?watch=roster`. The server batches activity once per second and
 checks membership and visibility again before sending a changed list.

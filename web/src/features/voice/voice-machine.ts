@@ -10,6 +10,8 @@
  * Grant opens it, failure, cancellation and device changes close it. Key up
  * closes PTT only. Changing mode, deafening and undeafening always close
  * capture. Only open can transmit, and deafened cannot request capture.
+ * A fresh grant may replace the stopped input on the same publication.
+ * Only the current open state may unmute after a delayed replacement.
  */
 type Mode = 'manual' | 'ptt';
 type Mic =

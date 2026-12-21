@@ -10,7 +10,8 @@ const sdk = vi.hoisted(() => ({
   transport: { rtcConfig: newConfig(), latestJoinResponse: { clientConfiguration: { forceRelay: 0 } } },
   connect: vi.fn<() => Promise<void>>(),
   disconnect: vi.fn<() => Promise<void>>(),
-  publishTrack: vi.fn<() => Promise<void>>(),
+  publishTrack: vi.fn<() => Promise<unknown>>(),
+  mute: vi.fn(), unmute: vi.fn(), replaceTrack: vi.fn(),
   unpublishTrack: vi.fn<() => Promise<void>>(),
   events: new Map<string, (...args: unknown[]) => void>(),
   peers: new Map<string, { identity: string; name?: string; isMicrophoneEnabled: boolean;
@@ -48,7 +49,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   sdk.connect.mockResolvedValue();
   sdk.disconnect.mockResolvedValue();
-  sdk.publishTrack.mockResolvedValue();
+  sdk.publishTrack.mockResolvedValue({ mute: sdk.mute, unmute: sdk.unmute, audioTrack: { replaceTrack: sdk.replaceTrack } });
   sdk.unpublishTrack.mockResolvedValue();
   sdk.peers.clear();
   sdk.peers.set('peer', {
@@ -234,6 +235,36 @@ describe('voice engine', () => {
     await vi.advanceTimersByTimeAsync(2_000);
     await Promise.all([retry, leave]);
     expect(engine.snapshot.kind).toBe('idle');
+  });
+
+  it('reuses one publication with fresh capture and rejects a late replacement after release', async () => {
+    const first = microphone();
+    const second = microphone();
+    const third = microphone();
+    capture.mockResolvedValueOnce(first.stream).mockResolvedValueOnce(second.stream).mockResolvedValueOnce(third.stream);
+    await engine.join('wss://voice', 'private');
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    engine.mute(true);
+    expect(first.track.stop).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sdk.mute).toHaveBeenCalledOnce();
+    let finish!: () => void;
+    sdk.replaceTrack.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sdk.replaceTrack).toHaveBeenCalledWith(second.track, true);
+    engine.mute(true);
+    expect(second.track.stop).toHaveBeenCalledOnce();
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sdk.unmute).not.toHaveBeenCalled();
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sdk.publishTrack).toHaveBeenCalledOnce();
+    expect(sdk.replaceTrack).toHaveBeenLastCalledWith(third.track, true);
+    expect(sdk.unmute).toHaveBeenCalledOnce();
+    expect(engine.snapshot.muted).toBe(false);
   });
 
   it('closes the previous input before switching and requires fresh consent on device loss', async () => {

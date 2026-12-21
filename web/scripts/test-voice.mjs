@@ -2,8 +2,36 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { writeFile, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
+
+// Chromium's brief default beep can fall between SFU activity samples.
+// Supply a repeating, voiced harmonic sweep with a short quiet tail.
+function microphoneWave() {
+  const rate = 48000;
+  const bytes = rate * 2;
+  const wave = Buffer.alloc(44 + bytes);
+  wave.write('RIFF');
+  wave.writeUInt32LE(bytes + 36, 4);
+  wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16);
+  wave.writeUInt16LE(1, 20); // PCM
+  wave.writeUInt16LE(1, 22); // mono
+  wave.writeUInt32LE(rate, 24);
+  wave.writeUInt32LE(bytes, 28);
+  wave.writeUInt16LE(2, 32);
+  wave.writeUInt16LE(16, 34);
+  wave.write('data', 36);
+  wave.writeUInt32LE(bytes, 40);
+  for (let i = 0; i < rate * 0.85; i++) {
+    const t = i / rate;
+    const phase = 2 * Math.PI * (145 * t + 60 * t * t);
+    const gain = 0.7 + 0.3 * Math.sin(8 * Math.PI * t);
+    wave.writeInt16LE(gain * (12000 * Math.sin(phase) + 7000 * Math.sin(3 * phase)), 44 + 2 * i);
+  }
+  return wave;
+}
 
 const secret = randomBytes(32).toString('hex');
 const relay = process.env.CLARITY_VOICE_RELAY;
@@ -23,7 +51,9 @@ const bin = resolve('../target/voice-lab', process.platform === 'win32' ? 'livek
 const server = spawn(bin, ['--bind', '127.0.0.1'], { windowsHide: true, stdio: 'ignore',
   env: { ...process.env, LIVEKIT_CONFIG: JSON.stringify(config) } });
 await once(server, 'spawn');
+const microphone = resolve('../target/voice-lab', 'mic-' + randomBytes(12).toString('hex') + '.wav');
 try {
+  await writeFile(microphone, microphoneWave(), { flag: 'wx' });
   for (let i = 0; !(await ready()); i++) {
     if (i >= 60 || server.exitCode !== null) throw new Error('Voice lab did not start');
     await wait(200);
@@ -31,7 +61,7 @@ try {
   const selection = process.env.CLARITY_VOICE_NATIVE === '1' ? ['--grep', 'native voice peer'] :
     relay ? ['--grep', 'private voice forced relay'] : [];
   const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
-    windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1',
+    windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
       CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: '3187',
       CLARITY_TEST_WEB_PORT: '5317', TURN_CREDENTIAL_TTL_SECONDS: relay || process.env.CLARITY_VOICE_NATIVE === '1' ? '20' : '3600' },
   });
@@ -43,4 +73,5 @@ try {
     server.kill();
     await exited;
   }
+  await unlink(microphone).catch(() => {});
 }

@@ -425,6 +425,12 @@ There is no automatic redial. The next user action can open a new socket.
   16 ms frames take Quiet through Confirming to Reported. A miss clears
   confirmation. Reports are suppressed for 250 ms before a fresh pair
   is required. A gap or discontinuity resets the detector and frame buffer.
+- [RemoteMic](../crates/clarity-client/src/voice.rs) derives Silent or Open
+  from each full SFU participant update. Only an unmuted microphone audio
+  track counts as Open. Silent clears recent speech. Local volume follows
+  the participant SID and account through mute changes. Leaving retires
+  the row. Both clients display media activity only inside the connected
+  group and channel. Other channels keep the consent-filtered group view.
 - Desktop participant activity starts Quiet. A report marks that peer
   Speaking for 600 ms. A newer timestamp extends the deadline. The UI
   hides the label while muted or deafened, derives silence at expiry,
@@ -539,6 +545,10 @@ There is no automatic redial. The next user action can open a new socket.
   request can open the microphone. Release, loss of focus in push-to-talk,
   device loss or deafen stops capture. A failed or interrupted connection
   requires a new join. Session identities reject late callbacks.
+  The first successful publication stays with the session. Each mute stops
+  capture synchronously. A later open attaches a fresh user-provided input
+  to that publication. The open state must still own the request after
+  replacement before unmuting. Rejoining discards the publication.
 - [Local microphone test](../web/src/features/groups/mic-test-machine.ts)
   starts from idle or failed on an explicit request. The first sample
   changes requesting to measuring. Stop, expiry or hiding the page returns

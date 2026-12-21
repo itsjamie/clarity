@@ -54,6 +54,39 @@ pub enum VoiceCommand {
 pub struct VoicePeer {
     pub sid: String,
     pub code: String,
+    /// Latest microphone publication reported by the SFU. A listen-only
+    /// participant and a muted publication are both silent.
+    pub microphone: RemoteMic,
+}
+
+impl VoicePeer {
+    // A publication update must not invalidate a pending volume command.
+    pub fn same_participant(&self, other: &Self) -> bool {
+        self.sid == other.sid && self.code == other.code
+    }
+}
+
+/// A participant starts Silent. Each full participant update replaces
+/// the previous state. Only an unmuted audio microphone is Open. Removal
+/// or departure retires the participant and its publication state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteMic {
+    Silent,
+    Open,
+}
+
+impl RemoteMic {
+    fn from_tracks(tracks: &[lk::TrackInfo]) -> Self {
+        if tracks.iter().any(|t| {
+            t.source() == lk::TrackSource::Microphone
+                && t.r#type() == lk::TrackType::Audio
+                && !t.muted
+        }) {
+            Self::Open
+        } else {
+            Self::Silent
+        }
+    }
 }
 impl std::fmt::Debug for VoicePeer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -82,6 +115,7 @@ impl Roster {
                     VoicePeer {
                         sid: sid.clone(),
                         code,
+                        microphone: RemoteMic::from_tracks(&participant.tracks),
                     },
                 );
             }
@@ -1019,7 +1053,11 @@ async fn drive(
                     }));
                 }
                 VoiceCommand::Volume { peer, level } => {
-                    if roster.peers.get(&peer.sid) == Some(&peer) {
+                    if roster
+                        .peers
+                        .get(&peer.sid)
+                        .is_some_and(|current| current.same_participant(&peer))
+                    {
                         receiver.set_volume(&peer.sid, level)
                     }
                 }
@@ -1271,6 +1309,7 @@ mod tests {
         let peer = VoicePeer {
             sid: "sid".into(),
             code: "member".into(),
+            microphone: RemoteMic::Open,
         };
         assert!(call.send(VoiceCommand::Volume {
             peer: peer.clone(),
@@ -1298,11 +1337,34 @@ mod tests {
     }
 
     #[test]
+    fn only_live_microphone_publications_open_the_remote_indicator() {
+        let mut track = lk::TrackInfo {
+            source: lk::TrackSource::Microphone.into(),
+            r#type: lk::TrackType::Audio.into(),
+            ..Default::default()
+        };
+        assert_eq!(RemoteMic::from_tracks(&[]), RemoteMic::Silent);
+        assert_eq!(
+            RemoteMic::from_tracks(std::slice::from_ref(&track)),
+            RemoteMic::Open
+        );
+        track.muted = true;
+        assert_eq!(
+            RemoteMic::from_tracks(std::slice::from_ref(&track)),
+            RemoteMic::Silent
+        );
+        track.muted = false;
+        track.source = lk::TrackSource::ScreenShareAudio.into();
+        assert_eq!(RemoteMic::from_tracks(&[track]), RemoteMic::Silent);
+    }
+
+    #[test]
     fn only_unchanged_participants_keep_their_levels_across_recovery() {
         let mut playback = Playback::default();
         let peer = |sid: &str, code: &str| VoicePeer {
             sid: sid.into(),
             code: code.into(),
+            microphone: RemoteMic::Open,
         };
         let alice = peer("a", "alice");
         for member in [alice.clone(), peer("b", "bob"), peer("c", "cara")] {

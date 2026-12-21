@@ -208,6 +208,9 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
       await expect(user.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
       expect(await liveMics(user)).toBe(0);
     }
+    // The friend opted out of group-wide listing but is visible to callers.
+    const mutedRows = group.getByText('Muted', { exact: true });
+    await expect(mutedRows).toHaveCount(2);
     await friend.getByText('Audio devices', { exact: true }).click();
     await friend.getByRole('button', { name: 'Test microphone' }).click();
     await expect(friend.getByRole('meter', { name: 'Microphone level' })).toBeVisible();
@@ -217,7 +220,10 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await friend.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
     await expect.poll(() => liveMics(friend)).toBe(1);
+    await expect(mutedRows).toHaveCount(1);
+    await expect(group.getByText('Speaking', { exact: true })).toBeVisible({ timeout: 10_000 });
     await friend.getByRole('button', { name: 'Deafen', exact: true }).click();
+    await expect(mutedRows).toHaveCount(2);
     await expect.poll(() => liveMics(friend)).toBe(0);
     await friend.getByRole('button', { name: 'Undeafen' }).click();
     await friend.getByRole('checkbox', { name: 'Push to talk' }).check();
@@ -493,6 +499,19 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await page.waitForTimeout(21_000);
     await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
     await wait('Audio');
+    await wait('RemoteMic Open');
+    const mutedAt = read().length;
+    await page.getByRole('button', { name: 'Mute microphone', exact: true }).click();
+    await wait('RemoteMic Silent', mutedAt);
+    // Drain buffered playout and prove the muted browser sends no audible input.
+    await page.waitForTimeout(500);
+    const mutedPlaybackStart = read().length;
+    await page.waitForTimeout(700);
+    expect(read().slice(mutedPlaybackStart)).not.toContain('Audio');
+    const reopenedAt = read().length;
+    await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    await wait('RemoteMic Open', reopenedAt);
+    await wait('Audio', read().length);
     const samples = () => read().split('Audio').length - 1;
     peer.stdin.write('quiet\n');
     await page.waitForTimeout(400);
@@ -513,7 +532,10 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
       await wait('SubscriberRelay');
     }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
+    const remoteMuted = group.getByText('Muted', { exact: true });
+    await expect(remoteMuted).toHaveCount(0);
     peer.stdin.write('release\n');
+    await expect(remoteMuted).toHaveCount(1);
     const mutes = () => read().split('Muted').length - 1;
     await expect.poll(mutes).toBe(2);
     // Allow jitter buffer playout before measuring a quiet interval.

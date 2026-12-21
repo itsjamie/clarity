@@ -107,7 +107,11 @@ and measure the real staging host before fixing the operating envelope.
 Run `node scripts/test-voice.mjs` from `web/` with the verified server
 binary above. Leave ports 3187 and 5317 free too. The harness generates
 disposable keys and a separate SQLite database, launches a loopback SFU
-and uses Chromium fake devices. It disables traces and video recordings.
+and uses Chromium fake devices. The microphone loops a temporary 48 kHz
+mono WAV with an 850 ms harmonic sweep and a short quiet interval. This
+gives the SFU multiple opportunities to sample activity. The test checks
+the listener's speaking and muted labels as well as incoming audio energy.
+It disables traces and video recordings.
 The benchmark's standalone SDK download is unnecessary for this test.
 
 For a local manual test, enable [groups](GROUPS.md) and set
@@ -187,7 +191,9 @@ fresh TURN credentials before starting the microphone pipeline. The
 initial credentials lived for 20 seconds. The browser
 observed silence on native mute and deafen, continued silence on
 undeafen and new audio after explicit unmute. Native sample checks
-verified local volume zero and restoration. A loopback TCP forwarder
+verified local volume zero and restoration. The native peer also observed
+the browser microphone open, mute and reopen and decoded new audio after
+the replacement input resumed on the same publication. A loopback TCP forwarder
 on port 3188 cut both native sockets while publishing, then again while
 deafened. The Windows run verified muted recovery, retained individual
 mute, explicit playback restoration, retained deafen and fresh unmute.

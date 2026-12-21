@@ -500,9 +500,13 @@ impl Groups {
                                 voice_allowed && runtime.is_some() && destination != group_voice::Destination::Current && routes.is_some(),
                                 egui::Button::new(format!("{} · {}", destination.label(),channel.name)),
                             );
-                            for member in group.members.iter().filter(|m| listed_in(m, &channel.id)) {
-                                let label = if member.code == code { "You" } else { store.contacts.name_of(&member.code).unwrap_or(&member.code) };
-                                ui.colored_label(pal.green, format!("In voice: {label}"));
+                            if destination != group_voice::Destination::Current
+                                || !self.voice.joined_roster(ui, store)
+                            {
+                                for member in group.members.iter().filter(|m| listed_in(m, &channel.id)) {
+                                    let label = if member.code == code { "You" } else { store.contacts.name_of(&member.code).unwrap_or(&member.code) };
+                                    ui.colored_label(pal.green, format!("In voice: {label}"));
+                                }
                             }
                             if join.clicked() {
                                 if let (Some(rt), Some(config), Some(routes)) = (runtime, group_config(store), routes.clone()) {

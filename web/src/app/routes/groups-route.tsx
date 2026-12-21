@@ -284,7 +284,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </div>
           )}
           {state.groups.map(group => (
-            <Group key={group.id} group={group} voice={voice} busy={state.kind === 'pending'} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
+            <Group key={group.id} media={media} group={group} voice={voice} busy={state.kind === 'pending'} code={account.kind === 'local' ? code : account.resolved} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
                   <CopyValue label={'Invitation ' + state.notice.inviteId.slice(0, 8) + ' · share this code privately'} value={state.notice.token} />
@@ -341,7 +341,26 @@ function Entry({ label, action, onSubmit, secret = false, initial = '', children
   );
 }
 
-function Group({ group, send, code, busy, children, voice }: {
+// Only the joined channel subscribes to media activity. Other channels
+// render the consent-filtered server list, even for a shared contact.
+function JoinedRoster({ media }: { media: GroupMedia }) {
+  const current = useSessionState(media);
+  const { contacts } = useSessionState(contactsStore);
+  if (current?.snapshot.kind !== 'connected') return null;
+  return current.snapshot.participants.map(person => {
+    const name = person.local ? 'You' : contacts.find(contact => contact.code === person.name)?.name ?? person.name;
+    const status = person.muted ? 'Muted' : person.speaking ? 'Speaking' : 'Mic on';
+    return (
+      <span key={person.identity} className="groups-row">
+        <strong>{name}</strong>
+        <span className={status === 'Speaking' ? 'groups-online' : undefined}>{status}</span>
+      </span>
+    );
+  });
+}
+
+function Group({ group, send, code, busy, children, voice, media }: {
+  media: GroupMedia;
   group: GroupSnapshot; send: Send; code: string; busy: boolean; children: React.ReactNode; voice: VoiceSession;
 }) {
   const { contacts } = useSessionState(contactsStore);
@@ -409,13 +428,16 @@ function Group({ group, send, code, busy, children, voice }: {
                   {'channelId' in voice ? 'Switch voice' : 'Join voice'} · {channel.name}
                 </button>
           )}
-          {group.voiceEnabled && channel.kind === 'voice' && online
-            .filter(member => member.voiceChannelId === channel.id)
-            .map(member => (
-              <span className="groups-online" key={member.code}>
-                In voice: {member.code === code ? 'You' : contacts.find(contact => contact.code === member.code)?.name ?? member.code}
-              </span>
-            ))}
+          {group.voiceEnabled && channel.kind === 'voice' && (
+            voice.kind === 'connected' && voice.groupId === groupId && voice.channelId === channel.id
+              ? <JoinedRoster media={media} />
+              : online.filter(member => member.voiceChannelId === channel.id)
+                .map(member => (
+                  <span className="groups-online" key={member.code}>
+                    In voice: {member.code === code ? 'You' : contacts.find(contact => contact.code === member.code)?.name ?? member.code}
+                  </span>
+                ))
+          )}
           {manage && (
             <details>
               <summary>Manage {channel.name}</summary>

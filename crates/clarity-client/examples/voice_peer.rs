@@ -126,7 +126,13 @@ async fn main() {
             },
             event=call.recv()=>{
                 let event=event.expect("event");
-                if let VoiceEvent::Roster(list)=event {peers=list;continue;}
+                if let VoiceEvent::Roster(list) = event {
+                    if let [remote] = list.as_slice() {
+                        println!("RemoteMic {:?}", remote.microphone);
+                    }
+                    peers = list;
+                    continue;
+                }
                 if let VoiceEvent::Audio {peer, ..} = event {
                     assert!(peers.contains(&peer));
                     println!("Audio");

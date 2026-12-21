@@ -2,7 +2,7 @@
 use crate::theme::Palette;
 use clarity_client::{
     presence::PresenceConfig,
-    voice::{VoiceCall, VoiceCommand, VoiceEvent, VoiceInput, VoiceOutput, VoicePeer},
+    voice::{RemoteMic, VoiceCall, VoiceCommand, VoiceEvent, VoiceInput, VoiceOutput, VoicePeer},
 };
 use clarity_protocol::{GroupChannel, GroupSnapshot};
 use std::time::{Duration, Instant};
@@ -59,11 +59,14 @@ fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
     incoming
         .into_iter()
         .map(|member| {
-            let prior = previous.iter().find(|p| p.member == member);
+            let prior = previous.iter().find(|p| p.member.same_participant(&member));
+            let activity = prior
+                .filter(|p| p.member == member && member.microphone == RemoteMic::Open)
+                .map_or(Activity::Quiet, |p| p.activity);
             Peer {
                 member,
                 volume: prior.map_or(Volume::Playing(100), |p| p.volume),
-                activity: prior.map_or(Activity::Quiet, |p| p.activity),
+                activity,
             }
         })
         .collect()
@@ -122,22 +125,30 @@ impl Volume {
 }
 
 impl Peer {
+    fn status(&self, listening: bool, now: Instant) -> (&'static str, Option<Duration>) {
+        if self.member.microphone == RemoteMic::Silent {
+            return ("Muted", None);
+        }
+        if listening
+            && !matches!(self.volume, Volume::Muted(_))
+            && self.volume.percent() > 0
+            && let Some(left) = self.activity.remaining(now)
+        {
+            return ("Speaking", Some(left));
+        }
+        ("Mic on", None)
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui, listening: bool) -> Option<VoiceCommand> {
         let muted = matches!(self.volume, Volume::Muted(_));
         let mut value = self.volume.percent();
         ui.monospace(&self.member.code);
-        let speaking = self
-            .activity
-            .remaining(Instant::now())
-            .filter(|_| listening && !muted && value > 0);
+        let (label, speaking) = self.status(listening, Instant::now());
         if let Some(left) = speaking {
             ui.ctx().request_repaint_after(left);
         }
         // Reserve space so a changing label never shifts the slider under the pointer.
-        ui.add_visible(
-            speaking.is_some(),
-            egui::Label::new(egui::RichText::new("Speaking").strong()),
-        );
+        ui.add_sized([72.0, 18.0], egui::Label::new(label));
         let response = ui.add_enabled(
             !muted,
             egui::Slider::new(&mut value, 0..=200).show_value(false),
@@ -330,6 +341,42 @@ impl Destination {
 }
 
 impl Panel {
+    pub(super) fn joined_roster(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &clarity_identity::Store,
+    ) -> bool {
+        let local = match self {
+            Self::Live(_) => "Mic on",
+            Self::Opening(_) => "Starting microphone",
+            Self::Muting(_) | Self::Deafening(_) => "Muting",
+            Self::Muted(_) | Self::Deafened(_) | Self::Restoring(_) | Self::InputFailed(_) => {
+                "Muted"
+            }
+            _ => return false,
+        };
+        let listening = !matches!(
+            self,
+            Self::Deafening(_) | Self::Deafened(_) | Self::Restoring(_)
+        );
+        let session = self.session().expect("connected session");
+        ui.label(format!("You  -  {local}"));
+        for peer in &session.peers {
+            let name = store
+                .contacts
+                .name_of(&peer.member.code)
+                .unwrap_or(&peer.member.code);
+            let (status, speaking) = peer.status(listening, Instant::now());
+            if let Some(left) = speaking {
+                ui.ctx().request_repaint_after(left);
+                ui.strong(format!("{name}  -  {status}"));
+            } else {
+                ui.label(format!("{name}  -  {status}"));
+            }
+        }
+        true
+    }
+
     pub(super) fn destination(
         &mut self,
         group: &GroupSnapshot,
@@ -393,7 +440,11 @@ impl Panel {
                     continue;
                 }
                 Ok(VoiceEvent::Speech { peer, at }) => {
-                    if let Some(row) = session.peers.iter_mut().find(|row| row.member == peer) {
+                    if let Some(row) = session
+                        .peers
+                        .iter_mut()
+                        .find(|row| row.member == peer && peer.microphone == RemoteMic::Open)
+                    {
                         row.activity.sample(at);
                     }
                     continue;
@@ -721,10 +772,34 @@ mod tests {
     }
 
     #[test]
+    fn remote_mute_clears_speech_without_resetting_personal_volume() {
+        let now = Instant::now();
+        let mut peer = VoicePeer {
+            sid: "sid".into(),
+            code: "friend".into(),
+            microphone: RemoteMic::Open,
+        };
+        let mut rows = roster(&[], vec![peer.clone()]);
+        rows[0].volume = Volume::Playing(45);
+        rows[0].activity.sample(now);
+        assert_eq!(rows[0].status(true, now).0, "Speaking");
+        assert_eq!(rows[0].status(false, now).0, "Mic on");
+        peer.microphone = RemoteMic::Silent;
+        rows = roster(&rows, vec![peer.clone()]);
+        assert_eq!(rows[0].status(true, now).0, "Muted");
+        assert_eq!(rows[0].volume, Volume::Playing(45));
+        peer.microphone = RemoteMic::Open;
+        rows = roster(&rows, vec![peer]);
+        assert_eq!(rows[0].status(true, now).0, "Mic on");
+        assert_eq!(rows[0].volume, Volume::Playing(45));
+    }
+
+    #[test]
     fn roster_changes_keep_local_mix_only_for_the_same_participant() {
         let peer = |sid: &str, code: &str| VoicePeer {
             sid: sid.into(),
             code: code.into(),
+            microphone: RemoteMic::Open,
         };
         let mut initial = roster(&[], vec![peer("a", "alice"), peer("b", "bob")]);
         initial[0].volume = Volume::Muted(80);
@@ -765,6 +840,7 @@ mod tests {
             peer: VoicePeer {
                 sid: "a".into(),
                 code: "alice".into(),
+                microphone: RemoteMic::Open,
             },
             at: Instant::now(),
         }));

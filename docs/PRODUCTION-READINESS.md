@@ -44,7 +44,19 @@ do not establish a public concurrency or bandwidth guarantee.
   Desktop view transitions were unit tested. Interactive desktop and staging
   checks remain open. One browser recovery run timed out during edits.
   All seven enabled Chromium scenarios passed on a clean rerun.
-- [ ] Speaking, mute and sharing indicators, sidebar integration, desktop
+- [x] Joined channel activity. Two Chromium profiles checked muted,
+  speaking and deafen transitions. Native unit tests checked mute,
+  playback volume and speech expiry. The Windows native peer initially
+  stopped decoding after a browser mute cycle. Reusing the publication
+  with a fresh input restored decoded samples after unmute in the local
+  LiveKit lab. The final cross-client run verified silence during browser
+  mute and a visible mute label after native key release. All seven enabled
+  browser scenarios passed with the repeatable WAV input. Windows ran
+  180 client and desktop tests with two ignored, plus 371 web tests.
+  Workspace Clippy, Linux desktop cross-check, frontend lint, types and
+  production build passed. Interactive hardware and Linux runtime checks
+  remain open.
+- [ ] Sharing indicators, sidebar integration, desktop
   interaction, production volume and restore verification.
 - [x] Phase 2 [local ten-peer comparison](VOICE-LAB.md). One upstream
   per speaker reduced measured ICE upload from 470 to 48 kbps per person.

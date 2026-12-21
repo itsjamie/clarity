@@ -1,7 +1,7 @@
 import { ClientConfigSetting } from '@livekit/protocol';
 import {
   LogLevel, Room, RoomEvent, Track, setLogLevel,
-  type Participant, type RemoteParticipant, type RemoteTrackPublication,
+  type LocalTrackPublication, type Participant, type RemoteParticipant, type RemoteTrackPublication,
 } from 'livekit-client';
 import type { IceConfiguration } from '@/generated/protocol';
 import { toRtcIceServers } from '@/lib/webrtc/ice-servers';
@@ -31,7 +31,12 @@ export type VoiceSnapshot = {
   supportsOutput: boolean;
 };
 
-type Session = { id: symbol; path: VoicePath; room: Room; cancel: AbortController };
+type Session = {
+  id: symbol; path: VoicePath; room: Room; cancel: AbortController;
+  // A single SFU publication belongs to this grant. Capture tracks are
+  // disposable and always stop synchronously when permission is withdrawn.
+  publication?: Promise<LocalTrackPublication>;
+};
 
 /** Owned by one signed-in Groups view. Never includes live tracks or permission requests. */
 export class VoicePreferences {
@@ -278,7 +283,11 @@ export class VoiceEngine {
     if (!track) return;
     track.enabled = false;
     track.stop();
-    void session?.room.localParticipant.unpublishTrack(track, true).catch(() => {});
+    if (session?.publication) {
+      void session.publication.then(publication => {
+        if (this.#session === session && !this.#track) return publication.mute();
+      }).catch(() => {});
+    }
   }
 
   #control(event: VoiceEvent) {
@@ -328,13 +337,28 @@ export class VoiceEngine {
       this.#control({ kind: 'granted', mic: request.mic });
       if (this.#track !== track || this.#state.kind !== 'connected') return;
       owner = this.#state;
-      await local.publishTrack(track, {
-        source: Track.Source.Microphone, dtx: true, red: true, audioPreset: { maxBitrate: 32_000 },
-      });
-      if (this.#state !== owner) {
-        await local.unpublishTrack(track, true);
-        return;
+      // Re-publishing on every press can strand native subscribers on
+      // the old RTP stream. Swap only the user-provided input instead.
+      if (!session.publication) {
+        const publishing = local.publishTrack(track, {
+          source: Track.Source.Microphone, dtx: true, red: true, audioPreset: { maxBitrate: 32_000 },
+        });
+        session.publication = publishing;
+        try {
+          await publishing;
+        } catch (error) {
+          if (session.publication === publishing) session.publication = undefined;
+          throw error;
+        }
+      } else {
+        const publication = await session.publication;
+        if (this.#state !== owner) return;
+        if (!publication.audioTrack) throw new Error('Microphone publication unavailable');
+        await publication.audioTrack.replaceTrack(track, true);
+        if (this.#state !== owner) return;
+        await publication.unmute();
       }
+      if (this.#state !== owner) return;
       clearTimeout(this.#requestTimer);
       void this.#devicesChanged();
     } catch {

@@ -33,6 +33,7 @@ export default defineConfig({
     video: 'retain-on-failure',
     permissions: [],
     launchOptions: voiceTest ? { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
+      ...(process.env.CLARITY_TEST_WAVE ? ['--use-file-for-fake-audio-capture=' + process.env.CLARITY_TEST_WAVE] : []),
       '--autoplay-policy=no-user-gesture-required', '--mute-audio'] } : {},
   },
   projects: crossBrowser ? [
