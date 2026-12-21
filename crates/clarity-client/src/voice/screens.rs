@@ -7,6 +7,8 @@ pub const WATCH_LIMIT: usize = 2;
 /// A participant starts with None. A screen publication becomes Available.
 /// A matching Watch allocates one latest-frame slot. Participant updates
 /// retain it across SFU mute changes only for the same account and track.
+/// Pause still occupies a watch slot but suspends frame delivery and
+/// resets the quality recovery streak. Resume starts fresh measurements.
 /// Late display audio follows only a watched video. Its independent
 /// volume survives audio changes and pause, and resets on a new Watch.
 /// Stop returns to Available. Replacement, removal and reconnect discard
@@ -118,7 +120,11 @@ impl RemoteScreen {
                 frames: frames.clone(),
                 audio,
                 volume: *volume,
-                quality: *quality,
+                quality: if track.muted {
+                    quality.paused()
+                } else {
+                    *quality
+                },
                 stats: if track.muted { None } else { *stats },
             };
         }
@@ -134,8 +140,15 @@ impl Roster {
     pub(super) fn screen_tracks(&self) -> Vec<String> {
         let mut tracks = Vec::new();
         for (peer, _) in self.peers.values() {
-            if let RemoteScreen::Watching { sid, audio, .. } = &peer.screen {
-                tracks.push(sid.clone());
+            if let RemoteScreen::Watching {
+                sid, audio, paused, ..
+            } = &peer.screen
+            {
+                // A fresh SFU subscription supplies a keyframe when the
+                // decoder rejoins a screen already in progress.
+                if !paused {
+                    tracks.push(sid.clone());
+                }
                 tracks.extend(audio.iter().cloned());
             }
         }
@@ -163,6 +176,18 @@ impl Roster {
         }
         receiver.set_audio_routes(mics, sounds);
         receiver.set_screens(self.screens());
+        // Remove the delivery route first so a decoder callback cannot
+        // refill a paused slot after we discard its last frame.
+        for (peer, _) in self.peers.values() {
+            if let RemoteScreen::Watching {
+                paused: true,
+                frames,
+                ..
+            } = &peer.screen
+            {
+                frames.lock().expect("screen frames").take();
+            }
+        }
     }
 
     pub(super) fn screen_volume(&mut self, target: &VoicePeer, percent: u16) -> bool {
@@ -183,9 +208,12 @@ impl Roster {
         self.peers
             .values()
             .filter_map(|(peer, _)| match &peer.screen {
-                RemoteScreen::Watching { sid, frames, .. } => {
-                    Some((peer.sid.clone(), sid.clone(), frames.clone()))
-                }
+                RemoteScreen::Watching {
+                    sid,
+                    frames,
+                    paused: false,
+                    ..
+                } => Some((peer.sid.clone(), sid.clone(), frames.clone())),
                 _ => None,
             })
             .collect()
@@ -193,7 +221,14 @@ impl Roster {
 
     pub(super) fn watch(&mut self, target: &VoicePeer, enable: bool) -> Option<String> {
         use RemoteScreen::{Available, Watching};
-        if enable && self.screens().len() >= WATCH_LIMIT {
+        if enable
+            && self
+                .peers
+                .values()
+                .filter(|(peer, _)| matches!(peer.screen, RemoteScreen::Watching { .. }))
+                .count()
+                >= WATCH_LIMIT
+        {
             return None;
         }
         let (peer, _) = self.peers.get_mut(&target.sid)?;
@@ -258,6 +293,47 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn brief_pause_keeps_the_watch_slot_but_restarts_quality_recovery() {
+        let mut roster = Roster {
+            local: "local".into(),
+            peers: Default::default(),
+        };
+        let mut member = participant("alice", "a");
+        roster.update(vec![member.clone()]);
+        let alice = roster.peer("alice").unwrap().clone();
+        roster.watch(&alice, true).unwrap();
+        let slot = roster.screens().pop().unwrap().2;
+        roster.sample_screens(true, &[]);
+        let healthy = [(
+            "a".into(),
+            ScreenStats {
+                loss: clarity_media::PacketLoss::new(0, 66),
+                decoded_frames: 1,
+                ..Default::default()
+            },
+        )];
+        for _ in 0..2 {
+            assert!(roster.sample_screens(false, &healthy).1.is_empty());
+        }
+        member.tracks[0].muted = true;
+        roster.update(vec![member.clone()]);
+        assert!(roster.screens().is_empty());
+        let prior = roster.screen_tracks();
+        assert!(prior.is_empty());
+        assert!(roster.restored_layers(&prior).is_empty());
+        member.tracks[0].muted = false;
+        roster.update(vec![member]);
+        assert_eq!(roster.screen_tracks(), ["a"]);
+        assert_eq!(roster.restored_layers(&prior).len(), 1);
+        assert!(roster.restored_layers(&roster.screen_tracks()).is_empty());
+        assert!(Arc::ptr_eq(&roster.screens()[0].2, &slot));
+        for _ in 0..2 {
+            assert!(roster.sample_screens(false, &healthy).1.is_empty());
+        }
+        assert_eq!(roster.sample_screens(false, &healthy).1.len(), 1);
     }
 
     #[test]
@@ -418,6 +494,8 @@ mod tests {
         let active = roster.peer("alice").unwrap().clone();
         a.tracks[0].muted = true;
         roster.update(vec![a.clone()]);
+        assert!(roster.screens().is_empty(), "paused frames still routed");
+        assert!(roster.screen_tracks().is_empty());
         assert!(matches!(
             roster.peer("alice").unwrap().screen,
             RemoteScreen::Watching { paused: true, .. }

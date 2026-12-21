@@ -26,7 +26,8 @@ export class ShareViewer {
   readonly #monitors = new Map<RemoteTrackPublication, Monitor>();
   #microphones = new Map<MediaStreamTrack, { period: symbol; counters: Counters }>();
   #state: Viewing = { kind: 'empty' };
-  #requested = new Map<RemoteTrackPublication, string>();
+  // Both publications follow the selected video's pause state.
+  #requested = new Map<RemoteTrackPublication, RemoteTrackPublication>();
 
   constructor(room: Room, changed: () => void) {
     this.#room = room;
@@ -54,17 +55,21 @@ export class ShareViewer {
 
   volume(id: string, volume: number, deafened: boolean) {
     this.audio.update(id, { volume }, deafened);
-    for (const [publication, screen] of this.#requested) {
-      if (screen === id) this.#routeSound(publication, id);
+    for (const [publication, video] of this.#requested) {
+      if (video.trackSid === id) this.#routeSound(publication, video);
     }
   }
 
   // Local silence takes effect immediately. Keep the subscription so
   // restoring volume can resume forwarding without replacing the sink.
-  #routeSound(publication: RemoteTrackPublication, id: string) {
+  #routeSound(publication: RemoteTrackPublication, video: RemoteTrackPublication) {
     if (publication.source !== Track.Source.ScreenShareAudio) return;
-    const enabled = this.audio.settings(id).volume > 0;
+    // Video and sound mute events may arrive separately. Retire the
+    // local sink before asking the relay to stop forwarding sound.
+    if (video.isMuted && publication.track) this.audio.detach(publication.track);
+    const enabled = !video.isMuted && this.audio.settings(video.trackSid).volume > 0;
     if (publication.isEnabled !== enabled) publication.setEnabled(enabled);
+    if (!video.isMuted && publication.track) this.audio.attach(publication.track, video.trackSid);
   }
 
   #apply(publication: RemoteTrackPublication, monitor: Monitor, event: Parameters<typeof adapt>[1]) {
@@ -84,7 +89,7 @@ export class ShareViewer {
       const period = audiblePeriod(p.track);
       if (period) microphones.set(p.track.mediaStreamTrack, period);
     }));
-    const selected = [...this.#monitors].map(([publication, monitor]) => ({
+    const selected = [...this.#monitors].filter(([publication]) => !publication.isMuted).map(([publication, monitor]) => ({
       publication, monitor, track: publication.track?.mediaStreamTrack,
     }));
     return (reports: RTCStatsReport[]) => {
@@ -143,22 +148,28 @@ export class ShareViewer {
   sync() {
     const roster = screens(this.#room);
     this.#state = viewing(this.#state, { kind: 'roster', available: roster.map(s => s.id) });
-    const next = new Map<RemoteTrackPublication, string>();
+    const next = new Map<RemoteTrackPublication, RemoteTrackPublication>();
     for (const { video, audio, id } of roster) {
       if (this.#state.kind !== 'watching' || !this.#state.ids.includes(id)) continue;
-      next.set(video, id);
-      if (audio) next.set(audio, id);
+      next.set(video, video);
+      if (audio) next.set(audio, video);
+      const monitor = this.#monitors.get(video);
+      if (video.isMuted && monitor) {
+        // Invalidate in-flight reads even if the same track resumes
+        // before getStats resolves. Keep manual quality and any cap.
+        this.#monitors.set(video, { quality: adapt(monitor.quality, { kind: 'sample', speech: false }) });
+      }
     }
-    if (!next.size) this.#microphones.clear();
+    if (![...next.values()].some(video => !video.isMuted)) this.#microphones.clear();
     const previous = this.#requested;
     this.#requested = next;
-    for (const [publication, id] of previous) {
-      if (next.get(publication) === id) continue;
+    for (const [publication, video] of previous) {
+      if (next.get(publication) === video) continue;
       this.#monitors.delete(publication);
       if (publication.track) this.audio.detach(publication.track);
       if (!next.has(publication)) publication.setSubscribed(false);
     }
-    for (const [publication, id] of next) {
+    for (const [publication, video] of next) {
       if (!previous.has(publication)) {
         publication.setSubscribed(true);
         if (publication.kind === Track.Kind.Video) {
@@ -166,8 +177,7 @@ export class ShareViewer {
           publication.setVideoQuality(VideoQuality.HIGH);
         }
       }
-      this.#routeSound(publication, id);
-      if (publication.track) this.audio.attach(publication.track, id);
+      this.#routeSound(publication, video);
     }
   }
 

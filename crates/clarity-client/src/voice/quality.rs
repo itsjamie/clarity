@@ -5,7 +5,8 @@ use std::sync::Arc;
 /// the user chooses Auto. Five percent loss limits one video, or both for
 /// microphone loss. Three consecutive samples at <=1% video loss lift the
 /// automatic cap. Missing samples or intervals without a decoded frame
-/// break the streak. Unwatch discards it.
+/// break the streak. Pause preserves the selected layer, which is
+/// reapplied when forwarding resumes. Unwatch discards it.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum ScreenQuality {
     #[default]
@@ -18,6 +19,10 @@ pub enum ScreenQuality {
 }
 
 impl ScreenQuality {
+    pub(super) fn paused(self) -> Self {
+        self.sample(false, None)
+    }
+
     fn sample(self, speech: bool, reading: Option<ScreenStats>) -> Self {
         let loss = reading
             .and_then(|sample| sample.loss)
@@ -58,6 +63,23 @@ impl ScreenQuality {
 }
 
 impl Roster {
+    pub(super) fn restored_layers(&self, prior: &[String]) -> Vec<Out> {
+        self.peers
+            .values()
+            .filter_map(|(peer, _)| match &peer.screen {
+                RemoteScreen::Watching {
+                    sid,
+                    quality,
+                    paused: false,
+                    ..
+                } if *quality != ScreenQuality::Auto && !prior.contains(sid) => {
+                    Some(quality.request(sid.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(super) fn quality(&mut self, target: &VoicePeer, save: bool) -> Option<Out> {
         let (peer, _) = self.peers.get_mut(&target.sid)?;
         if peer.same_participant(target)

@@ -2,6 +2,15 @@ use super::*;
 use crate::{FrameSink, VideoFrame};
 
 type Selection = (String, String, FrameSink);
+type Publication = (String, String);
+
+struct Route {
+    // The allocation identifies one uninterrupted delivery period. A
+    // resumed publication can reuse both IDs and the desktop frame slot.
+    key: Arc<Publication>,
+    sink: FrameSink,
+    stats: metrics::Interval,
+}
 
 /// Video bindings are the intersection of explicit selections and SDP.
 /// A new offer replaces all media-line identities. Stop, source changes
@@ -12,7 +21,7 @@ pub(super) struct Screens(Arc<Mutex<Routes>>);
 #[derive(Default)]
 struct Routes {
     sources: std::collections::HashSet<(u32, u32)>,
-    selected: Vec<(Selection, metrics::Interval)>,
+    selected: Vec<Route>,
     video: HashMap<u32, Option<(String, String)>>,
 }
 
@@ -46,15 +55,16 @@ impl Screens {
         let mut old = std::mem::take(&mut routes.selected);
         routes.selected = selected
             .into_iter()
-            .map(|selection| {
-                let counter = old
-                    .iter()
-                    .position(|((p, t, sink), _)| {
-                        p == &selection.0 && t == &selection.1 && Arc::ptr_eq(sink, &selection.2)
+            .map(|(peer, track, sink)| {
+                let key = (peer, track);
+                old.iter()
+                    .position(|r| *r.key == key && Arc::ptr_eq(&r.sink, &sink))
+                    .map(|index| old.swap_remove(index))
+                    .unwrap_or_else(|| Route {
+                        key: Arc::new(key),
+                        sink,
+                        stats: Default::default(),
                     })
-                    .map(|index| old.swap_remove(index).1)
-                    .unwrap_or_default();
-                (selection, counter)
             })
             .collect();
     }
@@ -65,7 +75,7 @@ impl Screens {
             .expect("screen routes")
             .selected
             .iter_mut()
-            .map(|((_, sid, _), stats)| (sid.clone(), stats.sample()))
+            .map(|r| (r.key.1.clone(), r.stats.sample()))
             .collect()
     }
 
@@ -96,18 +106,18 @@ impl Screens {
         routes.sources = sources;
     }
 
-    fn deliver(&self, line: u32, key: &(String, String), frame: VideoFrame) {
+    fn deliver(&self, line: u32, key: &Arc<Publication>, frame: VideoFrame) {
         let mut routes = self.0.lock().expect("screen routes");
-        if routes.video.get(&line).and_then(Option::as_ref) != Some(key) {
+        if routes.video.get(&line).and_then(Option::as_ref) != Some(key.as_ref()) {
             return;
         }
-        if let Some(((_, _, sink), stats)) = routes
+        if let Some(route) = routes
             .selected
             .iter_mut()
-            .find(|((p, t, _), _)| p == &key.0 && t == &key.1)
+            .find(|r| Arc::ptr_eq(&r.key, key))
         {
-            stats.frame(frame.width, frame.height);
-            if let Ok(mut slot) = sink.try_lock() {
+            route.stats.frame(frame.width, frame.height);
+            if let Ok(mut slot) = route.sink.try_lock() {
                 *slot = Some(frame);
             }
         }
@@ -146,12 +156,9 @@ impl Screens {
                 };
                 if (initial.as_ref() == Some(&track)
                     || routes.sources.contains(&(line, packet.ssrc)))
-                    && let Some((_, stats)) = routes
-                        .selected
-                        .iter_mut()
-                        .find(|((p, t, _), _)| p == &track.0 && t == &track.1)
+                    && let Some(route) = routes.selected.iter_mut().find(|r| *r.key == track)
                 {
-                    stats.packet(packet);
+                    route.stats.packet(packet);
                 }
             });
         }
@@ -165,10 +172,9 @@ impl Screens {
             {
                 let next = (encoding, id);
                 let mut decoder = current.lock().expect("screen decoder");
-                if decoder
-                    .as_ref()
-                    .is_none_or(|(previous, _)| previous != &next)
-                {
+                if decoder.as_ref().is_none_or(|((codec, key), _)| {
+                    *codec != encoding || !Arc::ptr_eq(key, &next.1)
+                }) {
                     let sink = routes.clone();
                     let track = next.1.clone();
                     let branch = Decoder::new(encoding, pad, move |frame| {
@@ -190,7 +196,7 @@ impl Screens {
         line: u32,
         initial: Option<&(String, String)>,
         buffer: &gst::BufferRef,
-    ) -> Option<(String, String)> {
+    ) -> Option<Arc<Publication>> {
         let routes = self.0.lock().expect("screen routes");
         let key = routes.video.get(&line)?.as_ref()?;
         // Only an explicit SSRC binding can move a retained pad to a
@@ -205,8 +211,8 @@ impl Screens {
         routes
             .selected
             .iter()
-            .any(|((p, t, _), _)| p == &key.0 && t == &key.1)
-            .then(|| key.clone())
+            .find(|r| r.key.as_ref() == key)
+            .map(|r| r.key.clone())
     }
 }
 
@@ -307,6 +313,15 @@ impl Decoder {
             .ok_or(())?
             .set_sync_handler(|_, _| gst::BusSyncReply::Drop);
         branch.pipe.set_state(gst::State::Playing).map_err(|_| ())?;
+        // A fresh decoder can join a continuous RTP sequence mid-GOP
+        // after pause. No packet gap means the depayloader may never
+        // request the reference frame it needs to start decoding.
+        let request = gst::Structure::builder("GstForceKeyUnit")
+            .field("running-time", gst::ClockTime::NONE)
+            .field("all-headers", true)
+            .field("count", 0u32)
+            .build();
+        let _ = upstream.push_event(gst::event::CustomUpstream::new(request));
         Ok(branch)
     }
     fn push(&self, caps: &gst::Caps, buffer: &gst::Buffer) {
@@ -365,13 +380,41 @@ mod tests {
         let screens = Screens::default();
         let first = ("peer".into(), "track".into(), FrameSink::default());
         screens.select(vec![first.clone()]);
-        screens.0.lock().unwrap().selected[0].1.frame(640, 360);
+        screens.0.lock().unwrap().selected[0].stats.frame(640, 360);
         screens.select(vec![first]);
         assert_eq!(screens.stats()[0].1.width, 640);
         screens.select(vec![("peer".into(), "track".into(), FrameSink::default())]);
         assert_eq!(screens.stats()[0].1, ScreenStats::default());
         screens.select(vec![]);
         assert!(screens.stats().is_empty());
+    }
+
+    #[test]
+    fn resuming_the_same_slot_rejects_frames_from_before_pause() {
+        let screens = Screens::default();
+        let sink = FrameSink::default();
+        let key = ("PA_one".to_string(), "TR_share".to_string());
+        screens.0.lock().unwrap().video.insert(0, Some(key.clone()));
+        let select = || screens.select(vec![(key.0.clone(), key.1.clone(), sink.clone())]);
+        let current = || screens.0.lock().unwrap().selected[0].key.clone();
+        let frame = |n| VideoFrame {
+            width: 1,
+            height: 1,
+            data: vec![n; 4],
+        };
+        select();
+        let original = current();
+        select();
+        assert!(Arc::ptr_eq(&original, &current()));
+        screens.select(vec![]);
+        screens.deliver(0, &original, frame(1));
+        select();
+        screens.deliver(0, &original, frame(2));
+        assert!(sink.lock().unwrap().is_none());
+        assert_eq!(screens.stats()[0].1.decoded_frames, 0);
+        screens.deliver(0, &current(), frame(3));
+        assert_eq!(sink.lock().unwrap().take().unwrap().data, [3; 4]);
+        assert_eq!(screens.stats()[0].1.decoded_frames, 1);
     }
 
     #[test]
@@ -388,9 +431,19 @@ mod tests {
             screens.offer(&SDPMessage::parse_buffer(sdp.as_bytes()).unwrap());
         };
         let send = |line, id: &str, n| {
+            let key = (format!("PA_{id}"), format!("TR_{id}"));
+            let key = screens
+                .0
+                .lock()
+                .unwrap()
+                .selected
+                .iter()
+                .find(|r| *r.key == key)
+                .map(|r| r.key.clone())
+                .unwrap_or_else(|| Arc::new(key));
             screens.deliver(
                 line,
-                &(format!("PA_{id}"), format!("TR_{id}")),
+                &key,
                 VideoFrame {
                     width: 1,
                     height: 1,
@@ -431,7 +484,10 @@ mod tests {
         let packet =
             |last: u8| gst::Buffer::from_slice([128u8, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]);
         assert!(routes.packet_key(0, Some(&old), &packet(16)).is_none());
-        assert_eq!(routes.packet_key(0, Some(&old), &packet(17)), Some(new));
+        assert_eq!(
+            routes.packet_key(0, Some(&old), &packet(17)).as_deref(),
+            Some(&new)
+        );
     }
 
     #[test]
@@ -454,6 +510,8 @@ mod tests {
             gst::PadProbeReturn::Ok
         });
         let decoder = Decoder::new("VP8", &upstream, |_| {}).unwrap();
+        // Ask on startup even before the depayloader detects packet loss.
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let request = gst::event::CustomUpstream::new(gst::Structure::new_empty("GstForceKeyUnit"));
         let _ = decoder.feed.static_pad("src").unwrap().send_event(request);
         rx.recv_timeout(Duration::from_secs(2)).unwrap();

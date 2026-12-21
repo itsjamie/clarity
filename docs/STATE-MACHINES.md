@@ -861,7 +861,11 @@ There is no automatic redial. The next user action can open a new socket.
 - [Native screen selection](../crates/clarity-client/src/voice/screens.rs)
   moves from None to Available on publication. Watch selects up to two
   current publications. Watching retains its frame slot across pause and
-  resume. Stop requires the same slot and returns to Available. Replacement
+  resume. Pause clears the frame, keeps the slot counted against the limit
+  and resets the quality recovery streak while retaining the quality mode.
+  The receiver unsubscribes the paused video only. Resume requests a
+  fresh video subscription and reapplies any low layer request.
+  Stop requires the same slot and returns to Available. Replacement
   or removal retires the slot. Recovery never replays Watch.
   A display audio publication follows its participant's selected video
   even if it arrives later. Its level starts at 100% and survives audio
@@ -873,8 +877,11 @@ There is no automatic redial. The next user action can open a new socket.
   publication before delivering a decoded frame. On a retained pad,
   a replacement publication must match an SSRC in the latest offer.
   The decoder is isolated from the voice bus and replaced when the
-  publication or encoding changes. Late frames keep the original
-  publication identity. Keyframe requests travel back to WebRTC.
+  publication or encoding changes. Pause retires the delivery route.
+  Resume creates a new route even for the same publication and frame
+  slot, so late decoder callbacks cannot deliver pre-pause frames.
+  Each new decoder requests a keyframe at startup and forwards later
+  keyframe requests back to WebRTC.
 - [GStreamer 1.22 screen negotiation](../crates/clarity-media/src/voice_sdp.rs)
   keeps source-free, stopped media lines reusable inside webrtcbin. The
   publisher unlinks capture before marking the pending local offer. It
@@ -917,7 +924,9 @@ There is no automatic redial. The next user action can open a new socket.
   audio. Stop, departure and publication loss remove selections. A new
   publication requires a fresh choice. Leaving closes the viewer permanently.
   Zero screen volume mutes the local sink and requests a forwarding pause
-  for only its display audio. Positive volume resumes that publication.
+  for only its display audio. A video pause immediately detaches its
+  audio sink even if the separate audio mute arrives later. Forwarding
+  resumes when video is active and volume is positive.
   The selected video ID owns the volume across audio track replacement.
   Microphones and video stay subscribed throughout.
   The native browser dialog owns expanded viewing. Opening reuses the
@@ -938,6 +947,9 @@ There is no automatic redial. The next user action can open a new socket.
   decoded frames, that counter must advance in each recovery interval.
   No progress, a reset or a change in counter availability breaks the
   streak. When both readings omit the counter, use packet loss alone.
+  Pause retains the quality mode but replaces the monitor, discarding
+  pending reads, counters and recovery progress. Pausing every watched
+  screen also clears the microphone baseline.
   Manual saving keeps the low layer until Auto. Removing the subscription
   discards the monitor and its counters, even if another screen stays
   open. Samples compare the same track object across reads. Reusing a

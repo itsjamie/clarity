@@ -2072,6 +2072,8 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await wait('RestoredDeafened', deafSwitch);
     const remoteVolume = page.getByRole('slider', { name: /Volume for/ });
     await expect(remoteVolume).toHaveCount(0);
+    await expect(page.getByText('Voice connected', { exact: true })).toBeVisible({ timeout: 12_000 });
+    await expect(group.getByRole('button', { name: /Switch voice.*Study/ })).toBeVisible();
     await group.getByRole('button', { name: /Switch voice.*Study/ }).click();
     await expect(remoteVolume).toHaveCount(1, { timeout: 12_000 });
     await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();

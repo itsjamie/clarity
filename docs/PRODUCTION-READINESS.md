@@ -620,6 +620,13 @@ do not establish a public concurrency or bandwidth guarantee.
   5.44 s during the cap. No capped Motion interval with ten or more
   received packets and at most 1% loss had zero decoded frames in this
   run, so the run cannot establish a reduction in freezes from this fix.
+- [x] Phase 4. Isolate paused screen playback. Browser tests cover
+  delayed display audio mute, in-flight stats and loss while all screens
+  are paused. Native tests cover late decoder callbacks, the two-screen
+  limit and preserving the requested layer. In a Windows GStreamer and
+  Chromium loopback call, replacing the decoder and requesting a keyframe
+  alone left video stalled for 18 seconds. Resubscribing the video on
+  resume passed the same call with display audio and microphone checks.
 - [ ] Phase 4. Make sustained congestion handling reliable. An earlier
   media run missed a window. The latest minute-long caps still recorded
   9.18 seconds of Motion freezes with media and 5.65 with padding.

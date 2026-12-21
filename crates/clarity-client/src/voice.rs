@@ -205,6 +205,9 @@ impl Roster {
                 .collect();
             subscriptions(socket, changed, subscribe).await?;
         }
+        for request in self.restored_layers(&prior) {
+            send(socket, request).await?;
+        }
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ import { ShareViewer } from './share-viewer';
 
 function screen(id: string) {
   return {
-    trackSid: id, source: Track.Source.ScreenShare, kind: Track.Kind.Video,
+    trackSid: id, source: Track.Source.ScreenShare, kind: Track.Kind.Video, isMuted: false,
     track: { mediaStreamTrack: { id } }, setSubscribed: vi.fn(), setVideoQuality: vi.fn(),
   };
 }
@@ -34,6 +34,68 @@ function watchingBoth() {
   viewer.sampler(audiblePeriod)!(report(1, [0, 0, 0]));
   return { viewer, a, b, mic };
 }
+
+it('silences a paused screen before its separate display audio mute arrives', () => {
+  const video = screen('a');
+  const audio = {
+    source: Track.Source.ScreenShareAudio, kind: Track.Kind.Audio, isEnabled: true,
+    track: { mediaStreamTrack: { id: 'sound' } },
+    setSubscribed: vi.fn(), setEnabled: vi.fn(function (this: { isEnabled: boolean }, value: boolean) {
+      this.isEnabled = value;
+    }),
+  };
+  const tracks = new Map<string, unknown>([['video', video], ['audio', audio]]);
+  const room = { remoteParticipants: new Map([['alice', { trackPublications: tracks }]]) } as unknown as Room;
+  const viewer = new ShareViewer(room, vi.fn());
+  const attach = vi.spyOn(viewer.audio, 'attach').mockImplementation(() => {});
+  const detach = vi.spyOn(viewer.audio, 'detach');
+  viewer.watch('a', true);
+  viewer.volume('a', 45, false);
+  video.isMuted = true;
+  viewer.sync();
+  expect(detach).toHaveBeenCalledWith(audio.track);
+  expect(audio.isEnabled).toBe(false);
+  attach.mockClear();
+  viewer.volume('a', 70, false);
+  viewer.sync();
+  expect(attach).not.toHaveBeenCalledWith(audio.track, 'a');
+  expect(audio.isEnabled).toBe(false);
+  video.isMuted = false;
+  viewer.sync();
+  expect(attach).toHaveBeenCalledWith(audio.track, 'a');
+  expect(audio.isEnabled).toBe(true);
+  expect(viewer.snapshot[0]?.volume).toBe(70);
+  expect(audio.setSubscribed.mock.calls).toEqual([[true]]);
+});
+
+it('starts a fresh speech baseline after all watched screens pause', () => {
+  const { viewer, a, b } = watchingBoth();
+  a.isMuted = b.isMuted = true;
+  viewer.sync();
+  a.isMuted = b.isMuted = false;
+  viewer.sync();
+  viewer.sampler(audiblePeriod)!(report(2, [0, 0, 10]));
+  for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  viewer.sampler(audiblePeriod)!(report(3, [0, 0, 20]));
+  for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+});
+
+it('drops pending stats and recovery progress only for the paused screen', () => {
+  const { viewer, a, b } = watchingBoth();
+  for (const step of [2, 3, 4]) viewer.sampler(audiblePeriod)!(report(step, [10, 10, 0]));
+  const late = viewer.sampler(audiblePeriod)!;
+  a.isMuted = true;
+  viewer.sync();
+  a.isMuted = false;
+  viewer.sync();
+  late(report(5, [10, 10, 0]));
+  expect(viewer.snapshot[0]).toMatchObject({ quality: { kind: 'limited', healthy: 0 }, stats: undefined });
+  expect(b.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+  for (const step of [6, 7, 8]) viewer.sampler(audiblePeriod)!(report(step, [25, 10, 0]));
+  expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+  viewer.sampler(audiblePeriod)!(report(9, [25, 10, 0]));
+  expect(a.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
+});
 
 it('pauses only silent display audio and applies the volume to a replacement publication', () => {
   const video = screen('a');
