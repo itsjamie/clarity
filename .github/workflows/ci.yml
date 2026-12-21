@@ -41,6 +41,7 @@ jobs:
             dunst \
             espeak-ng \
             fonts-dejavu-core \
+            gdb \
             gstreamer1.0-nice \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-base \
@@ -114,7 +115,12 @@ jobs:
       - name: Rust lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      - name: Check Linux media debugger and test exit codes
+        run: bash scripts/test-linux-media-runner.sh
+
       - name: Rust tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/scripts/test-linux-media.sh
         run: cargo test --workspace --all-features --locked
 
       - name: Exercise native group screen pop-out and return under X11

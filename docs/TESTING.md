@@ -79,6 +79,26 @@ Run [release checks](RELEASING.md) on the same source. A passing cross-build
 does not establish runtime behavior. Record skipped tests alongside failures.
 Use the Windows workflow's hosted exclusions only on non-interactive workers.
 
+### Linux media crash diagnostics
+
+On x86-64 Linux with GDB and a C compiler, repeat CI's debugger check and
+run the media unit tests from the repository root with these commands.
+
+```sh
+bash scripts/test-linux-media-runner.sh
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash $PWD/scripts/test-linux-media.sh" \
+  cargo test --locked --all-features -p clarity-media --lib
+```
+
+Only the hashed `clarity_media` unit binary runs under GDB. A five-minute
+timeout interrupts GDB to collect stacks before the job expires. Override
+`CLARITY_MEDIA_TEST_TIMEOUT` for slower local runs. On a fatal
+signal, keep the first signal line and the crashing thread's stack from
+the Rust tests log. The runner prints up to 24 frames per thread with
+argument values suppressed and disables core files. Review ordinary test
+output for private data before sharing. The debugger can change thread
+timing, so also repeat a suspected race without the runner.
+
 ## Browser and transport checks
 
 ```sh
