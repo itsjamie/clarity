@@ -100,6 +100,7 @@ pub enum GroupCommand {
         group_id: String,
         channel_id: String,
     },
+    RefreshVoice,
     LeaveVoice,
     SetPresence {
         group_id: String,
@@ -201,7 +202,22 @@ pub enum GroupError {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum GroupReply {
+    VoiceRefreshed {
+        #[serde(rename = "serverTimestamp")]
+        server_timestamp: String,
+        ice: crate::IceConfiguration,
+    },
     VoiceJoined {
+        #[serde(
+            rename = "serverTimestamp",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[ts(optional)]
+        server_timestamp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ice: Option<crate::IceConfiguration>,
         token: String,
         #[serde(rename = "channelId")]
         channel_id: String,

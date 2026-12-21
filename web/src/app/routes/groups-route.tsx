@@ -3,7 +3,7 @@ import { micTestTransition } from '@/features/groups/mic-test-machine';
 import { measureMicrophone } from '@/features/groups/mic-test';
 import type { VoiceEngine, VoicePreferences, VoiceSnapshot } from '@/features/voice/voice-engine';
 import type { VoiceSession } from '@/features/groups/voice-session-machine';
-import type { GroupCommand, GroupError, GroupSnapshot } from '@/generated/protocol';
+import type { GroupCommand, GroupError, GroupSnapshot, IceConfiguration } from '@/generated/protocol';
 import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { GroupsClient } from '@/features/groups/groups-client';
@@ -497,14 +497,14 @@ class GroupMedia {
     return () => this.#listeners.delete(listener);
   }
 
-  start(url: string, token: string, update: (kind: 'connected' | 'failure') => void) {
+  start(url: string, token: string, update: (kind: 'connected' | 'failure') => void, ice?: IceConfiguration) {
     const ticket = this.#ticket = Symbol();
-    void this.#load(ticket, url, token, update).catch(() => {
+    void this.#load(ticket, url, token, update, ice).catch(() => {
       if (this.#ticket === ticket) update('failure');
     });
   }
 
-  async #load(ticket: symbol, url: string, token: string, update: (kind: 'connected' | 'failure') => void) {
+  async #load(ticket: symbol, url: string, token: string, update: (kind: 'connected' | 'failure') => void, ice?: IceConfiguration) {
     // Keep the voice SDK out of the guest and screen-sharing startup paths.
     const { VoiceEngine, VoicePreferences } = await import('@/features/voice/voice-engine');
     if (this.#ticket !== ticket) return;
@@ -517,7 +517,11 @@ class GroupMedia {
     }, this.#preferences ??= new VoicePreferences());
     this.#current = { engine, snapshot: engine.snapshot };
     this.#listeners.forEach(listener => listener());
-    await engine.join(url, token);
+    await engine.join(url, token, ice);
+  }
+
+  refreshIce(ice: IceConfiguration) {
+    return this.#current?.engine.refreshIce(ice) ?? false;
   }
 
   stop() {
@@ -552,7 +556,15 @@ function VoicePanel({ media, voice, groups, leave }: {
         </span>
         <button className={danger} onClick={leave}>Leave voice</button>
       </div>
-      {current && voice.kind === 'connected' && <VoiceControls key={voice.id} {...current} />}
+      {current && voice.kind === 'connected' && <>
+        <p className="shell-panel__note">
+          {current.snapshot.path === 'relay' ? 'Voice server via TURN'
+            : current.snapshot.path === 'direct' ? 'Direct to voice server'
+              : current.snapshot.path === 'mixed' ? 'Voice server via direct and TURN connections'
+                : 'Voice network path unavailable'}
+        </p>
+        <VoiceControls key={voice.id} {...current} />
+      </>}
     </section>
   );
 }

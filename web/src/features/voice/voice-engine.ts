@@ -1,8 +1,12 @@
+import { ClientConfigSetting } from '@livekit/protocol';
 import {
   LogLevel, Room, RoomEvent, Track, setLogLevel,
   type Participant, type RemoteParticipant, type RemoteTrackPublication,
 } from 'livekit-client';
+import type { IceConfiguration } from '@/generated/protocol';
+import { toRtcIceServers } from '@/lib/webrtc/ice-servers';
 import { transition, type RestingMic, type VoiceEvent, type VoiceState } from './voice-machine';
+import { voicePath, type VoicePath } from './voice-path';
 import { VoicePlayback, type Settings } from './voice-playback';
 
 type Device = { id: string; label: string };
@@ -14,6 +18,7 @@ export type VoiceSnapshot = {
   pushToTalk: boolean;
   requesting: boolean;
   playbackBlocked: boolean;
+  path: VoicePath;
   processing: { echoCancellation: boolean; noiseSuppression: boolean; autoGainControl: boolean };
   participants: Array<{
     identity: string; name: string; local: boolean; speaking: boolean;
@@ -26,7 +31,7 @@ export type VoiceSnapshot = {
   supportsOutput: boolean;
 };
 
-type Session = { id: symbol; room: Room; cancel: AbortController };
+type Session = { id: symbol; path: VoicePath; room: Room; cancel: AbortController };
 
 /** Owned by one signed-in Groups view. Never includes live tracks or permission requests. */
 export class VoicePreferences {
@@ -76,6 +81,7 @@ export class VoiceEngine {
       pushToTalk: mic?.mode === 'ptt',
       requesting: mic?.kind === 'requesting',
       playbackBlocked: this.#playback.blocked,
+      path: this.#session?.path ?? 'unknown',
       processing: { ...this.#preferences.processing },
       error: this.#error,
       participants: participants.map((participant: Participant) => {
@@ -103,11 +109,38 @@ export class VoiceEngine {
     this.#changed(snapshot);
   }
 
-  async join(url: string, token: string): Promise<void> {
+  /** Update both LiveKit transports in place. Keep the selected pair until
+   * the next negotiation and retain fresh credentials for new transports.
+   * A rejection on one side must not prevent updating the other. */
+  refreshIce(ice: IceConfiguration): boolean {
+    if (!this.#session || this.#state.kind !== 'connected') return false;
+    const engine = this.#session.room.engine;
+    const manager = engine.pcManager;
+    if (!manager) return false;
+    const config = { ...engine.rtcConfig, iceServers: toRtcIceServers(ice) };
+    // LiveKit applies the join policy to a copy of rtcConfig.
+    if (engine.latestJoinResponse?.clientConfiguration?.forceRelay === ClientConfigSetting.ENABLED) {
+      config.iceTransportPolicy = 'relay';
+    }
+    engine.rtcConfig = config;
+    let applied = true;
+    for (const transport of [manager.publisher, manager.subscriber]) {
+      if (!transport) continue; // Single-PC mode has only a publisher.
+      try {
+        transport.setConfiguration(config);
+      } catch {
+        // Never log a rejected configuration or browser error containing credentials.
+        applied = false;
+      }
+    }
+    return applied;
+  }
+
+  async join(url: string, token: string, ice?: IceConfiguration): Promise<void> {
     if (this.#session) void this.leave();
     setLogLevel(LogLevel.silent);
     const room = new Room({ reconnectPolicy: { nextRetryDelayInMs: () => null } });
-    const session = { room, id: Symbol(), cancel: new AbortController() };
+    const session: Session = { room, id: Symbol(), path: 'unknown', cancel: new AbortController() };
     this.#session = session;
     this.#error = undefined;
     this.#state = transition(this.#state, { kind: 'join', session: session.id });
@@ -119,7 +152,10 @@ export class VoiceEngine {
       const cancelled = new Promise<void>((resolve) => {
         session.cancel.signal.addEventListener('abort', () => resolve(), { once: true });
       });
-      const connect = room.connect(url, token, { autoSubscribe: false, maxRetries: 0 })
+      const connect = room.connect(url, token, {
+        autoSubscribe: false, maxRetries: 0,
+        ...(ice && { rtcConfig: { iceServers: toRtcIceServers(ice) } }),
+      })
         .then(() => {
           if (this.#session !== session) void room.disconnect().catch(() => {});
         });
@@ -129,10 +165,30 @@ export class VoiceEngine {
       room.remoteParticipants.forEach((participant) => participant.trackPublications.forEach(subscribe));
       this.#emit();
       void this.#devicesChanged();
+      void this.#measurePath(session);
     } catch {
       this.#fail(session);
     } finally {
       clearTimeout(timeout);
+    }
+  }
+
+  async #measurePath(session: Session) {
+    const manager = session.room.engine.pcManager;
+    if (!manager) return;
+    let path: VoicePath = 'unknown';
+    try {
+      const reports = await Promise.all([manager.publisher.getStats(), manager.subscriber?.getStats()]);
+      path = voicePath(reports.filter((r): r is RTCStatsReport => r !== undefined));
+    } catch {
+      // A retiring transport may no longer expose statistics.
+    }
+    if (this.#session !== session) return;
+    const timer = setTimeout(() => void this.#measurePath(session), 5000);
+    session.cancel.signal.onabort = () => clearTimeout(timer);
+    if (path !== session.path) {
+      session.path = path;
+      this.#emit();
     }
   }
 

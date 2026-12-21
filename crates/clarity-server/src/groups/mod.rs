@@ -112,6 +112,7 @@ impl Groups {
 
     pub(crate) fn from_env(
         presence: clarity_core::PresenceRegistry,
+        turn: Arc<clarity_core::TurnCredentialService>,
     ) -> anyhow::Result<Option<Self>> {
         let Some(key) = std::env::var_os("GROUPS_CREATOR_KEY").filter(|s| !s.is_empty()) else {
             // Turning off management must not silently lift existing blocks.
@@ -138,7 +139,7 @@ impl Groups {
             durable_path(path),
             "GROUPS_DB_PATH must be a persistent filesystem path"
         );
-        Self::open(path, key, presence, Voice::from_env()?).map(Some)
+        Self::open(path, key, presence, Voice::from_env(turn)?).map(Some)
     }
 
     pub(crate) fn open(
@@ -169,6 +170,14 @@ impl Groups {
                 }) = jobs.blocking_recv()
                 {
                     if !response.is_closed() {
+                        if matches!(command, GroupCommand::RefreshVoice) {
+                            let result =
+                                hub.as_ref().ok_or(GroupError::Unavailable).and_then(|v| {
+                                    v.refresh(&store, &session, &key, acting_for.as_deref())
+                                });
+                            let _ = response.send(result);
+                            continue;
+                        }
                         if matches!(command, GroupCommand::JoinVoice { .. }) {
                             let result =
                                 hub.as_ref().ok_or(GroupError::Unavailable).and_then(|v| {

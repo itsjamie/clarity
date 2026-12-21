@@ -102,11 +102,47 @@
         {
           "type": "object",
           "properties": {
+            "ice": {
+              "$ref": "#/$defs/IceConfiguration"
+            },
+            "serverTimestamp": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "voiceRefreshed"
+            }
+          },
+          "required": [
+            "type",
+            "serverTimestamp",
+            "ice"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "channelId": {
               "type": "string"
             },
             "groupId": {
               "type": "string"
+            },
+            "ice": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IceConfiguration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "serverTimestamp": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "token": {
               "type": "string"
@@ -336,6 +372,50 @@
         "members",
         "bans",
         "invites"
+      ]
+    },
+    "IceConfiguration": {
+      "type": "object",
+      "properties": {
+        "expiresAt": {
+          "type": "string"
+        },
+        "iceServers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IceServer"
+          }
+        }
+      },
+      "required": [
+        "expiresAt",
+        "iceServers"
+      ]
+    },
+    "IceServer": {
+      "type": "object",
+      "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "urls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "urls"
       ]
     }
   }

@@ -3,10 +3,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mode=${1:-udp}
+voice_transport=
+case "$mode" in
+  voice-udp|voice-tcp|voice-tls)
+    mode=${mode#voice-}
+    voice_transport=$mode
+    ;;
+esac
 case "$mode" in
   udp|mesh) disable=no-tcp ;;
   tcp|tls|native|mixed) disable=no-udp ;;
-  *) echo 'usage: bash deploy/coturn/test-relay.sh [udp|tcp|tls|mesh|native|mixed]' >&2; exit 2 ;;
+  *) echo 'usage: bash deploy/coturn/test-relay.sh [udp|tcp|tls|mesh|native|mixed|voice-udp|voice-tcp|voice-tls]' >&2; exit 2 ;;
 esac
 
 umask 077
@@ -89,7 +96,9 @@ if [[ $mode == native ]]; then
   exit 0
 fi
 cd web
-if [[ $mode == mesh ]]; then
+if [[ -n $voice_transport ]]; then
+  CLARITY_VOICE_RELAY="$voice_transport" node scripts/test-voice.mjs
+elif [[ $mode == mesh ]]; then
   CLARITY_TEST_MESH=1 node node_modules/@playwright/test/cli.js test tests/resilience.spec.ts
 elif [[ $mode == mixed ]]; then
   TURN_CREDENTIAL_TTL_SECONDS=20 CLARITY_NATIVE_TESTS=1 CLARITY_TEST_NATIVE_ROTATION=1 \

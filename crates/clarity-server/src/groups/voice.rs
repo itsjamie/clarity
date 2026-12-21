@@ -3,6 +3,7 @@
 use super::store::Store;
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use clarity_core::TurnCredentialService;
 use clarity_protocol::{GroupCommand, GroupError, GroupReply, code};
 use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretString};
@@ -82,6 +83,7 @@ struct Inner {
     addr: SocketAddr,
     key: String,
     secret: SecretString,
+    turn: Arc<TurnCredentialService>,
 
     seats: Mutex<HashMap<Uuid, Seat>>,
     budget: Arc<Semaphore>,
@@ -89,7 +91,7 @@ struct Inner {
 }
 
 impl Voice {
-    pub(super) fn from_env() -> anyhow::Result<Option<Self>> {
+    pub(super) fn from_env(turn: Arc<TurnCredentialService>) -> anyhow::Result<Option<Self>> {
         let Some(raw) = std::env::var_os("VOICE_ADDRESS").filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
@@ -98,10 +100,16 @@ impl Voice {
             addr,
             std::env::var("VOICE_API_KEY")?,
             std::env::var("VOICE_API_SECRET")?,
+            turn,
         )
         .map(Some)
     }
-    pub(super) fn new(addr: SocketAddr, key: String, secret: String) -> anyhow::Result<Self> {
+    pub(super) fn new(
+        addr: SocketAddr,
+        key: String,
+        secret: String,
+        turn: Arc<TurnCredentialService>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             addr.ip().is_loopback() && addr.port() != 0,
             "Voice signaling must be private on loopback"
@@ -114,6 +122,7 @@ impl Voice {
             addr,
             key,
             secret: secret.into(),
+            turn,
 
             seats: Mutex::default(),
             budget: Arc::new(Semaphore::new(128)),
@@ -148,6 +157,38 @@ impl Voice {
                 && !s.stop.is_cancelled()
                 && s.ticket.claim(&hash, Instant::now()))
             .then(|| s.stop.clone())
+        })
+    }
+    fn credentials(&self, id: Uuid) -> Result<clarity_protocol::IceConfiguration, GroupError> {
+        self.0
+            .turn
+            .issue(&id.to_string(), time::OffsetDateTime::now_utc())
+            .map_err(|_| GroupError::Unavailable)
+    }
+    // Only a consumed grant on this exact socket can renew. Recheck the
+    // signer, selected account, channel and membership on the SQLite worker.
+    pub(super) fn refresh(
+        &self,
+        store: &Store,
+        session: &Session,
+        signer: &[u8; 32],
+        acting_for: Option<&str>,
+    ) -> Result<GroupReply, GroupError> {
+        let seats = self.0.seats.lock().expect("voice seats");
+        let (id, _) = seats
+            .iter()
+            .find(|(_, seat)| {
+                seat.session.id == session.id
+                    && seat.active()
+                    && matches!(seat.ticket, Admission::Connected)
+                    && &seat.signer == signer
+                    && seat.acting_for.as_deref() == acting_for
+                    && seat.allowed(store)
+            })
+            .ok_or(GroupError::Forbidden)?;
+        Ok(GroupReply::VoiceRefreshed {
+            ice: self.credentials(*id)?,
+            server_timestamp: crate::presence_ws::now_string(),
         })
     }
     pub(super) fn leave(&self, session: &Session) {
@@ -225,6 +266,8 @@ impl Voice {
             }
         }));
         let reply = GroupReply::VoiceJoined {
+            ice: Some(self.credentials(id)?),
+            server_timestamp: Some(crate::presence_ws::now_string()),
             group_id: group_id.clone(),
             channel_id: channel_id.clone(),
             token: token.clone(),

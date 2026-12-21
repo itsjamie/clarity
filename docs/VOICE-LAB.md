@@ -140,8 +140,44 @@ recovery tests establish the cutoff on the intended host.
 
 The default Compose deployment has no SFU. A separate container's
 loopback interface is unreachable from the app without a shared network
-namespace. Public media ports, TURN, host firewall policy, monitoring,
+namespace. Public media ports, WAN TURN, host firewall policy, monitoring,
 native clients and Internet reliability remain unverified.
+
+## Browser voice over TURN
+
+Voice uses the [deployment](DEPLOYMENT.md) TURN service. Match
+`TURN_HOST`, `TURN_PORT`, `TURNS_PORT` and `TURN_SHARED_SECRET` to
+coturn. Keep the secret on the server. Check that coturn can reach
+the SFU's advertised media address under its peer restrictions.
+Keep loopback and private-network protections in place on public hosts.
+The browser can reach TURN over UDP, TCP or TLS. Clarity still proxies
+signaling separately and the SFU can access the audio.
+
+The grant includes temporary credentials. The browser renews them
+on the authenticated Groups socket and updates the media transports
+in place. Revocation stops future renewals. Issued credentials can
+remain usable until expiry (`TURN_CREDENTIAL_TTL_SECONDS`).
+
+On Windows, two Chromium profiles used a loopback Pion relay with a
+20-second credential lifetime over UDP and then TCP. Both sent and
+decoded audio beyond the initial expiry on the same connections.
+The test observed changed credentials and the TURN indicator, then
+dropped a group socket and checked a fresh muted join. An existing
+allocation can survive credential expiry, so continued audio alone
+does not prove that an allocation reauthenticated.
+
+For Linux amd64, follow the dependency setup in
+[relay CI](../.github/workflows/relay.yml), then run from the repo root
+
+```bash
+bash scripts/install-voice-lab.sh
+bash deploy/coturn/test-relay.sh voice-udp
+bash deploy/coturn/test-relay.sh voice-tcp
+bash deploy/coturn/test-relay.sh voice-tls
+```
+
+The loopback coturn fixture uses a temporary browser home for TLS trust.
+Repeat the checks on the intended network before a trial.
 
 ## Hetzner staging comparison
 

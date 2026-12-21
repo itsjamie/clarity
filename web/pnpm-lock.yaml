@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@livekit/protocol':
+        specifier: 1.56.0
+        version: 1.56.0
       ajv:
         specifier: ^8.20.0
         version: 8.20.0

@@ -290,7 +290,13 @@ fn authorize_device(
             return Err(GroupError::Forbidden.into());
         }
         // List filters each row. Redemption checks the group after token lookup.
-        LeaveVoice | List | Redeem { .. } | Block { .. } | Unblock { .. } | ListBlocks => {
+        RefreshVoice
+        | LeaveVoice
+        | List
+        | Redeem { .. }
+        | Block { .. }
+        | Unblock { .. }
+        | ListBlocks => {
             return Ok(());
         }
         JoinVoice { group_id, .. }
@@ -627,7 +633,7 @@ fn apply(
 ) -> DbResult<Option<(String, String)>> {
     use GroupCommand::*;
     match command {
-        JoinVoice { .. } | LeaveVoice => return Err(GroupError::Invalid.into()),
+        JoinVoice { .. } | RefreshVoice | LeaveVoice => return Err(GroupError::Invalid.into()),
         List => (),
         SetPresence { group_id, visible } => {
             role(db, &group_id, actor)?;
@@ -1066,6 +1072,13 @@ mod tests {
             "127.0.0.1:1".parse().unwrap(),
             "test".into(),
             "a".repeat(32),
+            std::sync::Arc::new(clarity_core::TurnCredentialService::new(
+                clarity_core::TurnConfig {
+                    urls: vec!["turn:relay.test:3478".into()],
+                    shared_secret: "secret".to_owned().into(),
+                    credential_ttl: time::Duration::seconds(20),
+                },
+            )),
         )
         .unwrap();
         let session = Session::new();
@@ -1086,16 +1099,57 @@ mod tests {
             Err(GroupError::NotFound)
         );
         db.act(2, link(3)).unwrap();
-        let GroupReply::VoiceJoined { token, .. } = join(&db, &session, 3, Some(2)).unwrap() else {
+        let GroupReply::VoiceJoined {
+            token,
+            ice: Some(initial),
+            server_timestamp: Some(_),
+            ..
+        } = join(&db, &session, 3, Some(2)).unwrap()
+        else {
             panic!()
         };
+        let renew = |db: &Store, source: &Session| hub.refresh(db, source, &[3; 32], Some(&key(2)));
+        assert_eq!(renew(&db, &session), Err(GroupError::Forbidden));
         assert!(hub.authorize("unexpected").is_none());
         let lease = hub.authorize(&token).unwrap();
+        assert_eq!(renew(&db, &Session::new()), Err(GroupError::Forbidden));
+        assert_eq!(
+            hub.refresh(&db, &session, &[3; 32], None),
+            Err(GroupError::Forbidden)
+        );
+        assert_eq!(
+            hub.refresh(&db, &session, &[4; 32], Some(&key(2))),
+            Err(GroupError::Forbidden)
+        );
+        let GroupReply::VoiceRefreshed { ice, .. } = renew(&db, &session).unwrap() else {
+            panic!()
+        };
+        let first = &initial.ice_servers[0];
+        let fresh = &ice.ice_servers[0];
+        assert!(fresh.credential.is_some());
+        assert_eq!(fresh.urls, first.urls);
+        assert_eq!(
+            fresh
+                .username
+                .as_deref()
+                .unwrap()
+                .split_once(':')
+                .unwrap()
+                .1,
+            first
+                .username
+                .as_deref()
+                .unwrap()
+                .split_once(':')
+                .unwrap()
+                .1
+        );
         assert!(hub.authorize(&token).is_none());
         let listener = Session::new();
         join(&db, &listener, 1, None).unwrap();
         db.add(4, &id);
         db.act(2, RevokeDevice { public_key: key(3) }).unwrap();
+        assert_eq!(renew(&db, &session), Err(GroupError::Forbidden));
         hub.revalidate(&db);
         // Even another authorized member cannot enter a room that still
         // has an unconfirmed eviction. Emptying it creates a new generation.

@@ -1,9 +1,13 @@
+import { ClientConfigSetting } from '@livekit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RoomEvent, Track } from 'livekit-client';
 import type * as LiveKit from 'livekit-client';
 import { VoiceEngine, VoicePreferences } from './voice-engine';
 
 const sdk = vi.hoisted(() => ({
+  publisher: { setConfiguration: vi.fn() },
+  subscriber: { setConfiguration: vi.fn() },
+  transport: { rtcConfig: newConfig(), latestJoinResponse: { clientConfiguration: { forceRelay: 0 } } },
   connect: vi.fn<() => Promise<void>>(),
   disconnect: vi.fn<() => Promise<void>>(),
   publishTrack: vi.fn<() => Promise<void>>(),
@@ -12,9 +16,14 @@ const sdk = vi.hoisted(() => ({
   peers: new Map<string, { identity: string; name?: string; isMicrophoneEnabled: boolean;
     isSpeaking: boolean; trackPublications: Map<string, unknown> }>(),
 }));
+
+function newConfig(): RTCConfiguration {
+  return { iceTransportPolicy: 'relay' };
+}
 vi.mock('livekit-client', async (importOriginal) => ({
   ...await importOriginal<typeof LiveKit>(),
   Room: class {
+    engine = Object.assign(sdk.transport, { pcManager: { publisher: sdk.publisher, subscriber: sdk.subscriber } });
     connect = sdk.connect;
     disconnect = sdk.disconnect;
     localParticipant = { ...sdk, identity: 'me' };
@@ -35,6 +44,7 @@ const capture = vi.fn<() => Promise<ReturnType<typeof microphone>['stream']>>();
 let engine: VoiceEngine;
 beforeEach(() => {
   vi.resetAllMocks();
+  sdk.transport.rtcConfig = newConfig();
   vi.useFakeTimers();
   sdk.connect.mockResolvedValue();
   sdk.disconnect.mockResolvedValue();
@@ -58,6 +68,56 @@ afterEach(async () => {
 });
 
 describe('voice engine', () => {
+  const ice = (username: string) => ({
+    expiresAt: '2030-01-01T00:00:00Z',
+    iceServers: [{ urls: ['turn:relay.test:3478?transport=udp'], username, credential: 'fixture' }],
+  });
+
+  it('supplies initial ICE settings and rotates existing transports without restarting voice', async () => {
+    expect(engine.refreshIce(ice('unused'))).toBe(false);
+    await engine.join('wss://voice', 'ticket', ice('initial'));
+    expect(sdk.connect).toHaveBeenCalledWith('wss://voice', 'ticket', expect.objectContaining({
+      rtcConfig: { iceServers: ice('initial').iceServers },
+    }));
+    expect(engine.refreshIce(ice('renewed'))).toBe(true);
+    const expected = { iceTransportPolicy: 'relay', iceServers: ice('renewed').iceServers };
+    expect(sdk.transport.rtcConfig).toEqual(expected);
+    expect(sdk.publisher.setConfiguration).toHaveBeenCalledWith(expected);
+    expect(sdk.subscriber.setConfiguration).toHaveBeenCalledWith(expected);
+    expect(sdk.connect).toHaveBeenCalledOnce();
+    expect(sdk.disconnect).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+    await engine.leave();
+    expect(engine.refreshIce(ice('stale'))).toBe(false);
+    expect(sdk.publisher.setConfiguration).toHaveBeenCalledOnce();
+  });
+
+  it('retains server-enforced relay on renewal even when absent from the initial user config', async () => {
+    await engine.join('wss://voice', 'ticket', ice('initial'));
+    sdk.transport.rtcConfig = {};
+    sdk.transport.latestJoinResponse.clientConfiguration.forceRelay = ClientConfigSetting.ENABLED;
+    try {
+      expect(engine.refreshIce(ice('new'))).toBe(true);
+      const relay = { iceTransportPolicy: 'relay', iceServers: ice('new').iceServers };
+      expect(sdk.publisher.setConfiguration).toHaveBeenCalledWith(relay);
+      expect(sdk.subscriber.setConfiguration).toHaveBeenCalledWith(relay);
+    } finally {
+      sdk.transport.latestJoinResponse.clientConfiguration.forceRelay = 0;
+      sdk.transport.rtcConfig = newConfig();
+    }
+  });
+
+  it('reports partial ICE rejection without skipping the other transport or ending the call', async () => {
+    await engine.join('wss://voice', 'ticket');
+    sdk.publisher.setConfiguration.mockImplementationOnce(() => { throw new Error('rejected'); });
+    expect(engine.refreshIce(ice('renewed'))).toBe(false);
+    expect(sdk.subscriber.setConfiguration).toHaveBeenCalledWith(sdk.transport.rtcConfig);
+    expect(sdk.transport.rtcConfig.iceServers).toEqual(ice('renewed').iceServers);
+    expect(engine.snapshot.kind).toBe('connected');
+    expect(engine.refreshIce(ice('retry'))).toBe(true);
+    expect(sdk.publisher.setConfiguration).toHaveBeenCalledTimes(2);
+  });
+
   it('restores saved routing and controls before the first incoming track can play', async () => {
     const preferences = new VoicePreferences();
     const route = vi.fn<() => Promise<void>>().mockResolvedValue();

@@ -51,13 +51,20 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
       if (state.kind !== 'ready') return state;
       return {
         kind: 'pending', requestId, command, groups: state.groups,
-        notice: command.type === 'list' ? state.notice : { kind: 'none' },
+        notice: command.type === 'list' || command.type === 'refreshVoice' ? state.notice : { kind: 'none' },
       };
     }
     case 'response': {
       const { requestId, result } = event.response;
       if ((state.kind !== 'loading' && state.kind !== 'pending') || state.requestId !== requestId) {
         return state;
+      }
+      if (state.kind === 'pending' && state.command.type === 'refreshVoice') {
+        if (result.type === 'ok' && result.reply.type !== 'voiceRefreshed') return { kind: 'failed', error: 'connection' };
+        if (result.type === 'error' && result.error !== 'unavailable' && result.error !== 'rateLimited') {
+          return { kind: 'failed', error: 'accessChanged' };
+        }
+        return { kind: 'ready', groups: state.groups, notice: state.notice };
       }
       if (result.type === 'error') {
         if (state.kind === 'pending' && state.command.type === 'joinVoice' && !(event.linked && result.error === 'forbidden')) {
@@ -69,6 +76,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
       }
       const command = state.kind === 'pending' ? state.command.type : 'list';
+      if (result.reply.type === 'voiceRefreshed') return { kind: 'failed', error: 'connection' };
       if (result.reply.type === 'voiceJoined') {
         if (state.kind !== 'pending' || state.command.type !== 'joinVoice' ||
             state.command.channelId !== result.reply.channelId || state.command.groupId !== result.reply.groupId ||

@@ -23,6 +23,7 @@
     "playwright:relay": "cross-env CLARITY_FORCE_RELAY=1 playwright test tests/relay.spec.ts"
   },
   "dependencies": {
+    "@livekit/protocol": "1.56.0",
     "ajv": "^8.20.0",
     "livekit-client": "2.26.3",
     "react": "^19.3.1",

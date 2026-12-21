@@ -335,11 +335,20 @@ public key, then requests a fresh list. Unit tests cover selection and retry.
   or shutdown retires the grant. The cleanup task uses its unique grant ID.
   A channel with an outstanding removal blocks new occupants until the SFU
   confirms eviction. An empty channel always gets a fresh media room.
+  RefreshVoice leaves Connected unchanged and issues fresh ICE settings
+  only after checking the socket, grant, signing key and membership again.
+  An unused ticket or retired session cannot renew.
 - [Browser session](../web/src/features/groups/voice-session-machine.ts)
   moves from idle through requesting and connecting to connected. A matching
   group request ID ties the grant to one media instance. Cancellation or
   failure stops media immediately. Releasing waits for the group command
   slot before returning to idle or failed. Socket loss resets to idle.
+  The [ICE scheduler](../web/src/lib/webrtc/ice-refresh-scheduler.ts)
+  uses server time and requests renewal 60 seconds before expiry or
+  halfway through a shorter lifetime, whichever comes later. A busy
+  command slot or rejected configuration leaves a three-second retry
+  armed. Only the matching reply updates a connected session. Retiring
+  the session cancels the timer.
 - [Voice recovery](../web/src/features/groups/voice-recovery-machine.ts)
   retains only the channel target and timing when an established call
   drops. Waiting advances to attempting on a matching timer. Authentication,

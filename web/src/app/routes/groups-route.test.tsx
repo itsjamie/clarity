@@ -6,6 +6,7 @@ import { GroupsRoute } from './groups-route';
 import type { VoiceSnapshot } from '@/features/voice/voice-engine';
 
 const audio = vi.hoisted(() => ({
+  refresh: vi.fn<() => boolean>(),
   start: vi.fn(), stop: vi.fn(), mute: vi.fn(), down: vi.fn(), up: vi.fn(), setProcessing: vi.fn(),
   changed: vi.fn<(snapshot: Partial<VoiceSnapshot>) => void>(),
 }));
@@ -27,6 +28,7 @@ vi.mock('@/features/voice/voice-engine', () => ({
       return Promise.resolve();
     }
     leave() { audio.stop(); return Promise.resolve(); }
+    refreshIce = audio.refresh;
     mute = audio.mute;
     setProcessing = audio.setProcessing;
     keyDown = audio.down;
@@ -186,6 +188,34 @@ describe('Groups route', () => {
     expect(socket.sent).toHaveLength(4);
     socket.receive({ requestId: 3, result: voiceSnapshot });
     expect(socket.sent[4]).toMatchObject({ command: { type: 'leaveVoice' } });
+  });
+
+  it('rotates using server time, retries a rejected update and cancels renewal on leave', async () => {
+    const { socket } = await join();
+    vi.useFakeTimers();
+    const settings = {
+      serverTimestamp: '2030-01-01T00:00:00Z',
+      ice: { expiresAt: '2030-01-01T00:00:20Z', iceServers: [
+        { urls: ['turn:relay.test:3478'], username: 'test', credential: 'temporary' },
+      ] },
+    };
+    const renewed = { type: 'ok', reply: { type: 'voiceRefreshed', ...settings } };
+    audio.refresh.mockReturnValueOnce(false).mockReturnValueOnce(true);
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: { ...grant().reply, ...settings } } });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    act(() => { vi.advanceTimersByTime(10_000); });
+    expect(socket.sent[3]).toMatchObject({ command: { type: 'refreshVoice' } });
+    socket.receive({ requestId: 3, result: renewed });
+    expect(audio.refresh).toHaveBeenCalledWith(settings.ice);
+    act(() => { vi.advanceTimersByTime(3000); });
+    expect(socket.sent[4]).toMatchObject({ command: { type: 'refreshVoice' } });
+    socket.receive({ requestId: 4, result: renewed });
+    expect(audio.refresh).toHaveBeenCalledTimes(2);
+    expect(audio.stop).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Leave voice'));
+    socket.receive({ requestId: 5, result: voiceSnapshot });
+    act(() => { vi.advanceTimersByTime(12_000); });
+    expect(socket.sent).toHaveLength(6);
   });
 
   it('treats a server policy close as terminal even after media has gone away', async () => {

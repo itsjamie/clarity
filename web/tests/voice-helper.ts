@@ -1,6 +1,10 @@
 import type { Page } from '@playwright/test';
 
-type TestWindow = Window & { peers: RTCPeerConnection[]; captures: MediaStreamTrack[] };
+type TestWindow = Window & {
+  peers: RTCPeerConnection[];
+  captures: MediaStreamTrack[];
+  relayState: Map<RTCPeerConnection, () => { expiry: number; renewed: boolean; fresh: boolean }>;
+};
 type SignalingWindow = TestWindow & { groupSockets: WebSocket[]; dropVoice?: () => void };
 
 // Scope the interruption to this document's group control connection.
@@ -40,15 +44,46 @@ export function recoveryCounts(page: Page) {
   });
 }
 
-export async function observeVoice(page: Page) {
-  await page.addInitScript(() => {
+export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls') {
+  await page.addInitScript(transport => {
     const w = window as unknown as TestWindow;
     w.peers = [];
     w.captures = [];
+    w.relayState = new Map();
+    let latestExpiry = 0;
+    const filter = (config?: RTCConfiguration): RTCConfiguration | undefined => {
+      if (!transport) return config;
+      const iceServers = (config?.iceServers ?? []).flatMap(server => {
+        const urls = [server.urls].flat().filter(url => transport === 'tls'
+          ? url.startsWith('turns:') && url.endsWith('?transport=tcp')
+          : url.startsWith('turn:') && url.endsWith('?transport=' + transport));
+        return urls.length ? [{ ...server, urls }] : [];
+      });
+      return { ...config, iceServers, iceTransportPolicy: 'relay' };
+    };
     window.RTCPeerConnection = class extends RTCPeerConnection {
       constructor(config?: RTCConfiguration) {
-        super(config);
+        super(filter(config));
         w.peers.push(this);
+        if (!transport) return;
+        const server = () => this.getConfiguration().iceServers?.[0];
+        const expiry = () => Number(server()?.username?.split(':')[0]);
+        const initial = expiry();
+        const initialCredential = server()?.credential;
+        const fresh = !!initialCredential && initial >= latestExpiry && initial * 1000 > Date.now();
+        w.relayState.set(this, () => {
+          const current = expiry();
+          if (Number.isFinite(current)) latestExpiry = Math.max(current, latestExpiry);
+          return {
+            expiry: current,
+            fresh,
+            renewed: initial * 1000 <= Date.now() && current > initial &&
+              !!server()?.credential && initialCredential !== server()?.credential,
+          };
+        });
+      }
+      override setConfiguration(config?: RTCConfiguration) {
+        super.setConfiguration(filter(config));
       }
     };
     const capture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -57,7 +92,43 @@ export async function observeVoice(page: Page) {
       w.captures.push(...stream.getAudioTracks());
       return stream;
     };
-  });
+  }, relay);
+}
+
+// Use selected pairs, not the set of gathered candidates. Keep all TURN
+// secrets, SDP and addresses inside the synthetic browser context.
+export function voicePath(page: Page, transport: 'udp' | 'tcp' | 'tls') {
+  return page.evaluate(async protocol => {
+    const w = window as unknown as TestWindow;
+    const ids: number[] = [];
+    let verified = true;
+    let renewed = true;
+    let sent = 0;
+    let energy = 0;
+    for (const [index, peer] of w.peers.entries()) {
+      if (peer.connectionState !== 'connected') continue;
+      ids.push(index);
+      const credentials = w.relayState.get(peer)?.();
+      if (!credentials?.fresh || !(credentials.expiry * 1000 > Date.now())) verified = false;
+      if (!credentials?.renewed) renewed = false;
+      let selected = 0;
+      const stats = await peer.getStats();
+      stats.forEach((row: { type: string; kind?: string; selectedCandidatePairId?: string;
+        totalAudioEnergy?: number; bytesSent?: number }) => {
+        if (row.type === 'inbound-rtp' && row.kind === 'audio') energy += row.totalAudioEnergy ?? 0;
+        if (row.type === 'outbound-rtp' && row.kind === 'audio') sent += row.bytesSent ?? 0;
+        if (row.type !== 'transport' || !row.selectedCandidatePairId) return;
+        selected++;
+        const pair = stats.get(row.selectedCandidatePairId) as { localCandidateId: string; state: string } | undefined;
+        const candidate = pair && stats.get(pair.localCandidateId) as
+          { candidateType: string; relayProtocol: string } | undefined;
+        if (pair?.state !== 'succeeded' || candidate?.candidateType !== 'relay' ||
+            candidate.relayProtocol !== protocol) verified = false;
+      });
+      if (!selected) verified = false;
+    }
+    return { ids, verified: ids.length > 0 && verified, renewed, sent, energy };
+  }, transport);
 }
 
 export function liveMics(page: Page) {

@@ -1,6 +1,7 @@
 import { groupsUrl, PROTOCOL_VERSION } from '@/config/environment';
 import validate from '@/generated/group-response-validator.js';
-import type { GroupCommand, GroupRequest, GroupResponse, PresenceClientMessage, PresenceServerMessage } from '@/generated/protocol';
+import type { GroupCommand, GroupRequest, GroupResponse, IceConfiguration, PresenceClientMessage, PresenceServerMessage } from '@/generated/protocol';
+import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState } from './groups-machine';
@@ -10,7 +11,8 @@ import { voiceTransition, type VoiceEvent, type VoiceSession } from './voice-ses
 const clock = () => ({ wall: Date.now(), monotonic: performance.now() });
 
 interface VoiceMedia {
-  start(url: string, token: string, update: (kind: 'connected' | 'failure') => void): void;
+  start(url: string, token: string, update: (kind: 'connected' | 'failure') => void, ice?: IceConfiguration): void;
+  refreshIce(ice: IceConfiguration): boolean;
   stop(): void;
 }
 
@@ -26,6 +28,12 @@ export class GroupsClient {
   #voice: VoiceSession = { kind: 'idle' };
   get voice() { return this.#voice; }
 
+  readonly #ice = new IceRefreshScheduler({
+    retryMs: 3000,
+    requestRefresh: () => {
+      if (this.#state.kind === 'ready' && this.#voice.kind === 'connected') this.send({ type: 'refreshVoice' });
+    },
+  });
   #identity?: Identity;
   #recovery: VoiceRecovery = { kind: 'inactive' };
   #alarm?: number;
@@ -91,6 +99,7 @@ export class GroupsClient {
     this.#voice = voiceTransition(prior, event);
     if (prior === this.#voice) return;
     if ((prior.kind === 'connecting' || prior.kind === 'connected') && event.kind !== 'connected') {
+      this.#ice.stop();
       this.media?.stop();
     }
     // Join, grant, denial and disconnect are published with their socket transition.
@@ -175,6 +184,13 @@ export class GroupsClient {
     if (next === this.#state) return;
     window.clearTimeout(this.#timeout);
     if (next.kind === 'failed' || next.kind === 'recovered') this.close();
+    if (next.kind === 'ready' && this.#state.kind === 'pending' && this.#state.command.type === 'refreshVoice' &&
+        this.#voice.kind === 'connected' && response.result.type === 'ok' && response.result.reply.type === 'voiceRefreshed') {
+      const { ice, serverTimestamp } = response.result.reply;
+      // Rejection leaves the short retry armed. Never replace a healthy
+      // media connection just to apply a new set of relay credentials.
+      if (this.media?.refreshIce(ice)) this.#ice.schedule(ice.expiresAt, serverTimestamp);
+    }
     if (next.kind === 'ready' && this.#state.kind === 'pending' && this.#state.command.type === 'joinVoice') {
       const { result, requestId: id } = response;
       if (result.type === 'error') {
@@ -189,7 +205,9 @@ export class GroupsClient {
         this.#voiceEvent({ kind: 'grant', id });
         if (this.#voice.kind === 'connecting' && this.#voice.id === id) {
           const update = (kind: 'connected' | 'failure') => this.#voiceEvent({ kind, id });
-          if (this.media) this.media.start(new URL('/api/v1/voice', url).href, result.reply.token, update);
+          const { ice, serverTimestamp } = result.reply;
+          if (ice) this.#ice.schedule(ice.expiresAt, serverTimestamp ?? '');
+          if (this.media) this.media.start(new URL('/api/v1/voice', url).href, result.reply.token, update, ice);
           else update('failure');
         }
       }

@@ -1,4 +1,4 @@
-import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts } from './voice-helper';
+import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, voicePath } from './voice-helper';
 import { expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 
@@ -289,6 +289,70 @@ test('voice reauthorizes after signaling loss, stays muted and lets the caller c
     await expect(reconnect).toBeVisible();
   } finally {
     await listener.close();
+  }
+});
+
+test('private voice forced relay rotates credentials in place and reauthorizes after redial', async ({ page, browser, baseURL }) => {
+  const transport = process.env.CLARITY_VOICE_RELAY;
+  test.skip(!transport, 'Requires the isolated voice TURN lab');
+  if (process.env.CLARITY_TEST_VOICE !== '1' || (transport !== 'udp' && transport !== 'tcp' && transport !== 'tls')) {
+    throw new Error('Expected an isolated voice lab and UDP, TCP or TLS relay');
+  }
+  test.setTimeout(110_000);
+  await observeVoice(page, transport);
+  await observeSignaling(page);
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const invite = await group.locator('[role=status] input[readonly]').inputValue();
+  const friend = await browser.newPage({ baseURL });
+  const users = [page, friend];
+  const connected = (user: Page) => user.getByText('Voice connected', { exact: true });
+  const unmute = (user: Page) => user.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+  const sample = () => Promise.all([voicePath(page, transport), voicePath(friend, transport)]);
+  const checkAudio = async () => {
+    await expect.poll(async () => (await sample()).every(s => s.verified && s.sent > 0 && s.energy > 0),
+      { timeout: 15_000, message: 'Each browser must send and decode audio over the requested relay' }).toBe(true);
+    const before = await sample();
+    await expect.poll(async () => (await sample()).every((s, i) => {
+      const previous = before[i];
+      return previous !== undefined && s.verified && s.sent > previous.sent && s.energy > previous.energy;
+    }),
+    { timeout: 10_000, message: 'Audio must continue in both directions' }).toBe(true);
+    return [before[0].ids, before[1].ids] as const;
+  };
+  try {
+    await observeVoice(friend, transport);
+    await friend.goto('/onboarding');
+    await friend.getByRole('button', { name: 'Create my identity' }).click();
+    await expect(friend).toHaveURL('/');
+    await friend.goto('/groups');
+    await friend.getByLabel('Invitation code', { exact: true }).fill(invite);
+    await friend.getByRole('button', { name: 'Join group' }).click();
+    for (const user of users) {
+      await user.getByRole('region', { name }).getByRole('button', { name: /Join voice.*Lounge/ }).click();
+      await expect(connected(user)).toBeVisible({ timeout: 15_000 });
+      await unmute(user);
+    }
+    const initial = await checkAudio();
+    for (const user of users) await expect(user.getByText('Voice server via TURN')).toBeVisible({ timeout: 10_000 });
+    await expect.poll(async () => (await sample()).every(s => s.verified && s.renewed),
+      { timeout: 35_000, message: 'All peer configurations must rotate past original TURN expiry' }).toBe(true);
+    expect(await checkAudio()).toEqual(initial);
+    const before = await dropSignaling(page);
+    await expect(page.getByText('Reconnecting voice…', { exact: true })).toBeVisible();
+    await expect(connected(page)).toBeVisible({ timeout: 20_000 });
+    expect((await recoveryCounts(page)).sockets).toBeGreaterThan(before.sockets);
+    expect(await liveMics(page)).toBe(0);
+    await unmute(page);
+    const [redial, listener] = await checkAudio();
+    expect(redial.every(index => index >= before.peers)).toBe(true);
+    expect(listener).toEqual(initial[1]);
+  } finally {
+    await friend.close();
   }
 });
 

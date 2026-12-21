@@ -127,6 +127,22 @@ describe('private group state', () => {
 });
 
 describe('voice grant validation', () => {
+  it('matches refreshes to the current command and never puts relay credentials in the view', () => {
+    const renewing = request(invited, { type: 'refreshVoice' });
+    const renewed: GroupResult = { type: 'ok', reply: {
+      type: 'voiceRefreshed', serverTimestamp: '2030-01-01T00:00:00Z',
+      ice: { expiresAt: '2030-01-01T00:01:00Z', iceServers: [
+        { urls: ['turn:relay.test'], username: 'fixture', credential: 'temporary' },
+      ] },
+    } };
+    expect(reply(renewing, renewed)).toEqual(invited);
+    expect(reply(renewing, renewed, 3)).toBe(renewing);
+    expect(reply(renewing, snapshot).kind).toBe('failed');
+    expect(reply(pending, renewed).kind).toBe('failed');
+    expect(reply(renewing, { type: 'error', error: 'unavailable' })).toEqual(invited);
+    expect(reply(renewing, { type: 'error', error: 'rateLimited' })).toEqual(invited);
+    expect(reply(renewing, error)).toEqual({ kind: 'failed', error: 'accessChanged' });
+  });
   const command = { type: 'joinVoice', groupId: 'g', channelId: 'c' } as const;
   const grant = { type: 'voiceJoined', groupId: 'g', channelId: 'c', token: 'secret' } as const;
   const result = { type: 'ok', reply: grant } as const;

@@ -92,7 +92,7 @@ impl AppState {
 
     pub fn try_new(config: AppConfig) -> anyhow::Result<Self> {
         let mut state = Self::starting(config, crate::limits::LimitConfig::from_env()?);
-        state.groups = crate::groups::Groups::from_env(state.presence.clone())?;
+        state.groups = crate::groups::Groups::from_env(state.presence.clone(), state.turn.clone())?;
         state.playback_reports = std::env::var("VITE_PLAYBACK_METRICS").as_deref() == Ok("true");
         Ok(state)
     }

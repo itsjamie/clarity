@@ -266,6 +266,7 @@ impl Groups {
             let groups = match &self.view {
                 View::Loaded(
                     GroupReply::VoiceJoined { .. }
+                    | GroupReply::VoiceRefreshed { .. }
                     | GroupReply::RecoveryIssued { .. }
                     | GroupReply::Recovered { .. },
                 ) => {

@@ -185,5 +185,9 @@ Supported processing options depend on the browser and hardware.
   A server policy eviction ends automatic retries. Other members can
   continue talking. If a group change was interrupted, check the refreshed
   snapshot before retrying it. Clarity never replays that change.
+- **Direct to voice server** means the browser reaches the SFU directly.
+  **Voice server via TURN** means an extra relay carries media. Sending
+  and receiving can take different paths. The indicator can take a few
+  seconds to update.
 - The SFU operator can access the audio. Avoid sharing system audio in
   another tab or application during calls. It may capture other speakers.

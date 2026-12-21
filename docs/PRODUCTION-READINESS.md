@@ -64,6 +64,14 @@ do not establish a public concurrency or bandwidth guarantee.
   SQLite write lock across the heartbeat deadline. The server suite
   passed 79 tests with one ignored. All 361 frontend tests, lint,
   type checks, production build, Rust formatting and server Clippy passed.
+- [x] [Browser voice TURN](VOICE-LAB.md#browser-voice-over-turn) on
+  Windows loopback. Two Chromium profiles verified audio over Pion UDP
+  and TCP, credential updates, continued audio after expiry and a muted
+  rejoin. All 368 web tests passed, along with lint, types, production
+  build and 115 server and protocol tests (one ignored). The ten-person
+  and switch scenarios failed during concurrent web work. Two isolated
+  reruns passed all seven standard Chromium scenarios. Linux coturn
+  and trusted TLS still need a voice run.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
   forced TURN, sustained WAN quality, headroom and actual plan costs.
