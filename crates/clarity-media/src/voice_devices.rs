@@ -1,0 +1,117 @@
+//! Endpoint metadata stays local. Only the platform's voice provider is
+//! queried, and discovery never takes an audio element out of NULL.
+use gstreamer::{self as gst, prelude::*};
+
+#[cfg(windows)]
+const PROVIDER: &str = "wasapi2deviceprovider";
+#[cfg(not(windows))]
+const PROVIDER: &str = "pulsedeviceprovider";
+pub(crate) const SOURCE: &str = if cfg!(windows) {
+    "wasapi2src"
+} else {
+    "pulsesrc"
+};
+pub(crate) const SINK: &str = if cfg!(windows) {
+    "wasapi2sink"
+} else {
+    "pulsesink"
+};
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    id: String,
+    name: String,
+    factory: &'static str,
+}
+
+impl AudioDevice {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn apply(&self, element: &gst::Element) -> Result<(), ()> {
+        if element.factory().is_none_or(|f| f.name() != self.factory) {
+            return Err(());
+        }
+        // IDs are opaque. In particular they must never enter a launch string.
+        element.set_property("device", &self.id);
+        (element.property::<Option<String>>("device").as_ref() == Some(&self.id))
+            .then_some(())
+            .ok_or(())
+    }
+}
+
+#[derive(Default)]
+pub struct VoiceDevices {
+    pub inputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
+}
+
+fn usable(id: &str, loopback: bool) -> bool {
+    !loopback && !id.trim().is_empty() && !id.ends_with(".monitor")
+}
+
+impl VoiceDevices {
+    pub fn discover() -> Result<Self, String> {
+        crate::ensure_gstreamer().map_err(|_| "Audio system unavailable")?;
+        let provider = gst::DeviceProviderFactory::by_name(PROVIDER).ok_or("No audio provider")?;
+        let mut result = Self::default();
+        for device in provider.devices() {
+            let Ok(element) = device.create_element(None) else {
+                continue;
+            };
+            let Some(factory) = element.factory() else {
+                continue;
+            };
+            let (factory, list) = match factory.name().as_str() {
+                SOURCE => (SOURCE, &mut result.inputs),
+                SINK => (SINK, &mut result.outputs),
+                _ => continue,
+            };
+            let Some(id) = element.property::<Option<String>>("device") else {
+                continue;
+            };
+            let loopback =
+                element.find_property("loopback").is_some() && element.property::<bool>("loopback");
+            if !usable(&id, loopback) || list.iter().any(|d| d.id == id) {
+                continue;
+            }
+            list.push(AudioDevice {
+                id,
+                name: device.display_name().to_string(),
+                factory,
+            });
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excludes_default_aliases_and_render_monitors() {
+        assert!(!usable("", false));
+        assert!(!usable("speaker", true));
+        assert!(!usable("alsa_output.analog-stereo.monitor", false));
+        assert!(usable("alsa_input.usb", false));
+    }
+
+    #[test]
+    #[ignore = "requires a desktop with an installed audio provider and endpoints"]
+    fn enumerated_endpoints_round_trip_without_starting_capture() {
+        let devices = VoiceDevices::discover().unwrap();
+        println!(
+            "inputs={} outputs={}",
+            devices.inputs.len(),
+            devices.outputs.len()
+        );
+        assert!(!devices.inputs.is_empty() && !devices.outputs.is_empty());
+        for device in devices.inputs.iter().chain(&devices.outputs) {
+            let element = gst::ElementFactory::make(device.factory).build().unwrap();
+            device.apply(&element).unwrap();
+            assert_eq!(element.current_state(), gst::State::Null);
+        }
+    }
+}

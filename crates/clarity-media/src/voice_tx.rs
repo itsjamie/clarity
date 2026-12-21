@@ -10,9 +10,28 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+#[derive(Clone)]
 pub enum VoiceInput {
     Microphone,
+    Selected(crate::AudioDevice),
     Test,
+}
+
+impl VoiceInput {
+    pub(crate) fn source(&self) -> &'static str {
+        match self {
+            Self::Test => "audiotestsrc is-live=true volume=0.15",
+            _ if cfg!(windows) => "wasapi2src low-latency=true",
+            _ => "pulsesrc",
+        }
+    }
+
+    pub(crate) fn configure(&self, source: &gst::Element) -> Result<(), ()> {
+        if let Self::Selected(device) = self {
+            device.apply(source)?;
+        }
+        Ok(())
+    }
 }
 
 pub enum VoiceTxEvent {
@@ -52,13 +71,7 @@ impl VoicePublisher {
         input: VoiceInput,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
         crate::ensure_gstreamer().map_err(|_| START_ERROR)?;
-        let source = match input {
-            #[cfg(windows)]
-            VoiceInput::Microphone => "wasapi2src low-latency=true",
-            #[cfg(not(windows))]
-            VoiceInput::Microphone => "pulsesrc",
-            VoiceInput::Test => "audiotestsrc is-live=true volume=0.15",
-        };
+        let source = input.source();
         // RFC 7587 requires a two-channel rtpmap even for a mono input.
         // Isolate source shutdown from a blocked WebRTC sink during negotiation.
         let description = format!(
@@ -82,6 +95,7 @@ impl VoicePublisher {
         let gain = pipeline.by_name("gain").ok_or(START_ERROR)?;
         gain.set_property("mute", true);
         let source = pipeline.by_name("input").ok_or(START_ERROR)?;
+        input.configure(&source).map_err(|_| START_ERROR)?;
         let pad = peer.static_pad("sink_0").ok_or(START_ERROR)?;
         pad.set_property("msid", "clarity-voice");
         pad.property::<rtc::WebRTCRTPTransceiver>("transceiver")

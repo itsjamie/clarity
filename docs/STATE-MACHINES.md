@@ -340,6 +340,18 @@ There is no automatic redial. The next user action can open a new socket.
 
 ## Group voice
 
+- [Desktop audio setup](../crates/clarity-desktop/src/voice_setup.rs)
+  starts Ready. Scanning owns a private reply channel and ends in Ready
+  or ScanFailed. Testing owns a local meter and ends in TestEnded.
+  Cancellation drops either handle and returns to Ready. Late replies
+  cannot affect a later scan. A busy setup or missing selected endpoint
+  blocks join. Each call snapshots its microphone and output routes.
+- [Microphone test](../crates/clarity-media/src/voice_test.rs) creates a
+  private Measuring meter at zero. Each S16LE buffer replaces the peak.
+  Stop, failure, end of stream or timeout after ten seconds enters
+  terminal Stopped. Late buffers cannot revive the meter. The worker
+  checks cancellation before starting capture and discards audio locally.
+
 - [Desktop voice controls](../crates/clarity-desktop/src/group_voice.rs)
   accept a new session from Idle or Ended. Joining becomes Muted on
   connection. Explicit unmute enters Opening, then Live on publication or

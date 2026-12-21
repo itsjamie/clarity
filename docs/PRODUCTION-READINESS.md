@@ -100,7 +100,13 @@ do not establish a public concurrency or bandwidth guarantee.
   test matched decoded samples to a current peer, stopped reporting
   after local mute and resumed after restore. Unit tests covered expiry
   and participant replacement. The meter includes non-speech audio.
-- [ ] Check native device selection and processing, speech detection,
+- [x] Desktop input and output selection before joining and a local
+  microphone test. Windows enumerated two inputs and three outputs.
+  All IDs round-tripped in NULL state without opening devices. Synthetic
+  tests checked the meter, cancellation and timeout. The local native
+  peer and Chromium exchanged voice with synthetic devices.
+- [ ] Verify real microphone and speaker routing, device loss, denied
+  permissions and Linux discovery. Check audio processing, speech detection,
   automatic recovery, forced TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,

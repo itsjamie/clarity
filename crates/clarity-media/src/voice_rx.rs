@@ -19,9 +19,10 @@ use std::{
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum VoiceOutput {
     System,
+    Selected(crate::AudioDevice),
     /// Discard decoded audio and report non-silent samples to the test harness.
     Test,
 }
@@ -295,7 +296,7 @@ fn wire(
     peer.connect_pad_added(move |_, pad| {
         if pad.direction() == gst::PadDirection::Src
             && let Some(pipe) = weak.upgrade()
-            && attach(&pipe, pad, output, tx.clone(), &mix).is_err()
+            && attach(&pipe, pad, &output, tx.clone(), &mix).is_err()
         {
             let _ = tx.send(VoiceRxEvent::Failed);
         }
@@ -329,17 +330,21 @@ fn branch_name(pad: &gst::Pad) -> String {
 fn attach(
     pipe: &gst::Pipeline,
     pad: &gst::Pad,
-    output: VoiceOutput,
+    output: &VoiceOutput,
     events: UnboundedSender<VoiceRxEvent>,
     mix: &Mutex<Mix>,
 ) -> Result<(), ()> {
     let sink = match output {
         VoiceOutput::Test => "fakesink sync=false async=false",
         VoiceOutput::System => "autoaudiosink",
+        VoiceOutput::Selected(_) => crate::voice_devices::SINK,
     };
     let branch=gst::parse::bin_from_description(&format!(
-      "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay ! opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! volume name=gain ! audioconvert ! audioresample ! {sink}"
+      "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay ! opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! volume name=gain ! audioconvert ! audioresample ! {sink} name=output"
     ),true).map_err(|_|())?;
+    if let VoiceOutput::Selected(device) = output {
+        device.apply(&branch.by_name("output").ok_or(())?)?;
+    }
     branch.set_property("name", branch_name(pad));
     let gain = branch.by_name("gain").ok_or(())?;
     // Meter after the local gain so mute and deafen also suppress activity.

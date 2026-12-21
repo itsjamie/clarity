@@ -9,6 +9,8 @@ use tokio::sync::oneshot;
 
 #[path = "group_voice.rs"]
 mod group_voice;
+#[path = "voice_setup.rs"]
+mod voice_setup;
 
 fn group_config(store: &Store) -> Option<PresenceConfig> {
     let identity = store.identity.as_ref()?;
@@ -82,6 +84,7 @@ impl<T> Binding<T> {
 #[derive(Default)]
 pub struct Groups {
     voice: group_voice::Panel,
+    setup: voice_setup::Setup,
     binding: Binding<GroupSession>,
     view: View,
     primary: Option<[u8; 32]>,
@@ -95,6 +98,9 @@ pub struct Groups {
 
 impl Groups {
     pub fn voice_logic(&mut self, ctx: &egui::Context, allowed: bool) {
+        if !allowed {
+            self.setup.cancel();
+        }
         self.voice.logic(ctx, allowed);
     }
 
@@ -135,6 +141,7 @@ impl Groups {
         voice_allowed: bool,
     ) {
         if !voice_allowed || runtime.is_none() || store.identity.is_none() {
+            self.setup.cancel();
             self.voice.leave();
         }
         if matches!(&self.binding, Binding::Attached(session) if session.is_closed()) {
@@ -158,6 +165,13 @@ impl Groups {
         );
         let mut action = matches!(self.view, View::Initial).then_some(GroupCommand::List);
         self.voice.controls(ui, pal);
+        if voice_allowed
+            && self.voice.can_join()
+            && let Some(rt) = runtime
+        {
+            self.setup.show(ui, rt);
+        }
+        let routes = self.setup.routes();
         crate::screens::scrolled_page(ui, pal, |ui| {
             ui.label(heading("Private groups", 30.0, pal.text_bright));
             ui.label(format!("Group identity: {code}"));
@@ -411,17 +425,19 @@ impl Groups {
                         }
                         ui.push_id(&channel.id, |ui| {
                             let join = ui.add_enabled(
-                                voice_allowed && runtime.is_some() && self.voice.can_join(),
+                                voice_allowed && runtime.is_some() && self.voice.can_join() && routes.is_some(),
                                 egui::Button::new(format!("Join voice · {}", channel.name)),
                             );
                             if join.clicked() {
-                                if let (Some(rt), Some(config)) = (runtime, group_config(store)) {
-                                    self.voice.join(ui.ctx(), rt, config, self.primary, group, channel);
+                                if let (Some(rt), Some(config), Some(routes)) = (runtime, group_config(store), routes.clone()) {
+                                    self.voice.join(ui.ctx(), rt, config, self.primary, (group, channel), routes);
                                 }
                             } else if !voice_allowed {
                                 join.on_disabled_hover_text("Leave your current room before joining voice.");
                             } else if !self.voice.can_join() {
                                 join.on_disabled_hover_text("Leave voice before joining another channel.");
+                            } else if routes.is_none() {
+                                join.on_disabled_hover_text("Finish audio setup before joining.");
                             } else {
                                 join.on_hover_text("Join muted. Leaving Groups ends the call.");
                             }

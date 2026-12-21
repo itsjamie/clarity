@@ -41,9 +41,17 @@ a new name and select Rename beside a channel or Rename group. See
 
 ## Voice
 
+In **Groups**, choose **Find devices** to list local microphones and
+speakers. The default choice follows the system settings. Select an
+input and output before joining. Choices last until you leave Groups
+or switch accounts. **Test microphone locally** opens the selected
+input and shows a level meter for up to ten seconds. You can stop
+early. The test discards samples locally without playback or upload.
+Device discovery and the microphone test must finish before joining.
+
 When the server [enables voice](VOICE-LAB.md#opt-in-clarity-integration),
-select **Join voice** beside a channel. Listen through the system output.
-Use **Unmute microphone** to speak through the default microphone.
+select **Join voice** beside a channel. You start muted.
+Use **Unmute microphone** to speak through the chosen microphone.
 **Mute microphone** stops sending your voice. If capture cannot start,
 you can keep listening or retry. The voice server can access call audio.
 
@@ -83,11 +91,14 @@ or switching accounts ends the call. Leave any active screen-sharing
 room before joining voice. Avoid capturing system audio from another app
 while in voice because it can include the call.
 
-This experimental build uses the system defaults with WASAPI on
-Windows or PulseAudio on Linux. A lost connection ends the call.
-Rejoin manually and unmute again. Use headphones to avoid feeding
-speaker output into the microphone. Native echo cancellation, device
-selection and automatic recovery are still pending.
+The picker lists WASAPI endpoints on Windows and PulseAudio endpoints
+on Linux. If your headset changes, leave voice, select **Find devices**
+again and choose the new endpoints. A missing selection after a scan
+blocks joining until you choose an available device or the system
+default. A lost connection or media failure can end the call. Rejoin
+manually and unmute again. Use headphones to avoid feeding speaker
+output into the microphone. Native echo cancellation and automatic
+recovery are still pending.
 
 ## Personal blocks
 

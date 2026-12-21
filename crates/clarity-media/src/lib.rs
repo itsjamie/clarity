@@ -40,9 +40,13 @@ mod playback;
 mod rate;
 mod stats;
 mod teardown;
+mod voice_devices;
+pub use voice_devices::{AudioDevice, VoiceDevices};
 mod voice_rx;
+mod voice_test;
 mod voice_tx;
 pub use voice_rx::{VoiceOutput, VoiceReceiver, VoiceRxEvent};
+pub use voice_test::MicTest;
 pub use voice_tx::{VoiceInput, VoicePublisher, VoiceTxEvent};
 
 #[cfg(windows)]

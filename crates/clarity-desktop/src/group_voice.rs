@@ -13,6 +13,7 @@ mod talk;
 pub(super) struct Session {
     label: String,
     call: VoiceCall,
+    input: VoiceInput,
     events: UnboundedReceiver<VoiceEvent>,
     peers: Vec<Peer>,
     #[cfg(target_os = "linux")]
@@ -177,8 +178,8 @@ pub(super) enum Call<T> {
 
 enum Action<T> {
     Join(T),
-    Press(clarity_client::voice::VoicePress),
-    Unmute,
+    Press(VoiceInput, clarity_client::voice::VoicePress),
+    Unmute(VoiceInput),
     Mute,
     Deafen,
     Undeafen,
@@ -214,12 +215,12 @@ impl<T> Call<T> {
             (_, Leave) => Self::Idle,
             (Self::Idle | Self::Ended, Join(s)) => Self::Joining(s),
             (Self::Joining(s), Event(E::Connected)) => Self::Muted(s),
-            (Self::Muted(s) | Self::InputFailed(s), Press(press)) if press.is_held() => {
-                command = Some(VoiceCommand::Hold(VoiceInput::Microphone, press));
+            (Self::Muted(s) | Self::InputFailed(s), Press(input, press)) if press.is_held() => {
+                command = Some(VoiceCommand::Hold(input, press));
                 Self::Opening(s)
             }
-            (Self::Muted(s) | Self::InputFailed(s), Unmute) => {
-                command = Some(VoiceCommand::Unmute(VoiceInput::Microphone));
+            (Self::Muted(s) | Self::InputFailed(s), Unmute(input)) => {
+                command = Some(VoiceCommand::Unmute(input));
                 Self::Opening(s)
             }
             (Self::Opening(s), Event(E::Publishing)) => Self::Live(s),
@@ -259,8 +260,8 @@ impl Panel {
         rt: &tokio::runtime::Handle,
         config: PresenceConfig,
         primary: Option<[u8; 32]>,
-        group: &GroupSnapshot,
-        channel: &GroupChannel,
+        (group, channel): (&GroupSnapshot, &GroupChannel),
+        (input, output): (VoiceInput, VoiceOutput),
     ) {
         if !self.can_join() {
             return;
@@ -272,12 +273,13 @@ impl Panel {
             primary,
             group.id.clone(),
             channel.id.clone(),
-            VoiceOutput::System,
+            output,
             move || wake.request_repaint(),
         );
         self.transition(Action::Join(Session {
             label: format!("{} · {}", group.name, channel.name),
             call,
+            input,
             events,
             peers: Vec::new(),
             #[cfg(target_os = "linux")]
@@ -306,8 +308,11 @@ impl Panel {
             };
             self.transition(Action::Event(event));
         }
-        if let Some(press) = self.session().and_then(|s| s.talk.poll(ctx, allowed))
-            && let Some(command) = self.transition(Action::Press(press))
+        if let Some((input, press)) = self.session().and_then(|s| {
+            s.talk
+                .poll(ctx, allowed)
+                .map(|press| (s.input.clone(), press))
+        }) && let Some(command) = self.transition(Action::Press(input, press))
             && !self.session().expect("active call").call.send(command)
         {
             self.transition(Action::Event(VoiceEvent::Ended));
@@ -330,9 +335,9 @@ impl Panel {
                 return;
             }
             Self::Joining(_) => ("Joining voice…", None),
-            Self::Muted(_) => (
+            Self::Muted(session) => (
                 "Microphone muted",
-                Some(("Unmute microphone", Action::Unmute)),
+                Some(("Unmute microphone", Action::Unmute(session.input.clone()))),
             ),
             Self::Opening(_) => ("Starting microphone…", None),
             Self::Live(_) => ("Microphone on", Some(("Mute microphone", Action::Mute))),
@@ -343,9 +348,9 @@ impl Panel {
                 Some(("Undeafen", Action::Undeafen)),
             ),
             Self::Restoring(_) => ("Restoring voice playback…", None),
-            Self::InputFailed(_) => (
+            Self::InputFailed(session) => (
                 "Microphone unavailable. Listening only.",
-                Some(("Retry microphone", Action::Unmute)),
+                Some(("Retry microphone", Action::Unmute(session.input.clone()))),
             ),
         };
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -426,12 +431,15 @@ mod tests {
         let mut call = Call::Muted(1);
         let (release, press) = voice_press();
         drop(release);
-        assert!(call.transition(Press(press)).is_none());
+        assert!(
+            call.transition(Press(VoiceInput::Microphone, press))
+                .is_none()
+        );
         assert!(matches!(call, Call::Muted(1)));
         let (release, press) = voice_press();
         assert!(matches!(
-            call.transition(Press(press)),
-            Some(VoiceCommand::Hold(_, _))
+            call.transition(Press(VoiceInput::Test, press)),
+            Some(VoiceCommand::Hold(VoiceInput::Test, _))
         ));
         assert!(matches!(call, Call::Opening(1)));
         drop(release);
@@ -440,7 +448,10 @@ mod tests {
         assert!(matches!(call, Call::Muted(1)));
         let (_release, press) = voice_press();
         call.transition(Deafen);
-        assert!(call.transition(Press(press)).is_none());
+        assert!(
+            call.transition(Press(VoiceInput::Microphone, press))
+                .is_none()
+        );
         assert!(matches!(call, Call::Deafening(1)));
     }
 
@@ -456,7 +467,7 @@ mod tests {
             assert!(call.transition(Undeafen).is_none());
             call.transition(Event(E::Deafened));
             assert!(matches!(call, Call::Deafened(1)));
-            assert!(call.transition(Unmute).is_none());
+            assert!(call.transition(Unmute(VoiceInput::Microphone)).is_none());
             assert!(matches!(
                 call.transition(Undeafen),
                 Some(VoiceCommand::Deafen(false))
@@ -528,17 +539,17 @@ mod tests {
         assert!(call.can_join());
         assert!(call.transition(Join(1)).is_none());
         assert!(!call.can_join());
-        assert!(call.transition(Unmute).is_none());
+        assert!(call.transition(Unmute(VoiceInput::Microphone)).is_none());
         call.transition(Event(E::Connected));
         assert!(matches!(call, Call::Muted(1)));
         call.transition(Event(E::Publishing));
         assert!(matches!(call, Call::Muted(1)));
         assert!(matches!(
-            call.transition(Unmute),
-            Some(VoiceCommand::Unmute(VoiceInput::Microphone))
+            call.transition(Unmute(VoiceInput::Test)),
+            Some(VoiceCommand::Unmute(VoiceInput::Test))
         ));
         assert!(matches!(call, Call::Opening(1)));
-        assert!(call.transition(Unmute).is_none());
+        assert!(call.transition(Unmute(VoiceInput::Microphone)).is_none());
         call.transition(Event(E::Publishing));
         call.transition(Event(E::Audio {
             peer: VoicePeer {
@@ -551,7 +562,7 @@ mod tests {
         assert!(matches!(call, Call::Live(1)));
         assert!(matches!(call.transition(Mute), Some(VoiceCommand::Mute)));
         assert!(matches!(call, Call::Muting(1)));
-        assert!(call.transition(Unmute).is_none());
+        assert!(call.transition(Unmute(VoiceInput::Microphone)).is_none());
         call.transition(Event(E::Muted));
         assert!(matches!(call, Call::Muted(1)));
     }
@@ -562,7 +573,7 @@ mod tests {
             call.transition(Event(E::InputFailed));
             assert!(matches!(call, Call::InputFailed(1)));
             assert!(matches!(
-                call.transition(Unmute),
+                call.transition(Unmute(VoiceInput::Microphone)),
                 Some(VoiceCommand::Unmute(VoiceInput::Microphone))
             ));
             assert!(matches!(call, Call::Opening(1)));
