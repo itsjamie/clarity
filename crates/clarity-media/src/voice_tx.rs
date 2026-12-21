@@ -110,8 +110,9 @@ impl Source {
 }
 
 /// Silent starts muted. Only an explicit open can enter Open. Silence
-/// returns to Silent. Failure permanently closes this publisher and
-/// reports once, even when a delayed permission or ICE reply arrives.
+/// returns to Silent without interrupting screen sharing. Failure or
+/// retirement permanently closes microphone, screen and application
+/// audio together. Late permissions, answers and resumes cannot reopen them.
 #[derive(Default, Debug, PartialEq, Eq)]
 enum CaptureGate {
     #[default]
@@ -145,6 +146,12 @@ impl Capture {
             return false;
         }
         self.gain.set_property("mute", *gate != CaptureGate::Open);
+        if *gate == CaptureGate::Failed {
+            let screens = self.screens.lock().expect("screen branches");
+            for branch in screens.iter().filter_map(Weak::upgrade) {
+                branch.close();
+            }
+        }
         true
     }
 
@@ -628,6 +635,7 @@ impl VoicePublisher {
 
 impl Drop for VoicePublisher {
     fn drop(&mut self) {
+        self.retire();
         self.set_muted(true);
         let capture = self.capture.clone();
         let peer = self.peer.clone();

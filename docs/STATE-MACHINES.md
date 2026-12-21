@@ -625,7 +625,11 @@ There is no automatic redial. The next user action can open a new socket.
 - [CaptureGate](../crates/clarity-media/src/voice_tx.rs) starts Silent.
   Explicit permission opens gain, mute returns to Silent. A capture
   error or explicit retirement moves either state to terminal Failed
-  and silences gain. Only an error notifies the worker. A late permission cannot reopen this publisher.
+  and closes microphone gain and every screen and application audio valve
+  before worker cleanup. Pending first packets stay blocked until unlink.
+  Only an error notifies the worker. Late permissions, answers, new tracks
+  and resume requests cannot reopen this publisher. Ordinary microphone
+  mute leaves sharing intact.
 - [Native speech detection](../crates/clarity-media/src/voice_speech.rs)
   runs separately on each post-volume track. Two consecutive voiced
   16 ms frames take Quiet through Confirming to Reported. A miss clears

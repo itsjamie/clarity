@@ -43,6 +43,7 @@ const ERROR: &str = "Screen capture unavailable";
 /// Pause closes both the input and RTP gates. Drop retires both branches
 /// before releasing the capture grant, including on a cancelled offer.
 pub struct ScreenSender {
+    publisher: Arc<Capture>,
     codec: VideoCodecId,
     video: Track,
     sound: Option<Track>,
@@ -52,10 +53,15 @@ pub struct ScreenSender {
 
 pub(super) struct Branch {
     bin: gst::Bin,
+    gate: gst::Element,
     faults: mpsc::UnboundedSender<()>,
 }
 
 impl Branch {
+    pub(super) fn close(&self) {
+        self.gate.set_property("drop", true);
+    }
+
     pub(super) fn report(&self, source: &gst::Object) -> bool {
         if source == self.bin.upcast_ref::<gst::Object>() || source.has_as_ancestor(&self.bin) {
             let _ = self.faults.send(());
@@ -73,13 +79,18 @@ struct Track {
     parent: gst::Bin,
     branch: Arc<Branch>,
     faults: Mutex<mpsc::UnboundedReceiver<()>>,
-    gate: gst::Element,
     pad: gst::Pad,
 }
 
 impl ScreenSender {
     /// Release the first RTP packets only once the SFU accepts this share.
     pub fn begin(&mut self) {
+        // The first packet is already downstream of the valve. Keep it
+        // blocked until unlink if the publisher retired during negotiation.
+        let gate = self.publisher.gate.lock().expect("microphone gate");
+        if *gate == CaptureGate::Failed {
+            return;
+        }
         self.video.begin();
         if let Some(sound) = &mut self.sound {
             sound.begin();
@@ -91,10 +102,12 @@ impl ScreenSender {
     }
 
     pub fn pause(&self, paused: bool) {
+        let gate = self.publisher.gate.lock().expect("microphone gate");
+        let paused = paused || *gate == CaptureGate::Failed;
         if let Some(sound) = &self.sound {
-            sound.gate.set_property("drop", paused);
+            sound.branch.gate.set_property("drop", paused);
         }
-        self.video.gate.set_property("drop", paused);
+        self.video.branch.gate.set_property("drop", paused);
     }
 
     pub fn lost(&self) -> bool {
@@ -133,7 +146,7 @@ impl Track {
 
 impl Drop for Track {
     fn drop(&mut self) {
-        self.gate.set_property("drop", true);
+        self.branch.close();
         if let Some(id) = self.samples.take() {
             self.capture
                 .by_name("frames")
@@ -204,7 +217,8 @@ impl VoicePublisher {
         audio: Option<String>,
         encoder: ScreenEncoder,
     ) -> Result<(ScreenSender, String), String> {
-        if matches!(source, SourceConfig::Idle)
+        if *self.capture.gate.lock().expect("microphone gate") == CaptureGate::Failed
+            || matches!(source, SourceConfig::Idle)
             || self
                 .peer
                 .property::<rtc::WebRTCPeerConnectionState>("connection-state")
@@ -274,6 +288,7 @@ impl VoicePublisher {
         };
         let sound = input.map(|input| self.attach_sound(input)).transpose()?;
         let mut sender = ScreenSender {
+            publisher: self.capture.clone(),
             codec,
             video,
             sound,
@@ -363,6 +378,21 @@ impl VoicePublisher {
         let output = branch.static_pad("src").ok_or(ERROR)?;
         let frames = capture.by_name("frames").ok_or(ERROR)?;
         let input_gate = gate.clone();
+        let (faults, rx) = mpsc::unbounded_channel();
+        let branch = Arc::new(Branch {
+            bin: branch,
+            gate,
+            faults,
+        });
+        {
+            let state = self.capture.gate.lock().expect("microphone gate");
+            if *state == CaptureGate::Failed {
+                return Err(ERROR.into());
+            }
+            let mut screens = self.capture.screens.lock().expect("screen branches");
+            screens.retain(|entry| entry.strong_count() > 0);
+            screens.push(Arc::downgrade(&branch));
+        }
         let samples = frames.connect("new-sample", false, move |args| {
             let sink = args[0].get::<gst::Element>().ok()?;
             let sample = sink.emit_by_name::<gst::Sample>("pull-sample", &[]);
@@ -417,16 +447,6 @@ impl VoicePublisher {
                 },
             )
             .ok_or(ERROR)?;
-        let (faults, rx) = mpsc::unbounded_channel();
-        let branch = Arc::new(Branch {
-            bin: branch,
-            faults,
-        });
-        {
-            let mut screens = self.capture.screens.lock().expect("screen branches");
-            screens.retain(|entry| entry.strong_count() > 0);
-            screens.push(Arc::downgrade(&branch));
-        }
         let sender = Track {
             samples: Some(samples),
             block: Some(block),
@@ -435,7 +455,6 @@ impl VoicePublisher {
             capture,
             parent: self.capture.bin.clone(),
             branch,
-            gate,
             pad,
         };
         sender.pad.set_property("msid", msid);
@@ -478,7 +497,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn screen_reoffers_bound_media_lines_and_retain_the_microphone() {
+    async fn retirement_stops_active_and_pending_shares_before_worker_cleanup() {
+        for active in [true, false] {
+            let (publisher, viewer) = connected_pair().await;
+            let source = || {
+                SourceConfig::Synthetic(crate::SyntheticSource {
+                    width: 320,
+                    height: 180,
+                    frame_rate: 15,
+                })
+            };
+            let encoder = ScreenEncoding::Vp8.prepare(false).await.unwrap();
+            let (mut screen, offer) = publisher
+                .start_screen(source(), Some("test-tone".into()), encoder)
+                .await
+                .unwrap();
+            if active {
+                publisher
+                    .answer(&viewer.answer(&offer).await.unwrap())
+                    .await
+                    .unwrap();
+                screen.begin();
+            }
+            let check = |screen: &ScreenSender, closed| {
+                for track in [&screen.video, screen.sound.as_ref().unwrap()] {
+                    assert_eq!(track.branch.gate.property::<bool>("drop"), closed);
+                    assert_eq!(track.block.is_none(), active);
+                }
+            };
+            publisher.silence();
+            check(&screen, false);
+            publisher.retire();
+            check(&screen, true);
+            screen.pause(false);
+            screen.begin();
+            check(&screen, true);
+            drop(screen);
+            let encoder = ScreenEncoding::Vp8.prepare(false).await.unwrap();
+            assert!(
+                publisher
+                    .start_screen(source(), None, encoder)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    async fn connected_pair() -> (VoicePublisher, crate::VoiceReceiver) {
         let ice = IceConfiguration {
             ice_servers: vec![],
             expires_at: String::new(),
@@ -510,6 +575,12 @@ mod tests {
         })
         .await
         .unwrap();
+        (publisher, viewer)
+    }
+
+    #[tokio::test]
+    async fn screen_reoffers_bound_media_lines_and_retain_the_microphone() {
+        let (publisher, viewer) = connected_pair().await;
         let mut ids = std::collections::HashSet::new();
         for (round, (motion, simulate_busy)) in
             [(false, false), (false, false), (true, false), (false, true)]
@@ -602,9 +673,9 @@ mod tests {
             let frame = sink.lock().unwrap().take().unwrap();
             assert_eq!((frame.width, frame.height), (320, 180));
             screen.pause(true);
-            assert!(screen.video.gate.property::<bool>("drop"));
+            assert!(screen.video.branch.gate.property::<bool>("drop"));
             if let Some(sound) = &screen.sound {
-                assert!(sound.gate.property::<bool>("drop"));
+                assert!(sound.branch.gate.property::<bool>("drop"));
             }
             screen.pause(false);
             let pipeline = screen.video.capture.clone();
