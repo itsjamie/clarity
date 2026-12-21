@@ -36,6 +36,10 @@ function microphoneWave(continuous) {
 
 const secret = randomBytes(32).toString('hex');
 const relay = process.env.CLARITY_VOICE_RELAY;
+if (process.env.CLARITY_VOICE_SWITCH_STRESS !== undefined &&
+    (process.env.CLARITY_VOICE_SWITCH_STRESS !== '1' || process.env.CLARITY_VOICE_NATIVE !== '1')) {
+  throw new Error('Set CLARITY_VOICE_SWITCH_STRESS=1 only for the native voice test');
+}
 if (process.env.CLARITY_VOICE_MOBILE === '1' &&
     (relay || process.env.CLARITY_VOICE_NATIVE === '1' || process.env.CLARITY_VOICE_TEN === '1')) {
   throw new Error('Run the touch check separately from relay, native and ten-profile checks');

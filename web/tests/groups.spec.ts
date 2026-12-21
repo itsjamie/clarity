@@ -2097,8 +2097,10 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(beforeRestart + 0.0001);
     // Exercise overlapping teardown and rejoin with live audio in both
     // directions. Each switch must retire the old seat and microphone.
-    for (const destination of ['Lounge', 'Study', 'Lounge']) {
-      await test.step('Switch live native call to ' + destination, async () => {
+    const switches = process.env.CLARITY_VOICE_SWITCH_STRESS === '1' ? 9 : 3;
+    for (let index = 0; index < switches; index++) {
+      const destination = index % 2 === 0 ? 'Lounge' : 'Study';
+      await test.step('Live switch ' + (index + 1) + ' to ' + destination, async () => {
         const moving = read().length;
         peer.stdin.write(destination + '\n');
         await wait('Switching', moving);

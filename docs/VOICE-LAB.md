@@ -882,7 +882,10 @@ verified local volume zero and restoration. The native peer also observed
 the browser microphone open, mute and reopen and decoded new audio after
 the replacement input resumed on the same publication. A loopback TCP forwarder
 on port 3188 cut both native sockets while publishing, then again while
-deafened. The Windows run verified muted recovery, retained individual
+deafened. The lab adds the forwarder's authority only during the native
+scenario because the Groups signature binds the server port. The forwarder
+copies opaque bytes and closes with the test process.
+The Windows run verified muted recovery, retained individual
 mute, explicit playback restoration, retained deafen and fresh unmute.
 The native peer then moved from Lounge to Study while deafened.
 Chromium observed departure, followed it to Study and published audio.
@@ -902,8 +905,30 @@ read the process exit after 900 ms. This timing does not locate the
 fault. A fresh single-switch run and a three-switch run passed. If it
 recurs, record the faulting module and native stack on the synthetic
 test host. Keep crash dumps private because they may contain credentials.
-The lab adds the forwarder's authority only during the native scenario because the Groups signature binds the server port. The
-forwarder copies opaque bytes and closes with the test process.
+
+### Repeating native voice switches
+
+With the synthetic peer built, set both `CLARITY_VOICE_NATIVE=1` and
+`CLARITY_VOICE_SWITCH_STRESS=1` for `node scripts/test-voice.mjs` in
+`web/`. This runs nine live switches instead of three after the same
+screen, recovery and deafen checks. Each move requires a fresh unmute
+on both sides. The ban check still runs at the end. Start a fresh lab
+for each run to keep the existing admission budgets.
+
+To isolate GStreamer playback and capture teardown, run this separately
+from the repository root on a host with the echo plugin installed.
+
+    cargo test --locked -p clarity-media --lib voice_rx::tests::switching_live_echo_calls_releases_every_shared_pipeline -- --exact --ignored --nocapture
+
+Each of 20 calls sends a synthetic Opus stream through a local WebRTC
+connection into its own echo reference mix. Odd calls use echo cancellation
+alone. Even calls also use noise suppression and automatic gain. The test
+waits for decoded audio before dropping the publisher and receiver. Only
+after the last call does it drain teardown workers and check that no
+playback pipeline is still referenced. The Windows workflow runs this
+in its own process. It excludes the browser, relay and real audio devices.
+
+### Native voice over TURN
 
 For native relay testing on Linux, build the same peer, install the
 [relay CI](../.github/workflows/ci.yml) dependencies and run from the root:

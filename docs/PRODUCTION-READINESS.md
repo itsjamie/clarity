@@ -282,9 +282,14 @@ do not establish a public concurrency or bandwidth guarantee.
   Windows enumerated two inputs and three outputs without capture.
   Three repeat route checks took 118–133 ms after 6.29 s initial discovery.
 - [ ] Investigate the Windows native peer access violation during a
-  [live switch](VOICE-LAB.md) before relying on repeated channel changes.
+  [live switch](VOICE-LAB.md#repeating-native-voice-switches) before relying on repeated channel changes.
   No faulting module was available. The single-switch retry and expanded
-  three-switch call passed, leaving the cause unresolved.
+  three-switch call passed. Three further Windows runs on GStreamer
+  1.28.9 passed all nine live switches each, twice with a local exception
+  logger and once with the ordinary synthetic peer. Six isolated runs
+  released all 120 echo pipelines. The Windows CI test also passed
+  locally with 20 more pipelines alternating echo alone and additional
+  noise suppression and automatic gain. None reproduced the crash.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and physical Linux device discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,

@@ -818,6 +818,68 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "repeated live echo graph replacement, run alone with the echo plugin"]
+    async fn switching_live_echo_calls_releases_every_shared_pipeline() {
+        use crate::{VoiceInput, VoiceTxEvent};
+        assert!(crate::VoiceProcessing::echo_supported());
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let mut retired = Vec::new();
+        for round in 0..20 {
+            let (receiver, mut incoming) =
+                VoiceReceiver::new(&ice, VoiceOutput::Test { echo_cancel: true }).unwrap();
+            // Alternate echo alone with the synthetic browser lab's processing.
+            let input = if round % 2 == 0 {
+                VoiceInput::TEST
+            } else {
+                VoiceInput::Test(crate::VoiceProcessing {
+                    noise_suppression: true,
+                    automatic_gain: true,
+                })
+            };
+            let (publisher, mut outgoing) = receiver.publisher(&ice, input).unwrap();
+            let offer = publisher.offer().await.unwrap();
+            publisher
+                .answer(&receiver.answer(&offer).await.unwrap())
+                .await
+                .unwrap();
+            assert!(publisher.open_gain());
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    tokio::select! {
+                        event = incoming.recv() => match event.unwrap() {
+                            VoiceRxEvent::Candidate { line, value } => publisher.candidate(line, &value),
+                            VoiceRxEvent::Connected | VoiceRxEvent::Speech { .. } => {}
+                            VoiceRxEvent::Audio { .. } => break,
+                            VoiceRxEvent::Failed | VoiceRxEvent::TransportLost => panic!("subscriber failed"),
+                        },
+                        event = outgoing.recv() => match event.unwrap() {
+                            VoiceTxEvent::Candidate { line, value } => receiver.candidate(line, &value),
+                            VoiceTxEvent::Connected => {}
+                            VoiceTxEvent::Failed | VoiceTxEvent::TransportLost => panic!("publisher failed"),
+                        },
+                    }
+                }
+            }).await.expect("decoded live audio before replacement");
+            retired.push(receiver.pipeline.downgrade());
+            // Start the next call while asynchronous teardown is still in progress.
+            drop(publisher);
+            drop(receiver);
+            println!("Retired live echo call {}", round + 1);
+        }
+        assert!(crate::drain_teardowns(Duration::from_secs(10)));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while retired.iter().any(|pipeline| pipeline.upgrade().is_some()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all playback pipelines released");
+    }
+
+    #[tokio::test]
     async fn native_voice_adapts_to_packet_loss_and_recovers() {
         loopback(false, true, false).await;
     }

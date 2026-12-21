@@ -67,6 +67,9 @@ jobs:
           if (Test-Path target/debug/deps/clarity-test-clarity_media.exe) { throw 'Stale test executable' }
       - name: Desktop-independent Windows tests
         run: cargo test --locked -p clarity-client -p clarity-media -p clarity-desktop -p clarity-identity -p clarity-dpapi --lib --bins -- --test-threads=1
+      - name: Replace live echo pipelines and check for retained playback
+        timeout-minutes: 5
+        run: cargo test --locked -p clarity-media --lib voice_rx::tests::switching_live_echo_calls_releases_every_shared_pipeline -- --exact --ignored --nocapture
       - name: Nightly headless Edge and native interop
         if: github.event_name == 'schedule'
         env:
