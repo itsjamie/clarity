@@ -895,8 +895,11 @@ There is no automatic redial. The next user action can open a new socket.
   publication or encoding changes. Pause retires the delivery route.
   Resume creates a new route even for the same publication and frame
   slot, so late decoder callbacks cannot deliver pre-pause frames.
-  Each new decoder requests a keyframe at startup and forwards later
-  keyframe requests back to WebRTC.
+  Each decoder's Startup moves from Preparing to Waiting when it requests
+  the first keyframe. While packets arrive without a decoded frame, it
+  retries after intervals of one, two and four seconds. The first decoded
+  frame or the final retry ends startup in Done. Later depayloader
+  keyframe requests still pass through to WebRTC.
 - [GStreamer 1.22 screen negotiation](../crates/clarity-media/src/voice_sdp.rs)
   keeps source-free, stopped media lines reusable inside webrtcbin. The
   publisher unlinks capture before marking the pending local offer. It

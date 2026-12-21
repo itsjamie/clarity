@@ -183,7 +183,7 @@ impl Screens {
                     *decoder = Some((next, branch));
                 }
                 if let Some((_, Ok(branch))) = decoder.as_ref() {
-                    branch.push(&caps, buffer);
+                    branch.push(pad, &caps, buffer);
                 }
             }
             gst::PadProbeReturn::Ok
@@ -261,10 +261,55 @@ fn codec(caps: &gst::CapsRef) -> Option<&'static str> {
     }
 }
 
+/// Preparing enters Waiting on the first packet after plugin setup. Incoming
+/// packets trigger at most three retries, spaced 1, 2 and 4 seconds apart.
+/// A decoded frame or the last retry enters terminal Done. No timer can
+/// outlive a paused screen or request a frame for a later decoder.
+enum Startup {
+    Preparing,
+    Waiting { next: Instant, delay: Duration },
+    Done,
+}
+
+impl Startup {
+    fn new(now: Instant) -> Self {
+        let delay = Duration::from_secs(1);
+        Self::Waiting {
+            next: now + delay,
+            delay,
+        }
+    }
+
+    fn packet(&mut self, now: Instant) -> bool {
+        if matches!(self, Self::Preparing) {
+            *self = Self::new(now);
+            return true;
+        }
+        let Self::Waiting { next, delay } = self else {
+            return false;
+        };
+        if now < *next {
+            return false;
+        }
+        if *delay == Duration::from_secs(4) {
+            *self = Self::Done;
+        } else {
+            *delay *= 2;
+            *next = now + *delay;
+        }
+        true
+    }
+
+    fn decoded(&mut self) {
+        *self = Self::Done;
+    }
+}
+
 // Video has a separate bus so decoder or format failures never stop voice.
 struct Decoder {
     pipe: gst::Pipeline,
     feed: gst::Element,
+    startup: Arc<Mutex<Startup>>,
 }
 
 impl Drop for Decoder {
@@ -287,7 +332,12 @@ impl Decoder {
             "appsrc is-live=true format=time max-buffers=256 leaky-type=downstream",
         )
         .map_err(|_| ())?;
-        let decoder = video_decoder(encoding, deliver)?;
+        let startup = Arc::new(Mutex::new(Startup::Preparing));
+        let receiving = startup.clone();
+        let decoder = video_decoder(encoding, move |frame| {
+            receiving.lock().expect("decoder startup").decoded();
+            deliver(frame);
+        })?;
         let weak = upstream.downgrade();
         feed.static_pad("src").ok_or(())?.add_probe(
             gst::PadProbeType::EVENT_UPSTREAM,
@@ -306,7 +356,11 @@ impl Decoder {
         pipe.add_many([&feed, decoder.upcast_ref()])
             .map_err(|_| ())?;
         feed.link(&decoder).map_err(|_| ())?;
-        let branch = Self { pipe, feed };
+        let branch = Self {
+            pipe,
+            feed,
+            startup,
+        };
         branch
             .pipe
             .bus()
@@ -316,15 +370,32 @@ impl Decoder {
         // A fresh decoder can join a continuous RTP sequence mid-GOP
         // after pause. No packet gap means the depayloader may never
         // request the reference frame it needs to start decoding.
+        branch.request_if_due(upstream);
+        Ok(branch)
+    }
+
+    fn request_frame(upstream: &gst::Pad) {
         let request = gst::Structure::builder("GstForceKeyUnit")
             .field("running-time", gst::ClockTime::NONE)
             .field("all-headers", true)
             .field("count", 0u32)
             .build();
         let _ = upstream.push_event(gst::event::CustomUpstream::new(request));
-        Ok(branch)
     }
-    fn push(&self, caps: &gst::Caps, buffer: &gst::Buffer) {
+
+    fn request_if_due(&self, upstream: &gst::Pad) {
+        if self
+            .startup
+            .lock()
+            .expect("decoder startup")
+            .packet(Instant::now())
+        {
+            Self::request_frame(upstream);
+        }
+    }
+
+    fn push(&self, upstream: &gst::Pad, caps: &gst::Caps, buffer: &gst::Buffer) {
+        self.request_if_due(upstream);
         let sample = gst::Sample::builder().caps(caps).buffer(buffer).build();
         let _ = self
             .feed
@@ -491,6 +562,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_resume_keyframe_retries_only_until_decode_or_the_retry_limit() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut pending = Startup::Preparing;
+        assert!(pending.packet(start));
+        for second in 0..=12 {
+            assert_eq!(pending.packet(at(second)), matches!(second, 1 | 3 | 7));
+        }
+        pending.decoded();
+        assert!(!pending.packet(at(100)));
+        let mut resumed = Startup::new(start);
+        assert!(resumed.packet(at(20)));
+        assert!(!resumed.packet(at(20)));
+        resumed.decoded();
+        assert!(!resumed.packet(at(22)));
+        assert!(!resumed.packet(at(100)));
+    }
+
+    #[test]
     fn isolated_decoder_forwards_keyframe_requests_to_the_upstream_pad() {
         ensure_gstreamer().unwrap();
         let upstream = gst::Pad::builder(gst::PadDirection::Sink).build();
@@ -512,6 +602,13 @@ mod tests {
         let decoder = Decoder::new("VP8", &upstream, |_| {}).unwrap();
         // Ask on startup even before the depayloader detects packet loss.
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Simulate no response to the initial request, then a decoded frame.
+        *decoder.startup.lock().unwrap() = Startup::new(Instant::now() - Duration::from_secs(2));
+        decoder.request_if_due(&upstream);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        decoder.startup.lock().unwrap().decoded();
+        decoder.request_if_due(&upstream);
+        assert!(rx.try_recv().is_err());
         let request = gst::event::CustomUpstream::new(gst::Structure::new_empty("GstForceKeyUnit"));
         let _ = decoder.feed.static_pad("src").unwrap().send_event(request);
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -554,7 +651,7 @@ mod tests {
             pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
                 let caps = pad.current_caps().unwrap();
                 assert_eq!(codec(&caps), Some(encoding));
-                decoder.push(&caps, info.buffer().unwrap());
+                decoder.push(pad, &caps, info.buffer().unwrap());
                 gst::PadProbeReturn::Ok
             });
             pipe.set_state(gst::State::Playing).unwrap();
@@ -564,6 +661,58 @@ mod tests {
             assert_eq!((frame.width, frame.height), (160, 96));
             assert!(frame.data[0] > 200 && frame.data[1] < 50);
         }
+    }
+
+    #[test]
+    fn a_viewer_joining_mid_gop_recovers_after_the_startup_request_is_lost() {
+        ensure_gstreamer().unwrap();
+        let pipe = gst::parse::launch(
+            "videotestsrc is-live=true pattern=red ! video/x-raw,width=160,height=96,framerate=15/1 ! vp8enc name=enc deadline=1 keyframe-max-dist=1000 ! rtpvp8pay ! identity ! fakesink name=out sync=false",
+        ).unwrap().downcast::<gst::Pipeline>().unwrap();
+        // Join after the first keyframe. Suppress feedback during startup
+        // so only a later request can reach the encoder.
+        let encoded = pipe.by_name("enc").unwrap().static_pad("src").unwrap();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        encoded.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                gst::PadProbeReturn::Drop
+            } else {
+                gst::PadProbeReturn::Ok
+            }
+        });
+        let input = pipe.by_name("out").unwrap().static_pad("sink").unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let start = Instant::now();
+        let (sent, requests) = std::sync::mpsc::channel();
+        input.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+            if info
+                .event()
+                .and_then(|e| e.structure())
+                .is_some_and(|s| s.name() == "GstForceKeyUnit")
+            {
+                if start.elapsed() < Duration::from_millis(800) {
+                    return gst::PadProbeReturn::Drop;
+                }
+                let _ = sent.send(());
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let decoder = Decoder::new("VP8", &input, move |frame| {
+            let _ = tx.try_send(frame);
+        })
+        .unwrap();
+        input.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            decoder.push(pad, &pad.current_caps().unwrap(), info.buffer().unwrap());
+            gst::PadProbeReturn::Ok
+        });
+        pipe.set_state(gst::State::Playing).unwrap();
+        let result = rx.recv_timeout(Duration::from_secs(6));
+        pipe.set_state(gst::State::Null).unwrap();
+        requests
+            .try_recv()
+            .expect("a later request reached the upstream pad");
+        let frame = result.expect("decoded after the replacement keyframe");
+        assert!(frame.data[0] > 200 && frame.data[1] < 50);
     }
 
     #[test]

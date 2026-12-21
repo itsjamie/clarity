@@ -1963,9 +1963,13 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await page.getByRole('button', { name: 'Pause share' }).click();
     await wait('Screen paused', pauseMark);
     await verifySilence('ScreenSound', 'Audio');
+    const resumeMark = read().length;
     await page.getByRole('button', { name: 'Resume share' }).click();
-    await wait('Red frame', read().length);
-    await wait('ScreenSound', read().length);
+    await Promise.all([
+      wait('Watching screen', resumeMark),
+      wait('Red frame', resumeMark),
+      wait('ScreenSound', resumeMark),
+    ]);
     const switchMark = read().length;
     await page.getByRole('button', { name: 'Switch source' }).click();
     await wait('Screen available', switchMark);

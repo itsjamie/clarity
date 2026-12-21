@@ -312,6 +312,21 @@ failed at different stages.
   No faulting module or crash dump was available. Serializing echo
   teardown was insufficient to prevent the access violation.
 
+Two subsequent runs with a local exception logger each passed all nine
+switches and exited cleanly. Neither produced a fault trace.
+
+The native screen decoder now retries a missed startup keyframe while
+RTP continues to arrive. All nine Windows screen receiver tests passed,
+including a live VP8 test that discarded the first encoded frame and
+suppressed the first 800 ms of upstream keyframe requests. A later
+request reached the upstream pad and a fresh red frame decoded.
+
+The rebuilt optimized peer without the logger passed a fresh Chromium
+run. After resume the test observed the watching state, a decoded red
+frame and display audio. All nine live switches, removal and clean exit
+passed. The earlier timeout did not identify which packets arrived, so
+this run does not establish its cause or rule out the intermittent crash.
+
 ### Browser recovery
 
 - [x] Phase 2. [UDP path loss in a ten-profile browser call](VOICE-LAB.md#constrained-viewer).
