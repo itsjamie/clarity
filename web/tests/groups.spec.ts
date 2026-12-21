@@ -212,6 +212,42 @@ test('attachment transfer checks content, preserves drafts and retires deleted p
   }
 });
 
+test('latest messages returns a scrolled reader to the tail without losing the draft', async ({ page }) => {
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Open general' }).click();
+  const chat = group.getByRole('region', { name: 'Messages in general' });
+  const draft = chat.getByRole('textbox', { name: 'Message', exact: true });
+  const list = chat.getByRole('list', { name: 'Channel history' });
+  for (let i = 1; i <= 7; i++) {
+    const body = 'Round ' + i;
+    await draft.fill(body);
+    await chat.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(list.getByText(body, { exact: true })).toBeVisible();
+  }
+  await draft.fill('Unsent strategy');
+  const distance = () => list.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+  const scrollUp = async () => {
+    await list.evaluate(node => { node.scrollTop = 0; });
+    expect(await distance()).toBeGreaterThan(50);
+  };
+  const latest = chat.getByRole('button', { name: 'Latest messages' });
+  await scrollUp();
+  await latest.click();
+  await expect.poll(distance).toBeLessThanOrEqual(1);
+  await chat.getByRole('searchbox').fill('Round');
+  await chat.getByRole('button', { name: 'Search', exact: true }).click();
+  await expect(chat.getByText(/Results for/)).toBeVisible();
+  await scrollUp();
+  await latest.click();
+  await expect(chat.getByText(/Results for/)).toHaveCount(0);
+  await expect.poll(distance).toBeLessThanOrEqual(1);
+  await expect(draft).toHaveValue('Unsent strategy');
+});
+
 test('a roster push refreshes the latest page without polling or losing a draft', async ({ page, browser, baseURL }) => {
   await openCreator(page);
   const name = randomUUID();
@@ -245,7 +281,9 @@ test('a roster push refreshes the latest page without polling or losing a draft'
     await draft.fill('Still typing');
     await group.getByRole('button', { name: 'Open general' }).click();
     const sender = group.getByRole('region', { name: 'Messages in general' });
-    for (const text of ['First push', 'Second push']) {
+    await friend.setViewportSize({ width: 390, height: 480 });
+    const history = recipient.getByRole('list', { name: 'Channel history' });
+    for (const text of ['First push', 'Second push', 'Third push']) {
       await sender.getByRole('textbox', { name: 'Message', exact: true }).fill(text);
       const started = performance.now();
       await sender.getByRole('button', { name: 'Send', exact: true }).click();
@@ -253,6 +291,12 @@ test('a roster push refreshes the latest page without polling or losing a draft'
       console.log('Push to visible ms', Math.round(performance.now() - started));
       await expect(draft).toHaveValue('Still typing');
     }
+    await history.evaluate(node => { node.scrollTop = 0; });
+    expect(await history.evaluate(node => node.scrollHeight - node.clientHeight)).toBeGreaterThan(50);
+    await sender.getByRole('textbox', { name: 'Message', exact: true }).fill('While reading');
+    await sender.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(history.getByText('While reading', { exact: true })).toBeVisible();
+    expect(await history.evaluate(node => node.scrollTop)).toBe(0);
     pushes = false;
     await expect(draft).toBeEnabled();
     await sender.getByRole('textbox', { name: 'Message', exact: true }).fill('Requested refresh');
@@ -262,6 +306,7 @@ test('a roster push refreshes the latest page without polling or losing a draft'
     await expect(message).toHaveCount(0);
     await friend.getByRole('button', { name: 'Refresh', exact: true }).click();
     await expect(message).toBeVisible();
+    expect(await history.evaluate(node => node.scrollTop)).toBe(0);
     await expect(draft).toHaveValue('Still typing');
   } finally {
     await friend.close();

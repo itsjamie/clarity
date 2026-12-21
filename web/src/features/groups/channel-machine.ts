@@ -63,6 +63,8 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * conversation enters retired until its response drains, then closes.
  * A reaction refreshes its source page without consuming a draft or changing filters.
  * Search pages retain the filter during refresh and pagination and never mark read.
+ * Query identity anchors the scroll position. Explicit navigation supplies a
+ * fresh query, while polling and in-place updates retain the current query.
  * Only an explicit history request can open the read-only archive.
  * An idle latest page requests history on new or unaccounted unread messages,
  * or when a linked read leaves more visible unread posts than the shared count,
@@ -160,8 +162,16 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
       }
       if (!matchesPage(command, result.reply)) return closed;
       const { groupId, channelId } = command;
-      const query: History = command.type === 'setReaction' && chat.kind === 'page' ? chat.query :
-        command.type === 'history' || command.type === 'searchMessages' ? command : { type: 'history', groupId, channelId };
+      let query: History;
+      if (command.type === 'history' || command.type === 'searchMessages') {
+        query = command;
+      } else if (chat.kind === 'page' && chat.query.groupId === groupId && chat.query.channelId === channelId &&
+          (command.type === 'setReaction' || (command.type !== 'postMessage' &&
+            chat.query.type === 'history' && chat.query.before === undefined))) {
+        query = chat.query;
+      } else {
+        query = { type: 'history', groupId, channelId };
+      }
       return {
         kind: 'page', page: result.reply, query, read: marker(chat, result.reply, query, next.groups),
         lastSent: command.type === 'postMessage' ? command.nonce : chat.kind === 'page' ? chat.lastSent : undefined,

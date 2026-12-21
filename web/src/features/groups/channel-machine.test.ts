@@ -17,6 +17,25 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('repositions on explicit latest but preserves the reading position through in-place updates', () => {
+    const chat = channelAfter(closed, request(history), ready, reply());
+    const explicit = { ...history };
+    const latest = channelAfter(chat, request(explicit), ready, reply());
+    if (latest.kind !== 'page') throw Error('Expected latest history');
+    expect(latest.query).toBe(explicit);
+    for (const command of [
+      history,
+      { ...history, type: 'markRead', through: 'm' },
+      { ...history, type: 'editMessage', messageId: 'm', revision: 0, body: 'updated' },
+      { ...history, type: 'deleteMessage', messageId: 'm', revision: 0 },
+    ] as const) {
+      const pending = transition(ready, { kind: 'request', requestId: 2, command });
+      const refreshed = channelAfter(chat, pending, ready, reply());
+      if (refreshed.kind !== 'page') throw Error('Expected refreshed history');
+      expect(refreshed.query).toBe(history);
+    }
+  });
+
   it('refreshes stale unread markers after a linked read, even with older history', () => {
     const messages = ['a', 'b'].map(id => ({ id, author: 'friend', body: id, sentAt: 1, unread: true }));
     const chat: ChannelState = { kind: 'page', query: history, read: { kind: 'none' },

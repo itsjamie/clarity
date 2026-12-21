@@ -644,12 +644,13 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
   const channelId = channel.id;
   const latest = () => send({ type: 'history', groupId, channelId });
   const active = chat.kind === 'page' ? chat.query : chat.kind === 'retry' ? chat.post : null;
-  // Jump to latest on open or acknowledgement. Polling never moves a reader.
-  const before = chat.kind === 'page' ? chat.query.before : undefined;
+  // Explicit navigation replaces the query even on the same page.
+  // Background refreshes reuse it so they never move the reader.
+  const query = chat.kind === 'page' ? chat.query : undefined;
   const lastSent = chat.kind === 'page' ? chat.lastSent : undefined;
   const position = useCallback((list: HTMLOListElement | null) => {
-    if (list) list.scrollTop = before ? 0 : list.scrollHeight;
-  }, [before]);
+    if (list) list.scrollTop = query?.before ? 0 : list.scrollHeight;
+  }, [query]);
   if (chat.kind === 'closed' || chat.kind === 'retired' || (archived && chat.kind === 'retry') ||
       active?.channelId !== channelId || active.groupId !== groupId) {
     const label = archived ? 'Open archive' : peer ? 'Open DM' : 'Open chat';

@@ -531,7 +531,11 @@ There is no automatic redial. The next user action can open a new socket.
   history. A fresh history request restarts the five-second poll.
   Channel replies never chain another history request. Closed, retired,
   retry, older and filtered views ignore that hint.
-  The fallback refresh replaces the same page. Sending
+  The fallback refresh replaces the same page. Polls, unread refreshes,
+  reactions and in-place updates preserve the query object and scroll
+  position. Explicit navigation replaces the query even when its fields
+  match. Older starts at the top, Latest and fresh searches at the bottom.
+  Sending
   returns to latest. On a transport loss or transient post failure Retry
   retains the unconfirmed post for an explicit retry after authorization.
   Closing, denial, losing the channel or account, or a new visible block

@@ -364,6 +364,11 @@ do not establish a public concurrency or bandwidth guarantee.
   verified offline delivery and linked read positions across two restarts.
   A draft survived the other device marking the conversation read.
   Physical mobile keyboard testing remains open.
+- [x] Phase 3. Chromium reproduced Latest messages leaving the reader
+  830 pixels above the bottom. After the fix it reached the newest post
+  from a scrolled history and from search without clearing a draft.
+  In a second profile at 390 by 480, both a pushed message and a
+  requested roster refresh preserved the reader's position and draft.
 - [ ] Phase 3. Exercise the installed desktop UI with multiple devices.
   Run the consenting friend trial and record feedback.
 - [x] Phase 4 browser [group sharing](GROUPS.md#share-a-screen-inside-a-call).
