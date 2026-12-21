@@ -843,6 +843,7 @@ mod tests {
             group_id: "group".into(),
             channel_id: "text".into(),
             messages: vec![ChannelMessage {
+                attachment: None,
                 reactions: Some(vec![]),
                 reply: None,
                 id: "old".into(),

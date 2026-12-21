@@ -75,6 +75,11 @@ fn export_protocol() -> Result<()> {
         clarity_protocol::ReplyPreview::decl(),
         clarity_protocol::Reaction::decl(),
         clarity_protocol::ReactionCount::decl(),
+        clarity_protocol::FileKind::decl(),
+        clarity_protocol::Attachment::decl(),
+        clarity_protocol::FileAction::decl(),
+        clarity_protocol::FileRequest::decl(),
+        clarity_protocol::FileResponse::decl(),
         ChannelMessage::decl(),
         GroupCommand::decl(),
         GroupRequest::decl(),
@@ -95,6 +100,8 @@ fn export_protocol() -> Result<()> {
     write_schema::<ServerMessage>(&root, "server-message.schema.json")?;
     write_schema::<CreateRoomRequest>(&root, "create-room-request.schema.json")?;
     write_schema::<CreateRoomResponse>(&root, "create-room-response.schema.json")?;
+    write_schema::<clarity_protocol::FileRequest>(&root, "file-request.schema.json")?;
+    write_schema::<clarity_protocol::FileResponse>(&root, "file-response.schema.json")?;
     write_schema::<GroupRequest>(&root, "group-request.schema.json")?;
     write_schema::<GroupResponse>(&root, "group-response.schema.json")?;
 

@@ -9,7 +9,9 @@ fn upgrading_existing_members_preserves_their_offline_backlog() {
     let (messages, _) = page(db.act(1, chat.post("offline")).unwrap());
     // Restore the schema 7 tables and indexes while preserving the fixture data.
     db.0.execute_batch(
-        "DROP TRIGGER clear_reactions;
+        "DROP TRIGGER clear_attachment;
+        DROP TABLE attachments;
+        DROP TRIGGER clear_reactions;
         DROP TABLE reactions;
         ALTER TABLE channel_messages DROP COLUMN reply_revision;
         ALTER TABLE channel_messages DROP COLUMN reply_id;

@@ -139,6 +139,82 @@ pub struct GroupRequest {
     pub command: GroupCommand,
 }
 
+/// Each file transfer uses a fresh authenticated group socket. The initial
+/// text request and response are followed by bounded binary chunks only
+/// after Ready or Content. There are no download URLs or bearer tokens.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acting_for: Option<String>,
+    pub group_id: String,
+    pub channel_id: String,
+    pub action: FileAction,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FileAction {
+    Upload {
+        name: String,
+        size: u32,
+        nonce: String,
+        body: String,
+    },
+    Fetch {
+        message_id: String,
+        preview: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum FileKind {
+    Png,
+    Jpeg,
+    Text,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum FileResponse {
+    Ready,
+    Stored {
+        nonce: String,
+    },
+    Content {
+        kind: FileKind,
+        name: String,
+        size: u32,
+    },
+    Error {
+        error: GroupError,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Attachment {
+    Available {
+        kind: FileKind,
+        name: String,
+        size: u32,
+        #[ts(type = "number")]
+        expires_at: u64,
+    },
+    Expired,
+}
+
 /// At most one choice per account on each live message revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -177,6 +253,9 @@ pub enum ReplyPreview {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attachment: Option<Attachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reactions: Option<Vec<ReactionCount>>,

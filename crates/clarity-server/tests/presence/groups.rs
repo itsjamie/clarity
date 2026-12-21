@@ -1,4 +1,6 @@
 use super::*;
+#[path = "attachments.rs"]
+mod attachments;
 use clarity_protocol::{
     GroupCommand as Cmd, GroupError, GroupReply, GroupRequest, GroupResponse, GroupResult,
     GroupSnapshot, IDENTITY_CONTEXT_GROUPS,

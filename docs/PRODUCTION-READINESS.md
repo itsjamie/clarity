@@ -346,7 +346,10 @@ do not establish a public concurrency or bandwidth guarantee.
   removal after the browser account ended the DM. Desktop tests cover
   stale revisions, drafts and search. SQLite tests cover device blocks,
   membership loss, pruning, restart and migration failure rollback.
-- [ ] Phase 5. Attachments, notifications and mobile usability.
+- [x] Phase 5. Attachment protocol and SQLite storage. Tests cover quota
+  rollback, expiry, preview validation, linked-device blocks, deletion and
+  an authenticated transfer interrupted by removal from the group.
+- [ ] Phase 5. Browser and desktop attachment controls, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a

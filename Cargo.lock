@@ -1014,6 +1014,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "http",
+ "image",
  "mime_guess",
  "reqwest",
  "ring",
@@ -2564,6 +2565,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

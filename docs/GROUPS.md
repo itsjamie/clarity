@@ -353,6 +353,29 @@ memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
 
+Schema 15 stores attachments and previews in the same SQLite database
+as messages. Upgrade the server first after taking a consistent backup.
+Restore that backup for rollback. Operators can read files. Protect
+backups as private data. Files expire after seven days. Cleanup runs at
+startup and once a minute. SQLite can reuse the space without shrinking
+the database. Free pages, WAL files, backups and downloaded copies may
+retain data after deletion.
+
+The server accepts JPEG, PNG and UTF-8 text files up to 4 MiB. Images
+must fit 8,192 pixels per side and 12 million pixels total. Previews are
+new PNGs up to 384 pixels per side. Use letters, numbers, spaces, hyphens,
+parentheses and underscores with one .png, .jpg, .jpeg or .txt extension
+and at most 120 UTF-8 bytes. Payloads and previews together are capped
+at 32 MiB and 512 files per account, 256 MiB and 4,096 files per server.
+Allow extra disk for messages, indexes, SQLite overhead, WAL and backups.
+
+Each transfer uses a fresh authenticated group socket with ?transfer=1
+and a 60-second deadline after login. Four transfers can run at once,
+with 24 requests per IP per minute. Keep WS_MAX_MESSAGE_BYTES at least
+4,096. Binary chunks are 4,096 bytes, except a shorter final remainder.
+There is no public file URL. A copied message ID does not grant access.
+Treat downloaded originals as untrusted files, including image metadata.
+
 Schema 14 adds reactions. Existing messages start with no reactions.
 Back up the database before the upgrade. To roll back, restore the
 pre-upgrade backup and matching application version. Older servers do

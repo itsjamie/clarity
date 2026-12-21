@@ -17,6 +17,54 @@
     "result"
   ],
   "$defs": {
+    "Attachment": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "expiresAt": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "$ref": "#/$defs/FileKind"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "available"
+            }
+          },
+          "required": [
+            "type",
+            "kind",
+            "name",
+            "size",
+            "expiresAt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "expired"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
     "ChannelKind": {
       "type": "string",
       "enum": [
@@ -28,6 +76,16 @@
       "description": "A retained text-channel message. Opaque IDs are pagination cursors.\nAuthor is the selected account, never the underlying signing device.",
       "type": "object",
       "properties": {
+        "attachment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Attachment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "author": {
           "type": "string"
         },
@@ -119,6 +177,14 @@
         "outgoing",
         "active",
         "archived"
+      ]
+    },
+    "FileKind": {
+      "type": "string",
+      "enum": [
+        "png",
+        "jpeg",
+        "text"
       ]
     },
     "GroupChannel": {

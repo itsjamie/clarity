@@ -1,4 +1,6 @@
 use super::*;
+#[path = "attachments.rs"]
+mod attachments;
 #[path = "changes.rs"]
 mod changes;
 #[path = "direct.rs"]
@@ -387,7 +389,9 @@ fn upgrading_v12_and_pruning_a_reply_target_do_not_retain_its_text() {
         .0
         .remove(0);
     db.0.execute_batch(
-        "DROP TRIGGER clear_reactions;
+        "DROP TRIGGER clear_attachment;
+        DROP TABLE attachments;
+        DROP TRIGGER clear_reactions;
         DROP TABLE reactions;
         ALTER TABLE channel_messages DROP COLUMN reply_revision;
         ALTER TABLE channel_messages DROP COLUMN reply_id;
@@ -547,7 +551,9 @@ fn reaction_migration_rolls_back_on_conflict_and_preserves_history_across_restar
     let original = page(db.act(1, chat.post("old post")).unwrap()).0.remove(0);
     // Fail after CREATE TABLE. No partial table or version advance may survive.
     db.0.execute_batch(
-        "DROP TRIGGER clear_reactions;
+        "DROP TRIGGER clear_attachment;
+        DROP TABLE attachments;
+        DROP TRIGGER clear_reactions;
         DROP TABLE reactions;
         CREATE INDEX reactions_by_membership ON channel_messages(channel);
         PRAGMA user_version=13;",

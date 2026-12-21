@@ -409,6 +409,20 @@ There is no automatic redial. The next user action can open a new socket.
   ChannelState enters retired until an outstanding reply drains or its
   socket ends. Opening an archive requires a new explicit history request.
 
+## Group file transfers
+
+- [Server Progress](../crates/clarity-server/src/groups/file_socket.rs)
+  belongs to a single authenticated upload. After permission and size
+  checks it accepts exact binary chunks through the last remainder.
+  Wrong lengths enter Invalid. Complete allows decoding off the database
+  thread. Both states are terminal. Disconnect or timeout drops partial
+  data. A completed upload may commit even if the acknowledgement is lost.
+- The SQLite transaction rechecks the principal and write access before
+  storing the file with its message. A repeated nonce must match both
+  caption and file. Each fetch checks the current reader, signer, blocks,
+  message and expiry. Deletion and retention remove the file. Expiry
+  leaves only a marker until the parent message is removed.
+
 ## Text channel history
 
 - Browser ChannelState and desktop Chat submit reactions through their

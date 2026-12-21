@@ -11,7 +11,7 @@ const header = [
   '',
 ];
 
-for (const name of ['server-message', 'group-response']) {
+for (const name of ['server-message', 'group-response', 'file-response']) {
   const schema = JSON.parse(readFileSync(resolve(generated, `${name}.schema.json`), 'utf8'));
   const ajv = new Ajv2020({
     allErrors: true,

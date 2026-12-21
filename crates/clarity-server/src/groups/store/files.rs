@@ -1,0 +1,301 @@
+//! File bodies are never part of chat history or a public resource.
+//! Upload validation runs off the SQLite worker. A fresh transaction
+//! rechecks the signer and membership before committing or returning bytes.
+use super::{DbResult, Store, direct, exists, messages, principal};
+use clarity_protocol::{
+    Attachment, FileAction, FileKind, FileRequest, FileResponse, GroupCommand, GroupError, code,
+};
+use image::{ImageFormat, ImageReader, Limits};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::io::Cursor;
+
+pub(in crate::groups) const MAX_FILE: usize = 4 * 1024 * 1024;
+const ACCOUNT_LIMIT: i64 = 32 * 1024 * 1024;
+const TOTAL_LIMIT: i64 = 256 * 1024 * 1024;
+const TTL: i64 = 7 * 24 * 3600;
+
+pub(in crate::groups) struct Upload {
+    name: String,
+    kind: &'static str,
+    payload: Vec<u8>,
+    preview: Option<Vec<u8>>,
+}
+
+fn format(name: &str) -> Result<&'static str, GroupError> {
+    let (stem, extension) = name.rsplit_once('.').ok_or(GroupError::Invalid)?;
+    let upper = stem.to_ascii_uppercase();
+    let device = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            upper.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.chars().count() == 1 && suffix.chars().all(char::is_numeric)
+            })
+        });
+    if device
+        || name.len() > 120
+        || stem.trim().is_empty()
+        || stem.trim() != stem
+        || !stem
+            .chars()
+            .all(|c| c.is_alphanumeric() || " _-()".contains(c))
+    {
+        return Err(GroupError::Invalid);
+    }
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => Ok("png"),
+        "jpg" | "jpeg" => Ok("jpeg"),
+        "txt" => Ok("text"),
+        _ => Err(GroupError::Invalid),
+    }
+}
+
+fn kind(value: &str) -> rusqlite::Result<FileKind> {
+    match value {
+        "png" => Ok(FileKind::Png),
+        "jpeg" => Ok(FileKind::Jpeg),
+        "text" => Ok(FileKind::Text),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+impl Upload {
+    pub(in crate::groups) fn validate(name: String, payload: Vec<u8>) -> Result<Self, GroupError> {
+        let bad = GroupError::Invalid;
+        if payload.is_empty() || payload.len() > MAX_FILE {
+            return Err(bad);
+        }
+        let kind = format(&name)?;
+        let preview = if kind == "text" {
+            let text = std::str::from_utf8(&payload).map_err(|_| bad)?;
+            if text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err(bad);
+            }
+            None
+        } else {
+            let expected = if kind == "png" {
+                ImageFormat::Png
+            } else {
+                ImageFormat::Jpeg
+            };
+            if image::guess_format(&payload).ok() != Some(expected) {
+                return Err(bad);
+            }
+            let reader = || ImageReader::with_format(Cursor::new(&payload), expected);
+            let (w, h) = reader().into_dimensions().map_err(|_| bad)?;
+            if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 12_000_000
+            {
+                return Err(bad);
+            }
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(w);
+            limits.max_image_height = Some(h);
+            limits.max_alloc = Some(96 * 1024 * 1024);
+            let mut source = reader();
+            source.limits(limits);
+            let decoded = source.decode().map_err(|_| bad)?;
+            let thumbnail = decoded.thumbnail(w.min(384), h.min(384)).to_rgba8();
+            let mut output = Cursor::new(Vec::new());
+            thumbnail
+                .write_to(&mut output, ImageFormat::Png)
+                .map_err(|_| bad)?;
+            Some(output.into_inner())
+        };
+        Ok(Self {
+            name,
+            kind,
+            payload,
+            preview,
+        })
+    }
+}
+
+pub(super) fn metadata(
+    db: &Connection,
+    sequence: i64,
+    now: i64,
+) -> rusqlite::Result<Option<Attachment>> {
+    db.prepare_cached(
+        "SELECT expires,name,kind,length(payload) FROM attachments WHERE sequence=?1",
+    )?
+    .query_row([sequence], |r| {
+        let expires: i64 = r.get(0)?;
+        if expires <= now || matches!(r.get_ref(1)?, rusqlite::types::ValueRef::Null) {
+            return Ok(Attachment::Expired);
+        }
+        Ok(Attachment::Available {
+            kind: kind(&r.get::<_, String>(2)?)?,
+            name: r.get(1)?,
+            size: r.get(3)?,
+            expires_at: r.get(0)?,
+        })
+    })
+    .optional()
+}
+
+impl Store {
+    pub(in crate::groups) fn expire_files(&self, now: i64) -> rusqlite::Result<usize> {
+        let db = &self.0;
+        db.execute("UPDATE attachments SET payload=NULL,preview=NULL,name=NULL,kind=NULL WHERE expires<=?1 AND payload IS NOT NULL",[now])
+    }
+}
+
+pub(super) fn attach(
+    db: &Connection,
+    sequence: i64,
+    actor: &str,
+    now: i64,
+    file: Option<&Upload>,
+    inserted: bool,
+) -> DbResult<()> {
+    if !inserted {
+        let same = match file {
+            None => !exists(
+                db,
+                "SELECT 1 FROM attachments WHERE sequence=?1",
+                [sequence],
+            )?,
+            Some(f) => exists(
+                db,
+                "SELECT 1 FROM attachments WHERE sequence=?1 AND name=?2 AND payload=?3 AND expires>?4",
+                params![sequence, f.name, f.payload, now],
+            )?,
+        };
+        return if same {
+            Ok(())
+        } else {
+            Err(GroupError::Conflict.into())
+        };
+    }
+    let Some(f) = file else { return Ok(()) };
+    let extra = (f.payload.len() + f.preview.as_ref().map_or(0, Vec::len)) as i64;
+    let (total, personal, count, owned): (i64, i64, i64, i64) = db.query_row(
+        "SELECT coalesce(sum(bytes),0),coalesce(sum(bytes) FILTER (WHERE author=?1),0),
+         count(*),count(*) FILTER (WHERE author=?1)
+         FROM (SELECT m.author,length(a.payload)+coalesce(length(a.preview),0) AS bytes
+           FROM attachments a JOIN channel_messages m USING(sequence) WHERE a.payload IS NOT NULL)",
+        [actor],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if count >= 4096
+        || owned >= 512
+        || total + extra > TOTAL_LIMIT
+        || personal + extra > ACCOUNT_LIMIT
+    {
+        return Err(GroupError::LimitReached.into());
+    }
+    db.execute("INSERT INTO attachments(sequence,expires,name,kind,payload,preview) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![sequence,now+TTL,f.name,f.kind,f.payload,f.preview])?;
+    Ok(())
+}
+
+pub(in crate::groups) struct Transfer {
+    pub(in crate::groups) key: [u8; 32],
+    pub(in crate::groups) request: FileRequest,
+    pub(in crate::groups) upload: Option<Upload>,
+}
+
+pub(in crate::groups) type ResultFrame = (FileResponse, Vec<u8>);
+
+impl Store {
+    pub(in crate::groups) fn transfer(
+        &mut self,
+        job: Transfer,
+        now: i64,
+    ) -> Result<ResultFrame, GroupError> {
+        self.transfer_inner(job, now).map_err(|err| err.0)
+    }
+
+    fn transfer_inner(&mut self, job: Transfer, now: i64) -> DbResult<ResultFrame> {
+        let Transfer {
+            key,
+            request,
+            upload,
+        } = job;
+        let FileRequest {
+            acting_for,
+            group_id,
+            channel_id,
+            action,
+        } = request;
+        let signer = code::encode(&key);
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scope = GroupCommand::History {
+            group_id: group_id.clone(),
+            channel_id: channel_id.clone(),
+            before: None,
+        };
+        let actor = principal(&tx, &signer, &key, acting_for.as_deref(), &scope)?;
+        let access = match action {
+            FileAction::Upload { .. } => direct::Access::Write,
+            FileAction::Fetch { .. } => direct::Access::Read,
+        };
+        messages::authorize(&tx, &group_id, &channel_id, &actor, &signer, access)?;
+        let result = match action {
+            FileAction::Upload {
+                name,
+                size,
+                nonce,
+                body,
+            } => {
+                format(&name)?;
+                messages::validate_body(&body)?;
+                if !(1..=MAX_FILE).contains(&(size as usize))
+                    || !uuid::Uuid::parse_str(&nonce)
+                        .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == nonce)
+                {
+                    return Err(GroupError::Invalid.into());
+                }
+                let Some(file) = upload else {
+                    return Ok((FileResponse::Ready, vec![]));
+                };
+                if file.name != name || file.payload.len() != size as usize {
+                    return Err(GroupError::Invalid.into());
+                }
+                let command = GroupCommand::PostMessage {
+                    group_id,
+                    channel_id,
+                    nonce: nonce.clone(),
+                    body,
+                    reply_to: None,
+                };
+                messages::execute(&tx, &actor, &signer, command, now, self.1, Some(&file))?;
+                (FileResponse::Stored { nonce }, vec![])
+            }
+            FileAction::Fetch {
+                message_id,
+                preview,
+            } => {
+                let sequence = messages::cursor(&tx, &channel_id, &message_id, &actor, &signer)?;
+                let (name, kind, data): (String, FileKind, Vec<u8>) = tx
+                    .query_row(
+                        "SELECT name,kind,CASE WHEN ?3 THEN preview ELSE payload END
+                       FROM attachments WHERE sequence=?1 AND expires>?2 AND payload IS NOT NULL
+                       AND (NOT ?3 OR preview IS NOT NULL)",
+                        params![sequence, now, preview],
+                        |r| Ok((r.get(0)?, kind(&r.get::<_, String>(1)?)?, r.get(2)?)),
+                    )
+                    .optional()?
+                    .ok_or(GroupError::NotFound)?;
+                let (name, kind) = if preview {
+                    ("preview.png".to_owned(), FileKind::Png)
+                } else {
+                    (name, kind)
+                };
+                (
+                    FileResponse::Content {
+                        name,
+                        kind,
+                        size: data.len() as u32,
+                    },
+                    data,
+                )
+            }
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+}

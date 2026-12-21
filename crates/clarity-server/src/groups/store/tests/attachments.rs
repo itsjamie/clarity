@@ -1,0 +1,185 @@
+use super::*;
+use crate::groups::store::files::{MAX_FILE, Transfer, Upload};
+use clarity_protocol::{Attachment, FileAction, FileKind, FileRequest, FileResponse};
+use image::{ImageFormat, RgbImage};
+use std::io::Cursor;
+
+fn image(format: ImageFormat) -> Vec<u8> {
+    let mut data = Cursor::new(vec![]);
+    RgbImage::new(640, 360).write_to(&mut data, format).unwrap();
+    data.into_inner()
+}
+
+fn upload(chat: &Channel, name: &str, data: &[u8]) -> FileRequest {
+    FileRequest {
+        acting_for: None,
+        group_id: chat.group.clone(),
+        channel_id: chat.id.clone(),
+        action: FileAction::Upload {
+            name: name.into(),
+            size: data.len() as u32,
+            nonce: Uuid::new_v4().to_string(),
+            body: "New picture".into(),
+        },
+    }
+}
+
+fn publish(request: &FileRequest, data: &[u8]) -> Transfer {
+    let FileAction::Upload { name, .. } = &request.action else {
+        panic!()
+    };
+    Transfer {
+        key: [1; 32],
+        request: request.clone(),
+        upload: Some(Upload::validate(name.clone(), data.to_vec()).unwrap()),
+    }
+}
+
+fn fetch(chat: &Channel, id: &str, n: u8, preview: bool) -> Transfer {
+    Transfer {
+        key: [n; 32],
+        request: FileRequest {
+            acting_for: None,
+            group_id: chat.group.clone(),
+            channel_id: chat.id.clone(),
+            action: FileAction::Fetch {
+                message_id: id.into(),
+                preview,
+            },
+        },
+        upload: None,
+    }
+}
+
+#[test]
+fn rejects_paths_devices_mime_mismatches_truncated_images_and_oversize_files() {
+    for name in [
+        "../abc.txt",
+        "a.exe.txt",
+        "CON.txt",
+        "lpt1.JPG",
+        "a.svg",
+        "a.html",
+        "a.png",
+        "a.jpg",
+        "a\\b.txt",
+        "a\u{202e}exe.txt",
+    ] {
+        assert!(Upload::validate(name.into(), b"abc".to_vec()).is_err());
+    }
+    for bytes in [vec![], vec![0], vec![255], vec![b'x'; MAX_FILE + 1]] {
+        assert!(Upload::validate("a.txt".into(), bytes).is_err());
+    }
+    let png = image(ImageFormat::Png);
+    assert!(Upload::validate("a.jpg".into(), png.clone()).is_err());
+    assert!(Upload::validate("a.png".into(), png[..40].to_vec()).is_err());
+    assert!(Upload::validate("a.png".into(), png).is_ok());
+}
+
+#[test]
+fn files_follow_visibility_and_preview_only_discloses_a_fresh_thumbnail() {
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    db.act(2, link(3)).unwrap();
+    let data = image(ImageFormat::Jpeg);
+    let request = upload(&chat, "group.jpg", &data);
+    db.transfer(publish(&request, &data), 100).unwrap();
+    let (messages, _) = page(db.act(2, chat.history(None)).unwrap());
+    assert!(
+        matches!(&messages[0].attachment,Some(Attachment::Available{kind:FileKind::Jpeg,size,..}) if *size==data.len() as u32)
+    );
+    let id = &messages[0].id;
+    let linked = || {
+        let mut job = fetch(&chat, id, 3, true);
+        job.request.acting_for = Some(key(2));
+        job
+    };
+    let (reply, thumb) = db.transfer(linked(), 101).unwrap();
+    assert!(matches!(
+        reply,
+        FileResponse::Content {
+            kind: FileKind::Png,
+            ..
+        }
+    ));
+    assert_eq!(image::load_from_memory(&thumb).unwrap().width(), 384);
+    assert_eq!(
+        db.transfer(fetch(&chat, id, 2, false), 101).unwrap().1,
+        data
+    );
+    assert!(db.transfer(fetch(&chat, id, 4, true), 101).is_err());
+    db.act(1, Block { code: identity(3) }).unwrap();
+    assert!(db.transfer(linked(), 102).is_err());
+    db.act(2, Block { code: identity(1) }).unwrap();
+    assert!(db.transfer(fetch(&chat, id, 2, false), 103).is_err());
+    db.act(1, chat.delete(id, 0)).unwrap();
+    assert!(db.transfer(fetch(&chat, id, 1, false), 104).is_err());
+    assert!(!exists(&db.0, "SELECT 1 FROM attachments", []).unwrap());
+}
+
+#[test]
+fn replay_requires_identical_file_and_expiry_fails_closed_before_sweep() {
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    let data = b"hello";
+    let request = upload(&chat, "notes.txt", data);
+    for _ in 0..2 {
+        db.transfer(publish(&request, data), 100).unwrap();
+    }
+    assert!(matches!(
+        db.transfer(publish(&request, b"other"), 101),
+        Err(GroupError::Conflict)
+    ));
+    let FileAction::Upload { body, nonce, .. } = &request.action else {
+        panic!()
+    };
+    let plain = PostMessage {
+        group_id: chat.group.clone(),
+        channel_id: chat.id.clone(),
+        nonce: nonce.clone(),
+        body: body.clone(),
+        reply_to: None,
+    };
+    assert_eq!(db.act(1, plain), Err(GroupError::Conflict));
+    let messages = page(db.act(1, chat.history(None)).unwrap()).0;
+    assert_eq!(messages.len(), 1);
+    let id = &messages[0].id;
+    let end = 100 + 7 * 86400;
+    assert!(db.transfer(fetch(&chat, id, 1, true), 101).is_err());
+    assert_eq!(
+        db.transfer(fetch(&chat, id, 1, false), end - 1).unwrap().1,
+        data
+    );
+    assert!(db.transfer(fetch(&chat, id, 1, false), end).is_err());
+    assert_eq!(db.expire_files(end).unwrap(), 1);
+    assert_eq!(db.expire_files(end).unwrap(), 0);
+    assert!(matches!(
+        page(db.act(1, chat.history(None)).unwrap()).0[0].attachment,
+        Some(Attachment::Expired)
+    ));
+    assert!(db.transfer(publish(&request, data), end).is_err());
+    db.configure_history(1).unwrap();
+    db.act(1, chat.post("new")).unwrap();
+    assert!(!exists(&db.0, "SELECT 1 FROM attachments", []).unwrap());
+}
+
+#[test]
+fn quota_rejection_rolls_back_the_message_and_delete_frees_space() {
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    let bytes = vec![b'x'; MAX_FILE];
+    for _ in 0..8 {
+        db.transfer(publish(&upload(&chat, "file.txt", &bytes), &bytes), 100)
+            .unwrap();
+    }
+    let request = upload(&chat, "one.txt", b"x");
+    assert!(matches!(
+        db.transfer(publish(&request, b"x"), 100),
+        Err(GroupError::LimitReached)
+    ));
+    let messages = page(db.act(1, chat.history(None)).unwrap()).0;
+    assert_eq!(messages.len(), 8);
+    db.act(1, chat.delete(&messages[0].id, 0)).unwrap();
+    db.transfer(publish(&request, b"x"), 100).unwrap();
+}

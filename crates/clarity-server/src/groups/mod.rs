@@ -1,5 +1,6 @@
 //! Membership is checked inside each transaction. A socket proves a key once
 //! but carries no role or cached group grants across requests.
+mod file_socket;
 mod roster;
 mod store;
 mod voice;
@@ -40,6 +41,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) struct Groups {
     creator: [u8; 32],
     queue: mpsc::Sender<Job>,
+    transfers: Arc<tokio::sync::Semaphore>,
     online: Online,
     pub(crate) voice: Option<Voice>,
 }
@@ -104,6 +106,11 @@ fn online_status_ends_when_the_last_matching_socket_drops() {
 }
 
 enum Job {
+    Transfer {
+        job: Box<store::files::Transfer>,
+        response: oneshot::Sender<Result<store::files::ResultFrame, GroupError>>,
+    },
+    ExpireFiles,
     Execute {
         session: Session,
         code: String,
@@ -173,6 +180,7 @@ impl Groups {
             .transpose()?
             .unwrap_or(1000);
         store.configure_history(keep)?;
+        store.expire_files(time::OffsetDateTime::now_utc().unix_timestamp())?;
         presence
             .initialize_blocks(store.blocks()?)
             .map_err(|_| anyhow::anyhow!("Cannot initialize presence blocks"))?;
@@ -183,18 +191,58 @@ impl Groups {
         };
         let active = online.clone();
         let (queue, mut jobs) = mpsc::channel(64);
+        let cleanup = queue.downgrade();
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let Some(queue) = cleanup.upgrade() else {
+                    break;
+                };
+                if queue.send(Job::ExpireFiles).await.is_err() {
+                    break;
+                }
+            }
+        });
         std::thread::Builder::new()
             .name("groups-sqlite".into())
             .spawn(move || {
-                while let Some(Job::Execute {
-                    session,
-                    code,
-                    acting_for,
-                    key,
-                    command,
-                    response,
-                }) = jobs.blocking_recv()
-                {
+                while let Some(job) = jobs.blocking_recv() {
+                    let (session, code, acting_for, key, command, response) = match job {
+                        Job::Shutdown => break,
+                        Job::ExpireFiles => {
+                            if store
+                                .expire_files(time::OffsetDateTime::now_utc().unix_timestamp())
+                                .is_err()
+                            {
+                                tracing::warn!("Attachment expiry failed");
+                            }
+                            continue;
+                        }
+                        Job::Transfer { job, response } => {
+                            if !response.is_closed() {
+                                let result = store.transfer(
+                                    *job,
+                                    time::OffsetDateTime::now_utc().unix_timestamp(),
+                                );
+                                if matches!(
+                                    result,
+                                    Ok((clarity_protocol::FileResponse::Stored { .. }, _))
+                                ) {
+                                    active.changes.notify();
+                                }
+                                let _ = response.send(result);
+                            }
+                            continue;
+                        }
+                        Job::Execute {
+                            session,
+                            code,
+                            acting_for,
+                            key,
+                            command,
+                            response,
+                        } => (session, code, acting_for, key, command, response),
+                    };
                     if !response.is_closed() {
                         let command = *command;
                         if matches!(command, GroupCommand::RefreshVoice) {
@@ -291,6 +339,7 @@ impl Groups {
         Ok(Self {
             creator,
             queue,
+            transfers: Arc::new(tokio::sync::Semaphore::new(4)),
             online,
             voice,
         })
@@ -369,6 +418,7 @@ pub(crate) async fn upgrade(
             "Too many group connections.",
         ));
     }
+    let transfer = query.as_deref() == Some("transfer=1");
     let (watch, archives) = match query.as_deref() {
         Some("watch=roster&archives=1") => (Watch::Waiting, true),
         Some("watch=roster") => (Watch::Waiting, false),
@@ -383,7 +433,7 @@ pub(crate) async fn upgrade(
         .on_upgrade(move |socket| async move {
             tokio::select! {
                 _ = state.lifecycle.stopping() => {},
-                _ = serve(socket, &state, handshake, ip, watch, archives) => {},
+                _ = serve(socket, &state, handshake, ip, watch, archives,transfer) => {},
             }
         })
         .into_response())
@@ -420,6 +470,7 @@ async fn serve(
     ip: String,
     mut watch: Watch,
     archives: bool,
+    transfer: bool,
 ) -> Option<()> {
     let groups = state.groups.as_ref()?;
     let config = &state.config;
@@ -457,6 +508,9 @@ async fn serve(
     )
     .await?;
 
+    if transfer {
+        return file_socket::serve(socket, groups, state, &ip, key).await;
+    }
     let session = Session::new();
     let _guard = session.end.clone().drop_guard();
     let interval = config.websocket_heartbeat_interval;

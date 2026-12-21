@@ -130,7 +130,13 @@ pub(super) fn decorate(
     Ok(())
 }
 
-fn cursor(db: &Connection, channel: &str, id: &str, actor: &str, signer: &str) -> DbResult<i64> {
+pub(super) fn cursor(
+    db: &Connection,
+    channel: &str,
+    id: &str,
+    actor: &str,
+    signer: &str,
+) -> DbResult<i64> {
     Ok(db
         .prepare_cached(visible!(
             "SELECT sequence FROM channel_messages m WHERE channel=?1 AND id=?2 AND deleted=0",
@@ -141,7 +147,7 @@ fn cursor(db: &Connection, channel: &str, id: &str, actor: &str, signer: &str) -
         .ok_or(GroupError::NotFound)?)
 }
 
-fn validate_body(body: &str) -> DbResult<()> {
+pub(super) fn validate_body(body: &str) -> DbResult<()> {
     if body.len() > 1500
         || body.trim().is_empty()
         || body
@@ -374,7 +380,7 @@ pub(super) fn prune(db: &Connection, channel: &str, keep: usize) -> rusqlite::Re
     Ok(())
 }
 
-fn authorize(
+pub(super) fn authorize(
     db: &Connection,
     group: &str,
     channel: &str,
@@ -400,6 +406,7 @@ pub(super) fn execute(
     command: GroupCommand,
     now: i64,
     keep: usize,
+    file: Option<&super::files::Upload>,
 ) -> DbResult<GroupReply> {
     let (group_id, channel_id, action) = match command {
         GroupCommand::EditMessage {
@@ -552,6 +559,15 @@ pub(super) fn execute(
         {
             return Err(GroupError::Conflict.into());
         }
+        let inserted_id = db.last_insert_rowid();
+        if inserted == 0 || file.is_some() {
+            let sequence: i64 = db.query_row(
+                "SELECT sequence FROM channel_messages WHERE channel=?1 AND author=?2 AND nonce=?3",
+                params![channel_id, actor, nonce],
+                |row| row.get(0),
+            )?;
+            super::files::attach(db, sequence, actor, now, file, inserted != 0)?;
+        }
         if inserted != 0 {
             // Validate only new sends. A lost acknowledgement remains replayable
             // after the target disappears. Failure rolls back the entire write.
@@ -563,7 +579,7 @@ pub(super) fn execute(
             {
                 return Err(GroupError::NotFound.into());
             }
-            index_mentions(db, db.last_insert_rowid(), &body)?;
+            index_mentions(db, inserted_id, &body)?;
             prune(db, &channel_id, keep)?;
         }
         Some(nonce)
@@ -584,7 +600,8 @@ pub(super) fn execute(
         params![channel_id, upper, actor, signer, PAGE + 1, through, term],
         |row| {
             Ok(ChannelMessage {
-                reactions:Some(reactions(db,row.get(9)?,actor,signer)?),
+                attachment:super::files::metadata(db,row.get(9)?,now)?,
+                reactions: Some(reactions(db, row.get(9)?, actor, signer)?),
                 reply:row.get::<_,Option<String>>(7)?.map(|id|preview(db,&channel_id,actor,signer,&id,row.get(8)?)).transpose()?,
                 id: row.get(0)?,
                 author: row.get(1)?,

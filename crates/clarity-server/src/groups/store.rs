@@ -3,6 +3,7 @@
 use std::{path::Path, time::Duration};
 
 mod direct;
+pub(super) mod files;
 mod messages;
 use super::Online;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -63,7 +64,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=14).contains(&version),
+            (0..=15).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -107,6 +108,9 @@ impl Store {
         }
         if version < 14 {
             tx.execute_batch(include_str!("reactions.sql"))?;
+        }
+        if version < 15 {
+            tx.execute_batch(include_str!("attachments.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db, 1000))
@@ -189,7 +193,7 @@ impl Store {
                 | GroupCommand::SetReaction { .. }
                 | GroupCommand::PostMessage { .. }
         ) {
-            let reply = messages::execute(&tx, actor, signer, command, now, self.1)?;
+            let reply = messages::execute(&tx, actor, signer, command, now, self.1, None)?;
             tx.commit()?;
             return Ok(reply.into());
         }
@@ -1753,7 +1757,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            14
+            15
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -2066,7 +2070,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=15").unwrap();
+        db.0.execute_batch("PRAGMA user_version=16").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();
