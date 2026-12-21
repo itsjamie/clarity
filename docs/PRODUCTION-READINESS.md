@@ -400,7 +400,11 @@ do not establish a public concurrency or bandwidth guarantee.
   7.15 Mbps aggregate payload. A separate quality transition stayed at
   5 fps after returning to Auto once and passed on retry. Repeat under
   controlled load before treating layer recovery as reliable.
-- [ ] Phase 6. Monitoring, cost, network handoff and endurance evidence.
+- [x] Phase 6. [Group metrics and dashboard](MONITORING.md#private-group-workload).
+  The worker test exercised full and closed queues and unavailable replies.
+  Promtool 3.5.0 checked seven rules and synthetic alert firing and recovery.
+- [ ] Phase 6. Verify the dashboard and alerts during a live group workload.
+  Measure cost, network handoff and endurance.
 
 Earlier results below cover guest screen sharing. They do not establish a
 group voice capacity, trial outcome or cost.

@@ -243,6 +243,75 @@
           "legendFormat": "{{event}}"
         }
       ]
+    },
+    {
+      "id": 9,
+      "title": "Private group workload",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "clarity_group_queue_depth",
+          "refId": "A",
+          "legendFormat": "Queued jobs"
+        },
+        {
+          "expr": "clarity_group_file_transfers",
+          "refId": "B",
+          "legendFormat": "File transfers"
+        },
+        {
+          "expr": "clarity_group_voice_tasks",
+          "refId": "C",
+          "legendFormat": "Voice tasks"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Private group errors over 5 minutes",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "increase(clarity_group_queue_rejected_total[5m])",
+          "refId": "A",
+          "legendFormat": "Rejected jobs"
+        },
+        {
+          "expr": "increase(clarity_group_unavailable_total[5m])",
+          "refId": "B",
+          "legendFormat": "Unavailable replies"
+        },
+        {
+          "expr": "increase(clarity_group_file_busy_total[5m])",
+          "refId": "C",
+          "legendFormat": "Busy transfers"
+        },
+        {
+          "expr": "increase(clarity_group_expiry_errors_total[5m])",
+          "refId": "D",
+          "legendFormat": "Expiry failures"
+        }
+      ]
     }
   ]
 }

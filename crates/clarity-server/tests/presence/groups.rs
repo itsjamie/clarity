@@ -116,6 +116,45 @@ async fn list(socket: &mut ClientWebSocket) -> Vec<GroupSnapshot> {
 }
 
 #[tokio::test]
+async fn private_metrics_count_unavailable_voice_without_exposing_the_request() {
+    use tower::ServiceExt;
+    let owner = Identity::new();
+    let (server, state) = start(std::path::Path::new(":memory:"), &owner).await;
+    let mut socket = login(&server, &owner).await;
+    let result = run(
+        &mut socket,
+        Cmd::JoinVoice {
+            group_id: "private-group".into(),
+            channel_id: "private-channel".into(),
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(GroupError::Unavailable)));
+    let response = clarity_server::metrics::router(state)
+        .oneshot(
+            http::Request::get("/metrics")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    for expected in [
+        "clarity_group_voice_enabled 0",
+        "clarity_group_worker_up 1",
+        "clarity_group_unavailable_total 1",
+    ] {
+        assert!(text.lines().any(|line| line == expected));
+    }
+    assert!(!text.contains("private-"));
+    assert!(!text.contains(&owner.public_key_b64()));
+    assert!(!text.contains(&owner.code()));
+}
+
+#[tokio::test]
 async fn stale_group_pongs_and_other_frames_cannot_extend_the_voice_lease() {
     use std::time::Duration;
     let owner = Identity::new();

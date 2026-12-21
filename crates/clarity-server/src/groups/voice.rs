@@ -117,7 +117,12 @@ struct Inner {
     client: reqwest::Client,
 }
 
+const TASK_BUDGET: usize = 128;
 impl Voice {
+    pub(super) fn tasks(&self) -> u64 {
+        (TASK_BUDGET - self.0.budget.available_permits()) as u64
+    }
+
     pub(super) fn changes(&self) -> super::Changes {
         self.0.changes.clone()
     }
@@ -166,7 +171,7 @@ impl Voice {
             turn,
 
             seats: Mutex::default(),
-            budget: Arc::new(Semaphore::new(128)),
+            budget: Arc::new(Semaphore::new(TASK_BUDGET)),
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -410,9 +415,12 @@ impl Voice {
             seat.stop.cancel();
         }
         // The worker has stopped granting. All permits return after eviction.
-        if tokio::time::timeout(Duration::from_secs(4), self.0.budget.acquire_many(128))
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            Duration::from_secs(4),
+            self.0.budget.acquire_many(TASK_BUDGET as u32),
+        )
+        .await
+        .is_err()
         {
             tracing::warn!("Voice cleanup timed out");
         }

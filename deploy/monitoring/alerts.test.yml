@@ -1,0 +1,49 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: clarity_group_worker_up
+        values: '1 0 0 1'
+      - series: clarity_group_queue_capacity
+        values: '64x8'
+      - series: clarity_group_queue_depth
+        values: '0 52 53 0x5'
+      - series: clarity_group_queue_rejected_total
+        values: '0 0 0 1x5'
+      - series: clarity_group_expiry_errors_total
+        values: '0 1x7'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ClarityGroupWorkerStopped
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityGroupWorkerStopped
+        exp_alerts:
+          - exp_annotations:
+              summary: Check the SQLite worker and service shutdown logs
+      - eval_time: 3m
+        alertname: ClarityGroupWorkerStopped
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityGroupQueuePressure
+        exp_alerts:
+          - exp_annotations:
+              summary: Check database latency and storage pressure before retrying group commands
+      - eval_time: 5m
+        alertname: ClarityGroupQueuePressure
+        exp_alerts:
+          - exp_annotations:
+              summary: Check database latency and storage pressure before retrying group commands
+      - eval_time: 8m
+        alertname: ClarityGroupQueuePressure
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityGroupStorageErrors
+        exp_alerts:
+          - exp_annotations:
+              summary: Check disk space, attachment expiry, SQLite errors and voice service availability
+      - eval_time: 8m
+        alertname: ClarityGroupStorageErrors
+        exp_alerts: []

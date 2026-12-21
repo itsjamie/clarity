@@ -34,13 +34,27 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 use tokio::sync::{mpsc, oneshot};
+
+const TRANSFERS: usize = 4;
+
+#[derive(Default)]
+struct Counters {
+    rejected: AtomicU64,
+    unavailable: AtomicU64,
+    expiry_errors: AtomicU64,
+    transfers_full: AtomicU64,
+}
 
 #[derive(Clone)]
 pub(crate) struct Groups {
     creator: [u8; 32],
+    counters: Arc<Counters>,
     queue: mpsc::Sender<Job>,
     transfers: Arc<tokio::sync::Semaphore>,
     online: Online,
@@ -106,6 +120,52 @@ fn online_status_ends_when_the_last_matching_socket_drops() {
     assert!(!online.contains(&[1; 32]));
 }
 
+#[tokio::test]
+async fn group_metrics_remain_available_when_the_worker_stalls_or_stops() {
+    let (queue, mut jobs) = mpsc::channel(1);
+    let groups = Groups {
+        creator: [0; 32],
+        queue,
+        counters: Arc::default(),
+        transfers: Arc::new(tokio::sync::Semaphore::new(TRANSFERS)),
+        online: Online::default(),
+        voice: None,
+    };
+    let session = Session::new();
+    let list = || groups.execute(&session, "private", [1; 32], None, GroupCommand::List);
+    let read = |name| {
+        groups
+            .metrics()
+            .into_iter()
+            .find(|(key, _)| *key == name)
+            .unwrap()
+            .1
+    };
+    let permit = groups.transfers.try_acquire().unwrap();
+    groups.queue.try_send(Job::ExpireFiles).unwrap();
+    assert!(matches!(list().await, Err(GroupError::Unavailable)));
+    assert_eq!(read("group_queue_rejected_total"), 1);
+    assert_eq!(read("group_queue_depth"), 1);
+    assert_eq!(read("group_file_transfers"), 1);
+    assert_eq!(read("group_worker_up"), 1);
+    drop(permit);
+    jobs.recv().await.unwrap();
+    let (reply, _) = tokio::join!(list(), async {
+        let Job::Execute { response, .. } = jobs.recv().await.unwrap() else {
+            panic!()
+        };
+        let _ = response.send(Err(GroupError::Unavailable));
+    });
+    assert!(matches!(reply, Err(GroupError::Unavailable)));
+    assert_eq!(read("group_unavailable_total"), 1);
+    assert_eq!(read("group_queue_depth"), 0);
+    assert_eq!(read("group_file_transfers"), 0);
+    drop(jobs);
+    assert_eq!(read("group_worker_up"), 0);
+    assert!(matches!(list().await, Err(GroupError::Unavailable)));
+    assert_eq!(read("group_queue_rejected_total"), 2);
+}
+
 enum Job {
     Transfer {
         job: Box<store::files::Transfer>,
@@ -124,6 +184,57 @@ enum Job {
 }
 
 impl Groups {
+    // Never enqueue a database read to diagnose a blocked worker.
+    pub(crate) fn metrics(&self) -> [(&'static str, u64); 10] {
+        let limit = self.queue.max_capacity();
+        [
+            ("group_worker_up", u64::from(!self.queue.is_closed())),
+            ("group_queue_capacity", limit as u64),
+            ("group_queue_depth", (limit - self.queue.capacity()) as u64),
+            (
+                "group_queue_rejected_total",
+                self.counters.rejected.load(Relaxed),
+            ),
+            (
+                "group_unavailable_total",
+                self.counters.unavailable.load(Relaxed),
+            ),
+            (
+                "group_expiry_errors_total",
+                self.counters.expiry_errors.load(Relaxed),
+            ),
+            (
+                "group_file_transfers",
+                (TRANSFERS - self.transfers.available_permits()) as u64,
+            ),
+            (
+                "group_file_busy_total",
+                self.counters.transfers_full.load(Relaxed),
+            ),
+            ("group_voice_enabled", u64::from(self.voice.is_some())),
+            (
+                "group_voice_tasks",
+                self.voice.as_ref().map_or(0, Voice::tasks),
+            ),
+        ]
+    }
+
+    async fn submit<T>(
+        &self,
+        job: Job,
+        result: oneshot::Receiver<Result<T, GroupError>>,
+    ) -> Result<T, GroupError> {
+        if self.queue.try_send(job).is_err() {
+            self.counters.rejected.fetch_add(1, Relaxed);
+            return Err(GroupError::Unavailable);
+        }
+        let reply = result.await.unwrap_or(Err(GroupError::Unavailable));
+        if matches!(reply, Err(GroupError::Unavailable)) {
+            self.counters.unavailable.fetch_add(1, Relaxed);
+        }
+        reply
+    }
+
     pub(crate) fn connected(&self, public_key: &str) -> Option<impl Drop + use<>> {
         Some(
             self.online
@@ -192,6 +303,8 @@ impl Groups {
         };
         let active = online.clone();
         let (queue, mut jobs) = mpsc::channel(64);
+        let counters = Arc::new(Counters::default());
+        let worker = counters.clone();
         let cleanup = queue.downgrade();
         runtime.spawn(async move {
             loop {
@@ -215,6 +328,7 @@ impl Groups {
                                 .expire_files(time::OffsetDateTime::now_utc().unix_timestamp())
                                 .is_err()
                             {
+                                worker.expiry_errors.fetch_add(1, Relaxed);
                                 tracing::warn!("Attachment expiry failed");
                             }
                             continue;
@@ -340,7 +454,8 @@ impl Groups {
         Ok(Self {
             creator,
             queue,
-            transfers: Arc::new(tokio::sync::Semaphore::new(4)),
+            counters,
+            transfers: Arc::new(tokio::sync::Semaphore::new(TRANSFERS)),
             online,
             voice,
         })
@@ -366,17 +481,18 @@ impl Groups {
             return Err(GroupError::Forbidden);
         }
         let (response, result) = oneshot::channel();
-        self.queue
-            .try_send(Job::Execute {
+        self.submit(
+            Job::Execute {
                 session: session.clone(),
                 code: code.to_owned(),
                 acting_for,
                 key,
                 command: Box::new(command),
                 response,
-            })
-            .map_err(|_| GroupError::Unavailable)?;
-        result.await.unwrap_or(Err(GroupError::Unavailable))
+            },
+            result,
+        )
+        .await
     }
 }
 

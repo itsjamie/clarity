@@ -41,13 +41,14 @@ impl Progress {
 async fn submit(groups: &Groups, job: Transfer) -> Result<ResultFrame, GroupError> {
     let (response, result) = oneshot::channel();
     groups
-        .queue
-        .try_send(Job::Transfer {
-            job: Box::new(job),
-            response,
-        })
-        .map_err(|_| GroupError::Unavailable)?;
-    result.await.unwrap_or(Err(GroupError::Unavailable))
+        .submit(
+            Job::Transfer {
+                job: Box::new(job),
+                response,
+            },
+            result,
+        )
+        .await
 }
 
 async fn exchange(
@@ -59,11 +60,10 @@ async fn exchange(
         return Err(GroupError::Invalid);
     };
     let request: FileRequest = serde_json::from_str(&text).map_err(|_| GroupError::Invalid)?;
-    let permit = groups
-        .transfers
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| GroupError::LimitReached)?;
+    let permit = groups.transfers.clone().try_acquire_owned().map_err(|_| {
+        groups.counters.transfers_full.fetch_add(1, super::Relaxed);
+        GroupError::LimitReached
+    })?;
     let result = submit(
         groups,
         Transfer {

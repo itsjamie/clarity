@@ -27,6 +27,37 @@ Prometheus evaluates the included rules locally. Add your own Alertmanager
 routing for notifications. A co-located monitor cannot alert during a total
 host outage. Use an independent HTTPS probe of /readyz for that case.
 
+## Private group workload
+
+The private listener emits the following fixed series only when groups
+are enabled. Scraping uses in-memory counters and never queries SQLite.
+A missing series may mean the group configuration is absent. Confirm that
+the intended instance is serving groups before interpreting a quiet graph.
+
+- `clarity_group_worker_up` reports whether the SQLite queue accepts
+  senders. Zero for a minute warrants checking shutdown and worker logs.
+  A stalled worker can still show one. Compare `clarity_group_queue_depth`
+  with `clarity_group_queue_capacity` (64 jobs). The alert fires after
+  one minute above 80% or a sustained five-minute window containing a
+  rejected submission (`clarity_group_queue_rejected_total`). Check disk
+  latency, CPU and transaction contention before increasing limits.
+- `clarity_group_unavailable_total` counts unavailable replies observed
+  after successful submission, including lost replies and disabled voice.
+  Five in five minutes or any attachment cleanup failure
+  (`clarity_group_expiry_errors_total`) triggers the storage alert after
+  one minute. Check disk space, permissions and voice configuration.
+  Preserve the database and WAL together when investigating failed writes.
+- `clarity_group_file_transfers` counts occupied slots out of four.
+  `clarity_group_file_busy_total` counts attempts denied a slot. Check for
+  slow transfers and retry with backoff.
+- `clarity_group_voice_enabled` reports configuration.
+  `clarity_group_voice_tasks` counts held permits out of 128 including
+  admission and eviction work. Verify SFU health and eviction if it stays
+  high after users leave. It cannot establish successful audio delivery.
+
+Run `promtool test rules deploy/monitoring/alerts.test.yml` from the
+repository root to check firing and recovery without sending notifications.
+
 ## Interpreting measurements
 
 - Room count includes unclaimed rooms. Closures include administrative

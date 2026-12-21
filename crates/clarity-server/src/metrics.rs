@@ -186,7 +186,10 @@ async fn scrape(State(state): State<AppState>) -> impl IntoResponse {
         ("room_creations_total", counters.created.load(Relaxed)),
         ("http_rate_limited_total", counters.limited.load(Relaxed)),
         ("http_unavailable_total", counters.unavailable.load(Relaxed)),
-    ] {
+    ]
+    .into_iter()
+    .chain(state.groups.iter().flat_map(crate::groups::Groups::metrics))
+    {
         let kind = if name.ends_with("_total") {
             "counter"
         } else {

@@ -24,3 +24,22 @@ groups:
         for: 5m
         annotations:
           summary: Check relay health and browser media recovery
+      - alert: ClarityGroupWorkerStopped
+        expr: clarity_group_worker_up == 0
+        for: 1m
+        annotations:
+          summary: Check the SQLite worker and service shutdown logs
+      - alert: ClarityGroupQueuePressure
+        expr: |
+          (clarity_group_queue_depth / clarity_group_queue_capacity > 0.8)
+          or (increase(clarity_group_queue_rejected_total[5m]) > 0)
+        for: 1m
+        annotations:
+          summary: Check database latency and storage pressure before retrying group commands
+      - alert: ClarityGroupStorageErrors
+        expr: |
+          (increase(clarity_group_expiry_errors_total[5m]) > 0)
+          or (increase(clarity_group_unavailable_total[5m]) >= 5)
+        for: 1m
+        annotations:
+          summary: Check disk space, attachment expiry, SQLite errors and voice service availability
