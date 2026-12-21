@@ -86,9 +86,9 @@ metadata. The experiment does not provide end-to-end encryption.
 The native client uses LiveKit protocol bindings with GStreamer
 webrtcbin, separate Opus publisher and subscriber transports and the
 same Clarity proxy as the browser. This avoids an additional native
-WebRTC runtime. Native calls require a subscriber-primary SFU and end
-if it mandates relay-only transport. Joining a desktop room and joining
-voice are mutually exclusive pending call exclusion tests.
+WebRTC runtime. Native calls require a subscriber-primary SFU.
+If the SFU mandates relay-only transport, both GStreamer peers use TURN.
+Joining a desktop room and joining voice are mutually exclusive pending call exclusion tests.
 
 Clarity must authorize each join and reconnect for a specific voice
 channel, account, signing key and current membership. Keep SFU credentials
@@ -184,8 +184,7 @@ The Windows loopback run paired Chromium and a native GStreamer peer
 through the Clarity proxy. Both decoded synthetic audio. The native
 peer began listening with no publisher. After 21 seconds it requested
 fresh TURN credentials before starting the microphone pipeline. The
-initial credentials lived for 20 seconds. This exercised renewal on a
-direct path. It did not test a native TURN allocation. The browser
+initial credentials lived for 20 seconds. The browser
 observed silence on native mute and deafen, continued silence on
 undeafen and new audio after explicit unmute. Native sample checks
 verified local volume zero and restoration. A loopback TCP forwarder
@@ -196,6 +195,25 @@ Banning the participant ended its worker and removed the peer from the
 browser. The lab adds the forwarder's authority only during the native
 scenario because the Groups signature binds the server port. The
 forwarder copies opaque bytes and closes with the test process.
+
+For native relay testing on Linux, build the same peer, install the
+[relay CI](../.github/workflows/ci.yml) dependencies and run from the root:
+
+    CLARITY_VOICE_NATIVE=1 bash deploy/coturn/test-relay.sh voice-udp
+    CLARITY_VOICE_NATIVE=1 bash deploy/coturn/test-relay.sh voice-tcp
+
+Each fixture permits a single TURN transport. Only the synthetic native
+peer is forced through it. The test requires subscriber and publisher
+relay candidates, bidirectional audio and fresh candidates after redial.
+A candidate alone does not prove media flowed. The browser's own relay
+path is covered separately below.
+
+On Windows, the native test passed twice with a local Pion TURN server
+restricted to loopback peers. The UDP-only run took 43.1 seconds and
+the TCP-only run took 42.8 seconds. Both used 20-second credentials
+and started publishing after 21 seconds. Each forced two disconnects
+and verified the new publisher after the second recovery. These runs
+did not exercise coturn, native TLS or an Internet link.
 
 Push-to-talk uses the same release handle as the desktop. The test
 discards an expired press, checks remote audio during a hold and silence

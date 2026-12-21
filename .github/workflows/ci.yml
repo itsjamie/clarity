@@ -138,6 +138,13 @@ jobs:
         working-directory: web
         run: CLARITY_VOICE_NATIVE=1 node scripts/test-voice.mjs
 
+      - name: Verify native voice recovery through TURN
+        env:
+          CLARITY_VOICE_NATIVE: '1'
+        run: |
+          bash deploy/coturn/test-relay.sh voice-udp
+          bash deploy/coturn/test-relay.sh voice-tcp
+
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 30

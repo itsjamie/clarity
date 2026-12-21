@@ -419,7 +419,10 @@ There is no automatic redial. The next user action can open a new socket.
   sender. Undeafen restores only listening. A new call never reuses media.
   Heartbeat moves Ready to Waiting on ping and returns only for a matching
   pong before expiry. Timeout and transport loss retire the media.
-  Neither side silently retries microphone capture.
+  Neither side silently retries microphone capture. A relay-only join
+  applies to both GStreamer transports for the life of this connection.
+  A direct local candidate ends the attempt. Relay candidate notifications
+  are diagnostic only and never advance the ICE state.
 - [Native recovery](../crates/clarity-client/src/voice/recovery.rs)
   begins Joining. Only an Online call can start a recovery window.
   Signaling loss, missing pongs or lost WebRTC transport enter Waiting.

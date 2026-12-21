@@ -123,12 +123,13 @@ impl VoicePublisher {
         ice: &IceConfiguration,
         input: VoiceInput,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
-        Self::build(ice, input, None)
+        Self::build(ice, input, false, None)
     }
 
     pub(crate) fn build(
         ice: &IceConfiguration,
         input: VoiceInput,
+        force_relay: bool,
         shared: Option<(&gst::Pipeline, &Echo)>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VoiceTxEvent>), String> {
         crate::ensure_gstreamer().map_err(|_| START_ERROR)?;
@@ -157,6 +158,9 @@ impl VoicePublisher {
             standalone.upcast::<gst::Bin>()
         };
         let peer = pipeline.by_name("peer").ok_or(START_ERROR)?;
+        if force_relay {
+            peer.set_property_from_str("ice-transport-policy", "relay");
+        }
         if matches!(input, VoiceInput::Test(_)) {
             crate::ice::loopback_only(&peer)?;
         }

@@ -28,8 +28,8 @@ try {
     if (i >= 60 || server.exitCode !== null) throw new Error('Voice lab did not start');
     await wait(200);
   }
-  const selection = relay ? ['--grep', 'private voice forced relay'] :
-    process.env.CLARITY_VOICE_NATIVE === '1' ? ['--grep', 'native voice peer'] : [];
+  const selection = process.env.CLARITY_VOICE_NATIVE === '1' ? ['--grep', 'native voice peer'] :
+    relay ? ['--grep', 'private voice forced relay'] : [];
   const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
     windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1',
       CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: '3187',

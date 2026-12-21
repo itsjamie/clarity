@@ -483,6 +483,10 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     expect(await receivedEnergy(page)).toBe(0);
     peer.stdin.write('hold\n');
     await wait('Publishing');
+    if (process.env.CLARITY_VOICE_RELAY) {
+      await wait('PublisherRelay');
+      await wait('SubscriberRelay');
+    }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
     peer.stdin.write('release\n');
     const mutes = () => read().split('Muted').length - 1;
@@ -524,6 +528,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     peer.stdin.write('disconnect\n');
     await wait('Recovering', firstLoss);
     await wait('Connected', firstLoss);
+    if (process.env.CLARITY_VOICE_RELAY) await wait('SubscriberRelay', firstLoss);
     const mutedPlayback = read().length;
     await page.waitForTimeout(900);
     expect(read().slice(mutedPlayback)).not.toContain('Audio');
@@ -555,6 +560,10 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     const restart = read().length;
     peer.stdin.write('speak\n');
     await wait('Publishing', restart);
+    if (process.env.CLARITY_VOICE_RELAY) {
+      await wait('PublisherRelay', restart);
+      await wait('SubscriberRelay', secondLoss);
+    }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(beforeRestart + 0.0001);
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     page.once('dialog', dialog => dialog.accept());

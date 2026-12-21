@@ -91,6 +91,9 @@ impl Roster {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
+    /// A relay-only candidate was signaled. This does not imply ICE success.
+    PublisherRelayCandidate,
+    SubscriberRelayCandidate,
     Recovering,
     RestoredDeafened,
     Connected,
@@ -426,20 +429,29 @@ async fn run(
         else {
             return Err(Failure::Stop("voice join rejected"));
         };
-        if !join.subscriber_primary
-            || join.participant.is_none()
-            || join
-                .client_configuration
-                .is_some_and(|c| c.force_relay() == lk::ClientConfigSetting::Enabled)
-        {
+        if !join.subscriber_primary || join.participant.is_none() {
             return Err(Failure::Stop("unsupported voice transport"));
         }
+        let force_relay = join
+            .client_configuration
+            .is_some_and(|c| c.force_relay() == lk::ClientConfigSetting::Enabled)
+            || (matches!(output, VoiceOutput::Test { .. })
+                && std::env::var_os("CLARITY_VOICE_RELAY").is_some());
         let mut roster = Roster {
             local: join.participant.ok_or(INVALID)?.sid,
             peers: Default::default(),
         };
         events.emit(VoiceEvent::Roster(roster.update(join.other_participants)));
-        drive(&mut socket, ice, output, events, roster, &groups).await
+        drive(
+            &mut socket,
+            ice,
+            output,
+            events,
+            roster,
+            &groups,
+            force_relay,
+        )
+        .await
     };
     let result = tokio::select! {
         biased;
@@ -485,12 +497,18 @@ async fn send(socket: &mut Socket, message: Out) -> Result<()> {
     .map_err(|_| LOST)
 }
 
-fn trickle(target: SignalTarget, line: u32, value: String) -> Out {
-    Out::Trickle(lk::TrickleRequest {
+fn trickle(target: SignalTarget, line: u32, value: String, force_relay: bool) -> Result<Out> {
+    if force_relay {
+        let mut fields = value.split_ascii_whitespace().skip(6);
+        if fields.next() != Some("typ") || fields.next() != Some("relay") {
+            return Err(Failure::Stop("unexpected direct candidate"));
+        }
+    }
+    Ok(Out::Trickle(lk::TrickleRequest {
         candidate_init: serde_json::json!({"candidate":value,"sdpMLineIndex":line}).to_string(),
         target: target.into(),
         r#final: false,
-    })
+    }))
 }
 
 fn track_id(sdp: &str) -> Option<String> {
@@ -725,9 +743,10 @@ async fn drive(
     events: &Events<impl Fn() + Sync>,
     mut roster: Roster,
     groups: &GroupSession,
+    force_relay: bool,
 ) -> Result<()> {
-    let (receiver, mut incoming) =
-        VoiceReceiver::new(&ice, output).map_err(|_| "receiver unavailable")?;
+    let (receiver, mut incoming) = VoiceReceiver::with_relay_policy(&ice, output, force_relay)
+        .map_err(|_| "receiver unavailable")?;
     // Do not play a single frame before restored preferences are installed.
     receiver.set_deafened(true);
     let (port, mut commands) = mpsc::channel(4);
@@ -886,7 +905,14 @@ async fn drive(
             }
             Input::Publisher(event) => match event {
                 VoiceTxEvent::Candidate { line, value } => {
-                    send(socket, trickle(SignalTarget::Publisher, line, value)).await?
+                    send(
+                        socket,
+                        trickle(SignalTarget::Publisher, line, value, force_relay)?,
+                    )
+                    .await?;
+                    if force_relay {
+                        events.emit(VoiceEvent::PublisherRelayCandidate);
+                    }
                 }
                 VoiceTxEvent::Connected => {
                     let sender = call.sender()?;
@@ -903,7 +929,14 @@ async fn drive(
             },
             Input::Subscriber(event) => match event {
                 VoiceRxEvent::Candidate { line, value } => {
-                    send(socket, trickle(SignalTarget::Subscriber, line, value)).await?
+                    send(
+                        socket,
+                        trickle(SignalTarget::Subscriber, line, value, force_relay)?,
+                    )
+                    .await?;
+                    if force_relay {
+                        events.emit(VoiceEvent::SubscriberRelayCandidate);
+                    }
                 }
                 VoiceRxEvent::Connected => {
                     if call.connected() {
@@ -1029,6 +1062,17 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn voice_relay_policy_rejects_direct_candidates_for_both_transports() {
+        for target in [SignalTarget::Subscriber, SignalTarget::Publisher] {
+            let direct = "candidate:1 1 UDP 42 127.0.0.1 4567 typ host";
+            assert!(trickle(target, 0, direct.into(), false).is_ok());
+            assert!(trickle(target, 0, direct.into(), true).is_err());
+            assert!(trickle(target, 0, format!("{direct} typ relay"), true).is_err());
+            assert!(trickle(target, 0, direct.replace("host", "relay"), true).is_ok());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn old_commands_cannot_reach_a_new_transport_and_leave_cancels_redial() {
         let (tx, events) = mpsc::unbounded_channel();

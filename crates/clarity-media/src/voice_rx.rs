@@ -148,6 +148,7 @@ fn owner(pad: &gst::Pad) -> String {
 }
 
 pub struct VoiceReceiver {
+    force_relay: bool,
     echo: Option<Echo>,
     pipeline: gst::Pipeline,
     peer: gst::Element,
@@ -161,6 +162,15 @@ impl VoiceReceiver {
         ice: &IceConfiguration,
         output: VoiceOutput,
     ) -> Result<(Self, UnboundedReceiver<VoiceRxEvent>), String> {
+        Self::with_relay_policy(ice, output, false)
+    }
+
+    /// The same ICE policy applies to every publisher paired with this receiver.
+    pub fn with_relay_policy(
+        ice: &IceConfiguration,
+        output: VoiceOutput,
+        force_relay: bool,
+    ) -> Result<(Self, UnboundedReceiver<VoiceRxEvent>), String> {
         ensure_gstreamer().map_err(|_| "Voice media is unavailable")?;
         let echo = output.echo().then(Echo::new);
         let pipeline = match &echo {
@@ -173,6 +183,9 @@ impl VoiceReceiver {
             .property_from_str("bundle-policy", "max-bundle")
             .build()
             .map_err(|_| "WebRTC is unavailable")?;
+        if force_relay {
+            peer.set_property_from_str("ice-transport-policy", "relay");
+        }
         if matches!(output, VoiceOutput::Test { .. }) {
             crate::ice::loopback_only(&peer)?;
         }
@@ -190,6 +203,7 @@ impl VoiceReceiver {
         let mix = Arc::new(Mutex::new(Mix::default()));
         wire(&peer, &pipeline, output, events, mix.clone(), echo.clone());
         let receiver = Self {
+            force_relay,
             echo,
             pipeline,
             mix,
@@ -217,7 +231,12 @@ impl VoiceReceiver {
         ),
         String,
     > {
-        crate::VoicePublisher::build(ice, input, self.echo.as_ref().map(|e| (&self.pipeline, e)))
+        crate::VoicePublisher::build(
+            ice,
+            input,
+            self.force_relay,
+            self.echo.as_ref().map(|e| (&self.pipeline, e)),
+        )
     }
 
     /// Local playback only. Use the LiveKit participant SID (the part of

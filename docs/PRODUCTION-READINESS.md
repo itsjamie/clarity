@@ -89,8 +89,13 @@ do not establish a public concurrency or bandwidth guarantee.
   peer lab dropped both native signaling sockets twice. Reauthorization
   preserved local mute and deafen, left the microphone closed, allowed
   fresh unmute and ended on a ban. Unit tests cover bounded backoff,
-  cancellation, stale commands and late ICE. Real network changes and
-  forced-relay recovery still require testing.
+  cancellation, stale commands and late ICE. Socket tests cover idle and
+  in-flight policy closes.
+- [x] Native voice over TURN on Windows loopback. Separate UDP-only and
+  TCP-only Pion runs passed with Chromium, LiveKit and a GStreamer peer.
+  Each verified subscriber and publisher relay candidates, synthetic
+  audio after credential expiry, two reconnects and removal by ban.
+  Linux coturn CI, native TLS and real network changes remain open.
 - [x] [Desktop push-to-talk](NATIVE-GROUPS.md#voice). On Windows the
   registration test reserved F8, detected a conflict and reserved it
   again after drop. Tests covered hidden frames, blur and held keys.
@@ -131,7 +136,7 @@ do not establish a public concurrency or bandwidth guarantee.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and Linux discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,
-  recovery across real network changes, forced TURN and Linux playback.
+  recovery across real network changes, WAN TURN and Linux playback.
   Exercise the GUI with actual input and output devices.
 - [ ] Phase 2. Verify ten people under gaming load, physical audio,
   controls, reconnect and audio isolation across web and desktop. Measure
