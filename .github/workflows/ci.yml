@@ -229,7 +229,17 @@ jobs:
       - name: Validate deployment and private monitoring configuration
         env:
           GRAFANA_ADMIN_PASSWORD: disposable-ci-fixture
+          CLARITY_WEBHOOK_FILE: /dev/null
         run: |
           docker compose --env-file .env.example -f deploy/compose.yaml -f deploy/monitoring.yaml config --quiet
+          docker compose --env-file .env.example -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/alerting.yaml config --quiet
           docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
           docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts.test.yml
+
+  alerting:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify private alert delivery, retry and recovery on loopback
+        run: bash scripts/test-alerting.sh

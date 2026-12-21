@@ -81,6 +81,13 @@ versions and credentials. Verify `--probe-voice` and media after startup.
 Record and preserve the separate voice image ID and bytes with the
 deployment. The signed Clarity image bundle does not include LiveKit.
 
+For the [operator webhook](MONITORING.md#optional-operator-webhook),
+include `-f deploy/alerting.yaml` after the monitoring file and add
+`alertmanager` to the services recreated with the app. Preserve the
+receiver secret and notification volume on rollback. If the previous
+release predates the overlay, disable delivery as documented before
+switching back.
+
 ## Rehearsal on Linux amd64
 
 Build the desktop with Cargo's standard release profile and keep debug assertions off. The GUI ignores screenshot, scene, demo identity, automatic viewer join and synthetic presenter environment variables in this profile. Use the debug build and a disposable `CLARITY_CONFIG_DIR` for screenshot fixtures. The CLI's explicit synthetic media options remain available for interoperability testing. Review [desktop identity migration](IDENTITY.md) before testing an upgrade or downgrade.

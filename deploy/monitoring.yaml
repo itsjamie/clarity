@@ -18,6 +18,7 @@ services:
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./monitoring/alert-targets.yml:/etc/prometheus/alert-targets.yml:ro
       - metrics_data:/prometheus
 
   grafana:

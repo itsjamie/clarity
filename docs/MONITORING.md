@@ -23,9 +23,54 @@ password initializes the new Grafana volume. Rotate it in Grafana afterwards.
 The Clarity Share dashboard and data source are provisioned automatically.
 Retention is limited to 14 days or 1 GB of Prometheus data.
 
-Prometheus evaluates the included rules locally. Add your own Alertmanager
-routing for notifications. A co-located monitor cannot alert during a total
-host outage. Use an independent HTTPS probe of /readyz for that case.
+Prometheus evaluates the included rules locally. The default discovery
+list is empty. No notifications leave the host. A co-located monitor
+cannot alert during a total host outage. Use an independent HTTPS probe
+of /readyz for that case.
+
+### Optional operator webhook
+
+Use a private HTTPS endpoint that accepts Alertmanager webhook JSON and
+returns a 2xx response. The receiver gets rule names, labels, timestamps,
+internal service URLs and operator guidance. Treat its URL as a secret.
+Do not use a chat webhook that requires a different payload format.
+
+On the Linux host, put only the URL on one line in a file outside the
+checkout. Set `CLARITY_WEBHOOK_FILE` in the private .env to its absolute
+path. Compose mounts the file into Alertmanager. Keep its parent directory
+private and give the container's unprivileged user read access to the file.
+Do not put the URL in the environment, shell history or Git.
+
+On an existing monitored stack, keep any voice and release overrides
+in the Compose command. With the app already running, update only the
+two monitoring services. For example, on a base monitored installation
+
+```bash
+stack=(docker compose --env-file .env -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/alerting.yaml)
+"${stack[@]}" config --quiet &&
+  "${stack[@]}" up -d --no-deps --force-recreate prometheus alertmanager
+```
+
+Alertmanager listens only on 127.0.0.1:9093 inside the app network
+namespace. Clustering is disabled. The route groups by alert name,
+waits ten seconds for a new group, sends updates at one-minute intervals
+and repeats ongoing alerts every four hours. It sends resolutions
+and refuses HTTP redirects. Verify both firing and resolution at the
+chosen destination in an authorized rehearsal. A successful scrape
+alone cannot confirm delivery.
+
+Keep the overlay on upgrades and rollback. After rotating the file,
+recreate Alertmanager to refresh its mount. To disable delivery, stop
+and remove only Alertmanager with the overlay, then recreate Prometheus
+without the alerting overlay to restore empty discovery. Keep its data
+volume and the other services intact.
+
+Run `bash scripts/test-alerting.sh` on Linux with Docker Compose
+supporting `!reset` to exercise the route without contacting an operator.
+The disposable project shares a network namespace with only loopback.
+It serves a failed voice gauge until a synthetic receiver rejects the
+first firing request with HTTP 503 and accepts the retry. It then
+restores the gauge and requires a resolved request before teardown.
 
 ### Check the provisioned stack
 

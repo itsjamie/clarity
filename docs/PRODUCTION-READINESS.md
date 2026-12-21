@@ -500,6 +500,13 @@ do not establish a public concurrency or bandwidth guarantee.
   implied totals on rate and interval panels. The dashboard comparison
   accepted the provisioned model and rejected six independently altered
   copies. This used browser viewports and synthetic series.
+- [x] Phase 6. [Optional operator webhook](MONITORING.md#optional-operator-webhook).
+  On isolated Hetzner staging, Prometheus 3.5.0 and Alertmanager 0.30.1
+  delivered a synthetic voice failure and recovery twice. The final run
+  reached the loopback receiver after 105 seconds, retried its HTTP 503
+  at 106 seconds and delivered resolution at 165 seconds. The lab had
+  only a loopback interface. Default discovery was empty and the overlay
+  rejected an unset receiver path. No real operator received a message.
 - [ ] Phase 6. Verify external notification delivery. Confirm billed
   cost, network handoff and endurance.
 
