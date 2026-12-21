@@ -122,6 +122,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'Could not unpack the signed MSIX' }
           & (Join-Path $unpacked 'bin\clarity.exe') --help
           if ($LASTEXITCODE) { throw 'Packaged CLI failed to launch' }
+          $env:PATH = "$unpacked\bin;$env:SystemRoot\System32;$env:SystemRoot"
+          $env:GST_REGISTRY_1_0 = Join-Path $env:RUNNER_TEMP "voice-$([guid]::NewGuid()).bin"
+          $env:GST_PLUGIN_SYSTEM_PATH_1_0 = Join-Path $unpacked 'lib\gstreamer-1.0'
+          $env:GST_PLUGIN_PATH_1_0 = $env:GST_PLUGIN_SYSTEM_PATH_1_0
+          & (Join-Path $unpacked 'bin\clarity.exe') check-voice
+          if ($LASTEXITCODE) { throw 'Packaged voice runtime failed the offline Opus/RTP check' }
 
   capture:
     if: github.event_name == 'workflow_dispatch' && inputs.interactive && github.ref == 'refs/heads/main'

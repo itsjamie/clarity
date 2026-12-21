@@ -1,5 +1,16 @@
 # Native media reliability
 
+## Offline voice diagnostic
+
+Run `clarity check-voice` to check the local GStreamer installation before
+joining a group call. It loads the platform audio, WebRTC, ICE and secure
+RTP element factories without opening audio devices or a network connection.
+It then encodes one second of 440 Hz synthetic audio with the voice Opus
+settings, packetizes and depacketizes it locally, and checks the decoded
+tone. It exits nonzero for missing elements, pipeline failure, timeout or
+an unexpected signal. A pass leaves real audio routing, optional speech
+processing, relay connectivity and microphone permissions untested.
+
 ## Expiry and recovery
 
 The presenter and viewer use the room's remaining lifetime from the server.

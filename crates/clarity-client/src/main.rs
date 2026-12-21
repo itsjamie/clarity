@@ -52,6 +52,8 @@ impl CodecArg {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check installed voice plugins and Opus audio offline without using devices.
+    CheckVoice,
     /// Watch a shared screen from a viewer invitation link.
     View {
         /// The complete viewer invitation URL, including everything after `#`.
@@ -165,6 +167,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Command::CheckVoice => {
+            clarity_media::check_voice_runtime().map_err(anyhow::Error::msg)?;
+            println!("Voice plugins loaded and the offline Opus/RTP tone decoded.");
+            Ok(())
+        }
         Command::View {
             invitation,
             name,

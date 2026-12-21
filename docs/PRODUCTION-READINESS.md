@@ -737,6 +737,13 @@ do not establish a public concurrency or bandwidth guarantee.
   The Compose drill cleared codes while retaining history, roles, bans
   and attachment bytes. Existing devices and controllers still require
   reconciliation against the operator's records.
+- [x] Phase 6. Built unsigned Windows MSIX revision 22 locally. Both
+  unpacked executables matched their release binaries. The [offline voice
+  check](NATIVE.md#offline-voice-diagnostic) passed with a fresh registry
+  and bundled plugins, then again with automatic discovery. A separate
+  plugin directory without `gstopus.dll` failed with missing `opusenc`.
+  The unit test also rejected a decoded 880 Hz tone in place of 440 Hz.
+  The updated fresh-VM job, signed installation and device tests remain open.
 - [ ] Phase 6. Rehearse a clean host with the operator's encrypted backup and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and

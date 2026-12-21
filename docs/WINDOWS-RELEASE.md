@@ -14,6 +14,24 @@ Use `-Revision 1` (or a higher fourth version component) when packaging an upgra
 
 ## Clean installation
 
+After unpacking a candidate with the SDK, check the voice runtime from a
+fresh PowerShell session. Set `$unpacked` to the absolute unpacked path.
+These settings restrict the process to bundled plugins and a fresh
+registry. Close this shell when finished to restore the usual search paths.
+
+```powershell
+$env:PATH = "$unpacked\bin;$env:SystemRoot\System32;$env:SystemRoot"
+$env:GST_REGISTRY_1_0 = Join-Path $env:TEMP "voice-$([guid]::NewGuid()).bin"
+$env:GST_PLUGIN_SYSTEM_PATH_1_0 = Join-Path $unpacked 'lib\gstreamer-1.0'
+$env:GST_PLUGIN_PATH_1_0 = $env:GST_PLUGIN_SYSTEM_PATH_1_0
+& "$unpacked\bin\clarity.exe" check-voice
+if ($LASTEXITCODE) { throw 'Packaged voice runtime failed' }
+```
+
+The Windows install job runs this [offline check](NATIVE.md#offline-voice-diagnostic)
+on the unpacked signed payload. Continue with installed GUI and physical
+device tests on the target operating system.
+
 On a fresh Windows x64 test machine, copy the MSIX and, for a self-signed build, the corresponding CER. Compare the certificate thumbprint to the builder's record. To trust that specific development signer, run the following in an elevated PowerShell on the test machine, using the actual output filenames.
 
 ```powershell
