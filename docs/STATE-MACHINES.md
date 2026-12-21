@@ -641,6 +641,13 @@ There is no automatic redial. The next user action can open a new socket.
   Watch selects up to two current video publication IDs and their display
   audio. Stop, departure and publication loss remove selections. A new
   publication requires a fresh choice. Leaving closes the viewer permanently.
+- [Screen quality](../web/src/features/voice/share-quality-machine.ts)
+  starts automatic for each subscription. Five percent packet loss in a
+  video interval limits that screen. The same loss on any active microphone
+  limits all automatic screens. Three consecutive video samples with at
+  most one percent loss lift the cap. A sample needs at least ten packets.
+  Manual saving keeps the low layer until Auto. Removing the subscription
+  discards the monitor. A delayed sample cannot affect a replacement.
 - [Browser media](../web/src/features/voice/voice-machine.ts) joins muted.
   A manual action or push-to-talk press requests capture. Only the current
   request can open the microphone. Release, loss of focus in push-to-talk,

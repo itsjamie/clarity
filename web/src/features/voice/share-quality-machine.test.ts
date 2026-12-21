@@ -1,0 +1,40 @@
+import { expect, it } from 'vitest';
+import { adapt, interval, type ShareQuality } from './share-quality-machine';
+
+const auto: ShareQuality = { kind: 'auto' };
+const good = { kind: 'sample', speech: false, loss: 0.01 } as const;
+
+it('limits a lossy screen and waits for three consecutive healthy windows', () => {
+  const limited = adapt(auto, { ...good, loss: 0.05 });
+  expect(limited).toEqual({ kind: 'limited', reason: 'video', healthy: 0 });
+  const recovering = adapt(adapt(limited, good), good);
+  expect(recovering).toMatchObject({ kind: 'limited', healthy: 2 });
+  expect(adapt(recovering, { ...good, loss: undefined })).toEqual(limited);
+  expect(adapt(recovering, { ...good, loss: 0.02 })).toEqual(limited);
+  expect(adapt(recovering, good)).toEqual(auto);
+  expect(adapt(auto, good)).toBe(auto);
+});
+
+it('protects speech even without video samples and preserves manual savings', () => {
+  const pressure = { kind: 'sample', speech: true } as const;
+  const limited = adapt(auto, pressure);
+  expect(limited).toEqual({ kind: 'limited', reason: 'speech', healthy: 0 });
+  expect(adapt(limited, { kind: 'auto' })).toBe(limited);
+  const low = adapt(limited, { kind: 'saving' });
+  expect(low.kind).toBe('saving');
+  expect(adapt(low, good)).toBe(low);
+  expect(adapt(low, pressure)).toBe(low);
+  expect(adapt(low, { kind: 'auto' })).toEqual(auto);
+});
+
+it('reports interval rates without attributing counter resets or tiny samples to loss', () => {
+  const before = { timestamp: 100, ssrc: 1, packetsReceived: 20, packetsLost: 1, bytesReceived: 10, framesDecoded: 4 };
+  const now = { timestamp: 2100, ssrc: 1, packetsReceived: 115, packetsLost: 6, bytesReceived: 250010, framesDecoded: 64 };
+  expect(interval(now, before)).toEqual({ fps: 30, kbps: 1000, loss: 0.05 });
+  expect(interval(now)).toEqual({});
+  for (const change of [{ timestamp: 50 }, { timestamp: 15000 }, { ssrc: 2 }, { packetsReceived: 0 }, { bytesReceived: 0 }]) {
+    expect(interval({ ...now, ...change }, before)).toEqual({});
+  }
+  expect(interval({ ...now, packetsReceived: 21 }, before).loss).toBeUndefined();
+  expect(interval({ ...now, packetsLost: 0 }, before).loss).toBe(0);
+});

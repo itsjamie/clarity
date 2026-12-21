@@ -483,20 +483,23 @@ test('private voice forced relay rotates credentials in place and reauthorizes a
   }
 });
 
+const qualityLab = process.env.CLARITY_VOICE_QUALITY === '1';
+
 type DisplayWindow = Window & { displays: MediaStreamTrack[] };
 
 // Substitute only the OS picker. The encoder, SFU, subscriptions and decoders
 // are real. A moving counter keeps frames flowing even on a static background.
 async function installDisplay(user: Page, color: string) {
-  await user.evaluate(background => {
+  await user.evaluate(({ background, detailed }) => {
     const w = window as unknown as DisplayWindow;
     w.displays = [];
     navigator.mediaDevices.getDisplayMedia = options => {
       const canvas = document.createElement('canvas');
-      canvas.width = 640;
-      canvas.height = 360;
+      canvas.width = detailed ? 1920 : 640;
+      canvas.height = detailed ? 1080 : 360;
+      const motion = detailed && background === 'lime';
       const ctx = canvas.getContext('2d')!;
-      const stream = canvas.captureStream(10);
+      const stream = canvas.captureStream(motion ? 30 : 10);
       const audio = options?.audio ? new AudioContext() : undefined;
       if (audio) {
         const sink = audio.createMediaStreamDestination();
@@ -519,10 +522,21 @@ async function installDisplay(user: Page, color: string) {
         ctx.fillStyle = 'white';
         ctx.font = '32px sans-serif';
         ctx.fillText('Frame ' + frame++, 20, 60);
-      }, 100);
+        if (detailed) {
+          ctx.fillStyle = 'white';
+          ctx.fillRect(32, 96, 320, 32);
+          ctx.fillStyle = 'black';
+          ctx.font = '14px monospace';
+          ctx.fillText('let count = items.length + 17;', 42, 116);
+          if (motion) {
+            ctx.fillStyle = 'white';
+            ctx.fillRect((frame * 17) % 1728, 280, 192, 512);
+          }
+        }
+      }, motion ? 33 : 100);
       return Promise.resolve(stream);
     };
-  }, color);
+  }, { background: color, detailed: qualityLab });
 }
 
 function liveDisplayTracks(user: Page) {
@@ -639,10 +653,65 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await expect(voiceVolume).toHaveValue(original);
     await expect.poll(() => sinks.evaluate(elements =>
       elements.some(element => element.srcObject && element.volume === 0 && element.muted))).toBe(true);
+    await second.getByLabel('Next capture').selectOption('motion');
     await second.getByRole('button', { name: 'Share screen', exact: true }).click();
     const secondAccount = await watchNewShare(viewer);
     await decodedScreen(viewer, secondAccount, 1);
     await decodedScreen(viewer, firstAccount, 0);
+    const quality = viewer.getByLabel('Screen quality for ' + firstAccount);
+    const resolution = (name: string) => viewer.getByLabel('Screen from ' + name)
+      .evaluate((video: HTMLVideoElement) => [video.videoWidth, video.videoHeight]);
+    await expect.poll(() => resolution(firstAccount)).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
+    if (qualityLab) {
+      const contrast = await viewer.getByLabel('Screen from ' + firstAccount).evaluate((video: HTMLVideoElement) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 32;
+        const ctx = canvas.getContext('2d')!;
+        ctx.drawImage(video, 32, 96, 320, 32, 0, 0, 320, 32);
+        const actual = ctx.getImageData(0, 0, 320, 32).data;
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, 320, 32);
+        ctx.fillStyle = 'black';
+        ctx.font = '14px monospace';
+        ctx.fillText('let count = items.length + 17;', 10, 20);
+        const reference = ctx.getImageData(0, 0, 320, 32).data;
+        let ink = 0;
+        let error = 0;
+        for (let i = 0; i < reference.length; i += 4) {
+          ink += 255 - reference[i]!;
+          error += Math.abs(reference[i]! - actual[i]!);
+        }
+        return 1 - error / ink;
+      });
+      await expect.poll(() => resolution(secondAccount)).toEqual([1920, 1080]);
+      const motion = viewer.getByLabel('Screen from ' + secondAccount);
+      await viewer.bringToFront();
+      await motion.scrollIntoViewIfNeeded();
+      const motionFps = await motion.evaluate(async (video: HTMLVideoElement) => {
+        const start = performance.now();
+        let frames = 0;
+        const count = () => {
+          frames++;
+          handle = video.requestVideoFrameCallback(count);
+        };
+        let handle = video.requestVideoFrameCallback(count);
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        video.cancelVideoFrameCallback(handle);
+        return frames * 1000 / (performance.now() - start);
+      });
+      console.log('1080p normalized glyph fidelity', contrast.toFixed(3), 'motion fps', motionFps.toFixed(1));
+      expect(contrast).toBeGreaterThan(0.80);
+      expect(motionFps).toBeGreaterThan(20);
+      expect(await resolution(secondAccount)).toEqual([1920, 1080]);
+    }
+    await quality.selectOption('saving');
+    await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual(qualityLab ? [960, 540] : [320, 180]);
+    await expect(viewer.getByLabel('Screen statistics for ' + firstAccount))
+      .toHaveText(qualityLab ? /960x540.*fps.*kbps/ : /320x180.*fps.*kbps/, { timeout: 12_000 });
+    await expect.poll(() => resolution(secondAccount)).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
+    await quality.selectOption('auto');
+    await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
     await expect(listener.getByRole('button', { name: /^Watch / })).toHaveCount(2);
     const videoBytes = await listener.evaluate(async () => {
       let bytes = 0;

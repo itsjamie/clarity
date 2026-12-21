@@ -194,16 +194,20 @@ export class VoiceEngine {
     const manager = session.room.engine.pcManager;
     if (!manager) return;
     let path: VoicePath = 'unknown';
+    const sample = session.viewer.sampler();
+    let reports: RTCStatsReport[] = [];
     try {
-      const reports = await Promise.all([manager.publisher.getStats(), manager.subscriber?.getStats()]);
-      path = voicePath(reports.filter((r): r is RTCStatsReport => r !== undefined));
+      const results = await Promise.all([manager.publisher.getStats(), manager.subscriber?.getStats()]);
+      reports = results.filter((r): r is RTCStatsReport => r !== undefined);
+      path = voicePath(reports);
     } catch {
       // A retiring transport may no longer expose statistics.
     }
     if (this.#session !== session) return;
-    const timer = setTimeout(() => void this.#measurePath(session), 5000);
+    sample?.(reports);
+    const timer = setTimeout(() => void this.#measurePath(session), sample ? 2000 : 5000);
     session.cancel.signal.onabort = () => clearTimeout(timer);
-    if (path !== session.path) {
+    if (sample || path !== session.path) {
       session.path = path;
       this.#emit();
     }
@@ -361,7 +365,7 @@ export class VoiceEngine {
       // the old RTP stream. Swap only the user-provided input instead.
       if (!session.publication) {
         const publishing = local.publishTrack(track, {
-          source: Track.Source.Microphone, dtx: true, red: true, audioPreset: { maxBitrate: 32_000 },
+          source: Track.Source.Microphone, dtx: true, red: true, audioPreset: { maxBitrate: 32_000, priority: 'high' },
         });
         session.publication = publishing;
         try {
@@ -450,6 +454,11 @@ export class VoiceEngine {
   watch(id: string, enable: boolean) {
     if (this.#state.kind !== 'connected') return;
     this.#session?.viewer.watch(id, enable);
+    this.#emit();
+  }
+
+  screenQuality(id: string, choice: 'auto' | 'saving') {
+    this.#session?.viewer.quality(id, choice);
     this.#emit();
   }
 

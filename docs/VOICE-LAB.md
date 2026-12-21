@@ -123,7 +123,22 @@ Set `CLARITY_VOICE_TEN=1` to isolate the ten-profile test. Two synthetic
 checks decoded colors and advancing frames, independent volume controls,
 zero inbound video bytes for an unselected listener, source replacement,
 presenter departure and voice continuity. Picture-in-picture runs where
-Chromium exposes it. This does not measure desktop legibility or gaming load.
+Chromium exposes it. One viewer requests the lower layer on the first
+screen, checks decoded dimensions and statistics, checks full size on the
+second screen, then restores Auto.
+
+For a more demanding local check, set both `CLARITY_VOICE_TEN=1` and
+`CLARITY_VOICE_QUALITY=1`. The ten profiles share two 1920 × 1080 sources.
+The Text source includes 14 px monospace text. The test compares a decoded
+crop with the original rendering, subtracting the absolute red-channel
+pixel error divided by the reference ink intensity from one. It requires
+a score above 0.80. The Motion source moves a rectangle at a requested
+30 fps. The foreground viewer must present over 20 frames per second
+over three seconds, with full resolution checked at both ends. The lab
+uses browser frame callbacks and scrolls the video into view to avoid
+background rendering suppression. These thresholds describe this synthetic
+check only. Real desktop legibility, sustained gaming load and WAN loss
+still need separate measurements.
 
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example

@@ -252,9 +252,15 @@ do not establish a public concurrency or bandwidth guarantee.
   bytes. The lab covered pause, resume, source change, unsubscribe,
   presenter departure and stop. Native microphone subscription and
   recovery passed the separate interoperability lab.
+- [x] Phase 4 browser quality and diagnostics. In the [local voice lab](VOICE-LAB.md#opt-in-clarity-integration)
+  one screen dropped from 1920 × 1080 to 960 × 540 and returned to full
+  resolution. The second stayed full size at the comparison point. With
+  ten profiles the foreground Motion sample presented 28.7 fps over three
+  seconds. The Text crop scored 0.927. Synthetic counter tests cover
+  microphone and video loss, stale samples and recovery.
 - [ ] Phase 4. Verify picture-in-picture on a supported desktop and
-  real window audio isolation. Add native group publishing and viewing,
-  per-stream quality controls and diagnostics. Measure text, motion and
+  real window audio isolation. Add native group publishing and viewing
+  with per-stream quality and diagnostics. Measure text, motion and
   voice under gaming load and constrained bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.

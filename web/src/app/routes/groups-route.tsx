@@ -1100,6 +1100,23 @@ function ShareControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
             <strong>{name}</strong>
             {screen.paused ? <p>Screen paused</p> : screen.track
               ? <SharedScreen track={screen.track} name={name} /> : <p role="status">Connecting to screen...</p>}
+            <label className="shell-field">Screen quality
+              <select aria-label={'Screen quality for ' + name} value={screen.quality.kind === 'saving' ? 'saving' : 'auto'}
+                onChange={event => engine.screenQuality(screen.id, event.target.value === 'saving' ? 'saving' : 'auto')}>
+                <option value="auto">Auto</option>
+                <option value="saving">Save bandwidth</option>
+              </select>
+            </label>
+            {screen.quality.kind === 'limited' && <span>{screen.quality.reason === 'speech'
+              ? 'Reduced to protect voice' : 'Reduced after video loss'}</span>}
+            {!screen.paused && screen.stats && <p className="shell-panel__note" aria-label={'Screen statistics for ' + name}>
+              {[
+                screen.stats.width && screen.stats.height && screen.stats.width + 'x' + screen.stats.height,
+                screen.stats.fps !== undefined && screen.stats.fps + ' fps',
+                screen.stats.kbps !== undefined && screen.stats.kbps + ' kbps',
+                screen.stats.loss !== undefined && (100 * screen.stats.loss).toFixed(1) + '% loss',
+              ].filter(Boolean).join(' / ')}
+            </p>}
             {screen.hasAudio && <label className="groups-volume">Screen audio
               <input type="range" aria-label={'Screen volume for ' + name} min="0" max="100" value={screen.volume}
                 onChange={event => engine.screenVolume(screen.id, event.target.valueAsNumber)} />

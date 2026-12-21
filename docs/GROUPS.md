@@ -402,6 +402,15 @@ mixes. **Pop out** uses browser picture-in-picture where available. Closing
 it returns to inline playback. **Stop watching** releases that subscription.
 Choose Watch again after the presenter changes sources. Leaving or losing
 the call stops sharing and clears selections. Recovery never resumes them.
+
+Each watched screen starts on **Auto**. Choose **Save bandwidth** to
+request a smaller layer where the publisher supports one. Auto also
+reduces the requested quality when packets are lost. Microphone loss
+affects both screens. Video loss affects only that screen. The relay can
+lower the delivered quality further. The readout shows received dimensions,
+decoded frames per second, incoming video payload rate and packet loss
+when available. These measurements stay on your device.
+
 Native group calls currently support voice only. Upgrade older native
 clients before enabling shares to avoid automatic screen downloads.
 - The SFU operator can access the audio. Avoid sharing system audio in

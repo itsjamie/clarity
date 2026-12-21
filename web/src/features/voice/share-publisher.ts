@@ -92,8 +92,8 @@ export class SharePublisher {
         if (this.#capture !== capture) return;
         const participant = this.#room.localParticipant;
         capture.publications.push(await participant.publishTrack(video, {
-          source: Track.Source.ScreenShare,
-          screenShareEncoding: { maxBitrate: fps === 60 ? 6_000_000 : 4_000_000, maxFramerate: fps },
+          source: Track.Source.ScreenShare, simulcast: true,
+          screenShareEncoding: { priority: 'low', maxBitrate: fps === 60 ? 6_000_000 : 4_000_000, maxFramerate: fps },
           degradationPreference: profile === 'text' ? 'maintain-resolution' : 'maintain-framerate',
         }));
         if (this.#capture !== capture) return;
