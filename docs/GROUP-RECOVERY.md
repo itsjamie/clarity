@@ -150,6 +150,11 @@ test "$restored" = "$digest"
    Reconcile changes with the operator's incident record, retire outstanding
    invitations and recovery codes and reapply removals **before** opening
    access. Keep the service private if you cannot establish current access.
+   A restored member can download an old file immediately with its message
+   ID, even without a new invitation. For a designated test account removed
+   after the backup, repeat the denial checks after reapplying the removal
+   and after restarting. Check history, search and a direct file request.
+   Use a permitted account to confirm the same file is still available.
 5. If migration or validation fails, retain the failed volume for private
    diagnosis. Fix the cause, then retry on another fresh restoration.
    For rollback use the previous verified image and the untouched
@@ -177,6 +182,18 @@ The Rust tests also
 exercise SQLite's page limit, an open write transaction, schema conflict,
 migration retry, rollback and access checks. These checks do not verify
 the operator's off-host keys or replace an actual release rehearsal.
+
+### Authenticated recovery drill
+
+Run `cargo test --locked -p clarity-server --test presence restored_access`.
+The [test](../crates/clarity-server/tests/presence/recovery.rs) signs in
+four disposable identities over loopback. It snapshots the live database
+with the CLI, bans a second member, shuts down, verifies the snapshot and
+restores it to a new file. A ban recorded before the backup still applies.
+The later ban only takes effect on the restored server when a moderator
+reapplies it. The test checks an existing connection, fresh sign-ins,
+file access by message ID and a second restart. No production data or
+credentials are required.
 
 ### Disposable Compose recovery drill
 

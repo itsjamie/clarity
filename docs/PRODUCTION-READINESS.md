@@ -599,6 +599,14 @@ do not establish a public concurrency or bandwidth guarantee.
   tests failed safely at 64 KiB and succeeded on retry at 8 MiB.
   These were temporary glibc images, with no public ingress, user accounts
   or signed bundles. Permission checks inspected stored rows only.
+- [x] Phase 6. [Authenticated recovery](GROUP-RECOVERY.md#authenticated-recovery-drill).
+  Four Windows loopback identities exercised a live CLI backup and fresh
+  restore. The owner could rename the group and the moderator could invite
+  and ban but could not rename it. A prior ban denied invitation redemption,
+  history, search and a file request using the original message ID. A later
+  ban needed replay. Until then the member could read and download again.
+  After replay both bans survived a restart and the moderator still received
+  the original file bytes. These checks used synthetic identities and data.
 - [ ] Phase 6. Rehearse a clean host with the operator's encrypted backup and actual
   previous and candidate release images through Compose. Reconcile access
   changes after the snapshot before reopening. Verify scheduling and

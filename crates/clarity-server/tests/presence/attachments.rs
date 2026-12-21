@@ -1,6 +1,9 @@
 use super::*;
 use clarity_protocol::{FileAction, FileRequest, FileResponse};
 
+#[path = "recovery.rs"]
+mod recovery;
+
 async fn open(server: &TestServer, who: &Identity, request: &FileRequest) -> ClientWebSocket {
     let mut socket = hello_with_query(server, who, IDENTITY_CONTEXT_GROUPS, "?transfer=1").await;
     assert!(matches!(
