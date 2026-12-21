@@ -626,6 +626,38 @@ lab check above. The original runs predate that check. Both timing
 experiments were removed pending evidence of a voice-safe improvement.
 The small sample cannot establish the cause of the loss.
 
+#### Continuous audio on the staging relay
+
+At `ca70f2e`, two fresh groups each joined ten Chromium profiles on
+one Windows computer. The isolated Linux app embedded the test build
+with the same-origin audio meter. Each LiveKit 1.14.1 instance used
+the voice overlay's congestion settings with the indicated probe mode.
+Both calls recovered nine incoming microphones after UDP route loss.
+The viewer reopened both screens and its own microphone before the
+minute at 1.2 Mbps. Both meters read the 200 ms reference as 197 ms.
+
+| Probe | Passing intervals per window | Completed Motion freezes | Intervals without new Text | Peak mic / display concealment | Recovery |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Media | 3, 5, 5, 6, 5 | 9.18 s | 2 | 3.0% / 2.9% | 10.13 s |
+| Padding | 2, 5, 6, 5, 5 | 5.65 s | 4 | 5.4% / 5.5% | 12.12 s |
+
+All nine microphones and display sound advanced in every capped
+interval. The longest quiet run was 8 ms for both sources in both
+calls. Microphones lost 142 packets with media probes and 129 with
+padding. Peak sampled microphone jitter was 8 ms and 10 ms respectively.
+Both passed the per-track concealment check. The continuous source
+differs from the default sweep in earlier trials.
+
+With media probes, the number of automatically limited screens rose
+from zero or one to two in capped intervals 9, 14, 19, 23 and 27.
+Those five intervals accounted for 5.05 s of completed Motion freezes.
+With padding, the equivalent intervals were 12, 25 and 30, accounting
+for 2.78 s. Freeze counters update when playback resumes. These timings
+alone cannot show whether an upgrade caused the freeze. One call per
+mode on a shared client network is insufficient to change the default.
+The disposable containers, image, network, files and tunnel were
+removed. The existing staging app passed its readiness probe.
+
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example
 `127.0.0.1:17880`), `VOICE_API_KEY` to the issuer and

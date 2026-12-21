@@ -530,10 +530,14 @@ do not establish a public concurrency or bandwidth guarantee.
   in a ten-profile Chromium call under a minute of congestion. The
   longest quiet run was 8 ms on both microphone and display audio.
   This synthetic loopback check leaves real device quality open.
+- [x] Phase 4. [Both staging probe modes](VOICE-LAB.md#continuous-audio-on-the-staging-relay)
+  passed five consecutive windows and the per-track concealment checks
+  at `ca70f2e`. Both had 8 ms peak quiet runs on continuous synthetic
+  input. All ten browsers shared one Windows machine.
 - [ ] Phase 4. Make sustained congestion handling reliable. An earlier
-  media run missed a window. The repeat recorded 15.73 seconds of
-  freezes during the minute-long cap. Recheck both modes with the new
-  per-microphone concealment limit and independent client networks.
+  media run missed a window. The latest minute-long caps still recorded
+  9.18 seconds of Motion freezes with media and 5.65 with padding.
+  Check layer changes around stalls and repeat on independent networks.
 - [x] Browser invitation controls during polling. A pending list request
   could swallow clicks on an enabled button. Route tests cover preserved
   input and expiry, and Chromium verified exactly one invitation issued
