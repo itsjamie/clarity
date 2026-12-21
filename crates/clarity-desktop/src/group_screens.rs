@@ -1,4 +1,4 @@
-use super::{Peer, RemoteScreen, VoiceCommand, VoicePeer, WATCH_LIMIT};
+use super::{Peer, RemoteScreen, VoiceCommand, VoicePeer, Volume, WATCH_LIMIT};
 use std::{sync::Arc, time::Duration};
 
 /// Each subscription starts inline. Pop out opens an immediate viewport.
@@ -21,32 +21,95 @@ impl Placement {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub(super) struct Display {
     placement: Placement,
     texture: Option<egui::TextureHandle>,
+    sound: Volume,
 }
 
 impl Display {
     pub(super) fn restore(previous: Option<&Peer>, next: &RemoteScreen) -> Self {
+        let level = match next {
+            RemoteScreen::Watching { volume, .. } => *volume,
+            _ => 100,
+        };
         if let Some(peer) = previous
-            && let RemoteScreen::Watching { sid, frames, .. } = &peer.member.screen
+            && let RemoteScreen::Watching {
+                sid,
+                frames,
+                audio: old,
+                volume,
+                ..
+            } = &peer.member.screen
             && let RemoteScreen::Watching {
                 sid: new,
                 frames: sink,
                 paused,
+                audio,
+                ..
             } = next
             && sid == new
             && Arc::ptr_eq(frames, sink)
         {
             let mut display = peer.display.clone();
+            if old != audio || *volume != level {
+                display.sound.restore(f64::from(level) / 100.0);
+            }
             if *paused {
                 display.texture = None;
                 sink.lock().expect("screen frames").take();
             }
             return display;
         }
-        Self::default()
+        Self {
+            placement: Placement::Inline,
+            texture: None,
+            sound: Volume::Playing(level),
+        }
+    }
+
+    fn audio_controls(&mut self, ui: &mut egui::Ui, member: &VoicePeer) -> Option<VoiceCommand> {
+        let RemoteScreen::Watching {
+            audio: Some(track),
+            frames,
+            ..
+        } = &member.screen
+        else {
+            return None;
+        };
+        ui.push_id((Arc::as_ptr(frames), track), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Screen audio");
+                let muted = matches!(self.sound, Volume::Muted(_));
+                let mut value = self.sound.percent();
+                let slider = ui.add_enabled(
+                    !muted,
+                    egui::Slider::new(&mut value, 0..=100).show_value(false),
+                );
+                ui.label(format!("{value}%"));
+                let level = if ui
+                    .button(if muted {
+                        "Unmute screen"
+                    } else {
+                        "Mute screen"
+                    })
+                    .clicked()
+                {
+                    self.sound.toggle()
+                } else if slider.changed() || matches!(self.sound, Volume::Dragging(_)) {
+                    self.sound.set(value, slider.dragged())?
+                } else {
+                    return None;
+                };
+                Some(VoiceCommand::ScreenVolume {
+                    peer: member.clone(),
+                    percent: (level * 100.0).round() as u16,
+                })
+            })
+            .inner
+        })
+        .inner
     }
 
     fn paint(&self, ui: &mut egui::Ui, paused: bool, bounds: egui::Vec2) {
@@ -79,6 +142,7 @@ impl Display {
             sid,
             paused,
             frames,
+            ..
         } = &member.screen
         else {
             return;
@@ -132,7 +196,11 @@ impl Display {
     }
 }
 
-pub(super) fn gallery(ui: &mut egui::Ui, peers: &mut [Peer]) -> usize {
+pub(super) fn gallery(
+    ui: &mut egui::Ui,
+    peers: &mut [Peer],
+    mut send: impl FnMut(VoiceCommand) -> bool,
+) -> Option<usize> {
     let mut screens = peers
         .iter_mut()
         .filter(|peer| matches!(peer.member.screen, RemoteScreen::Watching { .. }))
@@ -141,15 +209,21 @@ pub(super) fn gallery(ui: &mut egui::Ui, peers: &mut [Peer]) -> usize {
     let count = screens.len();
     if count > 0 {
         ui.small(format!(
-            "Watching {count} of {WATCH_LIMIT} possible screens. Video only."
+            "Watching {count} of {WATCH_LIMIT} possible screens."
         ));
         ui.columns(count, |columns| {
             for (column, peer) in columns.iter_mut().zip(&mut screens) {
                 peer.display.show(column, &peer.member);
+                if let Some(command) = peer.display.audio_controls(column, &peer.member)
+                    && !send(command)
+                {
+                    return None;
+                }
             }
-        });
+            Some(())
+        })?;
     }
-    count
+    Some(count)
 }
 
 pub(super) fn controls(ui: &mut egui::Ui, peer: &VoicePeer, space: bool) -> Option<VoiceCommand> {
@@ -178,6 +252,40 @@ mod tests {
     use crate::groups::group_voice::{RemoteMic, roster};
 
     #[test]
+    fn late_audio_preserves_mic_activity_and_replacement_cancels_only_the_screen_drag() {
+        let frames = clarity_client::FrameSink::default();
+        let peer = |audio: Option<&str>, volume| VoicePeer {
+            sid: "participant".into(),
+            code: "friend".into(),
+            microphone: RemoteMic::Open,
+            screen: RemoteScreen::Watching {
+                sid: "video".into(),
+                paused: false,
+                frames: frames.clone(),
+                audio: audio.map(str::to_owned),
+                volume,
+            },
+        };
+        let mut rows = roster(&[], vec![peer(None, 100)]);
+        rows[0].activity.sample(std::time::Instant::now());
+        rows[0].volume = Volume::Muted(80);
+        let mut first = roster(&rows, vec![peer(Some("one"), 60)]);
+        assert_eq!(first[0].activity, rows[0].activity);
+        assert_eq!(first[0].display.sound, Volume::Playing(60));
+        assert_eq!(first[0].display.sound.set(23, true), None);
+        let during = roster(&first, vec![peer(Some("one"), 60)]);
+        assert_eq!(during[0].display.sound, Volume::Dragging(23));
+        let mut next = roster(&during, vec![peer(Some("two"), 60)]);
+        assert_eq!(next[0].display.sound, Volume::Playing(60));
+        assert_eq!(next[0].display.sound.toggle(), 0.0);
+        let removed = roster(&next, vec![peer(None, 0)]);
+        let mut returned = roster(&removed, vec![peer(Some("three"), 0)]);
+        assert_eq!(returned[0].display.sound, Volume::Muted(60));
+        assert_eq!(returned[0].display.sound.toggle(), 0.6);
+        assert_eq!(returned[0].volume, Volume::Muted(80));
+    }
+
+    #[test]
     fn simultaneous_screens_upload_separate_textures_and_pause_clears_only_one() {
         let peer = |sid: &str| VoicePeer {
             sid: sid.into(),
@@ -185,6 +293,8 @@ mod tests {
             microphone: RemoteMic::Silent,
             screen: RemoteScreen::Watching {
                 sid: format!("video-{sid}"),
+                audio: Some(format!("audio-{sid}")),
+                volume: 100,
                 paused: false,
                 frames: Arc::new(std::sync::Mutex::new(Some(clarity_client::VideoFrame {
                     width: 2,
@@ -198,7 +308,10 @@ mod tests {
         let mut rows = roster(&[], vec![first.clone(), second.clone()]);
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            assert_eq!(gallery(ui, &mut rows), 2)
+            assert_eq!(
+                gallery(ui, &mut rows, |_| panic!("unexpected command")),
+                Some(2)
+            )
         });
         output.textures_delta.clear();
         let texture = |row: &Peer| row.display.texture.as_ref().unwrap().id();
@@ -222,6 +335,8 @@ mod tests {
             microphone: RemoteMic::Silent,
             screen: RemoteScreen::Watching {
                 sid: "video".into(),
+                audio: None,
+                volume: 100,
                 paused,
                 frames,
             },

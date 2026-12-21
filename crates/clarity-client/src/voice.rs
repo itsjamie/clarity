@@ -46,6 +46,7 @@ pub use press::{VoicePress, VoiceRelease, voice_press};
 
 pub enum VoiceCommand {
     Watch { peer: VoicePeer, enable: bool },
+    ScreenVolume { peer: VoicePeer, percent: u16 },
     Hold(VoicePress),
     Unmute,
     Mute,
@@ -156,25 +157,47 @@ impl Roster {
         subscribe
     }
 
-    async fn apply(
-        &mut self,
-        socket: &mut Socket,
-        participants: Vec<lk::ParticipantInfo>,
-    ) -> Result<Vec<VoicePeer>> {
-        let track_sids = self.update(participants);
-        if !track_sids.is_empty() {
-            send(
-                socket,
-                Out::Subscription(lk::UpdateSubscription {
-                    track_sids,
-                    subscribe: true,
-                    ..Default::default()
-                }),
-            )
-            .await?;
-        }
-        Ok(self.peers.values().map(|(peer, _)| peer.clone()).collect())
+    fn snapshot(&self) -> Vec<VoicePeer> {
+        self.peers.values().map(|(peer, _)| peer.clone()).collect()
     }
+
+    async fn reconcile_screens(
+        &self,
+        socket: &mut Socket,
+        receiver: &VoiceReceiver,
+        prior: Vec<String>,
+    ) -> Result<()> {
+        self.routes(receiver);
+        let current = self.screen_tracks();
+        for (subscribe, from, other) in [(false, &prior, &current), (true, &current, &prior)] {
+            let changed = from
+                .iter()
+                .filter(|id| !other.contains(id))
+                .cloned()
+                .collect();
+            subscriptions(socket, changed, subscribe).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn subscriptions(
+    socket: &mut Socket,
+    track_sids: Vec<String>,
+    subscribe: bool,
+) -> Result<()> {
+    if !track_sids.is_empty() {
+        send(
+            socket,
+            Out::Subscription(lk::UpdateSubscription {
+                track_sids,
+                subscribe,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,6 +214,8 @@ pub enum VoiceEvent {
         peer: VoicePeer,
         at: std::time::Instant,
     },
+    /// Audibility on a selected display track in the synthetic lab.
+    ScreenSound,
     Audio {
         peer: VoicePeer,
         at: std::time::Instant,
@@ -667,9 +692,8 @@ async fn run(
             local: join.participant.ok_or(INVALID)?.sid,
             peers: Default::default(),
         };
-        events.emit(VoiceEvent::Roster(
-            roster.apply(&mut socket, join.other_participants).await?,
-        ));
+        subscriptions(&mut socket, roster.update(join.other_participants), true).await?;
+        events.emit(VoiceEvent::Roster(roster.snapshot()));
         drive(
             &mut socket,
             ice,
@@ -978,6 +1002,7 @@ async fn drive(
         VoiceReceiver::with_relay_policy(&ice, output, force_relay).map_err(|_| Failure::Audio)?;
     // Do not play a single frame before restored preferences are installed.
     receiver.set_deafened(true);
+    roster.routes(&receiver);
     let (port, mut commands) = mpsc::channel(4);
     let mut call = Call::Joining(Instant::now() + WAIT);
     let mut heartbeat = Heartbeat::default();
@@ -1108,24 +1133,16 @@ async fn drive(
                     }));
                 }
                 VoiceCommand::Watch { peer, enable } => {
-                    if let Some(track) = roster.watch(&peer, enable) {
-                        receiver.set_screens(roster.screens());
-                        send(
-                            socket,
-                            Out::Subscription(lk::UpdateSubscription {
-                                track_sids: vec![track],
-                                subscribe: enable,
-                                ..Default::default()
-                            }),
-                        )
-                        .await?;
-                        events.emit(VoiceEvent::Roster(
-                            roster
-                                .peers
-                                .values()
-                                .map(|(peer, _)| peer.clone())
-                                .collect(),
-                        ));
+                    let prior = roster.screen_tracks();
+                    if roster.watch(&peer, enable).is_some() {
+                        roster.reconcile_screens(socket, &receiver, prior).await?;
+                        events.emit(VoiceEvent::Roster(roster.snapshot()));
+                    }
+                }
+                VoiceCommand::ScreenVolume { peer, percent } => {
+                    if roster.screen_volume(&peer, percent) {
+                        roster.routes(&receiver);
+                        events.emit(VoiceEvent::Roster(roster.snapshot()));
                     }
                 }
                 VoiceCommand::Volume { peer, level } => {
@@ -1239,6 +1256,10 @@ async fn drive(
                             peer: peer.clone(),
                             at,
                         });
+                    } else if roster.peers.values().any(|(peer, _)| {
+                        matches!(&peer.screen, RemoteScreen::Watching { audio: Some(id), .. } if id == &track)
+                    }) {
+                        events.emit(VoiceEvent::ScreenSound);
                     }
                 }
                 VoiceRxEvent::TransportLost => return Err(LOST),
@@ -1254,8 +1275,11 @@ async fn drive(
                             receiver.set_volume(&p.sid, 1.0);
                         }
                     }
-                    let peers = roster.apply(socket, update.participants).await?;
-                    receiver.set_screens(roster.screens());
+                    let prior = roster.screen_tracks();
+                    let microphones = roster.update(update.participants);
+                    roster.reconcile_screens(socket, &receiver, prior).await?;
+                    subscriptions(socket, microphones, true).await?;
+                    let peers = roster.snapshot();
                     events
                         .playback
                         .lock()

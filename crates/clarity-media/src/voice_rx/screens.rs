@@ -29,6 +29,15 @@ fn identity(msid: &str) -> Option<(String, String)> {
     Some((peer.to_owned(), track.to_owned()))
 }
 
+pub(super) fn publication(media: &gstreamer_sdp::SDPMediaRef) -> Option<(String, String)> {
+    media.attribute_val("msid").and_then(identity).or_else(|| {
+        media
+            .attributes()
+            .filter(|a| a.key() == "ssrc")
+            .find_map(|a| identity(a.value()?.split_once(" msid:")?.1))
+    })
+}
+
 impl Screens {
     pub(super) fn select(&self, mut selected: Vec<Selection>) {
         selected.truncate(2);
@@ -43,12 +52,7 @@ impl Screens {
                 if media.media() != Some("video") {
                     return None;
                 }
-                let track = media.attribute_val("msid").and_then(identity).or_else(|| {
-                    media
-                        .attributes()
-                        .filter(|a| a.key() == "ssrc")
-                        .find_map(|a| identity(a.value()?.split_once(" msid:")?.1))
-                });
+                let track = publication(media);
                 Some((line as u32, track))
             })
             .collect();

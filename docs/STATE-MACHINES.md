@@ -595,6 +595,11 @@ There is no automatic redial. The next user action can open a new socket.
   settings. The [publisher](../crates/clarity-media/src/voice_tx.rs)
   gates audio before suspending capture. Both reuse CandidateQueue to
   hold early ICE candidates until the remote description is installed.
+- [Native audio routing](../crates/clarity-media/src/voice_rx/audio.rs)
+  begins Direct for standalone playback. Installing a roster permanently
+  enters Group. Each pad binds once to its SDP line, participant and track.
+  New offers and roster updates silence unknown or retired bindings.
+  Screen audio uses its own gain and never feeds the speech indicator.
 
 - [Server admission](../crates/clarity-server/src/groups/voice.rs) starts in
   `Issued` after a membership check. A matching, unexpired token upgrades
@@ -635,6 +640,11 @@ There is no automatic redial. The next user action can open a new socket.
   current publications. Watching retains its frame slot across pause and
   resume. Stop requires the same slot and returns to Available. Replacement
   or removal retires the slot. Recovery never replays Watch.
+  A display audio publication follows its participant's selected video
+  even if it arrives later. Its level starts at 100% and survives audio
+  replacement. Pause silences playback without changing the stored level.
+  The desktop slider previews while dragging and sends on release.
+  Mute preserves the previous level. Audio replacement cancels a drag.
   [Media routing](../crates/clarity-media/src/voice_rx/screens.rs) checks
   both the latest subscriber offer and the selected participant and
   publication before delivering a decoded frame.

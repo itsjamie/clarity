@@ -224,6 +224,15 @@ while subscribed to both, then green and microphone samples after dropping
 blue. Neither switch required voice recovery. These checks use the same
 frame slots as the GUI. They do not open a desktop viewport.
 
+The red and blue sources include a synthetic 440 Hz tone. The native
+peer monitors decoded samples after each track's volume control.
+It mutes the screen and microphone separately, checks that only the other
+track remains audible, then deafens both while still receiving frames.
+The lab requires sound to return after undeafen, resume and source
+replacement. Stopping the blue subscription silences its audio while
+speech and green video continue. This does not exercise real speakers
+or verify which applications an OS picker includes.
+
 The native
 peer began listening with no publisher. After 21 seconds it requested
 fresh TURN credentials before starting the microphone pipeline. The

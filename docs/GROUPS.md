@@ -412,7 +412,7 @@ decoded frames per second, incoming video payload rate and packet loss
 when available. These measurements stay on your device.
 
 The [desktop client](NATIVE-GROUPS.md#watch-a-screen) receives group
-screen video without shared computer audio. Upgrade older clients before
+screen video and optional shared computer audio. Upgrade older clients before
 enabling shares to avoid automatic screen downloads.
 - The SFU operator can access the audio. Avoid sharing system audio in
   another tab or application during calls. It may capture other speakers.

@@ -20,7 +20,9 @@ use std::{
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+mod audio;
 mod screens;
+use audio::{Binding, Routing};
 use screens::Screens;
 
 #[derive(Clone)]
@@ -111,6 +113,9 @@ enum OutputMode {
 struct Mix {
     mode: OutputMode,
     levels: HashMap<String, f64>,
+    routing: Routing,
+    lines: HashMap<u32, (String, String)>,
+    bindings: HashMap<String, Binding>,
 }
 
 impl Mix {
@@ -269,6 +274,22 @@ impl VoiceReceiver {
         self.screens.select(screens);
     }
 
+    /// Switch to exact LiveKit publication routing. Pass the complete
+    /// microphone and selected display audio lists, each keyed by participant
+    /// and track SID. Display audio volume is percent, independent of speech.
+    pub fn set_audio_routes(
+        &self,
+        microphones: Vec<(String, String)>,
+        screens: Vec<(String, String, u16)>,
+    ) {
+        self.update_mix(|mix| {
+            mix.routing = Routing::Group {
+                microphones,
+                screens,
+            }
+        });
+    }
+
     fn update_mix(&self, change: impl FnOnce(&mut Mix)) {
         change(&mut self.mix.lock().expect("voice mix"));
         for pad in self.peer.src_pads() {
@@ -278,8 +299,9 @@ impl VoiceReceiver {
                 .and_then(|e| e.downcast::<gst::Bin>().ok())
                 .and_then(|bin| bin.by_name("gain"))
             {
-                let sid = owner(&pad);
-                gain.set_property("volume", self.mix.lock().expect("voice mix").gain(&sid));
+                let name = pad.name();
+                let mix = self.mix.lock().expect("voice mix");
+                gain.set_property("volume", mix.branch_gain(name.as_str()));
             }
         }
     }
@@ -297,6 +319,7 @@ impl VoiceReceiver {
             return Err("Unsupported media in voice offer".into());
         }
         self.screens.offer(&message);
+        self.update_mix(|mix| mix.offer(&message));
         let offer = WebRTCSessionDescription::new(WebRTCSDPType::Offer, message);
         self.apply("set-remote-description", &offer).await?;
         {
@@ -428,6 +451,7 @@ fn wire(
     });
     let tx = events.clone();
     let weak = pipeline.downgrade();
+    let removed_mix = mix.clone();
     peer.connect_pad_added(move |_, pad| {
         if pad.direction() == gst::PadDirection::Src
             && let Some(pipe) = weak.upgrade()
@@ -441,6 +465,12 @@ fn wire(
     });
     let weak = pipeline.downgrade();
     peer.connect_pad_removed(move |_, pad| {
+        let name = pad.name();
+        removed_mix
+            .lock()
+            .expect("voice mix")
+            .bindings
+            .remove(name.as_str());
         if let Some(pipe) = weak.upgrade()
             && let Some(branch) = pipe.by_name(&branch_name(pad))
         {
@@ -506,13 +536,26 @@ fn attach(
     let branch = decoder(output)?;
     branch.set_property("name", branch_name(pad));
     let gain = branch.by_name("gain").ok_or(())?;
-    let sid = owner(pad);
-    crate::voice_speech::monitor(&branch, sid.clone(), events.clone())?;
-    if matches!(output, VoiceOutput::Test { .. }) {
-        monitor_audio(&gain, sid.clone(), events)?;
+    let line = pad
+        .property::<WebRTCRTPTransceiver>("transceiver")
+        .property::<u32>("mlineindex");
+    let participant = owner(pad);
+    let binding = mix.lock().expect("voice mix").binding(line, participant);
+    if let Some((sid, speech)) = binding.monitor() {
+        if speech {
+            crate::voice_speech::monitor(&branch, sid.to_owned(), events.clone())?;
+        }
+        if matches!(output, VoiceOutput::Test { .. }) {
+            monitor_audio(&gain, sid.to_owned(), events)?;
+        }
     }
     pipe.add(&branch).map_err(|_| ())?;
-    gain.set_property("volume", mix.lock().expect("voice mix").gain(&sid));
+    {
+        let name = pad.name();
+        let mut mix = mix.lock().expect("voice mix");
+        mix.bindings.insert(name.to_string(), binding);
+        gain.set_property("volume", mix.branch_gain(name.as_str()));
+    }
     let sink = branch.static_pad("sink").ok_or(())?;
     pad.link(&sink).map_err(|_| ())?;
     if output.echo() {

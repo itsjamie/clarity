@@ -65,7 +65,9 @@ fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
         .map(|member| {
             let prior = previous.iter().find(|p| p.member.same_participant(&member));
             let activity = prior
-                .filter(|p| p.member == member && member.microphone == RemoteMic::Open)
+                .filter(|p| {
+                    p.member.microphone == member.microphone && member.microphone == RemoteMic::Open
+                })
                 .map_or(Activity::Quiet, |p| p.activity);
             Peer {
                 display: screens::Display::restore(prior, &member.screen),
@@ -77,10 +79,12 @@ fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
         .collect()
 }
 
+/// Each microphone and each watched screen owns an independent volume.
 /// Playing starts at 100 percent. Dragging previews the slider until
 /// release. Set commits a change, mute sends zero and retains the last
 /// selected percent. Unmute restores it. No terminal states. A departed
-/// SID loses its settings when the next roster snapshot arrives.
+/// SID loses its settings when the next roster snapshot arrives. A screen
+/// keeps its settings across audio-track changes but drops unfinished drags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Volume {
     Playing(u16),
@@ -437,7 +441,7 @@ impl Panel {
                     session.talk.interrupt();
                     for peer in &mut session.peers {
                         peer.member.screen = RemoteScreen::None;
-                        peer.display = screens::Display::default();
+                        peer.display = screens::Display::restore(None, &peer.member.screen);
                         peer.volume.restore(session.call.level(&peer.member));
                     }
                     VoiceEvent::Recovering
@@ -554,7 +558,12 @@ impl Panel {
             if let Some(session) = self.session()
                 && !session.peers.is_empty()
             {
-                let watching = screens::gallery(ui, &mut session.peers);
+                let Some(watching) =
+                    screens::gallery(ui, &mut session.peers, |command| session.call.send(command))
+                else {
+                    self.transition(Action::Event(VoiceEvent::Ended));
+                    return;
+                };
                 let sent = egui::ScrollArea::vertical()
                     .id_salt("voice-participants")
                     .max_height(128.0)

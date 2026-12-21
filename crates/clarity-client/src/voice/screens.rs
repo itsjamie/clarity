@@ -7,6 +7,8 @@ pub const WATCH_LIMIT: usize = 2;
 /// A participant starts with None. A screen publication becomes Available.
 /// A matching Watch allocates one latest-frame slot. Participant updates
 /// retain it across SFU mute changes only for the same account and track.
+/// Late display audio follows only a watched video. Its independent
+/// volume survives audio changes and pause, and resets on a new Watch.
 /// Stop returns to Available. Replacement, removal and reconnect discard
 /// the selection. Old controls cannot affect a new publication or slot.
 #[derive(Clone, Default)]
@@ -16,11 +18,14 @@ pub enum RemoteScreen {
     Available {
         sid: String,
         paused: bool,
+        audio: Option<String>,
     },
     Watching {
         sid: String,
         paused: bool,
+        audio: Option<String>,
         frames: FrameSink,
+        volume: u16,
     },
 }
 
@@ -29,24 +34,35 @@ impl PartialEq for RemoteScreen {
         match (self, other) {
             (Self::None, Self::None) => true,
             (
-                Self::Available { sid, paused },
+                Self::Available { sid, paused, audio },
                 Self::Available {
                     sid: other,
                     paused: mute,
+                    audio: sound,
                 },
-            ) => sid == other && paused == mute,
+            ) => sid == other && paused == mute && audio == sound,
             (
                 Self::Watching {
                     sid,
                     paused,
                     frames,
+                    audio,
+                    volume,
                 },
                 Self::Watching {
                     sid: other,
                     paused: mute,
+                    audio: sound,
                     frames: slot,
+                    volume: level,
                 },
-            ) => sid == other && paused == mute && Arc::ptr_eq(frames, slot),
+            ) => {
+                sid == other
+                    && paused == mute
+                    && audio == sound
+                    && volume == level
+                    && Arc::ptr_eq(frames, slot)
+            }
             _ => false,
         }
     }
@@ -67,25 +83,90 @@ impl RemoteScreen {
         }) else {
             return Self::None;
         };
+        let audio = tracks
+            .iter()
+            .find(|t| {
+                t.source() == lk::TrackSource::ScreenShareAudio
+                    && t.r#type == i32::from(lk::TrackType::Audio)
+                    && !t.sid.is_empty()
+                    && t.sid.len() <= 128
+            })
+            .map(|t| t.sid.clone());
         if let Some(peer) = previous
             && peer.code == code
-            && let Self::Watching { sid, frames, .. } = &peer.screen
+            && let Self::Watching {
+                sid,
+                frames,
+                volume,
+                ..
+            } = &peer.screen
             && sid == &track.sid
         {
             return Self::Watching {
                 sid: sid.clone(),
                 paused: track.muted,
                 frames: frames.clone(),
+                audio,
+                volume: *volume,
             };
         }
         Self::Available {
             sid: track.sid.clone(),
+            audio,
             paused: track.muted,
         }
     }
 }
 
 impl Roster {
+    pub(super) fn screen_tracks(&self) -> Vec<String> {
+        let mut tracks = Vec::new();
+        for (peer, _) in self.peers.values() {
+            if let RemoteScreen::Watching { sid, audio, .. } = &peer.screen {
+                tracks.push(sid.clone());
+                tracks.extend(audio.iter().cloned());
+            }
+        }
+        tracks
+    }
+
+    pub(super) fn routes(&self, receiver: &clarity_media::VoiceReceiver) {
+        let mut mics = Vec::new();
+        let mut sounds = Vec::new();
+        for (peer, tracks) in self.peers.values() {
+            mics.extend(tracks.iter().map(|id| (peer.sid.clone(), id.clone())));
+            if let RemoteScreen::Watching {
+                audio: Some(id),
+                volume,
+                paused,
+                ..
+            } = &peer.screen
+            {
+                sounds.push((
+                    peer.sid.clone(),
+                    id.clone(),
+                    if *paused { 0 } else { *volume },
+                ));
+            }
+        }
+        receiver.set_audio_routes(mics, sounds);
+        receiver.set_screens(self.screens());
+    }
+
+    pub(super) fn screen_volume(&mut self, target: &VoicePeer, percent: u16) -> bool {
+        let Some((peer, _)) = self.peers.get_mut(&target.sid) else {
+            return false;
+        };
+        if peer.same_participant(target)
+            && let RemoteScreen::Watching { frames, volume, .. } = &mut peer.screen
+            && let RemoteScreen::Watching { frames: slot, .. } = &target.screen
+            && Arc::ptr_eq(frames, slot)
+        {
+            *volume = percent.min(100);
+            return true;
+        }
+        false
+    }
     pub(super) fn screens(&self) -> Vec<(String, String, FrameSink)> {
         self.peers
             .values()
@@ -108,7 +189,7 @@ impl Roster {
             return None;
         }
         let (next, track) = match (&peer.screen, &target.screen, enable) {
-            (Available { sid, paused }, Available { sid: selected, .. }, true)
+            (Available { sid, paused, audio }, Available { sid: selected, .. }, true)
                 if sid == selected =>
             {
                 (
@@ -116,6 +197,8 @@ impl Roster {
                         sid: sid.clone(),
                         paused: *paused,
                         frames: FrameSink::default(),
+                        audio: audio.clone(),
+                        volume: 100,
                     },
                     sid.clone(),
                 )
@@ -125,12 +208,15 @@ impl Roster {
                     sid,
                     paused,
                     frames,
+                    audio,
+                    ..
                 },
                 Watching { frames: slot, .. },
                 false,
             ) if Arc::ptr_eq(frames, slot) => (
                 Available {
                     sid: sid.clone(),
+                    audio: audio.clone(),
                     paused: *paused,
                 },
                 sid.clone(),
@@ -158,6 +244,57 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn late_display_audio_follows_only_the_watched_video_and_keeps_its_level() {
+        let mut roster = Roster {
+            local: "local".into(),
+            peers: Default::default(),
+        };
+        let mut member = participant("alice", "video");
+        roster.update(vec![member.clone()]);
+        let available = roster.peer("alice").unwrap().clone();
+        assert!(roster.screen_tracks().is_empty());
+        assert!(!roster.screen_volume(&available, 40));
+        roster.watch(&available, true).unwrap();
+        assert_eq!(roster.screen_tracks(), ["video"]);
+        let watching = roster.peer("alice").unwrap().clone();
+        assert!(roster.screen_volume(&watching, 40));
+        let audio = lk::TrackInfo {
+            sid: "sound".into(),
+            source: lk::TrackSource::ScreenShareAudio.into(),
+            r#type: lk::TrackType::Audio.into(),
+            ..Default::default()
+        };
+        member.tracks.push(audio);
+        assert!(roster.update(vec![member.clone()]).is_empty());
+        assert_eq!(roster.screen_tracks(), ["video", "sound"]);
+        member.tracks[1].sid = "replacement".into();
+        roster.update(vec![member.clone()]);
+        assert_eq!(roster.screen_tracks(), ["video", "replacement"]);
+        assert!(matches!(
+            roster.peer("alice").unwrap().screen,
+            RemoteScreen::Watching { volume: 40, .. }
+        ));
+        member.tracks[1].r#type = lk::TrackType::Video.into();
+        roster.update(vec![member.clone()]);
+        assert_eq!(roster.screen_tracks(), ["video"]);
+        member.tracks[1].r#type = lk::TrackType::Audio.into();
+        member.tracks[0].sid = "fresh".into();
+        roster.update(vec![member]);
+        assert!(roster.screen_tracks().is_empty());
+        let fresh = roster.peer("alice").unwrap().clone();
+        roster.watch(&fresh, true).unwrap();
+        assert!(!roster.screen_volume(&watching, 0));
+        assert!(matches!(
+            roster.peer("alice").unwrap().screen,
+            RemoteScreen::Watching { volume: 100, .. }
+        ));
+        assert_eq!(roster.screen_tracks(), ["fresh", "replacement"]);
+        let latest = roster.peer("alice").unwrap().clone();
+        roster.watch(&latest, false).unwrap();
+        assert!(roster.screen_tracks().is_empty());
     }
 
     #[test]

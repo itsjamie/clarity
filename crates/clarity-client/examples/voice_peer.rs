@@ -220,6 +220,10 @@ async fn main() {
                     }).expect("selectable screen");
                     assert!(call.send(VoiceCommand::Watch {peer:target.clone(),enable}));
                 }
+                Some(action @ ("silent-screen"|"restore-screen"))=>{
+                    let target=peers.iter().find(|peer|matches!(peer.screen,RemoteScreen::Watching{audio:Some(_),..})).expect("display audio");
+                    assert!(call.send(VoiceCommand::ScreenVolume{peer:target.clone(),percent:if action=="silent-screen" {0} else {100}}));
+                }
                 Some("quiet")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:0.0})),
                 Some("restore")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:1.0})),
                 Some("deafen")=>assert!(call.send(VoiceCommand::Deafen(true))),

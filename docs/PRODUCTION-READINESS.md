@@ -263,10 +263,15 @@ do not establish a public concurrency or bandwidth guarantee.
   screens, changed sources and released one subscription while voice
   and the other screen continued. Tests covered independent texture
   uploads, placement, stale updates and subscription limits.
+- [x] Native screen audio. The local Chromium and GStreamer lab verified
+  independent mute, deafen with continued video, pause, replacement and
+  unsubscribe using synthetic sound. The media, client and desktop suites
+  passed 374 tests with 14 ignored. Workspace Clippy, the Linux desktop
+  cross-check, browser type checking and test lint passed.
 - [ ] Phase 4. Exercise desktop pop-out windows and browser
   picture-in-picture interactively. Verify real window audio isolation.
-  Add native group publishing, screen audio playback, quality controls
-  and diagnostics. Measure text, motion and
+  Add native group publishing, quality controls and diagnostics.
+  Measure text, motion and
   voice under gaming load and constrained bandwidth.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.

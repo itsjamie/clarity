@@ -167,8 +167,15 @@ while in voice because it can include the call.
 
 Choose **Watch** beside a participant sharing their screen. You can
 watch two screens at once. The desktop client receives VP8 video and
-keeps playing the call's microphone audio. Shared computer audio and
-starting a group share currently require the browser.
+optional shared sound alongside the call's microphone audio. Starting
+a group share currently requires the browser.
+
+When the presenter includes sound, adjust **Screen audio** between 0%
+and 100% or select **Mute screen**. Release the slider to apply changes.
+**Unmute screen** restores the previous setting. These controls affect
+only that screen. **Deafen** silences both screens and incoming voice.
+The screen level survives a pause or replacement of the audio track.
+Starting a new viewing session resets it to 100%.
 
 **Pop out** moves a screen to its own window. Close that window or
 choose **Return** to bring it back into the call. **Stop watching**

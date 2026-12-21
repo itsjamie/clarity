@@ -23,9 +23,11 @@ access media content. No group credentials are issued by a guest room.
 
 Both clients request microphone audio explicitly. Browsers can publish a
 screen and optional display audio on the same connection. Each viewer
-selects up to two video publication IDs. Browser viewers pair audio by
+selects up to two video publication IDs. Both clients pair audio by
 the presenter's call identity and mix it separately from speech. Native
-viewers request VP8 video only for watched screens. Each decoded frame
+viewers request VP8 video and optional Opus sound only for watched
+screens. The native mixer checks each audio publication against the
+subscriber offer and the current roster. Each decoded frame
 must match the selected participant and publication in the current
 subscriber SDP before replacing the latest frame in the GUI slot. The
 two-screen limit is a client resource policy. The SFU grant permits
