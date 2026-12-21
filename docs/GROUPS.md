@@ -181,6 +181,21 @@ again. The currently displayed page refreshes about every five seconds.
 Another member's block may take that long to affect your view. A hidden
 browser tab or a busy connection can delay a refresh.
 
+Choose **React** on a message to like it, send love, laugh, celebrate or
+express surprise. Each account gets one reaction per message, shared
+across linked devices. Choosing a different reaction replaces the first.
+Choose your current reaction again to remove it. Browsing another page
+or searching keeps those counts visible. Other readers see changes on
+the next history refresh. Reactions do not create mentions or unread posts.
+
+Counts are personal to each reader. The server excludes reactions hidden
+by blocks between accounts or signing devices in either direction. Clients
+receive totals and an indication of your own choice. In a small group,
+people may still infer who reacted. The server stores the reacting account
+and signing device. Editing or deleting a post clears its reactions, as do
+retention limits. Leaving a group removes your reactions. Ending a DM
+removes the departing person's reactions from the other person's archive.
+
 Choose **Reply** on a visible message in a writable conversation. Type
 your response and send it. **Cancel reply** keeps your draft. If the
 selected revision leaves the page, cancel or select a visible original
@@ -337,6 +352,11 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 14 adds reactions. Existing messages start with no reactions.
+Back up the database before the upgrade. To roll back, restore the
+pre-upgrade backup and matching application version. Older servers do
+not advertise reaction support, so the controls stay hidden.
 
 Schema 13 adds the referenced message ID and revision to replies. It
 stores no quoted text. Back up the store before upgrading. Upgrade the

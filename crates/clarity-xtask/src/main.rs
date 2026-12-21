@@ -73,6 +73,8 @@ fn export_protocol() -> Result<()> {
         GroupSnapshot::decl(),
         clarity_protocol::ReplyTarget::decl(),
         clarity_protocol::ReplyPreview::decl(),
+        clarity_protocol::Reaction::decl(),
+        clarity_protocol::ReactionCount::decl(),
         ChannelMessage::decl(),
         GroupCommand::decl(),
         GroupRequest::decl(),

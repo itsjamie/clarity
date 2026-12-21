@@ -43,6 +43,15 @@
             "null"
           ]
         },
+        "reactions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ReactionCount"
+          }
+        },
         "reply": {
           "anyOf": [
             {
@@ -597,6 +606,38 @@
         "all",
         "mentions",
         "muted"
+      ]
+    },
+    "Reaction": {
+      "description": "At most one choice per account on each live message revision.",
+      "type": "string",
+      "enum": [
+        "like",
+        "love",
+        "laugh",
+        "celebrate",
+        "surprised"
+      ]
+    },
+    "ReactionCount": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "mine": {
+          "type": "boolean"
+        },
+        "reaction": {
+          "$ref": "#/$defs/Reaction"
+        }
+      },
+      "required": [
+        "reaction",
+        "count",
+        "mine"
       ]
     },
     "ReplyPreview": {

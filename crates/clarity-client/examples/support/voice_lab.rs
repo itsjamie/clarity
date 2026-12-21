@@ -173,6 +173,7 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
                     let history=GroupCommand::History{group_id:dm.id.clone(),channel_id:channel.id.clone(),before:None};
                     let GroupReply::Messages{messages,..}=group_command(config(),history).await.unwrap() else {panic!("history")};
                     let [original]=messages.as_slice() else {panic!("expected one DM")};
+                    assert!(matches!(original.reactions.as_deref(),Some([count]) if count.reaction==clarity_protocol::Reaction::Celebrate && count.count==1 && !count.mine));
                     let target=clarity_protocol::ReplyTarget{id:original.id.clone(),revision:original.revision.unwrap()};
                     let reply=format!("Private native reply @{}",dm.direct.as_ref().unwrap().peer);
                     let response=group_command(config(),GroupCommand::PostMessage {
@@ -310,7 +311,7 @@ async fn check_archive(config: PresenceConfig) {
         panic!("archive history")
     };
     assert!(
-        matches!(messages.as_slice(),[first,last] if first.body.starts_with("Private browser note @") && last.body.starts_with("Private native reply @") && matches!(&last.reply,Some(clarity_protocol::ReplyPreview::Visible{excerpt,..}) if excerpt==first.body.trim()))
+        matches!(messages.as_slice(),[first,last] if first.body.starts_with("Private browser note @") && last.body.starts_with("Private native reply @") && first.reactions.as_deref()==Some(&[]) && matches!(&last.reply,Some(clarity_protocol::ReplyPreview::Visible{excerpt,..}) if excerpt==first.body.trim()))
     );
     let result = group_command(config, GroupCommand::EraseArchive { id: dm.id.clone() })
         .await

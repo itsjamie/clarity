@@ -63,6 +63,11 @@ before them read. **Mark read** also works if all unread posts are on
 earlier pages. This updates all linked devices on the selected account.
 **Retry send** uses the original ID after an interrupted request. Leaving
 Groups or starting a management action can discard an unsent draft.
+Choose **React** beneath a message to add or replace a reaction. Your
+current choice is marked **(you)** in the counts. Use **Remove** in
+the menu to clear it. Linked devices share a choice. After a connection
+loss, reload the history to check whether the change reached the server.
+
 Choose **Reply** beside a message to focus the composer. The selection
 pins the visible revision. **Cancel reply** keeps the draft. A reply
 retry after connection loss uses the same target and send ID. An

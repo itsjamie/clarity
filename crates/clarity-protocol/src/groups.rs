@@ -139,6 +139,24 @@ pub struct GroupRequest {
     pub command: GroupCommand,
 }
 
+/// At most one choice per account on each live message revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum Reaction {
+    Like,
+    Love,
+    Laugh,
+    Celebrate,
+    Surprised,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReactionCount {
+    pub reaction: Reaction,
+    pub count: u32,
+    pub mine: bool,
+}
+
 /// Reference to the exact version seen when composing a reply.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ReplyTarget {
@@ -159,6 +177,9 @@ pub enum ReplyPreview {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reactions: Option<Vec<ReactionCount>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reply: Option<ReplyPreview>,
@@ -249,6 +270,20 @@ pub enum GroupCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         before: Option<String>,
+    },
+    SetReaction {
+        group_id: String,
+        channel_id: String,
+        message_id: String,
+        revision: u32,
+        reaction: Reaction,
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        query: Option<String>,
     },
     SearchMessages {
         query: String,

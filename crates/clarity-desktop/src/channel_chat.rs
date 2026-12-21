@@ -4,8 +4,8 @@ use super::{Binding, Reply, explanation, group_config};
 use clarity_client::presence::GroupSession;
 use clarity_identity::Store;
 use clarity_protocol::{
-    ChannelKind, ChannelMessage, GroupCommand, GroupError, GroupReply, GroupSnapshot, ReplyPreview,
-    ReplyTarget,
+    ChannelKind, ChannelMessage, GroupCommand, GroupError, GroupReply, GroupSnapshot, Reaction,
+    ReplyPreview, ReplyTarget,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -14,6 +14,13 @@ use uuid::Uuid;
 mod message_change;
 use message_change::{Change, Target};
 
+const REACTIONS: [(Reaction, &str); 5] = [
+    (Reaction::Like, "Like"),
+    (Reaction::Love, "Love"),
+    (Reaction::Laugh, "Laugh"),
+    (Reaction::Celebrate, "Celebrate"),
+    (Reaction::Surprised, "Surprised"),
+];
 const REFRESH: Duration = Duration::from_secs(5);
 
 /// Closed opens one channel on selection. Selecting again closes it.
@@ -158,6 +165,8 @@ pub(super) fn channel_label(name: &str, unread: Option<u32>, mentions: Option<u3
 /// Retry after a failed mark, edit or delete reads fresh history instead.
 /// Only explicit retry resends. Denial or malformed replies
 /// enter terminal Denied, scrubbing the draft. Reopen to start over.
+/// Reactions require a visible revision. Success refreshes the same page
+/// without resetting the composer. Failure retries history, never a write.
 /// Searches keep their filter on refresh and older pages and never mark read.
 /// Archives allow only latest, search and older reads. All failures there are
 /// terminal and the view has no automatic refresh or retry.
@@ -184,10 +193,51 @@ enum State {
 #[derive(Clone, PartialEq, Eq)]
 enum Request {
     Apply(Target),
+    React(String, u32, Reaction),
     Read(Option<String>),
     Search(String, Option<String>),
     Mark(String),
     Send(String),
+}
+
+fn reaction_row(
+    ui: &mut egui::Ui,
+    message: &ChannelMessage,
+    writable: bool,
+    navigate: bool,
+) -> Option<Request> {
+    let counts = message.reactions.as_ref()?;
+    let mut selected = None;
+    ui.push_id(("reactions", &message.id, message.revision), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if writable && let Some(revision) = message.revision {
+                ui.add_enabled_ui(navigate, |ui| {
+                    ui.menu_button("React", |ui| {
+                        for (reaction, label) in REACTIONS {
+                            let mine = counts.iter().any(|r| r.reaction == reaction && r.mine);
+                            let text = if mine {
+                                format!("Remove {label}")
+                            } else {
+                                label.to_owned()
+                            };
+                            if ui.selectable_label(mine, text).clicked() {
+                                selected =
+                                    Some(Request::React(message.id.clone(), revision, reaction));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
+            for (reaction, label) in REACTIONS {
+                if let Some(item) = counts.iter().find(|r| r.reaction == reaction) {
+                    let mine = if item.mine { " (you)" } else { "" };
+                    ui.small(format!("{label} {}{mine}", item.count));
+                }
+            }
+        });
+    });
+    selected
 }
 
 fn valid(body: &str) -> bool {
@@ -330,6 +380,32 @@ impl Conversation {
         let group_id = self.group.clone();
         let channel_id = self.channel.clone();
         let command = match &request {
+            Request::React(id, revision, reaction) if self.change.idle() => {
+                let State::Ready { page, .. } = &self.state else {
+                    return None;
+                };
+                let counts = page
+                    .messages
+                    .iter()
+                    .find(|m| m.id == *id && m.revision == Some(*revision))?
+                    .reactions
+                    .as_ref()?;
+                GroupCommand::SetReaction {
+                    group_id,
+                    channel_id,
+                    message_id: id.clone(),
+                    revision: *revision,
+                    reaction: *reaction,
+                    active: !counts
+                        .iter()
+                        .any(|item| item.mine && item.reaction == *reaction),
+                    before: page.before.clone(),
+                    query: match &page.filter {
+                        Filter::All => None,
+                        Filter::Matching(term) => Some(term.clone()),
+                    },
+                }
+            }
             Request::Apply(target) => {
                 let State::Ready { page, .. } = &self.state else {
                     return None;
@@ -409,11 +485,15 @@ impl Conversation {
         if !matches!(self.state, State::Pending { .. }) {
             return;
         }
-        let State::Pending { request, .. } = std::mem::take(&mut self.state) else {
+        let State::Pending {
+            request, previous, ..
+        } = std::mem::take(&mut self.state)
+        else {
             unreachable!()
         };
         let (before, expected) = match &request {
             Request::Read(before) | Request::Search(_, before) => (before.clone(), None),
+            Request::React(..) => (previous.as_ref().and_then(|page| page.before.clone()), None),
             Request::Mark(_) | Request::Apply(_) => (None, None),
             Request::Send(nonce) => (None, Some(nonce)),
         };
@@ -435,6 +515,7 @@ impl Conversation {
                 }
                 let page = Page {
                     filter: match &request {
+                        Request::React(..) => previous.expect("reaction requires a page").filter,
                         Request::Search(term, _) => Filter::Matching(term.clone()),
                         _ => Filter::All,
                     },
@@ -459,7 +540,7 @@ impl Conversation {
                 }
             }
             Err(error @ (GroupError::Conflict | GroupError::NotFound))
-                if matches!(request, Request::Apply(_)) =>
+                if matches!(request, Request::Apply(_) | Request::React(..)) =>
             {
                 State::Retry {
                     request: Request::Read(None),
@@ -471,7 +552,9 @@ impl Conversation {
             {
                 self.change.cancel();
                 let request = match request {
-                    Request::Mark(_) | Request::Apply(_) => Request::Read(None),
+                    Request::Mark(_) | Request::Apply(_) | Request::React(..) => {
+                        Request::Read(None)
+                    }
                     other => other,
                 };
                 State::Retry { request, error }
@@ -524,6 +607,7 @@ impl Conversation {
                     Request::Read(_)
                     | Request::Search(..)
                     | Request::Mark(_)
+                    | Request::React(..)
                     | Request::Apply(_) => "Retry history",
                 };
                 return ui.button(label).clicked().then(|| request.clone());
@@ -652,6 +736,9 @@ impl Conversation {
                     {
                         action = Some(request);
                     }
+                    if let Some(selection) = reaction_row(ui, message, writable, navigate) {
+                        action = Some(selection);
+                    }
                     if i + 1 == page.messages.len() {
                         last_visible = ui.is_rect_visible(body.rect)
                             && ui.clip_rect().contains(body.rect.center_bottom());
@@ -756,6 +843,7 @@ mod tests {
             group_id: "group".into(),
             channel_id: "text".into(),
             messages: vec![ChannelMessage {
+                reactions: Some(vec![]),
                 reply: None,
                 id: "old".into(),
                 author: "test".into(),
@@ -780,6 +868,53 @@ mod tests {
         ));
         c.finish(reply(None), Instant::now());
         c
+    }
+
+    #[test]
+    fn reactions_preserve_page_and_draft_and_retry_only_reads() {
+        let mut c = open();
+        c.draft = "in progress".into();
+        let State::Ready { page, .. } = &mut c.state else {
+            panic!()
+        };
+        page.before = Some("cursor".into());
+        page.filter = Filter::Matching("hello".into());
+        let react = Request::React("old".into(), 0, Reaction::Like);
+        assert!(
+            c.begin(
+                Request::React("old".into(), 1, Reaction::Like),
+                oneshot::channel().1
+            )
+            .is_none()
+        );
+        assert!(
+            matches!(c.begin(react.clone(),oneshot::channel().1),Some(GroupCommand::SetReaction{active:true,before:Some(id),query:Some(term),..}) if id=="cursor" && term=="hello")
+        );
+        let mut response = reply(None);
+        if let Ok(GroupReply::Messages { messages, .. }) = &mut response {
+            messages[0].reactions = Some(vec![clarity_protocol::ReactionCount {
+                reaction: Reaction::Like,
+                mine: true,
+                count: 1,
+            }]);
+        }
+        c.finish(response, Instant::now());
+        assert_eq!(c.draft, "in progress");
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        assert!(page.mark(true).is_none());
+        assert!(
+            matches!(c.begin(react,oneshot::channel().1),Some(GroupCommand::SetReaction{active:false,before:Some(id),query:Some(term),..}) if id=="cursor" && term=="hello")
+        );
+        c.finish(Err(GroupError::Unavailable), Instant::now());
+        assert!(matches!(
+            c.state,
+            State::Retry {
+                request: Request::Read(None),
+                ..
+            }
+        ));
     }
 
     #[test]

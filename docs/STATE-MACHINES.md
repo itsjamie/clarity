@@ -411,6 +411,15 @@ There is no automatic redial. The next user action can open a new socket.
 
 ## Text channel history
 
+- Browser ChannelState and desktop Chat submit reactions through their
+  existing pending command state. A visible message revision and confirmed
+  counts determine whether to set or remove a specific choice. Matching
+  responses replace the same history or search page. A successful reaction
+  preserves the draft, reply target and cursor. No client automatically
+  retries a reaction. Desktop retries a history read on transient failure.
+  Archives expose counts only. The server transaction checks membership,
+  both sides of blocks, revision and cursor before committing the write.
+
 - [Browser ReplyChoice](../web/src/features/groups/channel-machine.ts)
   and [desktop ReplyChoice](../crates/clarity-desktop/src/channel_chat.rs)
   start plain. Selecting a message pins its ID and revision. Another

@@ -308,6 +308,57 @@
         {
           "type": "object",
           "properties": {
+            "active": {
+              "type": "boolean"
+            },
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "query": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reaction": {
+              "$ref": "#/$defs/Reaction"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "setReaction"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messageId",
+            "revision",
+            "reaction",
+            "active"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "before": {
               "type": [
                 "string",
@@ -876,6 +927,17 @@
         "all",
         "mentions",
         "muted"
+      ]
+    },
+    "Reaction": {
+      "description": "At most one choice per account on each live message revision.",
+      "type": "string",
+      "enum": [
+        "like",
+        "love",
+        "laugh",
+        "celebrate",
+        "surprised"
       ]
     },
     "ReplyTarget": {

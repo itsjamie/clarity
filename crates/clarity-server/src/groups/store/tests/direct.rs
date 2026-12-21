@@ -284,6 +284,10 @@ fn ending_removes_all_sender_devices_and_leaves_a_read_only_archive_after_restar
         });
     }
     db.act(2, post.clone()).unwrap();
+    let reaction = old.react(first, clarity_protocol::Reaction::Love, true);
+    db.act(2, reaction.clone()).unwrap();
+    let both = page(db.act(1, reaction.clone()).unwrap()).0;
+    assert_eq!(both[0].reactions.as_ref().unwrap()[0].count, 2);
     let end = EndDirect {
         id: old.group.clone(),
     };
@@ -310,6 +314,12 @@ fn ending_removes_all_sender_devices_and_leaves_a_read_only_archive_after_restar
     let (saved, _) = page(db.delegated(4, 1, old.history(None)).unwrap());
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[1].body, "old private post");
+    let counts = saved[0].reactions.as_ref().unwrap();
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts[0].count, 1);
+    assert!(counts[0].mine);
+    assert!(db.act(1, reaction.clone()).is_err());
+    assert!(db.act(2, reaction).is_err());
     assert!(
         matches!(&saved[1].reply,Some(clarity_protocol::ReplyPreview::Visible{excerpt,..}) if excerpt=="from keeper")
     );

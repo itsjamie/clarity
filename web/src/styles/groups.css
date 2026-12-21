@@ -133,3 +133,7 @@
   overflow-wrap: anywhere;
 }
 .groups-chat span[role="status"] { overflow-wrap: anywhere; min-width: 0; }
+
+.groups-reactions summary { cursor: pointer; padding-block: 10px; width: fit-content; }
+.groups-reactions summary span { margin-inline-start: 8px; }
+.groups-reactions button[aria-pressed="true"] { outline: 2px solid var(--sh-accent); }

@@ -1,4 +1,4 @@
-import { chooseReply, resolveReply, channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
+import { reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -156,4 +156,19 @@ it('pins reply selection to the visible revision and allows replacement or cance
   const changed = chooseReply(choice, { kind: 'select', target: { id: 'm', revision: 2 } });
   expect(resolveReply(changed, [message])).toEqual({ kind: 'unavailable' });
   expect(chooseReply(changed, { kind: 'cancel' })).toEqual(plain);
+});
+
+it('sets and removes only the chosen reaction and preserves a filtered history cursor', () => {
+  const query = { ...history, type: 'searchMessages', query: 'test', before: 'older' } as const;
+  const message = { id: 'id', author: 'a', body: 'test', sentAt: 1, revision: 2,
+    reactions: [{ reaction: 'like' as const, count: 2, mine: true }] };
+  expect(reactionCommand(query, { ...message, revision: undefined }, 'like')).toBeUndefined();
+  expect(reactionCommand(query, { ...message, reactions: undefined }, 'like')).toBeUndefined();
+  expect(reactionCommand(query, message, 'love')).toMatchObject({ active: true });
+  const command = reactionCommand(query, message, 'like')!;
+  expect(command).toMatchObject({ active: false, query: 'test', before: 'older', messageId: 'id', revision: 2 });
+  const open = channelAfter(closed, transition(ready, { kind: 'request', requestId: 2, command: query }), ready, reply());
+  const pending = transition(ready, { kind: 'request', requestId: 2, command });
+  expect(channelAfter(open, pending, ready, reply())).toMatchObject({ kind: 'page', query, read: { kind: 'none' } });
+  expect(channelAfter(open, pending, ready, { requestId: 2, result: { type: 'error', error: 'rateLimited' } })).toBe(open);
 });

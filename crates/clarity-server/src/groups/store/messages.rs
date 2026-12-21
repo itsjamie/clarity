@@ -2,8 +2,8 @@
 //! commit. Never expose sequence numbers, physical signers or other nonces.
 use super::{DbResult, direct, exists, rows};
 use clarity_protocol::{
-    ChannelMessage, GroupChannel, GroupCommand, GroupError, GroupReply, NotificationMode,
-    ReplyPreview, ReplyTarget, code,
+    ChannelMessage, GroupChannel, GroupCommand, GroupError, GroupReply, NotificationMode, Reaction,
+    ReactionCount, ReplyPreview, ReplyTarget, code,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
@@ -257,7 +257,105 @@ fn preview(
     Ok(result.unwrap_or(ReplyPreview::Unavailable))
 }
 
+fn search_term(query: String) -> DbResult<String> {
+    let term = query.trim();
+    if term.is_empty()
+        || query.len() > 512
+        || term.chars().count() > 128
+        || query.chars().any(char::is_control)
+    {
+        return Err(GroupError::Invalid.into());
+    }
+
+    Ok(term.to_owned())
+}
+
+const CHOICES: [(Reaction, &str); 5] = [
+    (Reaction::Like, "like"),
+    (Reaction::Love, "love"),
+    (Reaction::Laugh, "laugh"),
+    (Reaction::Celebrate, "celebrate"),
+    (Reaction::Surprised, "surprised"),
+];
+
+struct ReactionWrite {
+    id: String,
+    revision: u32,
+    reaction: Reaction,
+    active: bool,
+    before: Option<String>,
+    query: Option<String>,
+}
+
+impl ReactionWrite {
+    fn apply(
+        &self,
+        db: &Connection,
+        group: &str,
+        channel: &str,
+        actor: &str,
+        signer: &str,
+    ) -> DbResult<()> {
+        let mut lookup = db.prepare_cached(visible!(
+            "SELECT sequence FROM channel_messages m WHERE channel=?1 AND id=?2 AND deleted=0 AND revision=?5",
+            ""
+        ))?;
+        let sequence: i64 = lookup
+            .query_row(
+                params![channel, self.id, actor, signer, self.revision],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(GroupError::NotFound)?;
+        let choice = CHOICES
+            .iter()
+            .find(|(r, _)| *r == self.reaction)
+            .ok_or(GroupError::Invalid)?
+            .1;
+        if self.active {
+            db.execute(
+                "INSERT INTO reactions(sequence,group_id,account,signer,choice)
+                VALUES(?1,?2,?3,?4,?5) ON CONFLICT(sequence,account) DO UPDATE
+                SET choice=excluded.choice, signer=excluded.signer WHERE choice<>excluded.choice",
+                params![sequence, group, actor, signer, choice],
+            )?;
+        } else {
+            db.execute(
+                "DELETE FROM reactions WHERE sequence=?1 AND account=?2 AND choice=?3",
+                params![sequence, actor, choice],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn reactions(
+    db: &Connection,
+    sequence: i64,
+    actor: &str,
+    signer: &str,
+) -> rusqlite::Result<Vec<ReactionCount>> {
+    let sql = "SELECT choice,count(*),max(r.account=?2) FROM reactions r WHERE sequence=?1
+        AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.account IN (?2,?3) AND b.target IN (r.account,r.signer))
+        AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.account IN (r.account,r.signer) AND b.target IN (?2,?3))
+        GROUP BY choice ORDER BY choice";
+    rows(db, sql, params![sequence, actor, signer], |row| {
+        let name: String = row.get(0)?;
+        let reaction = CHOICES
+            .iter()
+            .find(|(_, key)| *key == name)
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .0;
+        Ok(ReactionCount {
+            reaction,
+            count: row.get(1)?,
+            mine: row.get(2)?,
+        })
+    })
+}
+
 enum Action {
+    React(ReactionWrite),
     Change(String, u32, Change),
     Read(Option<String>),
     Search(Option<String>, String),
@@ -335,26 +433,37 @@ pub(super) fn execute(
             channel_id,
             before,
         } => (group_id, channel_id, Action::Read(before)),
+        GroupCommand::SetReaction {
+            group_id,
+            channel_id,
+            message_id,
+            revision,
+            reaction,
+            active,
+            before,
+            query,
+        } => (
+            group_id,
+            channel_id,
+            Action::React(ReactionWrite {
+                id: message_id,
+                revision,
+                reaction,
+                active,
+                before,
+                query: query.map(search_term).transpose()?,
+            }),
+        ),
         GroupCommand::SearchMessages {
             group_id,
             channel_id,
             before,
             query,
-        } => {
-            let term = query.trim();
-            if term.is_empty()
-                || query.len() > 512
-                || term.chars().count() > 128
-                || query.chars().any(char::is_control)
-            {
-                return Err(GroupError::Invalid.into());
-            }
-            (
-                group_id,
-                channel_id,
-                Action::Search(before, term.to_owned()),
-            )
-        }
+        } => (
+            group_id,
+            channel_id,
+            Action::Search(before, search_term(query)?),
+        ),
         GroupCommand::PostMessage {
             reply_to,
             group_id,
@@ -369,6 +478,16 @@ pub(super) fn execute(
         _ => direct::Access::Write,
     };
     authorize(db, &group_id, &channel_id, actor, signer, access)?;
+    let action = match action {
+        Action::React(write) => {
+            write.apply(db, &group_id, &channel_id, actor, signer)?;
+            match write.query {
+                Some(term) => Action::Search(write.before, term),
+                None => Action::Read(write.before),
+            }
+        }
+        other => other,
+    };
     let upper = match &action {
         Action::Change(id, revision, change) => {
             change_message(db, &channel_id, actor, signer, id, *revision, change)?;
@@ -458,13 +577,14 @@ pub(super) fn execute(
         db,
         visible!(
             "SELECT id,author,body,sent_at,sequence>?6 AND author<>?3,revision,
-                   EXISTS (SELECT 1 FROM mentions t WHERE t.sequence=m.sequence AND t.account=?3),reply_id,reply_revision
+                   EXISTS (SELECT 1 FROM mentions t WHERE t.sequence=m.sequence AND t.account=?3),reply_id,reply_revision,sequence
                   FROM channel_messages AS m WHERE channel=?1 AND sequence<?2 AND deleted=0",
             "AND (?7 IS NULL OR instr(lower(m.body),lower(?7))>0) ORDER BY sequence DESC LIMIT ?5"
         ),
         params![channel_id, upper, actor, signer, PAGE + 1, through, term],
         |row| {
             Ok(ChannelMessage {
+                reactions:Some(reactions(db,row.get(9)?,actor,signer)?),
                 reply:row.get::<_,Option<String>>(7)?.map(|id|preview(db,&channel_id,actor,signer,&id,row.get(8)?)).transpose()?,
                 id: row.get(0)?,
                 author: row.get(1)?,

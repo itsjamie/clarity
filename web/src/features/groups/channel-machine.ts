@@ -1,4 +1,4 @@
-import type { ChannelMessage, ReplyTarget, GroupCommand, GroupReply, GroupResponse, GroupSnapshot } from '@/generated/protocol';
+import type { ChannelMessage, Reaction, ReplyTarget, GroupCommand, GroupReply, GroupResponse, GroupSnapshot } from '@/generated/protocol';
 import type { GroupsState } from './groups-machine';
 
 type Post = Extract<GroupCommand, { type: 'postMessage' }>;
@@ -6,10 +6,11 @@ type History = Extract<GroupCommand, { type: 'history' | 'searchMessages' }>;
 type MarkRead = Extract<GroupCommand, { type: 'markRead' }>;
 type Messages = Extract<GroupReply, { type: 'messages' }>;
 type Change = Extract<GroupCommand, { type: 'editMessage' | 'deleteMessage' }>;
-type ChannelCommand = History | Post | MarkRead | Change;
+type ReactionCommand = Extract<GroupCommand, { type: 'setReaction' }>;
+type ChannelCommand = ReactionCommand | History | Post | MarkRead | Change;
 
 export function isChannelCommand(command: GroupCommand): command is ChannelCommand {
-  return command.type === 'history' || command.type === 'searchMessages' || command.type === 'postMessage' || command.type === 'markRead' ||
+  return command.type === 'setReaction' || command.type === 'history' || command.type === 'searchMessages' || command.type === 'postMessage' || command.type === 'markRead' ||
     command.type === 'editMessage' || command.type === 'deleteMessage';
 }
 
@@ -60,6 +61,7 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * Close, policy denial, removal and blocks discard the page and any retry.
  * Active to archived closes the view. An outstanding request for the old
  * conversation enters retired until its response drains, then closes.
+ * A reaction refreshes its source page without consuming a draft or changing filters.
  * Search pages retain the filter during refresh and pagination and never mark read.
  * Only an explicit history request can open the read-only archive.
  * The parent socket machine owns request serialization and expiry.
@@ -131,13 +133,14 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
             result.error !== 'forbidden') return chat;
         if (result.error === 'unavailable' || result.error === 'rateLimited') {
           if (command.type === 'postMessage') return { kind: 'retry', post: command };
-          if (command.type === 'markRead') return chat;
+          if (command.type === 'markRead' || command.type === 'setReaction') return chat;
         }
         return closed;
       }
       if (!matchesPage(command, result.reply)) return closed;
       const { groupId, channelId } = command;
-      const query: History = command.type === 'history' || command.type === 'searchMessages' ? command : { type: 'history', groupId, channelId };
+      const query: History = command.type === 'setReaction' && chat.kind === 'page' ? chat.query :
+        command.type === 'history' || command.type === 'searchMessages' ? command : { type: 'history', groupId, channelId };
       return {
         kind: 'page', page: result.reply, query, read: marker(chat, result.reply, query, next.groups),
         lastSent: command.type === 'postMessage' ? command.nonce : chat.kind === 'page' ? chat.lastSent : undefined,
@@ -166,4 +169,16 @@ export function resolveReply(choice: ReplyChoice, messages: ChannelMessage[]) {
   if (choice.kind === 'plain') return choice;
   const original = messages.find(m => m.id === choice.target.id && m.revision === choice.target.revision);
   return original ? { ...choice, original } : { kind: 'unavailable' as const };
+}
+
+/** Derive an explicit set or remove from the confirmed revision. An old
+ * control cannot act on a different message or a replacement revision. */
+export function reactionCommand(query: History, message: ChannelMessage, reaction: Reaction): ReactionCommand | undefined {
+  if (message.revision === undefined || !message.reactions) return;
+  return {
+    type: 'setReaction', groupId: query.groupId, channelId: query.channelId, before: query.before,
+    query: query.type === 'searchMessages' ? query.query : undefined,
+    messageId: message.id, revision: message.revision, reaction,
+    active: !message.reactions.some(item => item.mine && item.reaction === reaction),
+  };
 }

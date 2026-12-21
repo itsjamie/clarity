@@ -340,7 +340,13 @@ do not establish a public concurrency or bandwidth guarantee.
   12 upgrade, archive restart, visibility, pruning and deletion. The local
   Windows native voice peer replied to a browser DM. Chromium showed the
   preview and the native peer verified it again after archival.
-- [ ] Phase 5. Reactions, attachments, notifications and mobile usability.
+- [x] Phase 5. Message reactions on browser and desktop. Two Chromium
+  profiles verified changes, removal, refresh and cleanup on edit. A
+  Windows native peer saw a Chromium reaction in a DM and verified its
+  removal after the browser account ended the DM. Desktop tests cover
+  stale revisions, drafts and search. SQLite tests cover device blocks,
+  membership loss, pruning, restart and migration failure rollback.
+- [ ] Phase 5. Attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a

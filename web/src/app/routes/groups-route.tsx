@@ -4,13 +4,13 @@ import { micTestTransition } from '@/features/groups/mic-test-machine';
 import { measureMicrophone } from '@/features/groups/mic-test';
 import type { VoiceEngine, VoicePreferences, VoiceSnapshot } from '@/features/voice/voice-engine';
 import type { VoiceSession } from '@/features/groups/voice-session-machine';
-import type { GroupCommand, GroupError, GroupSnapshot, IceConfiguration } from '@/generated/protocol';
+import type { ChannelMessage, Reaction, GroupCommand, GroupError, GroupSnapshot, IceConfiguration } from '@/generated/protocol';
 import { useSessionState } from '@/hooks/use-session-state';
 import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { GroupsClient } from '@/features/groups/groups-client';
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
-import { chooseReply, resolveReply, editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { reactionCommand, chooseReply, resolveReply, editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
@@ -605,6 +605,32 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
   );
 }
 
+const reactions: Record<Reaction, string> = {
+  like: '\u{1f44d}', love: '\u2764\ufe0f', laugh: '\u{1f602}', celebrate: '\u{1f389}', surprised: '\u{1f62e}',
+};
+
+function MessageReactions({ message, query, send, busy }: {
+  message: ChannelMessage; query: Extract<ChannelState, { kind: 'page' }>['query']; send: Send; busy: boolean;
+}) {
+  const counts = message.reactions;
+  if (!counts) return null;
+  const totals = counts.map(({ reaction, count, mine }) =>
+    <span key={reaction} title={reaction}>{reactions[reaction]} {count}{mine && ' (you)'}</span>);
+  if (message.revision === undefined) return <div className="groups-row">{totals}</div>;
+  return <details className="groups-reactions">
+    <summary>React {totals}</summary>
+    <div className="groups-row">
+      {(Object.keys(reactions) as Reaction[]).map(reaction => {
+        const command = reactionCommand(query, message, reaction);
+        return command && <button className={ghost} type="button" key={reaction} disabled={busy}
+          aria-pressed={!command.active} onClick={() => send(command)}>
+          <span aria-hidden="true">{reactions[reaction]}</span> {reaction}
+        </button>;
+      })}
+    </div>
+  </details>;
+}
+
 function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
   chat: Extract<ChannelState, { kind: 'page' }>; group: GroupSnapshot; channel: GroupSnapshot['channels'][number];
   code: string; send: Send; busy: boolean; position: (node: HTMLOListElement | null) => void;
@@ -639,6 +665,7 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
             ? <OwnMessage key={message.revision} groupId={groupId} channelId={channelId} messageId={message.id}
                 revision={message.revision} body={message.body} send={send} busy={busy} />
             : <p dir="auto">{message.body}</p>}
+          <MessageReactions key={'reactions-' + (message.revision ?? 'archive')} message={message} query={chat.query} send={send} busy={busy} />
           {read.kind === 'available' && !busy && message.id === read.command.through &&
             <ReadBoundary command={read.command} send={send} />}
         </li>

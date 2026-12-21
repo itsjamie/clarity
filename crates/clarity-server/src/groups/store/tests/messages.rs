@@ -387,7 +387,9 @@ fn upgrading_v12_and_pruning_a_reply_target_do_not_retain_its_text() {
         .0
         .remove(0);
     db.0.execute_batch(
-        "ALTER TABLE channel_messages DROP COLUMN reply_revision;
+        "DROP TRIGGER clear_reactions;
+        DROP TABLE reactions;
+        ALTER TABLE channel_messages DROP COLUMN reply_revision;
         ALTER TABLE channel_messages DROP COLUMN reply_id;
         PRAGMA user_version=12;",
     )
@@ -413,6 +415,178 @@ fn upgrading_v12_and_pruning_a_reply_target_do_not_retain_its_text() {
         after[0].reply,
         Some(clarity_protocol::ReplyPreview::Unavailable)
     ));
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+impl Channel {
+    fn react(&self, id: &str, reaction: clarity_protocol::Reaction, active: bool) -> GroupCommand {
+        SetReaction {
+            group_id: self.group.clone(),
+            channel_id: self.id.clone(),
+            message_id: id.into(),
+            revision: 0,
+            reaction,
+            active,
+            before: None,
+            query: None,
+        }
+    }
+}
+
+#[test]
+fn reactions_are_account_scoped_and_filter_both_sides_of_device_blocks() {
+    use clarity_protocol::{Reaction::*, ReactionCount};
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    db.add(3, &chat.group);
+    db.act(2, link(4)).unwrap();
+    let id = page(db.act(1, chat.post("Friday")).unwrap()).0.remove(0).id;
+    let set = |choice| chat.react(&id, choice, true);
+    let counts = |reply| page(reply).0.remove(0).reactions.unwrap();
+    assert!(db.act(5, set(Like)).is_err());
+    for choice in [Love, Laugh, Celebrate, Surprised, Like] {
+        let first = db.delegated(4, 2, set(choice)).unwrap();
+        assert_eq!(
+            counts(first),
+            vec![ReactionCount {
+                reaction: choice,
+                count: 1,
+                mine: true
+            }]
+        );
+        assert_eq!(counts(db.act(2, set(choice)).unwrap()).len(), 1);
+    }
+    assert_eq!(chat.unread(&mut db, 2), 1);
+    db.act(3, set(Like)).unwrap();
+    assert_eq!(
+        counts(db.act(1, chat.history(None)).unwrap()),
+        vec![ReactionCount {
+            reaction: Like,
+            count: 2,
+            mine: false
+        }]
+    );
+    db.act(3, Block { code: identity(4) }).unwrap();
+    assert_eq!(counts(db.act(3, chat.history(None)).unwrap())[0].count, 1);
+    assert_eq!(
+        counts(db.delegated(4, 2, chat.history(None)).unwrap())[0].count,
+        1
+    );
+    db.act(1, Block { code: identity(2) }).unwrap();
+    assert_eq!(counts(db.act(1, chat.history(None)).unwrap())[0].count, 1);
+    assert_eq!(db.act(2, set(Love)), Err(GroupError::NotFound));
+    db.act(
+        1,
+        Kick {
+            group_id: chat.group.clone(),
+            code: identity(3),
+        },
+    )
+    .unwrap();
+    assert!(counts(db.act(1, chat.history(None)).unwrap()).is_empty());
+    assert!(db.act(3, set(Like)).is_err());
+}
+
+#[test]
+fn reactions_preserve_search_and_reject_stale_targets_and_invalid_cursors_atomically() {
+    use clarity_protocol::Reaction::*;
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    let id = page(db.act(1, chat.post("Friday")).unwrap()).0.remove(0).id;
+    db.act(1, chat.post("Saturday")).unwrap();
+    let mut command = chat.react(&id, Love, true);
+    if let SetReaction { before, .. } = &mut command {
+        *before = Some("missing".into());
+    }
+    assert!(db.act(1, command.clone()).is_err());
+    assert!(
+        page(db.act(1, chat.history(None)).unwrap()).0[0]
+            .reactions
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+    if let SetReaction { before, query, .. } = &mut command {
+        *before = None;
+        *query = Some("fri".into());
+    }
+    let found = page(db.act(1, command.clone()).unwrap()).0;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, id);
+    for (choice, len) in [(Laugh, 1), (Love, 0), (Love, 0)] {
+        let messages = page(db.act(1, chat.react(&id, choice, false)).unwrap()).0;
+        assert_eq!(messages[0].reactions.as_ref().unwrap().len(), len);
+    }
+    db.act(1, command.clone()).unwrap();
+    db.act(1, chat.edit(&id, 0, "changed")).unwrap();
+    assert_eq!(db.act(1, command), Err(GroupError::NotFound));
+    assert!(
+        page(db.act(1, chat.history(None)).unwrap()).0[0]
+            .reactions
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+    let second = page(db.act(1, chat.history(None)).unwrap()).0.remove(1).id;
+    db.act(1, chat.react(&second, Like, true)).unwrap();
+    db.act(1, chat.delete(&second, 0)).unwrap();
+    assert_eq!(
+        db.act(1, chat.react(&second, Like, true)),
+        Err(GroupError::NotFound)
+    );
+    assert!(!exists(&db.0, "SELECT 1 FROM reactions", []).unwrap());
+}
+
+#[test]
+fn reaction_migration_rolls_back_on_conflict_and_preserves_history_across_restart() {
+    let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
+    let mut db = Store::open(&path).unwrap();
+    let chat = Channel::create(&mut db);
+    let original = page(db.act(1, chat.post("old post")).unwrap()).0.remove(0);
+    // Fail after CREATE TABLE. No partial table or version advance may survive.
+    db.0.execute_batch(
+        "DROP TRIGGER clear_reactions;
+        DROP TABLE reactions;
+        CREATE INDEX reactions_by_membership ON channel_messages(channel);
+        PRAGMA user_version=13;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(Store::open(&path).is_err());
+    let fixture = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        fixture
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        13
+    );
+    assert!(
+        !fixture
+            .prepare("SELECT 1 FROM sqlite_master WHERE name='reactions'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    fixture
+        .execute_batch("DROP INDEX reactions_by_membership;")
+        .unwrap();
+    drop(fixture);
+    let mut db = Store::open(&path).unwrap();
+    assert_eq!(page(db.act(1, chat.history(None)).unwrap()).0[0], original);
+    let result = db
+        .act(
+            1,
+            chat.react(&original.id, clarity_protocol::Reaction::Love, true),
+        )
+        .unwrap();
+    drop(db);
+    let mut db = Store::open(&path).unwrap();
+    assert_eq!(db.act(1, chat.history(None)).unwrap(), result);
+    db.configure_history(1).unwrap();
+    db.act(1, chat.post("new post")).unwrap();
+    assert!(!exists(&db.0, "SELECT 1 FROM reactions", []).unwrap());
     drop(db);
     std::fs::remove_file(path).unwrap();
 }
