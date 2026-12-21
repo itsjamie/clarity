@@ -32,8 +32,10 @@ voice configuration and recreate the voice service after draining calls.
 
 From the repository root on a new host, after configuring the base stack,
 build the separate checksum-pinned LiveKit 1.14.1 image and start both
-services with the overlay. For existing hosts first drain calls and follow
-[release instructions](RELEASING.md#running-the-reviewed-server-image).
+services with the overlay. For reviewed deployments and upgrades, first
+[preserve the current relay](RELEASING.md#preserving-and-restoring-group-voice)
+and follow the [release instructions](RELEASING.md#running-the-reviewed-server-image)
+to pin both image IDs and drain calls before replacement.
 
 ```bash
 bash scripts/build-voice-image.sh &&

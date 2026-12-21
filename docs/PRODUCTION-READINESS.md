@@ -833,6 +833,14 @@ Keep the original timeouts and capture a native backtrace if it recurs.
 
 ## Release image verification
 
+- [x] Isolated Hetzner recovery of LiveKit 1.14.1 rejected archive
+  overwrite and truncation, removed the disposable build image, then
+  restored the expected image ID offline. Compose ran both pinned IDs
+  with a cross-built Linux debug app and loopback media binding. Voice
+  probes accepted the correct secret, rejected a wrong one, failed while
+  the relay was stopped and recovered after restart. App readiness passed
+  during the outage. This did not exercise media or publisher signing.
+
 - [x] On isolated Hetzner staging, Docker 29.6.2 and Compose 5.3.1
   saved and reloaded two synthetic images. After replacing the verified
   tag each time, Compose created containers for the expected first,

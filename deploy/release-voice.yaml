@@ -1,0 +1,5 @@
+# Apply after voice.yaml and release.yaml for reviewed deployments.
+services:
+  voice:
+    image: ${CLARITY_VOICE_IMAGE:?Set CLARITY_VOICE_IMAGE to the verified local voice image ID}
+    pull_policy: never

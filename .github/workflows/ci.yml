@@ -204,10 +204,8 @@ jobs:
         run: bash scripts/test-release-compose.sh
       - name: Build production image
         run: docker build --file deploy/Dockerfile --tag clarity-share:ci .
-      - name: Check optional voice authentication, outage and recovery
-        run: |
-          bash scripts/build-voice-image.sh
-          bash scripts/test-voice-compose.sh
+      - name: Check archived voice image, authentication, outage and recovery
+        run: bash scripts/test-voice-archive.sh
       - name: Verify snapshot recovery and disk exhaustion
         run: |
           container=$(docker create --network none clarity-share:ci)

@@ -76,15 +76,48 @@ For a monitored host, replace the command above with the following command for b
 
 Check a real join and video delivery. To roll back, repeat the verification, load and deployment with the previous bundle and compatible configuration. Restarting discards in-memory rooms. Rebuilding a tag can change bytes because upstream base images and OS packages move. Rollback should reuse the archived bytes.
 
-For [group voice](DEPLOYMENT.md#optional-group-voice), include
-`-f deploy/voice.yaml` before the release override on every command.
+### Preserving and restoring group voice
+
+The signed Clarity bundle excludes LiveKit. On a trusted Linux amd64
+builder, archive the [voice relay](DEPLOYMENT.md#optional-group-voice)
+before maintenance. Choose a fresh path on a private filesystem with
+hard links. To preserve a running relay for rollback, use the running
+voice container's `docker inspect --format '{{.Image}}'` value as
+`voice_id` in place of the build step.
+
+```bash
+voice_archive=/path/to/new/voice.tar.gz
+voice_id=$(bash scripts/build-voice-image.sh) &&
+  bash scripts/voice-archive.sh save "$voice_id" "$voice_archive"
+```
+
+Store the printed line (archive SHA-256, builder image ID and unique
+archive tag) in the protected deployment record with the corresponding
+Clarity commit and configuration. Preserve the archive off-host. The
+record must come from a trusted source independent of the archive. Anyone
+able to replace both can supply a different relay.
+
+On deployment or rollback, set `voice_archive` to the retrieved file and
+`voice_record` to the entire matching line. Allow room for a temporary
+copy. Load verifies its checksum before Docker import, checks the image
+and layers, and returns the local image ID. No upstream download is needed.
+
+```bash
+unset CLARITY_VOICE_IMAGE
+relay_id=$(bash scripts/voice-archive.sh load "$voice_archive" "$voice_record") &&
+  export CLARITY_VOICE_IMAGE="$relay_id"
+```
+
+Stop on any failure. With both verified IDs exported, include
+`-f deploy/voice.yaml` before `-f deploy/release.yaml` and
+`-f deploy/release-voice.yaml` after it on every release command.
 After draining, stop voice before replacing the app. Use the monitored
 command with `--force-recreate app voice prometheus grafana`, omitting
 the monitoring file and last two services on an unmonitored host. This
 rejoins the new app network namespace. Repeat on rollback with compatible
 versions and credentials. Verify `--probe-voice` and media after startup.
-Record and preserve the separate voice image ID and bytes with the
-deployment. The signed Clarity image bundle does not include LiveKit.
+
+### Operator webhook
 
 For the [operator webhook](MONITORING.md#optional-operator-webhook),
 include `-f deploy/alerting.yaml` after the monitoring file and add
