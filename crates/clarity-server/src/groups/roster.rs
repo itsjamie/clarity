@@ -18,6 +18,15 @@ impl Changes {
     }
 }
 
+/// A read can cancel out a new message in the same one-second window.
+/// AfterRead forces exactly one authorized snapshot on the next refresh.
+/// A fresh snapshot returns to Known and ending the watch discards both.
+#[derive(PartialEq)]
+pub(super) enum Projection {
+    Known([u8; 32]),
+    AfterRead,
+}
+
 /// Disabled is terminal for legacy sockets. Waiting starts following only
 /// after a solicited snapshot. Changing accounts resets to Waiting. Following
 /// compares freshly authorized projections and never retains grants or secrets.
@@ -27,7 +36,7 @@ pub(super) enum Watch {
     Following {
         account: Option<String>,
         revision: u64,
-        digest: [u8; 32],
+        digest: Projection,
     },
 }
 
@@ -63,10 +72,16 @@ impl Watch {
             *self = Self::Following {
                 account: selected,
                 revision,
-                digest: fingerprint(groups),
+                digest: Projection::Known(fingerprint(groups)),
             };
         } else if matches!(self, Self::Following { account, .. } if *account != selected) {
             *self = Self::Waiting;
+        }
+    }
+
+    pub fn marked_read(&mut self) {
+        if let Self::Following { digest, .. } = self {
+            *digest = Projection::AfterRead;
         }
     }
 
@@ -78,8 +93,10 @@ impl Watch {
             return false;
         };
         *revision = current;
-        let next = fingerprint(groups);
-        std::mem::replace(digest, next) != next
+        let next = Projection::Known(fingerprint(groups));
+        let changed = *digest != next;
+        *digest = next;
+        changed
     }
 }
 
@@ -116,4 +133,22 @@ fn subscription_requires_a_snapshot_and_never_crosses_accounts() {
     assert!(matches!(watch, Watch::Following { .. }));
     watch.observe(None, None, 6);
     assert!(matches!(watch, Watch::Waiting));
+}
+
+#[test]
+fn reading_and_receiving_in_one_tick_forces_only_one_identical_snapshot() {
+    let reply = GroupReply::Snapshot { groups: vec![] };
+    let mut watch = Watch::Waiting;
+    watch.marked_read();
+    assert!(!watch.changed(&[], 1));
+    watch.observe(None, Some(&reply), 1);
+    watch.marked_read();
+    assert!(watch.changed(&[], 2));
+    assert!(!watch.changed(&[], 3));
+    watch.marked_read();
+    watch.observe(None, Some(&reply), 4);
+    assert!(!watch.changed(&[], 5));
+    watch.marked_read();
+    watch.observe(Some("another".into()), None, 6);
+    assert!(!watch.changed(&[], 7));
 }

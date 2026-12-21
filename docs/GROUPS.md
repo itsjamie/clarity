@@ -177,7 +177,9 @@ Either person's block hides messages in both directions. Reads check
 the selected accounts and the signing identities on both sides. A shared
 channel stays writable for everyone with membership. Other members can
 still see those posts. Unblocking can make retained messages visible
-again. The currently displayed page refreshes about every five seconds.
+again. Browsers on the latest page fetch new messages when the roster
+reports new unread messages and the connection is idle. This keeps drafts in place.
+The currently displayed page also refreshes about every five seconds.
 Another member's block may take that long to affect your view. A hidden
 browser tab or a busy connection can delay a refresh.
 

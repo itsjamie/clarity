@@ -205,6 +205,12 @@ do not establish a public concurrency or bandwidth guarantee.
   after sending. Separate React keys fixed the regression and the lab passed.
   Desktop transitions passed on Windows. Linux desktop was cross-checked only.
   Manual retries after retention can post again. Both clients warn before retry.
+- [x] Phase 3 browser chat refresh. With polling disabled, five consecutive
+  Chromium runs delivered two posts apiece in 0.87 to 1.39 seconds without
+  losing the recipient's draft. The server refreshes the reading socket's
+  projection after a read even if a new post keeps the count unchanged.
+  Busy, filtered and older views still depend on normal refresh. This test
+  covers loopback visibility, not a WAN delivery guarantee.
 - [x] Phase 3 channel edits and confirmed deletion. Schema 9 tests covered
   ownership, linked devices, restart, stale revisions, send ID reuse,
   device blocks, bans, retry after deletion and metadata pruning. Two

@@ -721,6 +721,7 @@ async fn serve(
         let respond = async {
             let revision = changes.revision();
             let selected = request.acting_for.clone();
+            let marking = matches!(request.command, GroupCommand::MarkRead { .. });
             let mut result =
                 if state
                     .rate_limits
@@ -742,6 +743,9 @@ async fn serve(
                 project_archives(groups, archives);
             }
             watch.observe(selected, result.as_ref().ok(), revision);
+            if marking && matches!(result, Ok(GroupReply::Messages { .. })) {
+                watch.marked_read();
+            }
             let result = match result {
                 Ok(reply) => GroupResult::Ok { reply },
                 Err(error) => GroupResult::Error { error },

@@ -64,6 +64,7 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * A reaction refreshes its source page without consuming a draft or changing filters.
  * Search pages retain the filter during refresh and pagination and never mark read.
  * Only an explicit history request can open the read-only archive.
+ * An idle latest page requests history on new or unaccounted unread messages.
  * The parent socket machine owns request serialization and expiry.
  */
 export type ChannelState =
@@ -71,6 +72,19 @@ export type ChannelState =
   | { kind: 'retired'; requestId: number }
   | { kind: 'page'; page: Messages; query: History; lastSent?: string; read: ReadMarker }
   | { kind: 'retry'; post: Post };
+
+// Called after channelAfter has applied access changes. Never replace an
+// older page, interrupt a command or replay a draft in response to a push.
+export function unreadRefresh(chat: ChannelState, prior: GroupsState, next: GroupsState) {
+  if (chat.kind !== 'page' || chat.query.type !== 'history' || chat.query.before !== undefined ||
+      prior.kind !== 'ready' || next.kind !== 'ready' || !canRead(next.groups, chat.query)) return;
+  const { groupId, channelId } = chat.query;
+  const unread = (groups: GroupSnapshot[]) => groups.find(group => group.id === groupId)
+    ?.channels.find(channel => channel.id === channelId)?.unread ?? 0;
+  const count = unread(next.groups);
+  // A just-acknowledged read and a new post can leave the badge unchanged.
+  if (count > unread(prior.groups) || (count > 0 && !chat.page.messages.some(m => m.unread))) return chat.query;
+}
 
 export function canRead(groups: GroupSnapshot[], target: ChannelCommand) {
   return groups.some(group => group.id === target.groupId && (!group.direct || group.direct.state === 'active' ||

@@ -5,7 +5,7 @@ import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState } from './groups-machine';
-import { channelAfter, type ChannelState } from './channel-machine';
+import { channelAfter, unreadRefresh, type ChannelState } from './channel-machine';
 import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
 import { voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
 
@@ -161,6 +161,11 @@ export class GroupsClient {
     this.#refresh = window.setInterval(() => {
       if (socket === this.#socket && this.#state.kind === 'ready') this.send({ type: 'list' });
     }, 30_000);
+    this.#schedulePoll(socket);
+  }
+
+  #schedulePoll(socket: WebSocket) {
+    window.clearInterval(this.#poll);
     this.#poll = window.setInterval(() => {
       if (socket === this.#socket && this.#state.kind === 'ready' && this.#chat.kind === 'page') {
         this.send(this.#chat.query);
@@ -196,7 +201,7 @@ export class GroupsClient {
     const response = message as GroupResponse;
     const next = transition(this.#state, { kind: 'response', response, linked: !!this.actingFor });
     if (next === this.#state) return;
-    if (response.requestId === 0) return this.#update(next);
+    if (response.requestId === 0) return this.#update(next, response);
     window.clearTimeout(this.#timeout);
     if (next.kind === 'failed' || next.kind === 'recovered') this.close();
     if (next.kind === 'ready' && this.#state.kind === 'pending' && this.#state.command.type === 'refreshVoice' &&
@@ -286,7 +291,8 @@ export class GroupsClient {
   }
 
   #update(state: GroupsState, response?: GroupResponse) {
-    this.#chat = channelAfter(this.#chat, this.#state, state, response);
+    const prior = this.#state;
+    this.#chat = channelAfter(this.#chat, prior, state, response);
     this.#state = state;
     if (state.kind === 'ready') {
       const voice = this.#voice;
@@ -311,6 +317,12 @@ export class GroupsClient {
       if (voice.kind === 'releasing') {
         this.#voice = voiceTransition(voice, { kind: 'released' });
         this.send({ type: 'leaveVoice' });
+        return;
+      }
+      const query = response?.requestId === 0 && unreadRefresh(this.#chat, prior, state);
+      if (query && this.#socket) {
+        this.#schedulePoll(this.#socket);
+        this.send(query);
         return;
       }
     }

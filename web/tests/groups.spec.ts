@@ -171,6 +171,43 @@ test('attachment transfer checks content, preserves drafts and retires deleted p
   }
 });
 
+test('a roster push refreshes the latest page without polling or losing a draft', async ({ page, browser, baseURL }) => {
+  await openCreator(page);
+  const name = randomUUID();
+  await page.getByLabel('Group name', { exact: true }).first().fill(name);
+  await page.getByRole('button', { name: 'Create group' }).click();
+  const group = page.getByRole('region', { name });
+  await group.getByRole('button', { name: 'Create invitation' }).click();
+  const token = await page.locator('[role=status] input[readonly]').inputValue();
+  const friend = await browser.newPage({ baseURL });
+  try {
+    await friend.goto('/onboarding');
+    await friend.getByRole('button', { name: 'Create my identity' }).click();
+    await expect(friend).toHaveURL('/');
+    // Keep WebSocket delivery and deadlines, suppress the fallback intervals.
+    await friend.addInitScript(() => { Object.defineProperty(window, 'setInterval', { value: () => 0 }); });
+    await friend.goto('/groups');
+    await friend.getByLabel('Invitation code', { exact: true }).fill(token);
+    await friend.getByRole('button', { name: 'Join group' }).click();
+    await friend.getByRole('region', { name }).getByRole('button', { name: 'Open general' }).click();
+    const recipient = friend.getByRole('region', { name: 'Messages in general' });
+    const draft = recipient.getByRole('textbox', { name: 'Message', exact: true });
+    await draft.fill('Still typing');
+    await group.getByRole('button', { name: 'Open general' }).click();
+    const sender = group.getByRole('region', { name: 'Messages in general' });
+    for (const text of ['First push', 'Second push']) {
+      await sender.getByRole('textbox', { name: 'Message', exact: true }).fill(text);
+      const started = performance.now();
+      await sender.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(recipient.getByText(text, { exact: true })).toBeVisible();
+      console.log('Push to visible ms', Math.round(performance.now() - started));
+      await expect(draft).toHaveValue('Still typing');
+    }
+  } finally {
+    await friend.close();
+  }
+});
+
 test('channel history survives offline delivery and live access removal closes chat', async ({ page, browser, baseURL }) => {
   test.setTimeout(60_000);
   await openCreator(page);

@@ -91,12 +91,14 @@ try {
     if (i >= 60 || server.exitCode !== null) throw new Error('Voice lab did not start');
     await wait(200);
   }
-  // The ten-profile run must start with a fresh group database and full
-  // loopback connection budget. Keep production rate limits in both runs.
+  // Give the voice and ten-profile suites fresh databases and loopback
+  // budgets. All clients share one IP and the creator key across tests.
+  const calls = 'private voice|voice reauthorizes|switching channel|touch viewer|native voice peer';
   const ten = 'ten profiles exchange audio';
   const runs = process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
     process.env.CLARITY_VOICE_MOBILE === '1' ? [['--grep', 'touch viewer']] :
-    relay ? [['--grep', 'private voice forced relay']] : process.env.CLARITY_VOICE_TEN === '1' ? [['--grep', ten]] : [['--grep-invert', ten], ['--grep', ten]];
+    relay ? [['--grep', 'private voice forced relay']] : process.env.CLARITY_VOICE_TEN === '1' ? [['--grep', ten]] :
+      [['--grep-invert', ten + '|' + calls], ['--grep', calls], ['--grep', ten]];
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,

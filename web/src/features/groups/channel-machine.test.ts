@@ -1,4 +1,4 @@
-import { reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
+import { unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -17,6 +17,23 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('refreshes only idle latest history on rising or unaccounted unread messages', () => {
+    const chat = channelAfter(closed, request(history), ready, reply());
+    if (chat.kind !== 'page') throw Error('Expected open history');
+    const pushed: GroupsState = { ...ready, groups: [{ ...group, channels: [{ ...group.channels[0]!, unread: 1 }] }] };
+    expect(unreadRefresh(chat, ready, pushed)).toBe(chat.query);
+    expect(unreadRefresh(chat, pushed, pushed)).toBe(chat.query);
+    const visible = { id: 'm', body: 'game', author: 'other', sentAt: 1, unread: true };
+    expect(unreadRefresh({ ...chat, page: { ...page, messages: [visible] } }, pushed, pushed)).toBeUndefined();
+    expect(unreadRefresh(chat, pushed, ready)).toBeUndefined();
+    expect(unreadRefresh(chat, request(post), pushed)).toBeUndefined();
+    expect(unreadRefresh(chat, ready, request(post))).toBeUndefined();
+    expect(unreadRefresh(chat, ready, { ...ready, groups: [] })).toBeUndefined();
+    expect(unreadRefresh(closed, ready, pushed)).toBeUndefined();
+    expect(unreadRefresh({ ...chat, query: { ...history, before: 'cursor' } }, ready, pushed)).toBeUndefined();
+    expect(unreadRefresh({ ...chat, query: { ...history, type: 'searchMessages', query: 'game' } }, ready, pushed)).toBeUndefined();
+  });
+
   it('retains search on refresh and never marks a filtered page read', () => {
     const command = { ...history, type: 'searchMessages', query: 'game' } as const;
     const pending = transition(ready, { kind: 'request', command, requestId: 2 });

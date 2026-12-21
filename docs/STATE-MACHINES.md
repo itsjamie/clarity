@@ -318,7 +318,11 @@ voice claims and cancellations, and policy commits advance a local revision.
 Once per second a changed revision triggers at most one authorized List per
 following socket through the ordinary bounded queue and heartbeat deadline.
 A busy queue retries next tick. Access denial closes the socket. Only a
-changed recipient roster produces a snapshot with request ID zero.
+changed recipient roster normally produces a snapshot with request ID zero.
+A successful MarkRead puts the following socket's projection in AfterRead.
+The next authorized snapshot returns to Known even when a concurrent post
+left the count unchanged. A solicited snapshot also returns to Known.
+A change of account discards the projection.
 The server filters archives before comparing or sending lists unless the
 socket requested archive support. This also applies to invitation replies.
 The comparison excludes invitation metadata so expiry alone cannot reveal
@@ -489,7 +493,11 @@ There is no automatic redial. The next user action can open a new socket.
 - [Browser ChannelState](../web/src/features/groups/channel-machine.ts)
   starts closed. A matching history, read, post, edit or delete response with the right
   channel, group and acknowledgement opens one page. GroupsState serializes
-  all commands. A five-second refresh replaces the same page. Sending
+  all commands. A roster push that raises the unread count or reports
+  unread messages on a fully read latest page while idle requests fresh
+  history and restarts the five-second
+  poll. Closed, retired, retry, older and filtered views ignore that hint.
+  The fallback refresh replaces the same page. Sending
   returns to latest. On a transport loss or transient post failure Retry
   retains the unconfirmed post for an explicit retry after authorization.
   Closing, denial, losing the channel or account, or a new visible block
