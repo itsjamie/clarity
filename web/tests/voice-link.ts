@@ -1,7 +1,7 @@
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { expect, type Locator, type Page } from '@playwright/test';
-import { ViewerDownlink } from '../src/testing/viewer-downlink';
+import { MotionTraffic, ViewerDownlink } from '../src/testing/viewer-downlink';
 import { cappedPlayback, fullPlayback } from '../src/testing/capped-playback';
 import { motionPattern, movingDetail } from '../src/testing/motion-pattern';
 import { gapReading, worstConcealment } from '../src/testing/microphone-quality';
@@ -15,6 +15,7 @@ export async function viewerLink() {
   const upstream = remote ? sockets.map(() => createSocket('udp4')) : [];
   const all = [...sockets, ...upstream];
   const downlink = new ViewerDownlink();
+  let motion: MotionTraffic | undefined;
   const disconnect = () => {
     downlink.discard();
     for (const socket of all) socket.removeAllListeners('message');
@@ -29,7 +30,10 @@ export async function viewerLink() {
     await Promise.all(sockets.map(async (socket, index) => {
       let client = 0;
       const receive = (packet: Buffer) => {
-        if (client) downlink.receive(packet.length, () => socket.send(packet, client, host));
+        if (!client) return;
+        const deliver = () => socket.send(packet, client, host);
+        if (motion) motion.receive(downlink, packet, deliver);
+        else downlink.receive(packet.length, deliver);
       };
       const relay = upstream[index];
       if (relay && remote) {
@@ -58,6 +62,10 @@ export async function viewerLink() {
     close,
     limit: (rate: number) => downlink.limit(rate),
     counters: () => downlink.counters(),
+    motionTraffic(ssrc: number) {
+      motion ??= new MotionTraffic(ssrc);
+      return motion.snapshot(ssrc);
+    },
   };
 }
 
@@ -226,7 +234,7 @@ async function sample(link: Link, motion: Locator) {
     // Only the Text presenter shares sound. Exclude all nine pinned mics.
     const others = [...rows.keys()].filter(id => rows.get(id)?.kind === 'audio' && !mics.includes(id));
     const shared = others.length === 1 ? audioCounters(others[0]!) : undefined;
-    return { audio, shared, decoded: screen.framesDecoded, keys: screen.keyFramesDecoded,
+    return { audio, shared, ssrc: screen.ssrc, decoded: screen.framesDecoded, keys: screen.keyFramesDecoded,
       delay: screen.jitterBufferDelay, emitted: screen.jitterBufferEmittedCount,
       pli: screen.pliCount, frozen: screen.totalFreezesDuration,
       lost: screen.packetsLost, received: screen.packetsReceived };
@@ -462,7 +470,8 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
       expect(new Set(publisher.layers.map(layer => layer.cap)).size).toBe(2);
       for (const layer of publisher.layers) expect(layer.frames).toBeDefined();
     }
-    return { ...receiver, text: textVideo, motion: motionVideo, sender, motionSender };
+    return { ...receiver, traffic: link.motionTraffic(receiver.ssrc),
+      text: textVideo, motion: motionVideo, sender, motionSender };
   };
   let previous = await snapshot();
   const interval = async () => {
@@ -512,6 +521,13 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
       motionBufferMs: emitted > 0 ? Math.round(1000 * (next.delay - previous.delay) / emitted) : null,
       textFrames: next.text.frames - previous.text.frames,
       motionFps: Math.round((next.motion.frames - previous.motion.frames) * 1000 / elapsed),
+      motionProxy: {
+        arrivals: next.traffic.arrivals - previous.traffic.arrivals,
+        markers: next.traffic.markers - previous.traffic.markers,
+        drops: next.traffic.drops - previous.traffic.drops,
+        sent: next.traffic.sent - previous.traffic.sent,
+        sentMarkers: next.traffic.sentMarkers - previous.traffic.sentMarkers,
+      },
       motionReceived: next.received - previous.received, motionLost: next.lost - previous.lost,
       motionDecoded: next.decoded - previous.decoded, motionKeys: next.keys - previous.keys,
       motionPli: next.pli - previous.pli, motionFreezeMs: Math.round(1000 * (next.frozen - previous.frozen)),
@@ -532,6 +548,7 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
   const baseline = await interval();
   expect(baseline.kbps).toBeGreaterThan(1200);
   expect(baseline.moving).toBe(true);
+  expect(baseline.motionProxy.sentMarkers, 'Motion stream must traverse the proxy').toBeGreaterThan(0);
   link.limit(1200);
   const limited = [];
   for (let i = 0; i < 6 * windows; i++) limited.push(await interval());

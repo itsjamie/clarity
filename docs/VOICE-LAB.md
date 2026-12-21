@@ -498,6 +498,27 @@ no new Text frame and 10.012 seconds of completed Motion freezes.
 The sender kept encoding during the drop. Receiver counters alone
 cannot separate relay forwarding decisions from downstream losses.
 
+Each subsequent sample includes `motionProxy` for the primary Motion
+RTP stream identified by the browser. The proxy counts packets and
+frame-end markers on arrival (`arrivals`, `markers`) and when handed
+to the viewer socket (`sent`, `sentMarkers`). `drops` counts packets
+rejected by the shared queue. Queued packets can cross interval
+boundaries. A marker does not guarantee a complete frame. Separate
+retransmission streams and control packets still consume bandwidth
+but are excluded from these counts. The trace omits stream identifiers.
+
+In a ten-profile Windows loopback run with the continuous minute at
+1.2 Mbps, capped interval 12 had 23 fps on the publisher's low layer.
+Only 12 markers arrived over two seconds. All 24 primary packets left
+the queue, the receiver reported zero loss and decoded 12 frames.
+The reduced rate was already present upstream of the simulated bottleneck.
+In intervals 15 and 16 Motion reached 1920 pixels wide, then fell back
+to 960. The queue dropped 112 of 167 and 46 of 94 primary packets.
+The compositor recorded a 1.917-second gap without skipped callbacks.
+All five windows passed with 20 of 30 passing intervals, five without
+fresh Text, 5.65 seconds of completed Motion freezes and full recovery
+after 12.153 seconds. The test did not change forwarding or adaptation.
+
 The local server and optional Compose overlay enable
 `rtc.congestion_control.use_send_side_bwe`. In one ordered-queue
 Windows loopback run with the default estimator, the publisher kept
