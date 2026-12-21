@@ -2,6 +2,9 @@
 //! queried, and discovery never takes an audio element out of NULL.
 use gstreamer::{self as gst, prelude::*};
 
+#[cfg(all(test, target_os = "linux"))]
+mod pulse;
+
 #[cfg(windows)]
 const PROVIDER: &str = "wasapi2deviceprovider";
 #[cfg(not(windows))]

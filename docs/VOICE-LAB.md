@@ -636,7 +636,8 @@ checks. Neither changes the endpoint state from NULL.
 
 Linux CI also exercises the call supervisor with a private PulseAudio
 server. To repeat as an ordinary user, install the Linux build dependencies,
-`pulseaudio`, `pulseaudio-utils`, `gstreamer1.0-pulseaudio` and `jq`.
+`pulseaudio`, `pulseaudio-utils`, `gstreamer1.0-pulseaudio`,
+`gstreamer1.0-tools`, `gstreamer1.0-plugins-bad` and `jq`.
 From the repository root, run the following in Bash.
 
 ```bash
@@ -655,7 +656,19 @@ socket. It verifies the monitor is excluded, then removes and restores
 an explicitly selected input and output in turn. A different default
 remains available throughout. The test substitutes a pending future for
 the call so the real device guard can cancel it without dialing or
-capturing sound. This leaves hardware routing and actual playback open.
+capturing sound.
+
+The next two tests send a paced 400 Hz tone from a named virtual input
+through the native publisher, WebRTC, Opus decoder and named PulseAudio
+output. One uses direct playback and the other uses the echo reference
+mixer. Independent `parec` readers measure both sink monitors at 16 kHz
+without saving samples. The selected output must produce 50 consecutive
+20 ms frames at the expected level for each phase. The absolute peak in
+signed 16-bit PCM must exceed 1,000 after unmute and each restore, and
+stay below 100 during the initial gate, deafen and self-mute checks.
+The default output must remain below 100 throughout. Missing samples
+cannot satisfy a silence check. These are signal presence checks. They
+do not measure intelligibility, acoustic echo suppression or WAN latency.
 
 For a hardware check, select a headset by name, join a private test
 channel and have a consenting peer verify speech and silence. Unplug

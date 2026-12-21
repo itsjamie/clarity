@@ -629,9 +629,26 @@ fn decoder(output: &VoiceOutput) -> Result<gst::Bin, ()> {
     } else {
         format!("audioresample ! {} name=output", output.sink())
     };
-    let branch=gst::parse::bin_from_description(&format!(
-      "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay ! opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! volume name=gain ! tee name=tracks tracks. ! {} tracks. ! queue max-size-time=80000000 leaky=downstream ! audioconvert ! {tail}", crate::voice_speech::BRANCH
-    ),true).map_err(|_|())?;
+    // A clocked speaker can wait longer than 80 ms for its first buffer.
+    // Dropping PCM during that wait creates timestamp gaps that keep the
+    // sink waiting. Let the speaker pace decoding. The bounded RTP queue
+    // still isolates WebRTC and a stalled mixer input must not block peers.
+    let playback = if output.echo() {
+        "queue max-size-time=80000000 leaky=downstream"
+    } else {
+        "queue max-size-time=80000000"
+    };
+    let branch = gst::parse::bin_from_description(
+        &format!(
+            "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay ! \
+             opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! \
+             volume name=gain ! tee name=tracks tracks. ! {} \
+             tracks. ! {playback} ! audioconvert ! {tail}",
+            crate::voice_speech::BRANCH
+        ),
+        true,
+    )
+    .map_err(|_| ())?;
     if !output.echo() {
         output.configure(&branch)?;
     }

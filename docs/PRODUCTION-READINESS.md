@@ -248,10 +248,17 @@ do not establish a public concurrency or bandwidth guarantee.
   microphone picker. Removing a second, selected input or output ended
   the simulated call despite an available default. Both stale selections
   blocked rejoin until the endpoint returned.
+- [x] Linux virtual playback on GStreamer 1.22 and PulseAudio 16.1.
+  The original direct speaker queue dropped decoded audio while waiting
+  for the playback clock and failed the [sustained output check](VOICE-LAB.md#named-audio-device-recovery)
+  after unmute. Keeping the 80 ms queue bounded and letting the speaker
+  pace decoding restored continuous output. Direct playback and the echo
+  reference mixer passed the gate, mute, deafen and restore checks with
+  a silent default speaker. Both used local WebRTC and synthetic input.
 - [ ] Verify real microphone and speaker routing, device loss, denied
   permissions and physical Linux device discovery. Check speech quality, acoustic echo with
   real speakers, detection across speakers and noise levels,
-  recovery across real network changes, WAN TURN and Linux playback.
+  recovery across real network changes, WAN TURN and physical Linux playback.
   Exercise the GUI with actual input and output devices.
 - [x] Phase 2. [UDP path loss in a ten-profile browser call](VOICE-LAB.md#constrained-viewer).
   The viewer showed an interruption at 7.4 seconds, stopped capture by

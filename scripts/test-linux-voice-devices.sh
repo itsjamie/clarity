@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise device removal without starting capture or touching desktop audio.
+# Exercise device removal and synthetic playback without touching desktop audio.
 set -euo pipefail
 media=$(realpath "${1:?provide the clarity-media unit test executable}")
 client=$(realpath "${2:?provide the clarity-client unit test executable}")
@@ -8,6 +8,10 @@ for binary in "$media" "$client"; do
 done
 root=$(mktemp -d /tmp/clarity-pulse.XXXXXXXX)
 cleanup() {
+  if [[ -n ${tone:-} ]]; then
+    kill "$tone" 2>/dev/null || true
+    wait "$tone" || true
+  fi
   if [[ -n ${daemon:-} ]]; then
     kill "$daemon" 2>/dev/null || true
     wait "$daemon" || true
@@ -34,9 +38,21 @@ for _ in {1..100}; do
 done
 pactl info >/dev/null || { tail -20 "$root/server.log"; exit 1; }
 check() {
-  timeout 30s "$1" --ignored --exact "$2" --nocapture | tee "$root/result"
+  timeout 50s "$1" --ignored --exact "$2" --nocapture | tee "$root/result"
   grep -Fq 'test result: ok. 1 passed;' "$root/result"
 }
 check "$media" voice_devices::tests::enumerated_endpoints_round_trip_without_starting_capture
 check "$client" voice::audio::tests::named_voice_routes_survive_preflight_and_repeat_scans
 check "$client" voice::audio::tests::losing_a_named_pulse_route_stops_the_call_and_blocks_stale_rejoin
+
+# Neither selected endpoint is the default. Only the named source has a tone.
+# Feed a paced signal. PulseAudio's sine source can deliver multi-second bursts.
+pactl load-module module-null-sink sink_name=clarity_feed rate=48000 >/dev/null
+pactl load-module module-remap-source master=clarity_feed.monitor source_name=clarity_tone >/dev/null
+gst-launch-1.0 -q audiotestsrc is-live=true freq=400 volume=0.5 ! audioconvert ! pulsesink device=clarity_feed sync=false &
+tone=$!
+pactl load-module module-null-sink sink_name=clarity_selected_out rate=48000 >/dev/null
+pactl set-default-source clarity_default_in
+pactl set-default-sink clarity_default_out
+check "$media" voice_devices::pulse::named_voice_reaches_only_the_selected_sink_and_respects_mute
+check "$media" voice_devices::pulse::echo_reference_mix_reaches_only_the_selected_sink_and_respects_mute

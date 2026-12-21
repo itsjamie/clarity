@@ -768,6 +768,9 @@ There is no automatic redial. The next user action can open a new socket.
   enters Group. Each pad binds once to its SDP line, participant and track.
   New offers and roster updates silence unknown or retired bindings.
   Screen audio uses its own gain and never feeds the speech indicator.
+  The direct speaker paces the decoder through a bounded 80 ms queue.
+  The upstream RTP queue can still shed packets during a stall. The
+  echo reference mixer retains a separate leaky queue for each input.
 
 - [Server admission](../crates/clarity-server/src/groups/voice.rs) starts in
   `Issued` after a membership check. A matching, unexpired token upgrades
