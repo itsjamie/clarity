@@ -11,6 +11,8 @@ use tokio::sync::mpsc::error::TryRecvError;
 mod talk;
 
 pub(super) struct Session {
+    group_id: String,
+    channel_id: String,
     label: String,
     call: VoiceCall,
     peers: Vec<Peer>,
@@ -164,17 +166,18 @@ impl Peer {
 
 pub(super) type Panel = Call<Session>;
 
-/// Idle or Ended accepts a new session into Joining. Connected starts
-/// Muted. An explicit click or authorized key press enters Opening. A
+/// Idle, AudioUnavailable and Ended accept a new session into Joining.
+/// Connected starts Muted. An explicit click or authorized key press enters Opening. A
 /// publication acknowledgement enters Live. Mute requests wait in
 /// Muting until acknowledged. InputFailed allows listening and retry.
 /// Deafen moves Muted, Live or InputFailed through Deafening to Deafened.
 /// Undeafen waits in Restoring for Listening and always returns Muted.
 /// Transport loss enters Recovering. Only a fresh connection can restore
 /// Muted or Deafened. Audio loss retires the session in AudioUnavailable
-/// until dismissal or a new muted join. Other failure or denial enters Ended. Leave always
-/// returns to Idle. Each session owns its receiver, so late events from
-/// a retired worker cannot affect a later join. No terminal states.
+/// until dismissal or a new muted join. Other failure or denial enters Ended.
+/// Leave always returns to Idle. Switching detaches the current session before joining
+/// a different channel. A deafened switch restores Deafened. Each session owns
+/// its receiver, so late events cannot affect a later join. No terminal states.
 #[derive(Default)]
 pub(super) enum Call<T> {
     #[default]
@@ -233,7 +236,9 @@ impl<T> Call<T> {
             (_, Leave) => Self::Idle,
             (Self::Idle | Self::AudioUnavailable | Self::Ended, Join(s)) => Self::Joining(s),
             (Self::Joining(s) | Self::Recovering(s), Event(E::Connected)) => Self::Muted(s),
-            (Self::Recovering(s), Event(E::RestoredDeafened)) => Self::Deafened(s),
+            (Self::Joining(s) | Self::Recovering(s), Event(E::RestoredDeafened)) => {
+                Self::Deafened(s)
+            }
             (
                 Self::Muted(s)
                 | Self::Opening(s)
@@ -279,12 +284,64 @@ impl<T> Call<T> {
         command
     }
 
+    fn detach(&mut self) -> Option<T> {
+        match std::mem::take(self) {
+            Self::Idle | Self::Ended | Self::AudioUnavailable => None,
+            Self::Joining(s)
+            | Self::Recovering(s)
+            | Self::Muted(s)
+            | Self::Opening(s)
+            | Self::Live(s)
+            | Self::Muting(s)
+            | Self::Deafening(s)
+            | Self::Deafened(s)
+            | Self::Restoring(s)
+            | Self::InputFailed(s) => Some(s),
+        }
+    }
+
     pub(super) fn leave(&mut self) {
         self.transition(Action::Leave);
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destination {
+    Join,
+    Current,
+    Switch,
+}
+
+impl Destination {
+    fn for_channel(current: Option<(&str, &str)>, target: (&str, &str)) -> Self {
+        match current {
+            None => Self::Join,
+            Some(active) if active == target => Self::Current,
+            Some(_) => Self::Switch,
+        }
+    }
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Join => "Join voice",
+            Self::Current => "Current voice channel",
+            Self::Switch => "Switch voice",
+        }
+    }
+}
+
 impl Panel {
+    pub(super) fn destination(
+        &mut self,
+        group: &GroupSnapshot,
+        channel: &GroupChannel,
+    ) -> Destination {
+        Destination::for_channel(
+            self.session()
+                .map(|s| (s.group_id.as_str(), s.channel_id.as_str())),
+            (&group.id, &channel.id),
+        )
+    }
+
     pub(super) fn join(
         &mut self,
         ctx: &egui::Context,
@@ -294,20 +351,23 @@ impl Panel {
         (group, channel): (&GroupSnapshot, &GroupChannel),
         (input, output): (VoiceInput, VoiceOutput),
     ) {
-        if !self.can_join() {
+        if self.destination(group, channel) == Destination::Current {
             return;
         }
+        let previous = self.detach().map(|session| session.call);
         let wake = ctx.clone();
-        let call = VoiceCall::start(
+        let call = VoiceCall::replace(
             rt,
             config,
             primary,
-            group.id.clone(),
-            channel.id.clone(),
+            (group.id.clone(), channel.id.clone()),
             (input, output),
+            previous,
             move || wake.request_repaint(),
         );
         self.transition(Action::Join(Session {
+            group_id: group.id.clone(),
+            channel_id: channel.id.clone(),
             label: format!("{} · {}", group.name, channel.name),
             call,
             peers: Vec::new(),
@@ -469,6 +529,46 @@ impl Panel {
 mod tests {
     use super::{Action::*, *};
     use VoiceEvent as E;
+
+    #[test]
+    fn switching_compares_both_group_and_channel_ids() {
+        let current = ("friends", "lounge");
+        assert!(Destination::for_channel(None, current) == Destination::Join);
+        assert!(Destination::for_channel(Some(current), current) == Destination::Current);
+        for next in [("friends", "study"), ("another", "lounge")] {
+            assert!(Destination::for_channel(Some(current), next) == Destination::Switch);
+        }
+    }
+
+    #[test]
+    fn switching_retires_every_active_phase_before_a_new_muted_join() {
+        for mut call in [
+            Call::Joining(1),
+            Call::Recovering(1),
+            Call::Muted(1),
+            Call::Opening(1),
+            Call::Live(1),
+            Call::Muting(1),
+            Call::Deafening(1),
+            Call::Deafened(1),
+            Call::Restoring(1),
+            Call::InputFailed(1),
+        ] {
+            assert_eq!(call.detach(), Some(1));
+            assert!(matches!(call, Call::Idle));
+            call.transition(Join(2));
+            assert!(call.transition(Unmute).is_none());
+            call.transition(Event(E::Connected));
+            assert!(matches!(call, Call::Muted(2)));
+        }
+        for mut call in [Call::Idle, Call::AudioUnavailable, Call::Ended] {
+            assert_eq!(call.detach(), None);
+            call.transition(Join(3));
+            call.transition(Event(E::RestoredDeafened));
+            assert!(matches!(call, Call::Deafened(3)));
+            assert!(call.transition(Unmute).is_none());
+        }
+    }
 
     #[test]
     fn device_loss_retires_the_session_and_rejoin_is_muted() {

@@ -439,6 +439,11 @@ impl VoicePublisher {
         self.capture.change(CaptureGate::Silent);
     }
 
+    /// Permanently disable this publisher before switching or leaving.
+    pub fn retire(&self) {
+        self.capture.change(CaptureGate::Failed);
+    }
+
     pub fn open_gain(&self) -> bool {
         self.capture.change(CaptureGate::Open)
     }

@@ -364,11 +364,15 @@ There is no automatic redial. The next user action can open a new socket.
   checks cancellation before starting capture and discards audio locally.
 
 - [Desktop voice controls](../crates/clarity-desktop/src/group_voice.rs)
-  accept a new session from Idle or Ended. Joining becomes Muted on
-  connection. Explicit unmute enters Opening, then Live on publication or
+  accept a new session from Idle, AudioUnavailable or Ended. The group
+  and channel IDs identify the current destination. Selecting a different
+  channel detaches the old session from any active state, releases its
+  shortcut and starts Joining with a fresh receiver. Joining becomes
+  Muted on connection, or Deafened if a switch retained deafen.
+  Explicit unmute enters Opening, then Live on publication or
   InputFailed for listen-only retry. Muting waits for the worker to
-  confirm mute. Recovering hides controls except Leave and releases any
-  held or global shortcut. Fresh ICE restores only Muted or Deafened.
+  confirm mute. Recovering keeps Leave and channel switching, releases any
+  held or global shortcut and hides the audio controls. Fresh ICE restores only Muted or Deafened.
   A lost worker or failed command submission ends the call.
   AudioUnavailable drops the session, including any shortcut, on a
   pipeline error or a missing named device. Invalidate the device list
@@ -389,8 +393,8 @@ There is no automatic redial. The next user action can open a new socket.
   scan ends the owner. System defaults are not tied to a physical ID.
 - [CaptureGate](../crates/clarity-media/src/voice_tx.rs) starts Silent.
   Explicit permission opens gain, mute returns to Silent. A capture
-  error moves either state to terminal Failed and silences gain before
-  notifying the worker. A late permission cannot reopen this publisher.
+  error or explicit retirement moves either state to terminal Failed
+  and silences gain. Only an error notifies the worker. A late permission cannot reopen this publisher.
 - [Native speech detection](../crates/clarity-media/src/voice_speech.rs)
   runs separately on each post-volume track. Two consecutive voiced
   16 ms frames take Quiet through Confirming to Reported. A miss clears
@@ -444,6 +448,13 @@ There is no automatic redial. The next user action can open a new socket.
   at or below 2/256 recover one step. Other fresh loss breaks the streak.
   Only advancing extended RTP sequence numbers for this publisher count.
   Muted calls stop requesting stats. A new publication starts fresh.
+- [Microphone binding](../crates/clarity-client/src/voice.rs) starts
+  Vacant. Each new gated publisher replaces the Bound weak reference.
+  Drop or switch enters terminal Retired and permanently closes the
+  current publisher's gain. Late setup cannot bind. Switching waits for
+  worker shutdown before fresh authentication. An initial switch request
+  can retry a conflicting seat once after 500 ms inside the original
+  admission deadline. Denial never restores the previous call.
 - [Native recovery](../crates/clarity-client/src/voice/recovery.rs)
   begins Joining. Only an Online call can start a recovery window.
   Signaling loss, missing pongs or lost WebRTC transport enter Waiting.

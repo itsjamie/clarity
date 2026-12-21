@@ -91,6 +91,12 @@ do not establish a public concurrency or bandwidth guarantee.
   fresh unmute and ended on a ban. Unit tests cover bounded backoff,
   cancellation, stale commands and late ICE. Socket tests cover idle and
   in-flight policy closes.
+- [x] Desktop voice channel switching. Windows Chromium and the native
+  GStreamer peer switched twice via LiveKit on both direct and forced
+  TCP TURN paths. Chromium observed departure and rejoin. Native deafen survived the first switch and Chromium measured
+  silence on the second until explicit unmute. Tests also cover switching
+  during pending states, stale microphone permissions and conflicting
+  seats. Desktop GUI interaction with physical devices remains open.
 - [x] Native voice over TURN on Windows loopback. Separate UDP-only and
   TCP-only Pion runs passed with Chromium, LiveKit and a GStreamer peer.
   Each verified subscriber and publisher relay candidates, synthetic

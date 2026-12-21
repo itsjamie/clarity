@@ -428,9 +428,10 @@ impl Groups {
                             continue;
                         }
                         ui.push_id(&channel.id, |ui| {
+                            let destination = self.voice.destination(group,channel);
                             let join = ui.add_enabled(
-                                voice_allowed && runtime.is_some() && self.voice.can_join() && routes.is_some(),
-                                egui::Button::new(format!("Join voice · {}", channel.name)),
+                                voice_allowed && runtime.is_some() && destination != group_voice::Destination::Current && routes.is_some(),
+                                egui::Button::new(format!("{} · {}", destination.label(),channel.name)),
                             );
                             if join.clicked() {
                                 if let (Some(rt), Some(config), Some(routes)) = (runtime, group_config(store), routes.clone()) {
@@ -438,12 +439,12 @@ impl Groups {
                                 }
                             } else if !voice_allowed {
                                 join.on_disabled_hover_text("Leave your current room before joining voice.");
-                            } else if !self.voice.can_join() {
-                                join.on_disabled_hover_text("Leave voice before joining another channel.");
+                            } else if destination == group_voice::Destination::Current {
+                                join.on_disabled_hover_text("Use Leave voice to disconnect.");
                             } else if routes.is_none() {
                                 join.on_disabled_hover_text("Finish audio setup before joining.");
                             } else {
-                                join.on_hover_text("Join muted. Leaving Groups ends the call.");
+                                join.on_hover_text(if destination == group_voice::Destination::Switch { "Leave the current channel and join muted. If joining fails, you stay disconnected." } else { "Join muted. Leaving Groups ends the call." });
                             }
                         });
                     }

@@ -436,6 +436,10 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   await page.getByLabel('Group name', { exact: true }).first().fill(name);
   await page.getByRole('button', { name: 'Create group' }).click();
   const group = page.getByRole('region', { name });
+  await group.getByLabel('New channel').fill('Study');
+  await group.getByRole('combobox', { name: 'Type' }).selectOption('voice');
+  await group.getByRole('button', { name: 'Add channel' }).click();
+  await expect(group.getByText('Study', { exact: true })).toBeVisible();
   await group.getByRole('button', { name: 'Create invitation' }).click();
   const invitation = await page.locator('[role=status] input[readonly]').inputValue();
   await group.getByRole('button', { name: /Join voice.*Lounge/ }).click();
@@ -548,6 +552,19 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await wait('RestoredDeafened', secondLoss);
     await page.waitForTimeout(900);
     expect(read().slice(secondLoss)).not.toContain('Audio');
+    // Switch while deafened. A fresh browser publication must not be
+    // audible until the native participant explicitly restores listening.
+    const deafSwitch = read().length;
+    peer.stdin.write('Study\n');
+    await wait('RestoredDeafened', deafSwitch);
+    const remoteVolume = page.getByRole('slider', { name: /Volume for/ });
+    await expect(remoteVolume).toHaveCount(0);
+    await group.getByRole('button', { name: /Switch voice.*Study/ }).click();
+    await expect(remoteVolume).toHaveCount(1, { timeout: 12_000 });
+    await page.getByRole('button', { name: 'Unmute microphone', exact: true }).click();
+    await expect.poll(() => liveMics(page)).toBe(1);
+    await page.waitForTimeout(900);
+    expect(read().slice(deafSwitch)).not.toContain('Audio');
     const resume = read().length;
     peer.stdin.write('listen\n');
     await wait('Listening', resume);
@@ -565,6 +582,21 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
       await wait('SubscriberRelay', secondLoss);
     }
     await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(beforeRestart + 0.0001);
+    // A live native switch must retire the old seat and microphone.
+    const moving = read().length;
+    peer.stdin.write('Lounge\n');
+    await wait('Switching', moving);
+    await wait('Connected', moving);
+    await expect(remoteVolume).toHaveCount(0);
+    await group.getByRole('button', { name: /Switch voice.*Lounge/ }).click();
+    await expect(remoteVolume).toHaveCount(1, { timeout: 12_000 });
+    await page.waitForTimeout(900);
+    expect(read().slice(moving)).not.toContain('Publishing');
+    expect(await receivedEnergy(page)).toBe(0);
+    const fresh = read().length;
+    peer.stdin.write('speak\n');
+    await wait('Publishing', fresh);
+    await expect.poll(() => receivedEnergy(page), { timeout: 10_000 }).toBeGreaterThan(0);
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     page.once('dialog', dialog => dialog.accept());
     await group.getByRole('button', { name: 'Ban', exact: true }).click();

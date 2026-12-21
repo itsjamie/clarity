@@ -104,8 +104,12 @@ trigger the label. Detection never controls microphone access or
 suppresses playback.
 
 The controls stay above the group list, including during refresh.
-Select **Leave voice** before joining a different channel. Leaving Groups
-or switching accounts ends the call. Leave any active screen-sharing
+Choose **Switch voice** beside a different channel to leave the old call
+and join the destination muted. Deafen stays on if you enabled it.
+Participant volumes and shortcuts reset for the new call. Re-enable
+push-to-talk if needed. If access is denied or the channel is full, you
+stay disconnected. **Leave voice**, leaving Groups or switching accounts
+ends the call. Leave any active screen-sharing
 room before joining voice. Avoid capturing system audio from another app
 while in voice because it can include the call.
 

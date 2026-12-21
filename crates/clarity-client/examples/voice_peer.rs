@@ -46,7 +46,7 @@ async fn main() {
     let voice = group
         .channels
         .iter()
-        .find(|c| c.kind == ChannelKind::Voice)
+        .find(|c| c.kind == ChannelKind::Voice && c.name == "Lounge")
         .unwrap();
     // Keep the original Origin. Playwright also authorizes the forwarder's
     // loopback authority for the native Groups challenge. Never inspect or
@@ -66,20 +66,23 @@ async fn main() {
     } else {
         VoiceProcessing::OFF
     };
-    let mut call = VoiceCall::start(
-        &tokio::runtime::Handle::current(),
-        voice_config,
-        None,
-        group.id.clone(),
-        voice.id.clone(),
-        (
-            VoiceInput::Test(processing),
-            VoiceOutput::Test {
-                echo_cancel: VoiceProcessing::echo_supported(),
-            },
-        ),
-        || {},
-    );
+    let connect = |channel: &str, previous| {
+        VoiceCall::replace(
+            &tokio::runtime::Handle::current(),
+            voice_config.clone(),
+            None,
+            (group.id.clone(), channel.to_owned()),
+            (
+                VoiceInput::Test(processing),
+                VoiceOutput::Test {
+                    echo_cancel: VoiceProcessing::echo_supported(),
+                },
+            ),
+            previous,
+            || {},
+        )
+    };
+    let mut call = connect(&voice.id, None);
     let mut peers: Vec<VoicePeer> = vec![];
     let mut held = None;
     loop {
@@ -94,6 +97,13 @@ async fn main() {
             }
             _=connections.join_next(), if !connections.is_empty()=>{}
             line=lines.next_line()=>match line.unwrap().as_deref(){
+                Some(name @ ("Study" | "Lounge"))=>{
+                    let target = group.channels.iter().find(|c| c.kind == ChannelKind::Voice && c.name == name).unwrap();
+                    drop(held.take());
+                    peers.clear();
+                    call = connect(&target.id,Some(call));
+                    println!("Switching");
+                }
                 Some("disconnect")=>connections.shutdown().await,
                 Some("tap")=>{
                     let (release, press) = voice_press();

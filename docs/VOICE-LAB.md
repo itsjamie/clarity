@@ -191,9 +191,14 @@ verified local volume zero and restoration. A loopback TCP forwarder
 on port 3188 cut both native sockets while publishing, then again while
 deafened. The Windows run verified muted recovery, retained individual
 mute, explicit playback restoration, retained deafen and fresh unmute.
-Banning the participant ended its worker and removed the peer from the
-browser. The lab adds the forwarder's authority only during the native
-scenario because the Groups signature binds the server port. The
+The native peer then moved from Lounge to Study while deafened.
+Chromium observed departure, followed it to Study and published audio.
+Native playback stayed silent until explicit listening resumed. With
+the microphone active, the native peer moved back to Lounge. Chromium
+followed, measured zero incoming audio energy and heard the new
+publication only after a fresh unmute. Banning the participant ended
+its worker and removed the peer from the browser.
+The lab adds the forwarder's authority only during the native scenario because the Groups signature binds the server port. The
 forwarder copies opaque bytes and closes with the test process.
 
 For native relay testing on Linux, build the same peer, install the

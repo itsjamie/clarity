@@ -119,15 +119,52 @@ pub enum VoiceEvent {
 // Only a weak reference crosses into the UI. A synchronous gain cut
 // must not wait for SDP, ICE or a blocked signaling write.
 #[derive(Clone, Default)]
-struct MicGate(Arc<Mutex<Weak<VoicePublisher>>>);
+struct MicGate(Arc<Mutex<Binding<Weak<VoicePublisher>>>>);
+
+/// Vacant accepts the first gated publisher. Bound can be replaced on
+/// reconnect. Retired is terminal, including for late capture setup.
+#[derive(Default)]
+enum Binding<T> {
+    #[default]
+    Vacant,
+    Bound(T),
+    Retired,
+}
+
+impl<T> Binding<T> {
+    fn bind(&mut self, value: T) -> bool {
+        if matches!(self, Self::Retired) {
+            return false;
+        }
+        *self = Self::Bound(value);
+        true
+    }
+    fn retire(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Retired) {
+            Self::Bound(value) => Some(value),
+            _ => None,
+        }
+    }
+}
 impl MicGate {
     fn silence(&self) {
-        if let Some(publisher) = self.0.lock().expect("voice gate").upgrade() {
+        if let Binding::Bound(weak) = &*self.0.lock().expect("voice gate")
+            && let Some(publisher) = weak.upgrade()
+        {
             publisher.silence()
         }
     }
-    fn bind(&self, media: &Arc<VoicePublisher>) {
-        *self.0.lock().expect("voice gate") = Arc::downgrade(media);
+    fn bind(&self, media: &Arc<VoicePublisher>) -> bool {
+        self.0
+            .lock()
+            .expect("voice gate")
+            .bind(Arc::downgrade(media))
+    }
+    fn retire(&self) {
+        let prior = self.0.lock().expect("voice gate").retire();
+        if let Some(publisher) = prior.and_then(|p| p.upgrade()) {
+            publisher.retire();
+        }
     }
 }
 
@@ -177,7 +214,27 @@ impl Playback {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Admission {
+    Fresh,
+    Switching,
+}
+
+impl Admission {
+    fn retry(self, recovery: Recovery, error: clarity_protocol::GroupError) -> bool {
+        matches!(
+            (self, recovery, error),
+            (
+                Self::Switching,
+                Recovery::Joining,
+                clarity_protocol::GroupError::Conflict
+            )
+        )
+    }
+}
+
 struct Events<F> {
+    admission: Admission,
     input: VoiceInput,
     recovery: Mutex<Recovery>,
     playback: Arc<Mutex<Playback>>,
@@ -207,7 +264,7 @@ pub struct VoiceCall {
 
 impl Drop for VoiceCall {
     fn drop(&mut self) {
-        self.gate.silence();
+        self.gate.retire();
         self.task.abort();
     }
 }
@@ -222,10 +279,48 @@ impl VoiceCall {
         (input, output): (VoiceInput, VoiceOutput),
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        Self::replace(
+            rt,
+            config,
+            primary,
+            (group_id, channel_id),
+            (input, output),
+            None,
+            wake,
+        )
+    }
+
+    /// Synchronously revoke capture. The new worker waits for the previous
+    /// worker to exit before dialing. No identity, event stream, shortcut or
+    /// participant mix is inherited. Only deafen carries across channels.
+    pub fn replace(
+        rt: &Handle,
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
+        (group_id, channel_id): (String, String),
+        (input, output): (VoiceInput, VoiceOutput),
+        previous: Option<Self>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (admission, hearing) = match &previous {
+            Some(call) => {
+                call.gate.retire();
+                call.task.abort();
+                (
+                    Admission::Switching,
+                    call.playback.lock().expect("playback").hearing,
+                )
+            }
+            None => (Admission::Fresh, Hearing::Listening),
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         let gate = MicGate::default();
-        let playback = Arc::new(Mutex::new(Playback::default()));
+        let playback = Arc::new(Mutex::new(Playback {
+            hearing,
+            ..Default::default()
+        }));
         let events = Events {
+            admission,
             input,
             tx,
             wake,
@@ -234,6 +329,12 @@ impl VoiceCall {
             recovery: Mutex::default(),
         };
         let task = rt.spawn(async move {
+            if let Some(mut old) = previous
+                && timeout(WAIT, &mut old.task).await.is_err()
+            {
+                events.emit(VoiceEvent::Ended);
+                return;
+            }
             // Tungstenite trace can include complete requests and SDP.
             let reason = audio::guard(
                 &events.input,
@@ -334,7 +435,7 @@ impl VoiceCall {
             // press or slider gesture on the replacement connection.
             true
         } else {
-            self.gate.silence();
+            self.gate.retire();
             self.task.abort();
             false
         }
@@ -398,25 +499,40 @@ async fn run(
     let mut url = url::Url::parse(&config.url).map_err(|_| INVALID)?;
     let origin = config.origin.clone();
     let groups = GroupSession::start(&Handle::current(), config, primary, || {});
-    let (tx, rx) = oneshot::channel();
-    groups
-        .submit(
+    let request = || async {
+        let (tx, rx) = oneshot::channel();
+        groups.submit(
             GroupCommand::JoinVoice {
                 group_id: group_id.clone(),
                 channel_id: channel_id.clone(),
             },
             tx,
-        )
-        .map_err(|_| LOST)?;
+        )?;
+        rx.await
+            .unwrap_or(Err(clarity_protocol::GroupError::Unavailable))
+    };
+    let join = async {
+        let result = request().await;
+        // Socket teardown and the new admission travel on independent
+        // connections. Only retry an explicit seat conflict, never a denial.
+        if let Err(error) = &result
+            && events
+                .admission
+                .retry(*events.recovery.lock().expect("recovery"), *error)
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return request().await;
+        }
+        result
+    };
     let GroupReply::VoiceJoined {
         token,
         ice: Some(ice),
         group_id: g,
         channel_id: c,
         ..
-    } = timeout(WAIT, rx)
+    } = timeout(WAIT, join)
         .await
-        .map_err(|_| LOST)?
         .map_err(|_| LOST)?
         .map_err(Failure::admission)?
     else {
@@ -859,7 +975,9 @@ async fn drive(
                         continue;
                     };
                     let media = Arc::new(media);
-                    events.gate.bind(&media);
+                    if !events.gate.bind(&media) {
+                        return Err(Failure::Stop("voice retired"));
+                    }
                     let offer = tokio::select! {
                         biased;
                         _ = mode.released() => {
@@ -1096,6 +1214,29 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn voice_switch_only_retries_conflict_on_the_first_admission() {
+        use clarity_protocol::GroupError::{Conflict, Forbidden, Unavailable};
+        assert!(Admission::Switching.retry(Recovery::Joining, Conflict));
+        assert!(!Admission::Fresh.retry(Recovery::Joining, Conflict));
+        assert!(!Admission::Switching.retry(Recovery::Online, Conflict));
+        assert!(!Admission::Switching.retry(Recovery::Joining, Forbidden));
+        assert!(!Admission::Switching.retry(Recovery::Joining, Unavailable));
+    }
+
+    #[test]
+    fn a_switched_microphone_rejects_late_capture_and_reconnects() {
+        let mut binding = Binding::default();
+        assert!(binding.bind(1));
+        assert!(binding.bind(2));
+        assert_eq!(binding.retire(), Some(2));
+        assert!(!binding.bind(3));
+        assert_eq!(binding.retire(), None);
+        let mut opening = Binding::default();
+        assert_eq!(opening.retire(), None);
+        assert!(!opening.bind(1));
+    }
+
     #[test]
     fn voice_relay_policy_rejects_direct_candidates_for_both_transports() {
         for target in [SignalTarget::Subscriber, SignalTarget::Publisher] {
