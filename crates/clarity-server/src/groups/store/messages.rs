@@ -2,7 +2,8 @@
 //! commit. Never expose sequence numbers, physical signers or other nonces.
 use super::{DbResult, direct, exists, rows};
 use clarity_protocol::{
-    ChannelMessage, GroupChannel, GroupCommand, GroupError, GroupReply, NotificationMode, code,
+    ChannelMessage, GroupChannel, GroupCommand, GroupError, GroupReply, NotificationMode,
+    ReplyPreview, ReplyTarget, code,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
@@ -226,12 +227,42 @@ fn change_message(
     Ok(())
 }
 
+// One indexed lookup per reply, at most PAGE + 1. Never recurse into replies.
+fn preview(
+    db: &Connection,
+    channel: &str,
+    actor: &str,
+    signer: &str,
+    id: &str,
+    revision: u32,
+) -> rusqlite::Result<ReplyPreview> {
+    let mut query = db.prepare_cached(visible!(
+        "SELECT author,body FROM channel_messages m WHERE channel=?1 AND id=?2 AND deleted=0 AND revision=?5",
+        ""
+    ))?;
+    let result = query
+        .query_row(params![channel, id, actor, signer, revision], |r| {
+            let body: String = r.get(1)?;
+            let mut chars = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let Some((end, _)) = chars.char_indices().nth(120) {
+                chars.truncate(end);
+                chars.push('\u{2026}');
+            }
+            Ok(ReplyPreview::Visible {
+                author: r.get(0)?,
+                excerpt: chars,
+            })
+        })
+        .optional()?;
+    Ok(result.unwrap_or(ReplyPreview::Unavailable))
+}
+
 enum Action {
     Change(String, u32, Change),
     Read(Option<String>),
     Search(Option<String>, String),
     Advance(String),
-    Post(String, String),
+    Post(String, String, Option<ReplyTarget>),
 }
 
 pub(super) fn prune(db: &Connection, channel: &str, keep: usize) -> rusqlite::Result<()> {
@@ -325,11 +356,12 @@ pub(super) fn execute(
             )
         }
         GroupCommand::PostMessage {
+            reply_to,
             group_id,
             channel_id,
             nonce,
             body,
-        } => (group_id, channel_id, Action::Post(nonce, body)),
+        } => (group_id, channel_id, Action::Post(nonce, body, reply_to)),
         _ => return Err(GroupError::Invalid.into()),
     };
     let access = match action {
@@ -362,7 +394,7 @@ pub(super) fn execute(
         Action::Search(_, term) => Some(term.clone()),
         _ => None,
     };
-    let ack = if let Action::Post(nonce, body) = action {
+    let ack = if let Action::Post(nonce, body, reply_to) = action {
         if !Uuid::parse_str(&nonce).is_ok_and(|id| {
             id.get_version_num() == 4
                 && id.get_variant() == uuid::Variant::RFC4122
@@ -371,10 +403,15 @@ pub(super) fn execute(
             return Err(GroupError::Invalid.into());
         }
         validate_body(&body)?;
+        let parent = reply_to.as_ref().map(|t| t.id.as_str());
+        let revision = reply_to.as_ref().map(|t| t.revision);
+        if parent.is_some_and(|id| id.len() != 36 || Uuid::parse_str(id).is_err()) {
+            return Err(GroupError::Invalid.into());
+        }
         // Retries must never rewrite text, order, attribution or timestamp.
         let inserted = db.execute(
-            "INSERT INTO channel_messages(id,channel,author,signer,nonce,body,sent_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(channel,author,nonce) DO NOTHING",
+            "INSERT INTO channel_messages(id,channel,author,signer,nonce,body,sent_at,reply_id,reply_revision)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(channel,author,nonce) DO NOTHING",
             params![
                 Uuid::new_v4().to_string(),
                 channel_id,
@@ -382,19 +419,31 @@ pub(super) fn execute(
                 signer,
                 nonce,
                 body,
-                now
+                now,
+                parent,
+                revision
             ],
         )?;
         if inserted == 0
             && !exists(
                 db,
-                "SELECT 1 FROM channel_messages WHERE channel=?1 AND author=?2 AND nonce=?3 AND deleted=0 AND revision=0 AND body=?4",
-                [&channel_id, actor, &nonce, &body],
+                "SELECT 1 FROM channel_messages WHERE channel=?1 AND author=?2 AND nonce=?3 AND deleted=0 AND revision=0 AND body=?4 AND reply_id IS ?5 AND reply_revision IS ?6",
+                params![channel_id, actor, nonce, body, parent, revision],
             )?
         {
             return Err(GroupError::Conflict.into());
         }
         if inserted != 0 {
+            // Validate only new sends. A lost acknowledgement remains replayable
+            // after the target disappears. Failure rolls back the entire write.
+            if let Some(target) = reply_to
+                && matches!(
+                    preview(db, &channel_id, actor, signer, &target.id, target.revision)?,
+                    ReplyPreview::Unavailable
+                )
+            {
+                return Err(GroupError::NotFound.into());
+            }
             index_mentions(db, db.last_insert_rowid(), &body)?;
             prune(db, &channel_id, keep)?;
         }
@@ -409,13 +458,14 @@ pub(super) fn execute(
         db,
         visible!(
             "SELECT id,author,body,sent_at,sequence>?6 AND author<>?3,revision,
-                   EXISTS (SELECT 1 FROM mentions t WHERE t.sequence=m.sequence AND t.account=?3)
+                   EXISTS (SELECT 1 FROM mentions t WHERE t.sequence=m.sequence AND t.account=?3),reply_id,reply_revision
                   FROM channel_messages AS m WHERE channel=?1 AND sequence<?2 AND deleted=0",
             "AND (?7 IS NULL OR instr(lower(m.body),lower(?7))>0) ORDER BY sequence DESC LIMIT ?5"
         ),
         params![channel_id, upper, actor, signer, PAGE + 1, through, term],
         |row| {
             Ok(ChannelMessage {
+                reply:row.get::<_,Option<String>>(7)?.map(|id|preview(db,&channel_id,actor,signer,&id,row.get(8)?)).transpose()?,
                 id: row.get(0)?,
                 author: row.get(1)?,
                 body: row.get(2)?,

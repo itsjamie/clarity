@@ -1,4 +1,4 @@
-import type { GroupCommand, GroupReply, GroupResponse, GroupSnapshot } from '@/generated/protocol';
+import type { ChannelMessage, ReplyTarget, GroupCommand, GroupReply, GroupResponse, GroupSnapshot } from '@/generated/protocol';
 import type { GroupsState } from './groups-machine';
 
 type Post = Extract<GroupCommand, { type: 'postMessage' }>;
@@ -151,4 +151,19 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
 export function validMessage(body: string) {
   return !!body.trim() && new TextEncoder().encode(body).length <= 1500 &&
     !Array.from(body).some(char => char !== '\n' && char !== '\t' && /\p{Cc}/u.test(char));
+}
+
+/** Plain and replying accept select or cancel. Selection pins only an ID
+ * and revision. Resolve against this page on each render. Missing or changed
+ * targets disable sending until canceled or reselected. Ack and close retire
+ * the keyed composer. There is no terminal state. */
+export type ReplyChoice = { kind: 'plain' } | { kind: 'replying'; target: ReplyTarget };
+export function chooseReply(_state: ReplyChoice, event: { kind: 'cancel' } | { kind: 'select'; target: ReplyTarget }): ReplyChoice {
+  return event.kind === 'cancel' ? { kind: 'plain' } : { kind: 'replying', target: event.target };
+}
+
+export function resolveReply(choice: ReplyChoice, messages: ChannelMessage[]) {
+  if (choice.kind === 'plain') return choice;
+  const original = messages.find(m => m.id === choice.target.id && m.revision === choice.target.revision);
+  return original ? { ...choice, original } : { kind: 'unavailable' as const };
 }

@@ -419,6 +419,7 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
     .unwrap();
     drop(b);
     let post = Cmd::PostMessage {
+        reply_to: None,
         group_id: group_id.clone(),
         channel_id: channel_id.clone(),
         body: "offline delivery".into(),

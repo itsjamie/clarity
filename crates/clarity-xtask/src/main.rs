@@ -71,6 +71,8 @@ fn export_protocol() -> Result<()> {
         DirectState::decl(),
         DirectConversation::decl(),
         GroupSnapshot::decl(),
+        clarity_protocol::ReplyTarget::decl(),
+        clarity_protocol::ReplyPreview::decl(),
         ChannelMessage::decl(),
         GroupCommand::decl(),
         GroupRequest::decl(),

@@ -65,6 +65,7 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
         .expect("request direct chat");
         let nonce = uuid::Uuid::new_v4().to_string();
         let post = GroupCommand::PostMessage {
+            reply_to: None,
             group_id: group.id.clone(),
             channel_id: text.id.clone(),
             nonce: nonce.clone(),
@@ -169,12 +170,17 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
                     let dm=groups.iter().find(|g| g.direct.is_some()).expect("direct conversation");
                     let [channel]=dm.channels.as_slice() else {panic!("expected one active channel")};
                     assert_eq!(channel.mentions, Some(1));
+                    let history=GroupCommand::History{group_id:dm.id.clone(),channel_id:channel.id.clone(),before:None};
+                    let GroupReply::Messages{messages,..}=group_command(config(),history).await.unwrap() else {panic!("history")};
+                    let [original]=messages.as_slice() else {panic!("expected one DM")};
+                    let target=clarity_protocol::ReplyTarget{id:original.id.clone(),revision:original.revision.unwrap()};
                     let reply=format!("Private native reply @{}",dm.direct.as_ref().unwrap().peer);
                     let response=group_command(config(),GroupCommand::PostMessage {
+                        reply_to: Some(target),
                         group_id:dm.id.clone(), channel_id:channel.id.clone(),
                         nonce:uuid::Uuid::new_v4().to_string(), body:reply.clone()
                     }).await.expect("send direct");
-                    assert!(matches!(response, GroupReply::Messages{messages,..} if matches!(messages.as_slice(),[first,last] if first.body.starts_with("Private browser note @") && first.mentioned==Some(true) && last.body==reply && last.mentioned==Some(false))));
+                    assert!(matches!(response, GroupReply::Messages{messages,..} if matches!(messages.as_slice(),[first,last] if first.body.starts_with("Private browser note @") && first.mentioned==Some(true) && last.body==reply && last.mentioned==Some(false) && matches!(&last.reply,Some(clarity_protocol::ReplyPreview::Visible{excerpt,..}) if excerpt==first.body.trim()))));
                 }
                 Some(action @ ("edit" | "delete"))=>{
                     let (channel_id,message_id)=test_post.clone().expect("channel fixture");
@@ -304,7 +310,7 @@ async fn check_archive(config: PresenceConfig) {
         panic!("archive history")
     };
     assert!(
-        matches!(messages.as_slice(),[first,last] if first.body.starts_with("Private browser note @") && last.body.starts_with("Private native reply @"))
+        matches!(messages.as_slice(),[first,last] if first.body.starts_with("Private browser note @") && last.body.starts_with("Private native reply @") && matches!(&last.reply,Some(clarity_protocol::ReplyPreview::Visible{excerpt,..}) if excerpt==first.body.trim()))
     );
     let result = group_command(config, GroupCommand::EraseArchive { id: dm.id.clone() })
         .await

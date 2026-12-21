@@ -144,7 +144,12 @@ test('channel history survives offline delivery and live access removal closes c
     await expect(badge).toHaveCount(0);
     await expect(recipient.getByRole('separator', { name: 'New messages' })).toHaveCount(0);
     const response = 'See you there ' + randomUUID();
+    await recipient.getByRole('button', { name: 'Reply', exact: true }).click();
+    await expect(recipient.getByRole('textbox')).toBeFocused();
     await recipient.getByRole('textbox').fill(response);
+    await recipient.getByRole('button', { name: 'Cancel reply' }).click();
+    await expect(recipient.getByRole('textbox')).toHaveValue(response);
+    await recipient.getByRole('button', { name: 'Reply', exact: true }).click();
     await recipient.getByRole('button', { name: 'Send', exact: true }).click();
     await friend.getByRole('button', { name: 'Reconnect', exact: true }).click();
     expect(interrupted).toBe(true);
@@ -153,6 +158,8 @@ test('channel history survives offline delivery and live access removal closes c
     await expect(recipient.getByText(response)).toHaveCount(1);
     await expect(recipient.getByText(response)).toBeVisible();
     await expect(sender.getByText(response)).toBeVisible({ timeout: 12_000 });
+    await expect(sender.locator('blockquote')).toContainText(text);
+    await expect(recipient.locator('blockquote')).toContainText(text);
     const amended = 'Updated time ' + randomUUID();
     const draft = sender.getByRole('textbox', { name: 'Message', exact: true });
     await draft.fill('still writing');
@@ -162,11 +169,12 @@ test('channel history survives offline delivery and live access removal closes c
     await expect(sender.getByText(amended)).toBeVisible();
     await expect(recipient.getByText(amended)).toBeVisible({ timeout: 12_000 });
     await expect(recipient.getByText(text)).toHaveCount(0);
+    await expect(recipient.locator('blockquote')).toHaveText('Original message unavailable');
     await recipient.getByRole('searchbox', { name: 'Search messages' }).fill('updated TIME');
     await recipient.getByRole('button', { name: 'Search', exact: true }).click();
     await expect(recipient.getByText(response)).toHaveCount(0);
     await expect(recipient.getByText(amended)).toBeVisible();
-    await expect(recipient.getByRole('listitem').filter({ hasText: amended }).getByRole('button')).toHaveCount(0);
+    await expect(recipient.getByRole('listitem').filter({ hasText: amended }).getByRole('button')).toHaveText(['Reply']);
     await expect(badge).toHaveCount(0);
     page.once('dialog', dialog => dialog.accept());
     await sender.getByRole('button', { name: 'Delete message' }).click();
@@ -869,6 +877,8 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
   peer.stderr.setEncoding('utf8').on('data', (line: string) => {
     const reason = /reason[^"]*"([a-z ]+)"/u.exec(line)?.[1];
     if (reason) output += reason + '\n';
+    const lab = /voice_lab.rs:(\d+):/u.exec(line);
+    if (lab) failure = new Error('Native voice fixture failed on line ' + lab[1]);
     const at = /voice_picker_peer.rs:(\d+):/u.exec(line);
     if (at) failure = new Error('Windows picker fixture failed on line ' + at[1]);
   });
@@ -975,6 +985,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     await expect(inbox.getByText('Private browser note')).toBeVisible();
     peer.stdin.write('direct\n');
     await expect(inbox.getByText('Private native reply')).toBeVisible({ timeout: 12_000 });
+    await expect(inbox.locator('blockquote')).toContainText('Private browser note');
     await expect(inbox.getByText('Mentioned you')).toBeVisible();
     await inbox.getByRole('button', { name: 'Close chat' }).click();
     page.once('dialog', dialog => dialog.accept());

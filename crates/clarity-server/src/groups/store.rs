@@ -63,7 +63,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         anyhow::ensure!(
-            (0..=12).contains(&version),
+            (0..=13).contains(&version),
             "unsupported groups database version"
         );
         if version == 0 {
@@ -101,6 +101,9 @@ impl Store {
         }
         if version < 12 {
             tx.execute_batch(include_str!("archives.sql"))?;
+        }
+        if version < 13 {
+            tx.execute_batch(include_str!("replies.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db, 1000))
@@ -1744,7 +1747,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            12
+            13
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -2057,7 +2060,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=13").unwrap();
+        db.0.execute_batch("PRAGMA user_version=14").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

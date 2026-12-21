@@ -139,11 +139,29 @@ pub struct GroupRequest {
     pub command: GroupCommand,
 }
 
+/// Reference to the exact version seen when composing a reply.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReplyTarget {
+    pub id: String,
+    pub revision: u32,
+}
+
+/// Computed for each reader. Hidden targets reveal neither ID nor author.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ReplyPreview {
+    Visible { author: String, excerpt: String },
+    Unavailable,
+}
+
 /// A retained text-channel message. Opaque IDs are pagination cursors.
 /// Author is the selected account, never the underlying signing device.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reply: Option<ReplyPreview>,
     pub id: String,
     pub author: String,
     pub body: String,
@@ -217,6 +235,9 @@ pub enum GroupCommand {
         through: String,
     },
     PostMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reply_to: Option<ReplyTarget>,
         group_id: String,
         channel_id: String,
         nonce: String,

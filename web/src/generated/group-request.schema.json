@@ -254,6 +254,16 @@
             "nonce": {
               "type": "string"
             },
+            "replyTo": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReplyTarget"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "type": {
               "type": "string",
               "const": "postMessage"
@@ -866,6 +876,24 @@
         "all",
         "mentions",
         "muted"
+      ]
+    },
+    "ReplyTarget": {
+      "description": "Reference to the exact version seen when composing a reply.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "revision"
       ]
     }
   }

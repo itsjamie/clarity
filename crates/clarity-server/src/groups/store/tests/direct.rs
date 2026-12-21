@@ -276,7 +276,13 @@ fn ending_removes_all_sender_devices_and_leaves_a_read_only_archive_after_restar
     let old = pair(&mut db, &g);
     let (items, _) = page(db.act(1, old.post("from keeper")).unwrap());
     let first = &items[0].id;
-    let post = old.post("old private post");
+    let mut post = old.post("old private post");
+    if let PostMessage { reply_to, .. } = &mut post {
+        *reply_to = Some(clarity_protocol::ReplyTarget {
+            id: first.clone(),
+            revision: 0,
+        });
+    }
     db.act(2, post.clone()).unwrap();
     let end = EndDirect {
         id: old.group.clone(),
@@ -304,6 +310,9 @@ fn ending_removes_all_sender_devices_and_leaves_a_read_only_archive_after_restar
     let (saved, _) = page(db.delegated(4, 1, old.history(None)).unwrap());
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[1].body, "old private post");
+    assert!(
+        matches!(&saved[1].reply,Some(clarity_protocol::ReplyPreview::Visible{excerpt,..}) if excerpt=="from keeper")
+    );
     let search = SearchMessages {
         group_id: old.group.clone(),
         channel_id: old.id.clone(),

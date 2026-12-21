@@ -10,7 +10,7 @@ import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { GroupsClient } from '@/features/groups/groups-client';
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
-import { editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { chooseReply, resolveReply, editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
@@ -388,19 +388,25 @@ function JoinedRoster({ media }: { media: GroupMedia }) {
   });
 }
 
-function Composer({ groupId, channelId, send, busy, direct, choices }: {
+function Composer({ groupId, channelId, send, busy, direct, choices, reply, cancel, input }: {
+  reply: ReturnType<typeof resolveReply>; cancel: () => void; input: React.RefObject<HTMLTextAreaElement | null>;
   choices: string[];
   groupId: string; channelId: string; send: Send; busy: boolean; direct: boolean;
 }) {
   const { contacts } = useSessionState(contactsStore);
-  const input = useRef<HTMLTextAreaElement>(null);
   const [body, setBody] = useState('');
-  const valid = validMessage(body);
+  const valid = validMessage(body) && reply.kind !== 'unavailable';
   return (
     <form onSubmit={event => {
       event.preventDefault();
-      if (valid && !busy) send({ type: 'postMessage', groupId, channelId, body, nonce: crypto.randomUUID() });
+      if (valid && !busy) send({ type: 'postMessage', groupId, channelId, body, nonce: crypto.randomUUID(),
+        ...(reply.kind === 'replying' && { replyTo: reply.target }) });
     }}>
+      {reply.kind !== 'plain' && <div className="groups-row">
+        <span role="status">{reply.kind === 'unavailable' ? 'Original message unavailable' :
+          <>Replying to {reply.original.author} <bdi>{Array.from(reply.original.body).slice(0, 120).join('')}</bdi></>}</span>
+        <button type="button" className={ghost} disabled={busy} onClick={cancel}>Cancel reply</button>
+      </div>}
       <label className="shell-field">Message
         <textarea ref={input} rows={3} maxLength={1500} value={body} onChange={event => setBody(event.target.value)} />
       </label>
@@ -540,7 +546,6 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
   group: GroupSnapshot; channel: GroupSnapshot['channels'][number]; code: string;
   chat: ChannelState; send: Send; closeChat: () => void;
 }) {
-  const { contacts } = useSessionState(contactsStore);
   const groupId = group.id;
   const peer = group.direct?.peer;
   const archived = group.direct?.state === 'archived';
@@ -559,7 +564,6 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
     return <button disabled={busy} className={ghost} onClick={latest}
       aria-label={peer ? label : 'Open ' + channel.name}>{label}</button>;
   }
-  const firstUnread = !archived && chat.kind === 'page' ? chat.page.messages.findIndex(message => message.unread) : -1;
   const read = !archived && chat.kind === 'page' ? chat.read : { kind: 'none' as const };
   return (
     <section className="groups-chat" aria-label={archived ? 'Archived messages with ' + peer :
@@ -577,7 +581,7 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         <button disabled={busy} className={ghost} onClick={closeChat}>Close chat</button>
       </div>
       {chat.kind === 'retry' ? <>
-        <p role="alert">Delivery unconfirmed. Retry reuses the send ID. If the original has expired, retry posts it again.</p>
+        <p role="alert">Delivery unconfirmed. Retry reuses the send ID. If the send ID has expired, retry may post a new message.</p>
         <p dir="auto">{chat.post.body}</p>
         <button disabled={busy} className={accent} onClick={() => send(chat.post)}>Retry send</button>
       </> : <>
@@ -594,28 +598,55 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         </form>
         {chat.query.type === 'searchMessages' && <p role="status">Results for <bdi>{chat.query.query}</bdi></p>}
         {chat.page.messages.length === 0 && <p>No messages on this page.</p>}
-        <ol ref={position} key={'history-' + (lastSent ?? 'initial')} aria-label="Channel history">
-          {chat.page.messages.map((message, index) => (
-            <li key={message.id} className={message.mentioned ? 'groups-mentioned' : undefined}>
-              {index === firstUnread && <div className="groups-divider" role="separator" aria-label="New messages">New messages</div>}
-              <strong>{message.author === code ? 'You' : contacts.find(person => person.code === message.author)?.name ?? message.author}</strong>
-              {' '}<time>{new Date(message.sentAt * 1000).toLocaleString()}</time>
-              {!!message.revision && <small> Edited</small>}
-              {message.mentioned && <small className="groups-mention-label">Mentioned you</small>}
-              {!archived && message.author === code && message.revision !== undefined
-                ? <OwnMessage key={message.revision} groupId={groupId} channelId={channelId} messageId={message.id}
-                    revision={message.revision} body={message.body} send={send} busy={busy} />
-                : <p dir="auto">{message.body}</p>}
-              {read.kind === 'available' && !busy && message.id === read.command.through &&
-                <ReadBoundary command={read.command} send={send} />}
-            </li>
-          ))}
-        </ol>
-        {!archived && <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
-          key={'composer-' + (lastSent ?? 'initial')} groupId={groupId} channelId={channelId} send={send} />}
+        <ChannelPosts key={channelId + '-' + (lastSent ?? 'initial')} chat={chat} group={group} channel={channel}
+          code={code} send={send} busy={busy} position={position} />
       </>}
     </section>
   );
+}
+
+function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
+  chat: Extract<ChannelState, { kind: 'page' }>; group: GroupSnapshot; channel: GroupSnapshot['channels'][number];
+  code: string; send: Send; busy: boolean; position: (node: HTMLOListElement | null) => void;
+}) {
+  const { contacts } = useSessionState(contactsStore);
+  const [choice, dispatch] = useReducer(chooseReply, { kind: 'plain' });
+  const input = useRef<HTMLTextAreaElement>(null);
+  const groupId = group.id;
+  const channelId = channel.id;
+  const peer = group.direct?.peer;
+  const archived = group.direct?.state === 'archived';
+  const read = archived ? { kind: 'none' as const } : chat.read;
+  const firstUnread = !archived ? chat.page.messages.findIndex(message => message.unread) : -1;
+  return <>
+    <ol ref={position} aria-label="Channel history">
+      {chat.page.messages.map((message, index) => (
+        <li key={message.id} className={message.mentioned ? 'groups-mentioned' : undefined}>
+          {index === firstUnread && <div className="groups-divider" role="separator" aria-label="New messages">New messages</div>}
+          <strong>{message.author === code ? 'You' : contacts.find(person => person.code === message.author)?.name ?? message.author}</strong>
+          {' '}<time>{new Date(message.sentAt * 1000).toLocaleString()}</time>
+          {!!message.revision && <small> Edited</small>}
+          {message.mentioned && <small className="groups-mention-label">Mentioned you</small>}
+          {message.reply && <blockquote dir="auto">{message.reply.kind === 'visible'
+            ? <><strong>{message.reply.author}</strong> <bdi>{message.reply.excerpt}</bdi></>
+            : 'Original message unavailable'}</blockquote>}
+          {!archived && message.revision !== undefined &&
+            <button type="button" className={ghost} disabled={busy} onClick={() => {
+              dispatch({ kind: 'select', target: { id: message.id, revision: message.revision! } });
+              input.current?.focus();
+            }}>Reply</button>}
+          {!archived && message.author === code && message.revision !== undefined
+            ? <OwnMessage key={message.revision} groupId={groupId} channelId={channelId} messageId={message.id}
+                revision={message.revision} body={message.body} send={send} busy={busy} />
+            : <p dir="auto">{message.body}</p>}
+          {read.kind === 'available' && !busy && message.id === read.command.through &&
+            <ReadBoundary command={read.command} send={send} />}
+        </li>
+      ))}
+    </ol>
+    {!archived && <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
+      input={input} reply={resolveReply(choice, chat.page.messages)} cancel={() => dispatch({ kind: 'cancel' })} groupId={groupId} channelId={channelId} send={send} />}
+  </>;
 }
 
 function Direct({ group, send, code, busy, chat, closeChat, index }: {

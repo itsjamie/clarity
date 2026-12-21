@@ -4,7 +4,8 @@ use super::{Binding, Reply, explanation, group_config};
 use clarity_client::presence::GroupSession;
 use clarity_identity::Store;
 use clarity_protocol::{
-    ChannelKind, ChannelMessage, GroupCommand, GroupError, GroupReply, GroupSnapshot,
+    ChannelKind, ChannelMessage, GroupCommand, GroupError, GroupReply, GroupSnapshot, ReplyPreview,
+    ReplyTarget,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -33,6 +34,7 @@ pub(super) struct Conversation {
     channel: String,
     editor: Uuid,
     draft: String,
+    reply: ReplyChoice,
     search_input: String,
     change: Change,
     binding: Binding<GroupSession>,
@@ -44,6 +46,45 @@ pub(super) struct Conversation {
 enum Access {
     Writable,
     Archive,
+}
+
+/// Plain or Replying to one revision. Select replaces the choice. Cancel,
+/// acknowledgement and denial clear it. No terminal states. Only a visible
+/// target can start a send. A pending or retrying send freezes the choice.
+#[derive(Default)]
+enum ReplyChoice {
+    #[default]
+    Plain,
+    Replying(ReplyTarget),
+}
+
+impl ReplyChoice {
+    fn select(&mut self, message: &ChannelMessage) {
+        if let Some(revision) = message.revision {
+            *self = Self::Replying(ReplyTarget {
+                id: message.id.clone(),
+                revision,
+            });
+        }
+    }
+    fn clear(&mut self) {
+        *self = Self::Plain;
+    }
+    fn target(&self) -> Option<ReplyTarget> {
+        match self {
+            Self::Plain => None,
+            Self::Replying(t) => Some(t.clone()),
+        }
+    }
+    fn original<'a>(&self, page: &'a Page) -> Option<&'a ChannelMessage> {
+        let Self::Replying(t) = self else { return None };
+        page.messages
+            .iter()
+            .find(|m| m.id == t.id && m.revision == Some(t.revision))
+    }
+    fn valid_on(&self, page: &Page) -> bool {
+        matches!(self, Self::Plain) || self.original(page).is_some()
+    }
 }
 
 #[derive(Hash)]
@@ -180,6 +221,7 @@ impl Chat {
                 channel: channel.into(),
                 editor: Uuid::new_v4(),
                 draft: String::new(),
+                reply: ReplyChoice::Plain,
                 search_input: String::new(),
                 change: Change::Idle,
                 binding: Binding::Detached,
@@ -320,7 +362,13 @@ impl Conversation {
                 before: before.clone(),
             },
             Request::Send(nonce) if self.change.idle() && valid(&self.draft) => {
+                if let State::Ready { page, .. } = &self.state
+                    && !self.reply.valid_on(page)
+                {
+                    return None;
+                }
                 GroupCommand::PostMessage {
+                    reply_to: self.reply.target(),
                     group_id,
                     channel_id,
                     body: self.draft.clone(),
@@ -382,6 +430,7 @@ impl Conversation {
             {
                 if ack.is_some() {
                     self.draft.clear();
+                    self.reply.clear();
                     self.search_input.clear();
                 }
                 let page = Page {
@@ -430,6 +479,7 @@ impl Conversation {
             other => {
                 self.change.cancel();
                 self.draft.clear();
+                self.reply.clear();
                 self.search_input.clear();
                 State::Denied(other.err().unwrap_or(GroupError::Invalid))
             }
@@ -467,7 +517,7 @@ impl Conversation {
                 }
                 let label = match request {
                     Request::Send(_) => {
-                        ui.label("Delivery unconfirmed. Retry reuses the send ID. If the original has expired, retry posts it again.");
+                        ui.label("Delivery unconfirmed. Retry reuses the send ID. If the send ID has expired, retry may post a new message.");
                         ui.label(&self.draft);
                         "Retry send"
                     }
@@ -480,6 +530,7 @@ impl Conversation {
             }
         };
         let mut action = None;
+        let mut focus_composer = false;
         let writable = self.access == Access::Writable;
         self.change.notice(ui);
         let navigate = idle && self.change.idle();
@@ -574,6 +625,23 @@ impl Conversation {
                             ));
                         }
                     });
+                    if let Some(reply) = &message.reply {
+                        match reply {
+                            ReplyPreview::Visible { author, excerpt } => {
+                                ui.small(format!("In reply to {author}: {excerpt}"))
+                            }
+                            ReplyPreview::Unavailable => ui.small("Original message unavailable"),
+                        };
+                    }
+                    if writable
+                        && message.revision.is_some()
+                        && ui
+                            .add_enabled(navigate, egui::Button::new("Reply"))
+                            .clicked()
+                    {
+                        self.reply.select(message);
+                        focus_composer = true;
+                    }
                     let body = ui.add(egui::Label::new(&message.body).wrap());
                     if writable
                         && let Some(request) = ui
@@ -594,6 +662,25 @@ impl Conversation {
         if !writable {
             return action;
         }
+        if matches!(self.reply, ReplyChoice::Replying(_)) {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(original) = self.reply.original(page) {
+                    ui.label(format!(
+                        "Replying to {}: {}",
+                        original.author,
+                        original.body.chars().take(120).collect::<String>()
+                    ));
+                } else {
+                    ui.label("Original message unavailable");
+                }
+                if ui
+                    .add_enabled(idle, egui::Button::new("Cancel reply"))
+                    .clicked()
+                {
+                    self.reply.clear();
+                }
+            });
+        }
         let can_type = !matches!(
             self.state,
             State::Pending {
@@ -610,6 +697,9 @@ impl Conversation {
                 .desired_width(f32::INFINITY)
                 .desired_rows(2),
         );
+        if focus_composer {
+            composer.request_focus();
+        }
         ui.horizontal_wrapped(|ui| {
             if can_type && channel.notification_mode.is_some() {
                 super::channel_notifications::picker(
@@ -623,7 +713,7 @@ impl Conversation {
             }
             if ui
                 .add_enabled(
-                    idle && self.change.idle() && valid(&self.draft),
+                    idle && self.change.idle() && valid(&self.draft) && self.reply.valid_on(page),
                     egui::Button::new("Send"),
                 )
                 .clicked()
@@ -666,6 +756,7 @@ mod tests {
             group_id: "group".into(),
             channel_id: "text".into(),
             messages: vec![ChannelMessage {
+                reply: None,
                 id: "old".into(),
                 author: "test".into(),
                 body: "hello".into(),
@@ -689,6 +780,35 @@ mod tests {
         ));
         c.finish(reply(None), Instant::now());
         c
+    }
+
+    #[test]
+    fn replies_freeze_on_retry_clear_on_ack_and_never_fall_back_to_plain() {
+        let mut c = open();
+        c.draft = "answer".into();
+        let State::Ready { page, .. } = &mut c.state else {
+            panic!()
+        };
+        assert!(c.reply.valid_on(page));
+        c.reply.select(&page.messages[0]);
+        page.messages[0].revision = Some(1);
+        assert!(!c.reply.valid_on(page));
+        let send = Request::Send("n".into());
+        assert!(c.begin(send.clone(), oneshot::channel().1).is_none());
+        c.reply.clear();
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        c.reply.select(&page.messages[0]);
+        let first = c.begin(send.clone(), oneshot::channel().1).unwrap();
+        assert!(
+            matches!(&first,GroupCommand::PostMessage{reply_to:Some(t),..} if t.id=="old" && t.revision==1)
+        );
+        c.finish(Err(GroupError::Unavailable), Instant::now());
+        assert_eq!(c.begin(send, oneshot::channel().1), Some(first));
+        c.finish(reply(Some("n")), Instant::now());
+        assert!(c.reply.target().is_none());
+        assert!(c.draft.is_empty());
     }
 
     #[test]

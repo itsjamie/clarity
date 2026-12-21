@@ -55,6 +55,7 @@ impl Channel {
     }
     fn post(&self, body: &str) -> GroupCommand {
         PostMessage {
+            reply_to: None,
             group_id: self.group.clone(),
             channel_id: self.id.clone(),
             nonce: Uuid::new_v4().to_string(),
@@ -317,4 +318,101 @@ fn search_pages_only_live_visible_literal_matches_without_marking_read() {
     db.act(1, Block { code: identity(2) }).unwrap();
     assert!(page(db.act(2, find()).unwrap()).0.is_empty());
     assert!(db.act(2, older()).is_err());
+}
+
+#[test]
+fn replies_recheck_visibility_revision_and_nonce_without_copying_hidden_text() {
+    use clarity_protocol::{ReplyPreview, ReplyTarget};
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    db.add(3, &chat.group);
+    let original = page(db.act(1, chat.post("private\nline")).unwrap())
+        .0
+        .remove(0);
+    let response = |channel: &Channel, revision| {
+        let mut send = channel.post("answer");
+        if let PostMessage { reply_to, .. } = &mut send {
+            *reply_to = Some(ReplyTarget {
+                id: original.id.clone(),
+                revision,
+            });
+        }
+        send
+    };
+    let other = Channel::create(&mut db);
+    assert_eq!(db.act(1, response(&other, 0)), Err(GroupError::NotFound));
+    let send = response(&chat, 0);
+    let result = db.act(2, send.clone()).unwrap();
+    assert!(
+        matches!(&page(result.clone()).0[1].reply,Some(ReplyPreview::Visible{author,excerpt}) if *author==identity(1) && excerpt=="private line")
+    );
+    let mut changed = send.clone();
+    if let PostMessage { reply_to, .. } = &mut changed {
+        *reply_to = None;
+    }
+    assert_eq!(db.act(2, changed), Err(GroupError::Conflict));
+    db.act(1, Block { code: identity(3) }).unwrap();
+    assert_eq!(db.act(3, response(&chat, 0)), Err(GroupError::NotFound));
+    let hidden = page(db.act(3, chat.history(None)).unwrap()).0;
+    assert_eq!(hidden.len(), 1);
+    assert!(matches!(hidden[0].reply, Some(ReplyPreview::Unavailable)));
+    assert!(
+        !serde_json::to_string(&hidden)
+            .unwrap()
+            .contains(&original.id)
+    );
+    db.act(1, chat.edit(&original.id, 0, "changed")).unwrap();
+    assert_eq!(db.act(2, response(&chat, 0)), Err(GroupError::NotFound));
+    let again = page(db.act(2, send.clone()).unwrap()).0;
+    assert_eq!(again.len(), 2);
+    assert!(matches!(again[1].reply, Some(ReplyPreview::Unavailable)));
+    db.act(2, response(&chat, 1)).unwrap();
+    db.act(1, chat.delete(&original.id, 1)).unwrap();
+    let remaining = page(db.act(2, send).unwrap()).0;
+    assert_eq!(remaining.len(), 2);
+    assert!(
+        remaining
+            .iter()
+            .all(|m| matches!(m.reply, Some(ReplyPreview::Unavailable)))
+    );
+}
+
+#[test]
+fn upgrading_v12_and_pruning_a_reply_target_do_not_retain_its_text() {
+    let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
+    let mut db = Store::open(&path).unwrap();
+    let chat = Channel::create(&mut db);
+    let original = page(db.act(1, chat.post(&"\u{1f3ae}".repeat(121))).unwrap())
+        .0
+        .remove(0);
+    db.0.execute_batch(
+        "ALTER TABLE channel_messages DROP COLUMN reply_revision;
+        ALTER TABLE channel_messages DROP COLUMN reply_id;
+        PRAGMA user_version=12;",
+    )
+    .unwrap();
+    drop(db);
+    let mut db = Store::open(&path).unwrap();
+    assert_eq!(page(db.act(1, chat.history(None)).unwrap()).0[0], original);
+    let mut reply = chat.post("reply");
+    if let PostMessage { reply_to, .. } = &mut reply {
+        *reply_to = Some(clarity_protocol::ReplyTarget {
+            id: original.id,
+            revision: 0,
+        });
+    }
+    let sent = page(db.act(1, reply.clone()).unwrap()).0;
+    assert!(
+        matches!(&sent[1].reply,Some(clarity_protocol::ReplyPreview::Visible{excerpt,..}) if excerpt==&format!("{}\u{2026}","\u{1f3ae}".repeat(120)))
+    );
+    db.configure_history(1).unwrap();
+    let after = page(db.act(1, reply).unwrap()).0;
+    assert_eq!(after.len(), 1);
+    assert!(matches!(
+        after[0].reply,
+        Some(clarity_protocol::ReplyPreview::Unavailable)
+    ));
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

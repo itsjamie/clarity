@@ -125,3 +125,11 @@
 
 .groups-screens { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; }
 .groups-screens video { display: block; width: 100%; aspect-ratio: 16/9; background: #111; object-fit: contain; }
+
+.groups-chat blockquote {
+  margin: 6px 0;
+  padding-inline-start: 10px;
+  border-inline-start: 3px solid var(--sh-accent);
+  overflow-wrap: anywhere;
+}
+.groups-chat span[role="status"] { overflow-wrap: anywhere; min-width: 0; }

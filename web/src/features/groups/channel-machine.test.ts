@@ -1,4 +1,4 @@
-import { channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
+import { chooseReply, resolveReply, channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -143,4 +143,17 @@ describe('channel messages', () => {
     expect(channelAfter(sent, pending, ready, unavailable)).toEqual(retry);
     expect(channelAfter(sent, request(history), ready, unavailable)).toEqual(closed);
   });
+});
+
+it('pins reply selection to the visible revision and allows replacement or cancellation', () => {
+  const message = { id: 'm', revision: 1, author: 'a', body: 'hello', sentAt: 1 };
+  const plain = { kind: 'plain' } as const;
+  const choice = chooseReply(plain, { kind: 'select', target: { id: 'm', revision: 1 } });
+  expect(resolveReply(plain, [])).toEqual(plain);
+  expect(resolveReply(choice, [message])).toMatchObject({ kind: 'replying', original: message });
+  expect(resolveReply(choice, [])).toEqual({ kind: 'unavailable' });
+  expect(resolveReply(choice, [{ ...message, revision: 2 }])).toEqual({ kind: 'unavailable' });
+  const changed = chooseReply(choice, { kind: 'select', target: { id: 'm', revision: 2 } });
+  expect(resolveReply(changed, [message])).toEqual({ kind: 'unavailable' });
+  expect(chooseReply(changed, { kind: 'cancel' })).toEqual(plain);
 });

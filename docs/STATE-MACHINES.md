@@ -411,6 +411,15 @@ There is no automatic redial. The next user action can open a new socket.
 
 ## Text channel history
 
+- [Browser ReplyChoice](../web/src/features/groups/channel-machine.ts)
+  and [desktop ReplyChoice](../crates/clarity-desktop/src/channel_chat.rs)
+  start plain. Selecting a message pins its ID and revision. Another
+  selection replaces them. Missing or changed originals disable new
+  sends until the selected revision is visible again or the user cancels
+  or reselects. Cancel preserves the draft. Pending sends and explicit
+  retries bind the same target and nonce. Acknowledgement clears both
+  draft and target. Closing or losing access retires the composer.
+
 - Browser and desktop accept SearchMessages wherever history is readable.
   Search enters the same pending and reply transitions as history. A
   filtered page preserves the term for refresh and older requests, with

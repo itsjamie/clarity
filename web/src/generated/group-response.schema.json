@@ -43,6 +43,16 @@
             "null"
           ]
         },
+        "reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplyPreview"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "revision": {
           "type": [
             "integer",
@@ -587,6 +597,43 @@
         "all",
         "mentions",
         "muted"
+      ]
+    },
+    "ReplyPreview": {
+      "description": "Computed for each reader. Hidden targets reveal neither ID nor author.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "author": {
+              "type": "string"
+            },
+            "excerpt": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "visible"
+            }
+          },
+          "required": [
+            "kind",
+            "author",
+            "excerpt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unavailable"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
       ]
     }
   }

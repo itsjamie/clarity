@@ -181,6 +181,19 @@ again. The currently displayed page refreshes about every five seconds.
 Another member's block may take that long to affect your view. A hidden
 browser tab or a busy connection can delay a refresh.
 
+Choose **Reply** on a visible message in a writable conversation. Type
+your response and send it. **Cancel reply** keeps your draft. If the
+selected revision leaves the page, cancel or select a visible original
+before sending. Replying alone does not send a mention.
+
+Readers see the original author's code and up to 120 characters of the
+original message with whitespace collapsed. This preview is computed
+from current history. Editing, deleting or pruning the original, or a
+block that hides it, replaces the preview with **Original message
+unavailable** on refresh. Replies remain independent messages. Search
+matches their own text. Anything a person manually quotes in the reply
+body remains until they edit or delete it or retention removes it.
+
 **Search messages** finds a literal word or phrase in the open text channel,
 DM or read-only archive. Search uses the server's retained history and the
 same membership, device and two-way block checks as ordinary reads.
@@ -199,10 +212,11 @@ visibility and content again. It cannot recall copies a reader already saw.
 **Latest messages** returns to the newest page. If the cursor has expired,
 reopen the channel. After the SQLite transaction commits, the sender gets
 an acknowledgement with its random send ID. A retry with the same ID,
-account, channel and content returns the latest page without inserting a
+account, channel, content and reply target returns the latest page without inserting a
 second copy while the original is retained. Changed content with that ID
 is rejected. Retry is manual. Pruning removes the send ID with the body.
-If the original is gone, retry creates a new post with a new message ID
+A new reply always requires the exact visible target revision. If the
+send ID is gone, retry can create a new post with a new message ID
 and timestamp, and readers can see it as unread again. The same applies
 if a restore lost the original. Check history before resending if the
 channel has turned over or a backup was restored. Drafts and unconfirmed
@@ -323,6 +337,11 @@ budget (`SIGNAL_RATE_LIMIT` per minute). The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 13 adds the referenced message ID and revision to replies. It
+stores no quoted text. Back up the store before upgrading. Upgrade the
+server before clients. Older servers reject the new reply field. Restore
+the pre-upgrade backup to roll back, losing subsequent changes.
 
 Schema 12 adds DM archives. An account can have 128 active DMs and
 archives combined, with at most 64 active. The server allows 2,048

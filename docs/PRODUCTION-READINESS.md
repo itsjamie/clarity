@@ -334,7 +334,13 @@ do not establish a public concurrency or bandwidth guarantee.
   counts. Client tests cover filter preservation and read suppression.
   Two local Chromium profiles verified filtered refresh after deletion
   and loss of channel access. Real mobile and desktop trials remain open.
-- [ ] Phase 5. Replies, reactions, attachments, notifications and mobile usability.
+- [x] Phase 5. Browser and desktop replies. Two isolated Chromium profiles
+  verified cancellation, dropped acknowledgement, retry and edit redaction.
+  Desktop tests cover stale selection and retry. Store tests cover schema
+  12 upgrade, archive restart, visibility, pruning and deletion. The local
+  Windows native voice peer replied to a browser DM. Chromium showed the
+  preview and the native peer verified it again after archival.
+- [ ] Phase 5. Reactions, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 
 Earlier results below cover guest screen sharing. They do not establish a

@@ -63,6 +63,12 @@ before them read. **Mark read** also works if all unread posts are on
 earlier pages. This updates all linked devices on the selected account.
 **Retry send** uses the original ID after an interrupted request. Leaving
 Groups or starting a management action can discard an unsent draft.
+Choose **Reply** beside a message to focus the composer. The selection
+pins the visible revision. **Cancel reply** keeps the draft. A reply
+retry after connection loss uses the same target and send ID. An
+unavailable original has no preview. Archived DMs allow reading replies
+only.
+
 Enter a phrase in **Search messages** and press Enter or **Search**.
 **Older** keeps the filter. **Latest** returns to the unfiltered chat.
 Search results never mark the conversation read. See
