@@ -127,7 +127,7 @@ Chromium exposes it. Set `CLARITY_REQUIRE_PIP=1` to fail if unavailable.
 The viewer opens the first screen in picture-in-picture, checks that the
 second keeps playing, exits and checks both videos and voice. It opens
 the replacement again and verifies automatic closure when the presenter
-leaves. One viewer requests the lower layer on the first
+leaves. At 640 by 360 one viewer requests the lower layer on the first
 screen, checks decoded dimensions and statistics, checks full size on the
 second screen, then restores Auto.
 
@@ -141,8 +141,35 @@ a score above 0.80. The Motion source moves a rectangle at a requested
 over three seconds, with full resolution checked at both ends. The lab
 uses browser frame callbacks and scrolls the video into view to avoid
 background rendering suppression. These thresholds describe this synthetic
-check only. Real desktop legibility, sustained gaming load and WAN loss
-still need separate measurements.
+check only. Manual saving on HD Text requests a 450 kbps, 5 fps layer
+at up to 1080p. The test checks the readout, repeats the glyph comparison
+and restores Auto. It then requests 540p on Motion and verifies that
+Text stays at 1080p. Real desktop legibility, sustained gaming load and
+WAN loss still need separate measurements.
+
+### Constrained viewer
+
+Set `CLARITY_VOICE_LINK=1` alongside `CLARITY_VOICE_TEN=1` and
+`CLARITY_VOICE_QUALITY=1`. Run `node scripts/test-voice.mjs` from
+`web/`. The isolated SFU uses ICE Lite. Only the third participant's
+browser redirects the lab's loopback ICE candidates to the two UDP
+sockets in [voice-link.ts](../web/tests/voice-link.ts). The test checks
+the selected candidate pairs during sampling. The two transports share
+a 1.2 Mbps downstream queue for twelve seconds. Arrivals exceeding
+80 ms of queued traffic are dropped. The limit counts UDP payload
+bytes, including encrypted media and control traffic. The uplink,
+signaling and the other nine browsers remain unrestricted.
+
+The test identifies all nine incoming microphones before subscribing
+to shared audio. Every two seconds it requires fresh decoded energy and
+samples from each and reports microphone packet loss, worst jitter and
+the highest fraction of concealed samples. These intervals detect
+sustained silence but can miss shorter dropouts. A moving counter and
+14 px text test the Text layer. The viewer measures Motion using video
+frame counts excluding dropped frames. After releasing the cap the lab
+allows one minute for both screens to reach 1080p with advancing text,
+a glyph score above 0.80 and motion over 20 fps. This does not require
+the relay to restore the higher frame rate on the text layer.
 
 For a local manual test, enable [groups](GROUPS.md) and set
 `VOICE_ADDRESS` to the private SFU signaling socket (for example

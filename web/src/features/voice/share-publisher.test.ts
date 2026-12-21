@@ -4,8 +4,10 @@ import { SharePublisher } from './share-publisher';
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
-function setup() {
-  const video = Object.assign(new EventTarget(), { stop: vi.fn(), enabled: true });
+function setup(width = 1920, height = 1080) {
+  const video = Object.assign(new EventTarget(), {
+    getSettings: () => ({ width, height }), stop: vi.fn(), enabled: true,
+  });
   const sound = { stop: vi.fn(), enabled: true };
   const stream = { getTracks: () => [video, sound], getVideoTracks: () => [video], getAudioTracks: () => [sound] };
   const getDisplayMedia = vi.fn().mockResolvedValue(stream);
@@ -52,4 +54,28 @@ it('pauses both tracks immediately and stops both when the captured surface ends
   video.dispatchEvent(new Event('ended'));
   expect(sound.stop).toHaveBeenCalled();
   await vi.waitFor(() => expect(unpublishTrack).toHaveBeenCalledTimes(2));
+});
+
+it('preserves HD glyph detail on the low rate text layer', async () => {
+  const { publisher, video, publishTrack } = setup();
+  await publisher.start('text', false);
+  expect(publishTrack).toHaveBeenCalledWith(video, expect.objectContaining({
+    screenShareSimulcastLayers: [expect.objectContaining({
+      width: 1920, height: 1080,
+      encoding: { maxFramerate: 5, maxBitrate: 450_000, priority: 'low' },
+    })],
+    degradationPreference: 'maintain-resolution',
+  }));
+  publisher.stop();
+});
+
+it.each([
+  ['motion', 1920, 1080], ['text', 640, 360],
+] as const)('keeps the default smaller layer for %s at %ix%i', async (profile, width, height) => {
+  const { publisher, video, publishTrack } = setup(width, height);
+  await publisher.start(profile, false);
+  expect(publishTrack).toHaveBeenCalledWith(video, expect.objectContaining({
+    simulcast: true, screenShareSimulcastLayers: undefined,
+  }));
+  publisher.stop();
 });

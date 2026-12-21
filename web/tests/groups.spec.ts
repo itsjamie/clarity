@@ -1,3 +1,4 @@
+import { exerciseLink, glyphFidelity, identifyMics, viewerLink } from './voice-link';
 import { withPickerApps } from './voice-picker';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -623,6 +624,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
   test.setTimeout(150_000);
   const peers = [page];
+  const link = process.env.CLARITY_VOICE_LINK === '1' ? await viewerLink() : undefined;
   try {
     await observeVoice(page);
     await openCreator(page);
@@ -634,7 +636,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       const user = i ? await browser.newPage({ baseURL }) : page;
       if (i) {
         peers.push(user);
-        await observeVoice(user);
+        await observeVoice(user, undefined, i === 2 ? link?.ports : undefined);
         await group.getByRole('button', { name: 'Create invitation' }).click();
         const token = await page.locator('[role=status] input[readonly]').inputValue();
         await user.goto('/onboarding');
@@ -659,6 +661,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     const second = peers[1]!;
     const viewer = peers[2]!;
     const listener = peers[3]!;
+    if (link) await identifyMics(viewer);
     const { sinks, tone } = await observeSinks(viewer);
     await installDisplay(page, 'red');
     await installDisplay(second, 'lime');
@@ -684,33 +687,14 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await decodedScreen(viewer, secondAccount, 1);
     await decodedScreen(viewer, firstAccount, 0);
     const quality = viewer.getByLabel('Screen quality for ' + firstAccount);
+    const text = viewer.getByLabel('Screen from ' + firstAccount);
+    const motion = viewer.getByLabel('Screen from ' + secondAccount);
     const resolution = (name: string) => viewer.getByLabel('Screen from ' + name)
       .evaluate((video: HTMLVideoElement) => [video.videoWidth, video.videoHeight]);
     await expect.poll(() => resolution(firstAccount)).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
     if (qualityLab) {
-      const contrast = await viewer.getByLabel('Screen from ' + firstAccount).evaluate((video: HTMLVideoElement) => {
-        const canvas = document.createElement('canvas');
-        canvas.width = 320;
-        canvas.height = 32;
-        const ctx = canvas.getContext('2d')!;
-        ctx.drawImage(video, 32, 96, 320, 32, 0, 0, 320, 32);
-        const actual = ctx.getImageData(0, 0, 320, 32).data;
-        ctx.fillStyle = 'white';
-        ctx.fillRect(0, 0, 320, 32);
-        ctx.fillStyle = 'black';
-        ctx.font = '14px monospace';
-        ctx.fillText('let count = items.length + 17;', 10, 20);
-        const reference = ctx.getImageData(0, 0, 320, 32).data;
-        let ink = 0;
-        let error = 0;
-        for (let i = 0; i < reference.length; i += 4) {
-          ink += 255 - reference[i]!;
-          error += Math.abs(reference[i]! - actual[i]!);
-        }
-        return 1 - error / ink;
-      });
+      const contrast = await glyphFidelity(text);
       await expect.poll(() => resolution(secondAccount)).toEqual([1920, 1080]);
-      const motion = viewer.getByLabel('Screen from ' + secondAccount);
       await viewer.bringToFront();
       await motion.scrollIntoViewIfNeeded();
       const motionFps = await motion.evaluate(async (video: HTMLVideoElement) => {
@@ -730,13 +714,30 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       expect(motionFps).toBeGreaterThan(20);
       expect(await resolution(secondAccount)).toEqual([1920, 1080]);
     }
+    const textStats = viewer.getByLabel('Screen statistics for ' + firstAccount);
     await quality.selectOption('saving');
-    await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual(qualityLab ? [960, 540] : [320, 180]);
-    await expect(viewer.getByLabel('Screen statistics for ' + firstAccount))
-      .toHaveText(qualityLab ? /960x540.*fps.*kbps/ : /320x180.*fps.*kbps/, { timeout: 12_000 });
+    if (qualityLab) {
+      await expect(textStats).toHaveText(/1920x1080 .* [1-6] fps .* kbps/, { timeout: 15_000 });
+      expect(await glyphFidelity(text)).toBeGreaterThan(0.80);
+    } else {
+      await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual([320, 180]);
+      await expect(textStats).toHaveText(/320x180.*fps.*kbps/, { timeout: 12_000 });
+    }
     await expect.poll(() => resolution(secondAccount)).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
     await quality.selectOption('auto');
     await expect.poll(() => resolution(firstAccount), { timeout: 15_000 }).toEqual(qualityLab ? [1920, 1080] : [640, 360]);
+    if (qualityLab) {
+      await expect(textStats).toHaveText(/1920x1080 .* (?:[89]|1[0-2]) fps .* kbps/, { timeout: 15_000 });
+      const motionQuality = viewer.getByLabel('Screen quality for ' + secondAccount);
+      await motionQuality.selectOption('saving');
+      await expect.poll(() => resolution(secondAccount), { timeout: 15_000 }).toEqual([960, 540]);
+      await expect(viewer.getByLabel('Screen statistics for ' + secondAccount))
+        .toHaveText(/960x540.*fps.*kbps/, { timeout: 12_000 });
+      expect(await resolution(firstAccount)).toEqual([1920, 1080]);
+      await motionQuality.selectOption('auto');
+      await expect.poll(() => resolution(secondAccount), { timeout: 15_000 }).toEqual([1920, 1080]);
+    }
+    if (link) await exerciseLink(viewer, link, text, motion);
     await expect(listener.getByRole('button', { name: /^Watch / })).toHaveCount(2);
     const videoBytes = await listener.evaluate(async () => {
       let bytes = 0;
@@ -799,6 +800,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       await expect.poll(() => receivedEnergy(user), { timeout: 10_000 }).toBeGreaterThan(baseline);
     }));
   } finally {
+    link?.close();
     await Promise.all(peers.slice(1).map(p => p.close()));
   }
 });

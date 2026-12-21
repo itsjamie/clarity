@@ -206,8 +206,9 @@ only that screen. **Deafen** silences both screens and incoming voice.
 The screen level survives a pause or replacement of the audio track.
 Starting a new viewing session resets it to 100%.
 
-Choose **Save bandwidth** on either screen to request the smallest
-available video layer. **Auto** lets the relay choose up to full size.
+Choose **Save bandwidth** on either screen to request the lowest-rate
+available video layer. Browser HD text may keep the same dimensions
+and reduce the frame rate. **Auto** lets the relay choose up to full size.
 The desktop client can temporarily lower that ceiling for an individual
 screen after video loss, or for both automatic screens when an audible
 microphone loses packets. The controls show the reason. A source with

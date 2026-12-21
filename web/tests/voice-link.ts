@@ -1,0 +1,201 @@
+import { createSocket } from 'node:dgram';
+import { once } from 'node:events';
+import { expect, type Locator, type Page } from '@playwright/test';
+
+// An isolated downstream bottleneck shared by one viewer's transports.
+// Only loopback UDP to the disposable SFU is allowed. Forward encrypted
+// datagrams unchanged, dropping arrivals beyond 80 ms of queued traffic.
+export async function viewerLink() {
+  const sockets = [createSocket('udp4'), createSocket('udp4')];
+  const timers = new Set<NodeJS.Timeout>();
+  const close = () => {
+    timers.forEach(clearTimeout);
+    for (const socket of sockets) socket.close();
+  };
+  let kbps = 0;
+  let available = 0;
+  let delivered = 0;
+  let dropped = 0;
+  const host = '127.0.0.1';
+  const sfu = 17882;
+  try {
+    await Promise.all(sockets.map(async socket => {
+      let client = 0;
+      socket.on('message', (packet, source) => {
+        if (source.address !== host) return;
+        if (source.port !== sfu) {
+          client ||= source.port;
+          if (client === source.port) socket.send(packet, sfu, host);
+          return;
+        }
+        if (!client) return;
+        const send = () => {
+          delivered += packet.length;
+          socket.send(packet, client, host);
+        };
+        if (!kbps) return send();
+        const now = performance.now();
+        const finish = Math.max(now, available) + packet.length * 8 / kbps;
+        if (finish - now > 80) {
+          dropped++;
+          return;
+        }
+        available = finish;
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          send();
+        }, finish - now);
+        timers.add(timer);
+      });
+      socket.bind(0, host);
+      await once(socket, 'listening');
+    }));
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return {
+    ports: sockets.map(socket => socket.address().port),
+    close,
+    limit(rate: number) { kbps = rate; },
+    counters: () => ({ delivered, dropped, time: performance.now() }),
+  };
+}
+
+export function glyphFidelity(locator: Locator) {
+  return locator.evaluate((video: HTMLVideoElement) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 32;
+    const ctx = canvas.getContext('2d')!;
+    const scale = video.videoWidth / 1920;
+    ctx.drawImage(video, 32 * scale, 96 * scale, 320 * scale, 32 * scale, 0, 0, 320, 32);
+    const actual = ctx.getImageData(0, 0, 320, 32).data;
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, 320, 32);
+    ctx.fillStyle = 'black';
+    ctx.font = '14px monospace';
+    ctx.fillText('let count = items.length + 17;', 10, 20);
+    const reference = ctx.getImageData(0, 0, 320, 32).data;
+    let ink = 0;
+    let error = 0;
+    for (let i = 0; i < reference.length; i += 4) {
+      ink += 255 - reference[i]!;
+      error += Math.abs(reference[i]! - actual[i]!);
+    }
+    return 1 - error / ink;
+  });
+}
+
+type Link = Awaited<ReturnType<typeof viewerLink>>;
+
+type LabWindow = Window & { peers: RTCPeerConnection[]; microphones?: string[] };
+
+// Pin only microphone tracks before either presenter publishes display audio.
+// Keep peer and track IDs inside Chromium.
+export async function identifyMics(viewer: Page) {
+  await expect.poll(() => viewer.evaluate(async () => {
+    const w = window as unknown as LabWindow;
+    const tracks: string[] = [];
+    for (const peer of w.peers) {
+      (await peer.getStats()).forEach((row: RTCInboundRtpStreamStats) => {
+        if (row.type === 'inbound-rtp' && row.kind === 'audio' && row.trackIdentifier &&
+            (row.totalAudioEnergy ?? 0) > 0) tracks.push(row.trackIdentifier);
+      });
+    }
+    w.microphones = [...new Set(tracks)];
+    return w.microphones.length;
+  }), { timeout: 15_000 }).toBe(9);
+}
+
+async function sample(viewer: Page, link: Link) {
+  const audio = await viewer.evaluate(async ports => {
+    const w = window as unknown as LabWindow;
+    const rows = new Map<string, RTCInboundRtpStreamStats>();
+    for (const peer of w.peers) {
+      if (peer.connectionState !== 'connected') continue;
+      const report = await peer.getStats();
+      let verified = false;
+      report.forEach((row: RTCInboundRtpStreamStats | RTCTransportStats) => {
+        if (row.type === 'transport' && 'selectedCandidatePairId' in row && row.selectedCandidatePairId) {
+          const pair = report.get(row.selectedCandidatePairId) as RTCIceCandidatePairStats;
+          const remote = report.get(pair.remoteCandidateId) as { port: number; protocol: string };
+          verified = pair.state === 'succeeded' && remote.protocol === 'udp' && ports.includes(remote.port);
+        }
+        if ('kind' in row && row.type === 'inbound-rtp' && row.kind === 'audio') rows.set(row.trackIdentifier, row);
+      });
+      if (!verified) throw new Error('Media bypassed the viewer link');
+    }
+    return w.microphones!.map(id => {
+      const row = rows.get(id);
+      if (!row || row.totalAudioEnergy === undefined || row.totalSamplesReceived === undefined ||
+          row.concealedSamples === undefined || row.packetsLost === undefined || row.jitter === undefined) {
+        throw new Error('Missing microphone statistics');
+      }
+      return { energy: row.totalAudioEnergy, samples: row.totalSamplesReceived,
+        concealed: row.concealedSamples, lost: row.packetsLost, jitter: row.jitter };
+    });
+  }, link.ports);
+  expect(audio).toHaveLength(9);
+  return { ...link.counters(), audio };
+}
+
+export async function exerciseLink(viewer: Page, link: Link, text: Locator, motion: Locator) {
+  const video = (locator: Locator) => locator.evaluate((v: HTMLVideoElement) => {
+    const { totalVideoFrames, droppedVideoFrames } = v.getVideoPlaybackQuality();
+    return { width: v.videoWidth, frames: totalVideoFrames - droppedVideoFrames };
+  });
+  const snapshot = async () => ({
+    ...await sample(viewer, link), text: await video(text), motion: await video(motion),
+  });
+  let previous = await snapshot();
+  const interval = async () => {
+    await viewer.waitForTimeout(2000);
+    const next = await snapshot();
+    const elapsed = next.time - previous.time;
+    const kbps = Math.round((next.delivered - previous.delivered) * 8 / elapsed);
+    const delta = next.audio.map((row, i) => {
+      const old = previous.audio[i]!;
+      return { energy: row.energy - old.energy, samples: row.samples - old.samples,
+        concealed: row.concealed - old.concealed, lost: Math.max(0, row.lost - old.lost), jitter: row.jitter };
+    });
+    const point = {
+      kbps, dropped: next.dropped - previous.dropped,
+      active: delta.filter(row => row.energy > 0 && row.samples > 0).length,
+      lost: delta.reduce((n, row) => n + row.lost, 0),
+      maxJitterMs: Math.round(1000 * Math.max(...delta.map(row => row.jitter))),
+      maxConcealPct: Math.round(1000 * Math.max(...delta.map(row => row.concealed / row.samples))) / 10,
+      limited: await viewer.getByText(/Reduced to protect voice|Reduced after video loss/).count(),
+      speech: await viewer.getByText('Reduced to protect voice').count(),
+      text: next.text.width, motion: next.motion.width,
+      textFrames: next.text.frames - previous.text.frames,
+      motionFps: Math.round((next.motion.frames - previous.motion.frames) * 1000 / elapsed),
+      fidelity: Math.round(await glyphFidelity(text) * 1000) / 1000,
+    };
+    previous = next;
+    console.log('viewer link', JSON.stringify(point));
+    expect(point.active).toBe(9);
+    return point;
+  };
+
+  const baseline = await interval();
+  expect(baseline.kbps).toBeGreaterThan(1200);
+  link.limit(1200);
+  const limited = [];
+  for (let i = 0; i < 6; i++) limited.push(await interval());
+  link.limit(0);
+  expect(limited.some(p => p.dropped > 0)).toBe(true);
+  expect(limited.some(p => p.limited > 0)).toBe(true);
+  expect(limited.every(p => p.kbps <= 1260)).toBe(true);
+  expect(limited.every(p => p.text === 1920 && p.fidelity > 0.8)).toBe(true);
+  expect(limited.filter(p => p.motion === 960 && p.motionFps >= 10 && p.textFrames > 0).length).toBeGreaterThanOrEqual(2);
+  const start = performance.now();
+  while (performance.now() - start < 60_000) {
+    const p = await interval();
+    if (p.text === 1920 && p.motion === 1920 && !p.limited && p.fidelity > 0.8 && p.motionFps > 20 && p.textFrames > 0) {
+      console.log('Both resolutions and motion recovered after', Math.round(performance.now() - start), 'ms');
+      return;
+    }
+  }
+  throw new Error('Automatic screen quality did not recover within one minute');
+}

@@ -43,9 +43,13 @@ if (relay && (!['udp', 'tcp', 'tls'].includes(relay) ||
     process.env.TURN_HOST !== '127.0.0.1' || !process.env.TURN_SHARED_SECRET)) {
   throw new Error('Voice relay tests require an isolated loopback TURN fixture');
 }
+if (process.env.CLARITY_VOICE_LINK === '1' && (relay || process.env.CLARITY_VOICE_NATIVE === '1' ||
+    process.env.CLARITY_VOICE_TEN !== '1' || process.env.CLARITY_VOICE_QUALITY !== '1')) {
+  throw new Error('The viewer link requires the isolated ten-profile 1080p test');
+}
 const config = {
   port: 17880, bind_addresses: ['127.0.0.1'], keys: { localtest: secret },
-  rtc: { node_ip: '127.0.0.1', use_external_ip: false, enable_loopback_candidate: true,
+  rtc: { ...(process.env.CLARITY_VOICE_LINK === '1' ? { use_ice_lite: true } : {}), node_ip: '127.0.0.1', use_external_ip: false, enable_loopback_candidate: true,
     ips: { includes: ['127.0.0.1/32'] }, tcp_port: 0, udp_port: 17882 },
 };
 const ready = () => fetch('http://127.0.0.1:17880/', { signal: AbortSignal.timeout(500) })

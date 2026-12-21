@@ -404,7 +404,9 @@ Choose Watch again after the presenter changes sources. Leaving or losing
 the call stops sharing and clears selections. Recovery never resumes them.
 
 Each watched screen starts on **Auto**. Choose **Save bandwidth** to
-request a smaller layer where the publisher supports one. Auto also
+request a lower data rate where the publisher supports one. A browser
+sharing HD text can keep the same dimensions and update less often.
+Motion and smaller captures use a lower resolution. Auto also
 reduces the requested quality when packets are lost. Microphone loss
 affects both screens. Video loss affects only that screen. The relay can
 lower the delivered quality further. The readout shows received dimensions,

@@ -1,4 +1,4 @@
-import { Track, type LocalTrackPublication, type Room } from 'livekit-client';
+import { Track, VideoPreset, type LocalTrackPublication, type Room } from 'livekit-client';
 import { transition, type ShareState } from './share-publisher-machine';
 
 export type ShareSnapshot = { kind: Exclude<ShareState['kind'], 'disposed'>; error?: string };
@@ -91,9 +91,14 @@ export class SharePublisher {
       this.#queue = this.#queue.then(async () => {
         if (this.#capture !== capture) return;
         const participant = this.#room.localParticipant;
+        const { width = 0, height = 0 } = video.getSettings();
         capture.publications.push(await participant.publishTrack(video, {
           source: Track.Source.ScreenShare, simulcast: true,
           screenShareEncoding: { priority: 'low', maxBitrate: fps === 60 ? 6_000_000 : 4_000_000, maxFramerate: fps },
+          // Halving both axes makes small text unreadable. For HD text,
+          // spend the fallback budget on pixels and update less often.
+          screenShareSimulcastLayers: profile === 'text' && Math.min(width, height) >= 720
+            ? [new VideoPreset(1920, 1080, 450_000, 5, 'low')] : undefined,
           degradationPreference: profile === 'text' ? 'maintain-resolution' : 'maintain-framerate',
         }));
         if (this.#capture !== capture) return;

@@ -315,10 +315,20 @@ do not establish a public concurrency or bandwidth guarantee.
   selected application before pause and after resume. Chromium verified
   independent microphone and screen audio through LiveKit. The picker
   used simulated pointer input and the microphone was synthetic.
+- [x] Phase 4. [Constrained viewer](VOICE-LAB.md#constrained-viewer)
+  with ten local Chromium profiles and two 1080p shares. The original
+  half-size text fallback scored about 0.08. With the new lower frame
+  rate, Text stayed at 1080p and scored 0.932 to 0.937 during twelve
+  seconds at 1.2 Mbps. All nine microphones advanced in every two-second
+  interval. Peak microphone jitter was 8 ms and the highest concealed
+  sample fraction was 3.8% in one interval. Motion fell to 540p, stalled
+  for one interval and then reached 15 fps. Both streams were back at
+  1080p with motion above 20 fps 26.2 seconds after the cap lifted.
+  The text stream was still updating at about 5 fps at that point.
 - [ ] Phase 4. Check Linux pop-outs and browser OS window controls
   interactively. Verify Linux group audio selection with real apps.
-  Measure text, motion and voice under gaming load and constrained
-  bandwidth.
+  Measure text, motion and voice under gaming load and on real WAN
+  links. Investigate motion stalls during an abrupt bandwidth drop.
 - [ ] Phase 5. Search, attachments, notifications and mobile usability.
 - [ ] Phase 6. Recovery, upgrades, monitoring, cost and load evidence.
 

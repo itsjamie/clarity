@@ -44,8 +44,8 @@ export function recoveryCounts(page: Page) {
   });
 }
 
-export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls') {
-  await page.addInitScript(transport => {
+export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls', ports?: number[]) {
+  await page.addInitScript(({ transport, ports }) => {
     const w = window as unknown as TestWindow;
     w.peers = [];
     w.captures = [];
@@ -65,6 +65,20 @@ export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls') {
       constructor(config?: RTCConfiguration) {
         super(filter(config));
         w.peers.push(this);
+        const port = ports?.[w.peers.length - 1];
+        if (port) {
+          const route = (s: string) => s.replaceAll('127.0.0.1 17882 typ host', '127.0.0.1 ' + port + ' typ host');
+          const add = this.addIceCandidate.bind(this);
+          this.addIceCandidate = candidate => {
+            if (!candidate?.candidate) return add(candidate);
+            const { candidate: value, sdpMid, sdpMLineIndex, usernameFragment } = candidate;
+            return add({ candidate: route(value), sdpMid, sdpMLineIndex, usernameFragment });
+          };
+          const describe = this.setRemoteDescription.bind(this);
+          this.setRemoteDescription = description => describe({
+            type: description.type, sdp: route(description.sdp ?? ''),
+          });
+        }
         if (!transport) return;
         const server = () => this.getConfiguration().iceServers?.[0];
         const expiry = () => Number(server()?.username?.split(':')[0]);
@@ -92,7 +106,7 @@ export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls') {
       w.captures.push(...stream.getAudioTracks());
       return stream;
     };
-  }, relay);
+  }, { transport: relay, ports });
 }
 
 // Use selected pairs, not the set of gathered candidates. Keep all TURN
