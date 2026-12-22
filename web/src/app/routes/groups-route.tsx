@@ -42,6 +42,12 @@ const ghost = 'shell-button shell-button--ghost';
 const danger = 'shell-button shell-button--danger-ghost';
 type Send = (command: GroupCommand) => void;
 
+// Disabling the page takes focus from a field being typed in. These leave
+// every text field alone, so only the buttons wait for them.
+const typingContinues: GroupCommand['type'][] = ['list', 'history', 'searchMessages', 'markRead', 'postMessage',
+  'editMessage', 'deleteMessage', 'setReaction', 'setNotifications', 'setPresence',
+  'refreshVoice', 'joinVoice', 'leaveVoice'];
+
 export function GroupsRoute() {
   const identity = useSessionState(identityStore);
   if (identity.status !== 'ready') return <p>Groups requires a device identity.</p>;
@@ -186,7 +192,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           </nav>
         )}
         <fieldset
-          disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead', 'postMessage', 'refreshVoice', 'joinVoice', 'leaveVoice'].includes(state.command.type)}
+          disabled={state.kind === 'pending' && !typingContinues.includes(state.command.type)}
           aria-busy={busy}
           onSubmitCapture={event => {
             if (state.kind === 'pending') {
@@ -592,6 +598,8 @@ function OwnMessage({ groupId, channelId, messageId, revision, body, send, busy 
   body: string; send: Send; busy: boolean;
 }) {
   const [state, dispatch] = useReducer(editTransition, { kind: 'reading' });
+  // A successful save replaces this component, so this one was refused.
+  if (state.kind === 'saving' && !busy) dispatch({ kind: 'settle' });
   const target = { groupId, channelId, messageId, revision };
   if (state.kind === 'reading') return (
     <>
@@ -611,10 +619,12 @@ function OwnMessage({ groupId, channelId, messageId, revision, body, send, busy 
   return (
     <form onSubmit={event => {
       event.preventDefault();
-      if (!busy && valid) send({ type: 'editMessage', ...target, body: state.body });
+      if (busy || !valid) return;
+      dispatch({ kind: 'submit' });
+      send({ type: 'editMessage', ...target, body: state.body });
     }}>
       <label className="shell-field">Edit message
-        <textarea rows={3} maxLength={1500} value={state.body}
+        <textarea rows={3} maxLength={1500} value={state.body} readOnly={state.kind === 'saving'}
           onChange={event => dispatch({ kind: 'input', body: event.target.value })} />
       </label>
       <div className="groups-row">

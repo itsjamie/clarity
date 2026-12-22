@@ -297,8 +297,15 @@ describe('Groups route', () => {
     expect(socket.sent.at(-1)).toMatchObject({ command: {
       type: 'editMessage', ...target, messageId: 'm', revision: 0, body: 'after',
     } });
+    // A refused save returns the text, and the composer never stops working.
+    expect(screen.getByLabelText('Edit message')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('Message')).toBeEnabled();
+    socket.receive({ requestId: 3, result: { type: 'error', error: 'rateLimited' } });
+    expect(screen.getByLabelText('Edit message')).not.toHaveAttribute('readonly');
+    expect(screen.getByLabelText('Edit message')).toHaveValue('after');
+    fireEvent.click(screen.getByText('Save changes'));
     const changed = { ...page, messages: [...others, { ...original, body: 'after', revision: 1 }] };
-    socket.receive({ requestId: 3, result: { type: 'ok', reply: changed } });
+    socket.receive({ requestId: 4, result: { type: 'ok', reply: changed } });
     expect(screen.getByText('Edited')).toBeVisible();
     expect(screen.getByText('after')).toBeVisible();
     expect(screen.getByLabelText('Message')).toHaveValue('Draft');
@@ -326,6 +333,7 @@ describe('Groups route', () => {
       type: 'deleteMessage', ...target, messageId: 'm', revision: 1,
     } });
     confirm.mockRestore();
+    expect(composer).toBeEnabled();
     fireEvent.change(composer, { target: { value: 'Next draft' } });
     socket.receive({ requestId: requestId + 1, result: { type: 'ok', reply: { ...page, messages: others } } });
     expect(screen.queryByText('after')).toBeNull();

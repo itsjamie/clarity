@@ -456,7 +456,8 @@ There is no automatic redial. The next user action can open a new socket.
   The first snapshot in Opening or Standby establishes a silent baseline.
   Standby consumes the preserved handoff snapshot before checking the
   latest roster in the same frame. A later post cannot replace the baseline
-  while the desktop is waiting to repaint.
+  while the desktop is waiting to repaint. A socket that closed still
+  delivers its last snapshots before Backoff.
   Following compares counts and optional alert revisions per group,
   channel and mode. A positive matching count with a count increase
   or an advancing revision emits one generic alert per update. Both
@@ -656,11 +657,15 @@ There is no automatic redial. The next user action can open a new socket.
 - [Browser Editor](../web/src/features/groups/channel-machine.ts) starts
   reading an owned message. Edit creates an independent draft. Input
   changes the draft, cancel discards it and a different revision or
-  removal retires the editor. Delete uses a confirmation dialog.
+  removal retires the editor. Submit freezes the text in saving, and a
+  refused save returns it to editing. Delete uses a confirmation dialog.
 - [Desktop Change](../crates/clarity-desktop/src/message_change.rs) starts
   Idle. Editing or Confirming binds an owned post ID and revision. A
-  changed target requires dismissal. Cancel or submission clears the
-  editor. Only a matching target can submit. Failures retry history.
+  changed target requires dismissal, unless the message already reads as
+  the edit intended. Only a matching target can submit. An edit waits in
+  Saving with its text frozen. Success clears it. A failed save or a lost
+  connection returns to Editing, retries the same page and resumes the edit
+  once that history arrives. A submitted or interrupted deletion clears.
 - Edits and confirmed deletions return the latest page without resetting
   the composer. SQLite checks visibility, ownership and revision inside
   the transaction. Repeating the same change against the preceding
@@ -886,7 +891,9 @@ There is no automatic redial. The next user action can open a new socket.
   post-volume signals feed one 48 kHz mixer and a uniquely named playback
   probe. Each departing decoder releases its mixer pad. A screen-first publisher
   negotiates with a Dormant silent source. Explicit unmute configures
-  the microphone. The capture gate starts Silent, opens on consent and
+  the microphone. If that microphone cannot start, the silent source goes
+  back in place and only the unmute fails, so the call and the screen share
+  continue and unmute can be tried again. The capture gate starts Silent, opens on consent and
   returns to Silent on mute. Failed permanently rejects further opens. A weak reference
   routes capture errors to that sender and excludes another publisher
   until teardown removes its bin. The next capture waits up to five

@@ -213,7 +213,8 @@ impl RefreshHint {
 /// history and enter Retry, preserving an unconfirmed post's nonce and
 /// exact draft. Edits and confirmed deletes require the current revision.
 /// A mutation success returns to latest without touching the draft.
-/// Retry after a failed mark, edit or delete reads fresh history instead.
+/// Retry after a failed mark reads fresh history instead, and after a failed
+/// edit or delete the page it was made from, where an open edit resumes.
 /// So does a rejected reply, reaction or page cursor whose message changed
 /// or was deleted, keeping the draft. The reply choice stays pinned to the
 /// old revision until the user cancels or reselects. A latest read or new
@@ -441,16 +442,11 @@ impl Chat {
     ) {
         let Self::Open(chat) = self else { return };
         let now = Instant::now();
-        if let State::Pending { rx, .. } = &mut chat.state {
-            match rx.try_recv() {
-                Ok(reply) => chat.finish(reply, now),
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    chat.finish(Err(GroupError::Unavailable), now)
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-            }
-        }
-        if matches!(&chat.binding, Binding::Attached(worker) if worker.is_closed()) {
+        // Read this before the reply. A worker can answer and then close,
+        // and its answer must not be mistaken for a lost one.
+        let closed = matches!(&chat.binding, Binding::Attached(worker) if worker.is_closed());
+        chat.take_reply(now);
+        if closed {
             chat.binding = Binding::Detached;
             chat.lost(now);
         }
@@ -623,13 +619,25 @@ impl Conversation {
         Some(command)
     }
 
+    fn take_reply(&mut self, now: Instant) {
+        if let State::Pending { rx, .. } = &mut self.state {
+            match rx.try_recv() {
+                Ok(reply) => self.finish(reply, now),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.finish(Err(GroupError::Unavailable), now)
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     fn lost(&mut self, now: Instant) {
         if matches!(self.state, State::Pending { .. }) {
             self.finish(Err(GroupError::Unavailable), now);
         }
         if let State::Ready { page, .. } = &self.state {
             let request = page.fetch(page.before.clone());
-            self.change.cancel();
+            self.change.interrupted();
             self.state = if self.access == Access::Archive {
                 State::Denied(GroupError::Unavailable)
             } else {
@@ -703,6 +711,7 @@ impl Conversation {
                     has_older,
                     before,
                 };
+                self.change.saved();
                 self.change.reconcile(&page.messages);
                 // A malformed mark reply must not drive an automatic write loop.
                 if matches!(request, Request::Mark(_))
@@ -731,6 +740,7 @@ impl Conversation {
                             Request::Refresh | Request::Read(_) | Request::Search(..)
                         )) =>
             {
+                self.change.interrupted();
                 State::Retry {
                     request: Request::Read(None),
                     error,
@@ -747,11 +757,13 @@ impl Conversation {
             Err(error @ (GroupError::Unavailable | GroupError::RateLimited))
                 if self.access == Access::Writable =>
             {
-                self.change.cancel();
+                self.change.interrupted();
                 let request = match request {
-                    Request::Mark(_) | Request::Apply(_) | Request::React(..) => {
-                        Request::Read(None)
+                    // Reload the page being edited, so the edit can reopen.
+                    Request::Apply(_) => {
+                        previous.map_or(Request::Read(None), |page| page.fetch(page.before.clone()))
                     }
+                    Request::Mark(_) | Request::React(..) => Request::Read(None),
                     other => other,
                 };
                 State::Retry { request, error }
@@ -1457,9 +1469,31 @@ pub(super) mod tests {
             // Losing the socket is not a busy server.
             c.begin(Request::Refresh, oneshot::channel().1).unwrap();
             c.lost(now);
-            assert!(c.change.idle());
+            assert!(!c.change.idle());
             assert!(matches!(c.state, State::Retry { .. }));
+            c.begin(Request::Read(None), oneshot::channel().1).unwrap();
+            c.finish(reply(None), now);
+            assert!(matches!(&c.change, Change::Editing { body, .. } if body == "half done"));
         }
+    }
+
+    #[test]
+    fn an_answer_that_arrived_before_the_socket_closed_still_counts() {
+        let mut c = open();
+        c.draft = "hello".into();
+        let (tx, rx) = oneshot::channel();
+        c.begin(Request::Send("nonce".into()), rx).unwrap();
+        tx.send(reply(Some("nonce"))).unwrap();
+        c.take_reply(Instant::now());
+        c.lost(Instant::now());
+        assert!(c.draft.is_empty());
+        assert!(matches!(
+            c.state,
+            State::Retry {
+                request: Request::Read(None),
+                ..
+            }
+        ));
     }
 
     #[test]

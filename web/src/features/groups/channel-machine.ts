@@ -16,16 +16,19 @@ export function isChannelCommand(command: GroupCommand): command is ChannelComma
 
 /** Each own message revision starts in reading. Edit copies its body into
  * an independent draft. Typing changes only that draft, and cancel discards
- * it. Submission retains the draft until a fresh revision, deletion or
- * departure retires the keyed editor. No draft is automatically replayed. */
-export type Editor = { kind: 'reading' } | { kind: 'editing'; body: string };
-type EditorEvent = { kind: 'edit' | 'input'; body: string } | { kind: 'cancel' };
+ * it. Submit freezes the draft in saving, where only a settled request
+ * returns it to editing. A fresh revision, deletion or departure retires
+ * the keyed editor instead. No draft is automatically replayed. */
+export type Editor = { kind: 'reading' } | { kind: 'editing' | 'saving'; body: string };
+type EditorEvent = { kind: 'edit' | 'input'; body: string } | { kind: 'cancel' | 'submit' | 'settle' };
 
 export function editTransition(state: Editor, event: EditorEvent): Editor {
   switch (event.kind) {
     case 'edit': return state.kind === 'reading' ? { kind: 'editing', body: event.body } : state;
     case 'input': return state.kind === 'editing' ? { kind: 'editing', body: event.body } : state;
-    case 'cancel': return { kind: 'reading' };
+    case 'submit': return state.kind === 'editing' ? { kind: 'saving', body: state.body } : state;
+    case 'settle': return state.kind === 'saving' ? { kind: 'editing', body: state.body } : state;
+    case 'cancel': return state.kind === 'saving' ? state : { kind: 'reading' };
   }
 }
 

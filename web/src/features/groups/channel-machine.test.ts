@@ -269,6 +269,14 @@ describe('channel messages', () => {
     expect(editTransition(editing, input)).toEqual({ kind: 'editing', body: 'edited' });
     expect(editTransition(editing, { kind: 'edit', body: 'other' })).toBe(editing);
     expect(editTransition(editing, { kind: 'cancel' })).toEqual(reading);
+    expect(editTransition(editing, { kind: 'settle' })).toBe(editing);
+    expect(editTransition(reading, { kind: 'submit' })).toBe(reading);
+    const saving = editTransition(editing, { kind: 'submit' });
+    expect(saving).toEqual({ kind: 'saving', body: 'original' });
+    for (const event of [input, { kind: 'cancel' }, { kind: 'submit' }] as const) {
+      expect(editTransition(saving, event)).toBe(saving);
+    }
+    expect(editTransition(saving, { kind: 'settle' })).toEqual(editing);
   });
 
   it('retains the composer across a revision conflict and rejects a send acknowledgement for an edit', () => {

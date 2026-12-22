@@ -26,14 +26,22 @@ impl Target {
 
 /// Idle can edit or request deletion of a versioned post by this account.
 /// Editing saves only a changed valid body. Confirming requires an explicit
-/// second action. Cancel, submission and failure retire the editor. Refresh
-/// preserves only an exact ID and revision, otherwise Changed requires
-/// dismissal. No terminal states. The caller owns the pending request.
+/// second action, and submission or an interruption retires it. A submitted
+/// edit waits in Saving with its text frozen. Success returns to Idle and
+/// anything else to Editing, so a failed save or a lost connection never
+/// discards the text. Fresh history preserves only an exact ID and revision.
+/// An edit whose message already reads as intended was saved, so it returns
+/// to Idle. Otherwise Changed requires dismissal. Denial cancels everything.
+/// No terminal states. The caller owns the pending request.
 #[derive(Default)]
 pub(super) enum Change {
     #[default]
     Idle,
     Editing {
+        target: Target,
+        body: String,
+    },
+    Saving {
         target: Target,
         body: String,
     },
@@ -44,8 +52,10 @@ pub(super) enum Change {
 impl Change {
     fn target(&self) -> Option<&Target> {
         match self {
-            Self::Editing { target, .. } | Self::Confirming(target) => Some(target),
-            _ => None,
+            Self::Editing { target, .. }
+            | Self::Saving { target, .. }
+            | Self::Confirming(target) => Some(target),
+            Self::Idle | Self::Changed => None,
         }
     }
 
@@ -63,6 +73,23 @@ impl Change {
 
     pub(super) fn cancel(&mut self) {
         *self = Self::Idle;
+    }
+
+    /// The server accepted the submitted change.
+    pub(super) fn saved(&mut self) {
+        if matches!(self, Self::Saving { .. }) {
+            self.cancel();
+        }
+    }
+
+    /// The request or its connection failed. Only an edit survives.
+    pub(super) fn interrupted(&mut self) {
+        *self = match std::mem::take(self) {
+            Self::Editing { target, body } | Self::Saving { target, body } => {
+                Self::Editing { target, body }
+            }
+            Self::Idle | Self::Confirming(_) | Self::Changed => Self::Idle,
+        };
     }
 
     fn start(&mut self, message: &ChannelMessage, account: &str, edit: bool) {
@@ -84,7 +111,9 @@ impl Change {
         if let Some(target) = self.target()
             && !messages.iter().any(|m| target.matches(m))
         {
-            *self = Self::Changed;
+            let applied = matches!(self, Self::Editing { target, body }
+                if messages.iter().any(|m| m.id == target.id && m.body == *body));
+            *self = if applied { Self::Idle } else { Self::Changed };
         }
     }
 
@@ -121,7 +150,10 @@ impl Change {
             },
             _ => return None,
         };
-        self.cancel();
+        *self = match std::mem::take(self) {
+            Self::Editing { target, body } => Self::Saving { target, body },
+            _ => Self::Idle,
+        };
         Some(command)
     }
 
@@ -171,6 +203,11 @@ impl Change {
                 ui.small(format!("{} / 1500 bytes", body.len()));
                 ("Save edit", valid(body) && *body != message.body)
             }
+            Self::Saving { body, .. } => {
+                ui.add(egui::Label::new(body.as_str()).wrap());
+                ui.small("Saving edit...");
+                return None;
+            }
             Self::Confirming(_) => {
                 ui.label("Delete this message for everyone?");
                 ("Confirm delete", true)
@@ -196,7 +233,7 @@ impl Change {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        State,
+        Conversation, State,
         tests::{open, reply},
     };
     use super::*;
@@ -284,6 +321,46 @@ mod tests {
         c.finish(reply(None), Instant::now());
         assert_eq!(c.draft, "separate draft");
         assert!(c.change.idle());
+    }
+
+    #[test]
+    fn a_failed_save_or_lost_socket_reopens_the_edit() {
+        let edited = |c: &Conversation| matches!(&c.change, Change::Editing { body, .. } if body == "edited text");
+        for lost in [false, true] {
+            let mut c = open();
+            c.change = Change::editing(&message(), "edited text");
+            let apply = Request::Apply(c.change.target().unwrap().clone());
+            c.begin(apply.clone(), oneshot::channel().1).unwrap();
+            assert!(matches!(c.change, Change::Saving { .. }));
+            assert!(!c.change.idle());
+            if lost {
+                c.lost(Instant::now());
+            } else {
+                c.finish(Err(GroupError::RateLimited), Instant::now());
+            }
+            assert!(edited(&c));
+            assert!(c.begin(Request::Read(None), oneshot::channel().1).is_some());
+            c.finish(reply(None), Instant::now());
+            assert!(edited(&c));
+            // Saving again uses the same text and revision.
+            assert!(c.begin(apply, oneshot::channel().1).is_some());
+            c.finish(reply(None), Instant::now());
+            assert!(c.change.idle());
+        }
+    }
+
+    #[test]
+    fn an_edit_saved_before_its_answer_was_lost_is_not_reported_as_cancelled() {
+        let mut m = message();
+        let mut change = Change::editing(&m, "edited text");
+        change.interrupted();
+        m.revision = Some(1);
+        m.body = "edited text".into();
+        change.reconcile(std::slice::from_ref(&m));
+        assert!(change.idle());
+        change.start(&m, "test", false);
+        change.interrupted();
+        assert!(change.idle());
     }
 
     #[test]
