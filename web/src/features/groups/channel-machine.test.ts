@@ -38,6 +38,45 @@ describe('channel messages', () => {
     }
   });
 
+  it.each([
+    { ...post, replyTo: { id: 'm', revision: 0 } },
+    { ...history, type: 'setReaction', messageId: 'm', revision: 0, reaction: 'like', active: true },
+    { ...history, type: 'markRead', through: 'm' },
+    { ...history, type: 'editMessage', messageId: 'm', revision: 0, body: 'edit' },
+    { ...history, type: 'deleteMessage', messageId: 'm', revision: 0 },
+  ] as const)('keeps the page and composer when a $type targets a changed or deleted message', command => {
+    const open = channelAfter(closed, request(post), ready, reply(post.nonce));
+    const pending = transition(ready, { kind: 'request', command, requestId: 2 });
+    const reject = (chat: ChannelState, error: 'notFound' | 'conflict' | 'forbidden') =>
+      channelAfter(chat, pending, ready, { requestId: 2, result: { type: 'error', error } });
+    for (const error of ['notFound', 'conflict'] as const) expect(reject(open, error)).toBe(open);
+    expect(reject(open, 'forbidden')).toEqual(closed);
+    if (command.type !== 'postMessage') return;
+    const retry: ChannelState = { kind: 'retry', post: command };
+    for (const error of ['notFound', 'conflict'] as const) expect(reject(retry, error)).toBe(retry);
+  });
+
+  it('keeps the composer and offers the latest page when a history or search cursor is deleted', () => {
+    const sent = channelAfter(closed, request(post), ready, reply(post.nonce));
+    const missing: GroupResponse = { requestId: 2, result: { type: 'error', error: 'notFound' } };
+    const older = { ...history, before: 'cursor' };
+    const search = { ...history, type: 'searchMessages', query: 'hello', before: 'cursor' } as const;
+    for (const command of [older, search]) {
+      const pending = transition(ready, { kind: 'request', command, requestId: 2 });
+      // The first request for an older page and a later refresh of it.
+      const reading = channelAfter(sent, pending, ready, reply());
+      const interrupted = channelAfter({ kind: 'interrupted', query: command, lastSent: post.nonce }, pending, ready, missing);
+      expect(interrupted).toStrictEqual({ kind: 'interrupted', query: history, lastSent: post.nonce });
+      for (const chat of [sent, reading]) expect(channelAfter(chat, pending, ready, missing)).toStrictEqual(interrupted);
+      expect(channelAfter(closed, pending, ready, missing)).toEqual(closed);
+      if (interrupted.kind !== 'interrupted') throw Error('Expected interrupted history');
+      const latest = transition(ready, { kind: 'request', command: interrupted.query, requestId: 2 });
+      expect(channelAfter(interrupted, latest, ready, reply())).toMatchObject({ kind: 'page', lastSent: post.nonce });
+      // Nothing at all to read means the channel is gone, not the cursor.
+      expect(channelAfter(interrupted, latest, ready, missing)).toEqual(closed);
+    }
+  });
+
   it('discards delayed pages and send retries after a block or loss of channel access', () => {
     const blocked = { ...group, members: [{ code: 'peer', role: 'member' as const, blocked: true, online: false }] };
     const open = channelAfter(closed, request(history), ready, reply());

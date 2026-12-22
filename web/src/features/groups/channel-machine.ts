@@ -68,7 +68,13 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * fresh query, while polling and in-place updates retain the current query.
  * A transient failure refreshing that exact query enters interrupted. Only
  * the query and composer key survive. Explicit retry restores the page or
- * stays interrupted. Access loss, disconnect or denial discards the draft.
+ * stays interrupted. A history or search cursor that no longer exists also
+ * enters interrupted, retrying the latest page instead. An unfiltered or
+ * uncursored read that finds nothing means the channel itself is gone.
+ * A rejected write other than a denial changes nothing here, so the draft
+ * survives when its reply target, reaction or read tail changed or vanished.
+ * An explicit retry rejected this way stays in retry with the original post.
+ * Access loss, disconnect or denial discards the draft.
  * Only an explicit history request can open the read-only archive.
  * An idle latest page requests history on new or unaccounted unread messages,
  * or when a linked read leaves more visible unread posts than the shared count,
@@ -162,14 +168,19 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
     if (isChannelCommand(command)) {
       if (!canRead(next.groups, command)) return closed;
       if (result.type === 'error') {
-        if ((command.type === 'editMessage' || command.type === 'deleteMessage') &&
-            result.error !== 'forbidden') return chat;
-        if (result.error === 'unavailable' || result.error === 'rateLimited') {
-          if (command.type === 'postMessage') return { kind: 'retry', post: command };
-          if (command.type === 'markRead' || command.type === 'setReaction') return chat;
-          if ((chat.kind === 'page' || chat.kind === 'interrupted') && command === chat.query) {
-            return { kind: 'interrupted', query: chat.query, lastSent: chat.lastSent };
-          }
+        if (result.error === 'forbidden') return closed;
+        const transient = result.error === 'unavailable' || result.error === 'rateLimited';
+        if (command.type !== 'history' && command.type !== 'searchMessages') {
+          return transient && command.type === 'postMessage' ? { kind: 'retry', post: command } : chat;
+        }
+        if (chat.kind !== 'page' && chat.kind !== 'interrupted') return closed;
+        if (transient && command === chat.query) {
+          return { kind: 'interrupted', query: chat.query, lastSent: chat.lastSent };
+        }
+        // Someone deleted the message this page was read from.
+        if (result.error === 'notFound' && command.before !== undefined) {
+          const { groupId, channelId } = command;
+          return { kind: 'interrupted', query: { type: 'history', groupId, channelId }, lastSent: chat.lastSent };
         }
         return closed;
       }

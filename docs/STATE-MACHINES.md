@@ -575,8 +575,14 @@ There is no automatic redial. The next user action can open a new socket.
   It drops the page, read marker, previews and file selection. Typing can
   continue, but polling and sending stop. Retry history requests only that
   query. Success restores the page and dismisses the transient warning.
-  Another transient failure stays interrupted. A disconnect, denial or
-  access loss clears the interrupted view and draft.
+  Another transient failure stays interrupted. If someone deletes the
+  message an older or search page was read from, Interrupted keeps the
+  composer and offers the latest page instead. A rejected reply, reaction
+  or read marker on a changed or deleted message keeps the current page
+  and draft. A retried post rejected this way stays in Retry with its text.
+  Only a latest or uncursored read that finds nothing closes the view,
+  since the channel is gone. A disconnect, denial or access loss clears
+  the interrupted view and draft.
   Sending returns to latest. On a transport loss or transient post failure Retry
   retains the unconfirmed post for an explicit retry after authorization.
   Closing, denial, losing the channel or account, or a new visible block
@@ -614,7 +620,10 @@ There is no automatic redial. The next user action can open a new socket.
   older view after a successful edit or deletion resets to latest.
   New visible blocks retire the page and outstanding
   receiver before rendering. Failed transport and throttling enter Retry with the
-  original request. A denial or malformed reply clears the draft and enters
+  original request. A reply, reaction, read marker, edit, deletion or page
+  cursor rejected because its message changed or was deleted enters Retry
+  with a latest read and keeps the draft and pinned reply. A denial, a
+  missing channel or a malformed reply clears the draft and enters
   terminal Denied until a new conversation opens.
 - [Browser Editor](../web/src/features/groups/channel-machine.ts) starts
   reading an owned message. Edit creates an independent draft. Input

@@ -212,6 +212,10 @@ impl RefreshHint {
 /// exact draft. Edits and confirmed deletes require the current revision.
 /// A mutation success returns to latest without touching the draft.
 /// Retry after a failed mark, edit or delete reads fresh history instead.
+/// So does a rejected reply, reaction or page cursor whose message changed
+/// or was deleted, keeping the draft. The reply choice stays pinned to the
+/// old revision until the user cancels or reselects. A latest or uncursored
+/// search read that finds nothing means the channel itself is gone.
 /// Only explicit retry resends. Denial or malformed replies
 /// enter terminal Denied, scrubbing the draft. Reopen to start over.
 /// Reactions require a visible revision. Success refreshes the same page
@@ -716,7 +720,12 @@ impl Conversation {
                 }
             }
             Err(error @ (GroupError::Conflict | GroupError::NotFound))
-                if matches!(request, Request::Apply(_) | Request::React(..)) =>
+                if self.access == Access::Writable
+                    && (before.is_some()
+                        || !matches!(
+                            request,
+                            Request::Refresh | Request::Read(_) | Request::Search(..)
+                        )) =>
             {
                 State::Retry {
                     request: Request::Read(None),
@@ -1126,6 +1135,65 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn changed_or_deleted_messages_keep_the_draft_and_reload_latest_history() {
+        let older = || Some("old".to_owned());
+        for (request, before) in [
+            (Request::Send("n".into()), None),
+            (Request::React("old".into(), 0, Reaction::Like), None),
+            (Request::Mark("old".into()), None),
+            (Request::Read(older()), None),
+            (Request::Search("hello".into(), older()), None),
+            (Request::Refresh, older()),
+        ] {
+            for error in [GroupError::NotFound, GroupError::Conflict] {
+                let mut c = open();
+                c.draft = "in progress".into();
+                let State::Ready { page, .. } = &mut c.state else {
+                    panic!()
+                };
+                page.messages[0].unread = Some(true);
+                c.reply.select(&page.messages[0]);
+                page.before = before.clone();
+                assert!(c.begin(request.clone(), oneshot::channel().1).is_some());
+                c.finish(Err(error), Instant::now());
+                assert!(matches!(
+                    &c.state,
+                    State::Retry { request: Request::Read(None), error: e } if *e == error
+                ));
+                assert_eq!(c.draft, "in progress");
+                assert!(c.begin(Request::Read(None), oneshot::channel().1).is_some());
+                let mut latest = reply(None);
+                if let Ok(GroupReply::Messages { messages, .. }) = &mut latest {
+                    messages.clear();
+                }
+                c.finish(latest, Instant::now());
+                assert_eq!(c.draft, "in progress");
+                // The pinned original is gone, so nothing sends as a plain post.
+                let send = Request::Send("n".into());
+                assert!(c.begin(send.clone(), oneshot::channel().1).is_none());
+                c.reply.clear();
+                assert!(c.begin(send, oneshot::channel().1).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_channel_still_retires_the_draft() {
+        for request in [
+            Request::Refresh,
+            Request::Read(None),
+            Request::Search("hello".into(), None),
+        ] {
+            let mut c = open();
+            c.draft = "in progress".into();
+            c.begin(request, oneshot::channel().1).unwrap();
+            c.finish(Err(GroupError::NotFound), Instant::now());
+            assert!(matches!(c.state, State::Denied(GroupError::NotFound)));
+            assert!(c.draft.is_empty());
+        }
     }
 
     #[test]

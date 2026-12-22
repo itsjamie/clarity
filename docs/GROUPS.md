@@ -265,8 +265,9 @@ without keeping a second copy of message text. A refresh checks current
 visibility and content again. It cannot recall copies a reader already saw.
 
 **Older messages** pages backwards in batches of up to 30 visible messages.
-**Latest messages** returns to the newest page. If the cursor has expired,
-reopen the channel. After the SQLite transaction commits, the sender gets
+**Latest messages** returns to the newest page. If the message
+a page starts from has been deleted or pruned, choose **Retry history** to
+load the newest page. The draft stays. After the SQLite transaction commits, the sender gets
 an acknowledgement with its random send ID. A retry with the same ID,
 account, channel, content and reply target returns the latest page without inserting a
 second copy while the original is retained. Changed content with that ID
