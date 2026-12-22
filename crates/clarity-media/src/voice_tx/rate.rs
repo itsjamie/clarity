@@ -1,5 +1,7 @@
 //! Voice has a single upstream Opus SSRC. Use its remote RTCP report
 //! block, not local send counters or the quality of other participants.
+//! Screen video and application audio share the transport, so their reports
+//! must never be mistaken for it.
 use super::*;
 
 const FULL: i32 = 32_000;
@@ -14,7 +16,7 @@ struct Report {
 }
 
 impl Report {
-    fn parse(stats: &gst::StructureRef) -> Option<Self> {
+    fn parse(stats: &gst::StructureRef, voice: u32) -> Option<Self> {
         stats.iter().find_map(|(name, value)| {
             // GStreamer can attach the same report block to either entry.
             if !name.starts_with("rtp-remote-inbound-stream-stats")
@@ -25,7 +27,10 @@ impl Report {
             let stream = value.get::<gst::Structure>().ok()?;
             let block = stream.get::<gst::Structure>("gst-rtpsource-stats").ok()?;
             let ssrc = stream.get::<u32>("ssrc").ok()?;
-            if !block.get::<bool>("have-rb").ok()? || block.get::<u32>("rb-ssrc").ok()? != ssrc {
+            if ssrc != voice
+                || !block.get::<bool>("have-rb").ok()?
+                || block.get::<u32>("rb-ssrc").ok()? != ssrc
+            {
                 return None;
             }
             Some(Self {
@@ -104,6 +109,9 @@ impl Controller {
     }
 
     pub(super) fn sample(&self, peer: &gst::Element) {
+        let Some(voice) = ssrc(peer) else {
+            return;
+        };
         // At most one pending promise. No stats reply can retain a pipeline
         // or change a new publisher after reconnect.
         let Ok(mut rate) = self.rate.clone().try_lock_owned() else {
@@ -112,7 +120,7 @@ impl Controller {
         let encoder = self.encoder.downgrade();
         let promise = gst::Promise::with_change_func(move |reply| {
             if let Ok(Some(stats)) = reply
-                && let Some(report) = Report::parse(stats)
+                && let Some(report) = Report::parse(stats, voice)
                 && let Some(bps) = rate.observe(report)
                 && let Some(encoder) = encoder.upgrade()
             {
@@ -121,6 +129,12 @@ impl Controller {
         });
         peer.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
     }
+}
+
+/// The microphone's own stream, once its payloader has announced it.
+fn ssrc(peer: &gst::Element) -> Option<u32> {
+    let caps = peer.static_pad("sink_0")?.current_caps()?;
+    caps.structure(0)?.get("ssrc").ok()
 }
 
 #[cfg(test)]
@@ -149,15 +163,29 @@ mod tests {
                 .field("ssrc", 91u32)
                 .field("gst-rtpsource-stats", block)
                 .build();
+            // A screen on the same transport reports first.
+            let screen = gst::Structure::builder("outbound-rtp")
+                .field("ssrc", 7u32)
+                .field(
+                    "gst-rtpsource-stats",
+                    gst::Structure::builder("application/x-rtp-source-stats")
+                        .field("have-rb", true)
+                        .field("rb-ssrc", 7u32)
+                        .field("rb-exthighestseq", 9u32)
+                        .field("rb-fractionlost", 200u32)
+                        .build(),
+                )
+                .build();
             gst::Structure::builder("application/x-webrtc-stats")
+                .field("rtp-outbound-stream-stats_7", screen)
                 .field("rtp-outbound-stream-stats_91", stream)
                 .build()
         };
-        assert!(Report::parse(&gst::Structure::new_empty("empty")).is_none());
-        assert!(Report::parse(&stats(false, 91, 0)).is_none());
-        assert!(Report::parse(&stats(true, 92, 255)).is_none());
-        assert!(Report::parse(&stats(true, 91, 256)).is_none());
-        let r = Report::parse(&stats(true, 91, 12)).unwrap();
+        assert!(Report::parse(&gst::Structure::new_empty("empty"), 91).is_none());
+        assert!(Report::parse(&stats(false, 91, 0), 91).is_none());
+        assert!(Report::parse(&stats(true, 92, 255), 91).is_none());
+        assert!(Report::parse(&stats(true, 91, 256), 91).is_none());
+        let r = Report::parse(&stats(true, 91, 12), 91).unwrap();
         assert_eq!((r.ssrc, r.highest, r.loss), (91, 55, 12));
     }
 
