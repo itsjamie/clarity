@@ -704,7 +704,9 @@ There is no automatic redial. The next user action can open a new socket.
   Muted on connection, or Deafened if a switch retained deafen.
   Explicit unmute enters Opening, then Live on publication or
   InputFailed for listen-only retry. Muting waits for the worker to
-  confirm mute. Recovering keeps Leave and channel switching, releases any
+  confirm mute. The worker confirms once per open period, so a release
+  and a mute request that cross cannot leave a second answer to cancel a
+  later Opening. Recovering keeps Leave and channel switching, releases any
   held or global shortcut and hides the audio controls. Fresh ICE restores only Muted or Deafened.
   A lost worker or failed command submission ends the call. A Groups
   snapshot that lacks the group, enabled voice or the original voice

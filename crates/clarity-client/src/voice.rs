@@ -883,7 +883,9 @@ fn track_id(sdp: &str) -> Option<String> {
 /// AddTrack. Only the matching acknowledgment moves Announcing to Offered.
 /// Answer starts Connecting. Publisher ICE activates the publication. Mute moves Active to Silent, unmute
 /// resumes it. Unmute during a silent negotiation waits for it to finish.
-/// Cancellation during negotiation keeps the track silent. Any error
+/// Cancellation during negotiation keeps the track silent. Each Active
+/// period ends in one Muted event. A mute that finds the track silent or
+/// still negotiating adds none, so it cannot answer a later unmute. Any error
 /// drops both transports. There is no automatic microphone restart.
 enum Publication {
     Announcing {
@@ -957,6 +959,10 @@ impl Publication {
         };
         Ok(sid)
     }
+    /// End an Active period. None means there was no open track to close.
+    fn close(&mut self) -> Option<String> {
+        self.mute(true).ok()
+    }
 }
 
 /// Fresh relay settings for the first capture. None means the server is
@@ -980,21 +986,22 @@ struct Sender {
 }
 
 impl Sender {
-    async fn mute(&mut self, socket: &mut Socket) -> Result<()> {
+    /// True only if this closed an open microphone, which the UI must hear.
+    async fn mute(&mut self, socket: &mut Socket) -> Result<bool> {
         // Disabling push-to-talk and clicking Mute can race key release.
         if matches!(self.state, Publication::Silent { .. })
             || matches!(self.mode, Transmission::Dormant)
         {
-            return Ok(());
+            return Ok(false);
         }
         self.mode = Transmission::Cancelled;
         self.media.set_muted(true);
-        if !matches!(self.state, Publication::Active { .. }) {
+        let Some(sid) = self.state.close() else {
             // Finish pending negotiation silently, even after undeafen.
-            return Ok(());
-        }
-        let sid = self.state.mute(true)?;
-        send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await
+            return Ok(false);
+        };
+        send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await?;
+        Ok(true)
     }
     /// Reopen the microphone on a settled, silent sender. False means the
     /// request ended first, and the sender stays silent.
@@ -1401,8 +1408,11 @@ async fn drive(
                     });
                 }
                 VoiceCommand::Mute => {
-                    call.sender()?.mute(socket).await?;
-                    events.emit(VoiceEvent::Muted);
+                    // A key release may have closed the microphone and said
+                    // so while this request was on its way.
+                    if call.sender()?.mute(socket).await? {
+                        events.emit(VoiceEvent::Muted);
+                    }
                 }
             },
             Input::Release => {
@@ -1876,6 +1886,25 @@ mod tests {
         assert_eq!(p.mute(true).unwrap(), "sid");
         assert!(p.activate().is_err());
         assert_eq!(p.mute(false).unwrap(), "sid");
+    }
+    #[test]
+    fn a_mute_after_a_key_release_closes_nothing_and_stays_unanswered() {
+        let mut p = Publication::Announcing {
+            cid: "id".into(),
+            offer: "sdp".into(),
+            deadline: Instant::now() + WAIT,
+        };
+        assert!(p.close().is_none());
+        p.published("id", "sid".into()).unwrap();
+        assert!(p.close().is_none());
+        p.answered().unwrap();
+        assert!(p.close().is_none());
+        p.activate().unwrap();
+        // The release closes the track. The late Mute finds it silent.
+        assert_eq!(p.close().as_deref(), Some("sid"));
+        assert!(p.close().is_none());
+        p.mute(false).unwrap();
+        assert_eq!(p.close().as_deref(), Some("sid"));
     }
     #[test]
     fn a_busy_server_fails_only_the_unmute_and_keeps_the_call() {

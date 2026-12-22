@@ -249,7 +249,9 @@ pub(super) type Panel = Call<Session>;
 /// Idle, AudioUnavailable and Ended accept a new session into Joining.
 /// Connected starts Muted. An explicit click or authorized key press enters Opening. A
 /// publication acknowledgement enters Live. Mute requests wait in
-/// Muting until acknowledged. InputFailed allows listening and retry.
+/// Muting until acknowledged. The worker says Muted once per open period,
+/// so a key release that beats a mute request answers it, and no second
+/// answer can cancel a later Opening. InputFailed allows listening and retry.
 /// Deafen moves Muted, Live or InputFailed through Deafening to Deafened.
 /// Undeafen waits in Restoring for Listening and always returns Muted.
 /// Transport loss enters Recovering. Only a fresh connection can restore
