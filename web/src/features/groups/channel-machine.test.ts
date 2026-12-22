@@ -263,20 +263,39 @@ describe('channel messages', () => {
   it('starts, changes and cancels an independent revision draft', () => {
     const reading = { kind: 'reading' } as const;
     const input = { kind: 'input', body: 'edited' } as const;
+    const target = { id: 'm', revision: 0 };
+    const page = [{ id: 'm', author: 'me', body: 'original', sentAt: 1, revision: 0 }];
     expect(editTransition(reading, input)).toBe(reading);
-    const editing = editTransition(reading, { kind: 'edit', body: 'original' });
-    expect(editing).toEqual({ kind: 'editing', body: 'original' });
-    expect(editTransition(editing, input)).toEqual({ kind: 'editing', body: 'edited' });
-    expect(editTransition(editing, { kind: 'edit', body: 'other' })).toBe(editing);
+    const editing = editTransition(reading, { kind: 'edit', target, body: 'original' });
+    expect(editing).toEqual({ kind: 'editing', target, body: 'original' });
+    expect(editTransition(editing, input)).toEqual({ kind: 'editing', target, body: 'edited' });
+    expect(editTransition(editing, { kind: 'edit', target: { id: 'n', revision: 0 }, body: 'other' })).toBe(editing);
     expect(editTransition(editing, { kind: 'cancel' })).toEqual(reading);
-    expect(editTransition(editing, { kind: 'settle' })).toBe(editing);
-    expect(editTransition(reading, { kind: 'submit' })).toBe(reading);
-    const saving = editTransition(editing, { kind: 'submit' });
-    expect(saving).toEqual({ kind: 'saving', body: 'original' });
-    for (const event of [input, { kind: 'cancel' }, { kind: 'submit' }] as const) {
+    expect(editTransition(reading, { kind: 'submit', page })).toBe(reading);
+    const saving = editTransition(editing, { kind: 'submit', page });
+    expect(saving).toEqual({ kind: 'saving', target, body: 'original', page });
+    for (const event of [input, { kind: 'cancel' }, { kind: 'submit', page }] as const) {
       expect(editTransition(saving, event)).toBe(saving);
     }
-    expect(editTransition(saving, { kind: 'settle' })).toEqual(editing);
+    expect(editTransition(saving, { kind: 'settle', page, busy: true })).toBe(saving);
+    expect(editTransition(saving, { kind: 'settle', page, busy: false })).toEqual(editing);
+    expect(editTransition(saving, { kind: 'settle', page: [], busy: false })).toEqual(reading);
+  });
+
+  it('keeps the text of an edit whose message changed or left the page', () => {
+    const target = { id: 'm', revision: 0 };
+    const message = { id: 'm', author: 'me', body: 'original', sentAt: 1, revision: 0 };
+    const editing = { kind: 'editing', target, body: 'half done' } as const;
+    const settle = (page?: typeof message[]) => editTransition(editing, { kind: 'settle', page, busy: false });
+    expect(settle([{ ...message }])).toBe(editing);
+    expect(settle()).toBe(editing);
+    const retired = settle([]);
+    expect(retired).toEqual({ kind: 'retired', body: 'half done' });
+    expect(settle([{ ...message, revision: 1 }])).toEqual(retired);
+    expect(settle([{ ...message, revision: 1, body: 'half done' }])).toEqual({ kind: 'reading' });
+    expect(editTransition(retired, { kind: 'settle', page: [message], busy: false })).toBe(retired);
+    expect(editTransition(retired, { kind: 'edit', target, body: 'x' })).toBe(retired);
+    expect(editTransition(retired, { kind: 'cancel' })).toEqual({ kind: 'reading' });
   });
 
   it('retains the composer across a revision conflict and rejects a send acknowledgement for an edit', () => {

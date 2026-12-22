@@ -14,20 +14,39 @@ export function isChannelCommand(command: GroupCommand): command is ChannelComma
     command.type === 'editMessage' || command.type === 'deleteMessage';
 }
 
-/** Each own message revision starts in reading. Edit copies its body into
- * an independent draft. Typing changes only that draft, and cancel discards
- * it. Submit freezes the draft in saving, where only a settled request
- * returns it to editing. A fresh revision, deletion or departure retires
- * the keyed editor instead. No draft is automatically replayed. */
-export type Editor = { kind: 'reading' } | { kind: 'editing' | 'saving'; body: string };
-type EditorEvent = { kind: 'edit' | 'input'; body: string } | { kind: 'cancel' | 'submit' | 'settle' };
+/** A conversation has one editor, which starts in reading. Edit pins an own
+ * message revision and copies its body into an independent draft. Typing
+ * changes only that draft, and cancel discards it. Submit freezes the draft
+ * in saving with the page it was sent from. Settle runs on each render. The
+ * reply to a save brings another page and ends in reading. A refused save
+ * leaves the page alone and returns to editing. An edited message that
+ * changed or left the page enters retired, which keeps the text to copy
+ * until cancel, unless the message already reads as intended. No draft is
+ * automatically replayed. Closing the conversation drops the editor. */
+export type Editor = { kind: 'reading' } | { kind: 'retired'; body: string } |
+  { kind: 'editing'; target: ReplyTarget; body: string } |
+  { kind: 'saving'; target: ReplyTarget; body: string; page: ChannelMessage[] };
+export type EditorEvent = { kind: 'edit'; target: ReplyTarget; body: string } | { kind: 'input'; body: string } |
+  { kind: 'cancel' } | { kind: 'submit'; page: ChannelMessage[] } |
+  { kind: 'settle'; page?: ChannelMessage[]; busy: boolean };
 
 export function editTransition(state: Editor, event: EditorEvent): Editor {
   switch (event.kind) {
-    case 'edit': return state.kind === 'reading' ? { kind: 'editing', body: event.body } : state;
-    case 'input': return state.kind === 'editing' ? { kind: 'editing', body: event.body } : state;
-    case 'submit': return state.kind === 'editing' ? { kind: 'saving', body: state.body } : state;
-    case 'settle': return state.kind === 'saving' ? { kind: 'editing', body: state.body } : state;
+    case 'edit': return state.kind === 'reading' ? { kind: 'editing', target: event.target, body: event.body } : state;
+    case 'input': return state.kind === 'editing' ? { ...state, body: event.body } : state;
+    case 'submit': return state.kind === 'editing' ? { ...state, kind: 'saving', page: event.page } : state;
+    case 'settle': {
+      const { page } = event;
+      if (!page || state.kind === 'reading' || state.kind === 'retired') return state;
+      const { target, body } = state;
+      if (state.kind === 'saving') {
+        if (page !== state.page) return { kind: 'reading' };
+        return event.busy ? state : { kind: 'editing', target, body };
+      }
+      const message = page.find(m => m.id === target.id);
+      if (message?.revision === target.revision) return state;
+      return message?.body === body ? { kind: 'reading' } : { kind: 'retired', body };
+    }
     case 'cancel': return state.kind === 'saving' ? state : { kind: 'reading' };
   }
 }

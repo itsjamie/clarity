@@ -31,7 +31,8 @@ impl Target {
 /// anything else to Editing, so a failed save or a lost connection never
 /// discards the text. Fresh history preserves only an exact ID and revision.
 /// An edit whose message already reads as intended was saved, so it returns
-/// to Idle. Otherwise Changed requires dismissal. Denial cancels everything.
+/// to Idle. Otherwise Changed shows any edited text to copy and requires
+/// dismissal. Denial cancels everything.
 /// No terminal states. The caller owns the pending request.
 #[derive(Default)]
 pub(super) enum Change {
@@ -46,7 +47,7 @@ pub(super) enum Change {
         body: String,
     },
     Confirming(Target),
-    Changed,
+    Changed(Option<String>),
 }
 
 impl Change {
@@ -55,7 +56,7 @@ impl Change {
             Self::Editing { target, .. }
             | Self::Saving { target, .. }
             | Self::Confirming(target) => Some(target),
-            Self::Idle | Self::Changed => None,
+            Self::Idle | Self::Changed(_) => None,
         }
     }
 
@@ -88,7 +89,8 @@ impl Change {
             Self::Editing { target, body } | Self::Saving { target, body } => {
                 Self::Editing { target, body }
             }
-            Self::Idle | Self::Confirming(_) | Self::Changed => Self::Idle,
+            Self::Changed(text) => Self::Changed(text),
+            Self::Idle | Self::Confirming(_) => Self::Idle,
         };
     }
 
@@ -113,7 +115,11 @@ impl Change {
         {
             let applied = matches!(self, Self::Editing { target, body }
                 if messages.iter().any(|m| m.id == target.id && m.body == *body));
-            *self = if applied { Self::Idle } else { Self::Changed };
+            *self = match std::mem::take(self) {
+                _ if applied => Self::Idle,
+                Self::Editing { body, .. } => Self::Changed(Some(body)),
+                _ => Self::Changed(None),
+            };
         }
     }
 
@@ -158,8 +164,14 @@ impl Change {
     }
 
     pub(super) fn notice(&mut self, ui: &mut egui::Ui) {
-        if matches!(self, Self::Changed) {
+        if let Self::Changed(text) = self {
             ui.label("The original message changed or left this page. Your change was cancelled.");
+            if let Some(text) = text {
+                ui.add(egui::Label::new(text.as_str()).wrap());
+                if ui.button("Copy text").clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+            }
             if ui.button("Dismiss").clicked() {
                 self.cancel();
             }
@@ -290,11 +302,13 @@ mod tests {
         assert!(matches!(&change, Change::Editing{body,..} if body=="new text"));
         m.revision = Some(1);
         change.reconcile(std::slice::from_ref(&m));
-        assert!(matches!(change, Change::Changed));
+        assert!(matches!(&change, Change::Changed(Some(text)) if text == "new text"));
+        change.interrupted();
+        assert!(matches!(change, Change::Changed(Some(_))));
         let mut delete = Change::Idle;
         delete.start(&m, "test", false);
         delete.reconcile(&[]);
-        assert!(matches!(delete, Change::Changed));
+        assert!(matches!(delete, Change::Changed(None)));
     }
 
     #[test]

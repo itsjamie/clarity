@@ -2,7 +2,7 @@ import { WATCH_LIMIT } from '@/features/voice/share-view-machine';
 import { createPortal } from 'react-dom';
 import { useOutletContext } from 'react-router-dom';
 import type { ShellOutletContext } from './shell-route';
-import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { createContext, useCallback, useContext, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { micTestTransition } from '@/features/groups/mic-test-machine';
 import { measureMicrophone } from '@/features/groups/mic-test';
 import type { VoiceEngine, VoicePreferences, VoiceSnapshot } from '@/features/voice/voice-engine';
@@ -18,7 +18,8 @@ import { mediaTransition, type MediaState } from '@/features/groups/media-machin
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
-import { activeConversation, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { entryTransition } from '@/features/groups/entry-machine';
+import { activeConversation, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState, type Editor, type EditorEvent } from '@/features/groups/channel-machine';
 import { parseAccount, selectAccount, storedAccount, type AccountSelection } from '@/features/groups/account-machine';
 import { checkPrimaryKey, primaryKeyTransition } from '@/features/groups/primary-key-machine';
 import { normalizeFriendCode } from '@/lib/identity/friend-code';
@@ -191,6 +192,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             ))}
           </nav>
         )}
+        <Refused.Provider value={state.kind === 'ready' && state.notice.kind === 'error'}>
         <fieldset
           disabled={state.kind === 'pending' && !typingContinues.includes(state.command.type)}
           aria-busy={busy}
@@ -222,10 +224,9 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
                 <p>Recovering replaces the old primary, revokes linked access and cancels outstanding group invitations you issued. Contacts, presence and guest rooms stay separate.</p>
                 <p>If you lose the response, open Linked devices and enter the saved group account public key. Select the option for a previously recovered account.</p>
                 <Entry busy={busy} label="Recovery code" action="Recover groups" secret onSubmit={token => {
-                  // Always clear this secret, even when the user declines.
-                  if (window.confirm('Use this one-time code to replace the primary device and revoke its links and invitations?')) {
-                    client.send({ type: 'recover', token });
-                  }
+                  // Clear this secret when the user declines.
+                  if (!window.confirm('Use this one-time code to replace the primary device and revoke its links and invitations?')) return 'finished';
+                  client.send({ type: 'recover', token });
                 }} />
               </>}
               {account.kind === 'recovered' && <p>Save the group account public key to return to this account. Create a new recovery code and authorize your other devices again.</p>}
@@ -242,7 +243,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
                   <h3>On your primary device</h3>
                   <p>Check the entire new key on the second device first. An authorized device can read and send DMs and act as you in all your groups, including as owner.</p>
                   <Entry busy={busy} label="New device public key" action="Authorize device" onSubmit={key => {
-                    if (!window.confirm('Grant this device access to all your groups, roles and DMs? Verify its full key first.\n\n' + key)) return false;
+                    if (!window.confirm('Grant this device access to all your groups, roles and DMs? Verify its full key first.\n\n' + key)) return 'kept';
                     client.send({ type: 'linkDevice', publicKey: key });
                   }} />
                 </>
@@ -266,7 +267,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
               {account.kind === 'local' && <>
               <h3>On your second device</h3>
               <p>After authorization, paste the primary device’s public key to use its groups in this browser.</p>
-              <Entry busy={busy} label="Primary public key" action="Use linked identity" onSubmit={(key, data) => account.select(key, data.has('controller'))}>
+              <Entry busy={busy} label="Primary public key" action="Use linked identity" onSubmit={(key, data) => account.select(key, data.has('controller')) ? 'finished' : 'kept'}>
                 <label><input type="checkbox" name="controller" /> I previously recovered this account on this device</label>
               </Entry>
               </>}
@@ -289,7 +290,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
               const target = normalizeFriendCode(value);
               if (!target || target === accountCode) {
                 window.alert('Enter another person’s friend code, such as clr-ABCD-EFGH.');
-                return false;
+                return 'kept';
               }
               client.send({ type: 'block', code: target });
             }} /> : <p>Join a group to add blocks.</p>}
@@ -341,6 +342,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </Group>
           ))}
         </fieldset>
+        </Refused.Provider>
         </FileContext.Provider>
       ) : !recovering && <p role="status">Connecting to Groups…</p>}
     </div>
@@ -373,21 +375,34 @@ function CopyField({ label, value }: { label: string; value: string }) {
   );
 }
 
+// Whether the last command was refused. It decides if a form keeps its text.
+const Refused = createContext(false);
+
+/** Kept sent nothing and leaves the text. Finished needs no request. Anything
+ * else waits for the server's answer. */
+type Submitted = 'kept' | 'finished' | void;
+
 function Entry({ busy, label, action, onSubmit, secret = false, initial = '', children }: {
-  busy: boolean; label: string; action: string; onSubmit: (value: string, data: FormData) => unknown;
+  busy: boolean; label: string; action: string; onSubmit: (value: string, data: FormData) => Submitted;
   secret?: boolean; initial?: string; children?: React.ReactNode;
 }) {
+  const refused = useContext(Refused);
+  const [stored, dispatch] = useReducer(entryTransition, { kind: 'typing', round: 0 });
+  const settle = { kind: 'settle', busy, refused } as const;
+  const entry = entryTransition(stored, settle);
+  // Keep the outcome before the next poll makes the socket busy again.
+  if (entry !== stored) dispatch(settle);
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     const input = data.get('value');
     const value = typeof input === 'string' ? input.trim() : '';
     if (!value) return;
-    // False means nothing was sent, so keep what was typed.
-    if (onSubmit(value, data) !== false && !initial) event.currentTarget.reset();
+    const outcome = onSubmit(value, data);
+    if (outcome !== 'kept' && !initial) dispatch({ kind: outcome === 'finished' ? 'finish' : 'submit' });
   }
   return (
-    <form className="groups-row" onSubmit={submit}>
+    <form key={entry.round} className="groups-row" onSubmit={submit}>
       <label className="shell-field">
         {label}
         <input key={initial} name="value" type={secret ? 'password' : 'text'} autoComplete="off" spellCheck={false} maxLength={secret ? 256 : 48} required pattern=".*\S.*" defaultValue={initial} />
@@ -593,20 +608,18 @@ function ReadBoundary({ command, send }: { command: Extract<GroupCommand, { type
   return <span className="groups-read-boundary" ref={end} aria-hidden="true" />;
 }
 
-function OwnMessage({ groupId, channelId, messageId, revision, body, send, busy }: {
+function OwnMessage({ groupId, channelId, messageId, revision, body, send, busy, page, state, dispatch }: {
   groupId: string; channelId: string; messageId: string; revision: number;
   body: string; send: Send; busy: boolean;
+  page: ChannelMessage[]; state: Editor; dispatch: (event: EditorEvent) => void;
 }) {
-  const [state, dispatch] = useReducer(editTransition, { kind: 'reading' });
-  // A successful save replaces this component, so this one was refused.
-  if (state.kind === 'saving' && !busy) dispatch({ kind: 'settle' });
   const target = { groupId, channelId, messageId, revision };
-  if (state.kind === 'reading') return (
+  if ((state.kind !== 'editing' && state.kind !== 'saving') || state.target.id !== messageId) return (
     <>
       <p dir="auto">{body}</p>
       <div className="groups-row">
-        <button type="button" className={ghost} disabled={busy}
-          onClick={() => dispatch({ kind: 'edit', body })}>Edit message</button>
+        <button type="button" className={ghost} disabled={busy || state.kind !== 'reading'}
+          onClick={() => dispatch({ kind: 'edit', target: { id: messageId, revision }, body })}>Edit message</button>
         <button type="button" className={danger} disabled={busy} onClick={() => {
           if (window.confirm('Delete this message for everyone in the channel?')) {
             send({ type: 'deleteMessage', ...target });
@@ -620,7 +633,7 @@ function OwnMessage({ groupId, channelId, messageId, revision, body, send, busy 
     <form onSubmit={event => {
       event.preventDefault();
       if (busy || !valid) return;
-      dispatch({ kind: 'submit' });
+      dispatch({ kind: 'submit', page });
       send({ type: 'editMessage', ...target, body: state.body });
     }}>
       <label className="shell-field">Edit message
@@ -762,6 +775,7 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
 }) {
   const { contacts } = useSessionState(contactsStore);
   const [choice, dispatch] = useReducer(chooseReply, { kind: 'plain' });
+  const [storedEditor, edit] = useReducer(editTransition, { kind: 'reading' });
   const input = useRef<HTMLTextAreaElement>(null);
   const groupId = group.id;
   const channelId = channel.id;
@@ -769,6 +783,9 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
   const archived = group.direct?.state === 'archived';
   const read = archived || chat.kind !== 'page' ? { kind: 'none' as const } : chat.read;
   const messages = chat.kind === 'page' ? chat.page.messages : [];
+  const settle = { kind: 'settle', page: chat.kind === 'page' ? chat.page.messages : undefined, busy } as const;
+  const editor = editTransition(storedEditor, settle);
+  if (editor !== storedEditor) edit(settle);
   const lastSent = chat.kind === 'retry' ? undefined : chat.lastSent;
   // An unconfirmed post carries its own reply target.
   const reply = chat.kind === 'retry' ? { kind: 'plain' as const } : resolveReply(choice, messages, lastSent);
@@ -792,7 +809,8 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
             }}>Reply</button>}
           {!archived && message.author === code && message.revision !== undefined
             ? <OwnMessage key={message.revision} groupId={groupId} channelId={channelId} messageId={message.id}
-                revision={message.revision} body={message.body} send={send} busy={busy} />
+                revision={message.revision} body={message.body} send={send} busy={busy}
+                page={messages} state={editor} dispatch={edit} />
             : <p dir="auto">{message.body}</p>}
           {message.attachment?.type === 'expired' && <small>Attachment expired</small>}
           {message.attachment?.type === 'available' && <MessageFile target={{ groupId, channelId }}
@@ -803,6 +821,13 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
         </li>
       ))}
     </ol>}
+    {editor.kind === 'retired' && <div className="groups-row">
+      <p role="status">The message you were editing changed or left this page. Your edit was not saved.</p>
+      <label className="shell-field">Unsaved edit
+        <textarea rows={3} readOnly value={editor.body} />
+      </label>
+      <button type="button" className={ghost} onClick={() => edit({ kind: 'cancel' })}>Discard edit</button>
+    </div>}
     {!archived && <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
       lastSent={lastSent} input={input} reply={reply} cancel={() => dispatch({ kind: 'cancel' })} groupId={groupId} channelId={channelId} send={send} />}
   </>;

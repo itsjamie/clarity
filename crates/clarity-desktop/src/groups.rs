@@ -53,6 +53,8 @@ enum RefreshMode {
 
 /// Initial opens with List. Start moves any idle view to Waiting, which
 /// accepts its own receiver's completion into Roster, Loaded or Failed.
+/// Waiting remembers its command. Success clears the form text it used, and
+/// a failure leaves that text to send again.
 /// Only Roster accepts socket updates, preserving its fallback deadline.
 /// Roster schedules a read after 30 seconds. Refreshing retains the
 /// last snapshot until the matching list settles or fails. It is read-only
@@ -76,7 +78,7 @@ enum RefreshMode {
 enum View {
     #[default]
     Initial,
-    Waiting(oneshot::Receiver<Reply>),
+    Waiting(GroupCommand, oneshot::Receiver<Reply>),
     Roster {
         groups: Vec<GroupSnapshot>,
         due: Instant,
@@ -124,14 +126,14 @@ impl View {
         if matches!(command, GroupCommand::SetNotifications { .. }) {
             return self.await_snapshot(rx);
         }
-        self.start(rx)
+        self.start(command, rx)
     }
 
-    fn start(&mut self, rx: oneshot::Receiver<Reply>) -> bool {
-        if matches!(self, Self::Waiting(_) | Self::Refreshing { .. }) {
+    fn start(&mut self, command: &GroupCommand, rx: oneshot::Receiver<Reply>) -> bool {
+        if matches!(self, Self::Waiting(..) | Self::Refreshing { .. }) {
             return false;
         }
-        *self = Self::Waiting(rx);
+        *self = Self::Waiting(command.clone(), rx);
         true
     }
 
@@ -206,7 +208,7 @@ impl View {
                 due,
                 held,
             };
-        } else if matches!(self, Self::Waiting(_) | Self::Refreshing { .. }) {
+        } else if matches!(self, Self::Waiting(..) | Self::Refreshing { .. }) {
             *self = match result {
                 Ok(GroupReply::Snapshot { groups }) => Self::Roster { groups, due, held },
                 Ok(_) if matches!(self, Self::Refreshing { .. }) => {
@@ -324,8 +326,14 @@ impl Groups {
     }
 
     fn complete(&mut self, reply: Reply) {
-        if !matches!(self.view, View::Waiting(_) | View::Refreshing { .. }) {
+        if !matches!(self.view, View::Waiting(..) | View::Refreshing { .. }) {
             return;
+        }
+        if let View::Waiting(command, _) = &self.view
+            && reply.is_ok()
+        {
+            let command = command.clone();
+            self.clear_used(&command);
         }
         match &reply {
             Ok(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) => {
@@ -378,7 +386,7 @@ impl Groups {
             return;
         };
         let update = match self.view {
-            View::Waiting(_) | View::Refreshing { .. } => session.pending_roster(),
+            View::Waiting(..) | View::Refreshing { .. } => session.pending_roster(),
             _ => session.take_roster(),
         };
         let Some(groups) = update else { return };
@@ -387,7 +395,7 @@ impl Groups {
     }
 
     fn take_reply(&mut self) {
-        if let View::Waiting(rx) | View::Refreshing { rx, .. } = &mut self.view {
+        if let View::Waiting(_, rx) | View::Refreshing { rx, .. } = &mut self.view {
             match rx.try_recv() {
                 Ok(reply) => self.complete(reply),
                 Err(oneshot::error::TryRecvError::Empty) => {}
@@ -442,7 +450,7 @@ impl Groups {
             ui.add_space(10.0);
             ui.label("Manage membership and channels. Refresh to see changes made by others.");
             ui.add_space(12.0);
-            if matches!(self.view, View::Waiting(_)) {
+            if matches!(self.view, View::Waiting(..)) {
                 ui.spinner();
                 return;
             }
@@ -602,7 +610,7 @@ impl Groups {
                 ) => {
                     return;
                 }
-                View::Initial | View::Waiting(_) => return,
+                View::Initial | View::Waiting(..) => return,
                 View::Failed(error) => {
                     ui.colored_label(pal.amber, explanation(*error));
                     return;
@@ -802,7 +810,6 @@ impl Groups {
                 if !self.view.request(&command, rx) {
                     return;
                 }
-                self.clear_sent(&command);
                 command
             }
             None => {
@@ -832,9 +839,9 @@ impl Groups {
 }
 
 impl Groups {
-    /// Typed text stays until the command that uses it is really sent. A
-    /// held command can be dropped, and text typed since is a new entry.
-    fn clear_sent(&mut self, command: &GroupCommand) {
+    /// Typed text stays until the server accepts the command that uses it, so
+    /// a refusal never costs a pasted secret. Text typed since is a new entry.
+    fn clear_used(&mut self, command: &GroupCommand) {
         let (field, used) = match command {
             GroupCommand::Create { name } => {
                 let used = self.name.trim() == name;
@@ -1154,7 +1161,7 @@ mod tests {
         assert!(matches!(view, View::Failed(GroupError::Unavailable)));
         binding.attach(2);
         let (tx, rx) = oneshot::channel();
-        assert!(view.start(rx));
+        assert!(view.start(&GroupCommand::List, rx));
         binding.retire(&mut view);
         assert!(tx.is_closed());
         assert!(matches!(view, View::Failed(GroupError::Unavailable)));
@@ -1216,7 +1223,7 @@ mod tests {
             block_code: "clr-ABCD-EFGH".into(),
             ..Default::default()
         };
-        groups.view.start(oneshot::channel().1);
+        groups.view.start(&GroupCommand::List, oneshot::channel().1);
         groups.complete(Ok(GroupReply::Blocks {
             codes: vec![groups.block_code.clone()],
         }));
@@ -1240,12 +1247,12 @@ mod tests {
         groups.complete(recovered());
         assert!(groups.primary.is_none());
         groups.recovery = "temporary".into();
-        groups.view.start(oneshot::channel().1);
+        groups.view.start(&GroupCommand::List, oneshot::channel().1);
         groups.complete(recovered());
         assert_eq!(groups.primary, Some([2; 32]));
         assert!(groups.recovery.is_empty());
         assert!(matches!(groups.view, View::Initial));
-        groups.view.start(oneshot::channel().1);
+        groups.view.start(&GroupCommand::List, oneshot::channel().1);
         groups.complete(Ok(GroupReply::Recovered {
             public_key: "invalid".into(),
         }));
@@ -1256,7 +1263,7 @@ mod tests {
     #[test]
     fn closing_recovery_drops_the_single_use_code() {
         let mut groups = Groups::default();
-        groups.view.start(oneshot::channel().1);
+        groups.view.start(&GroupCommand::List, oneshot::channel().1);
         groups.complete(Ok(GroupReply::RecoveryIssued {
             token: "temporary".into(),
         }));
@@ -1272,7 +1279,7 @@ mod tests {
     fn switching_account_retires_requests_and_navigation_preserves_only_the_selection() {
         let mut groups = Groups::default();
         let (tx, rx) = oneshot::channel();
-        groups.view.start(rx);
+        groups.view.start(&GroupCommand::List, rx);
         groups.select(Some([1; 32]));
         assert!(tx.is_closed());
         groups.token = "sensitive".into();
@@ -1288,8 +1295,8 @@ mod tests {
     fn only_one_request_at_a_time_and_retiring_the_view_discards_its_reply() {
         let mut view = View::default();
         let (sender, rx) = oneshot::channel();
-        assert!(view.start(rx));
-        assert!(!view.start(oneshot::channel().1));
+        assert!(view.start(&GroupCommand::List, rx));
+        assert!(!view.start(&GroupCommand::List, oneshot::channel().1));
         drop(view);
         assert!(sender.send(Err(GroupError::Unavailable)).is_err());
     }
@@ -1301,15 +1308,15 @@ mod tests {
         let later = now + Duration::from_secs(30);
         let snapshot = || Ok(GroupReply::Snapshot { groups: vec![] });
         assert!(!view.refresh(later, oneshot::channel().1));
-        view.start(oneshot::channel().1);
+        view.start(&GroupCommand::List, oneshot::channel().1);
         view.update_roster(vec![]);
-        assert!(matches!(view, View::Waiting(_)));
+        assert!(matches!(view, View::Waiting(..)));
         view.finish_at(snapshot(), now);
         view.update_roster(vec![]);
         assert!(matches!(view,View::Roster{due,..} if due==later));
         assert!(!view.refresh(now, oneshot::channel().1));
         assert!(view.refresh(later, oneshot::channel().1));
-        assert!(!view.start(oneshot::channel().1));
+        assert!(!view.start(&GroupCommand::List, oneshot::channel().1));
         assert!(!view.refresh(later, oneshot::channel().1));
         view.finish_at(snapshot(), later);
         assert!(!view.refresh(later, oneshot::channel().1));
@@ -1326,12 +1333,12 @@ mod tests {
             token: "secret".into(),
         });
         assert!(!view.refresh(later, oneshot::channel().1));
-        view.start(oneshot::channel().1);
+        view.start(&GroupCommand::List, oneshot::channel().1);
         view.finish_at(snapshot(), now);
         assert!(view.refresh(later, oneshot::channel().1));
         view.finish_at(Ok(GroupReply::Blocks { codes: vec![] }), later);
         assert!(matches!(view, View::Failed(GroupError::Invalid)));
-        view.start(oneshot::channel().1);
+        view.start(&GroupCommand::List, oneshot::channel().1);
         view.finish_at(snapshot(), now);
         assert!(view.refresh(later, oneshot::channel().1));
         view.finish_at(Err(GroupError::Forbidden), later);
@@ -1398,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_text_clears_only_when_its_own_command_is_sent() {
+    fn typed_text_clears_only_for_the_command_that_used_it() {
         let key = group_creator_key([7; 32]);
         let mut groups = Groups {
             name: " Friends ".into(),
@@ -1409,26 +1416,26 @@ mod tests {
             ..Default::default()
         };
         groups.channels.insert("g".into(), "general".into());
-        groups.clear_sent(&GroupCommand::List);
+        groups.clear_used(&GroupCommand::List);
         let redeem = |token: &str| GroupCommand::Redeem {
             token: token.into(),
         };
-        groups.clear_sent(&redeem("older"));
+        groups.clear_used(&redeem("older"));
         assert_eq!(groups.token, " invite ");
-        groups.clear_sent(&redeem("invite"));
+        groups.clear_used(&redeem("invite"));
         assert_eq!(groups.token, "");
         assert_eq!(groups.recovery, "secret");
         assert_eq!(groups.name, " Friends ");
-        groups.clear_sent(&GroupCommand::Create {
+        groups.clear_used(&GroupCommand::Create {
             name: "Friends".into(),
         });
-        groups.clear_sent(&GroupCommand::Recover {
+        groups.clear_used(&GroupCommand::Recover {
             token: "secret".into(),
         });
         let code = clarity_protocol::code::normalize(&groups.block_code).unwrap();
-        groups.clear_sent(&GroupCommand::Block { code });
-        groups.clear_sent(&GroupCommand::LinkDevice { public_key: key });
-        groups.clear_sent(&GroupCommand::CreateChannel {
+        groups.clear_used(&GroupCommand::Block { code });
+        groups.clear_used(&GroupCommand::LinkDevice { public_key: key });
+        groups.clear_used(&GroupCommand::CreateChannel {
             group_id: "g".into(),
             name: "general".into(),
             kind: ChannelKind::Text,
@@ -1445,6 +1452,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_form_keeps_its_text_and_an_accepted_one_clears_it() {
+        let mut groups = Groups {
+            token: "invite".into(),
+            ..Default::default()
+        };
+        let redeem = GroupCommand::Redeem {
+            token: "invite".into(),
+        };
+        for error in [GroupError::RateLimited, GroupError::NotFound] {
+            assert!(groups.view.request(&redeem, oneshot::channel().1));
+            groups.complete(Err(error));
+            assert_eq!(groups.token, "invite");
+        }
+        assert!(groups.view.request(&redeem, oneshot::channel().1));
+        groups.complete(Ok(GroupReply::Snapshot { groups: vec![] }));
+        assert_eq!(groups.token, "");
+    }
+
+    #[test]
     fn an_open_chat_survives_commands_until_a_snapshot_or_denial_retires_it() {
         let groups = vec![channel_notifications::tests::group()];
         let snapshot = |groups: &[GroupSnapshot]| {
@@ -1454,7 +1480,9 @@ mod tests {
         };
         let open = || {
             let mut desktop = Groups::default();
-            desktop.view.start(oneshot::channel().1);
+            desktop
+                .view
+                .start(&GroupCommand::List, oneshot::channel().1);
             desktop.complete(snapshot(&groups));
             desktop.chat.toggle("g", "c");
             desktop
@@ -1472,10 +1500,18 @@ mod tests {
             Err(GroupError::RateLimited),
         ] {
             let mut desktop = open();
-            assert!(desktop.view.start(oneshot::channel().1));
+            assert!(
+                desktop
+                    .view
+                    .start(&GroupCommand::List, oneshot::channel().1)
+            );
             desktop.complete(reply);
             assert!(desktop.chat.selected("c"));
-            assert!(desktop.view.start(oneshot::channel().1));
+            assert!(
+                desktop
+                    .view
+                    .start(&GroupCommand::List, oneshot::channel().1)
+            );
             desktop.complete(snapshot(&[]));
             assert!(!desktop.chat.selected("c"));
         }
@@ -1487,7 +1523,9 @@ mod tests {
         assert!(!desktop.chat.selected("c"));
         // A block made in between is still new to the chat afterwards.
         let mut desktop = open();
-        desktop.view.start(oneshot::channel().1);
+        desktop
+            .view
+            .start(&GroupCommand::List, oneshot::channel().1);
         desktop.complete(Ok(GroupReply::Blocks { codes: vec![] }));
         let mut blocked = groups.clone();
         blocked[0].members.push(GroupMember {
@@ -1497,7 +1535,9 @@ mod tests {
             voice_channel_id: None,
             blocked: true,
         });
-        desktop.view.start(oneshot::channel().1);
+        desktop
+            .view
+            .start(&GroupCommand::List, oneshot::channel().1);
         desktop.complete(snapshot(&blocked));
         assert!(!desktop.chat.selected("c"));
     }
@@ -1532,12 +1572,12 @@ mod tests {
         let mut view = View::default();
         view.finish(Err(GroupError::Unavailable));
         assert!(matches!(view, View::Initial));
-        assert!(view.start(oneshot::channel().1));
+        assert!(view.start(&GroupCommand::List, oneshot::channel().1));
         view.finish(Err(GroupError::Forbidden));
         assert!(matches!(view, View::Failed(GroupError::Forbidden)));
-        assert!(view.start(oneshot::channel().1));
+        assert!(view.start(&GroupCommand::List, oneshot::channel().1));
         view.finish(Ok(GroupReply::Snapshot { groups: vec![] }));
         assert!(matches!(view, View::Roster { .. }));
-        assert!(view.start(oneshot::channel().1));
+        assert!(view.start(&GroupCommand::List, oneshot::channel().1));
     }
 }

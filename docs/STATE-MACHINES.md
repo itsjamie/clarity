@@ -369,7 +369,8 @@ A Timed refresh leaves the page usable, so typing keeps its focus. The
 socket takes one command at a time, so the latest one chosen meanwhile
 is held in that refresh, then passed to Roster and sent. Any other outcome
 drops both. Typed
-text stays in its field until the command that uses it is sent.
+text stays in its field until the server accepts the command that uses it,
+so a refusal never costs a pasted code.
 Other refreshes make the list read-only. The list follows incoming pushes. A matching snapshot schedules
 the next refresh. An unexpected reply or failure clears the old list.
 Loaded never refreshes automatically. Switching group accounts drops outstanding replies and
@@ -431,7 +432,8 @@ There is no automatic redial. The next user action can open a new socket.
 - During background reads, group command buttons are disabled, including
   Create invitation, Revoke and Join group. Drafts and expiry selections
   remain editable. Form submissions during a read are ignored without
-  clearing input or queuing a mutation. Local copying and independent
+  clearing input or queuing a mutation. [Entry](../web/src/features/groups/entry-machine.ts)
+  forms clear only once the server accepts them, so a refusal keeps the text. Local copying and independent
   file transfers remain available.
 - A closing socket accepts no commands and stays in its current state until
   the close event. Its code decides between a terminal access denial and
@@ -655,13 +657,15 @@ There is no automatic redial. The next user action can open a new socket.
   missing channel or a malformed reply clears the draft and enters
   terminal Denied until a new conversation opens.
 - [Browser Editor](../web/src/features/groups/channel-machine.ts) starts
-  reading an owned message. Edit creates an independent draft. Input
-  changes the draft, cancel discards it and a different revision or
-  removal retires the editor. Submit freezes the text in saving, and a
+  reading. Edit pins one owned message and copies its text into an
+  independent draft above the list, so replacing the page cannot drop it.
+  Input changes the draft and cancel discards it. If the message changes or
+  leaves the page, retired keeps the text to copy until dismissed, unless
+  the message already reads as intended. Submit freezes the text in saving, and a
   refused save returns it to editing. Delete uses a confirmation dialog.
 - [Desktop Change](../crates/clarity-desktop/src/message_change.rs) starts
   Idle. Editing or Confirming binds an owned post ID and revision. A
-  changed target requires dismissal, unless the message already reads as
+  changed target shows the edited text to copy until dismissed, unless the message already reads as
   the edit intended. Only a matching target can submit. An edit waits in
   Saving with its text frozen. Success clears it. A failed save or a lost
   connection returns to Editing, retries the same page and resumes the edit
@@ -718,7 +722,7 @@ There is no automatic redial. The next user action can open a new socket.
   Muted on connection, or Deafened if a switch retained deafen.
   Explicit unmute enters Opening, then Live on publication or
   InputFailed for listen-only retry. Muting waits for the worker to
-  confirm mute. The worker confirms once per open period, so a release
+  confirm mute. Mute also cancels an Opening microphone. The worker confirms once per open period, so a release
   and a mute request that cross cannot leave a second answer to cancel a
   later Opening. Recovering keeps Leave and channel switching, releases any
   held or global shortcut and hides the audio controls. Fresh ICE restores only Muted or Deafened.

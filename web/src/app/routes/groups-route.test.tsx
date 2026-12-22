@@ -324,10 +324,18 @@ describe('Groups route', () => {
     expect(composer).toHaveFocus();
     expect(screen.getByLabelText('Edit message')).toBe(editor);
     expect(editor).toHaveValue('half done');
-    fireEvent.click(screen.getByText('Cancel edit'));
+    // New posts can push the message off the page while its edit is open.
+    fireEvent.click(screen.getByText('Latest messages'));
+    socket.receive({ requestId: requestId + 1, result: { type: 'ok', reply: { ...page, messages: others } } });
+    expect(screen.queryByLabelText('Edit message')).toBeNull();
+    expect(screen.getByLabelText('Unsaved edit')).toHaveValue('half done');
+    fireEvent.click(screen.getByText('Discard edit'));
+    expect(screen.queryByLabelText('Unsaved edit')).toBeNull();
+    fireEvent.click(screen.getByText('Latest messages'));
+    socket.receive({ requestId: requestId + 2, result: { type: 'ok', reply: changed } });
     const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
     fireEvent.click(screen.getByText('Delete message'));
-    expect(socket.sent.at(-1)).toMatchObject({ requestId });
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: requestId + 2 });
     fireEvent.click(screen.getByText('Delete message'));
     expect(socket.sent.at(-1)).toMatchObject({ command: {
       type: 'deleteMessage', ...target, messageId: 'm', revision: 1,
@@ -335,7 +343,7 @@ describe('Groups route', () => {
     confirm.mockRestore();
     expect(composer).toBeEnabled();
     fireEvent.change(composer, { target: { value: 'Next draft' } });
-    socket.receive({ requestId: requestId + 1, result: { type: 'ok', reply: { ...page, messages: others } } });
+    socket.receive({ requestId: requestId + 3, result: { type: 'ok', reply: { ...page, messages: others } } });
     expect(screen.queryByText('after')).toBeNull();
     expect(screen.queryByText('Edit message')).toBeNull();
     expect(screen.queryByText('Delete message')).toBeNull();
@@ -741,6 +749,13 @@ describe('Groups route', () => {
     expect(screen.getByText('Voice connected')).toBeVisible();
   });
 
+  it.each([['limitReached', /full/], ['conflict', /already in voice elsewhere/], ['forbidden', /check channel access/]])(
+    'explains why voice refused to start: %s', async (error, message) => {
+      const { socket } = await join();
+      socket.receive({ requestId: 2, result: { type: 'error', error } });
+      expect(screen.getByRole('alert')).toHaveTextContent(message);
+    });
+
   it('stops retrying a busy channel on leave and reports it after the last attempt', async () => {
     const { socket } = await join();
     vi.useFakeTimers();
@@ -1060,7 +1075,7 @@ describe('Groups route', () => {
       fireEvent.change(screen.getByLabelText('Recovery code'), { target: { value: token } });
       fireEvent.click(screen.getByText('Recover groups'));
       expect(socket.sent).toHaveLength(authorized ? 3 : 2);
-      expect(screen.getByLabelText('Recovery code')).toHaveValue('');
+      expect(screen.getByLabelText('Recovery code')).toHaveValue(authorized ? token : '');
     }
     socket.receive({ requestId: 2, result: { type: 'ok', reply: { type: 'recovered', publicKey: primary } } });
     await screen.findByText(/Primary identity/);
@@ -1099,13 +1114,33 @@ describe('Groups route', () => {
       fireEvent.change(screen.getByLabelText('New device public key'), { target: { value: publicKey } });
       fireEvent.click(screen.getByText('Authorize device'));
       expect(socket.sent).toHaveLength(authorized ? 3 : 2);
-      // Declining keeps a long key for another look.
-      expect(screen.getByLabelText('New device public key')).toHaveValue(authorized ? '' : publicKey);
+      // Declining keeps a long key for another look, and so does a pending request.
+      expect(screen.getByLabelText('New device public key')).toHaveValue(publicKey);
     }
     expect(socket.sent[2]).toEqual({ requestId: 2, command: { type: 'linkDevice', publicKey } });
     socket.receive({ requestId: 2, result: { type: 'ok', reply: { type: 'devices', publicKeys: [publicKey] } } });
+    expect(screen.getByLabelText('New device public key')).toHaveValue('');
     fireEvent.click(screen.getByText('Revoke device'));
     expect(socket.sent[3]).toEqual({ requestId: 3, command: { type: 'revokeDevice', publicKey } });
+  });
+
+  it('keeps a refused invitation code and clears an accepted one', async () => {
+    render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    const snapshot = { type: 'ok', reply: { type: 'snapshot', groups: [group] } };
+    socket.receive({ requestId: 1, result: snapshot });
+    fireEvent.change(screen.getByLabelText('Invitation code'), { target: { value: 'invite' } });
+    fireEvent.click(screen.getByText('Join group'));
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 2, command: { type: 'redeem', token: 'invite' } });
+    socket.receive({ requestId: 2, result: { type: 'error', error: 'rateLimited' } });
+    expect(screen.getByLabelText('Invitation code')).toHaveValue('invite');
+    fireEvent.click(screen.getByText('Join group'));
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 3, command: { type: 'redeem', token: 'invite' } });
+    socket.receive({ requestId: 3, result: snapshot });
+    expect(screen.getByLabelText('Invitation code')).toHaveValue('');
   });
 
   it('keeps the local signer when acting for another key, then recovers from revocation', async () => {
