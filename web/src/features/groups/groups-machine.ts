@@ -63,8 +63,8 @@ export type LocalCommand = GroupCommand | { type: 'list'; source: 'manual' };
  * Only the matching manual list reply forces a latest-page reread.
  * Only matching block, device and issuance commands reveal private lists or codes.
  * Socket-local snapshot zero updates ready or pending groups only. It never
- * resolves a request or reveals a new notice. Channel commands preserve
- * notices and only accept pages for the requested channel and send nonce.
+ * resolves a request or reveals a new notice. Voice commands, which recovery
+ * can send by itself, and channel commands preserve notices. Channel commands only accept pages for the requested channel and send nonce.
  * DM requests require a shared group and no existing pair. Only an incoming
  * request can be accepted. Dismiss applies only to pending pairs. The server
  * snapshot owns these transitions. Block replies immediately remove matching DMs.
@@ -118,7 +118,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
       if (isChannelCommand(command) && !canRead(state.groups, command)) return state;
       return {
         kind: 'pending', requestId, command, groups: state.groups,
-        notice: isChannelCommand(command) || ['list', 'refreshVoice', 'setNotifications'].includes(command.type) ? state.notice : { kind: 'none' },
+        notice: isChannelCommand(command) || ['list', 'refreshVoice', 'joinVoice', 'leaveVoice', 'setNotifications'].includes(command.type) ? state.notice : { kind: 'none' },
       };
     }
     case 'response': {
@@ -137,7 +137,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
       }
       if (result.type === 'error') {
         if (state.kind === 'pending' && state.command.type === 'joinVoice') {
-          return { kind: 'ready', groups: state.groups, notice: { kind: 'none' } };
+          return { kind: 'ready', groups: state.groups, notice: state.notice };
         }
         if (state.kind === 'pending' && state.command.type === 'list' &&
             (result.error === 'unavailable' || result.error === 'rateLimited')) {
@@ -147,7 +147,9 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         if (state.kind === 'loading' || state.command.type === 'list') {
           return { kind: 'failed', error: result.error };
         }
-        return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };
+        // Recovery leaves by itself, so its refusal must not replace a code.
+        const kept = state.command.type === 'leaveVoice' && state.notice.kind !== 'none';
+        return { kind: 'ready', groups: state.groups, notice: kept ? state.notice : { kind: 'error', error: result.error } };
       }
       const command = state.kind === 'pending' ? state.command.type : 'list';
       if (['requestDirect', 'acceptDirect', 'dismissDirect', 'endDirect', 'eraseArchive', 'setNotifications'].includes(command) &&
@@ -164,7 +166,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         if (state.kind !== 'pending' || state.command.type !== 'joinVoice' ||
             state.command.channelId !== result.reply.channelId || state.command.groupId !== result.reply.groupId ||
             !result.reply.token) return { kind: 'failed', error: 'connection' };
-        return { kind: 'ready', groups: state.groups, notice: { kind: 'none' } };
+        return { kind: 'ready', groups: state.groups, notice: state.notice };
       }
       if (command === 'joinVoice' || (command === 'leaveVoice' && result.reply.type !== 'snapshot')) {
         return { kind: 'failed', error: 'connection' };

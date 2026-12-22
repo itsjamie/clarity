@@ -233,6 +233,17 @@ describe('voice grant validation', () => {
     expect(reply(request(ready, { type: 'leaveVoice' }), snapshot)).toEqual(ready);
     expect(reply(request(ready, { type: 'leaveVoice' }), result).kind).toBe('failed');
   });
+  it('keeps a one-time code on screen while voice leaves and joins again', () => {
+    const coded: GroupsState = { kind: 'ready', groups: [group], notice: { kind: 'recovery', token: 'secret' } };
+    const refused = { type: 'error', error: 'rateLimited' } as const;
+    const same = { type: 'ok', reply: { type: 'snapshot', groups: coded.groups } } as const;
+    const leaving = request(coded, { type: 'leaveVoice' });
+    expect(leaving).toMatchObject({ notice: coded.notice });
+    expect(reply(leaving, same)).toEqual(coded);
+    expect(reply(leaving, refused)).toEqual(coded);
+    expect(reply(request(ready, { type: 'leaveVoice' }), refused)).toMatchObject({ notice: { kind: 'error' } });
+    for (const outcome of [result, refused]) expect(reply(request(coded, command), outcome)).toEqual(coded);
+  });
   it('keeps group access when voice is unavailable or refused, on linked devices too', () => {
     expect(reply(joining, { type: 'error', error: 'unavailable' })).toEqual(ready);
     expect(transition(joining, { kind: 'response', linked: true, response: { requestId: 1, result: error } })).toEqual(ready);
