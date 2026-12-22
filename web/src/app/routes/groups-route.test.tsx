@@ -731,6 +731,8 @@ describe('Groups route', () => {
     await act(async () => { await vi.dynamicImportSettled(); });
     act(() => { vi.advanceTimersByTime(10_000); });
     expect(socket.sent[3]).toMatchObject({ command: { type: 'refreshVoice' } });
+    // The timer started this, so it must not interrupt typing.
+    expect(document.querySelector('fieldset')).toBeEnabled();
     socket.receive({ requestId: 3, result: renewed });
     expect(audio.refresh).toHaveBeenCalledWith(settings.ice);
     act(() => { vi.advanceTimersByTime(3000); });

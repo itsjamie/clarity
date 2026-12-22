@@ -77,6 +77,9 @@ export type LocalCommand = GroupCommand | { type: 'list'; source: 'manual' };
  * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. A busy or rate-limited refresh keeps the view, calls and
  * chat, and the next refresh tries again. Only a manual one shows the error.
+ * A refused relay renewal changes nothing here. It can mean that voice just
+ * disconnected, which voice recovery handles. Snapshots and policy closes
+ * report lost access.
  * Failed is terminal for this socket. Retry starts a new one.
  */
 export type GroupsState =
@@ -129,9 +132,6 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
       }
       if (state.kind === 'pending' && state.command.type === 'refreshVoice') {
         if (result.type === 'ok' && result.reply.type !== 'voiceRefreshed') return { kind: 'failed', error: 'connection' };
-        if (result.type === 'error' && result.error !== 'unavailable' && result.error !== 'rateLimited') {
-          return { kind: 'failed', error: 'accessChanged' };
-        }
         return { kind: 'ready', groups: state.groups, notice: state.notice };
       }
       if (result.type === 'error') {

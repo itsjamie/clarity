@@ -208,9 +208,12 @@ describe('voice grant validation', () => {
     expect(reply(renewing, renewed, 3)).toBe(renewing);
     expect(reply(renewing, snapshot).kind).toBe('failed');
     expect(reply(pending, renewed).kind).toBe('failed');
-    expect(reply(renewing, { type: 'error', error: 'unavailable' })).toEqual(invited);
-    expect(reply(renewing, { type: 'error', error: 'rateLimited' })).toEqual(invited);
-    expect(reply(renewing, error)).toEqual({ kind: 'failed', error: 'accessChanged' });
+  });
+  it('leaves a refused relay renewal to voice recovery', () => {
+    const renewing = request(invited, { type: 'refreshVoice' });
+    for (const code of ['unavailable', 'rateLimited', 'forbidden'] as const) {
+      expect(reply(renewing, { type: 'error', error: code })).toEqual(invited);
+    }
   });
   const command = { type: 'joinVoice', groupId: 'g', channelId: 'c' } as const;
   const grant = { type: 'voiceJoined', groupId: 'g', channelId: 'c', token: 'secret' } as const;

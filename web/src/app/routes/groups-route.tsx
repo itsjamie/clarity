@@ -181,7 +181,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           </nav>
         )}
         <fieldset
-          disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead'].includes(state.command.type)}
+          disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead', 'refreshVoice'].includes(state.command.type)}
           aria-busy={busy}
           onSubmitCapture={event => {
             if (state.kind === 'pending') {
