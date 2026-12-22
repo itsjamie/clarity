@@ -757,6 +757,12 @@ There is no automatic redial. The next user action can open a new socket.
   Only an error notifies the worker. Late permissions, answers, new tracks
   and resume requests cannot reopen this publisher. Ordinary microphone
   mute leaves sharing intact.
+- [Trial](../crates/clarity-media/src/voice_tx.rs) decides whose errors end
+  the publisher while a microphone starts. Idle passes every pipeline error
+  to the capture gate. Opening claims the errors of the one source being
+  started or replaced. The first moves it to Refused, which keeps claiming
+  them. Finish returns either state to Idle and reports whether the source
+  started without an error. A refused source ends only that unmute.
 - [Native speech detection](../crates/clarity-media/src/voice_speech.rs)
   runs separately on each post-volume track. Two consecutive voiced
   16 ms frames take Quiet through Confirming to Reported. A miss clears

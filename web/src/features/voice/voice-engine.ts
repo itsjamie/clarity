@@ -59,8 +59,6 @@ function account(participant: Participant) {
   return participant.name || participant.identity;
 }
 
-const missingInput = 'Selected microphone unavailable. Choose a new input.';
-
 export class VoiceEngine {
   readonly #changed: (snapshot: VoiceSnapshot) => void;
   readonly #playback: VoicePlayback;
@@ -415,15 +413,17 @@ export class VoiceEngine {
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       if (ticket !== this.#enumeration) return;
+      const found = (list: MediaDeviceInfo[]) => list.some((d) =>
+        d.kind === 'audioinput' && d.deviceId === this.#preferences.input);
+      const returned = !found(this.#devices) && found(devices);
       this.#devices = devices;
       this.#playback.selectOutput(this.#preferences.output, devices);
       this.#session?.viewer.audio.selectOutput(this.#preferences.output, devices);
-      if (this.#preferences.input && !devices.some((d) =>
-        d.kind === 'audioinput' && d.deviceId === this.#preferences.input)) {
-        this.#error = missingInput;
+      if (this.#preferences.input && !found(devices)) {
+        this.#error = 'Selected microphone unavailable. Choose a new input.';
         this.mute(true);
-      } else if (this.#error === missingInput) {
-        // It is back, and stays muted until the user speaks again.
+      } else if (this.#preferences.input && returned) {
+        // Whatever failed without it no longer applies. It stays muted.
         this.#error = undefined;
       }
       this.#emit();
