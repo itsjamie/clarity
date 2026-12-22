@@ -1,5 +1,5 @@
 //! One authenticated socket per selected device and group account.
-use super::{PresenceConfig, authenticate_with_limits, group_reply};
+use super::{PresenceConfig, Pulse, authenticate_with_limits, group_reply};
 use clarity_protocol::{
     GroupCommand, GroupError, GroupReply, GroupResponse, GroupResult, GroupSnapshot,
 };
@@ -51,7 +51,8 @@ impl<T> Handoff<T> {
 }
 
 /// One outstanding command at a time. The worker owns the authenticated
-/// socket. Dropping the handle cancels even a pending dial or write.
+/// socket. While idle it pings, so a connection that died without closing
+/// ends the session and lets alerts reconnect. Dropping the handle cancels even a pending dial or write.
 /// Notifications only wake the owner, never publish data from a prior socket.
 pub struct GroupSession {
     roster: watch::Receiver<Option<Vec<GroupSnapshot>>>,
@@ -185,13 +186,20 @@ async fn serve(
     else {
         return GroupError::Unavailable;
     };
+    let mut pulse = Pulse::new();
     for id in 1..=u32::MAX {
         let (command, mut reply) = loop {
             tokio::select! {
+                _ = pulse.due() => {
+                    if !pulse.check(&mut socket).await {
+                        return GroupError::Unavailable;
+                    }
+                }
                 frame = socket.next() => match frame {
                     // Tungstenite automatically queues the matching pong.
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => pulse.heard(),
                     Some(Ok(Message::Text(text))) => {
+                        pulse.heard();
                         let Ok(GroupResponse {
                             request_id: 0,
                             result: GroupResult::Ok { reply: GroupReply::Snapshot { groups } },
@@ -232,6 +240,7 @@ async fn serve(
             }
             Err(_) => return GroupError::Unavailable,
         };
+        pulse.heard();
         if matches!(
             result,
             Ok(GroupReply::Snapshot { .. } | GroupReply::InviteCreated { .. })

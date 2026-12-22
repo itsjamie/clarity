@@ -202,6 +202,8 @@ async fn group_reply(
     }
 }
 
+mod liveness;
+use liveness::Pulse;
 mod group_session;
 pub use group_session::GroupSession;
 
@@ -480,8 +482,14 @@ async fn session(
         return Outcome::ConnectionLost;
     }
 
+    let mut pulse = Pulse::new();
     loop {
         tokio::select! {
+            _ = pulse.due() => {
+                if !pulse.check(socket).await {
+                    return Outcome::ConnectionLost;
+                }
+            }
             command = commands.recv() => match command {
                 None | Some(Command::Stop) => return Outcome::Stopped,
                 Some(Command::Subscribe(codes)) => {
@@ -501,6 +509,7 @@ async fn session(
                 let Some(Ok(frame)) = frame else {
                     return Outcome::ConnectionLost;
                 };
+                pulse.heard();
                 let Message::Text(text) = frame else {
                     continue; // ping/pong/binary
                 };

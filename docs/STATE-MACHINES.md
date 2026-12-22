@@ -409,7 +409,7 @@ There is no automatic redial. The next user action can open a new socket.
 **Private group session, `GroupsState`** (`web/src/features/groups/groups-machine.ts`)
 
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data.
-- Choosing a primary key remounts the client for that account and site. [PrimaryKey](../web/src/features/groups/primary-key.ts) moves from checking to resolved with the account code, or to invalid. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
+- Choosing a primary key remounts the client for that account and site. [PrimaryKey](../web/src/features/groups/primary-key-machine.ts) moves from checking to resolved with the account code, or to invalid. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
 - A matching issue request displays the recovery secret only in memory until dismissal, a mutation, loss of membership or disconnect. A matching own-account recovery reply enters terminal `recovered`, closes the socket and mounts a new session under the original account public key. The server checks controller authority independently of the selected UI mode.
 - Only matching block, unblock or list-blocks replies show the selected account's private block list. The list survives ordinary refresh and membership loss until dismissal, another command, disconnect or account switch.
 - Only `ready` and `pending` apply snapshot zero. It retires invalidated secrets without completing a command or extending its deadline.
@@ -445,6 +445,10 @@ There is no automatic redial. The next user action can open a new socket.
   cannot opt in. The desktop processes the tray command before polling
   unread activity so a Pause applied in that frame silences the update.
   A save failure keeps the local choice and offers retry.
+- [Liveness](../crates/clarity-client/src/presence/liveness.rs) watches an
+  idle GroupSession or presence connection. Every 30 seconds Heard sends a
+  ping and enters Asked. Any frame returns to Heard. A check that finds
+  Asked ends the connection, which starts the usual reconnect.
 - The desktop [Monitor](../crates/clarity-desktop/src/group_alerts.rs)
   starts Dormant. Enabled opens an independent GroupSession for List.
   Conflict moves Opening to Standby until a pushed snapshot arrives.
