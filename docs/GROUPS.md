@@ -426,7 +426,7 @@ the database. Free pages, WAL files, backups and downloaded copies may
 retain data after deletion.
 
 The server accepts JPEG, PNG and UTF-8 text files up to 4 MiB. Images
-must fit 8,192 pixels per side and 12 million pixels total. Previews are
+must fit 8,192 pixels per side and 12.5 million pixels total. Previews are
 new PNGs up to 384 pixels per side. Use letters, numbers, spaces, hyphens,
 parentheses and underscores with one .png, .jpg, .jpeg or .txt extension
 and at most 120 UTF-8 bytes. Payloads and previews together are capped

@@ -121,6 +121,20 @@ fn previews_apply_the_rotation_a_phone_camera_records() {
 }
 
 #[test]
+fn accepts_a_full_size_camera_photo_but_not_a_larger_image() {
+    let photo = |w, h| {
+        let mut data = std::io::Cursor::new(vec![]);
+        RgbImage::new(w, h)
+            .write_to(&mut data, ImageFormat::Jpeg)
+            .unwrap();
+        Upload::validate("photo.jpg".into(), data.into_inner())
+    };
+    assert!(photo(4032, 3024).unwrap().preview.is_some());
+    assert!(photo(3024, 4032).is_ok());
+    assert!(photo(4200, 3000).is_err());
+}
+
+#[test]
 fn files_follow_visibility_and_preview_only_discloses_a_fresh_thumbnail() {
     let mut db = Store::memory();
     let chat = Channel::create(&mut db);

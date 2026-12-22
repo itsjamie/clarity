@@ -17,6 +17,8 @@ const TTL: i64 = 7 * 24 * 3600;
 const METADATA_LIMIT: u64 = 4 * MAX_FILE as u64;
 const PIXEL_LIMIT: u64 = 96 * 1024 * 1024;
 const PREVIEW_SIDE: u32 = 384;
+// Room for the usual 12 MP camera sizes, such as 4032 by 3024.
+const MAX_PIXELS: u64 = 12_500_000;
 
 pub(in crate::groups) struct Upload {
     name: String,
@@ -102,7 +104,7 @@ impl Upload {
             }
             let mut source = open_image(&payload, expected).map_err(|_| bad)?;
             let (w, h) = source.dimensions();
-            if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 12_000_000
+            if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > MAX_PIXELS
             {
                 return Err(bad);
             }
