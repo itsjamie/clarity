@@ -8,7 +8,7 @@
 //! NVENC/NVDEC session being destroyed on another thread, so a process that
 //! tears media down and then exits calls [`drain_teardowns`] in between.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,19 +20,34 @@ fn registry() -> &'static Mutex<Vec<JoinHandle<()>>> {
 /// Runs `work` on a detached background thread, registered so
 /// [`drain_teardowns`] can wait for it.
 pub(crate) fn spawn_teardown(name: &str, work: impl FnOnce() + Send + 'static) {
+    start(registry(), work, |run| {
+        std::thread::Builder::new().name(name.to_owned()).spawn(run)
+    })
+    .unwrap_or_else(|error| tracing::warn!(%error, name, "a teardown thread could not start"));
+}
+
+fn start<W: FnOnce() + Send + 'static>(
+    registry: &Mutex<Vec<JoinHandle<()>>>,
+    work: W,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+) -> std::io::Result<()> {
+    // A thread that cannot start drops its closure inside `spawn`. Dropping
+    // media can enqueue more cleanup, which needs the registry. Keep the work
+    // alive here until the lock is gone.
+    let work = Arc::new(Mutex::new(Some(work)));
+    let child = work.clone();
     // Publish the handle before a concurrent drain can observe an empty
     // registry. The child may itself enqueue decoder cleanup.
-    let mut registry = registry().lock().expect("teardown lock");
-    match std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(work)
-    {
-        Ok(handle) => {
-            registry.retain(|entry| !entry.is_finished());
-            registry.push(handle);
+    let mut workers = registry.lock().expect("teardown lock");
+    let handle = spawn(Box::new(move || {
+        let work = child.lock().expect("teardown work").take();
+        if let Some(work) = work {
+            work();
         }
-        Err(error) => tracing::warn!(%error, name, "a teardown thread could not start"),
-    }
+    }))?;
+    workers.retain(|entry| !entry.is_finished());
+    workers.push(handle);
+    Ok(())
 }
 
 /// Waits, bounded by `limit`, until every media teardown currently running in
@@ -79,6 +94,33 @@ fn drain(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn work_that_cannot_start_may_enqueue_more_cleanup_as_it_drops() {
+        struct Media(&'static Mutex<Vec<JoinHandle<()>>>);
+        impl Drop for Media {
+            fn drop(&mut self) {
+                let handle = std::thread::spawn(|| {});
+                self.0
+                    .try_lock()
+                    .expect("registry is free while media drops")
+                    .push(handle);
+            }
+        }
+        let workers: &'static Mutex<Vec<JoinHandle<()>>> = Box::leak(Box::default());
+        let media = Media(workers);
+        let work = move || drop(media);
+        assert!(
+            start(
+                workers,
+                work,
+                |_| Err(std::io::ErrorKind::WouldBlock.into())
+            )
+            .is_err()
+        );
+        assert_eq!(workers.lock().unwrap().len(), 1);
+        assert!(drain(workers, Duration::from_secs(2), std::thread::sleep));
+    }
 
     #[test]
     fn a_drain_includes_follow_up_workers_and_keeps_them_visible_after_timeout() {
