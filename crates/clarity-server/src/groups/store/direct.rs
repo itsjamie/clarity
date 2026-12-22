@@ -3,6 +3,16 @@
 use super::*;
 use clarity_protocol::{DirectConversation, DirectState};
 
+/// The account or its signer blocked the peer. Only this half of a block may
+/// explain a refusal. The other half belongs to the person who set it.
+fn blocked_by(db: &Connection, account: &str, signer: &str, peer: &str) -> DbResult<bool> {
+    exists(
+        db,
+        "SELECT 1 FROM blocks WHERE account IN (?1,?2) AND target=?3",
+        [account, signer, peer],
+    )
+}
+
 fn blocked(
     db: &Connection,
     account: &str,
@@ -29,7 +39,9 @@ pub(super) fn request(
     role(db, group, actor)?;
     role(db, group, peer)?;
     let signer = code::encode(key);
-    if actor == peer || blocked(db, actor, &signer, peer, peer)? {
+    // A request to someone who blocked the caller waits unanswered. The
+    // recipient cannot see it, and refusing it would disclose the block.
+    if actor == peer || blocked_by(db, actor, &signer, peer)? {
         return Err(GroupError::Forbidden.into());
     }
     if exists(
@@ -56,7 +68,8 @@ pub(super) fn request(
     )?;
     capacity(
         db,
-        "SELECT count(*) FROM direct_requests WHERE recipient=?1",
+        "SELECT count(*) FROM direct_requests r WHERE recipient=?1 AND NOT EXISTS(
+            SELECT 1 FROM blocks WHERE account=?1 AND target IN (r.sender,r.signer))",
         [peer],
         32,
     )?;
@@ -248,12 +261,14 @@ fn visible_requests(
         let sender: String = row.get(1)?;
         let recipient: String = row.get(2)?;
         let origin: String = row.get(3)?;
-        let (state, peer, other) = if sender == actor {
-            (DirectState::Outgoing, recipient, None)
+        let (state, peer, hidden) = if sender == actor {
+            let hidden = blocked_by(db, actor, signer, &recipient)?;
+            (DirectState::Outgoing, recipient, hidden)
         } else {
-            (DirectState::Incoming, sender, Some(origin))
+            let hidden = blocked(db, actor, signer, &sender, &origin)?;
+            (DirectState::Incoming, sender, hidden)
         };
-        if !blocked(db, actor, signer, &peer, other.as_deref().unwrap_or(&peer))? {
+        if !hidden {
             out.push(entry(row.get(0)?, peer, state, vec![]));
         }
     }

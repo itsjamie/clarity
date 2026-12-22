@@ -143,6 +143,8 @@ account's code and can accept or decline. The sender can cancel. Requests
 carry no message text and grant no access to history. Leaving the source
 group, blocking the other account or revoking the issuing device cancels
 a pending request. Recovery cancels requests sent by the old controller.
+A request to someone who blocked you stays pending without an answer. They
+do not see it unless they remove the block while it is still pending.
 
 After acceptance, choose **Open DM**. Both accounts and their authorized
 devices can use the same history, unread counts, editing and deletion as

@@ -185,7 +185,48 @@ fn direct_offline_delivery_linked_read_and_blocks_survive_restart() {
 }
 
 #[test]
-fn linked_signer_cannot_dismiss_hidden_incoming_or_outgoing_requests() {
+fn a_request_to_someone_who_blocked_you_waits_like_any_other() {
+    let mut db = Store::memory();
+    let g = db.create();
+    db.add(2, &g);
+    db.act(1, Block { code: identity(2) }).unwrap();
+    let state = |db: &mut Store, n| db.groups(n).pop().unwrap().direct.map(|d| d.state);
+    for _ in 0..2 {
+        db.act(2, request(&g, 1)).unwrap();
+        assert_eq!(state(&mut db, 2), Some(DirectState::Outgoing));
+        assert_eq!(state(&mut db, 1), None);
+    }
+    let id = db.groups(2).pop().unwrap().id;
+    for hidden in [AcceptDirect { id: id.clone() }, DismissDirect { id }] {
+        assert!(db.act(1, hidden).is_err());
+    }
+    // Your own block still refuses, because you already know about it.
+    assert_eq!(db.act(1, request(&g, 2)), Err(GroupError::Forbidden));
+    db.act(1, Unblock { code: identity(2) }).unwrap();
+    assert_eq!(state(&mut db, 1), Some(DirectState::Incoming));
+}
+
+#[test]
+fn hidden_requests_from_blocked_people_leave_room_for_others() {
+    let mut db = Store::memory();
+    // One group cannot hold enough members to reach the request limit.
+    db.create();
+    db.create();
+    let shared: Vec<_> = db.groups(1).into_iter().map(|g| g.id).collect();
+    let group = |n: u8| &shared[usize::from(n % 2)];
+    for n in 2..=34 {
+        db.add(n, group(n));
+    }
+    for n in 2..=33 {
+        db.act(1, Block { code: identity(n) }).unwrap();
+        db.act(n, request(group(n), 1)).unwrap();
+    }
+    db.act(34, request(group(34), 1)).unwrap();
+    assert_eq!(db.groups(1).len(), 3);
+}
+
+#[test]
+fn linked_signer_cannot_dismiss_hidden_requests() {
     for (sender, recipient) in [(1, 2), (2, 1)] {
         for ban in [false, true] {
             let mut db = Store::memory();
@@ -205,11 +246,16 @@ fn linked_signer_cannot_dismiss_hidden_incoming_or_outgoing_requests() {
                 Block { code: identity(3) }
             };
             db.act(1, restrict).unwrap();
-            assert_eq!(
-                db.delegated(3, 2, dismiss.clone()),
-                Err(GroupError::NotFound)
-            );
-            db.act(2, dismiss).unwrap();
+            // Hiding an outgoing request would disclose the recipient's block.
+            if ban || sender == 1 {
+                assert_eq!(
+                    db.delegated(3, 2, dismiss.clone()),
+                    Err(GroupError::NotFound)
+                );
+                db.act(2, dismiss).unwrap();
+            } else {
+                db.delegated(3, 2, dismiss).unwrap();
+            }
             assert_eq!(db.groups(2).len(), 1);
         }
     }
@@ -229,9 +275,10 @@ fn revoked_banned_and_blocked_signers_lose_pending_requests() {
     db.delegated(3, 2, request(&g, 1)).unwrap();
     db.act(1, Block { code: identity(3) }).unwrap();
     assert_eq!(db.groups(1).len(), 1);
-    assert!(db.delegated(3, 2, request(&g, 1)).is_err());
-    db.act(1, Unblock { code: identity(3) }).unwrap();
     db.delegated(3, 2, request(&g, 1)).unwrap();
+    assert_eq!(db.groups(1).len(), 1);
+    db.act(1, Unblock { code: identity(3) }).unwrap();
+    assert_eq!(db.groups(1).len(), 2);
     db.act(
         1,
         Ban {
