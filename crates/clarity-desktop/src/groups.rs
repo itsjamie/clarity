@@ -867,7 +867,9 @@ impl Groups {
                 let used = self.token.trim() == token;
                 (&mut self.token, used)
             }
-            GroupCommand::CreateChannel { group_id, name, .. } => {
+            GroupCommand::CreateChannel { group_id, name, .. }
+            | GroupCommand::Rename { group_id, name }
+            | GroupCommand::RenameChannel { group_id, name, .. } => {
                 let Some(field) = self.channels.get_mut(group_id) else {
                     return;
                 };
@@ -1448,6 +1450,22 @@ mod tests {
             &groups.channels["g"],
         ] {
             assert_eq!(field, "");
+        }
+        let (group_id, name) = ("g".to_owned(), "study".to_owned());
+        for command in [
+            GroupCommand::Rename {
+                group_id: group_id.clone(),
+                name: name.clone(),
+            },
+            GroupCommand::RenameChannel {
+                group_id: group_id.clone(),
+                channel_id: "c".into(),
+                name: name.clone(),
+            },
+        ] {
+            groups.channels.insert(group_id.clone(), name.clone());
+            groups.clear_used(&command);
+            assert_eq!(groups.channels["g"], "");
         }
     }
 
