@@ -246,6 +246,22 @@ fn hidden_requests_from_blocked_people_leave_room_for_others() {
 }
 
 #[test]
+fn a_request_hidden_by_the_callers_own_device_block_reads_as_blocked() {
+    let mut db = Store::memory();
+    let g = db.create();
+    db.add(2, &g);
+    db.add(3, &g);
+    db.act(2, link(3)).unwrap();
+    db.delegated(3, 2, request(&g, 1)).unwrap();
+    assert_eq!(db.act(1, request(&g, 2)), Err(GroupError::Conflict));
+    db.act(1, Block { code: identity(3) }).unwrap();
+    assert_eq!(db.groups(1).len(), 1);
+    assert_eq!(db.act(1, request(&g, 2)), Err(GroupError::Forbidden));
+    db.act(1, Unblock { code: identity(3) }).unwrap();
+    assert_eq!(db.act(1, request(&g, 2)), Err(GroupError::Conflict));
+}
+
+#[test]
 fn linked_signer_cannot_dismiss_hidden_requests() {
     for (sender, recipient) in [(1, 2), (2, 1)] {
         for ban in [false, true] {

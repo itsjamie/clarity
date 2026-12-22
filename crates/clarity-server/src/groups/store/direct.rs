@@ -44,12 +44,28 @@ pub(super) fn request(
     if actor == peer || blocked_by(db, actor, &signer, peer)? {
         return Err(GroupError::Forbidden.into());
     }
-    if exists(
-        db,
-        "SELECT 1 FROM direct_pairs WHERE first_code=min(?1,?2) AND second_code=max(?1,?2)
-        UNION ALL SELECT 1 FROM direct_requests WHERE sender=?2 AND recipient=?1",
-        [actor, peer],
-    )? {
+    // The same holds for a block on the device that signed the peer's own
+    // request. The caller cannot see that request, so a conflict would not
+    // explain anything.
+    let origin: Option<String> = db
+        .query_row(
+            "SELECT signer FROM direct_requests WHERE sender=?1 AND recipient=?2",
+            [peer, actor],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(origin) = &origin
+        && blocked_by(db, actor, &signer, origin)?
+    {
+        return Err(GroupError::Forbidden.into());
+    }
+    if origin.is_some()
+        || exists(
+            db,
+            "SELECT 1 FROM direct_pairs WHERE first_code=min(?1,?2) AND second_code=max(?1,?2)",
+            [actor, peer],
+        )?
+    {
         return Err(GroupError::Conflict.into());
     }
     if exists(
