@@ -5,7 +5,7 @@ import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState, type LocalCommand } from './groups-machine';
-import { channelAfter, missedRefresh, latestQuery, unreadRefresh, type ChannelState } from './channel-machine';
+import { backgroundRead, channelAfter, closeChannel, missedRefresh, latestQuery, unreadRefresh, type ChannelState } from './channel-machine';
 import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
 import { joinDelays, voiceAvailable, voiceTransition, type VoiceEvent, type VoiceSession, type VoiceTarget } from './voice-session-machine';
 
@@ -127,14 +127,13 @@ export class GroupsClient {
   #chat: ChannelState = { kind: 'closed' };
   get chat() { return this.#chat; }
   closeChat = () => {
-    if (this.#state.kind !== 'ready') return;
-    this.#chat = { kind: 'closed' };
+    this.#chat = closeChannel(this.#chat, this.#state);
     this.#notify();
   };
   /** Show a finished upload only to someone still reading the latest page. */
   uploaded = (target: VoiceTarget) => {
     const query = latestQuery(this.#chat, target);
-    if (query) this.send({ ...query });
+    if (query && this.#state.kind === 'ready') this.send({ ...query });
   };
   #socket?: WebSocket;
   #requestId = 0;
@@ -267,10 +266,21 @@ export class GroupsClient {
   }
 
   send = (command: LocalCommand) => {
-    if (command.type === 'joinVoice' && (this.#state.kind !== 'ready' || !voiceAvailable(this.#state.groups, command))) return;
+    if (command.type === 'joinVoice' && ((this.#state.kind !== 'ready' && this.#state.kind !== 'pending') ||
+        !voiceAvailable(this.#state.groups, command))) return;
     // Observer callbacks belong to the exact page that installed them.
-    if (command.type === 'markRead' && (this.#state.kind !== 'ready' || this.#chat.kind !== 'page' ||
+    if (command.type === 'markRead' && (this.#chat.kind !== 'page' ||
         this.#chat.read.kind === 'none' || this.#chat.read.command !== command)) return;
+    if (this.#state.kind !== 'pending') this.#request(command);
+    else if (backgroundRead(this.#state, this.#chat)) this.#hold(command);
+  };
+
+  #hold(command: LocalCommand) {
+    this.#state = transition(this.#state, { kind: 'hold', command });
+    this.#notify();
+  }
+
+  #request(command: LocalCommand) {
     const socket = this.#socket;
     // The close event is still to come. Only its code can tell an access
     // denial from an interruption, so failing here would lose the reason.
@@ -290,7 +300,7 @@ export class GroupsClient {
     } catch {
       this.#fail();
     }
-  };
+  }
 
   dismiss = () => this.#update(transition(this.#state, { kind: 'dismiss' }));
 
@@ -342,6 +352,7 @@ export class GroupsClient {
     this.#state = state;
     const voice = this.#voice;
     const recovery = this.#recovery;
+    const held = state.kind === 'ready' && prior.kind === 'pending' ? prior.held : undefined;
     // Roster pushes can revoke a grant before the command slot is free.
     // Only the leave command waits for the pending response.
     if ((state.kind === 'ready' || state.kind === 'pending') &&
@@ -349,6 +360,7 @@ export class GroupsClient {
          (recovery.kind !== 'inactive' && !voiceAvailable(state.groups, recovery.target)))) {
       if (voice.kind !== 'releasing') {
         this.leaveVoice();
+        if (held) this.#resume(held);
         return;
       }
       // A media failure may already have queued leave behind this reply.
@@ -358,15 +370,22 @@ export class GroupsClient {
     if (state.kind === 'ready') {
       if (recovery.kind === 'attempting' && (voice.kind === 'idle' || voice.kind === 'failed')) {
         this.send({ type: 'joinVoice', ...recovery.target });
+        if (held) this.#resume(held);
         return;
       }
       if (voice.kind === 'releasing') {
         this.#voice = voiceTransition(voice, { kind: 'released' });
         this.send({ type: 'leaveVoice' });
+        if (held) this.#resume(held);
         return;
       }
       if (voice.kind === 'due') {
         this.send({ type: 'joinVoice', groupId: voice.groupId, channelId: voice.channelId });
+        if (held) this.#resume(held);
+        return;
+      }
+      if (held) {
+        this.#resume(held);
         return;
       }
       const query = response?.result.type === 'ok' && unreadRefresh(this.#chat, prior, state);
@@ -376,6 +395,14 @@ export class GroupsClient {
         return;
       }
     }
+    this.#notify();
+  }
+
+  /** Voice controls go first. The held command keeps its turn behind them. */
+  #resume(command: LocalCommand) {
+    if (this.#state.kind === 'pending') return this.#hold(command);
+    if (this.#state.kind === 'ready') this.send(command);
+    // A changed roster can refuse it.
     this.#notify();
   }
 }

@@ -1,5 +1,5 @@
-import { draftTransition, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, missedRefresh, searchTerm, validMessage, type ChannelState } from './channel-machine';
-import { transition, type GroupsState } from './groups-machine';
+import { backgroundRead, closeChannel, draftTransition, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, missedRefresh, searchTerm, validMessage, type ChannelState } from './channel-machine';
+import { transition, type GroupsState, type LocalCommand } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
 const group: GroupSnapshot = {
@@ -17,6 +17,36 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
+  it('leaves controls usable only while a read nobody asked for runs', () => {
+    const open = channelAfter(closed, request(history), ready, reply());
+    if (open.kind !== 'page') throw Error('Expected a page');
+    const run = (command: LocalCommand) => transition(ready, { kind: 'request', command, requestId: 2 });
+    const poll = run(open.query);
+    for (const state of [poll, run({ type: 'list' }), run({ type: 'refreshVoice' })]) {
+      expect(backgroundRead(state, open)).toBe(true);
+      // One held command makes it the user's turn.
+      expect(backgroundRead(transition(state, { kind: 'hold', command: post }), open)).toBe(false);
+    }
+    // Latest messages is a fresh query, and a retry leaves no page to keep.
+    for (const state of [ready, run({ ...history }), run(post), run({ type: 'list', source: 'manual' })]) {
+      expect(backgroundRead(state, open)).toBe(false);
+    }
+    expect(backgroundRead(poll, { kind: 'interrupted', query: open.query })).toBe(false);
+
+    expect(closeChannel(open, ready)).toEqual(closed);
+    expect(closeChannel(open, run({ type: 'list' }))).toEqual(closed);
+    expect(closeChannel(open, run(post))).toBe(open);
+    const retired = closeChannel(open, poll);
+    expect(retired).toEqual({ kind: 'retired', requestId: 2 });
+    expect(channelAfter(retired, poll, ready, reply())).toEqual(closed);
+  });
+
+  it('offers a held post that a lost socket never sent', () => {
+    const poll = transition(request(history), { kind: 'hold', command: post });
+    expect(channelAfter(closed, poll, { kind: 'failed', error: 'connection' })).toEqual({ kind: 'retry', post });
+    expect(channelAfter(closed, poll, { kind: 'failed', error: 'accessChanged' })).toEqual(closed);
+  });
+
   it('keeps the page through a busy background refresh and only then', () => {
     const open = channelAfter(closed, request(history), ready, reply());
     const failure = (error: 'unavailable' | 'rateLimited' | 'forbidden'): GroupResponse =>
@@ -280,6 +310,11 @@ describe('channel messages', () => {
     expect(editTransition(saving, { kind: 'settle', page, busy: true })).toBe(saving);
     expect(editTransition(saving, { kind: 'settle', page, busy: false })).toEqual(editing);
     expect(editTransition(saving, { kind: 'settle', page: [], busy: false })).toEqual(reading);
+    // The read that a held save waited for is not its reply.
+    const waited = editTransition(saving, { kind: 'settle', page: [], busy: true });
+    expect(waited).toEqual({ ...saving, page: [] });
+    if (waited.kind !== 'saving') throw Error('expected saving');
+    expect(editTransition(waited, { kind: 'settle', page: waited.page, busy: false })).toEqual(editing);
   });
 
   it('keeps the text of an edit whose message changed or left the page', () => {

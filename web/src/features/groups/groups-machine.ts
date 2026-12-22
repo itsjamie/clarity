@@ -60,6 +60,9 @@ export type LocalCommand = GroupCommand | { type: 'list'; source: 'manual' };
  * Each socket starts connecting. Challenge -> authenticating, ready -> loading.
  * Only the matching initial response reveals the view. Ready allows one request
  * at a time. Refresh keeps the previous view and never replays a mutation.
+ * Pending can hold one command chosen during an automatic read. The client
+ * requests it from the next ready, which checks it again. A lost socket
+ * drops it, except that an unsent post becomes an explicit retry.
  * Only the matching manual list reply forces a latest-page reread.
  * Only matching block, device and issuance commands reveal private lists or codes.
  * Socket-local snapshot zero updates ready or pending groups only. It never
@@ -89,12 +92,13 @@ export type GroupsState =
   | { kind: 'loading'; requestId: number }
   | { kind: 'recovered'; publicKey: string }
   | ({ kind: 'ready' } & View)
-  | ({ kind: 'pending'; requestId: number; command: LocalCommand } & View)
+  | ({ kind: 'pending'; requestId: number; command: LocalCommand; held?: LocalCommand } & View)
   | { kind: 'failed'; error: GroupError | 'connection' | 'accessChanged' };
 
 export type GroupsEvent =
   | { kind: 'challenge' }
   | { kind: 'request'; requestId: number; command: LocalCommand }
+  | { kind: 'hold'; command: LocalCommand }
   | { kind: 'response'; response: GroupResponse; linked?: boolean }
   | { kind: 'dismiss' }
   | { kind: 'disconnect' | 'accessChanged' };
@@ -121,6 +125,8 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         notice: isChannelCommand(command) || ['list', 'refreshVoice', 'joinVoice', 'leaveVoice', 'setNotifications'].includes(command.type) ? state.notice : { kind: 'none' },
       };
     }
+    case 'hold':
+      return state.kind === 'pending' && !state.held ? { ...state, held: event.command } : state;
     case 'response': {
       const { requestId, result } = event.response;
       if (requestId === 0) {
@@ -221,7 +227,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
       return { kind: 'ready', groups, notice };
     }
     case 'dismiss':
-      return state.kind === 'ready' ? { ...state, notice: { kind: 'none' } } : state;
+      return state.kind === 'ready' || state.kind === 'pending' ? { ...state, notice: { kind: 'none' } } : state;
     case 'accessChanged':
       return { kind: 'failed', error: 'accessChanged' };
     case 'disconnect':

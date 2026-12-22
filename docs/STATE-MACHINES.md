@@ -416,7 +416,7 @@ There is no automatic redial. The next user action can open a new socket.
 - Only matching block, unblock or list-blocks replies show the selected account's private block list. The list survives ordinary refresh and membership loss until dismissal, another command, disconnect or account switch.
 - Only `ready` and `pending` apply snapshot zero. It retires invalidated secrets without completing a command or extending its deadline.
 - While Groups is mounted, the shell sidebar renders a portal from the
-  same roster, chat and voice session. Pending disables history requests.
+  same roster, chat and voice session. A busy socket disables history requests.
   A text or active DM shortcut requests history only when switching.
   Other targets move focus to their controls. Only a connected matching
   call replaces the opt-in list with live speech, mute and sharing status.
@@ -429,10 +429,15 @@ There is no automatic redial. The next user action can open a new socket.
 - The pending list command records a manual Refresh locally. The wire
   request stays identical to the timer request. Snapshot zero cannot
   consume this intent while the list reply is pending.
-- During background reads, group command buttons are disabled, including
-  Create invitation, Revoke and Join group. Drafts and expiry selections
-  remain editable. Form submissions during a read are ignored without
-  clearing input or queuing a mutation. [Entry](../web/src/features/groups/entry-machine.ts)
+- An automatic read (poll, timed list, read marker or relay renewal) leaves
+  every control enabled, since disabling one drops its keyboard focus. Pending
+  holds one command chosen meanwhile, which disables the controls, and the
+  client requests it after the read, behind any voice command. The next
+  `ready` checks it again. A lost socket drops it, except that an unsent post
+  becomes a retry. Closing the chat retires the read. During any other
+  command, including a manual Refresh, group command buttons are disabled.
+  Drafts and expiry selections remain editable, and form submissions are
+  ignored without clearing input or queuing a mutation. [Entry](../web/src/features/groups/entry-machine.ts)
   forms clear only once the server accepts them, so a refusal keeps the text. Local copying and independent
   file transfers remain available.
 - A closing socket accepts no commands and stays in its current state until
@@ -1051,6 +1056,8 @@ There is no automatic redial. The next user action can open a new socket.
   starts Auto for each new subscription. A loss estimate of at least 5%
   limits that screen, or all automatic screens for audible microphone
   loss. Three consecutive video samples at or below 1% lift the limit.
+  A still picture sends fewer than ten packets, so an interval that lost
+  none of them counts, and one without packets changes nothing.
   Missing samples or zero decoded frames break recovery. Use actual
   frame counts so slow Text updates count even at a rounded zero fps.
   Saving keeps the low layer until Auto.
@@ -1103,7 +1110,9 @@ There is no automatic redial. The next user action can open a new socket.
   a retired period cannot set a baseline or reduce quality. Only samples
   from the same uninterrupted period can contribute a loss estimate.
   Three consecutive video samples with at most one percent loss lift the
-  cap. A sample needs at least ten packets. If the browser reports
+  cap. A loss rate needs at least ten packets. A smaller interval that lost
+  none counts as healthy, and one without packets neither counts nor breaks
+  the streak. If the browser reports
   decoded frames, that counter must advance in each recovery interval.
   No progress, a reset or a change in counter availability breaks the
   streak. When both readings omit the counter, use packet loss alone.

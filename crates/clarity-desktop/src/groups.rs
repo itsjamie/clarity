@@ -94,6 +94,18 @@ enum View {
 }
 
 impl View {
+    /// A timed read leaves the page usable and holds a choice made meanwhile.
+    fn accepts_choices(&self) -> bool {
+        matches!(
+            self,
+            Self::Roster { .. }
+                | Self::Refreshing {
+                    mode: RefreshMode::Timed(_),
+                    ..
+                }
+        )
+    }
+
     /// Pick the command to send now. The socket takes one at a time, so a
     /// choice made during a timed read is held until Roster returns. A newer
     /// choice replaces it.
@@ -685,12 +697,9 @@ impl Groups {
             if let Some(target) = jump {
                 target.focus(groups, &mut self.chat);
             }
-            if let Some(command) = channel_notifications::show(
-                ui,
-                groups,
-                store,
-                matches!(self.view, View::Roster { .. }),
-            ) {
+            if let Some(command) =
+                channel_notifications::show(ui, groups, store, self.view.accepts_choices())
+            {
                 action = Some(command);
             }
             if let Some(command) = direct::show(
@@ -1176,6 +1185,19 @@ mod tests {
         binding.retire(&mut view);
         assert!(tx.is_closed());
         assert!(matches!(view, View::Failed(GroupError::Unavailable)));
+    }
+
+    #[test]
+    fn only_a_read_nobody_asked_for_keeps_the_pickers_usable() {
+        let refreshing = |mode| View::Refreshing {
+            groups: vec![],
+            mode,
+            rx: oneshot::channel().1,
+        };
+        assert!(refreshing(RefreshMode::Timed(None)).accepts_choices());
+        assert!(!refreshing(RefreshMode::CheckUnread).accepts_choices());
+        assert!(!refreshing(RefreshMode::ReloadLatest).accepts_choices());
+        assert!(!View::Initial.accepts_choices());
     }
 
     #[test]

@@ -17,7 +17,8 @@ export function isChannelCommand(command: GroupCommand): command is ChannelComma
 /** A conversation has one editor, which starts in reading. Edit pins an own
  * message revision and copies its body into an independent draft. Typing
  * changes only that draft, and cancel discards it. Submit freezes the draft
- * in saving with the page it was sent from. Settle runs on each render. The
+ * in saving with the page it was sent from. Settle runs on each render. A
+ * page that arrives while still busy came from the read before the save. The
  * reply to a save brings another page and ends in reading. A refused save
  * leaves the page alone and returns to editing. An edited message that
  * changed or left the page enters retired, which keeps the text to copy
@@ -40,8 +41,8 @@ export function editTransition(state: Editor, event: EditorEvent): Editor {
       if (!page || state.kind === 'reading' || state.kind === 'retired') return state;
       const { target, body } = state;
       if (state.kind === 'saving') {
-        if (page !== state.page) return { kind: 'reading' };
-        return event.busy ? state : { kind: 'editing', target, body };
+        if (event.busy) return page === state.page ? state : { ...state, page };
+        return page === state.page ? { kind: 'editing', target, body } : { kind: 'reading' };
       }
       const message = page.find(m => m.id === target.id);
       if (message?.revision === target.revision) return state;
@@ -173,14 +174,31 @@ export function missedRefresh(chat: ChannelState, prior: GroupsState, response?:
     (response.result.error === 'unavailable' || response.result.error === 'rateLimited');
 }
 
+/** Reads and markers that nobody asked for. Controls stay usable, and the
+ * socket holds one command chosen meanwhile. Holding one ends that. */
+export function backgroundRead(state: GroupsState, chat: ChannelState) {
+  if (state.kind !== 'pending' || state.held) return false;
+  const { command } = state;
+  return command.type === 'refreshVoice' || command.type === 'markRead' ||
+    (command.type === 'list' && !('source' in command)) || (chat.kind === 'page' && command === chat.query);
+}
+
+/** Closing during a request leaves only its ID, so the reply cannot reopen it. */
+export function closeChannel(chat: ChannelState, state: GroupsState): ChannelState {
+  if (state.kind === 'ready') return { kind: 'closed' };
+  if (!backgroundRead(state, chat) || state.kind !== 'pending') return chat;
+  return isChannelCommand(state.command) ? { kind: 'retired', requestId: state.requestId } : { kind: 'closed' };
+}
+
 export function channelAfter(chat: ChannelState, prior: GroupsState, next: GroupsState,
   response?: GroupResponse): ChannelState {
   const closed = { kind: 'closed' } as const;
   if (chat.kind === 'retired') return next.kind === 'pending' && next.requestId === chat.requestId ? chat : closed;
   if (next.kind === 'failed') {
     if (next.error !== 'connection') return closed;
-    if (prior.kind === 'pending' && prior.command.type === 'postMessage' && canRead(prior.groups, prior.command)) {
-      return { kind: 'retry', post: prior.command };
+    const post = prior.kind === 'pending' ? prior.held ?? prior.command : undefined;
+    if (prior.kind === 'pending' && post?.type === 'postMessage' && canRead(prior.groups, post)) {
+      return { kind: 'retry', post };
     }
     return chat.kind === 'retry' ? chat : closed;
   }

@@ -156,6 +156,15 @@ describe('private group state', () => {
     expect(reply(pending, snapshot)).toEqual(ready);
   });
 
+  it('holds one command during a request and leaves it to the client after the reply', () => {
+    const held = transition(pending, { kind: 'hold', command: create });
+    expect(held).toMatchObject({ kind: 'pending', held: create });
+    expect(transition(held, { kind: 'hold', command: list })).toBe(held);
+    expect(transition(ready, { kind: 'hold', command: create })).toBe(ready);
+    expect(transition(loading, { kind: 'hold', command: create })).toBe(loading);
+    expect(reply(held, snapshot)).toEqual(ready);
+  });
+
   it('discards the view on failed refresh or disconnect and ignores retired responses', () => {
     for (const state of [loading, request(ready, list)]) {
       expect(reply(state, error)).toEqual({ kind: 'failed', error: 'forbidden' });

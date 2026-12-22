@@ -19,7 +19,7 @@ import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
 import { entryTransition } from '@/features/groups/entry-machine';
-import { activeConversation, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState, type Editor, type EditorEvent } from '@/features/groups/channel-machine';
+import { activeConversation, backgroundRead, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState, type Editor, type EditorEvent } from '@/features/groups/channel-machine';
 import { parseAccount, selectAccount, storedAccount, type AccountSelection } from '@/features/groups/account-machine';
 import { checkPrimaryKey, primaryKeyTransition } from '@/features/groups/primary-key-machine';
 import { normalizeFriendCode } from '@/lib/identity/friend-code';
@@ -122,7 +122,9 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary, media));
   const state = useSessionState(client);
   const recovery = useSyncExternalStore(listener => client.subscribe(listener), () => client.recovery);
-  const busy = state.kind === 'pending';
+  const chat = useSyncExternalStore(listener => client.subscribe(listener), () => client.chat);
+  // Disabling a control drops its focus, so never for an automatic read.
+  const busy = state.kind === 'pending' && !backgroundRead(state, chat);
   const snapshots = state.kind === 'ready' || state.kind === 'pending' ? state.groups : [];
   const groups = snapshots.filter(group => !group.direct);
   const directs = snapshots.filter(group => group.direct);
@@ -131,7 +133,6 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const notifications = attention(snapshots);
   const recovering = recovery.kind !== 'inactive';
   const accountCode = account.kind === 'local' ? code : account.resolved;
-  const chat = useSyncExternalStore(listener => client.subscribe(listener), () => client.chat);
   const voice = useSyncExternalStore(listener => client.subscribe(listener), () => client.voice);
   useEffect(() => {
     if (state.kind === 'recovered' && account.kind === 'local') account.select(state.publicKey, true);
@@ -193,11 +194,12 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           </nav>
         )}
         <Refused.Provider value={state.kind === 'ready' && state.notice.kind === 'error'}>
+        <Idle.Provider value={state.kind === 'ready'}>
         <fieldset
           disabled={state.kind === 'pending' && !typingContinues.includes(state.command.type)}
           aria-busy={busy}
           onSubmitCapture={event => {
-            if (state.kind === 'pending') {
+            if (busy) {
               event.preventDefault();
               event.stopPropagation();
             }
@@ -342,6 +344,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </Group>
           ))}
         </fieldset>
+        </Idle.Provider>
         </Refused.Provider>
         </FileContext.Provider>
       ) : !recovering && <p role="status">Connecting to Groups…</p>}
@@ -377,6 +380,8 @@ function CopyField({ label, value }: { label: string; value: string }) {
 
 // Whether the last command was refused. It decides if a form keeps its text.
 const Refused = createContext(false);
+// Whether the socket is free. An automatic marker never waits in line.
+const Idle = createContext(false);
 
 /** Kept sent nothing and leaves the text. Finished needs no request. Anything
  * else waits for the server's answer. */
@@ -777,6 +782,7 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
   const [choice, dispatch] = useReducer(chooseReply, { kind: 'plain' });
   const [storedEditor, edit] = useReducer(editTransition, { kind: 'reading' });
   const input = useRef<HTMLTextAreaElement>(null);
+  const idle = useContext(Idle);
   const groupId = group.id;
   const channelId = channel.id;
   const peer = group.direct?.peer;
@@ -816,7 +822,7 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
           {message.attachment?.type === 'available' && <MessageFile target={{ groupId, channelId }}
             messageId={message.id} file={message.attachment} />}
           <MessageReactions key={'reactions-' + (message.revision ?? 'archive')} message={message} query={chat.query} send={send} busy={busy} />
-          {read.kind === 'available' && !busy && message.id === read.command.through &&
+          {read.kind === 'available' && idle && message.id === read.command.through &&
             <ReadBoundary command={read.command} send={send} />}
         </li>
       ))}

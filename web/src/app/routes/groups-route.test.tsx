@@ -121,6 +121,61 @@ describe('Groups route', () => {
     unmount();
   });
 
+  it('keeps controls focused through a poll and sends what was chosen meanwhile', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    let requestId = 0;
+    const push = (unread: number, id = 0) => socket.receive({
+      requestId: id, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+        ...group, channels: [{ id: 't', kind: 'text', name: 'general', unread, notificationMode: 'all' }],
+      }] } },
+    });
+    push(0, ++requestId);
+    fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
+    const target = { groupId: 'g', channelId: 't' };
+    const message = { author: identity.friendCode, id: 'm', body: 'Old history', sentAt: 100, revision: 0 };
+    const reply = (ack?: string) => socket.receive({ requestId: ++requestId, result: { type: 'ok', reply: {
+      type: 'messages', ...target, messages: [{ ...message }], hasOlder: false, ack } } });
+    reply();
+    const last = () => socket.sent.at(-1) as { command: { type: string; nonce: string } };
+    // Each push asks for the page again, as the five-second poll does.
+    let unread = 0;
+    const poll = () => { push(++unread); expect(last().command.type).toBe('history'); };
+
+    const edit = screen.getByText('Edit message');
+    edit.focus();
+    poll();
+    expect(edit).toHaveFocus();
+    expect(screen.getByLabelText('Notifications')).toBeEnabled();
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Quick' } });
+    fireEvent.click(screen.getByText('Send'));
+    expect(last().command.type).toBe('history');
+    expect(screen.getByText('Send')).toBeDisabled();
+    reply();
+    expect(last()).toMatchObject({ command: { type: 'postMessage', body: 'Quick' } });
+    reply(last().command.nonce);
+    expect(screen.getByLabelText('Message')).toHaveValue('');
+
+    // A held edit that is refused still has its text.
+    fireEvent.click(screen.getByText('Edit message'));
+    fireEvent.change(screen.getByLabelText('Edit message'), { target: { value: 'better' } });
+    poll();
+    fireEvent.click(screen.getByText('Save changes'));
+    reply();
+    expect(last()).toMatchObject({ command: { type: 'editMessage', body: 'better' } });
+    socket.receive({ requestId: ++requestId, result: { type: 'error', error: 'rateLimited' } });
+    expect(screen.getByLabelText('Edit message')).toHaveValue('better');
+
+    poll();
+    fireEvent.click(screen.getByText('Close chat'));
+    reply();
+    expect(screen.getByRole('button', { name: 'Open general' })).toBeVisible();
+    unmount();
+  });
+
   it('never renders a late history reply after a new block closes chat', async () => {
     const { unmount } = render(<GroupsRoute />);
     const socket = Socket.current;
