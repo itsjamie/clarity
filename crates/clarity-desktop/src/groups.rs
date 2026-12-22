@@ -220,7 +220,9 @@ impl View {
 }
 
 /// Detached opens a socket on the first command. Attached reuses it
-/// until EOF or eviction detaches and invalidates the visible snapshot.
+/// until EOF or eviction detaches and invalidates the visible snapshot. A
+/// reply that arrived before the socket closed is applied first, so a
+/// refusal keeps its reason and closes the chat.
 /// Hiding or changing account drops the entire binding. No automatic replay.
 #[derive(Default)]
 enum Binding<T> {
@@ -236,7 +238,10 @@ impl<T> Binding<T> {
 
     fn retire(&mut self, view: &mut View) {
         *self = Self::Detached;
-        *view = View::Failed(GroupError::Unavailable);
+        // The server's own reason for refusing says more than a lost socket.
+        if !matches!(view, View::Failed(_)) {
+            *view = View::Failed(GroupError::Unavailable);
+        }
     }
 }
 
@@ -363,17 +368,11 @@ impl Groups {
 
     // Apply revocations and socket retirement before either surface renders.
     fn poll_roster(&mut self) {
-        if matches!(&self.binding, Binding::Attached(session) if session.is_closed()) {
+        // Read this first. Everything a closed worker sent is already here.
+        let closed = matches!(&self.binding, Binding::Attached(s) if s.is_closed());
+        self.take_reply();
+        if closed {
             self.binding.retire(&mut self.view);
-        }
-        if let View::Waiting(rx) | View::Refreshing { rx, .. } = &mut self.view {
-            match rx.try_recv() {
-                Ok(reply) => self.complete(reply),
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.view.finish(Err(GroupError::Unavailable))
-                }
-            }
         }
         let Binding::Attached(session) = &mut self.binding else {
             return;
@@ -385,6 +384,18 @@ impl Groups {
         let Some(groups) = update else { return };
         self.confirm(&groups);
         self.view.update_roster(groups);
+    }
+
+    fn take_reply(&mut self) {
+        if let View::Waiting(rx) | View::Refreshing { rx, .. } = &mut self.view {
+            match rx.try_recv() {
+                Ok(reply) => self.complete(reply),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.view.finish(Err(GroupError::Unavailable))
+                }
+            }
+        }
     }
 
     pub fn show(
@@ -825,6 +836,10 @@ impl Groups {
     /// held command can be dropped, and text typed since is a new entry.
     fn clear_sent(&mut self, command: &GroupCommand) {
         let (field, used) = match command {
+            GroupCommand::Create { name } => {
+                let used = self.name.trim() == name;
+                (&mut self.name, used)
+            }
             GroupCommand::Block { code } => {
                 let used =
                     clarity_protocol::code::normalize(&self.block_code).as_ref() == Some(code);
@@ -1146,6 +1161,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_delivered_before_the_socket_closed_keeps_its_reason() {
+        let (tx, rx) = oneshot::channel();
+        let mut groups = Groups {
+            view: View::Refreshing {
+                groups: vec![channel_notifications::tests::group()],
+                mode: RefreshMode::Timed(None),
+                rx,
+            },
+            chat: channel_chat::Chat::Open(channel_chat::tests::open()),
+            ..Default::default()
+        };
+        tx.send(Err(GroupError::Forbidden)).unwrap();
+        groups.take_reply();
+        groups.binding.retire(&mut groups.view);
+        assert!(matches!(groups.view, View::Failed(GroupError::Forbidden)));
+        assert!(matches!(groups.chat, channel_chat::Chat::Closed));
+    }
+
+    #[test]
     fn roster_counts_only_visible_online_members() {
         let entry = |online, blocked| GroupMember {
             code: "clr-ABCD-EFGH".into(),
@@ -1367,6 +1401,7 @@ mod tests {
     fn typed_text_clears_only_when_its_own_command_is_sent() {
         let key = group_creator_key([7; 32]);
         let mut groups = Groups {
+            name: " Friends ".into(),
             token: " invite ".into(),
             recovery: "secret".into(),
             block_code: "clr-abcd-efgh".into(),
@@ -1383,6 +1418,10 @@ mod tests {
         groups.clear_sent(&redeem("invite"));
         assert_eq!(groups.token, "");
         assert_eq!(groups.recovery, "secret");
+        assert_eq!(groups.name, " Friends ");
+        groups.clear_sent(&GroupCommand::Create {
+            name: "Friends".into(),
+        });
         groups.clear_sent(&GroupCommand::Recover {
             token: "secret".into(),
         });
@@ -1395,6 +1434,7 @@ mod tests {
             kind: ChannelKind::Text,
         });
         for field in [
+            &groups.name,
             &groups.recovery,
             &groups.block_code,
             &groups.device_key,
