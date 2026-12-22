@@ -56,7 +56,7 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * Closed has no private data. A matching history or send reply opens one page.
  * A refresh replaces that page. Successful sends, edits and deletes move
  * to latest. Stale edits retain the composer until the new page arrives. Only the
- * last confirmed nonce resets the composer. Interrupted sends retain just the
+ * last confirmed nonce clears the composer text and its reply. Interrupted sends retain just the
  * original post for explicit retry on the same account after reauthorization.
  * Close, policy denial, removal and blocks discard the page and any retry.
  * A new block, lost text access or direct-state change retires a pending
@@ -94,6 +94,14 @@ export type ChannelState =
 export function activeConversation(chat: ChannelState) {
   if (chat.kind === 'closed' || chat.kind === 'retired') return;
   return chat.kind === 'retry' ? chat.post : chat.query;
+}
+
+/** The query of a readable latest page. Older pages, searches and an
+ * unconfirmed post keep their place until the user moves on. */
+export function latestQuery(chat: ChannelState, target: { groupId: string; channelId: string }) {
+  if ((chat.kind === 'page' || chat.kind === 'interrupted') && chat.query.type === 'history' &&
+      chat.query.before === undefined && chat.query.groupId === target.groupId &&
+      chat.query.channelId === target.channelId) return chat.query;
 }
 
 // Called after channelAfter has applied access changes. Never replace an
@@ -211,15 +219,25 @@ export function validMessage(body: string) {
 
 /** Plain and replying accept select or cancel. Selection pins only an ID
  * and revision. Resolve against this page on each render. Missing or changed
- * targets disable sending until canceled or reselected. Ack and close retire
- * the keyed composer. There is no terminal state. */
-export type ReplyChoice = { kind: 'plain' } | { kind: 'replying'; target: ReplyTarget };
-export function chooseReply(_state: ReplyChoice, event: { kind: 'cancel' } | { kind: 'select'; target: ReplyTarget }): ReplyChoice {
-  return event.kind === 'cancel' ? { kind: 'plain' } : { kind: 'replying', target: event.target };
+ * targets disable sending until canceled or reselected. A selection holds the
+ * last confirmed nonce it was made after, so the next ack retires it. Close
+ * retires the whole composer. There is no terminal state. */
+export type ReplyChoice = { kind: 'plain' } | { kind: 'replying'; target: ReplyTarget; after?: string };
+export function chooseReply(_state: ReplyChoice, event: { kind: 'cancel' } |
+  { kind: 'select'; target: ReplyTarget; after?: string }): ReplyChoice {
+  return event.kind === 'cancel' ? { kind: 'plain' } : { kind: 'replying', target: event.target, after: event.after };
 }
 
-export function resolveReply(choice: ReplyChoice, messages: ChannelMessage[]) {
-  if (choice.kind === 'plain') return choice;
+/** Writing holds text. Submitting it enters sending with the post's nonce.
+ * The matching ack clears the text. Typing before that returns to writing, so
+ * an ack never discards it. A rejected post leaves the text in place. */
+export type Draft = { kind: 'writing'; body: string } | { kind: 'sending'; body: string; nonce: string };
+export function draftText(draft: Draft, lastSent?: string) {
+  return draft.kind === 'sending' && draft.nonce === lastSent ? '' : draft.body;
+}
+
+export function resolveReply(choice: ReplyChoice, messages: ChannelMessage[], lastSent?: string) {
+  if (choice.kind === 'plain' || choice.after !== lastSent) return { kind: 'plain' as const };
   const original = messages.find(m => m.id === choice.target.id && m.revision === choice.target.revision);
   return original ? { ...choice, original } : { kind: 'unavailable' as const };
 }

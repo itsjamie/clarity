@@ -13,7 +13,10 @@ export interface FileIdentity {
   sign: (payload: Uint8Array) => Promise<Uint8Array>;
 }
 
-export const FileContext = createContext<FileIdentity | null>(null);
+/** Uploaded reports a stored file so an open chat can show it. */
+export const FileContext = createContext<(FileIdentity & {
+  uploaded: (target: { groupId: string; channelId: string }) => void;
+}) | null>(null);
 
 const errors: Partial<Record<GroupError, string>> = {
   invalid: 'Check the file contents and name. Use one extension and a short, simple name.',

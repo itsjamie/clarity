@@ -252,19 +252,36 @@ describe('Groups route', () => {
     expect(screen.getByText('Edited')).toBeVisible();
     expect(screen.getByText('after')).toBeVisible();
     expect(screen.getByLabelText('Message')).toHaveValue('Draft');
+    // Sending clears the composer in place. An open editor is not part of it.
+    fireEvent.click(screen.getByText('Edit message'));
+    const editor = screen.getByLabelText('Edit message');
+    fireEvent.change(editor, { target: { value: 'half done' } });
+    const composer = screen.getByLabelText('Message');
+    fireEvent.click(screen.getByText('Send'));
+    expect(composer).toHaveFocus();
+    expect(composer).toHaveValue('Draft');
+    const { requestId, command: { nonce } } = socket.sent.at(-1) as { requestId: number; command: { nonce: string } };
+    socket.receive({ requestId, result: { type: 'ok', reply: { ...changed, ack: nonce } } });
+    expect(screen.getByLabelText('Message')).toBe(composer);
+    expect(composer).toHaveValue('');
+    expect(composer).toHaveFocus();
+    expect(screen.getByLabelText('Edit message')).toBe(editor);
+    expect(editor).toHaveValue('half done');
+    fireEvent.click(screen.getByText('Cancel edit'));
     const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
     fireEvent.click(screen.getByText('Delete message'));
-    expect(socket.sent.at(-1)).toMatchObject({ requestId: 3 });
+    expect(socket.sent.at(-1)).toMatchObject({ requestId });
     fireEvent.click(screen.getByText('Delete message'));
     expect(socket.sent.at(-1)).toMatchObject({ command: {
       type: 'deleteMessage', ...target, messageId: 'm', revision: 1,
     } });
     confirm.mockRestore();
-    socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, messages: others } } });
+    fireEvent.change(composer, { target: { value: 'Next draft' } });
+    socket.receive({ requestId: requestId + 1, result: { type: 'ok', reply: { ...page, messages: others } } });
     expect(screen.queryByText('after')).toBeNull();
     expect(screen.queryByText('Edit message')).toBeNull();
     expect(screen.queryByText('Delete message')).toBeNull();
-    expect(screen.getByLabelText('Message')).toHaveValue('Draft');
+    expect(screen.getByLabelText('Message')).toHaveValue('Next draft');
     unmount();
   });
 

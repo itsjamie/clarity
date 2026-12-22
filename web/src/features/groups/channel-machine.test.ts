@@ -1,4 +1,4 @@
-import { unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
+import { draftText, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -334,6 +334,9 @@ it('pins reply selection to the visible revision and allows replacement or cance
   const changed = chooseReply(choice, { kind: 'select', target: { id: 'm', revision: 2 } });
   expect(resolveReply(changed, [message])).toEqual({ kind: 'unavailable' });
   expect(chooseReply(changed, { kind: 'cancel' })).toEqual(plain);
+  expect(resolveReply(choice, [message], 'sent')).toEqual(plain);
+  const later = chooseReply(plain, { kind: 'select', target: { id: 'm', revision: 1 }, after: 'sent' });
+  expect(resolveReply(later, [message], 'sent')).toMatchObject({ kind: 'replying' });
 });
 
 it('sets and removes only the chosen reaction and preserves a filtered history cursor', () => {
@@ -349,4 +352,23 @@ it('sets and removes only the chosen reaction and preserves a filtered history c
   const pending = transition(ready, { kind: 'request', requestId: 2, command });
   expect(channelAfter(open, pending, ready, reply())).toMatchObject({ kind: 'page', query, read: { kind: 'none' } });
   expect(channelAfter(open, pending, ready, { requestId: 2, result: { type: 'error', error: 'rateLimited' } })).toBe(open);
+});
+
+it('clears a draft only when its own post is confirmed', () => {
+  const sending = { kind: 'sending', body: 'hello', nonce: 'n' } as const;
+  expect(draftText(sending)).toBe('hello');
+  expect(draftText(sending, 'other')).toBe('hello');
+  expect(draftText(sending, 'n')).toBe('');
+  expect(draftText({ kind: 'writing', body: 'hello there' }, 'n')).toBe('hello there');
+});
+
+it('refreshes for an upload only on the latest page of its channel', () => {
+  const target = { groupId: 'g', channelId: 'c' };
+  const latest = { type: 'history', ...target } as const;
+  expect(latestQuery({ kind: 'interrupted', query: latest }, target)).toBe(latest);
+  expect(latestQuery({ kind: 'interrupted', query: latest }, { ...target, channelId: 'd' })).toBeUndefined();
+  expect(latestQuery({ kind: 'interrupted', query: { ...latest, before: 'm' } }, target)).toBeUndefined();
+  expect(latestQuery({ kind: 'interrupted', query: { type: 'searchMessages', ...target, query: 'x' } }, target)).toBeUndefined();
+  expect(latestQuery({ kind: 'retry', post: { type: 'postMessage', ...target, body: 'a', nonce: 'n' } }, target)).toBeUndefined();
+  expect(latestQuery({ kind: 'closed' }, target)).toBeUndefined();
 });

@@ -559,8 +559,9 @@ There is no automatic redial. The next user action can open a new socket.
   selection replaces them. Missing or changed originals disable new
   sends until the selected revision is visible again or the user cancels
   or reselects. Cancel preserves the draft. Pending sends and explicit
-  retries bind the same target and nonce. Acknowledgement clears both
-  draft and target. Closing or losing access retires the composer.
+  retries bind the same target and nonce. Acknowledgement clears the sent
+  draft and target in place, keeping focus, text typed since and any open
+  message editor. Closing or losing access retires the composer.
 
 - Browser and desktop accept SearchMessages wherever history is readable.
   Search enters the same pending and reply transitions as history. A
@@ -584,10 +585,11 @@ There is no automatic redial. The next user action can open a new socket.
   retry, older and filtered views ignore that hint.
   The fallback refresh replaces the same page. Polls, unread refreshes,
   reactions and in-place updates preserve the query object and scroll
-  position. Explicit navigation replaces the query even when its fields
-  match. Older starts at the top, Latest and fresh searches at the bottom.
+  position. A finished upload reloads only an open latest page, never an
+  older page or search. Explicit navigation replaces the query even when
+  its fields match. Older starts at the top, Latest and fresh searches at the bottom.
   If a poll, unread refresh or navigation is rate limited or temporarily
-  unavailable, Interrupted retains the requested query and composer key.
+  unavailable, Interrupted retains the requested query and last sent nonce.
   It drops the page, read marker and previews. Typing can
   continue, but polling and sending stop. Retry history requests only that
   query. Success restores the page and dismisses the transient warning.
@@ -929,6 +931,10 @@ There is no automatic redial. The next user action can open a new socket.
   command slot or rejected configuration leaves a three-second retry
   armed. Only the matching reply updates a connected session. Retiring
   the session cancels the timer.
+- [Browser media](../web/src/features/groups/media-machine.ts) starts Idle.
+  A grant enters Loading with a ticket while the voice code downloads. The
+  matching ticket mounts one engine and enters Active. Updates apply only
+  to that engine. Stop returns to Idle, so a late load cannot start audio.
 - [Voice recovery](../web/src/features/groups/voice-recovery-machine.ts)
   retains only the channel target and timing when an established call
   drops. Waiting advances to attempting on a matching timer. Authentication,

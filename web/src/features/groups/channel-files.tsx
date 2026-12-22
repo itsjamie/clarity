@@ -17,7 +17,7 @@ function useOperation() {
   return { start, cancel: () => current.current?.abort() };
 }
 
-export function ShareFile({ target, refresh }: { target: Target; refresh: () => void }) {
+export function ShareFile({ target }: { target: Target }) {
   const identity = useContext(FileContext);
   const [selection, dispatch] = useReducer(chooseFile, { kind: 'empty' });
   const operation = useOperation();
@@ -33,7 +33,7 @@ export function ShareFile({ target, refresh }: { target: Target; refresh: () => 
         size: file.size, nonce, body: 'Shared a file' } }, { kind: 'upload', nonce }, signal, file);
       if (signal.aborted) return;
       dispatch({ kind: 'sent', nonce });
-      refresh();
+      identity.uploaded(target);
     } catch (error) {
       if (!signal.aborted) dispatch({ kind: 'error', nonce, error: error instanceof Error ? error.message : 'Upload failed.' });
     }

@@ -5,9 +5,9 @@ import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState, type LocalCommand } from './groups-machine';
-import { channelAfter, unreadRefresh, type ChannelState } from './channel-machine';
+import { channelAfter, latestQuery, unreadRefresh, type ChannelState } from './channel-machine';
 import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
-import { joinDelays, voiceAvailable, voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
+import { joinDelays, voiceAvailable, voiceTransition, type VoiceEvent, type VoiceSession, type VoiceTarget } from './voice-session-machine';
 
 const clock = () => ({ wall: Date.now(), monotonic: performance.now() });
 
@@ -130,6 +130,11 @@ export class GroupsClient {
     if (this.#state.kind !== 'ready') return;
     this.#chat = { kind: 'closed' };
     this.#notify();
+  };
+  /** Show a finished upload only to someone still reading the latest page. */
+  uploaded = (target: VoiceTarget) => {
+    const query = latestQuery(this.#chat, target);
+    if (query) this.send({ ...query });
   };
   #socket?: WebSocket;
   #requestId = 0;
@@ -264,10 +269,6 @@ export class GroupsClient {
     // Observer callbacks belong to the exact page that installed them.
     if (command.type === 'markRead' && (this.#state.kind !== 'ready' || this.#chat.kind !== 'page' ||
         this.#chat.read.kind === 'none' || this.#chat.read.command !== command)) return;
-    // A finished upload asks for the latest page. It must not replace an
-    // unconfirmed post that only the user can retry or discard.
-    if (command.type === 'history' && this.#chat.kind === 'retry' &&
-        this.#chat.post.groupId === command.groupId && this.#chat.post.channelId === command.channelId) return;
     const socket = this.#socket;
     // The close event is still to come. Only its code can tell an access
     // denial from an interruption, so failing here would lose the reason.

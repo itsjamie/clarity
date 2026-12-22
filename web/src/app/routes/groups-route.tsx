@@ -14,10 +14,11 @@ import { contactsStore, identityStore } from '@/lib/presence/presence-service';
 import { MessageFile, ShareFile } from '@/features/groups/channel-files';
 import { FileContext } from '@/features/groups/file-transfer';
 import { GroupsClient } from '@/features/groups/groups-client';
+import { mediaTransition, type MediaState } from '@/features/groups/media-machine';
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
-import { activeConversation, reactionCommand, chooseReply, resolveReply, editTransition, validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { activeConversation, draftText, reactionCommand, chooseReply, resolveReply, editTransition, validMessage, type ChannelState, type Draft } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
@@ -170,7 +171,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
         </section>
       ) : state.kind === 'ready' || state.kind === 'pending' ? (
         <FileContext.Provider value={{ publicKey, code, primary: account.kind === 'local' ? undefined : account.primary,
-          sign: payload => identityStore.sign(payload) }}>
+          sign: payload => identityStore.sign(payload), uploaded: client.uploaded }}>
         {sidebar && snapshots.length > 0 && createPortal(
           <GroupShortcuts groups={snapshots} media={media} voice={voice} code={accountCode}
             chat={chat} busy={busy} send={client.send} />, sidebar)}
@@ -479,18 +480,26 @@ function JoinedRoster({ media }: { media: GroupMedia }) {
   });
 }
 
-function Composer({ groupId, channelId, send, busy, direct, choices, reply, cancel, input }: {
+function Composer({ groupId, channelId, send, busy, direct, choices, reply, cancel, input, lastSent }: {
+  lastSent?: string;
   reply: ReturnType<typeof resolveReply>; cancel: () => void; input: React.RefObject<HTMLTextAreaElement | null>;
   choices: string[];
   groupId: string; channelId: string; send: Send; busy: boolean; direct: boolean;
 }) {
   const { contacts } = useSessionState(contactsStore);
-  const [body, setBody] = useState('');
+  const [draft, setDraft] = useState<Draft>({ kind: 'writing', body: '' });
+  const body = draftText(draft, lastSent);
+  const setBody = (text: string) => setDraft({ kind: 'writing', body: text });
   const valid = validMessage(body) && reply.kind !== 'unavailable';
   return (
     <form onSubmit={event => {
       event.preventDefault();
-      if (valid && !busy) send({ type: 'postMessage', groupId, channelId, body, nonce: crypto.randomUUID(),
+      if (!valid || busy) return;
+      const nonce = crypto.randomUUID();
+      setDraft({ kind: 'sending', body, nonce });
+      // The Send button disables itself, which would drop the focus.
+      input.current?.focus();
+      send({ type: 'postMessage', groupId, channelId, body, nonce,
         ...(reply.kind === 'replying' && { replyTo: reply.target }) });
     }}>
       {reply.kind !== 'plain' && <div className="groups-row">
@@ -696,11 +705,11 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         </form>}
         {chat.query.type === 'searchMessages' && <p role="status">Results for <bdi>{chat.query.query}</bdi></p>}
         {chat.kind === 'page' && chat.page.messages.length === 0 && <p>No messages on this page.</p>}
-        <ChannelPosts key={channelId + '-' + (chat.lastSent ?? 'initial')} chat={chat} group={group} channel={channel}
+        <ChannelPosts key={channelId} chat={chat} group={group} channel={channel}
           code={code} send={send} busy={busy || chat.kind === 'interrupted'} position={position} />
       </>}
       {/* Uploads use their own socket, so they outlive a failed refresh or post. */}
-      {!archived && <ShareFile key={'file-' + channelId} target={{ groupId, channelId }} refresh={latest} />}
+      {!archived && <ShareFile key={'file-' + channelId} target={{ groupId, channelId }} />}
     </section>
   );
 }
@@ -759,7 +768,7 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
             : 'Original message unavailable'}</blockquote>}
           {!archived && message.revision !== undefined &&
             <button type="button" className={ghost} disabled={busy} onClick={() => {
-              dispatch({ kind: 'select', target: { id: message.id, revision: message.revision! } });
+              dispatch({ kind: 'select', target: { id: message.id, revision: message.revision! }, after: chat.lastSent });
               input.current?.focus();
             }}>Reply</button>}
           {!archived && message.author === code && message.revision !== undefined
@@ -776,7 +785,7 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
       ))}
     </ol>}
     {!archived && <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
-      input={input} reply={resolveReply(choice, messages)} cancel={() => dispatch({ kind: 'cancel' })} groupId={groupId} channelId={channelId} send={send} />}
+      lastSent={chat.lastSent} input={input} reply={resolveReply(choice, messages, chat.lastSent)} cancel={() => dispatch({ kind: 'cancel' })} groupId={groupId} channelId={channelId} send={send} />}
   </>;
 }
 
@@ -1006,50 +1015,57 @@ function Group({ group, send, code, busy, children, voice, recovering, media, ch
 
 /** A fresh engine for each grant. Dispose before starting the next one. */
 class GroupMedia {
-  #current: { engine: VoiceEngine; snapshot: VoiceSnapshot } | null = null;
-  #ticket?: symbol;
+  #state: MediaState<VoiceEngine, VoiceSnapshot> = { kind: 'idle' };
   #preferences?: VoicePreferences;
   readonly #listeners = new Set<() => void>();
 
-  getSnapshot() { return this.#current; }
+  #apply(event: Parameters<typeof mediaTransition<VoiceEngine, VoiceSnapshot>>[1]) {
+    const next = mediaTransition(this.#state, event);
+    if (next === this.#state) return false;
+    this.#state = next;
+    return true;
+  }
+
+  #notify() { this.#listeners.forEach(listener => listener()); }
+
+  getSnapshot() { return this.#state.kind === 'active' ? this.#state.current : null; }
   subscribe(listener: () => void) {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
 
   start(url: string, token: string, update: (kind: 'connected' | 'failure') => void, ice?: IceConfiguration) {
-    const ticket = this.#ticket = Symbol();
+    const ticket = Symbol();
+    this.#apply({ kind: 'start', ticket });
     void this.#load(ticket, url, token, update, ice).catch(() => {
-      if (this.#ticket === ticket) update('failure');
+      if (this.#state.kind !== 'idle' && this.#state.ticket === ticket) update('failure');
     });
   }
 
   async #load(ticket: symbol, url: string, token: string, update: (kind: 'connected' | 'failure') => void, ice?: IceConfiguration) {
     // Keep the voice SDK out of the guest and screen-sharing startup paths.
     const { VoiceEngine, VoicePreferences } = await import('@/features/voice/voice-engine');
-    if (this.#ticket !== ticket) return;
+    if (this.#state.kind !== 'loading' || this.#state.ticket !== ticket) return;
     const engine = new VoiceEngine(snapshot => {
-      if (this.#current?.engine !== engine) return;
-      this.#current = { engine, snapshot };
+      if (!this.#apply({ kind: 'update', engine, snapshot })) return;
       if (snapshot.kind === 'failed' || snapshot.kind === 'idle') update('failure');
       else if (snapshot.kind === 'connected') update('connected');
-      this.#listeners.forEach(listener => listener());
+      this.#notify();
     }, this.#preferences ??= new VoicePreferences());
-    this.#current = { engine, snapshot: engine.snapshot };
-    this.#listeners.forEach(listener => listener());
+    this.#apply({ kind: 'mount', ticket, engine, snapshot: engine.snapshot });
+    this.#notify();
     await engine.join(url, token, ice);
   }
 
   refreshIce(ice: IceConfiguration) {
-    return this.#current?.engine.refreshIce(ice) ?? false;
+    return this.getSnapshot()?.engine.refreshIce(ice) ?? false;
   }
 
   stop() {
-    this.#ticket = undefined;
-    const previous = this.#current;
-    this.#current = null;
+    const previous = this.getSnapshot();
+    this.#apply({ kind: 'stop' });
     if (previous) void previous.engine.leave().catch(() => undefined);
-    this.#listeners.forEach(listener => listener());
+    this.#notify();
   }
 }
 
@@ -1262,6 +1278,7 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
 
 
 function ShareControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: VoiceSnapshot }) {
+  const { contacts } = useSessionState(contactsStore);
   const [profile, setProfile] = useState<'text' | 'motion'>('text');
   const [audio, setAudio] = useState(false);
   const { kind, error } = snapshot.sharing;
@@ -1296,7 +1313,8 @@ function ShareControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
       {snapshot.screens.length > 0 && <p className="shell-panel__note">Watching {watching.length} of {WATCH_LIMIT} possible screens. Choose a presenter below.</p>}
       <div className="groups-screens">
         {watching.map(screen => {
-          const name = snapshot.participants.find(person => person.identity === screen.identity)?.name ?? screen.identity;
+          const person = snapshot.participants.find(entry => entry.identity === screen.identity);
+          const name = contacts.find(contact => contact.code === person?.name)?.name ?? person?.name ?? screen.identity;
           return <div key={screen.id}>
             <strong>{name}</strong>
             {screen.paused ? <p>Screen paused</p> : screen.track
