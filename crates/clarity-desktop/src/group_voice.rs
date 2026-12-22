@@ -3,7 +3,10 @@ use crate::theme::Palette;
 use clarity_client::voice::{RemoteScreen, WATCH_LIMIT};
 use clarity_client::{
     presence::PresenceConfig,
-    voice::{RemoteMic, VoiceCall, VoiceCommand, VoiceEvent, VoiceInput, VoiceOutput, VoicePeer},
+    voice::{
+        RemoteMic, VoiceCall, VoiceCommand, VoiceEvent, VoiceInput, VoiceOutput, VoicePeer,
+        VoicePress,
+    },
 };
 use clarity_protocol::{GroupChannel, GroupSnapshot};
 use std::time::{Duration, Instant};
@@ -53,6 +56,32 @@ pub(super) struct Session {
     share: share::Controls,
     runtime: tokio::runtime::Handle,
     talk: talk::Talk,
+    /// The latest shortcut press, until the call can use or must drop it.
+    press: Option<VoicePress>,
+}
+
+/// When a call can use a shortcut press. Each key-down yields only one, so
+/// losing it would leave the user talking into a muted microphone. Later
+/// keeps it while an earlier press or a starting share settles. Never
+/// drops it, so holding the key cannot undo a deafen or a reconnection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timing {
+    Now,
+    Later,
+    Never,
+}
+
+impl Timing {
+    fn take<P>(self, press: &mut Option<P>) -> Option<P> {
+        match self {
+            Self::Now => press.take(),
+            Self::Later => None,
+            Self::Never => {
+                *press = None;
+                None
+            }
+        }
+    }
 }
 
 struct Peer {
@@ -250,7 +279,7 @@ pub(super) enum Call<T> {
 
 enum Action<T> {
     Join(T),
-    Press(clarity_client::voice::VoicePress),
+    Press(VoicePress),
     Unmute,
     Mute,
     Deafen,
@@ -334,6 +363,18 @@ impl<T> Call<T> {
             (state, _) => state,
         };
         command
+    }
+
+    fn press_timing(&self, sharing: bool) -> Timing {
+        match self {
+            Self::Muted(_) | Self::InputFailed(_) if !sharing => Timing::Now,
+            Self::Muted(_)
+            | Self::InputFailed(_)
+            | Self::Opening(_)
+            | Self::Live(_)
+            | Self::Muting(_) => Timing::Later,
+            _ => Timing::Never,
+        }
     }
 
     #[cfg(windows)]
@@ -511,6 +552,7 @@ impl Panel {
             share: share::Controls::default(),
             runtime: rt.clone(),
             talk: talk::Talk::default(),
+            press: None,
         }));
         ctx.request_repaint();
     }
@@ -552,9 +594,19 @@ impl Panel {
             };
             self.transition(Action::Event(event));
         }
-        if let Some(press) = self
-            .session()
-            .and_then(|s| s.talk.poll(ctx, allowed).filter(|_| !s.share.starting()))
+        let Some(session) = self.session() else {
+            return;
+        };
+        if let Some(press) = session.talk.poll(ctx, allowed) {
+            session.press = Some(press);
+        }
+        let sharing = session.share.starting();
+        let timing = if allowed {
+            self.press_timing(sharing)
+        } else {
+            Timing::Never
+        };
+        if let Some(press) = timing.take(&mut self.session().expect("active call").press)
             && let Some(command) = self.transition(Action::Press(press))
             && !self.session().expect("active call").call.send(command)
         {
@@ -742,6 +794,45 @@ mod tests {
         assert_eq!(call.microphone(), Microphone::Live);
         call.transition(Event(E::Muted));
         assert_eq!(call.microphone(), Microphone::Closed);
+    }
+
+    #[test]
+    fn a_quick_second_press_waits_for_the_microphone_to_settle() {
+        let mut call = Call::Muted(1);
+        assert_eq!(call.press_timing(false), Timing::Now);
+        // A starting share briefly owns the publisher.
+        assert_eq!(call.press_timing(true), Timing::Later);
+        let (first, press) = clarity_client::voice::voice_press();
+        assert!(call.transition(Press(press)).is_some());
+        drop(first);
+        let (second, press) = clarity_client::voice::voice_press();
+        let mut waiting = Some(press);
+        for event in [E::Publishing, E::Muted] {
+            assert!(call.press_timing(false).take(&mut waiting).is_none());
+            call.transition(Event(event));
+        }
+        let press = call.press_timing(false).take(&mut waiting).unwrap();
+        assert!(press.is_held());
+        assert!(matches!(
+            call.transition(Press(press)),
+            Some(VoiceCommand::Hold(_))
+        ));
+        drop(second);
+    }
+
+    #[test]
+    fn deafening_or_reconnecting_drops_a_waiting_press() {
+        for call in [
+            Call::Joining(1),
+            Call::Recovering(1),
+            Call::Deafening(1),
+            Call::Deafened(1),
+            Call::Restoring(1),
+        ] {
+            let mut waiting = Some(2);
+            assert_eq!(call.press_timing(false).take(&mut waiting), None);
+            assert_eq!(waiting, None);
+        }
     }
 
     #[test]

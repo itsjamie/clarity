@@ -751,6 +751,9 @@ There is no automatic redial. The next user action can open a new socket.
   followed by a press in one frame retires the old guard and waits for
   another release. The last F8 event preserves evidence of a held key
   when focus loss clears the framework's key state.
+  Each key-down yields one press. If it arrives while an earlier press,
+  mute or starting share settles, the call keeps the latest one until it
+  can open the microphone. Deafening, a reconnection or a dialog drops it.
   Windows and Linux can request Global. A dialog cancels a global hold
   and refuses new presses without giving up the shortcut. Disabling or losing an active
   global listener requires a focused F8 release before window use.
