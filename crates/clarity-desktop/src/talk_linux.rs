@@ -183,9 +183,7 @@ mod driver {
         shortcuts
             .iter()
             .find(|s| s.id() == ID)
-            .map(|s| s.trigger_description().trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+            .map(|s| label(s.trigger_description()))
     }
 
     type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -272,9 +270,25 @@ mod driver {
     }
 }
 
+/// Some desktops assign the key in their own settings and leave the
+/// description empty. The shortcut is granted all the same.
+#[cfg(any(test, target_os = "linux"))]
+fn label(description: &str) -> String {
+    match description.trim() {
+        "" => "the shortcut set in your system settings".into(),
+        name => name.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_granted_shortcut_without_a_description_still_has_a_label() {
+        assert_eq!(label(" F8 "), "F8");
+        assert!(label(" ").contains("system settings"));
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

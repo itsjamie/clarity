@@ -66,13 +66,43 @@ pub(super) enum Talk {
     Unavailable(Key<VoiceRelease>),
 }
 
+/// Turning on starts Window. Turning off, from any state, returns to
+/// Manual. An interruption or giving up the global shortcut leaves Window
+/// waiting for a release. The rest applies only while enabled.
+enum Change {
+    On,
+    Off,
+    Interrupt,
+    #[cfg(any(windows, target_os = "linux"))]
+    Started(GlobalTalk),
+    /// Registration failed, so no global press can be held.
+    #[cfg(any(windows, target_os = "linux"))]
+    Refused,
+    /// The listener ended. A global press may still be held.
+    #[cfg(any(windows, target_os = "linux"))]
+    Lost,
+}
+
 impl Talk {
+    fn transition(&mut self, change: Change) {
+        *self = match (&*self, change) {
+            (Self::Manual, Change::On) => Self::Window(Key::Idle),
+            (_, Change::Off) => Self::Manual,
+            (Self::Manual, _) | (_, Change::On) => return,
+            (_, Change::Interrupt) => Self::Window(Key::AwaitRelease),
+            #[cfg(any(windows, target_os = "linux"))]
+            (_, Change::Started(listener)) => Self::Global(listener),
+            #[cfg(any(windows, target_os = "linux"))]
+            (_, Change::Refused) => Self::Unavailable(Key::Idle),
+            #[cfg(any(windows, target_os = "linux"))]
+            (_, Change::Lost) => Self::Unavailable(Key::AwaitRelease),
+        };
+    }
+
     /// Release any live key, including queued global presses. Re-arming
     /// after transport loss requires a focused release or explicit opt-in.
     pub(super) fn interrupt(&mut self) {
-        if self.enabled() {
-            *self = Self::Window(Key::AwaitRelease);
-        }
+        self.transition(Change::Interrupt);
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -90,7 +120,7 @@ impl Talk {
                 if let Ok(press) = listener.poll(ctx, allowed) {
                     return press;
                 }
-                *self = Self::Unavailable(Key::AwaitRelease);
+                self.transition(Change::Lost);
                 return None;
             }
         };
@@ -149,11 +179,7 @@ impl Talk {
         let mut enabled = self.enabled();
         ui.horizontal_wrapped(|ui| {
             if ui.checkbox(&mut enabled, "Push to talk").changed() {
-                *self = if enabled {
-                    Self::Window(Key::Idle)
-                } else {
-                    Self::Manual
-                };
+                self.transition(if enabled { Change::On } else { Change::Off });
             }
             if !enabled {
                 return;
@@ -162,14 +188,12 @@ impl Talk {
             {
                 let mut global = matches!(self, Self::Global(_));
                 if ui.checkbox(&mut global, GlobalTalk::LABEL).changed() {
-                    *self = if global {
-                        match GlobalTalk::start(ui.ctx().clone(), rt) {
-                            Ok(listener) => Self::Global(listener),
-                            Err(_) => Self::Unavailable(Key::Idle),
-                        }
+                    self.transition(if global {
+                        GlobalTalk::start(ui.ctx().clone(), rt)
+                            .map_or(Change::Refused, Change::Started)
                     } else {
-                        Self::Window(Key::AwaitRelease)
-                    };
+                        Change::Interrupt
+                    });
                 }
                 if let Self::Global(listener) = self {
                     ui.small(listener.hint());
@@ -343,6 +367,51 @@ mod tests {
         assert!(!key.transition(Stroke::Release));
         assert!(!key.transition(Stroke::Release));
         assert!(key.transition(Stroke::Press(3)));
+    }
+
+    #[test]
+    fn turning_on_and_off_or_interrupting_picks_the_key_state() {
+        let mut talk = Talk::Manual;
+        talk.transition(Change::Interrupt);
+        assert!(matches!(talk, Talk::Manual));
+        talk.transition(Change::On);
+        assert!(matches!(talk, Talk::Window(Key::Idle)));
+        talk.transition(Change::Interrupt);
+        talk.transition(Change::On);
+        assert!(matches!(talk, Talk::Window(Key::AwaitRelease)));
+        talk.transition(Change::Off);
+        assert!(matches!(talk, Talk::Manual));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_refused_global_shortcut_needs_no_release_but_a_lost_one_does() {
+        let mut talk = Talk::Manual;
+        for change in [Change::Refused, Change::Lost] {
+            talk.transition(change);
+            assert!(matches!(talk, Talk::Manual));
+        }
+        talk.transition(Change::On);
+        talk.transition(Change::Refused);
+        assert!(matches!(talk, Talk::Unavailable(Key::Idle)));
+        talk.transition(Change::Lost);
+        assert!(matches!(talk, Talk::Unavailable(Key::AwaitRelease)));
+        talk.transition(Change::Off);
+        assert!(matches!(talk, Talk::Manual));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_started_global_shortcut_replaces_the_window_key_until_given_up() {
+        let listener = || GlobalTalk::with_presses(std::sync::mpsc::sync_channel(1).1);
+        let mut talk = Talk::Manual;
+        talk.transition(Change::Started(listener()));
+        assert!(matches!(talk, Talk::Manual));
+        talk.transition(Change::On);
+        talk.transition(Change::Started(listener()));
+        assert!(matches!(talk, Talk::Global(_)));
+        talk.transition(Change::Interrupt);
+        assert!(matches!(talk, Talk::Window(Key::AwaitRelease)));
     }
 
     #[test]

@@ -809,7 +809,8 @@ There is no automatic redial. The next user action can open a new socket.
   foreground window. Release returns to Ready. Foreground changes or
   ambiguous repeated presses cancel the guard and wait for another up.
   The [Linux portal](../crates/clarity-desktop/src/talk_linux.rs)
-  moves from Waiting to Bound only after a grant. Each activation can
+  moves from Waiting to Bound only after a grant, even one that does not
+  describe its key. Each activation can
   transfer one press. Duplicate activation, a dialog, loss of Clarity focus or
   a 60-second timeout enters AwaitRelease until deactivation. Session
   closure, reconfiguration, failure or cancellation enters Closed and
