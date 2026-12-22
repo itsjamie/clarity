@@ -19,9 +19,24 @@ pub(crate) struct Draft {
     pub nonce: String,
 }
 
+/// Run a dialog on a thread of its own. The runtime waits for its blocking
+/// tasks when it shuts down, so a dialog left open there would keep the app
+/// from quitting.
+#[cfg(windows)]
+async fn detached<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> Result<T, ()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("file-picker".into())
+        .spawn(move || {
+            let _ = tx.send(run());
+        })
+        .map_err(|_| ())?;
+    rx.await.map_err(|_| ())
+}
+
 #[cfg(windows)]
 pub(super) async fn pick() -> Result<Option<PathBuf>, ()> {
-    tokio::task::spawn_blocking(|| {
+    detached(|| {
         use std::os::windows::ffi::OsStringExt;
         use windows_sys::Win32::UI::Controls::Dialogs::*;
         let mut path = vec![0u16; 32768];
@@ -53,8 +68,7 @@ pub(super) async fn pick() -> Result<Option<PathBuf>, ()> {
         let end = path.iter().position(|c| *c == 0).ok_or(())?;
         Ok(Some(std::ffi::OsString::from_wide(&path[..end]).into()))
     })
-    .await
-    .map_err(|_| ())?
+    .await?
 }
 
 #[cfg(target_os = "linux")]
