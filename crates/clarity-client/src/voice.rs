@@ -873,7 +873,8 @@ fn track_id(sdp: &str) -> Option<String> {
 /// After explicit unmute opens a microphone the publisher sends
 /// AddTrack. Only the matching acknowledgment moves Announcing to Offered.
 /// Answer starts Connecting. Publisher ICE activates the publication. Mute moves Active to Silent, unmute
-/// resumes it. Cancellation during negotiation ends this call. Any error
+/// resumes it. Unmute during a silent negotiation waits for it to finish.
+/// Cancellation during negotiation keeps the track silent. Any error
 /// drops both transports. There is no automatic microphone restart.
 enum Publication {
     Announcing {
@@ -972,6 +973,32 @@ impl Sender {
         }
         let sid = self.state.mute(true)?;
         send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await
+    }
+    /// Reopen the microphone on a settled, silent sender. False means the
+    /// request ended first, and the sender stays silent.
+    async fn resume(
+        &mut self,
+        socket: &mut Socket,
+        mode: Transmission,
+    ) -> std::result::Result<bool, Failure> {
+        if !mode.allowed() {
+            return Ok(false);
+        }
+        if !self.media.resume_silent() {
+            return Err(Failure::Audio);
+        }
+        if !mode.open(&self.media) {
+            self.media.set_muted(true);
+            return Ok(false);
+        }
+        let sid = self.state.mute(false)?;
+        self.mode = mode;
+        send(
+            socket,
+            Out::Mute(lk::MuteTrackRequest { sid, muted: false }),
+        )
+        .await?;
+        Ok(true)
     }
     async fn next(&mut self) -> Result<Input> {
         let receive = async {
@@ -1217,26 +1244,15 @@ async fn drive(
                         continue;
                     }
                     if let Call::Sending(sender) = &mut call {
-                        if !matches!(sender.state, Publication::Silent { .. }) {
+                        if matches!(sender.state, Publication::Silent { .. }) {
+                            events.emit(if sender.resume(socket, mode).await? {
+                                VoiceEvent::Publishing
+                            } else {
+                                VoiceEvent::Muted
+                            });
+                        } else if !sender.mode.queue(mode) {
                             events.emit(VoiceEvent::Muted);
-                            continue;
                         }
-                        if !sender.media.resume_silent() {
-                            return Err(Failure::Audio);
-                        }
-                        if !mode.open(&sender.media) {
-                            sender.media.set_muted(true);
-                            events.emit(VoiceEvent::Muted);
-                            continue;
-                        }
-                        let sid = sender.state.mute(false)?;
-                        sender.mode = mode;
-                        send(
-                            socket,
-                            Out::Mute(lk::MuteTrackRequest { sid, muted: false }),
-                        )
-                        .await?;
-                        events.emit(VoiceEvent::Publishing);
                         continue;
                     }
                     if !(matches!(call, Call::Listening) || dormant && matches!(call, Call::Deafened)) {
@@ -1412,6 +1428,18 @@ async fn drive(
                     if matches!(sender.mode, Transmission::Dormant) {
                         sender.media.set_muted(true);
                         sender.state.mute(true)?;
+                    } else if matches!(sender.mode, Transmission::Queued(_)) {
+                        let queued = std::mem::replace(&mut sender.mode, Transmission::Cancelled);
+                        sender.mute(socket).await?;
+                        let opened = match queued {
+                            Transmission::Queued(next) => sender.resume(socket, *next).await?,
+                            _ => false,
+                        };
+                        events.emit(if opened {
+                            VoiceEvent::Publishing
+                        } else {
+                            VoiceEvent::Muted
+                        });
                     } else if sender.mode.open(&sender.media) {
                         events.emit(VoiceEvent::Publishing);
                     } else {

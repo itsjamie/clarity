@@ -778,7 +778,9 @@ There is no automatic redial. The next user action can open a new socket.
   permanently retires it. The key listener cuts gain on release without
   waiting for the UI or signaling. A release during setup cancels an
   unannounced publisher or finishes the announced negotiation silently.
-  A deferred release cannot mute a later transmission.
+  A deferred release cannot mute a later transmission. Unmute or a press
+  during a silent negotiation, such as a share stopped while starting, is
+  Queued. It opens once the sender settles silent, unless released first.
 
 - [Native voice](../crates/clarity-client/src/voice.rs) owns a dedicated
   Groups socket, signaling socket and subscriber per call. Joining waits

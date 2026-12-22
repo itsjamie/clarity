@@ -84,22 +84,38 @@ impl VoicePress {
 /// Manual capture persists until mute. Held observes one physical key.
 /// Cancelled keeps a pending negotiation silent until its answer arrives.
 /// Dormant reserves a silent sender for screen-only negotiation.
+/// Queued remembers a microphone request made while either of those is still
+/// negotiating. The sender settles silent, then applies it if still allowed.
 pub(super) enum Transmission {
     Manual,
     Held(VoicePress),
     Cancelled,
     Dormant,
+    Queued(Box<Transmission>),
 }
 impl Transmission {
+    /// Remember a request the pending negotiation cannot carry out yet. A
+    /// negotiation that already opens the microphone needs no second one.
+    pub(super) fn queue(&mut self, next: Self) -> bool {
+        if matches!(self, Self::Manual | Self::Held(_)) {
+            return false;
+        }
+        *self = Self::Queued(Box::new(next));
+        true
+    }
     pub(super) fn allowed(&self) -> bool {
         match self {
             Self::Manual => true,
             Self::Held(press) => press.is_held(),
-            Self::Cancelled | Self::Dormant => false,
+            Self::Cancelled | Self::Dormant | Self::Queued(_) => false,
         }
     }
     pub(super) async fn released(&mut self) {
-        if let Self::Held(press) = self {
+        let held = match self {
+            Self::Queued(next) => &mut **next,
+            mode => mode,
+        };
+        if let Self::Held(press) = held {
             let _ = (&mut press.released).await;
         } else {
             std::future::pending::<()>().await;
@@ -117,7 +133,7 @@ impl Transmission {
                 }
                 media.open_gain()
             }
-            Self::Cancelled | Self::Dormant => false,
+            Self::Cancelled | Self::Dormant | Self::Queued(_) => false,
         }
     }
 }
@@ -147,5 +163,29 @@ mod tests {
         assert!(!mode.allowed());
         mode.released().await;
         assert!(!Transmission::Cancelled.allowed());
+    }
+
+    #[tokio::test]
+    async fn a_microphone_request_waits_for_a_silent_sender_to_settle() {
+        for mut mode in [Transmission::Dormant, Transmission::Cancelled] {
+            assert!(mode.queue(Transmission::Manual));
+            assert!(!mode.allowed());
+            // The latest request wins, and releasing the key still ends it.
+            let (release, press) = voice_press();
+            assert!(mode.queue(Transmission::Held(press)));
+            let Transmission::Queued(next) = &mode else {
+                panic!("request was dropped");
+            };
+            assert!(next.allowed());
+            drop(release);
+            mode.released().await;
+            let Transmission::Queued(next) = &mode else {
+                panic!("request was dropped");
+            };
+            assert!(!next.allowed());
+        }
+        let mut open = Transmission::Manual;
+        assert!(!open.queue(Transmission::Manual));
+        assert!(open.allowed());
     }
 }
