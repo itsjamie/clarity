@@ -1,4 +1,4 @@
-import { draftText, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, missedRefresh, searchTerm, validMessage, type ChannelState } from './channel-machine';
+import { draftText, draftTransition, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, missedRefresh, searchTerm, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -384,6 +384,18 @@ it('sets and removes only the chosen reaction and preserves a filtered history c
   const pending = transition(ready, { kind: 'request', requestId: 2, command });
   expect(channelAfter(open, pending, ready, reply())).toMatchObject({ kind: 'page', query, read: { kind: 'none' } });
   expect(channelAfter(open, pending, ready, { requestId: 2, result: { type: 'error', error: 'rateLimited' } })).toBe(open);
+});
+
+it('keeps text typed during a send when the ack for the earlier text arrives', () => {
+  const sending = draftTransition({ kind: 'writing', body: '' }, { kind: 'submit', body: 'hello', nonce: 'n' });
+  expect(sending).toEqual({ kind: 'sending', body: 'hello', nonce: 'n' });
+  const typed = draftTransition(sending, { kind: 'input', body: 'hello there' });
+  expect(typed).toEqual({ kind: 'writing', body: 'hello there' });
+  expect(draftText(typed, 'n')).toBe('hello there');
+  // A second send belongs to its own nonce.
+  const again = draftTransition(typed, { kind: 'submit', body: 'hello there', nonce: 'm' });
+  expect(draftText(again, 'n')).toBe('hello there');
+  expect(draftText(again, 'm')).toBe('');
 });
 
 it('clears a draft only when its own post is confirmed', () => {

@@ -1,4 +1,14 @@
-import { checkPrimaryKey } from './primary-key';
+import { checkPrimaryKey, primaryKeyTransition } from './primary-key-machine';
+
+it('settles a check once', () => {
+  const resolved = { kind: 'resolved', code: 'clr-AAAA-BBBB' } as const;
+  const invalid = { kind: 'invalid' } as const;
+  for (const [first, late] of [[resolved, invalid], [invalid, resolved]] as const) {
+    const settled = primaryKeyTransition({ kind: 'checking' }, first);
+    expect(settled).toBe(first);
+    expect(primaryKeyTransition(settled, late)).toBe(first);
+  }
+});
 
 it('resolves only a canonical 32-byte key', async () => {
   const toCode = vi.fn(() => Promise.resolve('clr-AAAA-BBBB'));

@@ -250,6 +250,12 @@ export function chooseReply(_state: ReplyChoice, event: { kind: 'cancel' } |
  * The matching ack clears the text. Typing before that returns to writing, so
  * an ack never discards it. A rejected post leaves the text in place. */
 export type Draft = { kind: 'writing'; body: string } | { kind: 'sending'; body: string; nonce: string };
+export function draftTransition(_draft: Draft, event: { kind: 'input'; body: string } |
+  { kind: 'submit'; body: string; nonce: string }): Draft {
+  return event.kind === 'input' ? { kind: 'writing', body: event.body }
+    : { kind: 'sending', body: event.body, nonce: event.nonce };
+}
+
 export function draftText(draft: Draft, lastSent?: string) {
   return draft.kind === 'sending' && draft.nonce === lastSent ? '' : draft.body;
 }

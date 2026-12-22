@@ -178,7 +178,9 @@ describe('Groups route', () => {
     fireEvent.click(screen.getByText('Send'));
     const sent = socket.sent.at(-1) as { command: { nonce: string } };
     expect(sent).toMatchObject({ command: { type: 'postMessage', ...target, body: 'Draft' } });
-    expect(screen.getByLabelText('Message')).toBeDisabled();
+    // Disabling the field would drop its focus and the next keystrokes.
+    expect(screen.getByLabelText('Message')).toBeEnabled();
+    expect(screen.getByText('Send')).toBeDisabled();
     expect(screen.getByLabelText('Message')).toHaveValue('Draft');
     socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, ack: sent.command.nonce } } });
     expect(screen.getByLabelText('Message')).toHaveValue('');

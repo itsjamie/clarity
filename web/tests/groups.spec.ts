@@ -256,7 +256,11 @@ test('a throttled history poll preserves the draft and retry never posts it', as
     socket.onMessage(data => {
       const frame = typeof data === 'string'
         ? JSON.parse(data) as { requestId: number; command?: { type: string } } : undefined;
-      if (frame?.command?.type === 'postMessage') posts++;
+      if (frame?.command?.type === 'postMessage') {
+        posts++;
+        setTimeout(() => server.send(data), 500);
+        return;
+      }
       if (throttle && frame?.command?.type === 'history') {
         throttle = false;
         socket.send(JSON.stringify({ requestId: frame.requestId, result: { type: 'error', error: 'rateLimited' } }));
@@ -275,11 +279,23 @@ test('a throttled history poll preserves the draft and retry never posts it', as
   const send = chat.getByRole('button', { name: 'Send', exact: true });
   await draft.fill('Confirmed post');
   await send.click();
+  // Waiting for the server never takes the keyboard away from the composer.
+  await expect(send).toBeDisabled();
+  await page.waitForTimeout(100);
+  await page.keyboard.type(' and more');
   await expect(chat.getByText('Confirmed post', { exact: true })).toBeVisible();
+  await expect(draft).toBeFocused();
+  await expect(draft).toHaveValue('Confirmed post and more');
   await draft.fill('Next draft');
+  // A throttled poll keeps the page. The next one tries again.
+  throttle = true;
+  await expect.poll(() => throttle, { timeout: 12_000 }).toBe(false);
+  await expect(chat.getByText('Confirmed post', { exact: true })).toBeVisible();
+  await expect(send).toBeEnabled();
   throttle = true;
   const retry = chat.getByRole('button', { name: 'Retry history' });
-  await expect(retry).toBeVisible({ timeout: 12_000 });
+  await chat.getByRole('button', { name: 'Latest messages' }).click();
+  await expect(retry).toBeVisible();
   await expect(chat.getByRole('list', { name: 'Channel history' })).toHaveCount(0);
   await expect(send).toBeDisabled();
   await expect(draft).toHaveValue('Next draft');

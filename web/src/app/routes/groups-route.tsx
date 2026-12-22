@@ -18,8 +18,8 @@ import { mediaTransition, type MediaState } from '@/features/groups/media-machin
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
-import { activeConversation, draftText, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState, type Draft } from '@/features/groups/channel-machine';
-import { checkPrimaryKey, type PrimaryKey } from '@/features/groups/primary-key';
+import { activeConversation, draftText, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { checkPrimaryKey, primaryKeyTransition } from '@/features/groups/primary-key-machine';
 import { normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
@@ -102,10 +102,10 @@ function Groups({ publicKey, code }: LocalIdentity) {
 
 function LinkedGroups({ publicKey, code, primary, mode }: LocalIdentity & { primary: string; mode: 'linked' | 'recovered' }) {
   // The parent keys this component by the primary key.
-  const [key, setKey] = useState<PrimaryKey>({ kind: 'checking' });
+  const [key, settle] = useReducer(primaryKeyTransition, { kind: 'checking' });
   useEffect(() => {
     let current = true;
-    void checkPrimaryKey(primary).then(next => { if (current) setKey(next); });
+    void checkPrimaryKey(primary).then(next => { if (current) settle(next); });
     return () => { current = false; };
   }, [primary]);
   if (key.kind === 'checking') return <p role="status">Checking primary key…</p>;
@@ -194,7 +194,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           </nav>
         )}
         <fieldset
-          disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead', 'refreshVoice', 'joinVoice', 'leaveVoice'].includes(state.command.type)}
+          disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead', 'postMessage', 'refreshVoice', 'joinVoice', 'leaveVoice'].includes(state.command.type)}
           aria-busy={busy}
           onSubmitCapture={event => {
             if (state.kind === 'pending') {
@@ -496,16 +496,16 @@ function Composer({ groupId, channelId, send, busy, direct, choices, reply, canc
   groupId: string; channelId: string; send: Send; busy: boolean; direct: boolean;
 }) {
   const { contacts } = useSessionState(contactsStore);
-  const [draft, setDraft] = useState<Draft>({ kind: 'writing', body: '' });
+  const [draft, change] = useReducer(draftTransition, { kind: 'writing', body: '' });
   const body = draftText(draft, lastSent);
-  const setBody = (text: string) => setDraft({ kind: 'writing', body: text });
+  const setBody = (text: string) => change({ kind: 'input', body: text });
   const valid = validMessage(body) && reply.kind !== 'unavailable';
   return (
     <form onSubmit={event => {
       event.preventDefault();
       if (!valid || busy) return;
       const nonce = crypto.randomUUID();
-      setDraft({ kind: 'sending', body, nonce });
+      change({ kind: 'submit', body, nonce });
       // The Send button disables itself, which would drop the focus.
       input.current?.focus();
       send({ type: 'postMessage', groupId, channelId, body, nonce,
