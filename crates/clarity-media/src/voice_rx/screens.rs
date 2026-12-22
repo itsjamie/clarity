@@ -48,6 +48,24 @@ pub(super) fn publication(media: &gstreamer_sdp::SDPMediaRef) -> Option<(String,
     })
 }
 
+/// The RTP sources the offer lists for each media line of one kind.
+pub(super) fn sources(message: &SDPMessage, kind: &str) -> std::collections::HashSet<(u32, u32)> {
+    message
+        .medias()
+        .enumerate()
+        .filter(|(_, media)| media.media() == Some(kind))
+        .flat_map(|(line, media)| {
+            media
+                .attributes()
+                .filter(|a| a.key() == "ssrc")
+                .filter_map(move |a| {
+                    let (ssrc, _) = a.value()?.split_once(' ')?;
+                    Some((line as u32, ssrc.parse().ok()?))
+                })
+        })
+        .collect()
+}
+
 impl Screens {
     pub(super) fn select(&self, mut selected: Vec<Selection>) {
         selected.truncate(2);
@@ -80,7 +98,7 @@ impl Screens {
     }
 
     pub(super) fn offer(&self, message: &SDPMessage) {
-        let mut sources = std::collections::HashSet::new();
+        let sources = sources(message, "video");
         let video = message
             .medias()
             .enumerate()
@@ -88,17 +106,7 @@ impl Screens {
                 if media.media() != Some("video") {
                     return None;
                 }
-                let track = publication(media);
-                for attr in media.attributes().filter(|a| a.key() == "ssrc") {
-                    if let Some(ssrc) = attr
-                        .value()
-                        .and_then(|v| v.split_once(' '))
-                        .and_then(|(id, _)| id.parse().ok())
-                    {
-                        sources.insert((line as u32, ssrc));
-                    }
-                }
-                Some((line as u32, track))
+                Some((line as u32, publication(media)))
             })
             .collect();
         let mut routes = self.0.lock().expect("screen routes");

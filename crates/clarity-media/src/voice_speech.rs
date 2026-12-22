@@ -72,9 +72,10 @@ impl Speech {
 // A slow classifier may lose old frames but must never back up the mixer.
 pub(crate) const BRANCH: &str = "queue max-size-time=80000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,channels=1,rate=16000,layout=interleaved ! fakesink name=speech sync=false async=false enable-last-sample=false";
 
+/// The branch can pass to another speaker, or to nobody whose speech counts.
 pub(crate) fn monitor(
     bin: &gst::Bin,
-    track: String,
+    owner: impl Fn() -> Option<String> + Send + Sync + 'static,
     events: UnboundedSender<VoiceRxEvent>,
 ) -> Result<(), ()> {
     let speech = Mutex::new(Speech::default());
@@ -85,6 +86,10 @@ pub(crate) fn monitor(
             if let Some(buffer) = info.buffer() {
                 let now = Instant::now();
                 let mut detector = speech.lock().expect("speech detector");
+                let Some(track) = owner() else {
+                    detector.reset();
+                    return gst::PadProbeReturn::Ok;
+                };
                 if buffer
                     .flags()
                     .intersects(gst::BufferFlags::DISCONT | gst::BufferFlags::GAP)
@@ -95,10 +100,7 @@ pub(crate) fn monitor(
                     && let Ok(map) = buffer.map_readable()
                     && detector.push(map.as_slice(), now)
                 {
-                    let _ = events.send(VoiceRxEvent::Speech {
-                        track: track.clone(),
-                        at: now,
-                    });
+                    let _ = events.send(VoiceRxEvent::Speech { track, at: now });
                 }
             }
             gst::PadProbeReturn::Ok

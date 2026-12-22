@@ -13,9 +13,12 @@ pub(super) enum Routing {
     },
 }
 
-/// A pad binds once at attachment. Missing, replaced and removed identities
-/// are silent. A changed offer cannot relabel buffered speech as screen
-/// audio or vice versa. Pad removal retires the binding.
+/// A pad binds to its media line's publication at attachment. Missing,
+/// replaced and removed identities are silent. The SFU can give the line to
+/// another publication without a new pad. Only a packet from a source which
+/// the current offer lists for that line can then move the binding. It is
+/// checked after the RTP queue, so a changed offer cannot relabel buffered
+/// speech as screen audio or vice versa. Pad removal retires the binding.
 #[derive(PartialEq, Eq)]
 pub(super) enum Binding {
     Direct(String),
@@ -47,7 +50,36 @@ impl Mix {
         }
     }
 
+    fn names(&self, line: u32, binding: &Binding) -> bool {
+        match binding {
+            Binding::Direct(_) => matches!(self.routing, Routing::Direct),
+            Binding::Microphone(_, peer, track) | Binding::Screen(_, peer, track) => self
+                .lines
+                .get(&line)
+                .is_some_and(|(p, t)| p == peer && t == track),
+            Binding::Unknown => false,
+        }
+    }
+
+    /// Follow a reused media line. Returns the branch's new gain on a change.
+    pub(super) fn packet(&mut self, pad: &str, line: u32, ssrc: u32, owner: &str) -> Option<f64> {
+        let current = self.bindings.get(pad)?;
+        if self.names(line, current) || !self.sources.contains(&(line, ssrc)) {
+            return None;
+        }
+        let next = self.binding(line, owner.to_owned());
+        if next == *current {
+            return None;
+        }
+        self.bindings.insert(pad.to_owned(), next);
+        if let Some(metrics) = self.microphones.get(pad) {
+            *metrics.lock().expect("microphone stats") = Default::default();
+        }
+        Some(self.branch_gain(pad))
+    }
+
     pub(super) fn offer(&mut self, message: &SDPMessage) {
+        self.sources = screens::sources(message, "audio");
         self.lines = message
             .medias()
             .enumerate()
@@ -156,6 +188,43 @@ mod tests {
         mix.routing = routes(0);
         assert_eq!(mix.branch_gain("screen"), 0.0);
         assert_eq!(mix.branch_gain("mic"), 0.75);
+    }
+
+    #[test]
+    fn a_reused_line_follows_only_packets_from_its_new_source() {
+        let mut mix = Mix::default();
+        let line = |mix: &mut Mix, peer: &str, track: &str, ssrc: u32| {
+            crate::ensure_gstreamer().unwrap();
+            let message = format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:{peer}|x {track}\r\na=ssrc:{ssrc} cname:x\r\n"
+            );
+            mix.offer(&SDPMessage::parse_buffer(message.as_bytes()).unwrap());
+        };
+        let microphone = |mix: &mut Mix, peer: &str, track: &str| {
+            mix.routing = Routing::Group {
+                microphones: vec![(peer.into(), track.into())],
+                screens: vec![],
+            };
+        };
+        line(&mut mix, "PA_one", "TR_one", 7);
+        microphone(&mut mix, "PA_one", "TR_one");
+        mix.bindings
+            .insert("pad".into(), mix.binding(0, String::new()));
+        assert_eq!(mix.packet("pad", 0, 7, ""), None);
+        line(&mut mix, "PA_two", "TR_two", 8);
+        mix.set_volume("PA_two", 0.5);
+        // A packet can beat the roster that allows its publication.
+        assert_eq!(mix.packet("pad", 0, 8, ""), Some(0.0));
+        microphone(&mut mix, "PA_two", "TR_two");
+        for (at, ssrc) in [(0, 7), (1, 8)] {
+            assert_eq!(mix.packet("pad", at, ssrc, ""), None);
+            assert_eq!(mix.branch_gain("pad"), 0.0);
+        }
+        assert_eq!(mix.packet("pad", 0, 8, ""), Some(0.5));
+        assert_eq!(mix.bindings["pad"].monitor(), Some(("PA_two", true)));
+        assert_eq!(mix.packet("pad", 0, 8, ""), None);
+        assert_eq!(mix.packet("removed", 0, 8, ""), None);
     }
 
     #[test]

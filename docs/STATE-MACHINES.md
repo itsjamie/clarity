@@ -874,8 +874,10 @@ There is no automatic redial. The next user action can open a new socket.
   hold early ICE candidates until the remote description is installed.
 - [Native audio routing](../crates/clarity-media/src/voice_rx/audio.rs)
   begins Direct for standalone playback. Installing a roster permanently
-  enters Group. Each pad binds once to its SDP line, participant and track.
+  enters Group. Each pad binds to its SDP line, participant and track.
   New offers and roster updates silence unknown or retired bindings.
+  A line reused for another publication keeps its pad. The first packet
+  from a source listed in the new offer moves the binding to it.
   Before a mix change can restore a silent microphone, discard its
   packet counts and sequence history. Local mute, deafen and loss of
   routing therefore require a fresh loss baseline on resumption.

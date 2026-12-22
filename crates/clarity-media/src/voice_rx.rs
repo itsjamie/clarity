@@ -118,6 +118,7 @@ struct Mix {
     levels: HashMap<String, f64>,
     routing: Routing,
     lines: HashMap<u32, (String, String)>,
+    sources: std::collections::HashSet<(u32, u32)>,
     bindings: HashMap<String, Binding>,
     microphones: HashMap<String, Arc<Mutex<metrics::Interval>>>,
 }
@@ -139,7 +140,9 @@ impl Mix {
         let mut speech_loss = false;
         for (pad, metrics) in &self.microphones {
             let stats = metrics.lock().expect("microphone stats").sample();
-            if self.branch_gain(pad) > 0.0 && stats.loss.is_some_and(|loss| loss.fraction() >= 0.05)
+            if matches!(self.bindings.get(pad), Some(Binding::Microphone(..)))
+                && self.branch_gain(pad) > 0.0
+                && stats.loss.is_some_and(|loss| loss.fraction() >= 0.05)
             {
                 speech_loss = true;
             }
@@ -630,7 +633,7 @@ fn attach(
     pad: &gst::Pad,
     output: &VoiceOutput,
     events: UnboundedSender<VoiceRxEvent>,
-    mix: &Mutex<Mix>,
+    mix: &Arc<Mutex<Mix>>,
 ) -> Result<(), ()> {
     let branch = decoder(output)?;
     branch.set_property("name", branch_name(pad));
@@ -639,33 +642,43 @@ fn attach(
         .property::<WebRTCRTPTransceiver>("transceiver")
         .property::<u32>("mlineindex");
     let participant = owner(pad);
-    let binding = mix.lock().expect("voice mix").binding(line, participant);
-    if matches!(binding, Binding::Microphone(..)) {
-        let counter = Arc::new(Mutex::new(metrics::Interval::default()));
-        let name = pad.name();
-        mix.lock()
-            .expect("voice mix")
-            .microphones
-            .insert(name.to_string(), counter.clone());
-        metrics::probe(pad, move |packet| {
-            counter.lock().expect("microphone stats").packet(packet)
-        });
-    }
-    if let Some((sid, speech)) = binding.monitor() {
-        if speech {
-            crate::voice_speech::monitor(&branch, sid.to_owned(), events.clone())?;
-        }
-        if matches!(output, VoiceOutput::Test { .. }) {
-            monitor_audio(&gain, sid.to_owned(), events)?;
-        }
-    }
-    pipe.add(&branch).map_err(|_| ())?;
+    let name = pad.name().to_string();
+    let counter = Arc::new(Mutex::new(metrics::Interval::default()));
     {
-        let name = pad.name();
         let mut mix = mix.lock().expect("voice mix");
-        mix.bindings.insert(name.to_string(), binding);
-        gain.set_property("volume", mix.branch_gain(name.as_str()));
+        let binding = mix.binding(line, participant.clone());
+        mix.bindings.insert(name.clone(), binding);
+        mix.microphones.insert(name.clone(), counter.clone());
+        gain.set_property("volume", mix.branch_gain(&name));
     }
+    metrics::probe(pad, move |packet| {
+        counter.lock().expect("microphone stats").packet(packet)
+    });
+    // Ask who owns the pad for each report. The answer can change.
+    let owner = |speech_only: bool| {
+        let (mix, name) = (mix.clone(), name.clone());
+        move || {
+            let mix = mix.lock().expect("voice mix");
+            let (id, speech) = mix.bindings.get(&name)?.monitor()?;
+            (speech || !speech_only).then(|| id.to_owned())
+        }
+    };
+    crate::voice_speech::monitor(&branch, owner(true), events.clone())?;
+    if matches!(output, VoiceOutput::Test { .. }) {
+        monitor_audio(&gain, owner(false), events)?;
+    }
+    let packets = branch
+        .by_name("packets")
+        .and_then(|e| e.static_pad("sink"))
+        .ok_or(())?;
+    let routes = mix.clone();
+    metrics::probe(&packets, move |packet| {
+        let mut mix = routes.lock().expect("voice mix");
+        if let Some(level) = mix.packet(&name, line, packet.ssrc, &participant) {
+            gain.set_property("volume", level);
+        }
+    });
+    pipe.add(&branch).map_err(|_| ())?;
     let sink = branch.static_pad("sink").ok_or(())?;
     pad.link(&sink).map_err(|_| ())?;
     if output.echo() {
@@ -692,7 +705,7 @@ fn decoder(output: &VoiceOutput) -> Result<gst::Bin, ()> {
     };
     let branch = gst::parse::bin_from_description(
         &format!(
-            "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay ! \
+            "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay name=packets ! \
              opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! \
              volume name=gain ! tee name=tracks tracks. ! {} \
              tracks. ! {playback} ! audioconvert ! {tail}",
@@ -709,7 +722,7 @@ fn decoder(output: &VoiceOutput) -> Result<gst::Bin, ()> {
 
 fn monitor_audio(
     gain: &gst::Element,
-    track: String,
+    owner: impl Fn() -> Option<String> + Send + Sync + 'static,
     events: UnboundedSender<VoiceRxEvent>,
 ) -> Result<(), ()> {
     let reports = Mutex::new(None);
@@ -722,11 +735,9 @@ fn monitor_audio(
                 && let Some(buffer) = info.buffer()
                 && let Ok(map) = buffer.map_readable()
                 && audible(map.as_slice())
+                && let Some(track) = owner()
             {
-                let _ = events.send(VoiceRxEvent::Audio {
-                    track: track.clone(),
-                    at: now,
-                });
+                let _ = events.send(VoiceRxEvent::Audio { track, at: now });
                 *last = Some(now);
             }
             gst::PadProbeReturn::Ok
@@ -950,6 +961,66 @@ mod tests {
         loopback(false, true, false).await;
     }
 
+    #[tokio::test]
+    async fn a_new_speaker_is_heard_on_a_media_line_someone_else_used() {
+        use crate::{VoiceInput, VoicePublisher, VoiceTxEvent};
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let (subscriber, mut incoming) =
+            VoiceReceiver::new(&ice, VoiceOutput::Test { echo_cancel: false }).unwrap();
+        let (publisher, mut outgoing) = VoicePublisher::new(&ice, VoiceInput::TEST).unwrap();
+        let offer = publisher.offer().await.unwrap();
+        // Name the track as the SFU would. Only the publication changes.
+        let owned = |peer: &str, track: &str| {
+            offer
+                .lines()
+                .filter(|line| !line.contains("msid:"))
+                .flat_map(|line| {
+                    let name = line
+                        .starts_with("a=mid:")
+                        .then(|| format!("a=msid:{peer}|x {track}"));
+                    [Some(line.to_owned()), name].into_iter().flatten()
+                })
+                .map(|line| line + "\r\n")
+                .collect::<String>()
+        };
+        assert!(owned("a", "b").contains("a=ssrc:"));
+        subscriber.set_audio_routes(vec![("PA_one".into(), "TR_one".into())], vec![]);
+        let answer = subscriber.answer(&owned("PA_one", "TR_one")).await.unwrap();
+        publisher.answer(&answer).await.unwrap();
+        for next in [Some("PA_two"), None] {
+            let speaker = if next.is_some() { "PA_one" } else { "PA_two" };
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    tokio::select! {
+                        event = incoming.recv() => match event.unwrap() {
+                            VoiceRxEvent::Candidate { line, value } => publisher.candidate(line, &value),
+                            VoiceRxEvent::Audio { track, .. } if track == speaker => break,
+                            VoiceRxEvent::Failed | VoiceRxEvent::TransportLost => panic!("subscriber failed"),
+                            _ => {}
+                        },
+                        event = outgoing.recv() => match event.unwrap() {
+                            VoiceTxEvent::Candidate { line, value } => subscriber.candidate(line, &value),
+                            VoiceTxEvent::Connected => {}
+                            VoiceTxEvent::Failed | VoiceTxEvent::TransportLost => panic!("publisher failed"),
+                        },
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{speaker} was not heard"));
+            if let Some(peer) = next {
+                subscriber.answer(&owned(peer, "TR_two")).await.unwrap();
+                subscriber.set_audio_routes(vec![(peer.into(), "TR_two".into())], vec![]);
+            }
+        }
+        drop(subscriber);
+        drop(publisher);
+        assert!(crate::drain_teardowns(Duration::from_secs(10)));
+    }
+
     async fn loopback(echo_cancel: bool, loss: bool, dormant: bool) {
         use crate::{VoiceInput, VoicePublisher, VoiceTxEvent};
         let ice = IceConfiguration {
@@ -1131,7 +1202,7 @@ mod tests {
                 .unwrap()
                 .set_property("volume", if muted { 0.0f64 } else { 1.0 });
             let (events, mut reports) = mpsc::unbounded_channel();
-            crate::voice_speech::monitor(&branch, "test".into(), events).unwrap();
+            crate::voice_speech::monitor(&branch, || Some("test".into()), events).unwrap();
             pipe.add_many([&source, &branch]).unwrap();
             source.link(&branch).unwrap();
             pipe.set_state(gst::State::Playing).unwrap();
