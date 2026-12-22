@@ -888,6 +888,11 @@ describe('Groups route', () => {
     expect(screen.getByText('Blocked')).toBeVisible();
     expect(screen.queryByText('Online')).toBeNull();
     expect(screen.getByText('0 online')).toBeVisible();
+    vi.spyOn(window, 'alert').mockImplementation(() => {});
+    fireEvent.change(screen.getByLabelText('Friend code to block'), { target: { value: 'abcd' } });
+    fireEvent.click(screen.getByText('Block friend'));
+    expect(socket.sent).toHaveLength(3);
+    expect(screen.getByLabelText('Friend code to block')).toHaveValue('abcd');
     fireEvent.change(screen.getByLabelText('Friend code to block'), { target: { value: 'abcd efgh' } });
     fireEvent.click(screen.getByText('Block friend'));
     expect(socket.sent[3]).toMatchObject({ command: { type: 'block', code } });
@@ -966,6 +971,8 @@ describe('Groups route', () => {
       fireEvent.change(screen.getByLabelText('New device public key'), { target: { value: publicKey } });
       fireEvent.click(screen.getByText('Authorize device'));
       expect(socket.sent).toHaveLength(authorized ? 3 : 2);
+      // Declining keeps a long key for another look.
+      expect(screen.getByLabelText('New device public key')).toHaveValue(authorized ? '' : publicKey);
     }
     expect(socket.sent[2]).toEqual({ requestId: 2, command: { type: 'linkDevice', publicKey } });
     socket.receive({ requestId: 2, result: { type: 'ok', reply: { type: 'devices', publicKeys: [publicKey] } } });

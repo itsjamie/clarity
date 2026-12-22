@@ -211,6 +211,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
                 <p>Recovering replaces the old primary, revokes linked access and cancels outstanding group invitations you issued. Contacts, presence and guest rooms stay separate.</p>
                 <p>If you lose the response, open Linked devices and enter the saved group account public key. Select the option for a previously recovered account.</p>
                 <Entry busy={busy} label="Recovery code" action="Recover groups" secret onSubmit={token => {
+                  // Always clear this secret, even when the user declines.
                   if (window.confirm('Use this one-time code to replace the primary device and revoke its links and invitations?')) {
                     client.send({ type: 'recover', token });
                   }
@@ -230,9 +231,8 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
                   <h3>On your primary device</h3>
                   <p>Check the entire new key on the second device first. An authorized device can read and send DMs and act as you in all your groups, including as owner.</p>
                   <Entry busy={busy} label="New device public key" action="Authorize device" onSubmit={key => {
-                    if (window.confirm('Grant this device access to all your groups, roles and DMs? Verify its full key first.\n\n' + key)) {
-                      client.send({ type: 'linkDevice', publicKey: key });
-                    }
+                    if (!window.confirm('Grant this device access to all your groups, roles and DMs? Verify its full key first.\n\n' + key)) return false;
+                    client.send({ type: 'linkDevice', publicKey: key });
                   }} />
                 </>
               ) : <p>Join or create a group before authorizing other devices.</p>}
@@ -278,7 +278,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
               const target = normalizeFriendCode(value);
               if (!target || target === accountCode) {
                 window.alert('Enter another person’s friend code, such as clr-ABCD-EFGH.');
-                return;
+                return false;
               }
               client.send({ type: 'block', code: target });
             }} /> : <p>Join a group to add blocks.</p>}
@@ -363,7 +363,7 @@ function CopyField({ label, value }: { label: string; value: string }) {
 }
 
 function Entry({ busy, label, action, onSubmit, secret = false, initial = '', children }: {
-  busy: boolean; label: string; action: string; onSubmit: (value: string, data: FormData) => void;
+  busy: boolean; label: string; action: string; onSubmit: (value: string, data: FormData) => unknown;
   secret?: boolean; initial?: string; children?: React.ReactNode;
 }) {
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -372,8 +372,8 @@ function Entry({ busy, label, action, onSubmit, secret = false, initial = '', ch
     const input = data.get('value');
     const value = typeof input === 'string' ? input.trim() : '';
     if (!value) return;
-    onSubmit(value, data);
-    if (!initial) event.currentTarget.reset();
+    // False means nothing was sent, so keep what was typed.
+    if (onSubmit(value, data) !== false && !initial) event.currentTarget.reset();
   }
   return (
     <form className="groups-row" onSubmit={submit}>
