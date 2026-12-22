@@ -517,6 +517,7 @@ There is no automatic redial. The next user action can open a new socket.
   Running with an immutable selection and nonce, retained in Retry on
   failure. Reading an available file can produce a Preview even in an
   archive. Other results enter Notice or return to Idle on cancellation.
+  A pick can only be cancelled in its own dialog.
   Each job owns a unique receiver. Dismissal or denial drops that
   receiver and any draft or texture. A history read waiting for retry
   retires only reads and previews. Selections and uploads carry on. A missing or expired attachment
@@ -805,6 +806,9 @@ There is no automatic redial. The next user action can open a new socket.
   A deferred release cannot mute a later transmission. Unmute or a press
   during a silent negotiation, such as a share stopped while starting, is
   Queued. It opens once the sender settles silent, unless released first.
+  An unmute carries the same permission. The call keeps the other half until
+  the next mute or deafen, which revokes it at once, so a microphone still
+  opening cannot go live afterwards.
 
 - [Native voice](../crates/clarity-client/src/voice.rs) owns a dedicated
   Groups socket, signaling socket and subscriber per call. Joining waits

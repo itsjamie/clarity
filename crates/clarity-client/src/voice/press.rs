@@ -1,4 +1,4 @@
-//! A one-use permission for one press in one native voice call.
+//! A one-use permission for one key press or unmute in one native voice call.
 use super::{Arc, Mutex, VoicePublisher, Weak, oneshot};
 
 /// Pending can bind once when the worker is ready to open the gain.
@@ -32,7 +32,8 @@ impl<T> Press<T> {
 
 type Shared = Arc<Mutex<Press<Weak<VoicePublisher>>>>;
 
-/// Kept by the shortcut listener for exactly as long as the key is down.
+/// Kept by the shortcut listener for exactly as long as the key is down, or
+/// by the call from an unmute until the next mute.
 /// Dropping this handle cuts gain without waiting on the async worker.
 pub struct VoiceRelease {
     shared: Shared,
@@ -81,13 +82,13 @@ impl VoicePress {
     }
 }
 
-/// Manual capture persists until mute. Held observes one physical key.
+/// Held observes one physical key or one unmute, which a mute releases. So
+/// a mute wins even while the worker is still opening the device.
 /// Cancelled keeps a pending negotiation silent until its answer arrives.
 /// Dormant reserves a silent sender for screen-only negotiation.
 /// Queued remembers a microphone request made while either of those is still
 /// negotiating. The sender settles silent, then applies it if still allowed.
 pub(super) enum Transmission {
-    Manual,
     Held(VoicePress),
     Cancelled,
     Dormant,
@@ -97,7 +98,7 @@ impl Transmission {
     /// Remember a request the pending negotiation cannot carry out yet. A
     /// negotiation that already opens the microphone needs no second one.
     pub(super) fn queue(&mut self, next: Self) -> bool {
-        if matches!(self, Self::Manual | Self::Held(_)) {
+        if matches!(self, Self::Held(_)) {
             return false;
         }
         *self = Self::Queued(Box::new(next));
@@ -105,7 +106,6 @@ impl Transmission {
     }
     pub(super) fn allowed(&self) -> bool {
         match self {
-            Self::Manual => true,
             Self::Held(press) => press.is_held(),
             Self::Cancelled | Self::Dormant | Self::Queued(_) => false,
         }
@@ -123,7 +123,6 @@ impl Transmission {
     }
     pub(super) fn open(&self, media: &Arc<VoicePublisher>) -> bool {
         match self {
-            Self::Manual => media.open_gain(),
             Self::Held(press) => {
                 // Serialize the final gain write with release. Device setup,
                 // signaling and other potentially blocking work stay outside.
@@ -168,7 +167,8 @@ mod tests {
     #[tokio::test]
     async fn a_microphone_request_waits_for_a_silent_sender_to_settle() {
         for mut mode in [Transmission::Dormant, Transmission::Cancelled] {
-            assert!(mode.queue(Transmission::Manual));
+            let (_first, press) = voice_press();
+            assert!(mode.queue(Transmission::Held(press)));
             assert!(!mode.allowed());
             // The latest request wins, and releasing the key still ends it.
             let (release, press) = voice_press();
@@ -184,8 +184,10 @@ mod tests {
             };
             assert!(!next.allowed());
         }
-        let mut open = Transmission::Manual;
-        assert!(!open.queue(Transmission::Manual));
+        let (_held, press) = voice_press();
+        let mut open = Transmission::Held(press);
+        let (_second, press) = voice_press();
+        assert!(!open.queue(Transmission::Held(press)));
         assert!(open.allowed());
     }
 }

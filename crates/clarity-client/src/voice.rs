@@ -446,6 +446,8 @@ pub struct VoiceCall {
     subscriber: Arc<tokio::sync::Mutex<()>>,
     gate: MicGate,
     playback: Arc<Mutex<Playback>>,
+    /// Permission for the current unmute. Dropping it revokes that unmute.
+    unmuted: Mutex<Option<VoiceRelease>>,
     commands: Option<mpsc::UnboundedSender<VoiceCommand>>,
     events: mpsc::UnboundedReceiver<Delivery>,
     task: JoinHandle<()>,
@@ -571,6 +573,7 @@ impl VoiceCall {
         Self {
             subscriber,
             gate,
+            unmuted: Mutex::default(),
             commands: None,
             events: rx,
             playback,
@@ -623,29 +626,39 @@ impl VoiceCall {
 
     /// An undeliverable mute must terminate the call. The port is unbounded
     /// because renewing access can hold the worker for seconds, and only
-    /// one person's input feeds it. The gate silences a mute without waiting.
+    /// one person's input feeds it. The gate silences a mute without waiting,
+    /// and revoking the permission stops a worker that is still opening the
+    /// device from raising the gain again.
     pub fn send(&self, command: VoiceCommand) -> bool {
-        if matches!(command, VoiceCommand::Mute | VoiceCommand::Deafen(true)) {
+        let silences = matches!(command, VoiceCommand::Mute | VoiceCommand::Deafen(true));
+        if silences {
+            self.unmuted.lock().expect("unmute permission").take();
             self.gate.silence();
         }
-        let silences = matches!(
-            command,
-            VoiceCommand::Mute
-                | VoiceCommand::Deafen(true)
-                | VoiceCommand::Volume { level: 0.0, .. }
-        );
-        if let Some(port) = self.commands.as_ref().filter(|port| !port.is_closed()) {
+        let command = match command {
+            VoiceCommand::Unmute => {
+                let (release, press) = voice_press();
+                *self.unmuted.lock().expect("unmute permission") = Some(release);
+                VoiceCommand::Hold(press)
+            }
+            other => other,
+        };
+        let port = self.commands.as_ref().filter(|port| !port.is_closed());
+        // A volume chosen while the connection drops applies after recovery.
+        if port.is_some() || matches!(command, VoiceCommand::Volume { .. }) {
             self.playback
                 .lock()
                 .expect("voice playback")
                 .remember(&command);
-            if port.send(command).is_ok() {
-                return true;
-            }
+        }
+        if let Some(port) = port
+            && port.send(command).is_ok()
+        {
+            return true;
         }
         if self.commands.is_some() && !silences {
             // The UI has not drained Recovering yet. Never replay a stale
-            // press or slider gesture on the replacement connection.
+            // press on the replacement connection.
             true
         } else {
             self.gate.retire();
@@ -1276,7 +1289,7 @@ async fn drive(
                     }
                     events.emit(VoiceEvent::Sharing(share.status()));
                 }
-                command @ (VoiceCommand::Unmute | VoiceCommand::Hold(_) | VoiceCommand::Share { .. }) => {
+                command @ (VoiceCommand::Hold(_) | VoiceCommand::Share { .. }) => {
                     let dormant = matches!(command, VoiceCommand::Share { .. });
                     let mut mode = match command {
                         VoiceCommand::Share { source, motion, audio, encoding } => {
@@ -1295,7 +1308,6 @@ async fn drive(
                             }
                             Transmission::Dormant
                         }
-                        VoiceCommand::Unmute => Transmission::Manual,
                         VoiceCommand::Hold(press) => Transmission::Held(press),
                         _ => unreachable!(),
                     };
@@ -1434,6 +1446,8 @@ async fn drive(
                         VoiceEvent::Listening
                     });
                 }
+                // The handle turns this into Hold with its own permission.
+                VoiceCommand::Unmute => return Err(INVALID),
                 VoiceCommand::Mute => {
                     // A key release may have closed the microphone and said
                     // so while this request was on its way. A cancelled
@@ -1724,6 +1738,7 @@ mod tests {
             subscriber: Default::default(),
             gate: MicGate::default(),
             playback: Default::default(),
+            unmuted: Mutex::default(),
             commands: None,
             events,
             task: tokio::spawn(async move {
@@ -1731,10 +1746,29 @@ mod tests {
                 let _ = redial.send(());
             }),
         };
-        let (old, old_rx) = mpsc::unbounded_channel();
+        let (old, mut old_rx) = mpsc::unbounded_channel();
         tx.send(Delivery::Ready(old, Hearing::Listening)).unwrap();
         assert_eq!(call.recv().await, Some(VoiceEvent::Connected));
         assert!(call.send(VoiceCommand::Unmute));
+        // Muting revokes the unmute before the worker reads either command.
+        let Some(VoiceCommand::Hold(press)) = old_rx.recv().await else {
+            panic!("unmute carries a permission");
+        };
+        assert!(press.is_held());
+        assert!(call.send(VoiceCommand::Mute));
+        assert!(!press.is_held());
+        assert!(matches!(old_rx.recv().await, Some(VoiceCommand::Mute)));
+        for silence in [VoiceCommand::Mute, VoiceCommand::Deafen(true)] {
+            assert!(call.send(VoiceCommand::Unmute));
+            let Some(VoiceCommand::Hold(next)) = old_rx.recv().await else {
+                panic!("unmute carries a permission");
+            };
+            assert!(next.is_held());
+            assert!(call.send(silence));
+            assert!(!next.is_held());
+            old_rx.recv().await;
+        }
+        assert!(call.send(VoiceCommand::Deafen(false)));
         drop(old_rx);
         assert!(call.send(VoiceCommand::Unmute));
         let peer = VoicePeer {
@@ -1747,7 +1781,13 @@ mod tests {
             peer: peer.clone(),
             level: 1.5
         }));
-        assert_eq!(call.level(&peer), 1.0);
+        assert_eq!(call.level(&peer), 1.5);
+        // Muting one person for yourself never ends the call.
+        assert!(call.send(VoiceCommand::Volume {
+            peer: peer.clone(),
+            level: 0.0
+        }));
+        assert_eq!(call.level(&peer), 0.0);
         tx.send(Delivery::Event(Box::new(VoiceEvent::Recovering)))
             .unwrap();
         let (new, mut new_rx) = mpsc::unbounded_channel();
