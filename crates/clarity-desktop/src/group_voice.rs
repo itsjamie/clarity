@@ -15,7 +15,36 @@ mod share;
 #[path = "talk.rs"]
 mod talk;
 
+/// The current call as the tray shows it. The ID belongs to one session, so
+/// a menu opened for an earlier call can never act on a later one.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallStatus {
+    pub id: uuid::Uuid,
+    pub microphone: Microphone,
+    pub sharing: bool,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Microphone {
+    Closed,
+    Opening,
+    Live,
+}
+
+/// The tray can only reduce what a call sends. It never opens a microphone.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallAction {
+    Mute,
+    StopShare,
+    Leave,
+}
+
 pub(super) struct Session {
+    #[cfg(windows)]
+    id: uuid::Uuid,
     group_id: String,
     channel_id: String,
     label: String,
@@ -307,6 +336,16 @@ impl<T> Call<T> {
         command
     }
 
+    #[cfg(windows)]
+    fn microphone(&self) -> Microphone {
+        match self {
+            // Muting stays live until the worker confirms it.
+            Self::Live(_) | Self::Muting(_) => Microphone::Live,
+            Self::Opening(_) => Microphone::Opening,
+            _ => Microphone::Closed,
+        }
+    }
+
     fn detach(&mut self) -> Option<T> {
         match std::mem::take(self) {
             Self::Idle | Self::Ended | Self::AudioUnavailable => None,
@@ -353,6 +392,31 @@ impl Destination {
 }
 
 impl Panel {
+    #[cfg(windows)]
+    pub(super) fn status(&mut self) -> Option<CallStatus> {
+        let microphone = self.microphone();
+        self.session().map(|session| CallStatus {
+            id: session.id,
+            microphone,
+            sharing: session.share.active(),
+        })
+    }
+
+    /// Apply a tray choice through the same transitions as the panel buttons.
+    #[cfg(windows)]
+    pub(super) fn control(&mut self, action: CallAction) {
+        let command = match action {
+            CallAction::Leave => return self.leave(),
+            CallAction::Mute => self.transition(Action::Mute),
+            CallAction::StopShare => self.session().and_then(|s| s.share.stop()),
+        };
+        if let Some(command) = command
+            && !self.session().expect("active call").call.send(command)
+        {
+            self.transition(Action::Event(VoiceEvent::Ended));
+        }
+    }
+
     pub(super) fn reconcile(&mut self, groups: &[GroupSnapshot]) {
         if let Some(session) = self.session()
             && !voice_available(groups, &session.group_id, &session.channel_id)
@@ -437,6 +501,8 @@ impl Panel {
             move || wake.request_repaint(),
         );
         self.transition(Action::Join(Session {
+            #[cfg(windows)]
+            id: uuid::Uuid::new_v4(),
             group_id: group.id.clone(),
             channel_id: channel.id.clone(),
             label: format!("{} · {}", group.name, channel.name),
@@ -664,6 +730,22 @@ mod tests {
         call.transition(Event(E::Ended));
         call.transition(Event(E::Connected));
         assert!(matches!(call, Call::Ended));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_tray_reports_an_open_microphone_until_mute_is_confirmed() {
+        let mut call = Call::Joining(1);
+        assert_eq!(call.microphone(), Microphone::Closed);
+        call.transition(Event(E::Connected));
+        call.transition(Unmute);
+        assert_eq!(call.microphone(), Microphone::Opening);
+        call.transition(Event(E::Publishing));
+        assert_eq!(call.microphone(), Microphone::Live);
+        call.transition(Mute);
+        assert_eq!(call.microphone(), Microphone::Live);
+        call.transition(Event(E::Muted));
+        assert_eq!(call.microphone(), Microphone::Closed);
     }
 
     #[test]

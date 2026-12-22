@@ -1,5 +1,7 @@
 //! The hidden owner lives on its own message thread. Menu actions carry the room
-//! that opened the menu so a late selection cannot stop a replacement room.
+//! or group call that opened the menu so a late selection cannot stop a
+//! replacement.
+use crate::groups::{CallAction, CallStatus, Groups, Microphone};
 use crate::state::{AppState, Session};
 use clarity_identity::GroupAlerts;
 use clarity_protocol::SharingState;
@@ -14,10 +16,65 @@ use windows_sys::Win32::{
 mod interactive;
 
 const CALLBACK: u32 = WM_APP + 42;
+/// What the icon, tooltip and menu describe. A room and a group call never
+/// run together. Room commands need the exact snapshot. Call commands only
+/// need the same call, so an unrelated microphone or share change cannot
+/// swallow a request to stop.
 #[derive(Clone, PartialEq, Eq)]
 enum Snapshot {
     Ready,
     Room(String, SharingState),
+    Call(CallStatus),
+}
+
+impl Snapshot {
+    fn tip(&self) -> String {
+        match self {
+            Self::Ready => "Clarity".into(),
+            Self::Room(_, SharingState::Live) => "Clarity · Sharing".into(),
+            Self::Room(_, SharingState::Paused) => "Clarity · Paused".into(),
+            Self::Room(_, SharingState::Idle) => "Clarity · Room open".into(),
+            Self::Call(call) => {
+                let microphone = match call.microphone {
+                    Microphone::Closed => "Microphone off",
+                    Microphone::Opening => "Starting microphone",
+                    Microphone::Live => "Microphone on",
+                };
+                let sharing = if call.sharing {
+                    " · Sharing screen"
+                } else {
+                    ""
+                };
+                format!("Clarity · In voice · {microphone}{sharing}")
+            }
+        }
+    }
+}
+
+const STOP_SHARING: i32 = 3;
+const MUTE_CALL: i32 = 10;
+const LEAVE_CALL: i32 = 11;
+
+fn call_menu(call: CallStatus) -> Vec<(i32, &'static str)> {
+    let mut items = Vec::new();
+    if call.microphone == Microphone::Live {
+        items.push((MUTE_CALL, "Mute microphone"));
+    }
+    if call.sharing {
+        items.push((STOP_SHARING, "Stop sharing"));
+    }
+    items.push((LEAVE_CALL, "Leave voice"));
+    items
+}
+
+fn call_action(current: Option<CallStatus>, shown: CallStatus, id: i32) -> Option<CallAction> {
+    let current = current.filter(|call| call.id == shown.id)?;
+    match id {
+        MUTE_CALL if current.microphone == Microphone::Live => Some(CallAction::Mute),
+        STOP_SHARING if current.sharing => Some(CallAction::StopShare),
+        LEAVE_CALL => Some(CallAction::Leave),
+        _ => None,
+    }
 }
 enum Action {
     Unavailable,
@@ -133,6 +190,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             "Hide floating controls"
                         };
                         AppendMenuW(menu, MF_STRING, 6, wide(label).as_ptr());
+                    }
+                }
+                if let Snapshot::Call(call) = &snapshot {
+                    for (id, label) in call_menu(*call) {
+                        AppendMenuW(menu, MF_STRING, id as usize, wide(label).as_ptr());
                     }
                 }
                 match ALERTS.get() {
@@ -292,15 +354,7 @@ impl Owner {
             } else {
                 self.icon
             };
-            copy(
-                &mut data.szTip,
-                match snapshot {
-                    Snapshot::Ready => "Clarity",
-                    Snapshot::Room(_, SharingState::Live) => "Clarity · Sharing",
-                    Snapshot::Room(_, SharingState::Paused) => "Clarity · Paused",
-                    Snapshot::Room(_, SharingState::Idle) => "Clarity · Room open",
-                },
-            );
+            copy(&mut data.szTip, &snapshot.tip());
             if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 && Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                 // Never hide the application without a working way back.
                 DestroyWindow(self.owner);
@@ -547,6 +601,16 @@ impl Tray {
     pub fn available(&self) -> bool {
         self.worker.is_some()
     }
+
+    /// Hiding never ends a call, so say where its controls went.
+    pub fn hide(&self, ctx: &egui::Context) {
+        if matches!(self.last, Some(Snapshot::Call(_))) {
+            self.notify(
+                "You are still in voice. Use the tray icon to mute, stop sharing or leave.".into(),
+            );
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
 }
 
 pub fn show(ctx: &egui::Context) {
@@ -555,7 +619,7 @@ pub fn show(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
-pub fn pump(state: &mut AppState, ctx: &egui::Context) {
+pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
     let room = state
         .session
         .hosting()
@@ -563,6 +627,7 @@ pub fn pump(state: &mut AppState, ctx: &egui::Context) {
             let open = view.open()?;
             (!open.closing).then(|| Snapshot::Room(open.room_id.clone(), open.share.sharing()))
         })
+        .or_else(|| groups.call().map(Snapshot::Call))
         .unwrap_or(Snapshot::Ready);
     let tray = &mut state.tray;
     if tray.last.as_ref() != Some(&room) {
@@ -658,6 +723,13 @@ pub fn pump(state: &mut AppState, ctx: &egui::Context) {
         show(ctx);
         return;
     }
+    if let Snapshot::Call(shown) = snapshot {
+        if let Some(action) = call_action(groups.call(), shown, id) {
+            groups.control_call(action);
+            ctx.request_repaint();
+        }
+        return;
+    }
     if room != snapshot {
         return;
     }
@@ -705,6 +777,77 @@ fn cleanup_only_fires_once_after_the_last_viewer_of_this_room_leaves() {
         state.observe("a", 0, true, now);
         assert_eq!(state.observe(room, 0, auto, later), expected);
         assert_eq!(state.observe(room, 0, true, later), Change::None);
+    }
+}
+
+#[test]
+fn call_menu_only_offers_ways_to_send_less() {
+    let mut call = CallStatus {
+        id: uuid::Uuid::new_v4(),
+        microphone: Microphone::Closed,
+        sharing: false,
+    };
+    assert_eq!(call_menu(call), [(LEAVE_CALL, "Leave voice")]);
+    assert_eq!(
+        Snapshot::Call(call).tip(),
+        "Clarity · In voice · Microphone off"
+    );
+    call.microphone = Microphone::Live;
+    call.sharing = true;
+    assert_eq!(
+        call_menu(call),
+        [
+            (MUTE_CALL, "Mute microphone"),
+            (STOP_SHARING, "Stop sharing"),
+            (LEAVE_CALL, "Leave voice")
+        ]
+    );
+    assert_eq!(
+        Snapshot::Call(call).tip(),
+        "Clarity · In voice · Microphone on · Sharing screen"
+    );
+}
+
+#[test]
+fn tray_commands_follow_their_own_call_through_changes_but_never_a_later_one() {
+    let shown = CallStatus {
+        id: uuid::Uuid::new_v4(),
+        microphone: Microphone::Live,
+        sharing: true,
+    };
+    let muted = CallStatus {
+        microphone: Microphone::Closed,
+        ..shown
+    };
+    let stopped = CallStatus {
+        sharing: false,
+        ..shown
+    };
+    let later = CallStatus {
+        id: uuid::Uuid::new_v4(),
+        ..shown
+    };
+    for (id, action) in [
+        (MUTE_CALL, CallAction::Mute),
+        (STOP_SHARING, CallAction::StopShare),
+        (LEAVE_CALL, CallAction::Leave),
+    ] {
+        assert_eq!(call_action(Some(shown), shown, id), Some(action));
+        assert_eq!(call_action(Some(later), shown, id), None);
+        assert_eq!(call_action(None, shown, id), None);
+    }
+    assert_eq!(call_action(Some(muted), shown, MUTE_CALL), None);
+    assert_eq!(
+        call_action(Some(muted), shown, STOP_SHARING),
+        Some(CallAction::StopShare)
+    );
+    assert_eq!(call_action(Some(stopped), shown, STOP_SHARING), None);
+    assert_eq!(
+        call_action(Some(stopped), shown, LEAVE_CALL),
+        Some(CallAction::Leave)
+    );
+    for id in [1, 2, 5, 6, 7] {
+        assert_eq!(call_action(Some(shown), shown, id), None);
     }
 }
 

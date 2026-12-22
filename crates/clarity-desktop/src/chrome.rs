@@ -53,11 +53,14 @@ pub fn title_bar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                         "Minimize"
                     },
                 ) {
-                    ui.ctx().send_viewport_cmd(if to_tray {
-                        egui::ViewportCommand::Visible(false)
-                    } else {
-                        egui::ViewportCommand::Minimized(true)
-                    });
+                    #[cfg(windows)]
+                    if to_tray {
+                        state.tray.hide(ui.ctx());
+                    }
+                    if !to_tray {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
                 }
                 let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
                 if traffic_light(

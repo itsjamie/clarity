@@ -113,9 +113,10 @@ fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
     }
     let ctx = egui::Context::default();
     let mut state = AppState::new(Store::open().unwrap());
+    let mut groups = Groups::default();
     assert_eq!(state.store.settings.group_alerts, Off);
     state.set_group_alerts(Enabled);
-    pump(&mut state, &ctx);
+    pump(&mut state, &mut groups, &ctx);
     let (tx, events) = mpsc::channel();
     state
         .tray
@@ -133,7 +134,7 @@ fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
             state.set_group_alerts(Off);
         }
         assert_eq!(state.store.settings.group_alerts, mode);
-        pump(&mut state, &ctx);
+        pump(&mut state, &mut groups, &ctx);
         let worker = state.tray.worker.as_ref().unwrap();
         // SAFETY: the worker owns this window. The icon callback carries
         // the icon ID and a mouse message number, no pointer or global click.
@@ -160,7 +161,7 @@ fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
                     std::time::Instant::now() < deadline,
                     "tray command did not apply"
                 );
-                pump(&mut state, &ctx);
+                pump(&mut state, &mut groups, &ctx);
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(state.alert_save.is_ok());

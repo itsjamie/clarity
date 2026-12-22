@@ -131,7 +131,7 @@ fn main() -> eframe::Result<()> {
             let mut app = ClarityApp::new(state);
             #[cfg(windows)]
             if background {
-                tray::pump(&mut app.state, &cc.egui_ctx);
+                tray::pump(&mut app.state, &mut app.groups, &cc.egui_ctx);
                 if app.state.tray.available() {
                     cc.egui_ctx
                         .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -485,7 +485,7 @@ impl eframe::App for ClarityApp {
         self.drive_session(ctx, frame);
         // Apply a queued Pause before polling unread changes on this frame.
         #[cfg(windows)]
-        tray::pump(&mut self.state, ctx);
+        tray::pump(&mut self.state, &mut self.groups, ctx);
         if !self.offline_mode()
             && let Some(rt) = self.runtime.as_ref()
             && self

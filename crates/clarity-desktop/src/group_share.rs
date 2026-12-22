@@ -201,6 +201,22 @@ impl Controls {
         }
     }
 
+    /// Capture is running or about to. Paused still holds the source.
+    pub(super) fn active(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Live(_) | Phase::Paused(_) | Phase::Starting
+        )
+    }
+
+    pub(super) fn stop(&mut self) -> Option<VoiceCommand> {
+        if !self.active() {
+            return None;
+        }
+        self.phase.apply(Event::Stop);
+        Some(VoiceCommand::StopShare)
+    }
+
     fn cancel(&mut self) {
         self.phase.apply(Event::Cancel);
         self.sound.apply(Choice::Reset);
@@ -379,13 +395,8 @@ impl Controls {
                     return Some(VoiceCommand::StopShare);
                 }
             }
-            if matches!(
-                self.phase,
-                Phase::Live(_) | Phase::Paused(_) | Phase::Starting
-            ) && ui.button("Stop sharing").clicked()
-            {
-                self.phase.apply(Event::Stop);
-                return Some(VoiceCommand::StopShare);
+            if self.active() && ui.button("Stop sharing").clicked() {
+                return self.stop();
             }
             None
         })
@@ -447,6 +458,37 @@ mod tests {
         controls.sound = Sound::Selected(application());
         controls.update(S::Failed);
         assert!(matches!(controls.sound, Sound::Off));
+    }
+
+    #[test]
+    fn stop_ends_only_a_share_that_can_send() {
+        for phase in [
+            Phase::Starting,
+            Phase::Live(VideoCodecId::Vp8),
+            Phase::Paused(VideoCodecId::H264),
+        ] {
+            let mut controls = Controls {
+                phase,
+                ..Default::default()
+            };
+            assert!(controls.active());
+            assert!(matches!(controls.stop(), Some(VoiceCommand::StopShare)));
+            assert!(matches!(controls.phase, Phase::Stopping));
+            assert!(controls.stop().is_none());
+        }
+        for phase in [
+            Phase::Idle,
+            Phase::Choosing,
+            Phase::Switching,
+            Phase::Failed,
+        ] {
+            let mut controls = Controls {
+                phase,
+                ..Default::default()
+            };
+            assert!(!controls.active());
+            assert!(controls.stop().is_none());
+        }
     }
 
     #[test]

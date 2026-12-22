@@ -22,6 +22,8 @@ mod channel_notifications;
 mod direct;
 #[path = "group_voice.rs"]
 mod group_voice;
+#[cfg(windows)]
+pub use group_voice::{CallAction, CallStatus, Microphone};
 #[path = "group_sidebar.rs"]
 mod sidebar;
 pub use sidebar::Jump;
@@ -229,6 +231,16 @@ impl Groups {
         if active && matches!(self.voice, group_voice::Call::AudioUnavailable) {
             self.setup.invalidate_devices();
         }
+    }
+
+    #[cfg(windows)]
+    pub fn call(&mut self) -> Option<CallStatus> {
+        self.voice.status()
+    }
+
+    #[cfg(windows)]
+    pub fn control_call(&mut self, action: CallAction) {
+        self.voice.control(action);
     }
 
     /// Preserve the selected account and its opt-in alert monitor within this binding.

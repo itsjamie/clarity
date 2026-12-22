@@ -193,6 +193,11 @@ global shortcut or its listener stops. If you already released the key
 elsewhere, tap F8 once in Clarity to clear the prompt before holding
 it to speak. Turning off push-to-talk also releases the microphone.
 
+On Windows, hiding Clarity in the system tray keeps the call running.
+The icon's tooltip shows whether your microphone is on and whether you
+are sharing your screen. Its menu offers **Mute microphone**, **Stop
+sharing** and **Leave voice**. Open Clarity to unmute.
+
 On Windows, **Reserve F8 across apps** lets you press F8 while a game
 has focus. Enabling this reserves the key system-wide until you disable
 it or leave the call. Switch to the game before pressing the key. If
