@@ -1029,8 +1029,8 @@ impl Sender {
     }
     /// Reopen the microphone on a settled, silent sender. The event tells the
     /// UI the outcome. Muted means the request ended first. InputFailed means
-    /// a screen share has no usable microphone. Both leave the sender silent
-    /// and the share running, so another request can try again.
+    /// the microphone could not start. Both leave the sender silent and any
+    /// share running, so another request can try again.
     async fn resume(
         &mut self,
         socket: &mut Socket,

@@ -20,11 +20,19 @@ pub(crate) const SINK: &str = if cfg!(windows) {
     "pulsesink"
 };
 
-#[derive(Clone, PartialEq, Eq)]
+/// Equal devices share an ID. The name is only a label, which can change
+/// while the device keeps working.
+#[derive(Clone, Eq)]
 pub struct AudioDevice {
     id: String,
     name: String,
     factory: &'static str,
+}
+
+impl PartialEq for AudioDevice {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.factory == other.factory
+    }
 }
 
 impl AudioDevice {
@@ -109,6 +117,16 @@ mod tests {
         assert!(!usable("speaker", true));
         assert!(!usable("alsa_output.analog-stereo.monitor", false));
         assert!(usable("alsa_input.usb", false));
+    }
+
+    #[test]
+    fn a_renamed_device_is_still_the_same_device() {
+        let device = AudioDevice::missing();
+        let mut renamed = device.clone();
+        renamed.name = "Studio headset".into();
+        assert!(device == renamed);
+        renamed.id = "another".into();
+        assert!(device != renamed);
     }
 
     #[test]

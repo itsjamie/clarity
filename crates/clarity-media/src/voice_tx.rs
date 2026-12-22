@@ -127,8 +127,9 @@ fn swap_source(bin: &gst::Bin, old: &gst::Element, new: &gst::Element) -> Result
 }
 
 /// The outcome of asking a silent publisher for its microphone. Ready has it
-/// running behind a closed gate. InputFailed could not start it but kept the
-/// publisher and any screen share, so another attempt is allowed. Failed
+/// running behind a closed gate. InputFailed could not start it, the first
+/// time or after a mute, but kept the publisher and any screen share, so
+/// another attempt is allowed. Failed
 /// means the publisher is retired.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use]
@@ -231,6 +232,15 @@ impl Capture {
             return;
         }
         self.fail();
+    }
+
+    /// Start a linked source. Its errors only refuse this attempt.
+    fn start(&self, source: &gst::Element) -> bool {
+        *self.trial.lock().expect("input trial") = Trial::Opening(source.clone().upcast());
+        source.set_locked_state(false);
+        let started = source.sync_state_with_parent().is_ok();
+        let quiet = self.trial.lock().expect("input trial").finish();
+        started && quiet
     }
 
     /// Start the requested input in place of the silence. Its errors end
@@ -763,12 +773,18 @@ impl VoicePublisher {
             }
             None => {}
         }
-        source.element().set_locked_state(false);
-        if source.element().sync_state_with_parent().is_err() {
+        // The device can be gone or taken by now. Keep its element stopped
+        // for the next attempt instead of ending the call.
+        let element = source.element();
+        if self.capture.start(element) {
+            return Resumed::Ready;
+        }
+        element.set_locked_state(true);
+        if element.set_state(gst::State::Null).is_err() {
             self.capture.fail();
             return Resumed::Failed;
         }
-        Resumed::Ready
+        Resumed::InputFailed
     }
 
     /// Gate any in-flight buffers before releasing the capture device. Only
@@ -973,6 +989,38 @@ mod tests {
         if let Source::Dormant { input, .. } = &mut *publisher.source.lock().unwrap() {
             *input = VoiceInput::TEST;
         }
+        assert_eq!(publisher.resume_silent(), Resumed::Ready);
+        assert!(publisher.open_gain());
+    }
+
+    #[tokio::test]
+    async fn a_microphone_lost_while_muted_only_refuses_the_unmute() {
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let (publisher, mut events) =
+            VoicePublisher::build(&ice, VoiceInput::TEST, false, None, true).unwrap();
+        publisher.offer().await.unwrap();
+        publisher.set_muted(true);
+        assert_eq!(publisher.resume_silent(), Resumed::Ready);
+        publisher.set_muted(true);
+        // Stand in for a configured device that has since been unplugged.
+        let working = publisher.source.lock().unwrap().element().clone();
+        let lost = gst::parse::launch(VoiceInput::DEFAULT.source()).unwrap();
+        crate::AudioDevice::missing().apply(&lost).unwrap();
+        swap_source(&publisher.capture.bin, &working, &lost).unwrap();
+        *publisher.source.lock().unwrap() = Source::Configured(lost.clone());
+        for _ in 0..2 {
+            assert_eq!(publisher.resume_silent(), Resumed::InputFailed);
+            assert_eq!(lost.current_state(), gst::State::Null);
+        }
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, VoiceTxEvent::Failed))
+        );
+        swap_source(&publisher.capture.bin, &lost, &working).unwrap();
+        *publisher.source.lock().unwrap() = Source::Configured(working);
         assert_eq!(publisher.resume_silent(), Resumed::Ready);
         assert!(publisher.open_gain());
     }

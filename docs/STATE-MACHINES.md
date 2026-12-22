@@ -900,8 +900,9 @@ There is no automatic redial. The next user action can open a new socket.
   probe. Each departing decoder releases its mixer pad. A screen-first publisher
   negotiates with a Dormant silent source. Explicit unmute configures
   the microphone. If that microphone cannot start, the silent source goes
-  back in place and only the unmute fails, so the call and the screen share
-  continue and unmute can be tried again. The capture gate starts Silent, opens on consent and
+  back in place. If it cannot restart after a mute, it stays stopped. Either
+  way only the unmute fails, so the call and the screen share continue and
+  unmute can be tried again. The capture gate starts Silent, opens on consent and
   returns to Silent on mute. Failed permanently rejects further opens. A weak reference
   routes capture errors to that sender and excludes another publisher
   until teardown removes its bin. The next capture waits up to five
