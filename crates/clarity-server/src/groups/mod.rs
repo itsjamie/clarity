@@ -54,6 +54,25 @@ pub async fn probe_voice(config: crate::AppConfig) -> anyhow::Result<()> {
 
 const TRANSFERS: usize = 4;
 
+/// Compose files pass an unset variable as an empty one.
+fn history_limit(value: Option<std::ffi::OsString>) -> anyhow::Result<usize> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(1000);
+    };
+    value
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .context("Invalid GROUPS_HISTORY_LIMIT")
+}
+
+#[test]
+fn an_empty_history_limit_uses_the_default() {
+    assert_eq!(history_limit(None).unwrap(), 1000);
+    assert_eq!(history_limit(Some("".into())).unwrap(), 1000);
+    assert_eq!(history_limit(Some("25".into())).unwrap(), 25);
+    assert!(history_limit(Some("many".into())).is_err());
+}
+
 #[derive(Default)]
 struct Counters {
     rejected: AtomicU64,
@@ -307,16 +326,7 @@ impl Groups {
     ) -> anyhow::Result<Self> {
         let hub = voice.clone();
         let mut store = store::Store::open(path)?;
-        let keep = std::env::var_os("GROUPS_HISTORY_LIMIT")
-            .map(|value| {
-                value
-                    .to_str()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .context("Invalid GROUPS_HISTORY_LIMIT")
-            })
-            .transpose()?
-            .unwrap_or(1000);
-        store.configure_history(keep)?;
+        store.configure_history(history_limit(std::env::var_os("GROUPS_HISTORY_LIMIT"))?)?;
         store.expire_files(time::OffsetDateTime::now_utc().unix_timestamp())?;
         presence
             .initialize_blocks(store.blocks()?)
