@@ -695,8 +695,9 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         {chat.kind === 'page' && chat.page.messages.length === 0 && <p>No messages on this page.</p>}
         <ChannelPosts key={channelId + '-' + (chat.lastSent ?? 'initial')} chat={chat} group={group} channel={channel}
           code={code} send={send} busy={busy || chat.kind === 'interrupted'} position={position} />
-        {!archived && chat.kind === 'page' && <ShareFile key={'file-' + channelId} target={{ groupId, channelId }} refresh={latest} />}
       </>}
+      {/* Uploads use their own socket, so they outlive a failed refresh or post. */}
+      {!archived && <ShareFile key={'file-' + channelId} target={{ groupId, channelId }} refresh={latest} />}
     </section>
   );
 }

@@ -318,7 +318,8 @@ describe('channel messages', () => {
     expect(channelAfter(sent, ready, { ...ready, groups: [blocked] })).toEqual(closed);
     const unavailable: GroupResponse = { requestId: 2, result: { type: 'error', error: 'unavailable' } };
     expect(channelAfter(sent, pending, ready, unavailable)).toEqual(retry);
-    expect(channelAfter(sent, request(history), ready, unavailable)).toEqual(closed);
+    expect(channelAfter(sent, request(history), ready, unavailable))
+      .toStrictEqual({ kind: 'interrupted', query: history, lastSent: post.nonce });
   });
 });
 

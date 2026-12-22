@@ -66,8 +66,8 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * Search pages retain the filter during refresh and pagination and never mark read.
  * Query identity anchors the scroll position. Explicit navigation supplies a
  * fresh query, while polling and in-place updates retain the current query.
- * A transient failure refreshing that exact query enters interrupted. Only
- * the query and composer key survive. Explicit retry restores the page or
+ * A transient failure of a refresh or navigation enters interrupted. Only
+ * the requested query and composer key survive. Explicit retry restores the page or
  * stays interrupted. A history or search cursor that no longer exists also
  * enters interrupted, retrying the latest page instead. A read without a
  * cursor that finds nothing means the channel itself is gone.
@@ -174,9 +174,7 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
           return transient && command.type === 'postMessage' ? { kind: 'retry', post: command } : chat;
         }
         if (chat.kind !== 'page' && chat.kind !== 'interrupted') return closed;
-        if (transient && command === chat.query) {
-          return { kind: 'interrupted', query: chat.query, lastSent: chat.lastSent };
-        }
+        if (transient) return { kind: 'interrupted', query: command, lastSent: chat.lastSent };
         // Someone deleted the message this page was read from.
         if (result.error === 'notFound' && command.before !== undefined) {
           const { groupId, channelId } = command;

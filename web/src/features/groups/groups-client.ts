@@ -249,6 +249,10 @@ export class GroupsClient {
     // Observer callbacks belong to the exact page that installed them.
     if (command.type === 'markRead' && (this.#state.kind !== 'ready' || this.#chat.kind !== 'page' ||
         this.#chat.read.kind === 'none' || this.#chat.read.command !== command)) return;
+    // A finished upload asks for the latest page. It must not replace an
+    // unconfirmed post that only the user can retry or discard.
+    if (command.type === 'history' && this.#chat.kind === 'retry' &&
+        this.#chat.post.groupId === command.groupId && this.#chat.post.channelId === command.channelId) return;
     const socket = this.#socket;
     // The close event is still to come. Only its code can tell an access
     // denial from an interruption, so failing here would lose the reason.

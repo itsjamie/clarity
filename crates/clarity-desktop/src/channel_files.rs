@@ -34,8 +34,10 @@ type Outcome = Result<Done, &'static str>;
 /// Upload. Failed uploads enter Retry with identical bytes and nonce.
 /// Other failures, stored and saved enter Notice. Preview is pinned to a
 /// visible attachment. Removal or expiry retires reads and textures.
-/// Dismissal returns to Idle. Loss of history retires all state and drops
-/// the receiver. No terminal state and no automatic retries.
+/// Dismissal returns to Idle. While history waits for a retry, reads and
+/// previews retire but a picker, selection or upload carries on. Denial
+/// retires all state and drops the receiver. No terminal state and no
+/// automatic retries.
 #[derive(Default)]
 enum State {
     #[default]
@@ -73,11 +75,14 @@ impl State {
         true
     }
 
-    fn reconcile(&mut self, page: Option<&Page>) {
-        let Some(page) = page else {
+    /// Nothing on screen vouches for a message while history is missing.
+    fn suspend(&mut self) {
+        if matches!(self, Self::Running(Job::Read { .. }, _) | Self::Preview(..)) {
             *self = Self::Idle;
-            return;
-        };
+        }
+    }
+
+    fn reconcile(&mut self, page: &Page) {
         match self {
             Self::Running(Job::Read { id, file, .. }, _) | Self::Preview(id, file, _)
                 if !page
@@ -130,14 +135,17 @@ impl Files {
     }
 
     pub(super) fn poll(&mut self, chat: &ChatState) {
-        self.0.reconcile(match chat {
+        match chat {
             ChatState::Ready { page, .. }
             | ChatState::Pending {
                 previous: Some(page),
                 ..
-            } => Some(page),
-            _ => None,
-        });
+            } => self.0.reconcile(page),
+            ChatState::Initial | ChatState::Pending { .. } | ChatState::Retry { .. } => {
+                self.0.suspend()
+            }
+            ChatState::Denied(_) => self.0.dismiss(),
+        }
         if let State::Running(_, rx) = &mut self.0 {
             match rx.try_recv() {
                 Ok(outcome) => self.0.finish(outcome),
@@ -396,8 +404,44 @@ mod tests {
         drop(new);
         files.poll(&chat.state);
         assert!(matches!(files.0, State::Notice(_)));
-        files.0.reconcile(None);
+    }
+
+    #[test]
+    fn a_failed_history_read_keeps_uploads_but_denial_retires_them() {
+        let retry = ChatState::Retry {
+            request: super::super::Request::Read(None),
+            error: GroupError::RateLimited,
+        };
+        let d = draft();
+        let upload = Job::Upload(d.clone());
+        let mut files = Files(State::Chosen(d.clone()));
+        let (tx, rx) = oneshot::channel();
+        files.poll(&retry);
+        assert!(files.0.begin(upload.clone(), Access::Writable, rx));
+        files.poll(&retry);
+        assert!(!tx.is_closed());
+        assert!(tx.send(Err("offline")).is_ok());
+        files.poll(&retry);
+        assert!(matches!(&files.0, State::Retry(kept, _) if kept.nonce == d.nonce));
+        let (tx, rx) = oneshot::channel();
+        assert!(files.0.begin(upload, Access::Writable, rx));
+        files.poll(&ChatState::Denied(GroupError::Forbidden));
+        assert!(tx.is_closed());
         assert!(matches!(files.0, State::Idle));
+        let (tx, rx) = oneshot::channel();
+        let read = Job::Read {
+            id: "old".into(),
+            file: Attachment::Available {
+                kind: FileKind::Png,
+                name: "a.png".into(),
+                size: 128,
+                expires_at: 123,
+            },
+            preview: true,
+        };
+        assert!(files.0.begin(read, Access::Writable, rx));
+        files.poll(&retry);
+        assert!(tx.is_closed());
     }
 
     #[test]
@@ -430,15 +474,15 @@ mod tests {
                 image,
                 egui::TextureOptions::LINEAR,
             ))));
-            state.reconcile(Some(page));
+            state.reconcile(page);
             assert!(matches!(state, State::Preview(..)));
         }
         page.messages[0].attachment = Some(Attachment::Expired);
-        state.reconcile(Some(page));
+        state.reconcile(page);
         assert!(matches!(state, State::Idle));
         let (tx, rx) = oneshot::channel();
         assert!(state.begin(read(false), Access::Archive, rx));
-        state.reconcile(Some(page));
+        state.reconcile(page);
         assert!(tx.is_closed());
         assert!(matches!(state, State::Idle));
         assert!(!state.begin(

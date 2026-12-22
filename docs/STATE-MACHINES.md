@@ -499,8 +499,9 @@ There is no automatic redial. The next user action can open a new socket.
   Running with an immutable selection and nonce, retained in Retry on
   failure. Reading an available file can produce a Preview even in an
   archive. Other results enter Notice or return to Idle on cancellation.
-  Each job owns a unique receiver. Dismissal or loss of history drops
-  that receiver and any draft or texture. A missing or expired attachment
+  Each job owns a unique receiver. Dismissal or denial drops that
+  receiver and any draft or texture. A history read waiting for retry
+  retires only reads and previews. Selections and uploads carry on. A missing or expired attachment
   retires its read and preview when the page refreshes.
   The Linux chooser accepts exactly one local file URI. Cancel and
   Escape return to Idle. GTK can report Escape as the generic portal
@@ -510,7 +511,8 @@ There is no automatic redial. The next user action can open a new socket.
 - [Browser Transfer, Selection and FileView](../web/src/features/groups/file-machine.ts).
   Selection keeps a file local until submission, binds a send nonce and
   retries only on user action. Acknowledgement or cancellation releases
-  it. Sending an ordinary text message keeps the file selection. A fresh
+  it. Sending an ordinary text message, a failed post or an interrupted
+  history refresh keeps the file selection and any upload. A fresh
   Transfer authenticates the selected account on its own socket. It
   requires matching upload receipts or exact download metadata and chunk
   lengths. Timeout, dismissal or disconnect retires the operation.
@@ -576,9 +578,9 @@ There is no automatic redial. The next user action can open a new socket.
   reactions and in-place updates preserve the query object and scroll
   position. Explicit navigation replaces the query even when its fields
   match. Older starts at the top, Latest and fresh searches at the bottom.
-  If a poll or unread refresh of the current query is rate limited or
-  temporarily unavailable, Interrupted retains the query and composer key.
-  It drops the page, read marker, previews and file selection. Typing can
+  If a poll, unread refresh or navigation is rate limited or temporarily
+  unavailable, Interrupted retains the requested query and composer key.
+  It drops the page, read marker and previews. Typing can
   continue, but polling and sending stop. Retry history requests only that
   query. Success restores the page and dismisses the transient warning.
   Another transient failure stays interrupted. If someone deletes the
