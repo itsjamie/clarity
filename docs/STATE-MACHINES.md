@@ -416,7 +416,11 @@ There is no automatic redial. The next user action can open a new socket.
   A text or active DM shortcut requests history only when switching.
   Other targets move focus to their controls. Only a connected matching
   call replaces the opt-in list with live speech, mute and sharing status.
-  Recovery, failure and unmount remove the shortcuts.
+  Failure, a lost socket and unmount remove the shortcuts.
+- Voice recovery shows its own panel above the page and hides the call and
+  join controls. While the socket stays usable, the roster, open chat and
+  unsent text remain, including after the recovery window expires. Losing
+  the socket still discards the view.
 - `pending` keeps the last view while one command is in flight. The request ID guards the response. A 30-second refresh and the Refresh button both request a new snapshot. Only the creator sees a new invitation code, until dismissal, another mutation, removal or disconnect.
 - The pending list command records a manual Refresh locally. The wire
   request stays identical to the timer request. Snapshot zero cannot
@@ -927,9 +931,12 @@ There is no automatic redial. The next user action can open a new socket.
   retains only the channel target and timing when an established call
   drops. Waiting advances to attempting on a matching timer. Authentication,
   membership refresh and a new single-use ticket precede media. Transport
-  loss or transient admission failure retries with backoff. Success,
+  loss, a busy first roster or transient admission failure retries with
+  backoff. Success,
   cancellation, denial and expiry clear the target. The deadline is one
   minute from first interruption, checked against wall and monotonic time.
+  Expiry releases any grant and reports the lost call. It ends the group
+  session only if that session is not ready.
   A retired socket, timer or engine cannot authorize a replacement.
   Account-scoped controls stay in memory across attempts. Deafen and
   push-to-talk mode are restored, but capture always starts off.
@@ -1016,8 +1023,9 @@ There is no automatic redial. The next user action can open a new socket.
   Choosing has no time limit. Publication fails after 60 seconds.
   Publication success goes live. Pause and resume keep the source.
   Switching retains the old capture until a choice succeeds. Cancellation
-  restores live. A new source starts a fresh publication. Stop or capture
-  end returns to idle. Only matching tickets can complete. Disposal is
+  restores live. A new source starts a fresh publication. If the old
+  capture ends or fails while choosing, the open picker continues as a new
+  request. Stop or any other capture end returns to idle. Only matching tickets can complete. Disposal is
   terminal and stops capture even if publication is still pending.
 - [Viewing](../web/src/features/voice/share-view-machine.ts) starts empty.
   Watch selects up to two current video publication IDs and their display

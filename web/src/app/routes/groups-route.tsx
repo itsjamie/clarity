@@ -58,7 +58,7 @@ function Groups({ publicKey, code }: LocalIdentity) {
   function select(key: string | null, controller = false) {
     if (key && !/^[A-Za-z0-9+/]{43}=$/u.test(key)) {
       window.alert('Enter the full public key from your primary device.');
-      return;
+      return false;
     }
     const value = controller && key ? 'recovered:' + key : key;
     setSelection(value);
@@ -68,6 +68,7 @@ function Groups({ publicKey, code }: LocalIdentity) {
     } catch {
       window.alert('This browser could not save the account selection. Keep the original group public key and check the selected account after reloading.');
     }
+    return true;
   }
   if (selection) {
     const mode = selection.startsWith('recovered:') ? 'recovered' : 'linked';
@@ -103,7 +104,7 @@ function LinkedGroups({ publicKey, code, primary, mode }: LocalIdentity & { prim
 }
 
 type Account =
-  | { kind: 'local'; select: (key: string, controller?: boolean) => void }
+  | { kind: 'local'; select: (key: string, controller?: boolean) => boolean }
   | { kind: 'linked' | 'recovered'; primary: string; resolved: string };
 
 function GroupSession({ publicKey, code, account }: LocalIdentity & { account: Account }) {
@@ -111,6 +112,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const [media] = useState(() => new GroupMedia());
   const [client] = useState(() => new GroupsClient(account.kind === 'local' ? undefined : account.primary, media));
   const state = useSessionState(client);
+  const recovery = useSyncExternalStore(listener => client.subscribe(listener), () => client.recovery);
   const busy = state.kind === 'pending';
   const snapshots = state.kind === 'ready' || state.kind === 'pending' ? state.groups : [];
   const groups = snapshots.filter(group => !group.direct);
@@ -118,9 +120,9 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
   const peers = new Set(directs.flatMap(group => group.direct && group.direct.state !== 'archived' ? [group.direct.peer] : []));
   const member = hasMembership(snapshots);
   const notifications = attention(snapshots);
+  const recovering = recovery.kind !== 'inactive';
   const accountCode = account.kind === 'local' ? code : account.resolved;
   const chat = useSyncExternalStore(listener => client.subscribe(listener), () => client.chat);
-  const recovery = useSyncExternalStore(listener => client.subscribe(listener), () => client.recovery);
   const voice = useSyncExternalStore(listener => client.subscribe(listener), () => client.voice);
   useEffect(() => {
     if (state.kind === 'recovered' && account.kind === 'local') account.select(state.publicKey, true);
@@ -154,13 +156,14 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
         <p>To enable groups, the server operator sets GROUPS_CREATOR_KEY to the public key of the person who can create groups.</p>
         <CopyValue label="Your public key" value={publicKey} />
       </details>
-      {recovery.kind !== 'inactive' ? (
+      {recovering && (
         <section className="shell-panel groups-voice" aria-label="Voice recovery">
           <strong role="status">Reconnecting voice…</strong>
           <p>Microphone off. Retrying for up to one minute. You will rejoin muted.</p>
           <button className={danger} onClick={client.leaveVoice}>Leave voice</button>
         </section>
-      ) : state.kind === 'failed' ? (
+      )}
+      {state.kind === 'failed' ? !recovering && (
         <section className="shell-panel">
           <p role="alert">{errors[state.error]}</p>
           <button className={accent} onClick={connect}>Reconnect</button>
@@ -171,7 +174,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
         {sidebar && snapshots.length > 0 && createPortal(
           <GroupShortcuts groups={snapshots} media={media} voice={voice} code={accountCode}
             chat={chat} busy={busy} send={client.send} />, sidebar)}
-        <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />
+        {!recovering && <VoicePanel media={media} voice={voice} groups={state.groups} leave={client.leaveVoice} />}
         {notifications.length > 0 && (
           <nav className="shell-panel groups-attention" aria-label="Conversation notifications">
             <strong>New activity</strong>
@@ -181,7 +184,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           </nav>
         )}
         <fieldset
-          disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead', 'refreshVoice'].includes(state.command.type)}
+          disabled={state.kind === 'pending' && !['list', 'history', 'searchMessages', 'markRead', 'refreshVoice', 'joinVoice', 'leaveVoice'].includes(state.command.type)}
           aria-busy={busy}
           onSubmitCapture={event => {
             if (state.kind === 'pending') {
@@ -319,7 +322,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
             </div>
           )}
           {groups.map(group => (
-            <Group key={group.id} index={snapshots.indexOf(group)} peers={peers} media={media} group={group} voice={voice} chat={chat} closeChat={client.closeChat}
+            <Group key={group.id} index={snapshots.indexOf(group)} peers={peers} media={media} group={group} voice={voice} recovering={recovering} chat={chat} closeChat={client.closeChat}
               busy={busy} code={accountCode} send={client.send}>
               {state.notice.kind === 'invite' && state.notice.groupId === group.id && (
                 <div role="status">
@@ -331,7 +334,7 @@ function GroupSession({ publicKey, code, account }: LocalIdentity & { account: A
           ))}
         </fieldset>
         </FileContext.Provider>
-      ) : <p role="status">Connecting to Groups…</p>}
+      ) : !recovering && <p role="status">Connecting to Groups…</p>}
     </div>
   );
 }
@@ -828,12 +831,12 @@ function Direct({ group, send, code, busy, chat, closeChat, index }: {
   );
 }
 
-function Group({ group, send, code, busy, children, voice, media, chat, closeChat, peers, index }: {
+function Group({ group, send, code, busy, children, voice, recovering, media, chat, closeChat, peers, index }: {
   index: number;
   peers: ReadonlySet<string>;
   chat: ChannelState; closeChat: () => void;
   media: GroupMedia;
-  group: GroupSnapshot; send: Send; code: string; busy: boolean; children: React.ReactNode; voice: VoiceSession;
+  group: GroupSnapshot; send: Send; code: string; busy: boolean; children: React.ReactNode; voice: VoiceSession; recovering: boolean;
 }) {
   const { contacts } = useSessionState(contactsStore);
   const groupId = group.id;
@@ -896,7 +899,7 @@ function Group({ group, send, code, busy, children, voice, media, chat, closeCha
           {channel.kind === 'text' && <NotificationControls groupId={groupId} channel={channel} send={send} busy={busy} />}
           {channel.kind === 'text' && <TextChannel busy={busy} group={group} channel={channel} code={code}
             chat={chat} send={send} closeChat={closeChat} />}
-          {group.voiceEnabled && channel.kind === 'voice' && (
+          {group.voiceEnabled && channel.kind === 'voice' && !recovering && (
             'channelId' in voice && voice.channelId === channel.id && voice.groupId === groupId
               ? <span className="groups-online">{voice.kind === 'connected' ? 'Connected' : 'Joining…'}</span>
               : <button className={ghost} disabled={busy} onClick={() => send({ type: 'joinVoice', groupId, channelId: channel.id })}>
@@ -1105,6 +1108,7 @@ function talkPress(event: KeyboardEvent) {
 }
 
 function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: VoiceSnapshot }) {
+  const { contacts } = useSessionState(contactsStore);
   const hold = useRef<HTMLButtonElement>(null);
   const { muted, deafened, pushToTalk, requesting } = snapshot;
   const supported = navigator.mediaDevices?.getSupportedConstraints?.();
@@ -1223,7 +1227,8 @@ function VoiceControls({ engine, snapshot }: { engine: VoiceEngine; snapshot: Vo
       <ShareControls engine={engine} snapshot={snapshot} />
       {snapshot.participants.map(person => {
         const screen = snapshot.screens.find(item => item.identity === person.identity);
-        const name = person.local ? 'You' : person.name || person.identity;
+        const name = person.local ? 'You'
+          : contacts.find(contact => contact.code === person.name)?.name ?? (person.name || person.identity);
         return (
           <div className="groups-row" key={person.identity}>
             <strong>{name}</strong>

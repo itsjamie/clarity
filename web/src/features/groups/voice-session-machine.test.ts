@@ -59,6 +59,23 @@ describe('voice grant lifetime', () => {
     expect(step(idle, { kind: 'due', id: 1 })).toBe(idle);
   });
 
+  it('reports a call whose recovery window ran out', () => {
+    for (const state of [pending, connecting, connected]) {
+      const expired = step(state, { kind: 'expired' });
+      expect(expired).toEqual({ kind: 'releasing', id: 1, reason: 'failure' });
+      expect(step(expired, { kind: 'grant', id: 1 })).toBe(expired);
+      expect(step(expired, { kind: 'expired' })).toBe(expired);
+      expect(step(expired, denied).kind).toBe('failed');
+      expect(step(expired, { kind: 'released' }).kind).toBe('failed');
+    }
+    const waiting = step(pending, { ...denied, busy: true });
+    for (const state of [idle, waiting, step(waiting, { kind: 'due', id: 1 })]) {
+      expect(step(state, { kind: 'expired' }).kind).toBe('failed');
+    }
+    const failed = step(pending, denied);
+    expect(step(failed, { kind: 'expired' })).toBe(failed);
+  });
+
   it('cancels an outstanding grant without opening media', () => {
     const cancelled = step(pending, { kind: 'leave' });
     expect(cancelled.kind).toBe('releasing');

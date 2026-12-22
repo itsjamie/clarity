@@ -803,7 +803,60 @@ describe('Groups route', () => {
     socket.receive({ requestId: 5, result: grant() });
     await vi.dynamicImportSettled();
     expect(audio.start).toHaveBeenCalledOnce();
-    expect(screen.getByText('Reconnect')).toBeVisible();
+    expect(socket.sent[6]).toMatchObject({ command: { type: 'leaveVoice' } });
+    expect(screen.queryByText('Reconnecting voice…')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(/Voice disconnected/);
+  });
+
+  it('keeps the page and unsent text while voice reconnects and after it gives up', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    const field = screen.getByLabelText('Invitation code');
+    fireEvent.change(field, { target: { value: 'unsent' } });
+    vi.useFakeTimers();
+    act(() => audio.changed({ kind: 'failed' }));
+    expect(document.querySelector('fieldset')).toBeEnabled();
+    socket.receive({ requestId: 3, result: voiceSnapshot });
+    expect(screen.getByText('Reconnecting voice…')).toBeVisible();
+    // One status only, and no second way into a call.
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Join voice · Hangout')).toBeNull();
+    expect(screen.getByLabelText('Invitation code')).toBe(field);
+    for (let second = 0; second < 61; second++) {
+      act(() => { vi.advanceTimersByTime(1000); });
+      const { requestId, command } = socket.sent.at(-1) as { requestId: number; command: { type: string } };
+      socket.receive({ requestId, result: command.type === 'joinVoice' ? unavailable : voiceSnapshot });
+    }
+    expect(screen.queryByText('Reconnecting voice…')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(/Voice is busy or unavailable/);
+    expect(screen.getByText('Join voice · Hangout')).toBeEnabled();
+    expect(screen.getByLabelText('Invitation code')).toBe(field);
+    expect(field).toHaveValue('unsent');
+  });
+
+  it('keeps recovering voice when the server is busy during a redial', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    vi.useFakeTimers();
+    act(() => socket.onclose?.({ code: 1006 }));
+    let prior = socket;
+    for (const error of ['unavailable', 'rateLimited']) {
+      act(() => { vi.advanceTimersByTime(4000); });
+      const redial = Socket.current;
+      expect(redial).not.toBe(prior);
+      redial.receive(challenge);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      redial.receive(ready);
+      const { requestId, command } = redial.sent.at(-1) as { requestId: number; command: unknown };
+      expect(command).toEqual({ type: 'list' });
+      redial.receive({ requestId, result: { type: 'error', error } });
+      expect(screen.getByText('Reconnecting voice…')).toBeVisible();
+      prior = redial;
+    }
+    act(() => { vi.advanceTimersByTime(10_000); });
+    expect(Socket.current).not.toBe(prior);
   });
 
   it('stops on media failure, membership loss and unmount', async () => {

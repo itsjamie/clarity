@@ -58,7 +58,7 @@ export class GroupsClient {
     this.#alarm = window.setTimeout(() => {
       if (this.#recovery !== next) return;
       if (next.kind === 'attempting') {
-        this.#fail();
+        this.#giveUp();
         return;
       }
       if (this.#expired()) return;
@@ -71,8 +71,16 @@ export class GroupsClient {
 
   #expired() {
     if (this.#recovery.kind === 'inactive' || remaining(this.#recovery, clock()) > 0) return false;
-    this.#fail();
+    this.#giveUp();
     return true;
+  }
+
+  /** Only voice ran out of time. A usable group session keeps its page. */
+  #giveUp() {
+    if (this.#state.kind !== 'ready' && this.#state.kind !== 'pending') return this.#fail();
+    this.#recover({ kind: 'stop' });
+    this.#voiceEvent({ kind: 'expired' });
+    this.#notify();
   }
 
   #interrupted() {
@@ -109,7 +117,8 @@ export class GroupsClient {
       window.setTimeout(() => this.#voiceEvent({ kind: 'due', id }), joinDelays[attempt - 1]);
     }
     // Join, grant, denial and disconnect are published with their socket transition.
-    if (event.kind === 'leave' || event.kind === 'connected' || event.kind === 'failure' || event.kind === 'due') {
+    if (event.kind === 'leave' || event.kind === 'connected' || event.kind === 'failure' || event.kind === 'due' ||
+        event.kind === 'expired') {
       this.#update(this.#state);
     }
   }
@@ -181,7 +190,8 @@ export class GroupsClient {
   }
 
   async #receive(socket: WebSocket, url: string, identity: Identity, data: unknown) {
-    if (this.#expired()) return;
+    // A group session that outlives recovery still owes this reply its slot.
+    if (this.#expired() && this.#state.kind === 'failed') return;
     if (typeof data !== 'string') return this.#fail();
     const message: unknown = JSON.parse(data);
     if (this.#state.kind === 'connecting' || this.#state.kind === 'authenticating') {
@@ -206,6 +216,11 @@ export class GroupsClient {
     }
     if (!validate(message)) return this.#fail();
     const response = message as GroupResponse;
+    // A busy server refuses the first roster of a redial. Try again within
+    // the recovery window, as for any other interruption.
+    if (this.#state.kind === 'loading' && response.requestId === this.#state.requestId &&
+        this.#recovery.kind !== 'inactive' && response.result.type === 'error' &&
+        (response.result.error === 'unavailable' || response.result.error === 'rateLimited')) return this.#transportLost();
     const next = transition(this.#state, { kind: 'response', response, linked: !!this.actingFor });
     if (next === this.#state) return;
     if (response.requestId === 0) return this.#update(next, response);

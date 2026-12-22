@@ -528,7 +528,8 @@ system decides where audio goes when you unplug a headset.
 - Adjust each person's volume or use **Mute for me** to silence only
   that participant. A personal block prevents joining the same channel.
 - Switching channels starts muted. If an established connection drops,
-  Clarity retries for up to one minute. Each retry checks access and
+  Clarity retries for up to one minute. You can keep reading and writing
+  messages while Groups itself stays connected. Each retry checks access and
   obtains a new ticket. Rejoining never starts your microphone. Deafen,
   push-to-talk mode, devices, processing options, individual mute and
   volumes stay in memory for this Groups view. Press the talk key again
