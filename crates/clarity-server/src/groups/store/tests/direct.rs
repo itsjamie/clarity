@@ -207,6 +207,26 @@ fn a_request_to_someone_who_blocked_you_waits_like_any_other() {
 }
 
 #[test]
+fn blocking_the_sender_of_a_pending_request_does_not_reveal_the_block() {
+    let mut db = Store::memory();
+    let g = db.create();
+    db.add(2, &g);
+    db.act(2, request(&g, 1)).unwrap();
+    let before = db.groups(2);
+    db.act(1, Block { code: identity(2) }).unwrap();
+    assert_eq!(db.groups(2), before);
+    assert_eq!(db.groups(1).len(), 1);
+    db.act(1, Unblock { code: identity(2) }).unwrap();
+    assert_eq!(db.groups(1).len(), 2);
+    // A sender who blocks the recipient withdraws the request.
+    db.act(2, Block { code: identity(1) }).unwrap();
+    db.act(2, Unblock { code: identity(1) }).unwrap();
+    for n in [1, 2] {
+        assert_eq!(db.groups(n).len(), 1);
+    }
+}
+
+#[test]
 fn hidden_requests_from_blocked_people_leave_room_for_others() {
     let mut db = Store::memory();
     // One group cannot hold enough members to reach the request limit.
@@ -262,7 +282,7 @@ fn linked_signer_cannot_dismiss_hidden_requests() {
 }
 
 #[test]
-fn revoked_banned_and_blocked_signers_lose_pending_requests() {
+fn revocation_and_bans_cancel_requests_while_a_signer_block_hides_them() {
     let mut db = Store::memory();
     let g = db.create();
     db.add(2, &g);

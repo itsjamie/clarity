@@ -141,10 +141,11 @@ Under **Groups**, choose **Request DM** by a member of a shared group.
 Check their friend code first. The other person sees the requesting
 account's code and can accept or decline. The sender can cancel. Requests
 carry no message text and grant no access to history. Leaving the source
-group, blocking the other account or revoking the issuing device cancels
-a pending request. Recovery cancels requests sent by the old controller.
-A request to someone who blocked you stays pending without an answer. They
-do not see it unless they remove the block while it is still pending.
+group or revoking the issuing device cancels a pending request. So does
+blocking the person you asked. Recovery cancels requests sent by the old
+controller. A request to someone who blocks you, before or after you send
+it, stays pending without an answer. They do not see it unless they remove
+the block while it is still pending.
 
 After acceptance, choose **Open DM**. Both accounts and their authorized
 devices can use the same history, unread counts, editing and deletion as
@@ -413,6 +414,8 @@ changing it. The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 16 keeps a pending DM request when its recipient blocks the sender.
 
 Schema 15 stores attachments and previews in the same SQLite database
 as messages. Upgrade the server first after taking a consistent backup.

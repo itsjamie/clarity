@@ -249,7 +249,7 @@ bash scripts/test-recovery-compose.sh clarity-share:ci
 ```
 
 CI runs this against the container build. It migrates synthetic schema 14
-data, takes a live schema 15 snapshot with a text attachment, encrypts it
+data, takes a live schema 16 snapshot with a text attachment, encrypts it
 using a disposable passphrase and restores it into a fresh volume. Each
 startup checks readiness and the selected mount. A second snapshot checks
 history, owner, moderator, ban and file bytes. The isolated app runs with

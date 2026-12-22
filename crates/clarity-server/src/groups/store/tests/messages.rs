@@ -612,7 +612,14 @@ fn snapshot_upgrade_failure_and_rollback_keep_v14_history_and_access() {
     db.act(1, chat.post("prior version")).unwrap();
     let history = db.act(2, chat.history(None)).unwrap();
     db.0.execute_batch(
-        "DROP TRIGGER clear_attachment; DROP TABLE attachments; PRAGMA user_version=14;",
+        "DROP TRIGGER clear_attachment; DROP TABLE attachments;
+DROP TRIGGER cancel_blocked_requests;
+CREATE TRIGGER cancel_blocked_requests AFTER INSERT ON blocks BEGIN
+    DELETE FROM direct_requests WHERE
+        (NEW.account=recipient AND NEW.target IN (sender,signer)) OR
+        (NEW.account IN (sender,signer) AND NEW.target=recipient);
+END;
+PRAGMA user_version=14;",
     )
     .unwrap();
     let digest = backup(&live, &archive).unwrap();
