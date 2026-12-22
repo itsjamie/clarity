@@ -182,6 +182,8 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
           return transient && command.type === 'postMessage' ? { kind: 'retry', post: command } : chat;
         }
         if (chat.kind !== 'page' && chat.kind !== 'interrupted') return closed;
+        // The server refused the search terms, not the channel.
+        if (result.error === 'invalid' && command.type === 'searchMessages') return chat;
         if (transient) return { kind: 'interrupted', query: command, lastSent: chat.lastSent };
         // Someone deleted the message this page was read from.
         if (result.error === 'notFound' && command.before !== undefined) {
@@ -210,6 +212,12 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
     }
   }
   return !target || canRead(next.groups, target) ? chat : closed;
+}
+
+/** The server rejects control characters in a search. Pasted text can hold
+ * tabs, so treat them as spaces. An empty term is not a search. */
+export function searchTerm(input: string) {
+  return input.replace(/\p{Cc}+/gu, ' ').trim();
 }
 
 export function validMessage(body: string) {

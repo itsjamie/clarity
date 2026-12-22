@@ -18,7 +18,7 @@ import { mediaTransition, type MediaState } from '@/features/groups/media-machin
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
-import { activeConversation, draftText, reactionCommand, chooseReply, resolveReply, editTransition, validMessage, type ChannelState, type Draft } from '@/features/groups/channel-machine';
+import { activeConversation, draftText, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState, type Draft } from '@/features/groups/channel-machine';
 import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
@@ -707,7 +707,7 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         </div> : <form className="groups-row" role="search" autoComplete="off" key={channelId} onSubmit={event => {
           event.preventDefault();
           const value = new FormData(event.currentTarget).get('term');
-          const query = typeof value === 'string' ? value.trim() : '';
+          const query = typeof value === 'string' ? searchTerm(value) : '';
           if (!busy && query) send({ type: 'searchMessages', groupId, channelId, query });
         }}>
           <label className="shell-field">Search messages

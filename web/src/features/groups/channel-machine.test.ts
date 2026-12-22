@@ -1,4 +1,4 @@
-import { draftText, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, validMessage, type ChannelState } from './channel-machine';
+import { draftText, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, searchTerm, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -192,6 +192,21 @@ describe('channel messages', () => {
     expect(unreadRefresh(visible, pending, pushed)).toBeUndefined();
     expect(unreadRefresh(visible, pushed, next)).toBe(chat.query);
     expect(unreadRefresh({ ...visible, page: { ...visible.page, hasOlder: true } }, pushed, next)).toBeUndefined();
+  });
+
+  it('keeps the open chat when the server refuses a search term', () => {
+    const invalid: GroupResponse = { requestId: 2, result: { type: 'error', error: 'invalid' } };
+    const open = channelAfter(closed, transition(ready, { kind: 'request', command: history, requestId: 2 }), ready, reply());
+    const search = { ...history, type: 'searchMessages', query: 'game' } as const;
+    const searching = transition(ready, { kind: 'request', command: search, requestId: 2 });
+    expect(channelAfter(open, searching, ready, invalid)).toBe(open);
+    const reading = transition(ready, { kind: 'request', command: history, requestId: 2 });
+    expect(channelAfter(open, reading, ready, invalid)).toEqual(closed);
+  });
+
+  it('searches pasted text without the control characters the server refuses', () => {
+    expect(searchTerm(' foo\tbar\u0000 ')).toBe('foo bar');
+    expect(searchTerm('\t \n')).toBe('');
   });
 
   it('retains search on refresh and never marks a filtered page read', () => {
