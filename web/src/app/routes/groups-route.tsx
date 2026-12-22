@@ -50,37 +50,49 @@ export function GroupsRoute() {
 
 interface LocalIdentity { publicKey: string; code: string }
 
+/** Own uses this device's account. Linked and recovered act for another
+ * primary key. Only storage uses the text form. */
+type Selection = { kind: 'own' } | { kind: 'linked' | 'recovered'; primary: string };
+const recoveredPrefix = 'recovered:';
+
+function parseSelection(stored: string | null): Selection {
+  if (!stored) return { kind: 'own' };
+  return stored.startsWith(recoveredPrefix)
+    ? { kind: 'recovered', primary: stored.slice(recoveredPrefix.length) } : { kind: 'linked', primary: stored };
+}
+
 function Groups({ publicKey, code }: LocalIdentity) {
   const storageKey = 'clarity:groups:primary:' + publicKey;
   const [selection, setSelection] = useState(() => {
-    try { return window.localStorage.getItem(storageKey); }
-    catch { return null; }
+    try { return parseSelection(window.localStorage.getItem(storageKey)); }
+    catch { return parseSelection(null); }
   });
-  function select(key: string | null, controller = false) {
-    if (key && !/^[A-Za-z0-9+/]{43}=$/u.test(key)) {
+  function select(key: string, controller = false) {
+    if (!/^[A-Za-z0-9+/]{43}=$/u.test(key)) {
       window.alert('Enter the full public key from your primary device.');
       return false;
     }
-    const value = controller && key ? 'recovered:' + key : key;
-    setSelection(value);
+    store({ kind: controller ? 'recovered' : 'linked', primary: key });
+    return true;
+  }
+  function store(next: Selection) {
+    setSelection(next);
     try {
-      if (value) window.localStorage.setItem(storageKey, value);
-      else window.localStorage.removeItem(storageKey);
+      if (next.kind === 'own') window.localStorage.removeItem(storageKey);
+      else window.localStorage.setItem(storageKey, (next.kind === 'recovered' ? recoveredPrefix : '') + next.primary);
     } catch {
       window.alert('This browser could not save the account selection. Keep the original group public key and check the selected account after reloading.');
     }
-    return true;
   }
-  if (selection) {
-    const mode = selection.startsWith('recovered:') ? 'recovered' : 'linked';
-    const primary = selection.replace(/^recovered:/u, '');
+  if (selection.kind !== 'own') {
+    const { kind: mode, primary } = selection;
     return (
       <>
         <div className="groups-row">
           <span>{mode === 'linked' ? 'Using a linked identity for Groups only' : 'Recovered group identity'}</span>
-          <button className={ghost} onClick={() => select(null)}>Use this device instead</button>
+          <button className={ghost} onClick={() => store({ kind: 'own' })}>Use this device instead</button>
         </div>
-        <LinkedGroups key={selection} publicKey={publicKey} code={code} primary={primary} mode={mode} />
+        <LinkedGroups key={mode + primary} publicKey={publicKey} code={code} primary={primary} mode={mode} />
       </>
     );
   }
