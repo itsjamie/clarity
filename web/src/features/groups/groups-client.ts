@@ -5,7 +5,7 @@ import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState, type LocalCommand } from './groups-machine';
-import { channelAfter, latestQuery, unreadRefresh, type ChannelState } from './channel-machine';
+import { channelAfter, missedRefresh, latestQuery, unreadRefresh, type ChannelState } from './channel-machine';
 import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
 import { joinDelays, voiceAvailable, voiceTransition, type VoiceEvent, type VoiceSession, type VoiceTarget } from './voice-session-machine';
 
@@ -328,6 +328,9 @@ export class GroupsClient {
     const prior = this.#state;
     const previousChat = this.#chat;
     this.#chat = channelAfter(this.#chat, prior, state, response);
+    if (state.kind === 'ready' && prior.kind === 'pending' && missedRefresh(previousChat, prior, response)) {
+      state = { ...state, notice: prior.notice };
+    }
     // Only the matching history retry can resolve a refresh or expired cursor warning.
     if (previousChat.kind === 'interrupted' && this.#chat.kind === 'page' &&
         this.#chat.query === previousChat.query && state.kind === 'ready' && state.notice.kind === 'error' &&

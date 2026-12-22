@@ -207,8 +207,10 @@ impl RefreshHint {
 /// page and a focused view of the final post's lower edge, including
 /// attachments, expanded previews and reactions. An explicit mark can
 /// cover unread posts on earlier pages. Pending owns a unique receiver.
-/// Only a matching channel and ack enter Ready. Transient failure clears
-/// history and enters Retry, preserving an unconfirmed post's nonce and
+/// Only a matching channel and ack enter Ready. A timed refresh the server
+/// refuses for now returns to Ready with its page and any open edit, and the
+/// timer tries again. Other transient failures and a lost socket clear
+/// history and enter Retry, preserving an unconfirmed post's nonce and
 /// exact draft. Edits and confirmed deletes require the current revision.
 /// A mutation success returns to latest without touching the draft.
 /// Retry after a failed mark, edit or delete reads fresh history instead.
@@ -624,13 +626,15 @@ impl Conversation {
     fn lost(&mut self, now: Instant) {
         if matches!(self.state, State::Pending { .. }) {
             self.finish(Err(GroupError::Unavailable), now);
-        } else if matches!(self.state, State::Ready { .. }) {
+        }
+        if let State::Ready { page, .. } = &self.state {
+            let request = page.fetch(page.before.clone());
             self.change.cancel();
             self.state = if self.access == Access::Archive {
                 State::Denied(GroupError::Unavailable)
             } else {
                 State::Retry {
-                    request: Request::Read(None),
+                    request,
                     error: GroupError::Unavailable,
                 }
             };
@@ -732,15 +736,19 @@ impl Conversation {
                     error,
                 }
             }
+            Err(GroupError::Unavailable | GroupError::RateLimited)
+                if self.access == Access::Writable && matches!(request, Request::Refresh) =>
+            {
+                State::Ready {
+                    page: previous.expect("refresh requires a page"),
+                    due: now + REFRESH,
+                }
+            }
             Err(error @ (GroupError::Unavailable | GroupError::RateLimited))
                 if self.access == Access::Writable =>
             {
                 self.change.cancel();
                 let request = match request {
-                    Request::Refresh => {
-                        let page = previous.expect("refresh requires a page");
-                        page.fetch(page.before.clone())
-                    }
                     Request::Mark(_) | Request::Apply(_) | Request::React(..) => {
                         Request::Read(None)
                     }
@@ -1041,7 +1049,7 @@ impl Conversation {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     pub(super) fn reply(ack: Option<&str>) -> Reply {
@@ -1065,7 +1073,7 @@ mod tests {
         })
     }
 
-    pub(super) fn open() -> Box<Conversation> {
+    pub(in super::super) fn open() -> Box<Conversation> {
         let mut chat = Chat::Closed;
         chat.toggle("group", "text");
         let Chat::Open(mut c) = chat else { panic!() };
@@ -1432,7 +1440,30 @@ mod tests {
     }
 
     #[test]
-    fn failed_refresh_retries_the_displayed_search_cursor() {
+    fn a_busy_timed_refresh_keeps_the_page_and_an_open_edit() {
+        for error in [GroupError::Unavailable, GroupError::RateLimited] {
+            let mut c = open();
+            let now = Instant::now();
+            let State::Ready { page, .. } = &c.state else {
+                panic!()
+            };
+            let message = page.messages[0].clone();
+            c.change = Change::editing(&message, "half done");
+            c.begin(Request::Refresh, oneshot::channel().1).unwrap();
+            c.finish(Err(error), now);
+            assert!(!c.change.idle());
+            assert!(matches!(&c.state, State::Ready { page, due }
+                if page.messages[0].id == message.id && *due == now + REFRESH));
+            // Losing the socket is not a busy server.
+            c.begin(Request::Refresh, oneshot::channel().1).unwrap();
+            c.lost(now);
+            assert!(c.change.idle());
+            assert!(matches!(c.state, State::Retry { .. }));
+        }
+    }
+
+    #[test]
+    fn a_refresh_lost_with_its_socket_retries_the_displayed_search_cursor() {
         let mut c = open();
         let query = Request::Search("hello".into(), Some("old".into()));
         c.begin(query.clone(), oneshot::channel().1).unwrap();
@@ -1440,7 +1471,7 @@ mod tests {
         assert!(matches!(c.begin(Request::Refresh, oneshot::channel().1),
             Some(GroupCommand::SearchMessages { query, before: Some(id), .. })
                 if query == "hello" && id == "old"));
-        c.finish(Err(GroupError::Unavailable), Instant::now());
+        c.lost(Instant::now());
         assert!(matches!(&c.state, State::Retry { request, .. } if request == &query));
         c.begin(query, oneshot::channel().1).unwrap();
         c.finish(reply(None), Instant::now());

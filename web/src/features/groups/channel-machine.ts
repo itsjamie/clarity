@@ -66,7 +66,8 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * Search pages retain the filter during refresh and pagination and never mark read.
  * Query identity anchors the scroll position. Explicit navigation supplies a
  * fresh query, while polling and in-place updates retain the current query.
- * A transient failure of a refresh or navigation enters interrupted. Only
+ * A transient failure of a background refresh keeps the page, with any open
+ * message editor, for the next poll. One of a navigation enters interrupted. Only
  * the requested query and composer key survive. Explicit retry restores the page or
  * stays interrupted. A history or search cursor that no longer exists also
  * enters interrupted, retrying the latest page instead. A read without a
@@ -142,6 +143,14 @@ function accessChanged(before: GroupSnapshot[], after: GroupSnapshot[], target: 
     current?.members.some(member => member.blocked && !previous?.members.some(old => old.code === member.code && old.blocked));
 }
 
+/** A poll or unread refresh reuses the page's own query. When the server is
+ * busy it changes nothing, and the next poll tries again. */
+export function missedRefresh(chat: ChannelState, prior: GroupsState, response?: GroupResponse) {
+  return chat.kind === 'page' && prior.kind === 'pending' && prior.command === chat.query &&
+    response?.requestId === prior.requestId && response.result.type === 'error' &&
+    (response.result.error === 'unavailable' || response.result.error === 'rateLimited');
+}
+
 export function channelAfter(chat: ChannelState, prior: GroupsState, next: GroupsState,
   response?: GroupResponse): ChannelState {
   const closed = { kind: 'closed' } as const;
@@ -177,6 +186,7 @@ export function channelAfter(chat: ChannelState, prior: GroupsState, next: Group
       if (!canRead(next.groups, command)) return closed;
       if (result.type === 'error') {
         if (result.error === 'forbidden') return closed;
+        if (missedRefresh(chat, prior, response)) return chat;
         const transient = result.error === 'unavailable' || result.error === 'rateLimited';
         if (command.type !== 'history' && command.type !== 'searchMessages') {
           return transient && command.type === 'postMessage' ? { kind: 'retry', post: command } : chat;

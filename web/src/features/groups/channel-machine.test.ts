@@ -1,4 +1,4 @@
-import { draftText, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, searchTerm, validMessage, type ChannelState } from './channel-machine';
+import { draftText, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, missedRefresh, searchTerm, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -17,14 +17,31 @@ const reply = (ack?: string): GroupResponse => ({
 });
 
 describe('channel messages', () => {
-  it('drops history on interrupted refresh and restores only the same composer on retry', () => {
+  it('keeps the page through a busy background refresh and only then', () => {
+    const open = channelAfter(closed, request(history), ready, reply());
+    const failure = (error: 'unavailable' | 'rateLimited' | 'forbidden'): GroupResponse =>
+      ({ requestId: 2, result: { type: 'error', error } });
+    if (open.kind !== 'page') throw Error('Expected a page');
+    const poll = transition(ready, { kind: 'request', command: open.query, requestId: 2 });
+    for (const error of ['unavailable', 'rateLimited'] as const) {
+      expect(channelAfter(open, poll, ready, failure(error))).toBe(open);
+      // Latest messages is a fresh query for the same page.
+      expect(missedRefresh(open, request({ ...history }), failure(error))).toBe(false);
+      expect(missedRefresh(open, poll, { ...failure(error), requestId: 3 })).toBe(false);
+    }
+    expect(missedRefresh(open, poll, reply())).toBe(false);
+    expect(channelAfter(open, poll, ready, failure('forbidden'))).toEqual(closed);
+  });
+
+  it('drops history on interrupted navigation and restores only the same composer on retry', () => {
     const sent = channelAfter(closed, request(post), ready, reply(post.nonce));
     for (const query of [history, { ...history, type: 'searchMessages', query: 'hello', before: 'cursor' }] as const) {
       const pending = transition(ready, { kind: 'request', command: query, requestId: 2 });
       const open = channelAfter(sent, pending, ready, reply());
+      const navigate = transition(ready, { kind: 'request', command: { ...query }, requestId: 2 });
       const failure = (error: 'unavailable' | 'rateLimited' | 'forbidden'): GroupResponse =>
         ({ requestId: 2, result: { type: 'error', error } });
-      const interrupted = channelAfter(open, pending, ready, failure('unavailable'));
+      const interrupted = channelAfter(open, navigate, ready, failure('unavailable'));
       expect(interrupted).toStrictEqual({ kind: 'interrupted', query, lastSent: post.nonce });
       expect(channelAfter(interrupted, pending, ready, failure('rateLimited'))).toEqual(interrupted);
       expect(channelAfter(interrupted, pending, ready, reply())).toEqual(open);

@@ -49,6 +49,14 @@ impl Change {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn editing(message: &ChannelMessage, body: &str) -> Self {
+        Self::Editing {
+            target: Target::own(message, &message.author).expect("an editable message"),
+            body: body.into(),
+        }
+    }
+
     pub(super) fn idle(&self) -> bool {
         matches!(self, Self::Idle)
     }

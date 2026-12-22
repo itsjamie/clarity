@@ -77,7 +77,7 @@ describe('Groups route', () => {
     vi.spyOn(identityStore, 'sign').mockResolvedValue(new Uint8Array([1]));
   });
 
-  it('keeps an unsent draft through a throttled roster refresh without keeping stale history', async () => {
+  it('keeps the page through a throttled poll and the draft through throttled navigation', async () => {
     const { unmount } = render(<GroupsRoute />);
     const socket = Socket.current;
     socket.receive(challenge);
@@ -91,22 +91,29 @@ describe('Groups route', () => {
     roster(1, 0);
     fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
     const target = { groupId: 'g', channelId: 't' };
-    const message = { author: 'peer', id: 'm', body: 'Old history', sentAt: 100 };
+    const message = { author: identity.friendCode, id: 'm', body: 'Old history', sentAt: 100, revision: 0 };
     const page = { type: 'messages', ...target, messages: [message], hasOlder: false };
     socket.receive({ requestId: 2, result: { type: 'ok', reply: page } });
     expect(screen.getByText('Old history')).toBeVisible();
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Unsent' } });
+    fireEvent.click(screen.getByText('Edit message'));
+    fireEvent.change(screen.getByLabelText('Edit message'), { target: { value: 'half done' } });
     roster(0, 1);
     expect(socket.sent.at(-1)).toMatchObject({ requestId: 3, command: { type: 'history', ...target } });
     socket.receive({ requestId: 3, result: { type: 'error', error: 'rateLimited' } });
+    expect(screen.getByLabelText('Edit message')).toHaveValue('half done');
+    expect(screen.queryByText(/Too many requests/)).toBeNull();
+    expect(screen.getByText('Send')).toBeEnabled();
+    fireEvent.click(screen.getByText('Latest messages'));
+    socket.receive({ requestId: 4, result: { type: 'error', error: 'rateLimited' } });
     expect(screen.queryByText('Old history')).toBeNull();
     expect(screen.queryByDisplayValue('Unsent')).toBeInTheDocument();
     expect(screen.getByText(/Too many requests/)).toBeVisible();
     expect(screen.getByText('Send')).toBeDisabled();
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Still typing' } });
     fireEvent.click(screen.getByText('Retry history'));
-    expect(socket.sent.at(-1)).toMatchObject({ requestId: 4, command: { type: 'history', ...target } });
-    socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, messages: [] } } });
+    expect(socket.sent.at(-1)).toMatchObject({ requestId: 5, command: { type: 'history', ...target } });
+    socket.receive({ requestId: 5, result: { type: 'ok', reply: { ...page, messages: [] } } });
     expect(screen.getByLabelText('Message')).toHaveValue('Still typing');
     expect(screen.getByText('Send')).toBeEnabled();
     expect(screen.queryByText('Retry history')).toBeNull();

@@ -409,7 +409,7 @@ There is no automatic redial. The next user action can open a new socket.
 **Private group session, `GroupsState`** (`web/src/features/groups/groups-machine.ts`)
 
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data.
-- Choosing a primary key remounts the client for that account and site. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
+- Choosing a primary key remounts the client for that account and site. [PrimaryKey](../web/src/features/groups/primary-key.ts) moves from checking to resolved with the account code, or to invalid. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
 - A matching issue request displays the recovery secret only in memory until dismissal, a mutation, loss of membership or disconnect. A matching own-account recovery reply enters terminal `recovered`, closes the socket and mounts a new session under the original account public key. The server checks controller authority independently of the selected UI mode.
 - Only matching block, unblock or list-blocks replies show the selected account's private block list. The list survives ordinary refresh and membership loss until dismissal, another command, disconnect or account switch.
 - Only `ready` and `pending` apply snapshot zero. It retires invalidated secrets without completing a command or extending its deadline.
@@ -590,8 +590,9 @@ There is no automatic redial. The next user action can open a new socket.
   position. A finished upload reloads only an open latest page, never an
   older page or search. Explicit navigation replaces the query even when
   its fields match. Older starts at the top, Latest and fresh searches at the bottom.
-  If a poll, unread refresh or navigation is rate limited or temporarily
-  unavailable, Interrupted retains the requested query and last sent nonce.
+  A poll or unread refresh that is rate limited or temporarily unavailable
+  keeps the page and any open message editor, and the next poll tries again.
+  If navigation fails this way, Interrupted retains the requested query and last sent nonce.
   It drops the page, read marker and previews. Typing can
   continue, but polling and sending stop. Retry history requests only that
   query. Success restores the page and dismisses the transient warning.
@@ -630,7 +631,8 @@ There is no automatic redial. The next user action can open a new socket.
   supersedes unread counts and survives later pushes until the reply.
   Older pages, searches and archives ignore both hints. The normal
   timer repeats the displayed filter and cursor on writable conversations.
-  A transient refresh failure saves that exact query for Retry.
+  A busy or rate-limited timer refresh keeps the page and any open edit
+  until the next one. A socket lost meanwhile saves that exact query for Retry.
   Each page carries a one-use Position. Explicit navigation and an
   acknowledged send enter Reset only on the matching reply. The first
   render resets the conversation's scroll area and consumes Reset into
@@ -798,7 +800,8 @@ There is no automatic redial. The next user action can open a new socket.
   Deafen moves Listening to Deafened or Sending to Paused with a silent
   sender. Undeafen restores only listening. A new call never reuses media.
   Heartbeat moves Ready to Waiting on ping and returns only for a matching
-  pong before expiry. Timeout and transport loss retire the media. A Leave
+  pong before expiry. Time spent handling input extends that expiry, since a
+  pong cannot be read meanwhile. Timeout and transport loss retire the media. A Leave
   that asks for a reconnection counts as transport loss. Any other Leave ends the call.
   Neither side silently retries microphone capture. A relay-only join
   applies to both GStreamer transports for the life of this connection.
