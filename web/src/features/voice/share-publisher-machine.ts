@@ -5,7 +5,9 @@ type Active = { ticket: symbol; error?: string };
  * capture. A cancelled switch leaves the original running. Accepting the
  * picker retires it and starts publication under the new ticket. Success
  * goes live; pause/resume retain the published source. Stop or capture end
- * returns to idle; capture/publication failure allows retry. Dispose is
+ * returns to idle; capture/publication failure allows retry. If the original
+ * ends or fails while a switch is choosing, the open picker becomes the
+ * request for a new share. Dispose is
  * terminal. A stale picker, publication or ended event cannot own a new share.
  */
 export type ShareState =
@@ -39,11 +41,13 @@ export function transition(state: ShareState, event: Event): ShareState {
     case 'pause': return state.kind === 'live' ? { ...state, kind: 'paused' } : state;
     case 'resume': return state.kind === 'paused' ? { ...state, kind: 'live' } : state;
     case 'ended':
+      if (state.kind === 'switching' && state.ticket === event.ticket) return { kind: 'requesting', ticket: state.next };
       return 'ticket' in state && state.ticket === event.ticket ? { kind: 'idle' } : state;
     case 'failed':
       if (state.kind === 'switching' && state.next === event.ticket) {
         return { kind: 'live', ticket: state.ticket, error: event.error };
       }
+      if (state.kind === 'switching' && state.ticket === event.ticket) return { kind: 'requesting', ticket: state.next };
       return 'ticket' in state && state.ticket === event.ticket
         ? { kind: 'failed', error: event.error } : state;
   }

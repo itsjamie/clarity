@@ -52,6 +52,26 @@ it('waits for a slow choice in the picker but not for a stuck publication', asyn
   expect(video.stop).toHaveBeenCalled();
 });
 
+it('publishes the new source when the old window closes while choosing', async () => {
+  const { publisher, video, getDisplayMedia, publishTrack, unpublishTrack } = setup();
+  await publisher.start('text', false);
+  const next = Object.assign(new EventTarget(), { contentHint: '', getSettings: () => ({}), stop: vi.fn(), enabled: true });
+  let choose!: () => void;
+  getDisplayMedia.mockReturnValueOnce(new Promise(resolve => {
+    choose = () => resolve({ getTracks: () => [next], getVideoTracks: () => [next], getAudioTracks: () => [] });
+  }));
+  const pending = publisher.start('text', false);
+  video.dispatchEvent(new Event('ended'));
+  expect(video.stop).toHaveBeenCalled();
+  expect(publisher.snapshot.kind).toBe('requesting');
+  choose();
+  await pending;
+  expect(publisher.snapshot.kind).toBe('live');
+  expect(unpublishTrack).toHaveBeenCalledWith(video);
+  expect(publishTrack).toHaveBeenLastCalledWith(next, expect.anything());
+  expect(next.stop).not.toHaveBeenCalled();
+});
+
 it('withdraws late video publication and never sends audio after stop', async () => {
   const { publisher, video, sound, publishTrack, unpublishTrack } = setup();
   let finish!: () => void;

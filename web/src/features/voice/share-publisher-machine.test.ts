@@ -31,8 +31,20 @@ describe('share publisher machine', () => {
     expect(step(replacement, { kind: 'failed', ticket, error: 'late' })).toBe(replacement);
   });
 
+  it('keeps the open picker when the original ends or fails while switching', () => {
+    for (const event of [{ kind: 'ended', ticket }, { kind: 'failed', ticket, error: 'lost' }] as const) {
+      const state = step(switching, event);
+      expect(state).toEqual({ kind: 'requesting', ticket: next });
+      expect(step(state, { kind: 'selected', ticket: next })).toBe(state);
+      expect(step(state, { kind: 'published', ticket: next })).toMatchObject({ kind: 'live', ticket: next });
+      expect(step(state, { kind: 'failed', ticket: next, error: 'cancel' })).toEqual({ kind: 'failed', error: 'cancel' });
+    }
+    expect(step(switching, { kind: 'stop' })).toEqual({ kind: 'idle' });
+    expect(step(switching, { kind: 'dispose' }).kind).toBe('disposed');
+  });
+
   it('allows retries after failure, stop and capture loss, but never disposal', () => {
-    for (const state of [requesting, live, switching, paused]) {
+    for (const state of [requesting, live, paused]) {
       const failed: ShareState = step(state, { kind: 'failed', ticket, error: 'lost' });
       expect(failed).toEqual({ kind: 'failed', error: 'lost' });
       expect(step(failed, start)).toEqual(requesting);
