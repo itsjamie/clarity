@@ -223,11 +223,12 @@ impl RefreshHint {
 /// cover unread posts on earlier pages. Pending owns a unique receiver.
 /// Only a matching channel and ack enter Ready. A timed refresh the server
 /// refuses for now returns to Ready with its page and any open edit, and the
-/// timer tries again. So does a read marker, which waits for that refresh. Other transient failures and a lost socket clear
-/// history and enter Retry, preserving an unconfirmed post's nonce and
-/// exact draft. Edits and confirmed deletes require the current revision.
+/// timer tries again. So does a refused read marker, even for a message
+/// deleted meanwhile. Automatic marking waits for that refresh. Other
+/// transient failures and a lost socket clear history and enter Retry,
+/// preserving an unconfirmed post's nonce and exact draft. Edits and confirmed deletes require the current revision.
 /// A mutation success returns to latest without touching the draft.
-/// Retry after a rejected mark reads fresh history instead, and after a failed
+/// Retry after an interrupted or malformed mark reads fresh history instead, and after a failed
 /// edit or delete the page it was made from, where an open edit resumes.
 /// So does a rejected reply, reaction or page cursor whose message changed
 /// or was deleted, keeping the draft. The reply choice stays pinned to the
@@ -760,6 +761,20 @@ impl Conversation {
                     page,
                 }
             }
+            // Often sent without the user asking, so it must not take the
+            // history away. Its message may just have been deleted.
+            Err(
+                GroupError::Unavailable
+                | GroupError::RateLimited
+                | GroupError::Conflict
+                | GroupError::NotFound,
+            ) if matches!(request, Request::Mark(_)) && previous.is_some() => State::Ready {
+                page: Page {
+                    auto_mark: AutoMark::Paused,
+                    ..previous.expect("checked above")
+                },
+                due: now + REFRESH,
+            },
             Err(error @ (GroupError::Conflict | GroupError::NotFound))
                 if self.access == Access::Writable
                     && (before.is_some()
@@ -782,19 +797,6 @@ impl Conversation {
                     due: now + REFRESH,
                 }
             }
-            // Often sent without the user asking, so it must not take the
-            // history away either.
-            Err(GroupError::Unavailable | GroupError::RateLimited)
-                if matches!(request, Request::Mark(_)) && previous.is_some() =>
-            {
-                State::Ready {
-                    page: Page {
-                        auto_mark: AutoMark::Paused,
-                        ..previous.expect("checked above")
-                    },
-                    due: now + REFRESH,
-                }
-            }
             Err(error @ (GroupError::Unavailable | GroupError::RateLimited))
                 if self.access == Access::Writable =>
             {
@@ -804,7 +806,7 @@ impl Conversation {
                     Request::Apply(_) => {
                         previous.map_or(Request::Read(None), |page| page.fetch(page.before.clone()))
                     }
-                    Request::Mark(_) | Request::React(..) => Request::Read(None),
+                    Request::React(..) => Request::Read(None),
                     other => other,
                 };
                 State::Retry { request, error }
@@ -1076,7 +1078,13 @@ impl Conversation {
             }
             ui.small(format!("{} / 1500 bytes", self.draft.len()));
         });
+        // A dialog's backdrop is a layer above this one.
+        let covered = ui
+            .ctx()
+            .layer_id_at(scroll.inner_rect.center())
+            .is_some_and(|top| top.order > ui.layer_id().order);
         let focused = ui.is_enabled()
+            && !covered
             && !ui.ctx().will_discard()
             && ui.input(|i| {
                 i.raw.focused
@@ -1210,7 +1218,6 @@ pub(super) mod tests {
         for (request, before) in [
             (Request::Send("n".into()), None),
             (Request::React("old".into(), 0, Reaction::Like), None),
-            (Request::Mark("old".into()), None),
             (Request::Read(older()), None),
             (Request::Search("hello".into(), older()), None),
             (Request::Refresh, older()),
@@ -2021,6 +2028,46 @@ pub(super) mod tests {
         );
         assert!(draw(&mut c, 800.0).0.is_none());
         assert!(matches!(draw(&mut c, 800.0).0, Some(Request::Mark(id)) if id == "old"));
+        // A dialog above it hides the tail, so nothing is read behind it.
+        let cover = || {
+            egui::Area::new("scrim".into())
+                .order(egui::Order::Middle)
+                .fixed_pos(egui::Pos2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.allocate_rect(ui.ctx().content_rect(), egui::Sense::click());
+                });
+        };
+        let covered = |c: &mut Conversation| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(640.0);
+                    action = c.panel(
+                        ui,
+                        &contacts,
+                        "me",
+                        now,
+                        (&groups[0], &groups[0].channels[0]),
+                        &mut None,
+                    );
+                    cover();
+                },
+            );
+            output.textures_delta.clear();
+            action
+        };
+        // egui measures a new dialog in one frame and places it in the next.
+        covered(&mut c);
+        covered(&mut c);
+        let before = c.tail_seen;
+        assert!(covered(&mut c).is_none());
+        assert_eq!(c.tail_seen, before);
+        draw(&mut c, 800.0);
+        assert!(matches!(draw(&mut c, 800.0).0, Some(Request::Mark(_))));
         // Only a tail in view counts as reading, and only while it stays there.
         let seen = c.tail_seen.unwrap();
         draw(&mut c, caption.top());
@@ -2131,8 +2178,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_busy_server_refusing_a_read_marker_keeps_the_page_without_looping() {
-        for error in [GroupError::RateLimited, GroupError::Unavailable] {
+    fn a_refused_read_marker_keeps_the_page_without_looping() {
+        for error in [
+            GroupError::RateLimited,
+            GroupError::Unavailable,
+            GroupError::NotFound,
+            GroupError::Conflict,
+        ] {
             let mut c = unread();
             let now = Instant::now();
             let mark = c.auto_mark(true, true).unwrap();

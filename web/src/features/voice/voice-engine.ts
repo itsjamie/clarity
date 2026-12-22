@@ -408,14 +408,16 @@ export class VoiceEngine {
       const { input } = this.#preferences;
       const present = inputs(devices);
       const before = inputs(this.#devices);
+      // Without permission the browser hides which inputs there are.
+      const hidden = this.#devices.some((d) => d.kind === 'audioinput' && !d.deviceId);
       // The system default may resolve to any input that was just connected.
-      const returned = present.some((id) => !before.includes(id) && (!input || id === input));
+      const returned = !hidden && present.some((id) => !before.includes(id) && (!input || id === input));
       this.#devices = devices;
       this.#playback.selectOutput(this.#preferences.output, devices);
       this.#session?.viewer.audio.selectOutput(this.#preferences.output, devices);
       if (input && !present.includes(input)) this.#control({ kind: 'missing' });
       // Whatever failed without it no longer applies. It stays muted.
-      else if (returned) this.#control({ kind: 'returned' });
+      else this.#control({ kind: returned ? 'returned' : 'present' });
       this.#emit();
     } catch {
       // Listen-only still works when device enumeration is restricted.

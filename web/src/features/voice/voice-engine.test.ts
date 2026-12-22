@@ -395,6 +395,21 @@ describe('voice engine', () => {
     expect(capture).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps a capture failure when permission only reveals the existing inputs', async () => {
+    capture.mockRejectedValueOnce(new Error('Device in use'));
+    const scan = vi.spyOn(navigator.mediaDevices, 'enumerateDevices')
+      .mockResolvedValue([{ kind: 'audioinput', deviceId: '' } as MediaDeviceInfo]);
+    await engine.join('wss://voice', 'private');
+    await vi.advanceTimersByTimeAsync(0);
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    scan.mockResolvedValue([{ kind: 'audioinput', deviceId: 'usb' } as MediaDeviceInfo]);
+    navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot.inputs).toHaveLength(1);
+    expect(engine.snapshot.error).toMatch(/Check permissions/u);
+  });
+
   it('withdraws the disconnected warning when a system default microphone returns', async () => {
     const { stream, track } = microphone();
     capture.mockResolvedValueOnce(stream);

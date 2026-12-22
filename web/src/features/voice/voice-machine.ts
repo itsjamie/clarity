@@ -13,7 +13,8 @@
  * capture. Only open can transmit, and deafened cannot request capture.
  * Unavailable is muted with the reason to show: the selected input is
  * missing, capture was denied or failed, or the open input ended. A new
- * request, another input or a returned device clears it. Deafening drops it.
+ * request, another input or a returned device clears it. The selected input
+ * being present clears only missing. Deafening drops it.
  * A fresh grant may replace the stopped input on the same publication.
  * Only the current open state may unmute after a delayed replacement.
  */
@@ -39,7 +40,7 @@ export type VoiceEvent =
   | { kind: 'connected'; session: symbol; initial?: RestingMic }
   | { kind: 'failed'; session: symbol }
   | { kind: 'leave' | 'hidden' | 'mute' | 'unmute' | 'down' | 'up' | 'deafen' | 'undeafen' }
-  | { kind: 'input' | 'missing' | 'returned' }
+  | { kind: 'input' | 'missing' | 'present' | 'returned' }
   | { kind: 'mode'; mode: Mode }
   | { kind: 'granted'; mic: Mic }
   | { kind: 'lost'; mic: Mic; reason: 'denied' | 'ended' };
@@ -69,6 +70,7 @@ export function transition(state: VoiceState, event: VoiceEvent): VoiceState {
     case 'deafen': return { ...state, mic: { kind: 'deafened', mode } };
     case 'lost': return mic === event.mic ? unavailable(event.reason) : state;
     case 'missing': return mic.kind === 'unavailable' && mic.reason === 'missing' ? state : unavailable('missing');
+    case 'present': return mic.kind === 'unavailable' && mic.reason === 'missing' ? muted() : state;
     case 'returned': return mic.kind === 'unavailable' ? muted() : state;
     case 'input': return muted();
     case 'granted': return mic.kind === 'requesting' && mic === event.mic

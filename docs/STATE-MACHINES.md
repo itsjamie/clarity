@@ -644,8 +644,10 @@ There is no automatic redial. The next user action can open a new socket.
   Older pages, searches and archives ignore both hints. The normal
   timer repeats the displayed filter and cursor on writable conversations.
   A busy or rate-limited timer refresh keeps the page and any open edit
-  until the next one. A read marker refused this way keeps the page too, and
-  automatic marking pauses until that refresh. A socket lost meanwhile saves that exact query for Retry.
+  until the next one. A refused read marker keeps the page too, even when
+  its message was just deleted, and automatic marking pauses until that
+  refresh. A page covered by a dialog is not being read. A socket lost
+  meanwhile saves that exact query for Retry.
   Each page carries a one-use Position. Explicit navigation and an
   acknowledged send enter Reset only on the matching reply. The first
   render resets the conversation's scroll area and consumes Reset into
@@ -655,7 +657,7 @@ There is no automatic redial. The next user action can open a new socket.
   older view after a successful edit or deletion resets to latest.
   New visible blocks retire the page and outstanding
   receiver before rendering. Failed transport and throttling enter Retry with the
-  original request. A reply, reaction, read marker, edit, deletion or page
+  original request. A reply, reaction, edit, deletion or page
   cursor rejected because its message changed or was deleted enters Retry
   with a latest read and keeps the draft and pinned reply. A denial, a
   missing channel or a malformed reply clears the draft and enters
@@ -1129,6 +1131,7 @@ There is no automatic redial. The next user action can open a new socket.
   Unavailable microphone state, muted with its reason. It lasts until the
   device returns, the user chooses another input or a new request starts.
   With the system default, any newly connected input counts as returned.
+  A list without device IDs, as before permission, proves nothing returned.
   Deafening drops the reason, and undeafening scans the devices again.
   The first successful publication stays with the session. Each mute stops
   capture synchronously. A later open attaches a fresh user-provided input

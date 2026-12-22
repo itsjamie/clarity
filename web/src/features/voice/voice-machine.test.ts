@@ -101,15 +101,18 @@ describe('voice session', () => {
     }
     const denied = step(pending, { kind: 'lost', mic: pending.mic, reason: 'denied' });
     expect(step(denied, { kind: 'missing' }).mic).toMatchObject({ reason: 'missing' });
+    expect(step(denied, { kind: 'present' })).toBe(denied);
+    expect(step(step(muted, { kind: 'missing' }), { kind: 'present' })).toEqual(muted);
   });
 
   it('a returned device leaves a working microphone alone and a new input closes it', () => {
     for (const state of [muted, pending, open]) {
       expect(step(state, { kind: 'returned' })).toBe(state);
+      expect(step(state, { kind: 'present' })).toBe(state);
       expect(step(state, { kind: 'input' })).toEqual(muted);
     }
     const deaf = step(open, { kind: 'deafen' });
-    for (const kind of ['missing', 'returned', 'input'] as const) expect(step(deaf, { kind })).toBe(deaf);
+    for (const kind of ['missing', 'present', 'returned', 'input'] as const) expect(step(deaf, { kind })).toBe(deaf);
   });
 
   it('deafen blocks all capture and undeafen never reopens the mic', () => {
