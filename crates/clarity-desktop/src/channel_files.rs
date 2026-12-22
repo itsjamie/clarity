@@ -37,7 +37,7 @@ type Outcome = Result<Done, &'static str>;
 /// Dismissal returns to Idle. While history waits for a retry, reads and
 /// previews retire but a picker, selection or upload carries on. Denial
 /// retires all state and drops the receiver. No terminal state and no
-/// automatic retries.
+/// automatic retries. Only the system dialog can cancel a pick.
 #[derive(Default)]
 enum State {
     #[default]
@@ -249,7 +249,12 @@ impl Files {
                 State::Running(job, _) => {
                     ui.spinner();
                     ui.label(match job {
-                        Job::Pick => "Choosing file",
+                        // Cancelling here would leave the system dialog open
+                        // with nothing to receive its file.
+                        Job::Pick => {
+                            ui.label("Choose a file in the open window, or cancel there");
+                            return;
+                        }
                         Job::Upload(_) => "Uploading",
                         Job::Read { .. } => "Fetching file",
                     });
