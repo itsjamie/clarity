@@ -798,18 +798,21 @@ There is no automatic redial. The next user action can open a new socket.
   Deafen moves Listening to Deafened or Sending to Paused with a silent
   sender. Undeafen restores only listening. A new call never reuses media.
   Heartbeat moves Ready to Waiting on ping and returns only for a matching
-  pong before expiry. Timeout and transport loss retire the media.
+  pong before expiry. Timeout and transport loss retire the media. A Leave
+  that asks for a reconnection counts as transport loss. Any other Leave ends the call.
   Neither side silently retries microphone capture. A relay-only join
   applies to both GStreamer transports for the life of this connection.
   A direct local candidate ends the attempt. Relay candidate notifications
   are diagnostic only and never advance the ICE state.
 - [Native share](../crates/clarity-client/src/voice/share.rs) waits for
-  publisher ICE, prepares the encoder and revalidates any selected audio
-  source. Auto prefers a working hardware H.264 encoder and falls back
+  publisher ICE. Preparing then prepares the encoder and revalidates any selected audio
+  source while the call keeps handling signals and controls. A failed
+  capture returns to Idle and a stop takes effect once it settles. Auto prefers a working hardware H.264 encoder and falls back
   to VP8. Explicit VP8 stays on software. Live and Paused carry the
   actual codec. Before announcement, a failed hardware start retries
   the same source once with software. The first encoded RTP packet
-  confirms startup. Later errors retire only the affected share. Pending Video
+  confirms startup. An application that sends no sound for a second starts
+  with silence. Later errors retire only the affected share. Pending Video
   waits for a matching acknowledgement. With sound, Pending Sound retains
   the video ID while registering a second track. Both use the same
   deadline. The final acknowledgement sends a single offer.

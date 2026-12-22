@@ -1,6 +1,7 @@
 use super::*;
 use crate::audio_apps::{self, AudioApplication, DefaultAudioDecision, NoAudioReason};
 use clarity_media::{ScreenSender, SourceConfig, VideoCodecId};
+use std::{future::Future, pin::Pin};
 
 /// A group share may include one selected playback stream. Whole-system
 /// audio would include the call itself. TestTone requires synthetic video.
@@ -139,7 +140,22 @@ impl Tracks {
     }
 }
 
-/// A user choice waits for publisher ICE. Announcing binds the SDP track
+/// A capture with its first packets and the offer that announces it.
+pub(super) struct Prepared<T> {
+    sender: T,
+    codec: VideoCodecId,
+    pending: Pending,
+    offer: String,
+}
+
+/// Opening a source and its encoder can take many seconds. The call loop
+/// polls this beside its other input. None means the capture failed.
+pub(super) type Job<T> = Pin<Box<dyn Future<Output = Option<Prepared<T>>> + Send>>;
+
+/// A user choice waits for publisher ICE. Preparing opens the capture while
+/// the call keeps running. It enters Announcing, or Idle if the capture
+/// failed. A stop meanwhile takes effect once the capture settles.
+/// Announcing binds the SDP track
 /// ID to its SFU acknowledgement. Offered waits for the matching answer.
 /// Only entry into Live releases the buffered first RTP packets.
 /// Live and Paused retain the same track. A stop while negotiating gates
@@ -151,6 +167,7 @@ pub(super) enum Share<T = ScreenSender> {
     #[default]
     Idle,
     Waiting(Box<SourceConfig>, bool, ShareAudio, ScreenEncoding),
+    Preparing(Intent<Job<T>>),
     Announcing {
         codec: VideoCodecId,
         pending: Pending,
@@ -180,6 +197,7 @@ impl<T> Share<T> {
         match self {
             Self::Idle => ShareStatus::Idle,
             Self::Waiting(..)
+            | Self::Preparing(Intent::Publish(_))
             | Self::Announcing {
                 track: Intent::Publish(_),
                 ..
@@ -201,6 +219,51 @@ impl<T> Share<T> {
 
     pub(super) fn expired(&self, now: Instant) -> bool {
         matches!(self, Self::Announcing { until, .. } | Self::Offered { until, .. } | Self::Removing { until } if now >= *until)
+    }
+
+    /// Resolve once the capture settles. Safe to drop and call again.
+    pub(super) async fn prepared(&mut self) -> Option<Prepared<T>> {
+        match self {
+            Self::Preparing(Intent::Publish(job) | Intent::Cancel(job)) => job.await,
+            _ => std::future::pending().await,
+        }
+    }
+
+    /// Announce a capture that opened. A cancelled one is announced too, so
+    /// its offer finishes before the removal offer.
+    pub(super) fn settled(
+        &mut self,
+        result: Option<Prepared<T>>,
+        now: Instant,
+    ) -> Result<(Option<Out>, ShareStatus)> {
+        let Self::Preparing(intent) = std::mem::take(self) else {
+            return Err(INVALID);
+        };
+        let Some(Prepared {
+            sender,
+            codec,
+            pending,
+            offer,
+        }) = result
+        else {
+            let status = match intent {
+                Intent::Publish(_) => ShareStatus::Failed,
+                Intent::Cancel(_) => ShareStatus::Idle,
+            };
+            return Ok((None, status));
+        };
+        let request = pending.request(codec);
+        *self = Self::Announcing {
+            codec,
+            pending,
+            offer,
+            track: match intent {
+                Intent::Publish(_) => Intent::Publish(sender),
+                Intent::Cancel(_) => Intent::Cancel(sender),
+            },
+            until: now + WAIT,
+        };
+        Ok((Some(request), self.status()))
     }
 
     pub(super) fn published(&mut self, id: &str, sid: String) -> Result<Out> {
@@ -284,6 +347,7 @@ impl<T> Share<T> {
     fn cancel(&mut self) -> Option<T> {
         *self = match std::mem::take(self) {
             Self::Waiting(..) => Self::Idle,
+            Self::Preparing(Intent::Publish(job)) => Self::Preparing(Intent::Cancel(job)),
             Self::Announcing {
                 pending,
                 codec,
@@ -318,48 +382,59 @@ impl Share {
         matches!(self, Self::Live(_,tx)|Self::Paused(_,tx) if tx.lost())
     }
 
-    pub(super) async fn start(
-        &mut self,
-        socket: &mut Socket,
-        publisher: &VoicePublisher,
-    ) -> Result<ShareStatus> {
+    pub(super) fn start(&mut self, publisher: &Arc<VoicePublisher>) -> Result<ShareStatus> {
         let Self::Waiting(source, motion, audio, encoding) = std::mem::take(self) else {
             return Err(INVALID);
         };
-        let Ok(encoder) = encoding.prepare(motion).await else {
-            return Ok(ShareStatus::Failed);
-        };
-        let Ok(audio) = audio.target(&source).await else {
-            return Ok(ShareStatus::Failed);
-        };
-        let with_sound = audio.is_some();
-        let Ok((tx, offer)) = publisher.start_screen(*source, audio, encoder).await else {
-            return Ok(ShareStatus::Failed);
-        };
-        let track = |prefix: &str| {
-            offer
-                .lines()
-                .filter_map(|line| line.split_once(prefix))
-                .filter_map(|(_, id)| id.split_whitespace().next())
-                .next_back()
-                .map(str::to_owned)
-                .ok_or("missing screen track")
-        };
-        let pending = Pending::Video {
-            cid: track("msid:clarity-screen ")?,
-            sound: with_sound
-                .then(|| track("msid:clarity-sound "))
-                .transpose()?,
-        };
-        send(socket, pending.request(tx.codec())).await?;
-        *self = Self::Announcing {
-            pending,
-            codec: tx.codec(),
-            offer,
-            track: Intent::Publish(tx),
-            until: Instant::now() + WAIT,
-        };
+        let publisher = publisher.clone();
+        *self = Self::Preparing(Intent::Publish(Box::pin(async move {
+            let encoder = encoding.prepare(motion).await.ok()?;
+            let audio = audio.target(&source).await.ok()?;
+            let with_sound = audio.is_some();
+            let (sender, offer) = publisher.start_screen(*source, audio, encoder).await.ok()?;
+            let track = |prefix: &str| {
+                offer
+                    .lines()
+                    .filter_map(|line| line.split_once(prefix))
+                    .filter_map(|(_, id)| id.split_whitespace().next())
+                    .next_back()
+                    .map(str::to_owned)
+            };
+            let sound = if with_sound {
+                Some(track("msid:clarity-sound ")?)
+            } else {
+                None
+            };
+            Some(Prepared {
+                codec: sender.codec(),
+                pending: Pending::Video {
+                    cid: track("msid:clarity-screen ")?,
+                    sound,
+                },
+                sender,
+                offer,
+            })
+        })));
         Ok(self.status())
+    }
+
+    pub(super) async fn announce(
+        &mut self,
+        socket: &mut Socket,
+        result: Option<Prepared<ScreenSender>>,
+    ) -> Result<ShareStatus> {
+        let (request, status) = self.settled(result, Instant::now())?;
+        if let Self::Announcing {
+            track: Intent::Cancel(tx),
+            ..
+        } = self
+        {
+            tx.pause(true);
+        }
+        if let Some(request) = request {
+            send(socket, request).await?;
+        }
+        Ok(status)
     }
 
     pub(super) async fn remove(
@@ -501,6 +576,82 @@ mod tests {
         assert_eq!(share.status(), ShareStatus::Idle);
         assert!(share.answered().is_err());
         assert_eq!(share.pause(true), None);
+    }
+
+    fn preparing(job: Job<u8>) -> Share<u8> {
+        Share::Preparing(Intent::Publish(job))
+    }
+
+    fn opened() -> Option<Prepared<u8>> {
+        Some(Prepared {
+            sender: 7,
+            codec: VideoCodecId::Vp8,
+            pending: Pending::Video {
+                cid: "current".into(),
+                sound: None,
+            },
+            offer: "sdp".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_slow_capture_leaves_the_call_free_and_can_be_polled_again() {
+        let (open, ready) = tokio::sync::oneshot::channel::<()>();
+        let mut share = preparing(Box::pin(async move {
+            ready.await.ok()?;
+            opened()
+        }));
+        // Another input wins the first poll without losing the capture.
+        tokio::select! {
+            biased;
+            _ = share.prepared() => panic!("the capture is still opening"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(share.status(), ShareStatus::Starting);
+        assert!(share.answered().is_err());
+        assert_eq!(share.pause(true), None);
+        open.send(()).unwrap();
+        let result = share.prepared().await;
+        let now = Instant::now();
+        let (request, status) = share.settled(result, now).unwrap();
+        assert!(matches!(request, Some(Out::AddTrack(track)) if track.cid == "current"));
+        assert_eq!(status, ShareStatus::Starting);
+        assert!(!share.expired(now));
+        assert!(share.expired(now + WAIT));
+        assert!(share.settled(None, now).is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), Share::<u8>::Idle.prepared())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_capture_that_fails_to_open_returns_to_idle() {
+        for (cancel, expected) in [(false, ShareStatus::Failed), (true, ShareStatus::Idle)] {
+            let mut share = preparing(Box::pin(std::future::pending()));
+            if cancel {
+                assert_eq!(share.cancel(), None);
+            }
+            let (request, status) = share.settled(None, Instant::now()).unwrap();
+            assert!(request.is_none());
+            assert_eq!(status, expected);
+            assert!(matches!(share, Share::Idle));
+        }
+    }
+
+    #[test]
+    fn stopping_while_the_capture_opens_finishes_its_offer_silently() {
+        let mut share = preparing(Box::pin(std::future::pending()));
+        assert_eq!(share.cancel(), None);
+        assert_eq!(share.status(), ShareStatus::Stopping);
+        assert_eq!(share.cancel(), None);
+        assert_eq!(share.status(), ShareStatus::Stopping);
+        let (request, status) = share.settled(opened(), Instant::now()).unwrap();
+        assert!(request.is_some());
+        assert_eq!(status, ShareStatus::Stopping);
+        share.published("current", "sid".into()).unwrap();
+        assert_eq!(share.answered().unwrap(), Some(7));
     }
 
     #[test]

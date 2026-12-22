@@ -622,7 +622,7 @@ impl VoiceCall {
     }
 
     /// An undeliverable mute must terminate the call. The port is unbounded
-    /// because starting a share can hold the worker for seconds, and only
+    /// because renewing access can hold the worker for seconds, and only
     /// one person's input feeds it. The gate silences a mute without waiting.
     pub fn send(&self, command: VoiceCommand) -> bool {
         if matches!(command, VoiceCommand::Mute | VoiceCommand::Deafen(true)) {
@@ -965,6 +965,17 @@ impl Publication {
     }
 }
 
+/// The media server names the reconnections it wants, for example after a
+/// failed negotiation or before a restart. Every other Leave is a removal.
+fn left(leave: &lk::LeaveRequest) -> Failure {
+    use lk::leave_request::Action;
+    if leave.can_reconnect || matches!(leave.action(), Action::Resume | Action::Reconnect) {
+        LOST
+    } else {
+        Failure::Stop("voice policy changed")
+    }
+}
+
 /// Fresh relay settings for the first capture. None means the server is
 /// busy. The call can still listen, so only this request fails.
 fn renewed(
@@ -1145,6 +1156,7 @@ enum Input {
     Feedback,
     RestoreScreens,
     Release,
+    Prepared(Option<Box<share::Prepared<clarity_media::ScreenSender>>>),
     Command(VoiceCommand),
     Publisher(VoiceTxEvent),
     Subscriber(VoiceRxEvent),
@@ -1188,10 +1200,15 @@ async fn drive(
             } => Input::RestoreScreens,
             command = commands.recv() => Input::Command(command.ok_or(LOST)?),
             event = call.next() => event?,
+            result = share.prepared() => Input::Prepared(result.map(Box::new)),
             event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
             signal = receive(socket) => Input::Signal(Box::new(signal?)),
         };
         match input {
+            Input::Prepared(result) => {
+                let status = share.announce(socket, result.map(|p| *p)).await?;
+                events.emit(VoiceEvent::Sharing(status));
+            }
             Input::RestoreScreens => {
                 let prior = roster.screen_tracks();
                 if roster.restore_due_screens(Instant::now()) {
@@ -1257,7 +1274,7 @@ async fn drive(
                             events.emit(VoiceEvent::Sharing(ShareStatus::Starting));
                             if let Ok(sender) = call.sender() {
                                 if matches!(sender.state, Publication::Active { .. } | Publication::Silent { .. }) {
-                                    let status = share.start(socket, &sender.media).await?;
+                                    let status = share.start(&sender.media)?;
                                     events.emit(VoiceEvent::Sharing(status));
                                 }
                                 continue;
@@ -1466,7 +1483,7 @@ async fn drive(
                         events.emit(VoiceEvent::Muted);
                     }
                     if matches!(share, Share::Waiting(..)) {
-                        let status = share.start(socket, &sender.media).await?;
+                        let status = share.start(&sender.media)?;
                         events.emit(VoiceEvent::Sharing(status));
                     }
                 }
@@ -1607,7 +1624,8 @@ async fn drive(
                 }
                 In::TrackUnpublished(track) if !track.track_sid.is_empty() && !share.owns(&track.track_sid) &&
                     matches!(&call.sender()?.state, Publication::Active{sid}|Publication::Silent{sid} if sid != &track.track_sid) => {}
-                In::Leave(_) | In::TrackUnpublished(_) | In::Mute(_) => {
+                In::Leave(leave) => return Err(left(&leave)),
+                In::TrackUnpublished(_) | In::Mute(_) => {
                     return Err(Failure::Stop("voice policy changed"));
                 }
                 _ => {}
@@ -1738,7 +1756,7 @@ mod tests {
             new_rx.recv().await,
             Some(VoiceCommand::Deafen(false))
         ));
-        // The worker can be busy starting a share. No input may end the call.
+        // The worker can be busy renewing access. No input may end the call.
         for step in 0..500 {
             assert!(call.send(VoiceCommand::Volume {
                 peer: peer.clone(),
@@ -1906,6 +1924,22 @@ mod tests {
         p.mute(false).unwrap();
         assert_eq!(p.close().as_deref(), Some("sid"));
     }
+    #[test]
+    fn a_leave_that_asks_for_a_reconnection_enters_recovery() {
+        use lk::leave_request::Action;
+        let leave = |can_reconnect, action: Action| {
+            left(&lk::LeaveRequest {
+                can_reconnect,
+                action: action.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(leave(true, Action::Disconnect), LOST);
+        assert_eq!(leave(false, Action::Resume), LOST);
+        assert_eq!(leave(false, Action::Reconnect), LOST);
+        assert!(matches!(leave(false, Action::Disconnect), Failure::Stop(_)));
+    }
+
     #[test]
     fn a_busy_server_fails_only_the_unmute_and_keeps_the_call() {
         use clarity_protocol::GroupError::*;
