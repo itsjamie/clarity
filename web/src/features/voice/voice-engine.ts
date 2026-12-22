@@ -59,6 +59,8 @@ function account(participant: Participant) {
   return participant.name || participant.identity;
 }
 
+const missingInput = 'Selected microphone unavailable. Choose a new input.';
+
 export class VoiceEngine {
   readonly #changed: (snapshot: VoiceSnapshot) => void;
   readonly #playback: VoicePlayback;
@@ -418,8 +420,11 @@ export class VoiceEngine {
       this.#session?.viewer.audio.selectOutput(this.#preferences.output, devices);
       if (this.#preferences.input && !devices.some((d) =>
         d.kind === 'audioinput' && d.deviceId === this.#preferences.input)) {
-        this.#error = 'Selected microphone unavailable. Choose a new input.';
+        this.#error = missingInput;
         this.mute(true);
+      } else if (this.#error === missingInput) {
+        // It is back, and stays muted until the user speaks again.
+        this.#error = undefined;
       }
       this.#emit();
     } catch {

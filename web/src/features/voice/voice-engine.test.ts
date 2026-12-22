@@ -370,6 +370,15 @@ describe('voice engine', () => {
     expect(track.stop).toHaveBeenCalledOnce();
     expect(engine.snapshot.muted).toBe(true);
     expect(engine.snapshot.error).toMatch(/microphone unavailable/u);
+    // Plugging it back in withdraws the warning but never reopens it.
+    scan.mockResolvedValue([{ kind: 'audioinput', deviceId: 'default' } as MediaDeviceInfo]);
+    navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot).toMatchObject({ error: undefined, muted: true });
+    scan.mockResolvedValue([]);
+    navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot.error).toMatch(/microphone unavailable/u);
     engine.selectInput('');
     expect(engine.snapshot.error).toBeUndefined();
     expect(capture).toHaveBeenCalledOnce();
