@@ -23,8 +23,8 @@ chat, use the existing guest room flow. A guest link grants no group access.
    once before expiry. The short invitation ID identifies the row to revoke.
    A new group starts with **general** (text) and **Lounge** (voice).
 5. The friend opens Groups, pastes the invitation code and selects Join.
-   Refresh to see the updated membership. Browser views refresh every 30
-   seconds. Desktop refresh is manual. After a timeout refresh before retrying
+   Refresh to see the updated membership. Browser and desktop views also
+   refresh every 30 seconds while open. After a timeout refresh before retrying
    a change. A lost response can follow a committed write.
 
 ## Link or revoke a device

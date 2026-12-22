@@ -58,7 +58,19 @@ Retry the probe after startup. It makes an authenticated, randomly
 filtered room query. Also join with two members on separate networks,
 unmute, share a screen and verify playback in each direction. Check
 [voice monitoring](MONITORING.md#private-group-workload) if the probe fails.
-Keep the overlay on subsequent Compose commands. To disable voice, drain
+Keep the overlay on subsequent Compose commands.
+
+Voice and the monitoring services join the app's network namespace. If
+the app container restarts by itself, for example after a crash, they can
+stay in the old namespace and calls stop working. Check the probe after
+any unplanned app restart. If it fails, recreate them with the overlays
+in use:
+
+```bash
+docker compose --env-file .env -f deploy/compose.yaml -f deploy/voice.yaml up -d --no-deps --force-recreate voice
+```
+
+To disable voice, drain
 calls, run `stop voice` and `rm -f voice` with the overlay, then recreate
 the app and any monitoring services without the voice overlay. Close
 UDP 17882. Preserve the group volume.
