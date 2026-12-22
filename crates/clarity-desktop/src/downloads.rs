@@ -13,13 +13,24 @@ pub(crate) enum Export {
     Report,
 }
 
+/// The first usable folder. A stale setting must not block a save, and a
+/// minimal install may have no Downloads folder at all.
 fn directory() -> io::Result<PathBuf> {
-    let path = std::env::var_os("XDG_DOWNLOAD_DIR")
-        .map(PathBuf::from)
-        .or_else(dirs::download_dir)
-        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")));
-    path.filter(|p| p.is_absolute() && p.is_dir())
-        .ok_or_else(|| io::ErrorKind::NotFound.into())
+    let home = dirs::home_dir();
+    let candidates = [
+        std::env::var_os("XDG_DOWNLOAD_DIR").map(PathBuf::from),
+        dirs::download_dir(),
+        home.as_ref().map(|home| home.join("Downloads")),
+        home,
+    ];
+    usable(candidates).ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+fn usable(candidates: impl IntoIterator<Item = Option<PathBuf>>) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_absolute() && path.is_dir())
 }
 
 pub(crate) fn save(export: Export, bytes: &[u8]) -> io::Result<PathBuf> {
@@ -57,6 +68,17 @@ fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::{fs, process::Command};
+
+    #[test]
+    fn a_missing_downloads_folder_falls_back_to_the_next_usable_one() {
+        let home = std::env::temp_dir();
+        let gone = home.join(format!("missing-{}", Uuid::new_v4()));
+        let relative = PathBuf::from(".");
+        let find = |list: &[&PathBuf]| usable(list.iter().map(|path| Some((*path).clone())));
+        assert_eq!(find(&[&gone, &relative, &home]), Some(home.clone()));
+        assert_eq!(find(&[&gone, &relative]), None);
+        assert_eq!(usable([None, Some(home.clone())]), Some(home));
+    }
 
     #[test]
     fn redirected_downloads_are_private_and_never_overwrite() {
