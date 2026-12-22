@@ -681,19 +681,35 @@ fn attach(
         .and_then(|e| e.static_pad("sink"))
         .ok_or(())?;
     let routes = mix.clone();
+    let (output_gain, pad_name) = (gain.clone(), name.clone());
     metrics::probe(&packets, move |packet| {
         let mut mix = routes.lock().expect("voice mix");
-        if let Some(level) = mix.packet(&name, line, packet.ssrc, &participant) {
-            gain.set_property("volume", level);
+        if let Some(level) = mix.packet(&pad_name, line, packet.ssrc, &participant) {
+            output_gain.set_property("volume", level);
         }
     });
-    pipe.add(&branch).map_err(|_| ())?;
+    publish(pipe, &branch, &gain, mix, &name)?;
     let sink = branch.static_pad("sink").ok_or(())?;
     pad.link(&sink).map_err(|_| ())?;
     if output.echo() {
         link_mixer(pipe, &branch)?;
     }
     branch.sync_state_with_parent().map_err(|_| ())
+}
+
+/// A level change only reaches branches already in the pipeline. One made
+/// while this branch was being built must be read again once it is there.
+fn publish(
+    pipe: &gst::Pipeline,
+    branch: &gst::Bin,
+    gain: &gst::Element,
+    mix: &Mutex<Mix>,
+    name: &str,
+) -> Result<(), ()> {
+    pipe.add(branch).map_err(|_| ())?;
+    let mix = mix.lock().expect("voice mix");
+    gain.set_property("volume", mix.branch_gain(name));
+    Ok(())
 }
 
 fn decoder(output: &VoiceOutput) -> Result<gst::Bin, ()> {
@@ -783,6 +799,30 @@ mod tests {
         mix.set_volume(sid, 3.0);
         assert_eq!(mix.gain(sid), 2.0);
     }
+    #[test]
+    fn deafening_while_a_pad_attaches_still_reaches_its_branch() {
+        crate::ensure_gstreamer().unwrap();
+        let pipe = gst::Pipeline::new();
+        let mix = Mutex::new(Mix::default());
+        for (index, deafened) in [true, false].into_iter().enumerate() {
+            let name = format!("src_{index}");
+            let branch = decoder(&VoiceOutput::Test { echo_cancel: false }).unwrap();
+            let gain = branch.by_name("gain").unwrap();
+            {
+                let mut mix = mix.lock().unwrap();
+                mix.bindings
+                    .insert(name.clone(), Binding::Direct("peer".into()));
+                mix.set_deafened(!deafened);
+                gain.set_property("volume", mix.branch_gain(&name));
+            }
+            // The call changes its mind before the branch can be found.
+            mix.lock().unwrap().set_deafened(deafened);
+            publish(&pipe, &branch, &gain, &mix, &name).unwrap();
+            let expected = if deafened { 0.0 } else { 1.0 };
+            assert_eq!(gain.property::<f64>("volume"), expected);
+        }
+    }
+
     #[tokio::test]
     async fn native_voice_decodes_opus_without_opening_audio_devices() {
         loopback(false, false, false).await;
