@@ -275,7 +275,16 @@ impl Groups {
         store: &Store,
         rt: &tokio::runtime::Handle,
     ) -> bool {
-        self.alerts.poll(ctx, store, rt, self.primary)
+        // Unless its newest message is in view, the user may miss a new post.
+        let focused = ctx.input(|i| {
+            i.raw.focused
+                && i.viewport().focused != Some(false)
+                && i.viewport().visible() != Some(false)
+        });
+        let reading = focused
+            .then(|| self.chat.reading(ctx.cumulative_frame_nr()))
+            .flatten();
+        self.alerts.poll(ctx, store, rt, self.primary, reading)
     }
 
     pub fn logic(&mut self, ctx: &egui::Context, allowed: bool) {

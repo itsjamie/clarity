@@ -462,7 +462,9 @@ There is no automatic redial. The next user action can open a new socket.
   delivers its last snapshots before Backoff.
   Following compares counts and optional alert revisions per group,
   channel and mode. A positive matching count with a count increase
-  or an advancing revision emits one generic alert per update. Both
+  or an advancing revision emits one generic alert per update. A
+  conversation whose newest message is in view in the focused window never
+  alerts, but its counts are still replaced. Both
   snapshots must supply the revision for that comparison. Snapshot
   replacement forgets removed or muted channels.
   An initial denial enters Denied. Other failures enter Backoff for 30
@@ -642,7 +644,8 @@ There is no automatic redial. The next user action can open a new socket.
   Older pages, searches and archives ignore both hints. The normal
   timer repeats the displayed filter and cursor on writable conversations.
   A busy or rate-limited timer refresh keeps the page and any open edit
-  until the next one. A socket lost meanwhile saves that exact query for Retry.
+  until the next one. A read marker refused this way keeps the page too, and
+  automatic marking pauses until that refresh. A socket lost meanwhile saves that exact query for Retry.
   Each page carries a one-use Position. Explicit navigation and an
   acknowledged send enter Reset only on the matching reply. The first
   render resets the conversation's scroll area and consumes Reset into
@@ -1122,8 +1125,11 @@ There is no automatic redial. The next user action can open a new socket.
   holds share one request. Releasing or cancelling either closes it.
   Changing inputs mutes capture and invalidates outstanding device scans.
   Only the latest scan can report a missing input. An output with the
-  same ID cannot stand in for it. Missing selections remain visible
-  until the device returns or the user chooses another device.
+  same ID cannot stand in for it. A missing, denied or ended input is the
+  Unavailable microphone state, muted with its reason. It lasts until the
+  device returns, the user chooses another input or a new request starts.
+  With the system default, any newly connected input counts as returned.
+  Deafening drops the reason, and undeafening scans the devices again.
   The first successful publication stays with the session. Each mute stops
   capture synchronously. A later open attaches a fresh user-provided input
   to that publication. The open state must still own the request after

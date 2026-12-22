@@ -75,9 +75,41 @@ describe('voice session', () => {
     const cancelled = step(held, { kind: 'up' });
     const retry = step(cancelled, { kind: 'down' });
     expect(step(retry, { kind: 'granted', mic: held.mic })).toBe(retry);
-    expect(step(retry, { kind: 'lost', mic: held.mic })).toBe(retry);
-    expect(step(retry, { kind: 'lost', mic: retry.mic })).toEqual(ptt);
-    expect(step(open, { kind: 'lost', mic: open.mic })).toEqual(muted);
+    expect(step(retry, { kind: 'lost', mic: held.mic, reason: 'denied' })).toBe(retry);
+    expect(step(retry, { kind: 'lost', mic: retry.mic, reason: 'denied' }).mic)
+      .toEqual({ kind: 'unavailable', mode: 'ptt', reason: 'denied' });
+    expect(step(open, { kind: 'lost', mic: open.mic, reason: 'ended' }).mic)
+      .toEqual({ kind: 'unavailable', mode: 'manual', reason: 'ended' });
+  });
+
+  it('a missing input closes capture and stays reported until something replaces it', () => {
+    for (const state of [muted, pending, open]) {
+      const missing = step(state, { kind: 'missing' });
+      expect(missing.mic).toEqual({ kind: 'unavailable', mode: 'manual', reason: 'missing' });
+      for (const kind of ['missing', 'mute', 'up', 'hidden', 'undeafen'] as const) {
+        expect(step(missing, { kind })).toBe(missing);
+      }
+      expect(step(missing, { kind: 'granted', mic: state.mic })).toBe(missing);
+      expect(step(missing, { kind: 'returned' })).toEqual(muted);
+      expect(step(missing, { kind: 'input' })).toEqual(muted);
+      expect(step(missing, { kind: 'unmute' }).mic.kind).toBe('requesting');
+      expect(step(missing, { kind: 'deafen' }).mic.kind).toBe('deafened');
+      const switched = step(missing, { kind: 'mode', mode: 'ptt' });
+      expect(switched.mic).toEqual({ kind: 'unavailable', mode: 'ptt', reason: 'missing' });
+      expect(step(switched, { kind: 'up' })).toBe(switched);
+      expect(step(switched, { kind: 'down' }).mic.kind).toBe('requesting');
+    }
+    const denied = step(pending, { kind: 'lost', mic: pending.mic, reason: 'denied' });
+    expect(step(denied, { kind: 'missing' }).mic).toMatchObject({ reason: 'missing' });
+  });
+
+  it('a returned device leaves a working microphone alone and a new input closes it', () => {
+    for (const state of [muted, pending, open]) {
+      expect(step(state, { kind: 'returned' })).toBe(state);
+      expect(step(state, { kind: 'input' })).toEqual(muted);
+    }
+    const deaf = step(open, { kind: 'deafen' });
+    for (const kind of ['missing', 'returned', 'input'] as const) expect(step(deaf, { kind })).toBe(deaf);
   });
 
   it('deafen blocks all capture and undeafen never reopens the mic', () => {

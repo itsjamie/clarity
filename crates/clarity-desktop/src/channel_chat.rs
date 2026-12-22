@@ -55,6 +55,9 @@ pub(super) struct Conversation {
     change: Change,
     files: files::Files,
     binding: Binding<GroupSession>,
+    /// The last frame that showed the newest message in the focused window.
+    /// A scrolled, covered or closed page stops renewing it.
+    tail_seen: Option<u64>,
     state: State,
 }
 
@@ -118,7 +121,18 @@ impl std::fmt::Debug for Filter {
     }
 }
 
+/// Allowed lets a focused view of the tail mark itself read. A refused or
+/// interrupted marker waits in Paused, so it cannot loop. The next page
+/// starts over. The Mark read button works in both.
+#[derive(Default)]
+enum AutoMark {
+    #[default]
+    Allowed,
+    Paused,
+}
+
 struct Page {
+    auto_mark: AutoMark,
     position: Position,
     filter: Filter,
     messages: Vec<ChannelMessage>,
@@ -209,11 +223,11 @@ impl RefreshHint {
 /// cover unread posts on earlier pages. Pending owns a unique receiver.
 /// Only a matching channel and ack enter Ready. A timed refresh the server
 /// refuses for now returns to Ready with its page and any open edit, and the
-/// timer tries again. Other transient failures and a lost socket clear
+/// timer tries again. So does a read marker, which waits for that refresh. Other transient failures and a lost socket clear
 /// history and enter Retry, preserving an unconfirmed post's nonce and
 /// exact draft. Edits and confirmed deletes require the current revision.
 /// A mutation success returns to latest without touching the draft.
-/// Retry after a failed mark reads fresh history instead, and after a failed
+/// Retry after a rejected mark reads fresh history instead, and after a failed
 /// edit or delete the page it was made from, where an open edit resumes.
 /// So does a rejected reply, reaction or page cursor whose message changed
 /// or was deleted, keeping the draft. The reply choice stays pinned to the
@@ -319,6 +333,17 @@ impl Chat {
         matches!(self, Self::Open(chat) if chat.channel == channel)
     }
 
+    /// The conversation whose newest message was on screen in the previous
+    /// frame, or already in this one.
+    pub(super) fn reading(&self, frame: u64) -> Option<(&str, &str)> {
+        match self {
+            Self::Open(chat) if chat.tail_seen.is_some_and(|seen| seen + 1 >= frame) => {
+                Some((&chat.group, &chat.channel))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn toggle(&mut self, group: &str, channel: &str) {
         self.select(group, channel, Access::Writable);
     }
@@ -348,6 +373,7 @@ impl Chat {
                 change: Change::Idle,
                 files: files::Files::default(),
                 binding: Binding::Detached,
+                tail_seen: None,
                 state: State::Initial,
             }))
         };
@@ -496,6 +522,7 @@ impl Conversation {
         match &self.state {
             State::Ready { page, .. }
                 if self.access == Access::Writable
+                    && matches!(page.auto_mark, AutoMark::Allowed)
                     && focused
                     && bottom_visible
                     && self.change.idle() =>
@@ -687,6 +714,7 @@ impl Conversation {
                     self.search_input.clear();
                 }
                 let page = Page {
+                    auto_mark: AutoMark::default(),
                     position: match request {
                         Request::Refresh | Request::React(..) | Request::Mark(_) => {
                             Position::Preserve
@@ -751,6 +779,19 @@ impl Conversation {
             {
                 State::Ready {
                     page: previous.expect("refresh requires a page"),
+                    due: now + REFRESH,
+                }
+            }
+            // Often sent without the user asking, so it must not take the
+            // history away either.
+            Err(GroupError::Unavailable | GroupError::RateLimited)
+                if matches!(request, Request::Mark(_)) && previous.is_some() =>
+            {
+                State::Ready {
+                    page: Page {
+                        auto_mark: AutoMark::Paused,
+                        ..previous.expect("checked above")
+                    },
                     due: now + REFRESH,
                 }
             }
@@ -1035,20 +1076,24 @@ impl Conversation {
             }
             ui.small(format!("{} / 1500 bytes", self.draft.len()));
         });
+        let focused = ui.is_enabled()
+            && !ui.ctx().will_discard()
+            && ui.input(|i| {
+                i.raw.focused
+                    && i.viewport().focused != Some(false)
+                    && i.viewport().visible() != Some(false)
+                    && !i.events.contains(&egui::Event::WindowFocused(false))
+            });
+        let at_bottom =
+            scroll.state.offset.y + scroll.inner_rect.height() + 1.0 >= scroll.content_size.y;
+        let tail_visible = last_visible && at_bottom;
+        if focused && tail_visible && page.before.is_none() && matches!(page.filter, Filter::All) {
+            self.tail_seen = Some(ui.ctx().cumulative_frame_nr());
+        }
         if action.is_none()
             && let State::Ready { due, .. } = self.state
         {
-            let focused = ui.is_enabled()
-                && !ui.ctx().will_discard()
-                && ui.input(|i| {
-                    i.raw.focused
-                        && i.viewport().focused != Some(false)
-                        && i.viewport().visible() != Some(false)
-                        && !i.events.contains(&egui::Event::WindowFocused(false))
-                });
-            let at_bottom =
-                scroll.state.offset.y + scroll.inner_rect.height() + 1.0 >= scroll.content_size.y;
-            if let Some(mark) = self.auto_mark(focused, last_visible && at_bottom) {
+            if let Some(mark) = self.auto_mark(focused, tail_visible) {
                 return Some(mark);
             }
             if now >= due {
@@ -1976,6 +2021,14 @@ pub(super) mod tests {
         );
         assert!(draw(&mut c, 800.0).0.is_none());
         assert!(matches!(draw(&mut c, 800.0).0, Some(Request::Mark(id)) if id == "old"));
+        // Only a tail in view counts as reading, and only while it stays there.
+        let seen = c.tail_seen.unwrap();
+        draw(&mut c, caption.top());
+        draw(&mut c, caption.top());
+        assert_eq!(c.tail_seen, Some(seen));
+        let chat = Chat::Open(c);
+        assert_eq!(chat.reading(seen + 1), Some(("group", "text")));
+        assert_eq!(chat.reading(seen + 2), None);
     }
 
     #[test]
@@ -2075,6 +2128,37 @@ pub(super) mod tests {
         c.begin(Request::Send("nonce".into()), oneshot::channel().1)
             .unwrap();
         assert_ne!(focused(&mut c), search);
+    }
+
+    #[test]
+    fn a_busy_server_refusing_a_read_marker_keeps_the_page_without_looping() {
+        for error in [GroupError::RateLimited, GroupError::Unavailable] {
+            let mut c = unread();
+            let now = Instant::now();
+            let mark = c.auto_mark(true, true).unwrap();
+            c.begin(mark, oneshot::channel().1).unwrap();
+            c.finish(Err(error), now);
+            assert!(matches!(&c.state, State::Ready { page, due }
+                if !page.messages.is_empty() && *due == now + REFRESH));
+            assert!(c.auto_mark(true, true).is_none());
+            assert!(matches!(&c.state, State::Ready { page, .. } if page.mark(false).is_some()));
+            let State::Ready { page, .. } = &c.state else {
+                panic!()
+            };
+            let messages = page.messages.clone();
+            c.begin(Request::Refresh, oneshot::channel().1).unwrap();
+            c.finish(
+                Ok(GroupReply::Messages {
+                    group_id: c.group.clone(),
+                    channel_id: c.channel.clone(),
+                    messages,
+                    has_older: false,
+                    ack: None,
+                }),
+                now,
+            );
+            assert!(c.auto_mark(true, true).is_some());
+        }
     }
 
     #[test]

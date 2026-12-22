@@ -384,9 +384,36 @@ describe('voice engine', () => {
     navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
     await vi.advanceTimersByTimeAsync(0);
     expect(engine.snapshot.error).toMatch(/microphone unavailable/u);
+    // Still missing after changes that do not replace it.
+    engine.setProcessing({ echoCancellation: false, noiseSuppression: true, autoGainControl: true });
+    engine.deafen(true);
+    engine.deafen(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(engine.snapshot.error).toMatch(/microphone unavailable/u);
     engine.selectInput('');
     expect(engine.snapshot.error).toBeUndefined();
     expect(capture).toHaveBeenCalledTimes(2);
+  });
+
+  it('withdraws the disconnected warning when a system default microphone returns', async () => {
+    const { stream, track } = microphone();
+    capture.mockResolvedValueOnce(stream);
+    const usb = { kind: 'audioinput', deviceId: 'usb' } as MediaDeviceInfo;
+    const scan = vi.spyOn(navigator.mediaDevices, 'enumerateDevices').mockResolvedValue([usb]);
+    await engine.join('wss://voice', 'private');
+    engine.mute(false);
+    await vi.advanceTimersByTimeAsync(0);
+    track.dispatchEvent(new Event('ended'));
+    const rescan = async (devices: MediaDeviceInfo[]) => {
+      scan.mockResolvedValue(devices);
+      navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    await rescan([]);
+    expect(engine.snapshot.error).toMatch(/Microphone disconnected/u);
+    await rescan([usb]);
+    expect(engine.snapshot).toMatchObject({ error: undefined, muted: true });
+    expect(capture).toHaveBeenCalledOnce();
   });
 
   it('closes the previous input before switching and requires fresh consent on device loss', async () => {

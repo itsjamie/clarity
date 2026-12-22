@@ -69,7 +69,6 @@ export class VoiceEngine {
   #requestTimer?: ReturnType<typeof setTimeout>;
   #devices: MediaDeviceInfo[] = [];
   #enumeration?: symbol;
-  #error?: string;
 
   constructor(onChange: (snapshot: VoiceSnapshot) => void, preferences = new VoicePreferences()) {
     this.#changed = onChange;
@@ -96,7 +95,7 @@ export class VoiceEngine {
       playbackBlocked: this.#playback.blocked || !!this.#session?.viewer.audio.blocked,
       path: this.#session?.path ?? 'unknown',
       processing: { ...this.#preferences.processing },
-      error: this.#error,
+      error: message(this.#state),
       participants: participants.map((participant: Participant) => {
         const local = participant === room?.localParticipant;
         const muted = local ? mic?.kind !== 'open' : !participant.isMicrophoneEnabled;
@@ -159,7 +158,6 @@ export class VoiceEngine {
     viewer.audio.selectOutput(this.#preferences.output);
     const session: Session = { viewer, publisher: new SharePublisher(room, changed), room, id: Symbol(), path: 'unknown', cancel: new AbortController() };
     this.#session = session;
-    this.#error = undefined;
     this.#state = transition(this.#state, { kind: 'join', session: session.id });
     this.#listen(session);
     this.#emit();
@@ -278,14 +276,12 @@ export class VoiceEngine {
     if (this.#session !== session) return;
     this.#rememberMic();
     this.#state = transition(this.#state, { kind: 'failed', session: session.id });
-    this.#error = 'Voice disconnected. Join again to retry.';
     void this.#dispose();
   }
 
   leave(): Promise<void> {
     this.#rememberMic();
     this.#state = transition(this.#state, { kind: 'leave' });
-    this.#error = undefined;
     return this.#dispose();
   }
 
@@ -337,19 +333,14 @@ export class VoiceEngine {
     if (!session || next === this.#state || next.kind !== 'connected') return;
     this.#state = next;
     if (next.mic.kind !== 'open') this.#stop(session);
-    if (next.mic.kind === 'requesting') {
-      this.#error = undefined;
-      void this.#capture(session, next);
-    }
+    if (next.mic.kind === 'requesting') void this.#capture(session, next);
     this.#emit();
   }
 
   async #capture(session: Session, request: Extract<VoiceState, { kind: 'connected' }>) {
     let owner = request;
     const lost = () => {
-      if (this.#state !== owner) return;
-      this.#error = 'Microphone unavailable. Check permissions and input, then try again.';
-      this.#control({ kind: 'lost', mic: owner.mic });
+      if (this.#state === owner) this.#control({ kind: 'lost', mic: owner.mic, reason: 'denied' });
     };
     this.#requestTimer = setTimeout(lost, 20_000);
     try {
@@ -369,8 +360,7 @@ export class VoiceEngine {
       this.#track = track;
       track.addEventListener('ended', () => {
         if (this.#track !== track || this.#state.kind !== 'connected') return;
-        this.#error = 'Microphone disconnected. Select an input and try again.';
-        this.#control({ kind: 'lost', mic: this.#state.mic });
+        this.#control({ kind: 'lost', mic: this.#state.mic, reason: 'ended' });
       }, { once: true });
       const local = session.room.localParticipant;
       // Treat a live microphone as open before handing it to the SDK.
@@ -413,19 +403,19 @@ export class VoiceEngine {
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       if (ticket !== this.#enumeration) return;
-      const found = (list: MediaDeviceInfo[]) => list.some((d) =>
-        d.kind === 'audioinput' && d.deviceId === this.#preferences.input);
-      const returned = !found(this.#devices) && found(devices);
+      const inputs = (list: MediaDeviceInfo[]) => list
+        .filter((d) => d.kind === 'audioinput' && d.deviceId).map((d) => d.deviceId);
+      const { input } = this.#preferences;
+      const present = inputs(devices);
+      const before = inputs(this.#devices);
+      // The system default may resolve to any input that was just connected.
+      const returned = present.some((id) => !before.includes(id) && (!input || id === input));
       this.#devices = devices;
       this.#playback.selectOutput(this.#preferences.output, devices);
       this.#session?.viewer.audio.selectOutput(this.#preferences.output, devices);
-      if (this.#preferences.input && !found(devices)) {
-        this.#error = 'Selected microphone unavailable. Choose a new input.';
-        this.mute(true);
-      } else if (this.#preferences.input && returned) {
-        // Whatever failed without it no longer applies. It stays muted.
-        this.#error = undefined;
-      }
+      if (input && !present.includes(input)) this.#control({ kind: 'missing' });
+      // Whatever failed without it no longer applies. It stays muted.
+      else if (returned) this.#control({ kind: 'returned' });
       this.#emit();
     } catch {
       // Listen-only still works when device enumeration is restricted.
@@ -433,7 +423,11 @@ export class VoiceEngine {
   };
 
   mute(muted: boolean) { this.#control({ kind: muted ? 'mute' : 'unmute' }); }
-  deafen(deaf: boolean) { this.#control({ kind: deaf ? 'deafen' : 'undeafen' }); }
+  deafen(deaf: boolean) {
+    this.#control({ kind: deaf ? 'deafen' : 'undeafen' });
+    // The selected input may have disappeared while deafened.
+    if (!deaf && this.#state.kind === 'connected') void this.#devicesChanged();
+  }
   pushToTalk(enabled: boolean) { this.#control({ kind: 'mode', mode: enabled ? 'ptt' : 'manual' }); }
   keyDown() { this.#control({ kind: 'down' }); }
   keyUp() { this.#control({ kind: 'up' }); }
@@ -453,8 +447,7 @@ export class VoiceEngine {
     if (id === this.#preferences.input) return;
     this.#preferences.input = id;
     this.#enumeration = undefined;
-    if (this.#state.kind === 'connected') this.#error = undefined;
-    this.mute(true);
+    this.#control({ kind: 'input' });
     if (this.#state.kind === 'connected') void this.#devicesChanged();
     this.#emit();
   }
@@ -517,6 +510,16 @@ export class VoiceEngine {
       if (publication.track) routeMicrophone(publication, settings);
     });
     this.#emit();
+  }
+}
+
+function message(state: VoiceState): string | undefined {
+  if (state.kind === 'failed') return 'Voice disconnected. Join again to retry.';
+  if (state.kind !== 'connected' || state.mic.kind !== 'unavailable') return undefined;
+  switch (state.mic.reason) {
+    case 'missing': return 'Selected microphone unavailable. Choose a new input.';
+    case 'denied': return 'Microphone unavailable. Check permissions and input, then try again.';
+    case 'ended': return 'Microphone disconnected. Select an input and try again.';
   }
 }
 

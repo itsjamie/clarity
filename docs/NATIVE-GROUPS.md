@@ -122,7 +122,9 @@ starts off. It opens one extra authenticated connection for the selected
 account, even outside Groups. It does not change your presence settings.
 The notice contains no names, channel titles or message text. Windows uses
 the tray and Linux uses the desktop notification portal. The OS may hide
-or combine notices. Check the connection status in **Private groups**.
+or combine notices. A new post does not raise one while that conversation's
+latest messages are in view in the focused window. Check the connection status in
+**Private groups**.
 
 Choose **Quiet until resumed** to disconnect the alert subscription.
 Windows also offers **Pause group alerts** and **Resume group alerts** in
