@@ -165,6 +165,16 @@ describe('private group state', () => {
     }
   });
 
+  it('keeps the view through a busy refresh and explains only a manual one', () => {
+    for (const code of ['unavailable', 'rateLimited'] as const) {
+      const busy = { type: 'error', error: code } as const;
+      expect(reply(request(invited, list), busy)).toEqual(invited);
+      const manual = transition(ready, { kind: 'request', requestId: 1, command: { type: 'list', source: 'manual' } });
+      expect(reply(manual, busy)).toMatchObject({ kind: 'ready', groups: [group], notice: { kind: 'error', error: code } });
+      expect(reply(loading, busy)).toEqual({ kind: 'failed', error: code });
+    }
+  });
+
   it('retains the view and explains refused changes until dismissed', () => {
     const refused = reply(pending, error);
     expect(refused).toEqual({ kind: 'ready', groups: [group], notice: { kind: 'error', error: 'forbidden' } });

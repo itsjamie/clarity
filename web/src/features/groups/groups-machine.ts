@@ -75,7 +75,9 @@ export type LocalCommand = GroupCommand | { type: 'list'; source: 'manual' };
  * A closing socket takes no requests. Its close code picks accessChanged or
  * disconnect. Dismiss clears a notice. Recovered is terminal and requests an account switch.
  * Disconnect, invalid data, linked access denial or initial failure discard
- * the entire view. Failed is terminal for this socket. Retry starts a new one.
+ * the entire view. A busy or rate-limited refresh keeps the view, calls and
+ * chat, and the next refresh tries again. Only a manual one shows the error.
+ * Failed is terminal for this socket. Retry starts a new one.
  */
 export type GroupsState =
   | { kind: 'connecting' }
@@ -135,6 +137,11 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
       if (result.type === 'error') {
         if (state.kind === 'pending' && state.command.type === 'joinVoice' && !(event.linked && result.error === 'forbidden')) {
           return { kind: 'ready', groups: state.groups, notice: { kind: 'none' } };
+        }
+        if (state.kind === 'pending' && state.command.type === 'list' &&
+            (result.error === 'unavailable' || result.error === 'rateLimited')) {
+          return { kind: 'ready', groups: state.groups,
+            notice: 'source' in state.command ? { kind: 'error', error: result.error } : state.notice };
         }
         if (state.kind === 'loading' || state.command.type === 'list' || (event.linked && result.error === 'forbidden')) {
           return { kind: 'failed', error: result.error };

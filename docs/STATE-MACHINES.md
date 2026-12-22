@@ -420,7 +420,7 @@ There is no automatic redial. The next user action can open a new socket.
 - A closing socket accepts no commands and stays in its current state until
   the close event. Its code decides between a terminal access denial and
   voice recovery, even when media stops first.
-- `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
+- `failed` discards the view on disconnect, timeout, invalid data or a refused list. A busy or rate-limited refresh keeps the view, voice and chat for the next one, and only a manual refresh reports it. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
 
 ## Conversation notification settings
 
