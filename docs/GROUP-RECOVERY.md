@@ -77,6 +77,9 @@ Run as a host operator with Docker access. Use the running app's exact
 image if it includes the commands. For the first migration from an older
 release, use the verified candidate's image ID as the tool and keep the
 previous image for rollback. Check the actual mount and image IDs.
+A release from before groups has no `/data` mount, so `test -n "$volume"`
+stops here. That host has no group data. Skip the snapshot and follow the
+[first upgrade](RELEASING.md#first-upgrade-from-a-release-without-groups).
 
 ```sh
 set -eu

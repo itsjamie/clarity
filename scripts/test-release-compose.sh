@@ -11,12 +11,17 @@ stack=(--project-name "$project" --env-file /dev/null
 compose=(docker compose "${stack[@]}")
 cleanup() {
   local status=$?
+  if [[ -f $work/legacy.yaml ]]; then
+    CLARITY_IMAGE="${first:-$tag}" docker compose "${legacy[@]}" -f "$work/legacy.yaml" down || status=1
+    docker volume rm "$project-adopted" >/dev/null || status=1
+  fi
   CLARITY_IMAGE="${first:-$tag}" "${compose[@]}" down --volumes || status=1
   docker volume rm "$project-restored" >/dev/null || status=1
   docker image rm "$tag" "$project:first" "$project:second" >/dev/null || status=1
   rm -rf -- "$work"
   exit "$status"
 }
+legacy=(--project-name "$project-legacy" --env-file /dev/null)
 trap cleanup EXIT
 cat > "$work/base.yaml" <<'EOF'
 services:
@@ -134,3 +139,55 @@ if app["environment"]["APP_BIND_ADDRESS"] != "0.0.0.0:8080":
   fi
   echo "Verified $version image after tag replacement"
 done
+
+# A release from before groups has no data mount or database path.
+docker volume create "$project-adopted" >/dev/null
+cat > "$work/legacy.yaml" <<'EOF'
+services:
+  app:
+    image: ${CLARITY_IMAGE}
+    pull_policy: never
+    network_mode: none
+    command: ["/never-start"]
+EOF
+docker compose "${legacy[@]}" -f "$work/legacy.yaml" create app
+export CLARITY_GROUPS_VOLUME="$project-adopted"
+next=("${legacy[@]}" -f "$work/base.yaml" -f "$PWD/deploy/release.yaml")
+adopt=(bash scripts/check-release-volume.sh --adopt "$project-adopted")
+if bash scripts/check-release-volume.sh "${next[@]}"; then
+  echo "Upgrade without a data volume accepted silently" >&2
+  exit 1
+fi
+"${adopt[@]}" "${next[@]}"
+docker volume create --label "com.docker.compose.project=$project-legacy" \
+  --label com.docker.compose.volume=groups_data "$project-earlier" >/dev/null
+earlier=0
+"${adopt[@]}" "${next[@]}" || earlier=$?
+docker volume rm "$project-earlier" >/dev/null
+if [[ $earlier == 0 ]]; then
+  echo "Adoption ignored an earlier group data volume" >&2
+  exit 1
+fi
+if CLARITY_GROUPS_VOLUME="$project-restored" "${adopt[@]}" "${next[@]}" ||
+   CLARITY_GROUPS_VOLUME="$project-missing" \
+     bash scripts/check-release-volume.sh --adopt "$project-missing" "${next[@]}" ||
+   "${adopt[@]}" "${next[@]}" -f "$work/wrong-path.yaml" ||
+   "${adopt[@]}" "${stack[@]}"; then
+  echo "Unsafe adoption accepted" >&2
+  exit 1
+fi
+probe=$(docker create --network none \
+  --mount "type=volume,src=$project-adopted,dst=/data" "$CLARITY_IMAGE" /never-start)
+docker cp "$work/version" "$probe:/data/groups.sqlite3"
+docker rm "$probe" >/dev/null
+if "${adopt[@]}" "${next[@]}"; then
+  echo "Adoption accepted a volume with existing data" >&2
+  exit 1
+fi
+docker compose "${next[@]}" create --no-build app
+bash scripts/check-release-volume.sh "${next[@]}"
+if "${adopt[@]}" "${next[@]}"; then
+  echo "Adoption accepted a host that already has a data volume" >&2
+  exit 1
+fi
+echo "Verified first upgrade from a release without groups"

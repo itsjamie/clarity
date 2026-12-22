@@ -99,6 +99,9 @@ the current database before replacement, even if group creation is now
 disabled. The server can still open it to load blocks. Record the exact
 volume name, image ID, history limit and snapshot digest together.
 Lowering the history limit can prune messages at startup.
+If the running release predates groups, there is no data volume or
+database to back up. Follow the
+[first upgrade](#first-upgrade-from-a-release-without-groups) instead.
 
 Export `CLARITY_GROUPS_VOLUME` with the existing volume name from the
 deployment record. After recovery use the **restored** volume. The release
@@ -125,7 +128,7 @@ stack=(--env-file .env -f deploy/compose.yaml -f deploy/release.yaml)
   curl --fail --retry 8 --retry-delay 2 "https://$APP_DOMAIN/readyz"
 ```
 
-For a monitored host, replace the command above with the following command for both upgrades and rollback. The monitoring containers share the app network namespace and must be recreated with it.
+For a monitored host, replace the command above with the following command for both upgrades and rollback. A [first upgrade](#first-upgrade-from-a-release-without-groups) adds the same `--adopt` arguments here. The monitoring containers share the app network namespace and must be recreated with it.
 
 ```bash
 stack=(--env-file .env -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/release.yaml)
@@ -142,6 +145,31 @@ and retention. An older server rejects newer schemas. Otherwise keep
 access closed, preserve the current volume and follow isolated recovery
 with the pre-upgrade snapshot. Account for lost writes and reconcile
 permissions, bans and revocations before reopening.
+
+### First upgrade from a release without groups
+
+A release from before groups has no `/data` mount and no
+`GROUPS_DB_PATH`, so there is nothing to compare or back up. Create an
+empty volume once and record its name in the deployment record. Add
+`--adopt` to the guard for this upgrade only:
+
+```bash
+export CLARITY_GROUPS_VOLUME=clarity-groups
+docker volume create "$CLARITY_GROUPS_VOLUME"
+stack=(--env-file .env -f deploy/compose.yaml -f deploy/release.yaml)
+[[ ${CLARITY_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]] &&
+  bash scripts/check-release-volume.sh --adopt "$CLARITY_GROUPS_VOLUME" "${stack[@]}" &&
+  docker compose "${stack[@]}" up -d --no-build --no-deps app &&
+  curl --fail --retry 8 --retry-delay 2 "https://$APP_DOMAIN/readyz"
+```
+
+The guard refuses if the existing app already has a data mount or
+database path, if this Compose project has another `groups_data` volume,
+or if the chosen volume holds any files. Those hosts have group data to
+preserve. Later upgrades take a backup and use the guard without
+`--adopt`. Rolling back to a release from before groups leaves the volume
+in place. To move forward again, snapshot that volume and follow
+[isolated recovery](GROUP-RECOVERY.md).
 
 ### Preserving and restoring group voice
 

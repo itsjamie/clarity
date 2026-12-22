@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
 # Pass the same Compose options as the subsequent upgrade or rollback.
+# --restore VOLUME LIMIT checks an isolated recovery without an app container.
+# --adopt VOLUME accepts a new, empty volume for the one upgrade from a
+# release that predates groups and never had any group data.
 set -euo pipefail
 expected=${CLARITY_GROUPS_VOLUME:?Export the data volume from the deployment record}
 recorded=
-if [[ ${1:-} == --restore ]]; then
+adopting=
+if [[ ${1:-} == --adopt ]]; then
+  if [[ ${2:-} != "$expected" ]]; then
+    echo 'Selected volume differs from the volume to adopt' >&2
+    exit 1
+  fi
+  : "${CLARITY_IMAGE:?Verify and load the release image first}"
+  adopting=1
+  shift 2
+  docker volume inspect -- "$expected" >/dev/null
+elif [[ ${1:-} == --restore ]]; then
   if [[ ${2:-} != "$expected" ]]; then
     echo 'Selected volume differs from the verified restore destination' >&2
     exit 1
@@ -22,6 +35,35 @@ if [[ -n $recorded ]]; then
 elif [[ ! $container =~ ^[0-9a-f]{12,64}$ ]]; then
   echo 'Expected one existing app container, including stopped containers' >&2
   exit 1
+elif [[ -n $adopting ]]; then
+  # Any sign of an earlier group database means there is data to carry over.
+  mounted=$(docker inspect --type container --format '{{range .Mounts}}{{if eq .Destination "/data"}}found{{end}}{{end}}' "$container")
+  configured=$(docker inspect --type container --format '{{range .Config.Env}}{{println .}}{{end}}' "$container" |
+    sed -n '/^GROUPS_DB_PATH=/s/.*/found/p')
+  if [[ -n $mounted || -n $configured ]]; then
+    echo 'The existing app already has a data volume. Upgrade it without --adopt' >&2
+    exit 1
+  fi
+  project=$(docker inspect --type container --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container")
+  volumes=$(docker volume ls --quiet \
+    --filter "label=com.docker.compose.project=$project" \
+    --filter label=com.docker.compose.volume=groups_data)
+  for volume in $volumes; do
+    if [[ $volume != "$expected" ]]; then
+      echo "This project already has a group data volume: $volume" >&2
+      exit 1
+    fi
+  done
+  # Read the volume through a container that never starts. Skip the initial
+  # copy so the volume still takes its ownership from the image later.
+  probe=$(docker create --network none \
+    --mount "type=volume,src=$expected,dst=/data,readonly,volume-nocopy" "$CLARITY_IMAGE" /never-start)
+  trap 'docker rm "$probe" >/dev/null' EXIT
+  entries=$(docker cp "$probe:/data" - | tar -tf -)
+  if [[ $entries != data/ ]]; then
+    echo 'The volume to adopt is not empty. Use isolated recovery instead' >&2
+    exit 1
+  fi
 else
   current=$(docker inspect --type container --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$container")
   if [[ $current != "$expected" ]]; then
@@ -59,6 +101,8 @@ if sys.argv[2]:
     if str(proposed) != sys.argv[2]:
         sys.exit("Recovery requires the original history limit from the backup record")
     sys.exit(0)
+if sys.argv[3]:
+    sys.exit(0)
 
 # Keep container secrets out of process arguments and diagnostics.
 entries = json.loads(subprocess.check_output([
@@ -67,4 +111,4 @@ entries = json.loads(subprocess.check_output([
 current = history_limit(dict(entry.split("=", 1) for entry in entries if "=" in entry))
 if proposed < current and os.getenv("CLARITY_CONFIRM_HISTORY_REDUCTION") != f"{current}:{proposed}":
     sys.exit(f"History limit would drop from {current} to {proposed}. Check the backup and retention policy.")
-' "$container" "$recorded"
+' "$container" "$recorded" "$adopting"

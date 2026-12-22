@@ -17,6 +17,9 @@ configuration leaves group access disabled. Set up [group backups and restore dr
 with persistent data. Record the actual volume name after provisioning
 or recovery. [Reviewed releases](RELEASING.md#running-the-reviewed-server-image)
 require it as `CLARITY_GROUPS_VOLUME`, including on guest-only deployments.
+A host running a release from before groups has no such volume yet. Create
+and adopt one during its
+[first upgrade](RELEASING.md#first-upgrade-from-a-release-without-groups).
 
 ## Optional group voice
 
