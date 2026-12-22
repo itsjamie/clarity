@@ -203,6 +203,17 @@ impl Echo {
         }
     }
 
+    /// Dropping a publisher finishes on a background worker, which can wait
+    /// seconds for ICE. Until then its capture keeps the echo probe.
+    pub(crate) async fn released(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, async {
+            while self.publisher.lock().expect("capture").strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+
     pub(crate) fn forward(&self, message: &gst::MessageRef) -> bool {
         if let Some(owner) = self.publisher.lock().expect("capture").upgrade()
             && let Some(src) = message.src()

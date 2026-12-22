@@ -1256,6 +1256,7 @@ async fn drive(
                     else {
                         return Err(Failure::Stop("voice renewal denied"));
                     };
+                    receiver.capture_released().await;
                     if !dormant && !mode.allowed() {
                         events.emit(VoiceEvent::Muted);
                         continue;

@@ -290,6 +290,15 @@ impl VoiceReceiver {
         Ok((receiver, rx))
     }
 
+    /// Wait for an earlier publisher that was already dropped, such as one
+    /// from a push-to-talk press released during setup. Bounded, because
+    /// adding a publisher reports a capture that is still in use.
+    pub async fn capture_released(&self) {
+        if let Some(echo) = &self.echo {
+            echo.released(Duration::from_secs(5)).await;
+        }
+    }
+
     /// Only an explicit capture action adds a publisher. Echo cancellation
     /// needs this call's playback reference and clock in the same pipeline.
     pub fn publisher(
@@ -1173,9 +1182,14 @@ mod tests {
             assert!(crate::drain_teardowns(Duration::from_secs(10)));
             assert!(subscriber.pipeline.by_name("processing").is_none());
             assert!(subscriber.pipeline.by_name("mix").is_some());
-            let (retry, _) = subscriber.publisher(&ice, VoiceInput::TEST).unwrap();
-            assert!(retry.offer().await.unwrap().contains("m=audio"));
-            drop(retry);
+            // A second press right after the first must not find the
+            // microphone still held by the first one's teardown.
+            for _ in 0..3 {
+                subscriber.capture_released().await;
+                let (retry, _) = subscriber.publisher(&ice, VoiceInput::TEST).unwrap();
+                assert!(retry.offer().await.unwrap().contains("m=audio"));
+                drop(retry);
+            }
         }
         drop(subscriber);
         drop(publisher);
