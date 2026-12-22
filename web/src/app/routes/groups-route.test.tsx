@@ -43,6 +43,7 @@ vi.mock('@/features/voice/voice-engine', () => ({
 
 class Socket {
   static OPEN = 1;
+  static CLOSING = 2;
   static current: Socket;
   readyState = Socket.OPEN;
   sent: unknown[] = [];
@@ -718,6 +719,34 @@ describe('Groups route', () => {
     expect(screen.getByText(/Your access changed/)).toBeVisible();
     expect(Socket.current).toBe(socket);
     expect(audio.start).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the access denial when media stops while the socket is closing', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    // The 4003 frame has arrived but the browser is still closing the socket.
+    socket.readyState = Socket.CLOSING;
+    act(() => audio.changed({ kind: 'failed' }));
+    expect(audio.stop).toHaveBeenCalledOnce();
+    expect(socket.sent).toHaveLength(3);
+    act(() => socket.onclose?.({ code: 4003 }));
+    expect(screen.getByText(/Your access changed/)).toBeVisible();
+    expect(screen.getByText('Reconnect')).toBeVisible();
+    expect(Socket.current).toBe(socket);
+  });
+
+  it('still recovers voice when media stops before an interrupted socket closes', async () => {
+    const { socket } = await join();
+    socket.receive({ requestId: 2, result: grant() });
+    await screen.findByText('Voice connected');
+    vi.useFakeTimers();
+    socket.readyState = Socket.CLOSING;
+    act(() => audio.changed({ kind: 'failed' }));
+    act(() => socket.onclose?.({ code: 1006 }));
+    expect(screen.getByText('Reconnecting voice…')).toBeVisible();
+    act(() => { vi.advanceTimersByTime(1500); });
+    expect(Socket.current).not.toBe(socket);
   });
 
   it('discards a late recovery grant after waking past the deadline', async () => {

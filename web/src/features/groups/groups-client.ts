@@ -241,6 +241,9 @@ export class GroupsClient {
     if (command.type === 'markRead' && (this.#state.kind !== 'ready' || this.#chat.kind !== 'page' ||
         this.#chat.read.kind === 'none' || this.#chat.read.command !== command)) return;
     const socket = this.#socket;
+    // The close event is still to come. Only its code can tell an access
+    // denial from an interruption, so failing here would lose the reason.
+    if (socket?.readyState === WebSocket.CLOSING) return this.#notify();
     if (!socket || socket.readyState !== WebSocket.OPEN) return this.#fail();
     const requestId = ++this.#requestId;
     const next = transition(this.#state, { kind: 'request', command, requestId });

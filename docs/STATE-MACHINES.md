@@ -416,6 +416,9 @@ There is no automatic redial. The next user action can open a new socket.
   remain editable. Form submissions during a read are ignored without
   clearing input or queuing a mutation. Local copying and independent
   file transfers remain available.
+- A closing socket accepts no commands and stays in its current state until
+  the close event. Its code decides between a terminal access denial and
+  voice recovery, even when media stops first.
 - `failed` discards the view on disconnect, timeout, invalid data or a failed list. Reconnect starts a fresh socket and never repeats a mutation. Key changes replace the client. Socket identity guards retired signatures, responses and timers.
 
 ## Conversation notification settings

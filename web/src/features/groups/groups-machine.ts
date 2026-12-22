@@ -72,7 +72,8 @@ export type LocalCommand = GroupCommand | { type: 'list'; source: 'manual' };
  * never grants consent for another pair and does not prevent a new request.
  * Only text channels with a server preference may change notification mode.
  * Matching snapshots replace preferences and counts without queuing alerts.
- * Dismiss clears a notice. Recovered is terminal and requests an account switch.
+ * A closing socket takes no requests. Its close code picks accessChanged or
+ * disconnect. Dismiss clears a notice. Recovered is terminal and requests an account switch.
  * Disconnect, invalid data, linked access denial or initial failure discard
  * the entire view. Failed is terminal for this socket. Retry starts a new one.
  */
