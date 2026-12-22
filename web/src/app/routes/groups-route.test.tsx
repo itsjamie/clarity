@@ -588,7 +588,7 @@ describe('Groups route', () => {
     expect(close).toHaveBeenCalledTimes(2);
   });
 
-  it('ignores a cancelled grant, releases it and explains disabled voice', async () => {
+  it('ignores a cancelled grant, releases it and explains a refusal', async () => {
     const { socket } = await join();
     fireEvent.click(screen.getByText('Leave voice'));
     socket.receive({ requestId: 2, result: grant() });
@@ -596,8 +596,8 @@ describe('Groups route', () => {
     expect(socket.sent[3]).toMatchObject({ command: { type: 'leaveVoice' } });
     socket.receive({ requestId: 3, result: voiceSnapshot });
     fireEvent.click(screen.getByText('Join voice · Hangout'));
-    socket.receive({ requestId: 4, result: { type: 'error', error: 'unavailable' } });
-    expect(screen.getByRole('alert')).toHaveTextContent(/Voice is unavailable/);
+    socket.receive({ requestId: 4, result: { type: 'error', error: 'forbidden' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/Could not join voice/);
   });
 
   it('does not open media if the socket closes while the voice SDK loads', async () => {
@@ -647,6 +647,43 @@ describe('Groups route', () => {
     await vi.dynamicImportSettled();
     expect(audio.start).not.toHaveBeenCalled();
     expect(socket.sent[3]).toMatchObject({ command: { type: 'leaveVoice' } });
+  });
+
+  const unavailable = { type: 'error', error: 'unavailable' };
+  it('joins once the channel settles after someone leaves, without showing an error', async () => {
+    const { socket } = await join();
+    vi.useFakeTimers();
+    socket.receive({ requestId: 2, result: unavailable });
+    expect(screen.queryByRole('alert')).toBeNull();
+    // The command slot can be busy when the retry comes due.
+    fireEvent.click(screen.getByText('Refresh'));
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(socket.sent).toHaveLength(4);
+    socket.receive({ requestId: 3, result: voiceSnapshot });
+    expect(socket.sent[4]).toMatchObject({ command: { type: 'joinVoice', groupId: 'g', channelId: 'c' } });
+    socket.receive({ requestId: 4, result: grant() });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(screen.getByText('Voice connected')).toBeVisible();
+  });
+
+  it('stops retrying a busy channel on leave and reports it after the last attempt', async () => {
+    const { socket } = await join();
+    vi.useFakeTimers();
+    socket.receive({ requestId: 2, result: unavailable });
+    fireEvent.click(screen.getByText('Leave voice'));
+    act(() => { vi.advanceTimersByTime(4000); });
+    expect(socket.sent).toHaveLength(3);
+    fireEvent.click(screen.getByText('Join voice · Hangout'));
+    for (const [index, delay] of [500, 1000, 1500].entries()) {
+      socket.receive({ requestId: 3 + index, result: unavailable });
+      act(() => { vi.advanceTimersByTime(delay); });
+      expect(socket.sent).toHaveLength(5 + index);
+    }
+    expect(screen.queryByText(/Voice is busy or unavailable/)).toBeNull();
+    socket.receive({ requestId: 6, result: unavailable });
+    expect(screen.getByText(/Voice is busy or unavailable/)).toBeVisible();
+    act(() => { vi.advanceTimersByTime(4000); });
+    expect(socket.sent).toHaveLength(7);
   });
 
   it('cancels voice recovery when a push disables voice during the retry list request', async () => {

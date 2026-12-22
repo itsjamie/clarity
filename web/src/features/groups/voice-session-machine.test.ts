@@ -36,6 +36,29 @@ describe('voice grant lifetime', () => {
     expect(step(failed, { kind: 'leave' })).toEqual(idle);
   });
 
+  it('repeats a new join while the channel is busy, up to a limit', () => {
+    const busy = { ...denied, busy: true };
+    let state = pending;
+    for (const attempt of [1, 2, 3]) {
+      const waiting = step(state, busy);
+      expect(waiting).toEqual({ kind: 'waiting', id: 1, groupId: 'g', channelId: 'c', attempt });
+      expect(step(waiting, { kind: 'due', id: 2 })).toBe(waiting);
+      const due = step(waiting, { kind: 'due', id: 1 });
+      expect(due).toEqual({ ...waiting, kind: 'due' });
+      for (const held of [waiting, due]) {
+        expect(step(held, { kind: 'grant', id: 1 })).toBe(held);
+        expect(step(held, { kind: 'leave' })).toEqual(idle);
+        expect(step(held, { kind: 'disconnect' })).toEqual(idle);
+        expect(step(held, { ...request, id: 9, channelId: 'other' })).toMatchObject({ kind: 'requesting', attempt: 0 });
+      }
+      state = step(due, request);
+      expect(state).toMatchObject({ kind: 'requesting', attempt });
+    }
+    expect(step(state, busy)).toEqual({ kind: 'failed', message: denied.message });
+    expect(step(state, { kind: 'grant', id: 1 })).toEqual(connecting);
+    expect(step(idle, { kind: 'due', id: 1 })).toBe(idle);
+  });
+
   it('cancels an outstanding grant without opening media', () => {
     const cancelled = step(pending, { kind: 'leave' });
     expect(cancelled.kind).toBe('releasing');

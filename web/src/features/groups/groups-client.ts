@@ -7,7 +7,7 @@ import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { transition, type GroupsState, type LocalCommand } from './groups-machine';
 import { channelAfter, unreadRefresh, type ChannelState } from './channel-machine';
 import { recover, remaining, type VoiceRecovery, type RecoveryEvent } from './voice-recovery-machine';
-import { voiceAvailable, voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
+import { joinDelays, voiceAvailable, voiceTransition, type VoiceEvent, type VoiceSession } from './voice-session-machine';
 
 const clock = () => ({ wall: Date.now(), monotonic: performance.now() });
 
@@ -103,8 +103,15 @@ export class GroupsClient {
       this.#ice.stop();
       this.media?.stop();
     }
+    if (this.#voice.kind === 'waiting') {
+      const { id, attempt } = this.#voice;
+      // A retired wait ignores this by id, so the timer needs no cancellation.
+      window.setTimeout(() => this.#voiceEvent({ kind: 'due', id }), joinDelays[attempt - 1]);
+    }
     // Join, grant, denial and disconnect are published with their socket transition.
-    if (event.kind === 'leave' || event.kind === 'connected' || event.kind === 'failure') this.#update(this.#state);
+    if (event.kind === 'leave' || event.kind === 'connected' || event.kind === 'failure' || event.kind === 'due') {
+      this.#update(this.#state);
+    }
   }
 
   #state: GroupsState = { kind: 'connecting' };
@@ -217,10 +224,12 @@ export class GroupsClient {
         if (result.error === 'unavailable' || result.error === 'conflict' || result.error === 'rateLimited') {
           this.#recover({ kind: 'transient', now: clock() });
         } else this.#recover({ kind: 'stop' });
-        const message = result.error === 'unavailable' ? 'Voice is unavailable. Ask the server operator to enable voice.'
+        const message = result.error === 'unavailable' ? 'Voice is busy or unavailable. Try again in a moment. If this continues, ask the server operator to check voice.'
           : result.error === 'rateLimited' ? 'Too many voice requests. Wait a moment and try again.'
           : 'Could not join voice. Refresh your groups and check channel access.';
-        this.#voiceEvent({ kind: 'denied', id, message });
+        // Recovery keeps its own backoff and deadline.
+        const busy = result.error === 'unavailable' && this.#recovery.kind === 'inactive';
+        this.#voiceEvent({ kind: 'denied', id, message, busy });
       } else if (result.reply.type === 'voiceJoined') {
         this.#voiceEvent({ kind: 'grant', id });
         if (this.#voice.kind === 'connecting' && this.#voice.id === id) {
@@ -329,6 +338,10 @@ export class GroupsClient {
       if (voice.kind === 'releasing') {
         this.#voice = voiceTransition(voice, { kind: 'released' });
         this.send({ type: 'leaveVoice' });
+        return;
+      }
+      if (voice.kind === 'due') {
+        this.send({ type: 'joinVoice', groupId: voice.groupId, channelId: voice.channelId });
         return;
       }
       const query = response?.result.type === 'ok' && unreadRefresh(this.#chat, prior, state);

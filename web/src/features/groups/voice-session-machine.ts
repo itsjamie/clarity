@@ -20,29 +20,47 @@ export function voiceAvailable(groups: GroupSnapshot[], target: VoiceTarget) {
  * ignores restored access and late grants, waiting for the command slot before returning
  * to idle or failed. A denied request needs no release. Disconnect ends the
  * session in idle. Retired media callbacks and grants have no authority.
+ * The server refuses a channel for a moment while it evicts someone who just
+ * left. A busy denial of a new join enters waiting, then due once its timer
+ * fires, and the next free command slot repeats the request. Each repeat
+ * counts an attempt. After the last delay the denial is final. Waiting and
+ * due hold no grant, so leave returns straight to idle. The timer and request
+ * carry the denied request id, and a join elsewhere starts a fresh count.
  * Tokens never belong to state.
  */
 export type VoiceSession =
   | { kind: 'idle' }
-  | ({ kind: 'requesting' | 'connecting' | 'connected'; id: number } & VoiceTarget)
+  | ({ kind: 'requesting' | 'waiting' | 'due'; id: number; attempt: number } & VoiceTarget)
+  | ({ kind: 'connecting' | 'connected'; id: number } & VoiceTarget)
   | { kind: 'releasing'; id: number; reason: 'leave' | 'failure' }
   | { kind: 'failed'; message: string };
 
 export type VoiceEvent =
   | ({ kind: 'join'; id: number } & VoiceTarget)
   | { kind: 'grant' | 'connected' | 'failure'; id: number }
-  | { kind: 'denied'; id: number; message: string }
+  | { kind: 'denied'; id: number; message: string; busy?: boolean }
+  | { kind: 'due'; id: number }
   | { kind: 'leave' | 'released' | 'disconnect' };
+
+/** Three seconds in total. The server settles an eviction in about one. */
+export const joinDelays = [500, 1000, 1500] as const;
 
 export function voiceTransition(state: VoiceSession, event: VoiceEvent): VoiceSession {
   switch (event.kind) {
     case 'join':
-      return state.kind === 'releasing' ? state : { ...event, kind: 'requesting' };
+      if (state.kind === 'releasing') return state;
+      return { ...event, kind: 'requesting', attempt: state.kind === 'due' &&
+        state.groupId === event.groupId && state.channelId === event.channelId ? state.attempt : 0 };
     case 'grant':
-      return state.kind === 'requesting' && state.id === event.id ? { ...state, kind: 'connecting' } : state;
+      return state.kind === 'requesting' && state.id === event.id
+        ? { kind: 'connecting', id: state.id, groupId: state.groupId, channelId: state.channelId } : state;
     case 'denied':
       if (state.kind === 'releasing' && state.id === event.id) return { kind: 'idle' };
-      return state.kind === 'requesting' && state.id === event.id ? { kind: 'failed', message: event.message } : state;
+      if (state.kind !== 'requesting' || state.id !== event.id) return state;
+      return event.busy && state.attempt < joinDelays.length
+        ? { ...state, kind: 'waiting', attempt: state.attempt + 1 } : { kind: 'failed', message: event.message };
+    case 'due':
+      return state.kind === 'waiting' && state.id === event.id ? { ...state, kind: 'due' } : state;
     case 'connected':
       return state.kind === 'connecting' && state.id === event.id ? { ...state, kind: 'connected' } : state;
     case 'failure':
@@ -50,6 +68,7 @@ export function voiceTransition(state: VoiceSession, event: VoiceEvent): VoiceSe
         ? { kind: 'releasing', id: state.id, reason: 'failure' } : state;
     case 'leave':
       if (state.kind === 'releasing') return state;
+      if (state.kind === 'waiting' || state.kind === 'due') return { kind: 'idle' };
       return 'channelId' in state ? { kind: 'releasing', id: state.id, reason: 'leave' } : { kind: 'idle' };
     case 'released':
       if (state.kind !== 'releasing') return state;

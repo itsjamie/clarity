@@ -824,7 +824,9 @@ There is no automatic redial. The next user action can open a new socket.
   one another. Once teardown ends and the last call drops, the weak
   reference expires. Only a switch or overlapping rejoin can retry an
   initial seat conflict once after 500 ms inside the original admission
-  deadline. Denial never restores the previous call.
+  deadline. Any first join repeats an unavailable reply after 500, 1,000
+  and 1,500 ms within that deadline, because the server refuses a channel
+  while it evicts someone who just left. Leave cancels the wait. Denial never restores the previous call.
 - [Native recovery](../crates/clarity-client/src/voice/recovery.rs)
   begins Joining. Only an Online call can start a recovery window.
   Signaling loss, missing pongs or lost WebRTC transport enter Waiting.
@@ -891,6 +893,11 @@ There is no automatic redial. The next user action can open a new socket.
   even if access returns. Only the leave command waits for the group
   command slot. A queued release still drains if the response freeing
   the slot cancels recovery. Socket loss resets to idle.
+  An unavailable reply to a new join enters Waiting for 500, then 1,000,
+  then 1,500 ms. Its timer carries the denied request ID and enters Due.
+  The next free command slot repeats the join and counts the attempt. A
+  fourth refusal enters Failed. Leave from Waiting or Due returns to idle,
+  as the server holds no grant. Recovery keeps its own backoff.
   The [ICE scheduler](../web/src/lib/webrtc/ice-refresh-scheduler.ts)
   uses server time and requests renewal 60 seconds before expiry or
   halfway through a shorter lifetime, whichever comes later. A busy

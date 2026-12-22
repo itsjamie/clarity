@@ -365,15 +365,26 @@ enum Admission {
 }
 
 impl Admission {
-    fn retry(self, recovery: Recovery, error: clarity_protocol::GroupError) -> bool {
-        matches!(
-            (self, recovery, error),
-            (
-                Self::Switching,
-                Recovery::Joining,
-                clarity_protocol::GroupError::Conflict
-            )
-        )
+    /// How long to wait before repeating a refused first admission, if at
+    /// all. A switch can meet its own old seat once. Any join can find the
+    /// channel briefly unavailable while the server evicts someone who just
+    /// left, which settles in about a second. Recovery has its own backoff.
+    fn retry(
+        self,
+        recovery: Recovery,
+        error: clarity_protocol::GroupError,
+        attempt: u32,
+    ) -> Option<Duration> {
+        use clarity_protocol::GroupError::{Conflict, Unavailable};
+        if !matches!(recovery, Recovery::Joining) {
+            return None;
+        }
+        match (self, error, attempt) {
+            (Self::Switching, Conflict, 0) | (_, Unavailable, 0..3) => {
+                Some(Duration::from_millis(500) * (attempt + 1))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -709,18 +720,19 @@ async fn run(
             .unwrap_or(Err(clarity_protocol::GroupError::Unavailable))
     };
     let join = async {
-        let result = request().await;
         // Socket teardown and the new admission travel on independent
-        // connections. Only retry an explicit seat conflict, never a denial.
-        if let Err(error) = &result
-            && events
-                .admission
-                .retry(*events.recovery.lock().expect("recovery"), *error)
-        {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            return request().await;
+        // connections. Only retry a seat that has yet to clear, never a denial.
+        let mut attempt = 0;
+        loop {
+            let result = request().await;
+            let Err(error) = &result else { return result };
+            let recovery = *events.recovery.lock().expect("recovery");
+            let Some(delay) = events.admission.retry(recovery, *error, attempt) else {
+                return result;
+            };
+            attempt += 1;
+            tokio::time::sleep(delay).await;
         }
-        result
     };
     let GroupReply::VoiceJoined {
         token,
@@ -1580,12 +1592,29 @@ mod tests {
 
     #[test]
     fn voice_switch_only_retries_conflict_on_the_first_admission() {
-        use clarity_protocol::GroupError::{Conflict, Forbidden, Unavailable};
-        assert!(Admission::Switching.retry(Recovery::Joining, Conflict));
-        assert!(!Admission::Fresh.retry(Recovery::Joining, Conflict));
-        assert!(!Admission::Switching.retry(Recovery::Online, Conflict));
-        assert!(!Admission::Switching.retry(Recovery::Joining, Forbidden));
-        assert!(!Admission::Switching.retry(Recovery::Joining, Unavailable));
+        use clarity_protocol::GroupError::{Conflict, Forbidden};
+        let half = Duration::from_millis(500);
+        let switching = Admission::Switching;
+        assert_eq!(switching.retry(Recovery::Joining, Conflict, 0), Some(half));
+        assert_eq!(switching.retry(Recovery::Joining, Conflict, 1), None);
+        assert_eq!(Admission::Fresh.retry(Recovery::Joining, Conflict, 0), None);
+        assert_eq!(switching.retry(Recovery::Online, Conflict, 0), None);
+        assert_eq!(switching.retry(Recovery::Joining, Forbidden, 0), None);
+    }
+
+    #[test]
+    fn a_first_join_waits_for_a_channel_to_settle_after_someone_leaves() {
+        use clarity_protocol::GroupError::{Forbidden, RateLimited, Unavailable};
+        for admission in [Admission::Fresh, Admission::Switching] {
+            let delays: Vec<_> = (0..5)
+                .map_while(|n| admission.retry(Recovery::Joining, Unavailable, n))
+                .collect();
+            assert_eq!(delays, [500, 1000, 1500].map(Duration::from_millis));
+            assert_eq!(admission.retry(Recovery::Online, Unavailable, 0), None);
+            for error in [Forbidden, RateLimited] {
+                assert_eq!(admission.retry(Recovery::Joining, error, 0), None);
+            }
+        }
     }
 
     #[test]
