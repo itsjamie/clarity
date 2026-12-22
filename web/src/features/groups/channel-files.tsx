@@ -77,7 +77,8 @@ function save(blob: Blob, name: string) {
   const link = document.createElement('a');
   link.href = url;
   link.download = /^[\p{L}\p{N} _()-]+\.(?:png|jpe?g|txt)$/iu.test(name) ? name : 'attachment.bin';
-  try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 0); }
+  // A click only queues the download. Some browsers open the URL later.
+  try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 60_000); }
 }
 
 export function MessageFile({ target, messageId, file }: {
