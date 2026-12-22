@@ -1,4 +1,4 @@
-import { draftText, draftTransition, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, missedRefresh, searchTerm, validMessage, type ChannelState } from './channel-machine';
+import { draftTransition, latestQuery, unreadRefresh, reactionCommand, chooseReply, resolveReply, channelAfter, editTransition, missedRefresh, searchTerm, validMessage, type ChannelState } from './channel-machine';
 import { transition, type GroupsState } from './groups-machine';
 import type { GroupResponse, GroupSnapshot } from '@/generated/protocol';
 
@@ -386,24 +386,32 @@ it('sets and removes only the chosen reaction and preserves a filtered history c
   expect(channelAfter(open, pending, ready, { requestId: 2, result: { type: 'error', error: 'rateLimited' } })).toBe(open);
 });
 
-it('keeps text typed during a send when the ack for the earlier text arrives', () => {
-  const sending = draftTransition({ kind: 'writing', body: '' }, { kind: 'submit', body: 'hello', nonce: 'n' });
-  expect(sending).toEqual({ kind: 'sending', body: 'hello', nonce: 'n' });
-  const typed = draftTransition(sending, { kind: 'input', body: 'hello there' });
-  expect(typed).toEqual({ kind: 'writing', body: 'hello there' });
-  expect(draftText(typed, 'n')).toBe('hello there');
-  // A second send belongs to its own nonce.
-  const again = draftTransition(typed, { kind: 'submit', body: 'hello there', nonce: 'm' });
-  expect(draftText(again, 'n')).toBe('hello there');
-  expect(draftText(again, 'm')).toBe('');
-});
+describe('composer draft', () => {
+  const typed = draftTransition({ kind: 'writing', body: '' }, { kind: 'input', body: 'hello' });
+  const sending = draftTransition(typed, { kind: 'submit', nonce: 'n' });
+  const more = draftTransition(sending, { kind: 'input', body: 'and more' });
 
-it('clears a draft only when its own post is confirmed', () => {
-  const sending = { kind: 'sending', body: 'hello', nonce: 'n' } as const;
-  expect(draftText(sending)).toBe('hello');
-  expect(draftText(sending, 'other')).toBe('hello');
-  expect(draftText(sending, 'n')).toBe('');
-  expect(draftText({ kind: 'writing', body: 'hello there' }, 'n')).toBe('hello there');
+  it('empties the box on submit and keeps only newer text after the matching ack', () => {
+    expect(sending).toEqual({ kind: 'sending', body: '', sent: 'hello', nonce: 'n' });
+    expect(more).toEqual({ ...sending, body: 'and more' });
+    expect(draftTransition(sending, { kind: 'submit', nonce: 'late' })).toBe(sending);
+    for (const open of [true, false]) {
+      expect(draftTransition(sending, { kind: 'settle', lastSent: 'n', open })).toEqual({ kind: 'writing', body: '' });
+      expect(draftTransition(more, { kind: 'settle', lastSent: 'n', open })).toEqual({ kind: 'writing', body: 'and more' });
+    }
+  });
+
+  it('waits while the post is open and ignores an ack for another post', () => {
+    expect(draftTransition(more, { kind: 'settle', open: true })).toBe(more);
+    expect(draftTransition(more, { kind: 'settle', lastSent: 'older', open: true })).toBe(more);
+    expect(draftTransition(typed, { kind: 'settle', lastSent: 'n', open: false })).toBe(typed);
+  });
+
+  it('puts the text of a refused post back in front of newer text', () => {
+    expect(draftTransition(sending, { kind: 'settle', open: false })).toEqual({ kind: 'writing', body: 'hello' });
+    expect(draftTransition(more, { kind: 'settle', lastSent: 'older', open: false }))
+      .toEqual({ kind: 'writing', body: 'hello\nand more' });
+  });
 });
 
 it('refreshes for an upload only on the latest page of its channel', () => {

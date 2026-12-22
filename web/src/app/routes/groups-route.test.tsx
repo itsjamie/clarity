@@ -181,7 +181,7 @@ describe('Groups route', () => {
     // Disabling the field would drop its focus and the next keystrokes.
     expect(screen.getByLabelText('Message')).toBeEnabled();
     expect(screen.getByText('Send')).toBeDisabled();
-    expect(screen.getByLabelText('Message')).toHaveValue('Draft');
+    expect(screen.getByLabelText('Message')).toHaveValue('');
     socket.receive({ requestId: 4, result: { type: 'ok', reply: { ...page, ack: sent.command.nonce } } });
     expect(screen.getByLabelText('Message')).toHaveValue('');
     fireEvent.click(screen.getByText('Latest messages'));
@@ -230,6 +230,47 @@ describe('Groups route', () => {
     unmount();
   });
 
+  it('keeps a follow-up typed during a send through a refusal and an unconfirmed delivery', async () => {
+    const { unmount } = render(<GroupsRoute />);
+    const socket = Socket.current;
+    socket.receive(challenge);
+    await screen.findByText(/Connecting/);
+    socket.receive(ready);
+    socket.receive({ requestId: 1, result: { type: 'ok', reply: { type: 'snapshot', groups: [{
+      ...group, channels: [{ id: 't', kind: 'text', name: 'general' }],
+    }] } } });
+    fireEvent.click(screen.getByRole('button', { name: 'Open general' }));
+    const page = { type: 'messages', groupId: 'g', channelId: 't', messages: [], hasOlder: false };
+    socket.receive({ requestId: 2, result: { type: 'ok', reply: page } });
+    const composer = screen.getByLabelText('Message');
+    const type = (value: string) => fireEvent.change(composer, { target: { value } });
+    type('hello');
+    fireEvent.click(screen.getByText('Send'));
+    type('more');
+    socket.receive({ requestId: 3, result: { type: 'error', error: 'conflict' } });
+    expect(composer).toHaveValue('hello\nmore');
+    // A later request does not hide the returned text again.
+    fireEvent.click(screen.getByText('Latest messages'));
+    expect(composer).toHaveValue('hello\nmore');
+    socket.receive({ requestId: 4, result: { type: 'ok', reply: page } });
+    type('hello');
+    fireEvent.click(screen.getByText('Send'));
+    const { command: { nonce } } = socket.sent.at(-1) as { command: { nonce: string } };
+    type('follow-up');
+    socket.receive({ requestId: 5, result: { type: 'error', error: 'rateLimited' } });
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeVisible();
+    expect(screen.getByLabelText('Message')).toBe(composer);
+    expect(composer).toHaveValue('follow-up');
+    expect(screen.getByText('Send')).toBeDisabled();
+    fireEvent.click(screen.getByText('Retry send'));
+    expect(socket.sent.at(-1)).toMatchObject({ command: { type: 'postMessage', body: 'hello', nonce } });
+    socket.receive({ requestId: 6, result: { type: 'ok', reply: { ...page, ack: nonce } } });
+    expect(screen.getByLabelText('Message')).toBe(composer);
+    expect(composer).toHaveValue('follow-up');
+    expect(screen.getByText('Send')).toBeEnabled();
+    unmount();
+  });
+
   it('edits and confirms deletion for the current revision only, preserving the channel draft', async () => {
     const { unmount } = render(<GroupsRoute />);
     const socket = Socket.current;
@@ -268,7 +309,7 @@ describe('Groups route', () => {
     const composer = screen.getByLabelText('Message');
     fireEvent.click(screen.getByText('Send'));
     expect(composer).toHaveFocus();
-    expect(composer).toHaveValue('Draft');
+    expect(composer).toHaveValue('');
     const { requestId, command: { nonce } } = socket.sent.at(-1) as { requestId: number; command: { nonce: string } };
     socket.receive({ requestId, result: { type: 'ok', reply: { ...changed, ack: nonce } } });
     expect(screen.getByLabelText('Message')).toBe(composer);

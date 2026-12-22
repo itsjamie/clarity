@@ -18,7 +18,8 @@ import { mediaTransition, type MediaState } from '@/features/groups/media-machin
 import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
-import { activeConversation, draftText, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { activeConversation, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState } from '@/features/groups/channel-machine';
+import { parseAccount, selectAccount, storedAccount, type AccountSelection } from '@/features/groups/account-machine';
 import { checkPrimaryKey, primaryKeyTransition } from '@/features/groups/primary-key-machine';
 import { normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
@@ -51,36 +52,27 @@ export function GroupsRoute() {
 
 interface LocalIdentity { publicKey: string; code: string }
 
-/** Own uses this device's account. Linked and recovered act for another
- * primary key. Only storage uses the text form. */
-type Selection = { kind: 'own' } | { kind: 'linked' | 'recovered'; primary: string };
-const recoveredPrefix = 'recovered:';
-
-function parseSelection(stored: string | null): Selection {
-  if (!stored) return { kind: 'own' };
-  return stored.startsWith(recoveredPrefix)
-    ? { kind: 'recovered', primary: stored.slice(recoveredPrefix.length) } : { kind: 'linked', primary: stored };
-}
-
 function Groups({ publicKey, code }: LocalIdentity) {
   const storageKey = 'clarity:groups:primary:' + publicKey;
   const [selection, setSelection] = useState(() => {
-    try { return parseSelection(window.localStorage.getItem(storageKey)); }
-    catch { return parseSelection(null); }
+    try { return parseAccount(window.localStorage.getItem(storageKey)); }
+    catch { return parseAccount(null); }
   });
   function select(key: string, controller = false) {
-    if (!/^[A-Za-z0-9+/]{43}=$/u.test(key)) {
+    const next = selectAccount(selection, { kind: controller ? 'recovered' : 'linked', primary: key });
+    if (next === selection) {
       window.alert('Enter the full public key from your primary device.');
       return false;
     }
-    store({ kind: controller ? 'recovered' : 'linked', primary: key });
+    store(next);
     return true;
   }
-  function store(next: Selection) {
+  function store(next: AccountSelection) {
     setSelection(next);
     try {
-      if (next.kind === 'own') window.localStorage.removeItem(storageKey);
-      else window.localStorage.setItem(storageKey, (next.kind === 'recovered' ? recoveredPrefix : '') + next.primary);
+      const text = storedAccount(next);
+      if (text === null) window.localStorage.removeItem(storageKey);
+      else window.localStorage.setItem(storageKey, text);
     } catch {
       window.alert('This browser could not save the account selection. Keep the original group public key and check the selected account after reloading.');
     }
@@ -91,7 +83,7 @@ function Groups({ publicKey, code }: LocalIdentity) {
       <>
         <div className="groups-row">
           <span>{mode === 'linked' ? 'Using a linked identity for Groups only' : 'Recovered group identity'}</span>
-          <button className={ghost} onClick={() => store({ kind: 'own' })}>Use this device instead</button>
+          <button className={ghost} onClick={() => store(selectAccount(selection, { kind: 'own' }))}>Use this device instead</button>
         </div>
         <LinkedGroups key={mode + primary} publicKey={publicKey} code={code} primary={primary} mode={mode} />
       </>
@@ -496,8 +488,12 @@ function Composer({ groupId, channelId, send, busy, direct, choices, reply, canc
   groupId: string; channelId: string; send: Send; busy: boolean; direct: boolean;
 }) {
   const { contacts } = useSessionState(contactsStore);
-  const [draft, change] = useReducer(draftTransition, { kind: 'writing', body: '' });
-  const body = draftText(draft, lastSent);
+  const [stored, change] = useReducer(draftTransition, { kind: 'writing', body: '' });
+  const settle = { kind: 'settle', lastSent, open: busy } as const;
+  const draft = draftTransition(stored, settle);
+  // Keep the outcome before the next poll makes the socket busy again.
+  if (draft !== stored) change(settle);
+  const { body } = draft;
   const setBody = (text: string) => change({ kind: 'input', body: text });
   const valid = validMessage(body) && reply.kind !== 'unavailable';
   return (
@@ -505,7 +501,7 @@ function Composer({ groupId, channelId, send, busy, direct, choices, reply, canc
       event.preventDefault();
       if (!valid || busy) return;
       const nonce = crypto.randomUUID();
-      change({ kind: 'submit', body, nonce });
+      change({ kind: 'submit', nonce });
       // The Send button disables itself, which would drop the focus.
       input.current?.focus();
       send({ type: 'postMessage', groupId, channelId, body, nonce,
@@ -714,9 +710,10 @@ function TextChannel({ group, channel, code, chat, send, closeChat, busy }: {
         </form>}
         {chat.query.type === 'searchMessages' && <p role="status">Results for <bdi>{chat.query.query}</bdi></p>}
         {chat.kind === 'page' && chat.page.messages.length === 0 && <p>No messages on this page.</p>}
-        <ChannelPosts key={channelId} chat={chat} group={group} channel={channel}
-          code={code} send={send} busy={busy || chat.kind === 'interrupted'} position={position} />
       </>}
+      {/* Mounted in every state, so text typed during a send outlives its failure. */}
+      <ChannelPosts key={channelId} chat={chat} group={group} channel={channel}
+        code={code} send={send} busy={busy || chat.kind !== 'page'} position={position} />
       {/* Uploads use their own socket, so they outlive a failed refresh or post. */}
       {!archived && <ShareFile key={'file-' + channelId} target={{ groupId, channelId }} />}
     </section>
@@ -750,7 +747,7 @@ function MessageReactions({ message, query, send, busy }: {
 }
 
 function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
-  chat: Extract<ChannelState, { kind: 'page' | 'interrupted' }>; group: GroupSnapshot; channel: GroupSnapshot['channels'][number];
+  chat: Extract<ChannelState, { kind: 'page' | 'interrupted' | 'retry' }>; group: GroupSnapshot; channel: GroupSnapshot['channels'][number];
   code: string; send: Send; busy: boolean; position: (node: HTMLOListElement | null) => void;
 }) {
   const { contacts } = useSessionState(contactsStore);
@@ -760,8 +757,11 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
   const channelId = channel.id;
   const peer = group.direct?.peer;
   const archived = group.direct?.state === 'archived';
-  const read = archived || chat.kind === 'interrupted' ? { kind: 'none' as const } : chat.read;
+  const read = archived || chat.kind !== 'page' ? { kind: 'none' as const } : chat.read;
   const messages = chat.kind === 'page' ? chat.page.messages : [];
+  const lastSent = chat.kind === 'retry' ? undefined : chat.lastSent;
+  // An unconfirmed post carries its own reply target.
+  const reply = chat.kind === 'retry' ? { kind: 'plain' as const } : resolveReply(choice, messages, lastSent);
   const firstUnread = !archived ? messages.findIndex(message => message.unread) : -1;
   return <>
     {chat.kind === 'page' && <ol ref={position} aria-label="Channel history">
@@ -794,7 +794,7 @@ function ChannelPosts({ chat, group, channel, code, send, busy, position }: {
       ))}
     </ol>}
     {!archived && <Composer direct={!!peer} choices={recipients(group, channel, code)} busy={busy}
-      lastSent={chat.lastSent} input={input} reply={resolveReply(choice, messages, chat.lastSent)} cancel={() => dispatch({ kind: 'cancel' })} groupId={groupId} channelId={channelId} send={send} />}
+      lastSent={lastSent} input={input} reply={reply} cancel={() => dispatch({ kind: 'cancel' })} groupId={groupId} channelId={channelId} send={send} />}
   </>;
 }
 

@@ -282,10 +282,10 @@ test('a throttled history poll preserves the draft and retry never posts it', as
   // Waiting for the server never takes the keyboard away from the composer.
   await expect(send).toBeDisabled();
   await page.waitForTimeout(100);
-  await page.keyboard.type(' and more');
+  await page.keyboard.type('and more');
   await expect(chat.getByText('Confirmed post', { exact: true })).toBeVisible();
   await expect(draft).toBeFocused();
-  await expect(draft).toHaveValue('Confirmed post and more');
+  await expect(draft).toHaveValue('and more');
   await draft.fill('Next draft');
   // A throttled poll keeps the page. The next one tries again.
   throttle = true;

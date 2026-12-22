@@ -409,6 +409,7 @@ There is no automatic redial. The next user action can open a new socket.
 **Private group session, `GroupsState`** (`web/src/features/groups/groups-machine.ts`)
 
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data.
+- [AccountSelection](../web/src/features/groups/account-machine.ts) starts from storage as own, linked or recovered. A valid key or a return to own replaces it. An invalid key changes nothing.
 - Choosing a primary key remounts the client for that account and site. [PrimaryKey](../web/src/features/groups/primary-key-machine.ts) moves from checking to resolved with the account code, or to invalid. The local key always signs. Switching back creates a new socket. Linked denial clears the snapshot even during a write. Only matching device-management replies can display linked keys.
 - A matching issue request displays the recovery secret only in memory until dismissal, a mutation, loss of membership or disconnect. A matching own-account recovery reply enters terminal `recovered`, closes the socket and mounts a new session under the original account public key. The server checks controller authority independently of the selected UI mode.
 - Only matching block, unblock or list-blocks replies show the selected account's private block list. The list survives ordinary refresh and membership loss until dismissal, another command, disconnect or account switch.
@@ -565,9 +566,10 @@ There is no automatic redial. The next user action can open a new socket.
   selection replaces them. Missing or changed originals disable new
   sends until the selected revision is visible again or the user cancels
   or reselects. Cancel preserves the draft. Pending sends and explicit
-  retries bind the same target and nonce. Acknowledgement clears the sent
-  draft and target in place, keeping focus, text typed since and any open
-  message editor. Closing or losing access retires the composer.
+  retries bind the same target and nonce. The browser empties the composer
+  on Send. Acknowledgement retires the target in place, keeping focus, text
+  typed since and any open message editor. A refused post returns its text
+  in front of anything newer, and an unconfirmed one keeps the newer text. Closing or losing access retires the composer.
 
 - Browser and desktop accept SearchMessages wherever history is readable.
   Search enters the same pending and reply transitions as history. A

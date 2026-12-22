@@ -246,18 +246,24 @@ export function chooseReply(_state: ReplyChoice, event: { kind: 'cancel' } |
   return event.kind === 'cancel' ? { kind: 'plain' } : { kind: 'replying', target: event.target, after: event.after };
 }
 
-/** Writing holds text. Submitting it enters sending with the post's nonce.
- * The matching ack clears the text. Typing before that returns to writing, so
- * an ack never discards it. A rejected post leaves the text in place. */
-export type Draft = { kind: 'writing'; body: string } | { kind: 'sending'; body: string; nonce: string };
-export function draftTransition(_draft: Draft, event: { kind: 'input'; body: string } |
-  { kind: 'submit'; body: string; nonce: string }): Draft {
-  return event.kind === 'input' ? { kind: 'writing', body: event.body }
-    : { kind: 'sending', body: event.body, nonce: event.nonce };
-}
-
-export function draftText(draft: Draft, lastSent?: string) {
-  return draft.kind === 'sending' && draft.nonce === lastSent ? '' : draft.body;
+/** Body is always the text in the box. Submit moves it to sent and empties the
+ * box, so typing can go on without repeating it. Settle runs on each render.
+ * The matching ack returns to writing and keeps what was typed since. While a
+ * request or an unconfirmed post is open, sending waits. If neither is, the
+ * post was refused, and its text returns in front of the newer text. */
+export type Draft = { kind: 'writing'; body: string } | { kind: 'sending'; body: string; sent: string; nonce: string };
+export function draftTransition(draft: Draft, event: { kind: 'input'; body: string } |
+  { kind: 'submit'; nonce: string } | { kind: 'settle'; lastSent?: string; open: boolean }): Draft {
+  switch (event.kind) {
+    case 'input': return { ...draft, body: event.body };
+    case 'submit': return draft.kind === 'sending' ? draft
+      : { kind: 'sending', body: '', sent: draft.body, nonce: event.nonce };
+    case 'settle':
+      if (draft.kind === 'writing') return draft;
+      if (draft.nonce === event.lastSent) return { kind: 'writing', body: draft.body };
+      if (event.open) return draft;
+      return { kind: 'writing', body: draft.body ? draft.sent + '\n' + draft.body : draft.sent };
+  }
 }
 
 export function resolveReply(choice: ReplyChoice, messages: ChannelMessage[], lastSent?: string) {
