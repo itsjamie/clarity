@@ -358,7 +358,12 @@ After 30 seconds Roster can enter Refreshing if no user command is pending.
 Manual Refresh from Roster or a displayed invitation enters Refreshing
 with ReloadLatest, dropping the invitation token immediately. Only the
 matching snapshot can trigger the history read after access reconciliation.
-Timed refreshes and notification changes use CheckUnread.
+Timed refreshes use Timed, notification changes use CheckUnread.
+A busy or rate-limited timed refresh returns to Roster for another 30 seconds.
+The open chat, its draft and any upload stay across commands, other
+replies and transient failures. They are hidden until the roster returns.
+Every snapshot compares access with the previous one and closes a chat
+that lost it. A Forbidden reply closes the chat at once.
 Refreshing retains a read-only list that follows incoming pushes. A matching snapshot schedules
 the next refresh. An unexpected reply or failure clears the old list.
 Loaded never refreshes automatically. Switching group accounts drops outstanding replies and

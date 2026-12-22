@@ -45,6 +45,7 @@ fn group_config(store: &Store) -> Option<PresenceConfig> {
 type Reply = Result<GroupReply, GroupError>;
 
 enum RefreshMode {
+    Timed,
     CheckUnread,
     ReloadLatest,
 }
@@ -54,6 +55,7 @@ enum RefreshMode {
 /// Only Roster accepts socket updates, preserving its fallback deadline.
 /// Roster schedules a read after 30 seconds. Refreshing retains the
 /// last snapshot read-only until the matching list settles or fails.
+/// A busy or rate-limited timed read returns to Roster until the next one.
 /// Manual List from Roster or an invitation retires any token and
 /// requests latest chat history after the matching snapshot confirms access.
 /// Notification changes also enter Refreshing, preserving the channel
@@ -136,16 +138,20 @@ impl View {
         if !matches!(self, Self::Roster{due,..} if now >= *due) {
             return false;
         }
-        self.await_snapshot(rx)
+        self.retain(RefreshMode::Timed, rx)
     }
 
     fn await_snapshot(&mut self, rx: oneshot::Receiver<Reply>) -> bool {
+        self.retain(RefreshMode::CheckUnread, rx)
+    }
+
+    fn retain(&mut self, mode: RefreshMode, rx: oneshot::Receiver<Reply>) -> bool {
         let Self::Roster { groups, .. } = self else {
             return false;
         };
         *self = Self::Refreshing {
             groups: std::mem::take(groups),
-            mode: RefreshMode::CheckUnread,
+            mode,
             rx,
         };
         true
@@ -156,7 +162,21 @@ impl View {
     }
 
     fn finish_at(&mut self, result: Reply, now: Instant) {
-        if matches!(self, Self::Waiting(_) | Self::Refreshing { .. }) {
+        if let Self::Refreshing {
+            groups,
+            mode: RefreshMode::Timed,
+            ..
+        } = self
+            && matches!(
+                result,
+                Err(GroupError::Unavailable | GroupError::RateLimited)
+            )
+        {
+            *self = Self::Roster {
+                groups: std::mem::take(groups),
+                due: now + Duration::from_secs(30),
+            };
+        } else if matches!(self, Self::Waiting(_) | Self::Refreshing { .. }) {
             *self = match result {
                 Ok(GroupReply::Snapshot { groups }) => Self::Roster {
                     groups,
@@ -197,6 +217,9 @@ impl<T> Binding<T> {
 pub struct Groups {
     alerts: alerts::Monitor,
     chat: channel_chat::Chat,
+    /// The last snapshot the open chat was checked against. The view drops
+    /// its groups while a command runs, but the chat and its draft stay.
+    confirmed: Vec<GroupSnapshot>,
     voice: group_voice::Panel,
     voice_line: clarity_client::voice::VoiceLine,
     setup: voice_setup::Setup,
@@ -259,25 +282,33 @@ impl Groups {
         self.hide();
     }
 
+    /// Every snapshot, whatever the view is doing, ends calls and chats that
+    /// lost access. An open chat survives commands and transient failures.
+    fn confirm(&mut self, groups: &[GroupSnapshot]) {
+        self.voice.reconcile(groups);
+        self.chat
+            .roster_changed(&self.confirmed, groups, Instant::now());
+        self.confirmed = groups.to_vec();
+    }
+
     fn complete(&mut self, reply: Reply) {
-        if matches!(self.view, View::Waiting(_) | View::Refreshing { .. })
-            && let Ok(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) =
-                &reply
-        {
-            self.voice.reconcile(groups);
-        }
-        if let View::Refreshing { groups, mode, .. } = &self.view {
-            if let Ok(GroupReply::Snapshot { groups: next }) = &reply {
-                let now = Instant::now();
-                self.chat.roster_changed(groups, next, now);
-                if matches!(mode, RefreshMode::ReloadLatest) {
-                    self.chat.refresh_latest(now);
-                }
-            }
-            self.view.finish(reply);
+        if !matches!(self.view, View::Waiting(_) | View::Refreshing { .. }) {
             return;
         }
-        if !matches!(self.view, View::Waiting(_)) {
+        match &reply {
+            Ok(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) => {
+                self.confirm(groups);
+            }
+            Err(GroupError::Forbidden) => self.chat = channel_chat::Chat::default(),
+            _ => {}
+        }
+        if let View::Refreshing { mode, .. } = &self.view {
+            if matches!(mode, RefreshMode::ReloadLatest)
+                && matches!(reply, Ok(GroupReply::Snapshot { .. }))
+            {
+                self.chat.refresh_latest(Instant::now());
+            }
+            self.view.finish(reply);
             return;
         }
         if let Ok(GroupReply::Recovered { public_key }) = reply {
@@ -313,14 +344,8 @@ impl Groups {
             _ => session.take_roster(),
         };
         let Some(groups) = update else { return };
-        self.voice.reconcile(&groups);
-        if let View::Roster { groups: old, .. }
-        | View::Refreshing { groups: old, .. }
-        | View::Loaded(GroupReply::InviteCreated { groups: old, .. }) = &self.view
-        {
-            self.chat.roster_changed(old, &groups, Instant::now());
-            self.view.update_roster(groups);
-        }
+        self.confirm(&groups);
+        self.view.update_roster(groups);
     }
 
     pub fn show(
@@ -352,14 +377,6 @@ impl Groups {
             self.setup.show(ui, rt);
         }
         let routes = self.setup.routes();
-        if !matches!(
-            self.view,
-            View::Roster { .. }
-                | View::Refreshing { .. }
-                | View::Loaded(GroupReply::InviteCreated { .. })
-        ) {
-            self.chat = channel_chat::Chat::default();
-        }
         crate::screens::scrolled_page(ui, pal, |ui| {
             ui.label(heading("Private groups", 30.0, pal.text_bright));
             ui.label(format!("Group identity: {code}"));
@@ -1206,6 +1223,82 @@ mod tests {
         assert!(view.refresh(later, oneshot::channel().1));
         view.finish_at(Err(GroupError::Forbidden), later);
         assert!(matches!(view, View::Failed(GroupError::Forbidden)));
+    }
+
+    #[test]
+    fn a_busy_timed_refresh_keeps_the_roster_but_a_user_request_reports_it() {
+        let now = Instant::now();
+        let roster = || View::Roster {
+            groups: vec![channel_notifications::tests::group()],
+            due: now,
+        };
+        for error in [GroupError::Unavailable, GroupError::RateLimited] {
+            let mut view = roster();
+            assert!(view.refresh(now, oneshot::channel().1));
+            view.finish_at(Err(error), now);
+            assert!(
+                matches!(&view, View::Roster { groups, due } if groups.len() == 1 && *due > now)
+            );
+            let mut view = roster();
+            assert!(view.request(&GroupCommand::List, oneshot::channel().1));
+            view.finish_at(Err(error), now);
+            assert!(matches!(view, View::Failed(e) if e == error));
+        }
+    }
+
+    #[test]
+    fn an_open_chat_survives_commands_until_a_snapshot_or_denial_retires_it() {
+        let groups = vec![channel_notifications::tests::group()];
+        let snapshot = |groups: &[GroupSnapshot]| {
+            Ok(GroupReply::Snapshot {
+                groups: groups.to_vec(),
+            })
+        };
+        let open = || {
+            let mut desktop = Groups::default();
+            desktop.view.start(oneshot::channel().1);
+            desktop.complete(snapshot(&groups));
+            desktop.chat.toggle("g", "c");
+            desktop
+        };
+        for reply in [
+            snapshot(&groups),
+            Ok(GroupReply::InviteCreated {
+                groups: groups.clone(),
+                token: "secret".into(),
+                invite_id: "invite".into(),
+            }),
+            Ok(GroupReply::Blocks { codes: vec![] }),
+            Err(GroupError::Conflict),
+            Err(GroupError::RateLimited),
+        ] {
+            let mut desktop = open();
+            assert!(desktop.view.start(oneshot::channel().1));
+            desktop.complete(reply);
+            assert!(desktop.chat.selected("c"));
+            assert!(desktop.view.start(oneshot::channel().1));
+            desktop.complete(snapshot(&[]));
+            assert!(!desktop.chat.selected("c"));
+        }
+        let mut desktop = open();
+        desktop.view.start(oneshot::channel().1);
+        desktop.complete(Err(GroupError::Forbidden));
+        assert!(!desktop.chat.selected("c"));
+        // A block made in between is still new to the chat afterwards.
+        let mut desktop = open();
+        desktop.view.start(oneshot::channel().1);
+        desktop.complete(Ok(GroupReply::Blocks { codes: vec![] }));
+        let mut blocked = groups.clone();
+        blocked[0].members.push(GroupMember {
+            code: "clr-ABCD-EFGH".into(),
+            role: GroupRole::Member,
+            online: false,
+            voice_channel_id: None,
+            blocked: true,
+        });
+        desktop.view.start(oneshot::channel().1);
+        desktop.complete(snapshot(&blocked));
+        assert!(!desktop.chat.selected("c"));
     }
 
     #[test]
