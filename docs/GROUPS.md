@@ -431,7 +431,8 @@ at 32 MiB and 512 files per account, 256 MiB and 4,096 files per server.
 Allow extra disk for messages, indexes, SQLite overhead, WAL and backups.
 
 Each transfer uses a fresh authenticated group socket with ?transfer=1
-and a 60-second deadline after login. Four transfers can run at once,
+and a three-minute deadline after login. A connection that stalls for 15
+seconds ends sooner. Four transfers can run at once, two per account,
 with 24 requests per IP per minute. Keep WS_MAX_MESSAGE_BYTES at least
 4,096. Binary chunks are 4,096 bytes, except a shorter final remainder.
 There is no public file URL. A copied message ID does not grant access.

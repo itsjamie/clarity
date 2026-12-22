@@ -33,7 +33,8 @@ export function transferFile(identity: FileIdentity, request: FileRequest, inten
     socket.binaryType = 'arraybuffer';
     let state: Transfer = { kind: 'challenge' };
     const chunks: ArrayBuffer[] = [];
-    const timer = window.setTimeout(stop, 65_000);
+    // The server ends a stalled transfer sooner, and any after 180 seconds.
+    const timer = window.setTimeout(stop, 190_000);
     signal.addEventListener('abort', stop, { once: true });
     socket.onerror = socket.onclose = stop;
 

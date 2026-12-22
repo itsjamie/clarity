@@ -14,8 +14,9 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
-const DEADLINE: Duration = Duration::from_secs(60);
-/// The longest wait for one chunk to arrive or leave.
+/// Leaves a 4 MiB file enough time at 200 kbit/s. Clients wait a little longer.
+const DEADLINE: Duration = Duration::from_secs(180);
+/// The longest wait for one frame to arrive or leave.
 const STALL: Duration = Duration::from_secs(15);
 /// Below the server-wide limit, so one account cannot occupy every slot.
 const PER_ACCOUNT: usize = 2;
@@ -97,7 +98,7 @@ async fn exchange(
     groups: &Groups,
     key: [u8; 32],
 ) -> Result<(ResultFrame, Permit), GroupError> {
-    let Some(Ok(Message::Text(text))) = socket.recv().await else {
+    let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(STALL, socket.recv()).await else {
         return Err(GroupError::Invalid);
     };
     let request: FileRequest = serde_json::from_str(&text).map_err(|_| GroupError::Invalid)?;
@@ -131,7 +132,7 @@ async fn exchange(
     if !matches!(result.0, FileResponse::Ready) {
         return Err(GroupError::Unavailable);
     }
-    send(socket, FileResponse::Ready, DEADLINE)
+    send(socket, FileResponse::Ready, STALL)
         .await
         .ok_or(GroupError::Unavailable)?;
     let mut bytes = Vec::with_capacity(*size as usize);
@@ -182,9 +183,9 @@ pub(super) async fn serve(
         };
         let ((reply, bytes), _permit) = match result {
             Ok(success) => success,
-            Err(error) => return send(&mut socket, FileResponse::Error { error }, DEADLINE).await,
+            Err(error) => return send(&mut socket, FileResponse::Error { error }, STALL).await,
         };
-        send(&mut socket, reply, DEADLINE).await?;
+        send(&mut socket, reply, STALL).await?;
         for chunk in bytes.chunks(CHUNK) {
             tokio::time::timeout(STALL, socket.send(Message::Binary(chunk.to_vec().into())))
                 .await

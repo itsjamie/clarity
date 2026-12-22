@@ -18,7 +18,8 @@ pub struct FileClient {
 
 async fn bounded<T>(op: impl Future<Output = Result<T, GroupError>>) -> Result<T, GroupError> {
     tokio::time::timeout(
-        std::time::Duration::from_secs(65),
+        // The server ends a stalled transfer sooner, and any after 180 seconds.
+        std::time::Duration::from_secs(190),
         Box::pin(op).with_subscriber(tracing::subscriber::NoSubscriber::default()),
     )
     .await
