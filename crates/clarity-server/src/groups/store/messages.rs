@@ -593,15 +593,14 @@ pub(super) fn execute(
             return Err(GroupError::Conflict.into());
         }
         let inserted_id = db.last_insert_rowid();
-        if inserted == 0 || file.is_some() {
+        if inserted == 0 {
             let sequence: i64 = db.query_row(
                 "SELECT sequence FROM channel_messages WHERE channel=?1 AND author=?2 AND nonce=?3",
                 params![channel_id, actor, nonce],
                 |row| row.get(0),
             )?;
-            super::files::attach(db, sequence, actor, now, file, inserted != 0)?;
-        }
-        if inserted != 0 {
+            super::files::attach(db, sequence, actor, now, file, false)?;
+        } else {
             // Validate only new sends. A lost acknowledgement remains replayable
             // after the target disappears. Failure rolls back the entire write.
             if let Some(target) = reply_to
@@ -613,7 +612,9 @@ pub(super) fn execute(
                 return Err(GroupError::NotFound.into());
             }
             index_mentions(db, inserted_id, &body)?;
+            // Files of the history this post pushes out no longer count.
             prune(db, &channel_id, keep)?;
+            super::files::attach(db, inserted_id, actor, now, file, true)?;
         }
         Some(nonce)
     } else {

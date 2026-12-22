@@ -243,6 +243,26 @@ fn quota_rejection_rolls_back_the_message_and_delete_frees_space() {
 }
 
 #[test]
+fn an_upload_can_use_the_space_of_the_history_it_pushes_out() {
+    let mut db = Store::memory();
+    db.configure_history(8).unwrap();
+    let chat = Channel::create(&mut db);
+    let bytes = vec![b'x'; MAX_FILE];
+    for _ in 0..9 {
+        db.transfer(publish(&upload(&chat, "file.txt", &bytes), &bytes), 100)
+            .unwrap();
+    }
+    assert_eq!(page(db.act(1, chat.history(None)).unwrap()).0.len(), 8);
+    // A refusal still leaves the older history alone.
+    db.configure_history(9).unwrap();
+    assert!(matches!(
+        db.transfer(publish(&upload(&chat, "one.txt", b"x"), b"x"), 100),
+        Err(GroupError::LimitReached)
+    ));
+    assert_eq!(page(db.act(1, chat.history(None)).unwrap()).0.len(), 8);
+}
+
+#[test]
 fn valid_sqlite_snapshot_with_damaged_photo_or_preview_fails_content_verification() {
     use crate::groups::snapshot::{backup, verify_archive};
     let root = std::env::temp_dir().join(format!("clarity-{}", Uuid::new_v4()));
