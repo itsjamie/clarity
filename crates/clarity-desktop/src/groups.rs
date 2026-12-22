@@ -476,7 +476,6 @@ impl Groups {
                         if let Some(target) = block_target(&code, &self.block_code) {
                             if confirmed(ui, "Block by code", &format!("Block {target}")) {
                                 action = Some(GroupCommand::Block { code: target });
-                                self.block_code.clear();
                             }
                         } else if !self.block_code.trim().is_empty() {
                             ui.label("Enter another person's friend code.");
@@ -496,7 +495,6 @@ impl Groups {
                     ui.add(egui::TextEdit::singleline(&mut self.recovery).password(true).char_limit(512).hint_text("Single-use recovery code"));
                     if !self.recovery.trim().is_empty() && confirmed(ui, "Recover group account", "Replace controller and revoke devices") {
                         action = Some(GroupCommand::Recover { token: self.recovery.trim().to_owned() });
-                        self.recovery.clear();
                     }
                 }
             });
@@ -518,7 +516,6 @@ impl Groups {
                         ui.push_id(key, |ui| {
                             if has_membership && confirmed(ui, "Grant this device access", "Confirm access to groups and direct messages") {
                                 action = Some(GroupCommand::LinkDevice {public_key: group_creator_key(key)});
-                                self.device_key.clear();
                             }
                         });
                     } else if !self.device_key.is_empty() {
@@ -550,7 +547,6 @@ impl Groups {
                     action = Some(GroupCommand::Redeem {
                         token: self.token.trim().to_owned(),
                     });
-                    self.token.clear();
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -793,6 +789,7 @@ impl Groups {
                 if !self.view.request(&command, rx) {
                     return;
                 }
+                self.clear_sent(&command);
                 command
             }
             None => {
@@ -817,6 +814,46 @@ impl Groups {
             && session.submit(command, tx).is_err()
         {
             self.binding.retire(&mut self.view);
+        }
+    }
+}
+
+impl Groups {
+    /// Typed text stays until the command that uses it is really sent. A
+    /// held command can be dropped, and text typed since is a new entry.
+    fn clear_sent(&mut self, command: &GroupCommand) {
+        let (field, used) = match command {
+            GroupCommand::Block { code } => {
+                let used =
+                    clarity_protocol::code::normalize(&self.block_code).as_ref() == Some(code);
+                (&mut self.block_code, used)
+            }
+            GroupCommand::Recover { token } => {
+                let used = self.recovery.trim() == token;
+                (&mut self.recovery, used)
+            }
+            GroupCommand::LinkDevice { public_key } => {
+                let used = group_public_key(&self.device_key)
+                    .map(group_creator_key)
+                    .as_ref()
+                    == Some(public_key);
+                (&mut self.device_key, used)
+            }
+            GroupCommand::Redeem { token } => {
+                let used = self.token.trim() == token;
+                (&mut self.token, used)
+            }
+            GroupCommand::CreateChannel { group_id, name, .. } => {
+                let Some(field) = self.channels.get_mut(group_id) else {
+                    return;
+                };
+                let used = field.trim() == name;
+                (field, used)
+            }
+            _ => return,
+        };
+        if used {
+            field.clear();
         }
     }
 }
@@ -992,7 +1029,6 @@ fn manage(
                         name: channel.trim().to_owned(),
                         kind,
                     });
-                    channel.clear();
                 }
             }
         });
@@ -1314,6 +1350,47 @@ mod tests {
         view.finish_at(Err(GroupError::Forbidden), now);
         assert_eq!(next(&view, &mut held, None), None);
         assert_eq!(next(&roster(), &mut held, None), None);
+    }
+
+    #[test]
+    fn typed_text_clears_only_when_its_own_command_is_sent() {
+        let key = group_creator_key([7; 32]);
+        let mut groups = Groups {
+            token: " invite ".into(),
+            recovery: "secret".into(),
+            block_code: "clr-abcd-efgh".into(),
+            device_key: key.clone(),
+            ..Default::default()
+        };
+        groups.channels.insert("g".into(), "general".into());
+        groups.clear_sent(&GroupCommand::List);
+        let redeem = |token: &str| GroupCommand::Redeem {
+            token: token.into(),
+        };
+        groups.clear_sent(&redeem("older"));
+        assert_eq!(groups.token, " invite ");
+        groups.clear_sent(&redeem("invite"));
+        assert_eq!(groups.token, "");
+        assert_eq!(groups.recovery, "secret");
+        groups.clear_sent(&GroupCommand::Recover {
+            token: "secret".into(),
+        });
+        let code = clarity_protocol::code::normalize(&groups.block_code).unwrap();
+        groups.clear_sent(&GroupCommand::Block { code });
+        groups.clear_sent(&GroupCommand::LinkDevice { public_key: key });
+        groups.clear_sent(&GroupCommand::CreateChannel {
+            group_id: "g".into(),
+            name: "general".into(),
+            kind: ChannelKind::Text,
+        });
+        for field in [
+            &groups.recovery,
+            &groups.block_code,
+            &groups.device_key,
+            &groups.channels["g"],
+        ] {
+            assert_eq!(field, "");
+        }
     }
 
     #[test]
