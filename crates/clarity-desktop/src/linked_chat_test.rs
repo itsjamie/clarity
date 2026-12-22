@@ -225,9 +225,18 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
             },
         ))
         .unwrap();
+    // The server only closes the socket, which looks like any lost connection.
+    // The page is replaced at once, but the hidden chat keeps its draft.
     pair.wait("revocation", false, |a, b, _| {
-        matches!(b.chat, Chat::Closed)
+        matches!(b.view, View::Failed(_))
             && !matches!(b.alerts, Monitor::Following(..))
+            && page(a).is_some()
+    });
+    // Loading groups again learns that access is gone.
+    pair.fixture.readers[1].0.view = View::Initial;
+    pair.wait("refused reload", false, |a, b, _| {
+        matches!(b.view, View::Failed(GroupError::Forbidden))
+            && matches!(b.chat, Chat::Closed)
             && page(a).is_some()
     });
     pair.fixture.readers[0].1.settings.group_alerts = GroupAlerts::Enabled;

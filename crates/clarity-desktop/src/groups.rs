@@ -365,10 +365,11 @@ impl Groups {
             Err(GroupError::Forbidden)
                 if matches!(
                     self.view,
-                    View::Refreshing {
-                        mode: RefreshMode::Timed(_) | RefreshMode::ReloadLatest,
-                        ..
-                    }
+                    View::Waiting(GroupCommand::List, _)
+                        | View::Refreshing {
+                            mode: RefreshMode::Timed(_) | RefreshMode::ReloadLatest,
+                            ..
+                        }
                 ) =>
             {
                 self.chat = channel_chat::Chat::default();
@@ -1552,7 +1553,7 @@ mod tests {
             assert!(
                 desktop
                     .view
-                    .start(&GroupCommand::List, oneshot::channel().1)
+                    .start(&GroupCommand::ListBlocks, oneshot::channel().1)
             );
             desktop.complete(reply);
             assert!(desktop.chat.selected("c"));
@@ -1565,6 +1566,15 @@ mod tests {
             assert!(!desktop.chat.selected("c"));
         }
         let mut desktop = open();
+        desktop
+            .view
+            .request(&GroupCommand::List, oneshot::channel().1);
+        desktop.complete(Err(GroupError::Forbidden));
+        assert!(!desktop.chat.selected("c"));
+        // After a lost socket, the list the user asks for finds the denial.
+        let mut desktop = open();
+        desktop.binding.retire(&mut desktop.view);
+        assert!(desktop.chat.selected("c"));
         desktop
             .view
             .request(&GroupCommand::List, oneshot::channel().1);
