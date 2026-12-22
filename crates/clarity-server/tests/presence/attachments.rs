@@ -92,6 +92,31 @@ async fn file_socket_commits_only_complete_authorized_uploads_and_checks_each_do
     assert!(
         matches!(run(&mut a,history.clone()).await.unwrap(),GroupReply::Messages{messages,..} if messages.is_empty())
     );
+    // Two stalled uploads use up the owner's share, but not the friend's.
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let mut socket = open(&server, &owner, &upload).await;
+        assert!(matches!(reply(&mut socket).await, FileResponse::Ready));
+        stalled.push(socket);
+    }
+    let mut third = open(&server, &owner, &upload).await;
+    assert!(matches!(
+        reply(&mut third).await,
+        FileResponse::Error {
+            error: GroupError::LimitReached
+        }
+    ));
+    let mut other = open(&server, &friend, &upload).await;
+    assert!(matches!(reply(&mut other).await, FileResponse::Ready));
+    drop(other);
+    for mut socket in stalled {
+        // Any wrong frame ends the upload, and its reply follows the release.
+        socket.send(Message::text("stop")).await.unwrap();
+        assert!(matches!(
+            reply(&mut socket).await,
+            FileResponse::Error { .. }
+        ));
+    }
     let mut live = open(&server, &owner, &upload).await;
     assert!(matches!(reply(&mut live).await, FileResponse::Ready));
     live.send(first.clone()).await.unwrap();

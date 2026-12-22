@@ -69,6 +69,7 @@ pub(crate) struct Groups {
     counters: Arc<Counters>,
     queue: mpsc::Sender<Job>,
     transfers: Arc<tokio::sync::Semaphore>,
+    transferring: file_socket::Accounts,
     online: Online,
     pub(crate) voice: Option<Voice>,
 }
@@ -141,6 +142,7 @@ async fn group_metrics_remain_available_when_the_worker_stalls_or_stops() {
         queue,
         counters: Arc::default(),
         transfers: Arc::new(tokio::sync::Semaphore::new(TRANSFERS)),
+        transferring: Default::default(),
         online: Online::default(),
         voice: None,
     };
@@ -497,6 +499,7 @@ impl Groups {
             queue,
             counters,
             transfers: Arc::new(tokio::sync::Semaphore::new(TRANSFERS)),
+            transferring: Default::default(),
             online,
             voice,
         })

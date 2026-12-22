@@ -213,7 +213,8 @@ In browser or desktop chat, choose **Attach file**, check the selected name and
 choose **Send file**. The attachment gets its own message. Your text
 draft is separate. PNG, JPEG and plain text are supported up to 4 MiB.
 Choose **Preview image** to fetch a thumbnail or **Download** to save
-the original. Previews disappear when you hide them, leave the page or
+the original. Each account can run two transfers at a time. A transfer
+that stalls for 15 seconds ends. Previews disappear when you hide them, leave the page or
 refresh away a deleted or expired attachment. A saved copy remains on
 your device. Archives permit reads only.
 

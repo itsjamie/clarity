@@ -5,11 +5,20 @@ use super::{
     store::files::{ResultFrame, Transfer, Upload},
 };
 use axum::extract::ws::{Message, WebSocket};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clarity_protocol::{FileAction, FileRequest, FileResponse, GroupError};
-use std::time::Duration;
-use tokio::sync::oneshot;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 const DEADLINE: Duration = Duration::from_secs(60);
+/// The longest wait for one chunk to arrive or leave.
+const STALL: Duration = Duration::from_secs(15);
+/// Below the server-wide limit, so one account cannot occupy every slot.
+const PER_ACCOUNT: usize = 2;
 const CHUNK: usize = 4096;
 
 /// Receiving expects one full binary chunk or the exact final remainder.
@@ -38,6 +47,38 @@ impl Progress {
     }
 }
 
+/// Running transfers by authorized account. Linked devices share a count.
+#[derive(Clone, Default)]
+pub(super) struct Accounts(Arc<Mutex<HashMap<String, usize>>>);
+
+struct Lease(Accounts, String);
+
+impl Accounts {
+    fn enter(&self, account: String) -> Option<Lease> {
+        let mut running = self.0.lock().expect("file transfers");
+        let count = running.entry(account.clone()).or_default();
+        if *count >= PER_ACCOUNT {
+            return None;
+        }
+        *count += 1;
+        Some(Lease(self.clone(), account))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut running = self.0.0.lock().expect("file transfers");
+        if let Some(count) = running.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.1);
+            }
+        }
+    }
+}
+
+type Permit = (OwnedSemaphorePermit, Lease);
+
 async fn submit(groups: &Groups, job: Transfer) -> Result<ResultFrame, GroupError> {
     let (response, result) = oneshot::channel();
     groups
@@ -55,7 +96,7 @@ async fn exchange(
     socket: &mut WebSocket,
     groups: &Groups,
     key: [u8; 32],
-) -> Result<(ResultFrame, tokio::sync::OwnedSemaphorePermit), GroupError> {
+) -> Result<(ResultFrame, Permit), GroupError> {
     let Some(Ok(Message::Text(text))) = socket.recv().await else {
         return Err(GroupError::Invalid);
     };
@@ -73,6 +114,17 @@ async fn exchange(
         },
     )
     .await?;
+    // Count the account only once it is authorized, so nobody can use up
+    // someone else's share by naming their account.
+    let account = request
+        .acting_for
+        .clone()
+        .unwrap_or_else(|| STANDARD.encode(key));
+    let lease = groups
+        .transferring
+        .enter(account)
+        .ok_or(GroupError::LimitReached)?;
+    let permit = (permit, lease);
     let FileAction::Upload { name, size, .. } = &request.action else {
         return Ok((result, permit));
     };
@@ -85,7 +137,10 @@ async fn exchange(
     let mut bytes = Vec::with_capacity(*size as usize);
     let mut progress = Progress::Receiving(*size as usize);
     while progress != Progress::Complete {
-        let Some(Ok(Message::Binary(chunk))) = socket.recv().await else {
+        let chunk = tokio::time::timeout(STALL, socket.recv())
+            .await
+            .map_err(|_| GroupError::Unavailable)?;
+        let Some(Ok(Message::Binary(chunk))) = chunk else {
             return Err(GroupError::Invalid);
         };
         progress = progress.accept(chunk.len());
@@ -131,15 +186,29 @@ pub(super) async fn serve(
         };
         send(&mut socket, reply, DEADLINE).await?;
         for chunk in bytes.chunks(CHUNK) {
-            socket
-                .send(Message::Binary(chunk.to_vec().into()))
+            tokio::time::timeout(STALL, socket.send(Message::Binary(chunk.to_vec().into())))
                 .await
+                .ok()?
                 .ok()?;
         }
         Some(())
     })
     .await
     .ok()?
+}
+
+#[test]
+fn one_account_cannot_occupy_every_transfer_slot() {
+    const { assert!(PER_ACCOUNT < super::TRANSFERS) };
+    let accounts = Accounts::default();
+    let first = accounts.enter("a".into()).unwrap();
+    let _second = accounts.enter("a".into()).unwrap();
+    assert!(accounts.enter("a".into()).is_none());
+    let other = accounts.enter("b".into()).unwrap();
+    drop(first);
+    drop(other);
+    assert!(accounts.enter("a".into()).is_some());
+    assert!(!accounts.0.lock().unwrap().contains_key("b"));
 }
 
 #[test]
