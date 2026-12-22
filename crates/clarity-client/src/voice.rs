@@ -1117,7 +1117,9 @@ impl Call<Box<Sender>> {
 
 /// Ready sends one ping on the next tick. Waiting requires that ping's
 /// echoed timestamp before the deadline. Stale pongs do nothing and
-/// timeout is terminal, even if unrelated messages keep arriving.
+/// timeout is terminal, even if unrelated messages keep arriving. Time the
+/// loop spends handling input extends the deadline, because a pong that has
+/// already arrived cannot be read meanwhile.
 #[derive(Default)]
 enum Heartbeat {
     #[default]
@@ -1142,6 +1144,11 @@ impl Heartbeat {
             }
             Self::Waiting { deadline, .. } if now >= *deadline => Err(LOST),
             _ => Ok(None),
+        }
+    }
+    fn extend(&mut self, handled: Duration) {
+        if let Self::Waiting { deadline, .. } = self {
+            *deadline += handled;
         }
     }
     fn pong(&mut self, now: Instant, echo: i64) {
@@ -1186,7 +1193,9 @@ async fn drive(
     feedback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut woke = Instant::now();
     loop {
+        heartbeat.extend(woke.elapsed());
         let input = tokio::select! {
             _ = ping.tick() => Input::Tick,
             _ = feedback.tick() => Input::Feedback,
@@ -1204,6 +1213,7 @@ async fn drive(
             event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
             signal = receive(socket) => Input::Signal(Box::new(signal?)),
         };
+        woke = Instant::now();
         match input {
             Input::Prepared(result) => {
                 let status = share.announce(socket, result.map(|p| *p)).await?;
@@ -1884,6 +1894,20 @@ mod tests {
         assert!(pulse.tick(now, 15).unwrap().is_some());
         pulse.pong(now + WAIT, 15);
         assert!(pulse.tick(now + WAIT, 16).is_err());
+    }
+    #[test]
+    fn a_pong_that_waited_for_a_slow_unmute_still_counts() {
+        let now = Instant::now();
+        let slow = Duration::from_secs(20);
+        let mut pulse = Heartbeat::default();
+        pulse.extend(slow);
+        assert!(pulse.tick(now, 7).unwrap().is_some());
+        pulse.extend(slow);
+        assert!(pulse.tick(now + slow, 8).unwrap().is_none());
+        pulse.pong(now + slow, 7);
+        assert!(pulse.tick(now + slow, 9).unwrap().is_some());
+        // The server still has to answer in its own time.
+        assert!(pulse.tick(now + slow + WAIT, 10).is_err());
     }
     #[test]
     fn publisher_requires_its_own_acknowledgment_and_never_unmutes_on_a_stale_answer() {
