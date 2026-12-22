@@ -54,7 +54,9 @@ enum RefreshMode {
 /// accepts its own receiver's completion into Roster, Loaded or Failed.
 /// Only Roster accepts socket updates, preserving its fallback deadline.
 /// Roster schedules a read after 30 seconds. Refreshing retains the
-/// last snapshot read-only until the matching list settles or fails.
+/// last snapshot until the matching list settles or fails. It is read-only
+/// unless the read is Timed. That one starts by itself, so the page stays
+/// usable and a command chosen meanwhile waits for Roster (see `next`).
 /// A busy or rate-limited timed read returns to Roster until the next one.
 /// Manual List from Roster or an invitation retires any token and
 /// requests latest chat history after the matching snapshot confirms access.
@@ -83,6 +85,28 @@ enum View {
     },
     Loaded(GroupReply),
     Failed(GroupError),
+}
+
+/// Pick the command to send now. The socket takes one at a time, so a choice
+/// made during a timed read is held until Roster returns. A newer choice
+/// replaces it, and any other view drops it.
+fn next(
+    view: &View,
+    held: &mut Option<GroupCommand>,
+    chosen: Option<GroupCommand>,
+) -> Option<GroupCommand> {
+    let held_now = held.take();
+    match view {
+        View::Refreshing {
+            mode: RefreshMode::Timed,
+            ..
+        } => {
+            *held = chosen.or(held_now);
+            None
+        }
+        View::Roster { .. } => chosen.or(held_now),
+        _ => chosen,
+    }
 }
 
 impl View {
@@ -220,6 +244,7 @@ pub struct Groups {
     /// The last snapshot the open chat was checked against. The view drops
     /// its groups while a command runs, but the chat and its draft stay.
     confirmed: Vec<GroupSnapshot>,
+    held: Option<GroupCommand>,
     voice: group_voice::Panel,
     voice_line: clarity_client::voice::VoiceLine,
     setup: voice_setup::Setup,
@@ -396,7 +421,10 @@ impl Groups {
                 ui.spinner();
                 return;
             }
-            if matches!(self.view, View::Refreshing { .. }) {
+            // Disabling a text field takes its focus for good, so never do
+            // that for a read the user did not ask for.
+            if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed))
+            {
                 ui.disable();
             }
             if let View::Loaded(GroupReply::RecoveryIssued { token }) = &self.view {
@@ -737,6 +765,7 @@ impl Groups {
             }
         });
         let now = Instant::now();
+        let action = next(&self.view, &mut self.held, action);
         if action.is_none() {
             let View::Roster { due, .. } = &self.view else {
                 return;
@@ -1244,6 +1273,35 @@ mod tests {
             view.finish_at(Err(error), now);
             assert!(matches!(view, View::Failed(e) if e == error));
         }
+    }
+
+    #[test]
+    fn a_command_chosen_during_a_timed_refresh_waits_for_the_roster() {
+        let now = Instant::now();
+        let roster = || View::Roster {
+            groups: vec![],
+            due: now,
+        };
+        let leave = |id: &str| {
+            Some(GroupCommand::Leave {
+                group_id: id.into(),
+            })
+        };
+        let mut held = None;
+        let mut view = roster();
+        assert_eq!(next(&view, &mut held, leave("a")), leave("a"));
+        view.refresh(now, oneshot::channel().1);
+        assert_eq!(next(&view, &mut held, leave("a")), None);
+        assert_eq!(next(&view, &mut held, leave("b")), None);
+        assert_eq!(next(&view, &mut held, None), None);
+        view.finish_at(Ok(GroupReply::Snapshot { groups: vec![] }), now);
+        assert_eq!(next(&view, &mut held, None), leave("b"));
+        assert_eq!(next(&view, &mut held, None), None);
+        view.refresh(now, oneshot::channel().1);
+        next(&view, &mut held, leave("a"));
+        view.finish_at(Err(GroupError::Forbidden), now);
+        assert_eq!(next(&view, &mut held, None), None);
+        assert_eq!(next(&roster(), &mut held, None), None);
     }
 
     #[test]

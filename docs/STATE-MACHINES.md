@@ -364,7 +364,10 @@ The open chat, its draft and any upload stay across commands, other
 replies and transient failures. They are hidden until the roster returns.
 Every snapshot compares access with the previous one and closes a chat
 that lost it. A Forbidden reply closes the chat at once.
-Refreshing retains a read-only list that follows incoming pushes. A matching snapshot schedules
+A Timed refresh leaves the page usable, so typing keeps its focus. The
+socket takes one command at a time, so the latest one chosen meanwhile
+is held and sent when Roster returns. Any other outcome drops it.
+Other refreshes make the list read-only. The list follows incoming pushes. A matching snapshot schedules
 the next refresh. An unexpected reply or failure clears the old list.
 Loaded never refreshes automatically. Switching group accounts drops outstanding replies and
 forms. Hiding the screen keeps only the selected account until restart or

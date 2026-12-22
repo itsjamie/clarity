@@ -817,9 +817,18 @@ impl Conversation {
         let writable = self.access == Access::Writable;
         self.change.notice(ui);
         let navigate = idle && self.change.idle();
+        // Only a send clears the text fields. Disabling one during a
+        // background read would take its focus and lose what is typed next.
+        let can_type = !matches!(
+            self.state,
+            State::Pending {
+                request: Request::Send(_),
+                ..
+            }
+        );
         ui.horizontal_wrapped(|ui| {
             let field = ui.add_enabled(
-                navigate,
+                can_type && self.change.idle(),
                 egui::TextEdit::singleline(&mut self.search_input)
                     .hint_text("Search messages")
                     .char_limit(128)
@@ -972,13 +981,6 @@ impl Conversation {
                 }
             });
         }
-        let can_type = !matches!(
-            self.state,
-            State::Pending {
-                request: Request::Send(_),
-                ..
-            }
-        );
         let composer = ui.add_enabled(
             can_type,
             egui::TextEdit::multiline(&mut self.draft)
@@ -1953,6 +1955,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn typing_continues_through_background_reads_and_pauses_only_for_a_send() {
+        let ctx = egui::Context::default();
+        let contacts = clarity_identity::Contacts::default();
+        let group = super::super::channel_notifications::tests::group();
+        let mut c = open();
+        let frame = |c: &mut Conversation, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                c.panel(
+                    ui,
+                    &contacts,
+                    "test",
+                    Instant::now(),
+                    (&group, &group.channels[0]),
+                    &mut None,
+                );
+            });
+            output.textures_delta.clear();
+            ctx.memory(|memory| memory.focused())
+        };
+        let focused = |c: &mut Conversation| {
+            frame(c, vec![]);
+            frame(c, vec![])
+        };
+        focused(&mut c);
+        // Tab from nothing lands on the first field, which is the search box.
+        frame(
+            &mut c,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let search = focused(&mut c);
+        assert!(search.is_some());
+        frame(&mut c, vec![egui::Event::Text("map".into())]);
+        assert_eq!(c.search_input, "map");
+        c.begin(Request::Refresh, oneshot::channel().1).unwrap();
+        assert_eq!(focused(&mut c), search);
+        c.finish(reply(None), Instant::now());
+        c.draft = "hello".into();
+        c.begin(Request::Send("nonce".into()), oneshot::channel().1)
+            .unwrap();
+        assert_ne!(focused(&mut c), search);
     }
 
     #[test]
