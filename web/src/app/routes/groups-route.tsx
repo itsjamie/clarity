@@ -19,7 +19,8 @@ import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
 import { activeConversation, draftText, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState, type Draft } from '@/features/groups/channel-machine';
-import { friendCodeForPublicKey, normalizeFriendCode } from '@/lib/identity/friend-code';
+import { checkPrimaryKey, type PrimaryKey } from '@/features/groups/primary-key';
+import { normalizeFriendCode } from '@/lib/identity/friend-code';
 import '@/styles/groups.css';
 
 const errors: Record<GroupError | 'connection' | 'accessChanged', string> = {
@@ -100,20 +101,16 @@ function Groups({ publicKey, code }: LocalIdentity) {
 }
 
 function LinkedGroups({ publicKey, code, primary, mode }: LocalIdentity & { primary: string; mode: 'linked' | 'recovered' }) {
-  const [resolved, setResolved] = useState<string>();
+  // The parent keys this component by the primary key.
+  const [key, setKey] = useState<PrimaryKey>({ kind: 'checking' });
   useEffect(() => {
     let current = true;
-    async function resolve() {
-      const bytes = Uint8Array.from(atob(primary), c => c.charCodeAt(0));
-      if (bytes.length !== 32 || btoa(atob(primary)) !== primary) throw new Error('Invalid public key');
-      return friendCodeForPublicKey(bytes);
-    }
-    void resolve().then(value => { if (current) setResolved(value); }, () => { if (current) setResolved(''); });
+    void checkPrimaryKey(primary).then(next => { if (current) setKey(next); });
     return () => { current = false; };
   }, [primary]);
-  if (resolved === undefined) return <p role="status">Checking primary key…</p>;
-  if (!resolved) return <p role="alert">Invalid primary public key. Switch back and check the key.</p>;
-  return <GroupSession publicKey={publicKey} code={code} account={{ kind: mode, primary, resolved }} />;
+  if (key.kind === 'checking') return <p role="status">Checking primary key…</p>;
+  if (key.kind === 'invalid') return <p role="alert">Invalid primary public key. Switch back and check the key.</p>;
+  return <GroupSession publicKey={publicKey} code={code} account={{ kind: mode, primary, resolved: key.code }} />;
 }
 
 type Account =
