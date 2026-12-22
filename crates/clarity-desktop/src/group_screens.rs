@@ -335,7 +335,7 @@ mod tests {
             decoded_frames: 52,
             fps: 26,
             kbps: 980,
-            loss: None,
+            ..Default::default()
         };
         assert_eq!(readout(&stats), "640×360 · 26 fps · 980 kbps");
         stats.loss = clarity_client::voice::PacketLoss::new(7, 1000);
@@ -383,6 +383,7 @@ mod tests {
             fps: 10,
             kbps: 400,
             loss: clarity_client::voice::PacketLoss::new(65, 1000),
+            ..Default::default()
         });
         let during = roster(&first, vec![update]);
         assert!(during[0].display.placement == Placement::Window);

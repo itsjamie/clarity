@@ -133,6 +133,7 @@ export class ShareViewer {
         }
         this.#apply(publication, monitor, {
           kind: 'sample', speech, loss: monitor.stats?.loss, decoded: monitor.stats?.decoded,
+          quiet: monitor.stats?.quiet,
         });
       }
     };

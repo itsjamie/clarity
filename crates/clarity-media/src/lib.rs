@@ -51,7 +51,7 @@ mod voice_sdp;
 mod voice_speech;
 mod voice_test;
 mod voice_tx;
-pub use voice_rx::{PacketLoss, ScreenStats, VoiceOutput, VoiceReceiver, VoiceRxEvent};
+pub use voice_rx::{PacketLoss, Quiet, ScreenStats, VoiceOutput, VoiceReceiver, VoiceRxEvent};
 pub use voice_test::MicTest;
 pub use voice_tx::{
     Resumed, ScreenEncoder, ScreenEncoding, ScreenSender, VoiceInput, VoicePublisher, VoiceTxEvent,

@@ -25,7 +25,7 @@ mod metrics;
 mod screens;
 use crate::voice_sdp::{self, Endpoint};
 use audio::{Binding, Routing};
-pub use metrics::{PacketLoss, ScreenStats};
+pub use metrics::{PacketLoss, Quiet, ScreenStats};
 use screens::Screens;
 
 #[derive(Clone)]

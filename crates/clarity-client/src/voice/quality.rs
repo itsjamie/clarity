@@ -1,11 +1,14 @@
 use super::{Out, RemoteScreen, Roster, ScreenStats, VoicePeer, lk};
+use clarity_media::Quiet;
 use std::sync::Arc;
 
 /// Each subscription starts Auto. Saving requests the lowest layer until
 /// the user chooses Auto. Five percent loss limits one video, or both for
 /// microphone loss. Three consecutive samples at <=1% video loss lift the
-/// automatic cap. Missing samples or intervals without a decoded frame
-/// break the streak. Pause preserves the selected layer, which is
+/// automatic cap. A still picture sends too few packets for a loss rate,
+/// so an interval that lost none of them counts too, and one that sent
+/// nothing leaves the streak alone. Missing samples or intervals without a
+/// decoded frame break it. Pause preserves the selected layer, which is
 /// reapplied when forwarding resumes. Unwatch discards it.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum ScreenQuality {
@@ -31,8 +34,11 @@ impl ScreenQuality {
             Self::Saving => self,
             _ if speech || loss.is_some_and(|n| n >= 0.05) => Self::Limited { speech, healthy: 0 },
             Self::Auto => self,
+            Self::Limited { .. } if reading.is_some_and(|s| s.quiet == Quiet::Idle) => self,
             Self::Limited { speech, healthy } => {
-                if loss.is_none_or(|n| n > 0.01) || reading.is_none_or(|s| s.decoded_frames == 0) {
+                let clean = loss.is_some_and(|n| n <= 0.01)
+                    || reading.is_some_and(|s| s.quiet == Quiet::Clean);
+                if !clean || reading.is_none_or(|s| s.decoded_frames == 0) {
                     Self::Limited { speech, healthy: 0 }
                 } else if healthy >= 2 {
                     Self::Auto
@@ -147,7 +153,7 @@ impl Roster {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScreenQuality::*, ScreenStats};
+    use super::{Quiet, ScreenQuality::*, ScreenStats};
 
     fn reading(lost: u64, expected: u64) -> Option<ScreenStats> {
         Some(ScreenStats {
@@ -155,6 +161,25 @@ mod tests {
             decoded_frames: 1,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn a_still_picture_recovers_without_enough_packets_for_a_loss_rate() {
+        let still = |quiet, decoded_frames| {
+            Some(ScreenStats {
+                quiet,
+                decoded_frames,
+                ..Default::default()
+            })
+        };
+        let limited = Auto.sample(false, reading(5, 100));
+        let once = limited.sample(false, still(Quiet::Clean, 1));
+        assert_ne!(once, limited);
+        // Nothing at all was sent, which proves neither health nor a stall.
+        assert_eq!(once.sample(false, still(Quiet::Idle, 0)), once);
+        assert_eq!(once.sample(false, still(Quiet::Clean, 0)), limited);
+        let twice = once.sample(false, still(Quiet::Clean, 1));
+        assert_eq!(twice.sample(false, still(Quiet::Clean, 1)), Auto);
     }
 
     #[test]

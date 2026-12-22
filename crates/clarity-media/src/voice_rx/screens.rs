@@ -474,7 +474,11 @@ mod tests {
         screens.select(vec![first]);
         assert_eq!(screens.stats()[0].1.width, 640);
         screens.select(vec![("peer".into(), "track".into(), FrameSink::default())]);
-        assert_eq!(screens.stats()[0].1, ScreenStats::default());
+        let fresh = ScreenStats {
+            quiet: super::super::Quiet::Idle,
+            ..Default::default()
+        };
+        assert_eq!(screens.stats()[0].1, fresh);
         screens.select(vec![]);
         assert!(screens.stats().is_empty());
     }

@@ -9,10 +9,21 @@ pub struct ScreenStats {
     pub height: u32,
     /// Use the actual count for recovery. A slow screen can advance
     /// even when its displayed frame rate rounds to zero.
-    pub decoded_frames: u64,
+    pub decoded_frames: u32,
     pub fps: u32,
     pub kbps: u32,
     pub loss: Option<PacketLoss>,
+    pub quiet: Quiet,
+}
+
+/// Why an interval has no loss rate. A still picture may send only a few
+/// packets (Clean if none were lost) or none at all (Idle).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Quiet {
+    #[default]
+    No,
+    Clean,
+    Idle,
 }
 
 /// Keep counts exact until the UI formats a percentage. An interval
@@ -86,7 +97,7 @@ pub(super) struct Interval {
     expected: u64,
     lost: u64,
     bytes: u64,
-    frames: u64,
+    frames: u32,
     width: u32,
     height: u32,
 }
@@ -179,6 +190,11 @@ impl Interval {
             fps: (self.frames as f64 / seconds).round() as u32,
             kbps: (self.bytes as f64 * 0.008 / seconds).round() as u32,
             loss: PacketLoss::new(self.lost, self.expected),
+            quiet: match (self.lost, self.expected) {
+                (0, 0) => Quiet::Idle,
+                (0, 1..10) => Quiet::Clean,
+                _ => Quiet::No,
+            },
         };
         if let Sequence::Tracking(window) | Sequence::Confirming { prior: window, .. } =
             &mut self.sequence
@@ -235,7 +251,8 @@ mod tests {
                 decoded_frames: 48,
                 fps: 24,
                 kbps: 40,
-                loss: PacketLoss::new(0, 10)
+                loss: PacketLoss::new(0, 10),
+                quiet: Quiet::No,
             }
         );
         assert_eq!(
@@ -243,9 +260,14 @@ mod tests {
             ScreenStats {
                 width: 640,
                 height: 360,
+                quiet: Quiet::Idle,
                 ..Default::default()
             }
         );
+        window.packet(packet(7));
+        assert_eq!(window.sample().quiet, Quiet::Clean);
+        window.packet(packet(9));
+        assert_eq!(window.sample().quiet, Quiet::No);
     }
 
     #[test]

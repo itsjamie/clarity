@@ -18,6 +18,22 @@ it('limits a lossy screen and waits for three consecutive healthy windows', () =
   expect(adapt(auto, good)).toBe(auto);
 });
 
+it('recovers on a still picture that sends too few packets for a loss rate', () => {
+  const limited = adapt(auto, { ...good, loss: 0.05 });
+  const still = { kind: 'sample', speech: false, quiet: 'clean', decoded: 1 } as const;
+  const once = adapt(limited, still);
+  expect(once).toMatchObject({ healthy: 1 });
+  // Nothing at all was sent, which proves neither health nor a stall.
+  expect(adapt(once, { ...still, quiet: 'idle', decoded: 0 })).toBe(once);
+  expect(adapt(once, { ...still, decoded: 0 })).toEqual(limited);
+  expect(adapt(adapt(once, still), still)).toEqual(auto);
+  const before = { timestamp: 100, ssrc: 1, packetsReceived: 20, packetsLost: 1, bytesReceived: 10 };
+  expect(interval({ ...before, timestamp: 2100, packetsReceived: 23 }, before).quiet).toBe('clean');
+  expect(interval({ ...before, timestamp: 2100 }, before).quiet).toBe('idle');
+  expect(interval({ ...before, timestamp: 2100, packetsReceived: 23, packetsLost: 2 }, before).quiet).toBeUndefined();
+  expect(interval({ ...before, timestamp: 2100, packetsReceived: 40 }, before).quiet).toBeUndefined();
+});
+
 it('protects speech even without video samples and preserves manual savings', () => {
   const pressure = { kind: 'sample', speech: true } as const;
   const limited = adapt(auto, pressure);
