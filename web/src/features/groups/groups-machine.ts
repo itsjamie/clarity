@@ -74,8 +74,9 @@ export type LocalCommand = GroupCommand | { type: 'list'; source: 'manual' };
  * Matching snapshots replace preferences and counts without queuing alerts.
  * A closing socket takes no requests. Its close code picks accessChanged or
  * disconnect. Dismiss clears a notice. Recovered is terminal and requests an account switch.
- * Disconnect, invalid data, linked access denial or initial failure discard
- * the entire view. A busy or rate-limited refresh keeps the view, calls and
+ * Disconnect, invalid data, a refused list or initial failure discard the
+ * entire view. Any other refusal concerns only its own command, on a linked
+ * device too. The server closes the socket of a revoked device. A busy or rate-limited refresh keeps the view, calls and
  * chat, and the next refresh tries again. Only a manual one shows the error.
  * A refused relay renewal changes nothing here. It can mean that voice just
  * disconnected, which voice recovery handles. Snapshots and policy closes
@@ -135,7 +136,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
         return { kind: 'ready', groups: state.groups, notice: state.notice };
       }
       if (result.type === 'error') {
-        if (state.kind === 'pending' && state.command.type === 'joinVoice' && !(event.linked && result.error === 'forbidden')) {
+        if (state.kind === 'pending' && state.command.type === 'joinVoice') {
           return { kind: 'ready', groups: state.groups, notice: { kind: 'none' } };
         }
         if (state.kind === 'pending' && state.command.type === 'list' &&
@@ -143,7 +144,7 @@ export function transition(state: GroupsState, event: GroupsEvent): GroupsState 
           return { kind: 'ready', groups: state.groups,
             notice: 'source' in state.command ? { kind: 'error', error: result.error } : state.notice };
         }
-        if (state.kind === 'loading' || state.command.type === 'list' || (event.linked && result.error === 'forbidden')) {
+        if (state.kind === 'loading' || state.command.type === 'list') {
           return { kind: 'failed', error: result.error };
         }
         return { kind: 'ready', groups: state.groups, notice: { kind: 'error', error: result.error } };

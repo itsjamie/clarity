@@ -135,9 +135,11 @@ describe('private group state', () => {
     expect(reply(querying, snapshot).kind).toBe('failed');
   });
 
-  it('immediately discards linked membership on authorization failure during a mutation', () => {
-    expect(transition(pending, { kind: 'response', linked: true, response: { requestId: 1, result: error } }))
-      .toEqual({ kind: 'failed', error: 'forbidden' });
+  it('treats only a refused list as lost access on a linked device', () => {
+    const refuse = (state: GroupsState) =>
+      transition(state, { kind: 'response', linked: true, response: { requestId: 1, result: error } });
+    expect(refuse(pending)).toEqual({ kind: 'ready', groups: [group], notice: { kind: 'error', error: 'forbidden' } });
+    expect(refuse(request(ready, list))).toEqual({ kind: 'failed', error: 'forbidden' });
   });
 
   it('allows only list after authentication and only one request at a time', () => {
@@ -231,8 +233,8 @@ describe('voice grant validation', () => {
     expect(reply(request(ready, { type: 'leaveVoice' }), snapshot)).toEqual(ready);
     expect(reply(request(ready, { type: 'leaveVoice' }), result).kind).toBe('failed');
   });
-  it('keeps group access on voice failure but still discards a revoked linked view', () => {
+  it('keeps group access when voice is unavailable or refused, on linked devices too', () => {
     expect(reply(joining, { type: 'error', error: 'unavailable' })).toEqual(ready);
-    expect(transition(joining, { kind: 'response', linked: true, response: { requestId: 1, result: error } }).kind).toBe('failed');
+    expect(transition(joining, { kind: 'response', linked: true, response: { requestId: 1, result: error } })).toEqual(ready);
   });
 });

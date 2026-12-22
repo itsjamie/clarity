@@ -324,7 +324,19 @@ impl Groups {
             Ok(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) => {
                 self.confirm(groups);
             }
-            Err(GroupError::Forbidden) => self.chat = channel_chat::Chat::default(),
+            // Only a refused list means lost access. The server can refuse
+            // one command, and it closes the socket of a revoked device.
+            Err(GroupError::Forbidden)
+                if matches!(
+                    self.view,
+                    View::Refreshing {
+                        mode: RefreshMode::Timed | RefreshMode::ReloadLatest,
+                        ..
+                    }
+                ) =>
+            {
+                self.chat = channel_chat::Chat::default();
+            }
             _ => {}
         }
         if let View::Refreshing { mode, .. } = &self.view {
@@ -1328,6 +1340,7 @@ mod tests {
             }),
             Ok(GroupReply::Blocks { codes: vec![] }),
             Err(GroupError::Conflict),
+            Err(GroupError::Forbidden),
             Err(GroupError::RateLimited),
         ] {
             let mut desktop = open();
@@ -1339,7 +1352,9 @@ mod tests {
             assert!(!desktop.chat.selected("c"));
         }
         let mut desktop = open();
-        desktop.view.start(oneshot::channel().1);
+        desktop
+            .view
+            .request(&GroupCommand::List, oneshot::channel().1);
         desktop.complete(Err(GroupError::Forbidden));
         assert!(!desktop.chat.selected("c"));
         // A block made in between is still new to the chat afterwards.

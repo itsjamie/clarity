@@ -363,7 +363,8 @@ A busy or rate-limited timed refresh returns to Roster for another 30 seconds.
 The open chat, its draft and any upload stay across commands, other
 replies and transient failures. They are hidden until the roster returns.
 Every snapshot compares access with the previous one and closes a chat
-that lost it. A Forbidden reply closes the chat at once.
+that lost it. A Forbidden reply to a list closes the chat at once. Other
+refusals concern only their own command.
 A Timed refresh leaves the page usable, so typing keeps its focus. The
 socket takes one command at a time, so the latest one chosen meanwhile
 is held and sent when Roster returns. Any other outcome drops it.
