@@ -724,8 +724,9 @@ There is no automatic redial. The next user action can open a new socket.
   The mix applies only to the current participant session.
 - The [native route monitor](../crates/clarity-client/src/voice/audio.rs)
   checks named devices before dialing and during the entire call, including
-  recovery. Only one monitor scan can run at once. A failed or timed-out
-  scan ends the owner. System defaults are not tied to a physical ID.
+  recovery. Only one monitor scan can run at once. A finished scan without
+  the device ends the owner at once. A failed or timed-out scan is Unknown.
+  It prevents dialing, and ends a call only after three in a row. System defaults are not tied to a physical ID.
 - [CaptureGate](../crates/clarity-media/src/voice_tx.rs) starts Silent.
   Explicit permission opens gain, mute returns to Silent. A capture
   error or explicit retirement moves either state to terminal Failed

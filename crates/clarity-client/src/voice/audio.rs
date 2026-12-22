@@ -5,6 +5,17 @@ use super::*;
 const INTERVAL: Duration = Duration::from_secs(2);
 const PREFLIGHT: Duration = Duration::from_secs(15);
 const RECHECK: Duration = Duration::from_secs(3);
+/// A busy computer or audio service can miss a scan or two in a row.
+const UNKNOWN_LIMIT: u32 = 3;
+
+/// Present and Missing come from a finished scan. Unknown is one that
+/// failed or ran out of time, so it says nothing about the device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Present,
+    Missing,
+    Unknown,
+}
 // A blocking driver call may outlive cancellation. Keep the permit on
 // the blocking thread so repeated joins cannot pile up stuck workers.
 static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -27,13 +38,19 @@ pub(super) async fn guard(
     }
     monitor(call, || async {
         let permit = SCAN.acquire().await.expect("audio monitor");
-        matches!(
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                VoiceDevices::discover()
-            }).await,
-            Ok(Ok(devices)) if present(mic, &devices.inputs) && present(speakers, &devices.outputs)
-        )
+        let scan = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            VoiceDevices::discover()
+        });
+        match scan.await {
+            Ok(Ok(devices))
+                if present(mic, &devices.inputs) && present(speakers, &devices.outputs) =>
+            {
+                Route::Present
+            }
+            Ok(Ok(_)) => Route::Missing,
+            _ => Route::Unknown,
+        }
     })
     .await
 }
@@ -42,23 +59,29 @@ fn present<T: Eq>(chosen: Option<&T>, devices: &[T]) -> bool {
     chosen.is_none_or(|device| devices.contains(device))
 }
 
-async fn monitor<F: Future<Output = bool>>(
+/// Preflight needs Present. During a call Missing ends it at once, while
+/// Unknown ends it only after three scans in a row. Present resets the count.
+async fn monitor<F: Future<Output = Route>>(
     call: impl Future<Output = Failure>,
     scan: impl Fn() -> F,
 ) -> Failure {
-    let check = |limit| timeout(limit, scan());
+    let check = async |limit| timeout(limit, scan()).await.unwrap_or(Route::Unknown);
     // Never dial with a stale picker snapshot. A timed-out scan cannot
     // update another call and no further work is queued behind it.
-    if !matches!(check(PREFLIGHT).await, Ok(true)) {
+    if check(PREFLIGHT).await != Route::Present {
         return Failure::Audio;
     }
     let loss = async {
-        loop {
+        let mut unknown = 0;
+        while unknown < UNKNOWN_LIMIT {
             tokio::time::sleep(INTERVAL).await;
-            if !matches!(check(RECHECK).await, Ok(true)) {
-                return Failure::Audio;
+            match check(RECHECK).await {
+                Route::Present => unknown = 0,
+                Route::Missing => break,
+                Route::Unknown => unknown += 1,
             }
         }
+        Failure::Audio
     };
     tokio::select! {
         biased;
@@ -169,24 +192,29 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn missing_or_stalled_preflight_never_dials() {
         let dial = || async { panic!("dial with missing audio") };
-        assert_eq!(monitor(dial(), || async { false }).await, Failure::Audio);
+        for route in [Route::Missing, Route::Unknown] {
+            assert_eq!(monitor(dial(), || async { route }).await, Failure::Audio);
+        }
         assert_eq!(monitor(dial(), pending).await, Failure::Audio);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stalled_rescan_ends_the_call_without_another_scan() {
-        let first = Cell::new(true);
+    async fn a_slow_scan_keeps_the_call_but_repeated_ones_end_it() {
+        let scans = Cell::new(0);
         let before = Instant::now();
+        // Preflight, two stalls and a recovery, then nothing but stalls.
         let result = monitor(pending(), || async {
-            if first.replace(false) {
-                true
-            } else {
-                pending().await
+            scans.set(scans.get() + 1);
+            match scans.get() {
+                1 | 4 => Route::Present,
+                2 => Route::Unknown,
+                _ => pending().await,
             }
         })
         .await;
         assert_eq!(result, Failure::Audio);
-        assert_eq!(before.elapsed(), INTERVAL + RECHECK);
+        assert_eq!(scans.get(), 7);
+        assert_eq!(before.elapsed(), INTERVAL * 6 + RECHECK * 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -199,12 +227,19 @@ mod tests {
         let scans = Cell::new(0);
         let reason = monitor(active, || async {
             scans.set(scans.get() + 1);
-            scans.get() < 3
+            if scans.get() < 3 {
+                Route::Present
+            } else {
+                Route::Missing
+            }
         })
         .await;
         assert_eq!(reason, Failure::Audio);
         assert!(retired.await.is_err());
         assert_eq!(scans.get(), 3);
-        assert_eq!(monitor(async { LOST }, || async { true }).await, LOST);
+        assert_eq!(
+            monitor(async { LOST }, || async { Route::Present }).await,
+            LOST
+        );
     }
 }

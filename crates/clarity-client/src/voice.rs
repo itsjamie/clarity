@@ -402,6 +402,15 @@ impl<F: Fn()> Events<F> {
     fn emit(&self, event: VoiceEvent) {
         self.deliver(Delivery::Event(Box::new(event)));
     }
+    /// Report a capture that could not start. The call keeps listening.
+    fn not_opened(&self, dormant: bool, share: &mut Share) {
+        if dormant {
+            *share = Share::Idle;
+            self.emit(VoiceEvent::Sharing(ShareStatus::Failed));
+        } else {
+            self.emit(VoiceEvent::InputFailed);
+        }
+    }
     fn deliver(&self, event: Delivery) {
         if self.tx.send(event).is_ok() {
             (self.wake)();
@@ -950,6 +959,19 @@ impl Publication {
     }
 }
 
+/// Fresh relay settings for the first capture. None means the server is
+/// busy. The call can still listen, so only this request fails.
+fn renewed(
+    reply: std::result::Result<GroupReply, clarity_protocol::GroupError>,
+) -> std::result::Result<Option<IceConfiguration>, Failure> {
+    match reply.map_err(Failure::admission) {
+        Ok(GroupReply::VoiceRefreshed { ice, .. }) => Ok(Some(ice)),
+        Ok(_) => Err(Failure::Stop("voice renewal denied")),
+        Err(Failure::Transport) => Ok(None),
+        Err(reason) => Err(reason),
+    }
+}
+
 struct Sender {
     mode: Transmission,
     media: Arc<VoicePublisher>,
@@ -1264,13 +1286,10 @@ async fn drive(
                     groups
                         .submit(GroupCommand::RefreshVoice, tx)
                         .map_err(|_| LOST)?;
-                    let GroupReply::VoiceRefreshed { ice, .. } = timeout(WAIT, rx)
-                        .await
-                        .map_err(|_| LOST)?
-                        .map_err(|_| LOST)?
-                        .map_err(Failure::admission)?
-                    else {
-                        return Err(Failure::Stop("voice renewal denied"));
+                    let reply = timeout(WAIT, rx).await.map_err(|_| LOST)?.map_err(|_| LOST)?;
+                    let Some(ice) = renewed(reply)? else {
+                        events.not_opened(dormant, &mut share);
+                        continue;
                     };
                     receiver.capture_released().await;
                     if !dormant && !mode.allowed() {
@@ -1283,12 +1302,7 @@ async fn drive(
                         receiver.publisher(&ice, events.input.clone())
                     };
                     let Ok((media, rx)) = publisher else {
-                        if dormant {
-                            share = Share::Idle;
-                            events.emit(VoiceEvent::Sharing(ShareStatus::Failed));
-                        } else {
-                            events.emit(VoiceEvent::InputFailed);
-                        }
+                        events.not_opened(dormant, &mut share);
                         continue;
                     };
                     let media = Arc::new(media);
@@ -1304,12 +1318,7 @@ async fn drive(
                         result = media.offer() => result,
                     };
                     let Ok(offer) = offer else {
-                        if dormant {
-                            share = Share::Idle;
-                            events.emit(VoiceEvent::Sharing(ShareStatus::Failed));
-                        } else {
-                            events.emit(VoiceEvent::InputFailed);
-                        }
+                        events.not_opened(dormant, &mut share);
                         continue;
                     };
                     if !dormant && !mode.allowed() {
@@ -1868,6 +1877,26 @@ mod tests {
         assert!(p.activate().is_err());
         assert_eq!(p.mute(false).unwrap(), "sid");
     }
+    #[test]
+    fn a_busy_server_fails_only_the_unmute_and_keeps_the_call() {
+        use clarity_protocol::GroupError::*;
+        for error in [Unavailable, Conflict, RateLimited] {
+            assert!(matches!(renewed(Err(error)), Ok(None)));
+        }
+        assert!(matches!(renewed(Err(Forbidden)), Err(Failure::Stop(_))));
+        let other = GroupReply::Snapshot { groups: vec![] };
+        assert!(matches!(renewed(Ok(other)), Err(Failure::Stop(_))));
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: "soon".into(),
+        };
+        let reply = GroupReply::VoiceRefreshed {
+            ice,
+            server_timestamp: "now".into(),
+        };
+        assert!(matches!(renewed(Ok(reply)), Ok(Some(ice)) if ice.expires_at == "soon"));
+    }
+
     #[test]
     fn deafen_keeps_the_existing_sender_and_never_opens_one() {
         let mut call = Call::<u32>::Listening;
