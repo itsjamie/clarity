@@ -51,6 +51,7 @@ use portal::GlobalTalk;
 
 /// Manual is the default for each session. Enabling selects Window.
 /// Global requires opt-in and a Windows registration or Linux portal grant.
+/// A dialog cancels a global hold but keeps the shortcut.
 /// A lost global listener falls back to a focused binding with a warning
 /// and requires key-up because a global press may still be held.
 /// Leaving or turning off drops all guards and registrations.
@@ -86,12 +87,7 @@ impl Talk {
             Self::Unavailable(key) => key,
             #[cfg(any(windows, target_os = "linux"))]
             Self::Global(listener) => {
-                if allowed
-                    && let Ok(press) = listener.poll(
-                        #[cfg(target_os = "linux")]
-                        ctx,
-                    )
-                {
+                if let Ok(press) = listener.poll(ctx, allowed) {
                     return press;
                 }
                 *self = Self::Unavailable(Key::AwaitRelease);
@@ -147,11 +143,9 @@ impl Talk {
         None
     }
 
-    pub(super) fn controls(
-        &mut self,
-        ui: &mut egui::Ui,
-        #[cfg(target_os = "linux")] rt: &tokio::runtime::Handle,
-    ) {
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = rt;
         let mut enabled = self.enabled();
         ui.horizontal_wrapped(|ui| {
             if ui.checkbox(&mut enabled, "Push to talk").changed() {
@@ -167,16 +161,9 @@ impl Talk {
             #[cfg(any(windows, target_os = "linux"))]
             {
                 let mut global = matches!(self, Self::Global(_));
-                #[cfg(windows)]
-                let label = "Reserve F8 across apps";
-                #[cfg(target_os = "linux")]
-                let label = "Use a global shortcut";
-                if ui.checkbox(&mut global, label).changed() {
+                if ui.checkbox(&mut global, GlobalTalk::LABEL).changed() {
                     *self = if global {
-                        #[cfg(target_os = "linux")]
-                        { Self::Global(GlobalTalk::start(ui.ctx().clone(), rt)) }
-                        #[cfg(windows)]
-                        match GlobalTalk::start(ui.ctx().clone()) {
+                        match GlobalTalk::start(ui.ctx().clone(), rt) {
                             Ok(listener) => Self::Global(listener),
                             Err(_) => Self::Unavailable(Key::Idle),
                         }
@@ -184,14 +171,8 @@ impl Talk {
                         Self::Window(Key::AwaitRelease)
                     };
                 }
-                #[cfg(target_os = "linux")]
                 if let Self::Global(listener) = self {
                     ui.small(listener.hint());
-                    return;
-                }
-                #[cfg(windows)]
-                if matches!(self, Self::Global(_)) {
-                    ui.small("Hold F8 to talk. Switching windows releases it.");
                     return;
                 }
                 if matches!(self, Self::Unavailable(_)) {
@@ -281,6 +262,24 @@ mod tests {
         assert!(frame(&ctx, &mut talk, true).is_none());
         assert!(frame(&ctx, &mut talk, false).is_none());
         assert!(frame(&ctx, &mut talk, true).unwrap().is_held());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dialog_discards_a_global_press_but_keeps_the_shortcut() {
+        let ctx = egui::Context::default();
+        let (tx, presses) = std::sync::mpsc::sync_channel(1);
+        let mut talk = Talk::Global(GlobalTalk::with_presses(presses));
+        let (_held, press) = voice_press();
+        tx.send(press).unwrap();
+        assert!(talk.poll(&ctx, false).is_none());
+        assert!(matches!(talk, Talk::Global(_)));
+        let (_next, press) = voice_press();
+        tx.send(press).unwrap();
+        assert!(talk.poll(&ctx, true).unwrap().is_held());
+        drop(tx);
+        assert!(talk.poll(&ctx, true).is_none());
+        assert!(matches!(talk, Talk::Unavailable(Key::AwaitRelease)));
     }
 
     #[test]

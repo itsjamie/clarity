@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 /// Waiting accepts one portal grant. Bound uses the same Idle, Holding and
 /// AwaitRelease transitions as focused F8. Only a new activation may enqueue
-/// a press. Duplicate activation, focus loss or a minute without key-up
-/// cancels it until deactivation. Closed is terminal, including late grants.
+/// a press. Duplicate activation, focus loss, a Clarity dialog or a minute
+/// without key-up cancels it until deactivation. Closed is terminal, including late grants.
 #[derive(Default)]
 enum Binding {
     #[default]
@@ -54,6 +54,12 @@ impl Binding {
     fn release(&mut self) {
         if let Self::Bound { key, .. } = self {
             key.transition(Stroke::Release);
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Self::Bound { key, .. } = self {
+            key.transition(Stroke::Cancel);
         }
     }
 
@@ -122,16 +128,18 @@ mod driver {
     }
 
     impl GlobalTalk {
-        pub fn start(ctx: egui::Context, rt: &tokio::runtime::Handle) -> Self {
+        pub const LABEL: &str = "Use a global shortcut";
+
+        pub fn start(ctx: egui::Context, rt: &tokio::runtime::Handle) -> Result<Self, String> {
             let state = Shared::default();
             let listener = Listener(state.clone(), ctx);
             let worker = rt.spawn(async move {
                 let _ = listen(&listener.0, &listener.1).await;
             });
-            Self { state, worker }
+            Ok(Self { state, worker })
         }
 
-        pub fn poll(&self, ctx: &egui::Context) -> Result<Option<VoicePress>, ()> {
+        pub fn poll(&self, ctx: &egui::Context, allowed: bool) -> Result<Option<VoicePress>, ()> {
             if self.worker.is_finished() {
                 return Err(());
             }
@@ -141,10 +149,11 @@ mod driver {
                     i.events.contains(&egui::Event::WindowFocused(false)),
                 )
             });
-            self.state
-                .lock()
-                .unwrap()
-                .poll(focused, lost, Instant::now())
+            let mut state = self.state.lock().unwrap();
+            if !allowed {
+                state.cancel();
+            }
+            state.poll(focused, lost, Instant::now())
         }
 
         pub fn hint(&self) -> String {
@@ -294,28 +303,28 @@ mod tests {
             |_| {},
         );
         output.textures_delta.clear();
-        let start = || GlobalTalk::start(ctx.clone(), &tokio::runtime::Handle::current());
+        let start = || GlobalTalk::start(ctx.clone(), &tokio::runtime::Handle::current()).unwrap();
         let wait = || tokio::time::sleep(Duration::from_millis(10));
         tokio::time::timeout(Duration::from_secs(15), async {
             step("deny").await;
             let denied = start();
-            while let Ok(press) = denied.poll(&ctx) {
+            while let Ok(press) = denied.poll(&ctx, true) {
                 assert!(press.is_none());
                 wait().await;
             }
-            assert!(denied.poll(&ctx).is_err());
+            assert!(denied.poll(&ctx, true).is_err());
             drop(denied);
             for stop in ["changed", "closed", "owner"] {
                 step("grant").await;
                 let listener = start();
                 while !listener.hint().contains("F9") {
-                    assert!(listener.poll(&ctx).unwrap().is_none());
+                    assert!(listener.poll(&ctx, true).unwrap().is_none());
                     wait().await;
                 }
                 for action in ["release", stop] {
                     step("press").await;
                     let press = loop {
-                        if let Some(press) = listener.poll(&ctx).unwrap() {
+                        if let Some(press) = listener.poll(&ctx, true).unwrap() {
                             break press;
                         }
                         wait().await;
@@ -326,11 +335,33 @@ mod tests {
                         wait().await;
                     }
                 }
-                assert!(listener.poll(&ctx).is_err());
+                assert!(listener.poll(&ctx, true).is_err());
             }
         })
         .await
         .expect("private shortcut portal did not retire a press");
+    }
+
+    #[test]
+    fn a_dialog_cancels_a_hold_until_release_but_keeps_the_binding() {
+        let now = Instant::now();
+        let mut binding = Binding::default();
+        binding.cancel();
+        binding.grant("F8".into(), false);
+        binding.activate(now);
+        let press = binding.poll(false, false, now).unwrap().unwrap();
+        binding.cancel();
+        assert!(!press.is_held());
+        binding.activate(now);
+        assert!(binding.poll(false, false, now).unwrap().is_none());
+        binding.release();
+        // A press that arrives during the dialog is never delivered.
+        binding.activate(now);
+        binding.cancel();
+        assert!(binding.poll(false, false, now).unwrap().is_none());
+        binding.release();
+        binding.activate(now);
+        assert!(binding.poll(false, false, now).unwrap().is_some());
     }
 
     #[test]

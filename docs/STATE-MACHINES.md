@@ -748,7 +748,8 @@ There is no automatic redial. The next user action can open a new socket.
   followed by a press in one frame retires the old guard and waits for
   another release. The last F8 event preserves evidence of a held key
   when focus loss clears the framework's key state.
-  Windows and Linux can request Global. Disabling or losing an active
+  Windows and Linux can request Global. A dialog cancels a global hold
+  and refuses new presses without giving up the shortcut. Disabling or losing an active
   global listener requires a focused F8 release before window use.
   If registration fails, Unavailable keeps the window binding. The
   [Windows worker](../crates/clarity-desktop/src/talk_windows.rs)
@@ -757,7 +758,7 @@ There is no automatic redial. The next user action can open a new socket.
   ambiguous repeated presses cancel the guard and wait for another up.
   The [Linux portal](../crates/clarity-desktop/src/talk_linux.rs)
   moves from Waiting to Bound only after a grant. Each activation can
-  transfer one press. Duplicate activation, loss of Clarity focus or
+  transfer one press. Duplicate activation, a dialog, loss of Clarity focus or
   a 60-second timeout enters AwaitRelease until deactivation. Session
   closure, reconfiguration, failure or cancellation enters Closed and
   releases the microphone even if the UI has yet to poll.

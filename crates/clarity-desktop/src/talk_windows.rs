@@ -3,7 +3,11 @@
 use clarity_client::voice::{VoicePress, voice_press};
 use std::{
     ptr::null_mut,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    },
     thread::{Builder, JoinHandle},
     time::Duration,
 };
@@ -17,6 +21,9 @@ use windows_sys::Win32::UI::{
 pub struct GlobalTalk {
     presses: Receiver<VoicePress>,
     stop: SyncSender<()>,
+    /// Clear while a Clarity dialog is open. The worker then sees no
+    /// foreground window, which ends a hold and refuses new presses.
+    allowed: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -70,10 +77,16 @@ impl<T> Key<T> {
 }
 
 impl GlobalTalk {
-    pub fn start(ctx: egui::Context) -> Result<Self, String> {
+    pub const LABEL: &str = "Reserve F8 across apps";
+
+    /// The listener needs its own thread for the Windows message queue, so
+    /// only the Linux portal uses the runtime.
+    pub fn start(ctx: egui::Context, _rt: &tokio::runtime::Handle) -> Result<Self, String> {
         let (registered, result) = mpsc::sync_channel(1);
         let (tx, presses) = mpsc::sync_channel(1);
         let (stop, shutdown) = mpsc::sync_channel(1);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let permission = allowed.clone();
         let worker = Builder::new()
             .name("clarity-talk".into())
             .spawn(move || {
@@ -84,7 +97,7 @@ impl GlobalTalk {
                     return;
                 }
                 if registered.send(Ok(())).is_ok() {
-                    listen(&ctx, tx, shutdown);
+                    listen(&ctx, tx, shutdown, &permission);
                 }
                 // SAFETY: this thread owns registration 1.
                 unsafe { UnregisterHotKey(null_mut(), 1) };
@@ -95,16 +108,32 @@ impl GlobalTalk {
         Ok(Self {
             presses,
             stop,
+            allowed,
             worker: Some(worker),
         })
     }
 
-    pub fn poll(&self) -> Result<Option<VoicePress>, ()> {
+    pub fn poll(&self, _ctx: &egui::Context, allowed: bool) -> Result<Option<VoicePress>, ()> {
+        self.allowed.store(allowed, Ordering::Relaxed);
         match self.presses.try_recv() {
-            Ok(press) if press.is_held() => Ok(Some(press)),
+            Ok(press) if allowed && press.is_held() => Ok(Some(press)),
             Ok(_) => Ok(None),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(()),
+        }
+    }
+
+    pub fn hint(&self) -> String {
+        "Hold F8 to talk. Switching windows releases it.".into()
+    }
+
+    #[cfg(test)]
+    pub fn with_presses(presses: Receiver<VoicePress>) -> Self {
+        Self {
+            presses,
+            stop: mpsc::sync_channel(1).0,
+            allowed: Arc::default(),
+            worker: None,
         }
     }
 }
@@ -118,7 +147,12 @@ impl Drop for GlobalTalk {
     }
 }
 
-fn listen(ctx: &egui::Context, tx: SyncSender<VoicePress>, shutdown: Receiver<()>) {
+fn listen(
+    ctx: &egui::Context,
+    tx: SyncSender<VoicePress>,
+    shutdown: Receiver<()>,
+    allowed: &AtomicBool,
+) {
     let mut key = Key::AwaitUp;
     loop {
         let mut msg = MSG::default();
@@ -134,7 +168,11 @@ fn listen(ctx: &egui::Context, tx: SyncSender<VoicePress>, shutdown: Receiver<()
             // SAFETY: only query the registered key's down bit. The
             // foreground handle is an opaque identity and never dereferenced.
             let down = unsafe { GetAsyncKeyState(VK_F8.into()) } < 0;
-            let foreground = unsafe { GetForegroundWindow() } as usize;
+            let foreground = if allowed.load(Ordering::Relaxed) {
+                unsafe { GetForegroundWindow() as usize }
+            } else {
+                0
+            };
             let (next, effect) = key.sample(hotkey, down, foreground, voice_press);
             key = next;
             match effect {
@@ -168,11 +206,12 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows desktop with F8 available"]
     fn global_f8_detects_a_conflict_and_unregisters_on_drop() {
-        let ctx = egui::Context::default();
-        let listener = super::GlobalTalk::start(ctx.clone()).expect("reserve F8");
-        assert!(super::GlobalTalk::start(ctx.clone()).is_err());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let start = || super::GlobalTalk::start(egui::Context::default(), runtime.handle());
+        let listener = start().expect("reserve F8");
+        assert!(start().is_err());
         drop(listener);
-        drop(super::GlobalTalk::start(ctx).expect("reserve F8 again"));
+        drop(start().expect("reserve F8 again"));
     }
 
     fn pair() -> (u8, u8) {
@@ -220,24 +259,21 @@ mod tests {
     #[test]
     fn delayed_frames_never_deliver_a_released_press() {
         let (tx, presses) = super::mpsc::sync_channel(1);
-        let (stop, _shutdown) = super::mpsc::sync_channel(1);
-        let listener = super::GlobalTalk {
-            presses,
-            stop,
-            worker: Option::None,
-        };
-        assert!(listener.poll().unwrap().is_none());
+        let ctx = egui::Context::default();
+        let listener = super::GlobalTalk::with_presses(presses);
+        let poll = || listener.poll(&ctx, true);
+        assert!(poll().unwrap().is_none());
         let (guard, press) = super::voice_press();
         assert!(tx.try_send(press).is_ok());
         drop(guard);
-        assert!(listener.poll().unwrap().is_none());
+        assert!(poll().unwrap().is_none());
         let (guard, press) = super::voice_press();
         assert!(tx.try_send(press).is_ok());
-        let live = listener.poll().unwrap().unwrap();
+        let live = poll().unwrap().unwrap();
         assert!(live.is_held());
         drop(guard);
         assert!(!live.is_held());
         drop(tx);
-        assert!(listener.poll().is_err());
+        assert!(poll().is_err());
     }
 }

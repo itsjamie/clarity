@@ -606,11 +606,7 @@ impl Panel {
             let session = self.session().expect("active call");
             let talk = &mut session.talk;
             if !pending && (selectable || talk.enabled()) {
-                talk.controls(
-                    ui,
-                    #[cfg(target_os = "linux")]
-                    &session.runtime,
-                );
+                talk.controls(ui, &session.runtime);
             }
             let button = button.filter(|(_, action)| {
                 (!talk.enabled() || matches!(action, Action::Undeafen))

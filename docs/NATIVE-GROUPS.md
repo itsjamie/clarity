@@ -201,8 +201,8 @@ sharing** and **Leave voice**. Open Clarity to unmute.
 On Windows, **Reserve F8 across apps** lets you press F8 while a game
 has focus. Enabling this reserves the key system-wide until you disable
 it or leave the call. Switch to the game before pressing the key. If
-registration fails or a Clarity dialog cancels the shortcut, the
-focused-window control remains available.
+registration fails, the focused-window control remains available. A
+Clarity dialog releases the key. The shortcut works again once it closes.
 
 On Linux, select **Use a global shortcut** on desktops with the
 GlobalShortcuts portal. Approve the system prompt if shown. Clarity
