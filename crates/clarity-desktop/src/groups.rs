@@ -45,7 +45,8 @@ fn group_config(store: &Store) -> Option<PresenceConfig> {
 type Reply = Result<GroupReply, GroupError>;
 
 enum RefreshMode {
-    Timed,
+    /// The latest command chosen while this read runs.
+    Timed(Option<GroupCommand>),
     CheckUnread,
     ReloadLatest,
 }
@@ -56,7 +57,9 @@ enum RefreshMode {
 /// Roster schedules a read after 30 seconds. Refreshing retains the
 /// last snapshot until the matching list settles or fails. It is read-only
 /// unless the read is Timed. That one starts by itself, so the page stays
-/// usable and a command chosen meanwhile waits for Roster (see `next`).
+/// usable and a command chosen meanwhile waits in it (see `View::next`).
+/// Success or a busy server passes that command to Roster, which sends it
+/// on the next frame. Any other outcome drops it with the refresh.
 /// A busy or rate-limited timed read returns to Roster until the next one.
 /// Manual List from Roster or an invitation retires any token and
 /// requests latest chat history after the matching snapshot confirms access.
@@ -77,6 +80,7 @@ enum View {
     Roster {
         groups: Vec<GroupSnapshot>,
         due: Instant,
+        held: Option<GroupCommand>,
     },
     Refreshing {
         groups: Vec<GroupSnapshot>,
@@ -87,29 +91,24 @@ enum View {
     Failed(GroupError),
 }
 
-/// Pick the command to send now. The socket takes one at a time, so a choice
-/// made during a timed read is held until Roster returns. A newer choice
-/// replaces it, and any other view drops it.
-fn next(
-    view: &View,
-    held: &mut Option<GroupCommand>,
-    chosen: Option<GroupCommand>,
-) -> Option<GroupCommand> {
-    let held_now = held.take();
-    match view {
-        View::Refreshing {
-            mode: RefreshMode::Timed,
-            ..
-        } => {
-            *held = chosen.or(held_now);
-            None
-        }
-        View::Roster { .. } => chosen.or(held_now),
-        _ => chosen,
-    }
-}
-
 impl View {
+    /// Pick the command to send now. The socket takes one at a time, so a
+    /// choice made during a timed read is held until Roster returns. A newer
+    /// choice replaces it.
+    fn next(&mut self, chosen: Option<GroupCommand>) -> Option<GroupCommand> {
+        match self {
+            Self::Refreshing {
+                mode: RefreshMode::Timed(held),
+                ..
+            } => {
+                *held = chosen.or(held.take());
+                None
+            }
+            Self::Roster { held, .. } => chosen.or(held.take()),
+            _ => chosen,
+        }
+    }
+
     fn request(&mut self, command: &GroupCommand, rx: oneshot::Receiver<Reply>) -> bool {
         if matches!(command, GroupCommand::List)
             && let Self::Roster { groups, .. }
@@ -151,6 +150,7 @@ impl View {
                     *self = Self::Roster {
                         groups: next,
                         due: Instant::now() + Duration::from_secs(30),
+                        held: None,
                     };
                 }
             }
@@ -162,7 +162,7 @@ impl View {
         if !matches!(self, Self::Roster{due,..} if now >= *due) {
             return false;
         }
-        self.retain(RefreshMode::Timed, rx)
+        self.retain(RefreshMode::Timed(None), rx)
     }
 
     fn await_snapshot(&mut self, rx: oneshot::Receiver<Reply>) -> bool {
@@ -186,11 +186,16 @@ impl View {
     }
 
     fn finish_at(&mut self, result: Reply, now: Instant) {
-        if let Self::Refreshing {
-            groups,
-            mode: RefreshMode::Timed,
-            ..
-        } = self
+        let due = now + Duration::from_secs(30);
+        let (timed, held) = match self {
+            Self::Refreshing {
+                mode: RefreshMode::Timed(held),
+                ..
+            } => (true, held.take()),
+            _ => (false, None),
+        };
+        if timed
+            && let Self::Refreshing { groups, .. } = self
             && matches!(
                 result,
                 Err(GroupError::Unavailable | GroupError::RateLimited)
@@ -198,14 +203,12 @@ impl View {
         {
             *self = Self::Roster {
                 groups: std::mem::take(groups),
-                due: now + Duration::from_secs(30),
+                due,
+                held,
             };
         } else if matches!(self, Self::Waiting(_) | Self::Refreshing { .. }) {
             *self = match result {
-                Ok(GroupReply::Snapshot { groups }) => Self::Roster {
-                    groups,
-                    due: now + Duration::from_secs(30),
-                },
+                Ok(GroupReply::Snapshot { groups }) => Self::Roster { groups, due, held },
                 Ok(_) if matches!(self, Self::Refreshing { .. }) => {
                     Self::Failed(GroupError::Invalid)
                 }
@@ -244,7 +247,6 @@ pub struct Groups {
     /// The last snapshot the open chat was checked against. The view drops
     /// its groups while a command runs, but the chat and its draft stay.
     confirmed: Vec<GroupSnapshot>,
-    held: Option<GroupCommand>,
     voice: group_voice::Panel,
     voice_line: clarity_client::voice::VoiceLine,
     setup: voice_setup::Setup,
@@ -330,7 +332,7 @@ impl Groups {
                 if matches!(
                     self.view,
                     View::Refreshing {
-                        mode: RefreshMode::Timed | RefreshMode::ReloadLatest,
+                        mode: RefreshMode::Timed(_) | RefreshMode::ReloadLatest,
                         ..
                     }
                 ) =>
@@ -435,7 +437,7 @@ impl Groups {
             }
             // Disabling a text field takes its focus for good, so never do
             // that for a read the user did not ask for.
-            if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed))
+            if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed(_)))
             {
                 ui.disable();
             }
@@ -773,7 +775,7 @@ impl Groups {
             }
         });
         let now = Instant::now();
-        let action = next(&self.view, &mut self.held, action);
+        let action = self.view.next(action);
         if action.is_none() {
             let View::Roster { due, .. } = &self.view else {
                 return;
@@ -1308,13 +1310,14 @@ mod tests {
         let roster = || View::Roster {
             groups: vec![channel_notifications::tests::group()],
             due: now,
+            held: None,
         };
         for error in [GroupError::Unavailable, GroupError::RateLimited] {
             let mut view = roster();
             assert!(view.refresh(now, oneshot::channel().1));
             view.finish_at(Err(error), now);
             assert!(
-                matches!(&view, View::Roster { groups, due } if groups.len() == 1 && *due > now)
+                matches!(&view, View::Roster { groups, due, .. } if groups.len() == 1 && *due > now)
             );
             let mut view = roster();
             assert!(view.request(&GroupCommand::List, oneshot::channel().1));
@@ -1329,27 +1332,35 @@ mod tests {
         let roster = || View::Roster {
             groups: vec![],
             due: now,
+            held: None,
         };
         let leave = |id: &str| {
             Some(GroupCommand::Leave {
                 group_id: id.into(),
             })
         };
-        let mut held = None;
+        for reply in [
+            Ok(GroupReply::Snapshot { groups: vec![] }),
+            Err(GroupError::Unavailable),
+        ] {
+            let mut view = roster();
+            assert_eq!(view.next(leave("a")), leave("a"));
+            view.refresh(now, oneshot::channel().1);
+            assert_eq!(view.next(leave("a")), None);
+            assert_eq!(view.next(leave("b")), None);
+            assert_eq!(view.next(None), None);
+            view.update_roster(vec![]);
+            view.finish_at(reply, now);
+            assert_eq!(view.next(None), leave("b"));
+            assert_eq!(view.next(None), None);
+        }
         let mut view = roster();
-        assert_eq!(next(&view, &mut held, leave("a")), leave("a"));
         view.refresh(now, oneshot::channel().1);
-        assert_eq!(next(&view, &mut held, leave("a")), None);
-        assert_eq!(next(&view, &mut held, leave("b")), None);
-        assert_eq!(next(&view, &mut held, None), None);
-        view.finish_at(Ok(GroupReply::Snapshot { groups: vec![] }), now);
-        assert_eq!(next(&view, &mut held, None), leave("b"));
-        assert_eq!(next(&view, &mut held, None), None);
-        view.refresh(now, oneshot::channel().1);
-        next(&view, &mut held, leave("a"));
+        view.next(leave("a"));
         view.finish_at(Err(GroupError::Forbidden), now);
-        assert_eq!(next(&view, &mut held, None), None);
-        assert_eq!(next(&roster(), &mut held, None), None);
+        assert_eq!(view.next(None), None);
+        view.finish_at(Ok(GroupReply::Snapshot { groups: vec![] }), now);
+        assert_eq!(view.next(None), None);
     }
 
     #[test]

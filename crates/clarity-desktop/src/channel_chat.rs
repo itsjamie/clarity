@@ -1458,6 +1458,7 @@ mod tests {
             view: View::Roster {
                 groups: counts(0),
                 due: Instant::now() + REFRESH,
+                held: None,
             },
             chat: Chat::Open(open()),
             ..Default::default()
@@ -1753,6 +1754,7 @@ mod tests {
         let mut view = View::Roster {
             groups: groups(NotificationMode::All),
             due: Instant::now() + REFRESH,
+            held: None,
         };
         assert!(view.await_snapshot(oneshot::channel().1));
         let View::Refreshing { groups: old, .. } = &view else {

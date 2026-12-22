@@ -247,7 +247,8 @@ mod tests {
         assert!(has_membership(
             &View::Roster {
                 groups,
-                due: std::time::Instant::now()
+                due: std::time::Instant::now(),
+                held: None,
             },
             "me"
         ));
@@ -280,6 +281,7 @@ mod tests {
         let view = |groups| View::Roster {
             groups,
             due: std::time::Instant::now(),
+            held: None,
         };
         let mut groups = vec![
             conversation(DirectState::Incoming),

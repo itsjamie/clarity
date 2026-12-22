@@ -367,7 +367,8 @@ that lost it. A Forbidden reply to a list closes the chat at once. Other
 refusals concern only their own command.
 A Timed refresh leaves the page usable, so typing keeps its focus. The
 socket takes one command at a time, so the latest one chosen meanwhile
-is held and sent when Roster returns. Any other outcome drops it. Typed
+is held in that refresh, then passed to Roster and sent. Any other outcome
+drops both. Typed
 text stays in its field until the command that uses it is sent.
 Other refreshes make the list read-only. The list follows incoming pushes. A matching snapshot schedules
 the next refresh. An unexpected reply or failure clears the old list.

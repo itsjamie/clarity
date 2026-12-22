@@ -60,7 +60,7 @@ impl Groups {
         let mut jump = None;
         ui.scope(|ui| {
             // A timed read starts by itself, so it must not swallow a click.
-            if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed))
+            if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed(_)))
             {
                 ui.disable();
             }
@@ -209,6 +209,7 @@ mod tests {
             view: View::Roster {
                 groups: vec![group],
                 due: std::time::Instant::now(),
+                held: None,
             },
             ..Default::default()
         }
