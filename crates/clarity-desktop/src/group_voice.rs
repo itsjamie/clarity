@@ -248,7 +248,8 @@ pub(super) type Panel = Call<Session>;
 
 /// Idle, AudioUnavailable and Ended accept a new session into Joining.
 /// Connected starts Muted. An explicit click or authorized key press enters Opening. A
-/// publication acknowledgement enters Live. Mute requests wait in
+/// publication acknowledgement enters Live. Mute from Live, or from Opening
+/// to cancel an unmute, waits in
 /// Muting until acknowledged. The worker says Muted once per open period,
 /// so a key release that beats a mute request answers it, and no second
 /// answer can cancel a later Opening. InputFailed allows listening and retry.
@@ -352,7 +353,7 @@ impl<T> Call<T> {
                 Self::Restoring(s)
             }
             (Self::Restoring(s), Event(E::Listening)) => Self::Muted(s),
-            (Self::Live(s), Mute) => {
+            (Self::Opening(s) | Self::Live(s), Mute) => {
                 command = Some(VoiceCommand::Mute);
                 Self::Muting(s)
             }
@@ -623,7 +624,7 @@ impl Panel {
                 let message = if matches!(self, Self::AudioUnavailable) {
                     "Voice stopped. Use Find devices to check your microphone and speakers, then rejoin muted."
                 } else {
-                    "Voice ended. Refresh Groups to check access and try again."
+                    "Voice ended or could not start. The channel may be full, or this account may be in voice on another device. Refresh Groups to check access, then try again."
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(pal.amber, message);
@@ -639,7 +640,7 @@ impl Panel {
                 "Microphone muted",
                 Some(("Unmute microphone", Action::Unmute)),
             ),
-            Self::Opening(_) => ("Starting microphone…", None),
+            Self::Opening(_) => ("Starting microphone…", Some(("Cancel", Action::Mute))),
             Self::Live(_) => ("Microphone on", Some(("Mute microphone", Action::Mute))),
             Self::Muting(_) => ("Muting microphone…", None),
             Self::Deafening(_) => ("Silencing voice and microphone…", None),
@@ -875,6 +876,18 @@ mod tests {
             assert!(matches!(call, Call::Deafened(3)));
             assert!(call.transition(Unmute).is_none());
         }
+    }
+
+    #[test]
+    fn an_unmute_can_be_cancelled_while_the_microphone_starts() {
+        let mut call = Call::Opening(1);
+        assert!(matches!(call.transition(Mute), Some(VoiceCommand::Mute)));
+        assert!(matches!(call, Call::Muting(1)));
+        // The microphone may have opened just before the request arrived.
+        call.transition(Event(E::Publishing));
+        assert!(matches!(call, Call::Muting(1)));
+        call.transition(Event(E::Muted));
+        assert!(matches!(call, Call::Muted(1)));
     }
 
     #[test]

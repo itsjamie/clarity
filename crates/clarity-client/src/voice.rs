@@ -1436,8 +1436,11 @@ async fn drive(
                 }
                 VoiceCommand::Mute => {
                     // A key release may have closed the microphone and said
-                    // so while this request was on its way.
-                    if call.sender()?.mute(socket).await? {
+                    // so while this request was on its way. A cancelled
+                    // unmute may never have made a sender.
+                    if let Ok(sender) = call.sender()
+                        && sender.mute(socket).await?
+                    {
                         events.emit(VoiceEvent::Muted);
                     }
                 }

@@ -246,6 +246,8 @@ export class GroupsClient {
         } else this.#recover({ kind: 'stop' });
         const message = result.error === 'unavailable' ? 'Voice is busy or unavailable. Try again in a moment. If this continues, ask the server operator to check voice.'
           : result.error === 'rateLimited' ? 'Too many voice requests. Wait a moment and try again.'
+          : result.error === 'limitReached' ? 'Could not join voice because the channel or server is full. Try again when someone leaves.'
+          : result.error === 'conflict' ? 'Could not join voice because this account is already in voice elsewhere. Leave there first, then try again.'
           : 'Could not join voice. Refresh your groups and check channel access.';
         // Recovery keeps its own backoff and deadline.
         const busy = result.error === 'unavailable' && this.#recovery.kind === 'inactive';

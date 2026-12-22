@@ -57,7 +57,7 @@ const LEAVE_CALL: i32 = 11;
 
 fn call_menu(call: CallStatus) -> Vec<(i32, &'static str)> {
     let mut items = Vec::new();
-    if call.microphone == Microphone::Live {
+    if call.microphone != Microphone::Closed {
         items.push((MUTE_CALL, "Mute microphone"));
     }
     if call.sharing {
@@ -70,7 +70,7 @@ fn call_menu(call: CallStatus) -> Vec<(i32, &'static str)> {
 fn call_action(current: Option<CallStatus>, shown: CallStatus, id: i32) -> Option<CallAction> {
     let current = current.filter(|call| call.id == shown.id)?;
     match id {
-        MUTE_CALL if current.microphone == Microphone::Live => Some(CallAction::Mute),
+        MUTE_CALL if current.microphone != Microphone::Closed => Some(CallAction::Mute),
         STOP_SHARING if current.sharing => Some(CallAction::StopShare),
         LEAVE_CALL => Some(CallAction::Leave),
         _ => None,
@@ -791,6 +791,15 @@ fn call_menu_only_offers_ways_to_send_less() {
     assert_eq!(
         Snapshot::Call(call).tip(),
         "Clarity · In voice · Microphone off"
+    );
+    call.microphone = Microphone::Opening;
+    assert_eq!(
+        call_menu(call),
+        [(MUTE_CALL, "Mute microphone"), (LEAVE_CALL, "Leave voice")]
+    );
+    assert_eq!(
+        call_action(Some(call), call, MUTE_CALL),
+        Some(CallAction::Mute)
     );
     call.microphone = Microphone::Live;
     call.sharing = true;
