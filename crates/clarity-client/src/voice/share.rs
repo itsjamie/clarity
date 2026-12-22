@@ -35,12 +35,17 @@ pub fn share_applications() -> Option<Vec<AudioApplication>> {
     }
 }
 
+/// The serial and program identify a stream. Its label can change, for
+/// example when a player starts the next song.
 fn checked_target(
     app: AudioApplication,
     snapshot: Option<Vec<AudioApplication>>,
 ) -> Option<String> {
     snapshot
-        .is_some_and(|apps| apps.contains(&app))
+        .is_some_and(|apps| {
+            apps.iter()
+                .any(|a| a.serial == app.serial && a.binary == app.binary)
+        })
         .then(|| app.serial.to_string())
 }
 
@@ -457,6 +462,16 @@ mod tests {
         assert_eq!(
             checked_target(application(), Some(vec![application()])).unwrap(),
             "42"
+        );
+    }
+
+    #[test]
+    fn a_renamed_stream_can_still_be_shared() {
+        let mut renamed = application();
+        renamed.label = "Next song".into();
+        assert_eq!(
+            checked_target(application(), Some(vec![renamed])).as_deref(),
+            Some("42")
         );
     }
 
