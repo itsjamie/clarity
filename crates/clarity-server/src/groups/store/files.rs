@@ -5,7 +5,7 @@ use super::{DbResult, Store, direct, exists, messages, principal};
 use clarity_protocol::{
     Attachment, FileAction, FileKind, FileRequest, FileResponse, GroupCommand, GroupError, code,
 };
-use image::{ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::io::Cursor;
 
@@ -13,12 +13,15 @@ pub(in crate::groups) const MAX_FILE: usize = 4 * 1024 * 1024;
 const ACCOUNT_LIMIT: i64 = 32 * 1024 * 1024;
 const TOTAL_LIMIT: i64 = 256 * 1024 * 1024;
 const TTL: i64 = 7 * 24 * 3600;
+// Enough to parse any metadata an accepted file can hold uncompressed.
+const METADATA_LIMIT: u64 = 4 * MAX_FILE as u64;
+const PIXEL_LIMIT: u64 = 96 * 1024 * 1024;
 
 pub(in crate::groups) struct Upload {
     name: String,
     kind: &'static str,
     payload: Vec<u8>,
-    preview: Option<Vec<u8>>,
+    pub(super) preview: Option<Vec<u8>>,
 }
 
 fn format(name: &str) -> Result<&'static str, GroupError> {
@@ -57,6 +60,20 @@ fn kind(value: &str) -> rusqlite::Result<FileKind> {
     }
 }
 
+/// Opening a PNG inflates its color profile before any pixel is read, and
+/// the decoder keeps the limit it was opened with. A profile over the limit
+/// is skipped, so a small file cannot expand into a large allocation.
+pub(super) fn open_image(
+    payload: &[u8],
+    format: ImageFormat,
+) -> image::ImageResult<impl ImageDecoder + '_> {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(METADATA_LIMIT);
+    let mut source = ImageReader::with_format(Cursor::new(payload), format);
+    source.limits(limits);
+    source.into_decoder()
+}
+
 impl Upload {
     pub(in crate::groups) fn validate(name: String, payload: Vec<u8>) -> Result<Self, GroupError> {
         let bad = GroupError::Invalid;
@@ -82,8 +99,8 @@ impl Upload {
             if image::guess_format(&payload).ok() != Some(expected) {
                 return Err(bad);
             }
-            let reader = || ImageReader::with_format(Cursor::new(&payload), expected);
-            let (w, h) = reader().into_dimensions().map_err(|_| bad)?;
+            let mut source = open_image(&payload, expected).map_err(|_| bad)?;
+            let (w, h) = source.dimensions();
             if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 12_000_000
             {
                 return Err(bad);
@@ -91,10 +108,10 @@ impl Upload {
             let mut limits = Limits::default();
             limits.max_image_width = Some(w);
             limits.max_image_height = Some(h);
-            limits.max_alloc = Some(96 * 1024 * 1024);
-            let mut source = reader();
-            source.limits(limits);
-            let decoded = source.decode().map_err(|_| bad)?;
+            limits.max_alloc = Some(PIXEL_LIMIT);
+            limits.reserve(source.total_bytes()).map_err(|_| bad)?;
+            source.set_limits(limits).map_err(|_| bad)?;
+            let decoded = DynamicImage::from_decoder(source).map_err(|_| bad)?;
             let thumbnail = decoded.thumbnail(w.min(384), h.min(384)).to_rgba8();
             let mut output = Cursor::new(Vec::new());
             thumbnail

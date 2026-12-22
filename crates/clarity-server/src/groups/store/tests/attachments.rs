@@ -1,7 +1,7 @@
 use super::*;
-use crate::groups::store::files::{MAX_FILE, Transfer, Upload};
+use crate::groups::store::files::{MAX_FILE, Transfer, Upload, open_image};
 use clarity_protocol::{Attachment, FileAction, FileKind, FileRequest, FileResponse};
-use image::{ImageFormat, RgbImage};
+use image::{ImageDecoder, ImageEncoder, ImageFormat, RgbImage, codecs::png::PngEncoder};
 use std::io::Cursor;
 
 fn image(format: ImageFormat) -> Vec<u8> {
@@ -74,6 +74,33 @@ fn rejects_paths_devices_mime_mismatches_truncated_images_and_oversize_files() {
     assert!(Upload::validate("a.jpg".into(), png.clone()).is_err());
     assert!(Upload::validate("a.png".into(), png[..40].to_vec()).is_err());
     assert!(Upload::validate("a.png".into(), png).is_ok());
+}
+
+#[test]
+fn a_small_png_cannot_inflate_its_color_profile_past_the_metadata_limit() {
+    let with_profile = |size: usize| {
+        let mut data = vec![];
+        let mut encoder = PngEncoder::new(&mut data);
+        encoder.set_icc_profile(vec![0; size]).unwrap();
+        RgbImage::new(16, 16).write_with_encoder(encoder).unwrap();
+        data
+    };
+    let kept = |data: &[u8]| {
+        open_image(data, ImageFormat::Png)
+            .unwrap()
+            .icc_profile()
+            .unwrap()
+            .map(|profile| profile.len())
+    };
+    let ordinary = with_profile(512 * 1024);
+    assert_eq!(kept(&ordinary), Some(512 * 1024));
+    let bomb = with_profile(64 * 1024 * 1024);
+    assert!(bomb.len() < MAX_FILE);
+    assert_eq!(kept(&bomb), None);
+    // Previews never depend on the profile, so stored ones still verify.
+    let plain = Upload::validate("a.png".into(), ordinary).unwrap();
+    let skipped = Upload::validate("a.png".into(), bomb).unwrap();
+    assert_eq!(plain.preview, skipped.preview);
 }
 
 #[test]
