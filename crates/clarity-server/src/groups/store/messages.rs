@@ -161,6 +161,19 @@ pub(super) fn cursor(
         .ok_or(GroupError::NotFound)?)
 }
 
+/// Where a page was read from, even if that message was deleted since. Its
+/// place in the order remains, and nothing about it is returned.
+fn position(db: &Connection, channel: &str, id: &str, actor: &str, signer: &str) -> DbResult<i64> {
+    Ok(db
+        .prepare_cached(visible!(
+            "SELECT sequence FROM channel_messages m WHERE channel=?1 AND id=?2",
+            ""
+        ))?
+        .query_row([channel, id, actor, signer], |r| r.get(0))
+        .optional()?
+        .ok_or(GroupError::NotFound)?)
+}
+
 pub(super) fn validate_body(body: &str) -> DbResult<()> {
     if body.len() > 1500
         || body.trim().is_empty()
@@ -499,9 +512,14 @@ pub(super) fn execute(
         _ => direct::Access::Write,
     };
     authorize(db, &group_id, &channel_id, actor, signer, access)?;
+    let mut reacted_from = None;
     let action = match action {
         Action::React(write) => {
             write.apply(db, &group_id, &channel_id, actor, signer)?;
+            // Someone else deleting that message must not undo the reaction.
+            if let Some(id) = &write.before {
+                reacted_from = Some(position(db, &channel_id, id, actor, signer)?);
+            }
             match write.query {
                 Some(term) => Action::Search(write.before, term),
                 None => Action::Read(write.before),
@@ -514,9 +532,10 @@ pub(super) fn execute(
             change_message(db, &channel_id, actor, signer, id, *revision, change)?;
             i64::MAX
         }
-        Action::Read(Some(id)) | Action::Search(Some(id), _) => {
-            cursor(db, &channel_id, id, actor, signer)?
-        }
+        Action::Read(Some(id)) | Action::Search(Some(id), _) => match reacted_from {
+            Some(sequence) => sequence,
+            None => cursor(db, &channel_id, id, actor, signer)?,
+        },
         Action::Advance(id) => {
             let sequence = cursor(db, &channel_id, id, actor, signer)?;
             db.execute(

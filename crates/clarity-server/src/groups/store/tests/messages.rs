@@ -544,6 +544,37 @@ fn reactions_preserve_search_and_reject_stale_targets_and_invalid_cursors_atomic
 }
 
 #[test]
+fn a_reaction_survives_deletion_of_the_message_its_page_was_read_from() {
+    use clarity_protocol::Reaction::*;
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    let mut ids = Vec::new();
+    for text in ["Friday one", "Friday two", "Friday three"] {
+        let messages = page(db.act(1, chat.post(text)).unwrap()).0;
+        ids.push(messages.last().unwrap().id.clone());
+    }
+    db.act(1, chat.delete(&ids[2], 0)).unwrap();
+    for search in [None, Some("fri".to_string())] {
+        let mut command = chat.react(&ids[0], Love, true);
+        if let SetReaction { before, query, .. } = &mut command {
+            *before = Some(ids[2].clone());
+            *query = search;
+        }
+        let messages = page(db.act(2, command.clone()).unwrap()).0;
+        let shown: Vec<_> = messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(shown, [&ids[0], &ids[1]]);
+        assert_eq!(messages[0].reactions.as_ref().unwrap().len(), 1);
+        // A hidden author's message is still no cursor at all.
+        db.act(2, Block { code: identity(1) }).unwrap();
+        assert_eq!(db.act(2, command), Err(GroupError::NotFound));
+        db.act(2, Unblock { code: identity(1) }).unwrap();
+    }
+    // Plain paging still reports the deleted cursor.
+    assert!(db.act(2, chat.history(Some(ids[2].clone()))).is_err());
+}
+
+#[test]
 fn reaction_migration_rolls_back_on_conflict_and_preserves_history_across_restart() {
     let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
     let mut db = Store::open(&path).unwrap();
