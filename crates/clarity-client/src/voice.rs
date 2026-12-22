@@ -316,7 +316,7 @@ impl MicGate {
 // A queued unmute or key press cannot cross a transport generation.
 enum Delivery {
     Event(Box<VoiceEvent>),
-    Ready(mpsc::Sender<VoiceCommand>, Hearing),
+    Ready(mpsc::UnboundedSender<VoiceCommand>, Hearing),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -437,7 +437,7 @@ pub struct VoiceCall {
     subscriber: Arc<tokio::sync::Mutex<()>>,
     gate: MicGate,
     playback: Arc<Mutex<Playback>>,
-    commands: Option<mpsc::Sender<VoiceCommand>>,
+    commands: Option<mpsc::UnboundedSender<VoiceCommand>>,
     events: mpsc::UnboundedReceiver<Delivery>,
     task: JoinHandle<()>,
 }
@@ -612,28 +612,29 @@ impl VoiceCall {
             .map_or(1.0, |(_, level)| *level)
     }
 
-    /// An undeliverable mute must terminate the call.
+    /// An undeliverable mute must terminate the call. The port is unbounded
+    /// because starting a share can hold the worker for seconds, and only
+    /// one person's input feeds it. The gate silences a mute without waiting.
     pub fn send(&self, command: VoiceCommand) -> bool {
         if matches!(command, VoiceCommand::Mute | VoiceCommand::Deafen(true)) {
             self.gate.silence();
         }
-        if let Some(port) = &self.commands
-            && let Ok(permit) = port.try_reserve()
-        {
+        let silences = matches!(
+            command,
+            VoiceCommand::Mute
+                | VoiceCommand::Deafen(true)
+                | VoiceCommand::Volume { level: 0.0, .. }
+        );
+        if let Some(port) = self.commands.as_ref().filter(|port| !port.is_closed()) {
             self.playback
                 .lock()
                 .expect("voice playback")
                 .remember(&command);
-            permit.send(command);
-            true
-        } else if self.commands.as_ref().is_some_and(mpsc::Sender::is_closed)
-            && !matches!(
-                command,
-                VoiceCommand::Mute
-                    | VoiceCommand::Deafen(true)
-                    | VoiceCommand::Volume { level: 0.0, .. }
-            )
-        {
+            if port.send(command).is_ok() {
+                return true;
+            }
+        }
+        if self.commands.is_some() && !silences {
             // The UI has not drained Recovering yet. Never replay a stale
             // press or slider gesture on the replacement connection.
             true
@@ -1109,7 +1110,7 @@ async fn drive(
     // Do not play a single frame before restored preferences are installed.
     receiver.set_deafened(true);
     roster.routes(&receiver);
-    let (port, mut commands) = mpsc::channel(4);
+    let (port, mut commands) = mpsc::unbounded_channel();
     let mut call = Call::Joining(Instant::now() + WAIT);
     let mut share = Share::Idle;
     let mut heartbeat = Heartbeat::default();
@@ -1656,7 +1657,7 @@ mod tests {
                 let _ = redial.send(());
             }),
         };
-        let (old, old_rx) = mpsc::channel(4);
+        let (old, old_rx) = mpsc::unbounded_channel();
         tx.send(Delivery::Ready(old, Hearing::Listening)).unwrap();
         assert_eq!(call.recv().await, Some(VoiceEvent::Connected));
         assert!(call.send(VoiceCommand::Unmute));
@@ -1675,7 +1676,7 @@ mod tests {
         assert_eq!(call.level(&peer), 1.0);
         tx.send(Delivery::Event(Box::new(VoiceEvent::Recovering)))
             .unwrap();
-        let (new, mut new_rx) = mpsc::channel(4);
+        let (new, mut new_rx) = mpsc::unbounded_channel();
         tx.send(Delivery::Ready(new, Hearing::Deafened)).unwrap();
         assert_eq!(call.try_recv(), Ok(VoiceEvent::Recovering));
         assert!(call.commands.is_none());
@@ -1689,6 +1690,20 @@ mod tests {
             new_rx.recv().await,
             Some(VoiceCommand::Deafen(false))
         ));
+        // The worker can be busy starting a share. No input may end the call.
+        for step in 0..500 {
+            assert!(call.send(VoiceCommand::Volume {
+                peer: peer.clone(),
+                level: f64::from(step) / 500.0,
+            }));
+        }
+        assert!(call.send(VoiceCommand::Mute));
+        for _ in 0..500 {
+            assert!(matches!(new_rx.try_recv(), Ok(VoiceCommand::Volume { .. })));
+        }
+        assert!(matches!(new_rx.try_recv(), Ok(VoiceCommand::Mute)));
+        drop(new_rx);
+        assert!(!call.send(VoiceCommand::Mute));
         drop(call);
         tokio::time::advance(Duration::from_secs(3)).await;
         assert!(result.await.is_err());
