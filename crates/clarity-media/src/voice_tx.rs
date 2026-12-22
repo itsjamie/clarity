@@ -77,38 +77,55 @@ pub struct VoicePublisher {
 /// A screen-first publisher negotiates with synthetic silence in Dormant.
 /// An explicit resume installs the requested microphone and becomes Configured.
 /// Muting stops the installed element without replacing the negotiated RTP
-/// sender. CaptureGate failure retires either state permanently.
-enum Source {
-    Dormant {
-        silence: gst::Element,
-        input: VoiceInput,
-    },
-    Configured(gst::Element),
+/// sender. A failed replacement leaves it Dormant, and CaptureGate failure
+/// retires either state permanently.
+enum Source<E = gst::Element> {
+    Dormant { silence: E, input: VoiceInput },
+    Configured(E),
 }
 
-impl Source {
-    fn element(&self) -> &gst::Element {
+impl<E> Source<E> {
+    /// The silence to replace and the input to replace it with.
+    fn requested(&self) -> Option<(&E, &VoiceInput)> {
+        match self {
+            Self::Dormant { silence, input } => Some((silence, input)),
+            Self::Configured(_) => None,
+        }
+    }
+
+    /// Only Dormant accepts an input, so a microphone is never replaced.
+    fn installed(&mut self, source: E) -> bool {
+        let dormant = matches!(self, Self::Dormant { .. });
+        if dormant {
+            *self = Self::Configured(source);
+        }
+        dormant
+    }
+
+    fn element(&self) -> &E {
         match self {
             Self::Dormant { silence, .. } => silence,
             Self::Configured(source) => source,
         }
     }
+}
 
-    fn configure(&mut self, bin: &gst::Bin) -> Result<(), ()> {
-        if let Self::Dormant { silence, input } = self {
-            let source = gst::parse::launch(input.source()).map_err(|_| ())?;
-            input.configure(&source)?;
-            let queue = bin.by_name("input_queue").ok_or(())?;
-            silence.set_locked_state(true);
-            silence.set_state(gst::State::Null).map_err(|_| ())?;
-            silence.unlink(&queue);
-            bin.remove(silence).map_err(|_| ())?;
-            bin.add(&source).map_err(|_| ())?;
-            source.link(&queue).map_err(|_| ())?;
-            *self = Self::Configured(source);
-        }
-        Ok(())
-    }
+/// Swap the silent element for the real input behind the same queue.
+fn replace_silence(
+    bin: &gst::Bin,
+    silence: &gst::Element,
+    input: &VoiceInput,
+) -> Result<gst::Element, ()> {
+    let source = gst::parse::launch(input.source()).map_err(|_| ())?;
+    input.configure(&source)?;
+    let queue = bin.by_name("input_queue").ok_or(())?;
+    silence.set_locked_state(true);
+    silence.set_state(gst::State::Null).map_err(|_| ())?;
+    silence.unlink(&queue);
+    bin.remove(silence).map_err(|_| ())?;
+    bin.add(&source).map_err(|_| ())?;
+    source.link(&queue).map_err(|_| ())?;
+    Ok(source)
 }
 
 /// Silent starts muted. Only an explicit open can enter Open. Silence
@@ -657,9 +674,18 @@ impl VoicePublisher {
             return false;
         }
         let mut source = self.source.lock().expect("voice input");
-        if source.configure(&self.capture.bin).is_err() {
-            self.capture.fail();
-            return false;
+        let replaced = source
+            .requested()
+            .map(|(silence, input)| replace_silence(&self.capture.bin, silence, input));
+        match replaced {
+            None => {}
+            Some(Ok(input)) => {
+                source.installed(input);
+            }
+            Some(Err(())) => {
+                self.capture.fail();
+                return false;
+            }
         }
         source.element().set_locked_state(false);
         if source.element().sync_state_with_parent().is_err() {
@@ -758,6 +784,21 @@ mod tests {
         assert!(matches!(*source, Source::Dormant { .. }));
         assert_eq!(source.element().factory().unwrap().name(), "audiotestsrc");
         assert_eq!(source.element().current_state(), gst::State::Null);
+    }
+
+    #[test]
+    fn a_dormant_source_accepts_one_input() {
+        let mut source = Source::Dormant {
+            silence: 1,
+            input: VoiceInput::TEST,
+        };
+        assert_eq!(source.element(), &1);
+        assert!(matches!(source.requested(), Some((1, VoiceInput::Test(_)))));
+        assert!(source.installed(2));
+        assert_eq!(source.element(), &2);
+        assert!(source.requested().is_none());
+        assert!(!source.installed(3));
+        assert_eq!(source.element(), &2);
     }
 
     #[tokio::test]

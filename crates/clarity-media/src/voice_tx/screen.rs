@@ -131,6 +131,27 @@ impl Track {
         }
     }
 
+    fn push_silence(&self) -> Result<(), String> {
+        // 100 ms of 48 kHz stereo S16LE, as attach_sound delivers it.
+        let buffer = gst::Buffer::from_slice([0u8; 48_000 * 2 * 2 / 10]);
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("rate", 48_000)
+            .field("channels", 2)
+            .field("layout", "interleaved")
+            .field("channel-mask", gst::Bitmask::new(3))
+            .build();
+        let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+        self.branch
+            .bin
+            .by_name("feed")
+            .ok_or(ERROR)?
+            .emit_by_name::<gst::FlowReturn>("push-sample", &[&sample])
+            .into_result()
+            .map(drop)
+            .map_err(|_| ERROR.into())
+    }
+
     fn lost(&self) -> bool {
         self.faults
             .lock()
@@ -299,7 +320,7 @@ impl VoicePublisher {
             Self::await_rtp(&mut sender.video).await?;
         }
         if let Some(sound) = &mut sender.sound {
-            Self::await_rtp(sound).await?;
+            Self::await_sound(sound).await?;
         }
         if sender.lost() {
             return Err("Screen input lost during startup".into());
@@ -319,6 +340,18 @@ impl VoicePublisher {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok(())
+    }
+
+    /// A paused application can deliver nothing until it resumes. Silence
+    /// starts the encoder then, so the share begins and carries later sound.
+    async fn await_sound(track: &mut Track) -> Result<(), String> {
+        match tokio::time::timeout(Duration::from_secs(1), Self::await_rtp(track)).await {
+            Ok(result) => result,
+            Err(_) => {
+                track.push_silence()?;
+                Self::await_rtp(track).await
+            }
+        }
     }
 
     async fn try_hardware(
@@ -543,6 +576,56 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_paused_application_starts_silent_and_is_heard_when_it_resumes() {
+        let (publisher, viewer) = connected_pair().await;
+        let input = gst::ElementFactory::make("appsrc")
+            .property("is-live", true)
+            .property_from_str("format", "time")
+            .property("do-timestamp", true)
+            .build()
+            .unwrap();
+        let mut track = publisher.attach_sound(input.clone()).unwrap();
+        VoicePublisher::await_sound(&mut track).await.unwrap();
+        let offer = publisher.offer().await.unwrap();
+        assert!(offer.contains("msid:clarity-sound "));
+        publisher
+            .answer(&viewer.answer(&offer).await.unwrap())
+            .await
+            .unwrap();
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = sent.clone();
+        track
+            .branch
+            .bin
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            })
+            .unwrap();
+        track.begin();
+        // The silence is worth a few packets. Only resumed sound adds more.
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("rate", 44_100)
+            .field("channels", 1)
+            .field("layout", "interleaved")
+            .build();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sent.load(std::sync::atomic::Ordering::Relaxed) < 20 {
+                let buffer = gst::Buffer::from_slice([9u8; 44_100 * 2 / 50]);
+                let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+                let _ = input.emit_by_name::<gst::FlowReturn>("push-sample", &[&sample]);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("resumed sound must reach the call");
+        assert!(!track.lost());
     }
 
     async fn connected_pair() -> (VoicePublisher, crate::VoiceReceiver) {
