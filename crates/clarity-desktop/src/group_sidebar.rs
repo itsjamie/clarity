@@ -1,7 +1,7 @@
 //! The foreground Groups view owns the only roster and conversation.
 //! Sidebar clicks are consumed in the same frame by matching visible rows.
 use super::{
-    Groups, View,
+    Groups, RefreshMode, View,
     channel_chat::{Chat, channel_label, conversation_label},
     direct,
     group_voice::Destination,
@@ -59,7 +59,9 @@ impl Groups {
         };
         let mut jump = None;
         ui.scope(|ui| {
-            if matches!(self.view, View::Refreshing { .. }) {
+            // A timed read starts by itself, so it must not swallow a click.
+            if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed))
+            {
                 ui.disable();
             }
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -249,8 +251,11 @@ mod tests {
     }
 
     fn click(groups: &mut Groups, label: &str) -> Jump {
-        let ctx = context();
-        let (_, labels) = draw(groups, &ctx, vec![]);
+        try_click(groups, &context(), label).unwrap()
+    }
+
+    fn try_click(groups: &mut Groups, ctx: &egui::Context, label: &str) -> Option<Jump> {
+        let (_, labels) = draw(groups, ctx, vec![]);
         let pos = labels
             .iter()
             .find(|(text, _)| text == label)
@@ -264,11 +269,10 @@ mod tests {
         };
         draw(
             groups,
-            &ctx,
+            ctx,
             vec![egui::Event::PointerMoved(pos), button(true), button(false)],
         )
         .0
-        .unwrap()
     }
 
     #[test]
@@ -287,6 +291,20 @@ mod tests {
         voice.focus(&[group()], &mut groups.chat);
         assert!(groups.chat.selected("general"));
         assert!(groups.voice.can_join());
+    }
+
+    #[test]
+    fn sidebar_stays_usable_during_a_timed_read() {
+        let mut groups = panel(group());
+        let (_reply, rx) = tokio::sync::oneshot::channel();
+        assert!(groups.view.refresh(std::time::Instant::now(), rx));
+        assert!(click(&mut groups, "# general  ·  2 unread").channel("id", "general"));
+        let View::Refreshing { mode, .. } = &mut groups.view else {
+            panic!("the read is still pending");
+        };
+        *mode = RefreshMode::ReloadLatest;
+        let ctx = context();
+        assert!(try_click(&mut groups, &ctx, "# general  ·  2 unread").is_none());
     }
 
     #[test]
