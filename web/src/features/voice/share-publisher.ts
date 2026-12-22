@@ -61,9 +61,7 @@ export class SharePublisher {
     const ticket = Symbol();
     if (!this.#send({ kind: 'start', ticket })) return;
     const fps = profile === 'motion' ? 60 : 30;
-    const timeout = setTimeout(() => {
-      this.#send({ kind: 'failed', ticket, error: 'Screen sharing timed out.' });
-    }, 60_000);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const options = {
         video: { frameRate: { ideal: fps }, width: { ideal: 1920 }, height: { ideal: 1080 } },
@@ -79,6 +77,10 @@ export class SharePublisher {
         this.#send({ kind: 'failed', ticket, error: 'Screen capture unavailable.' });
         return;
       }
+      // People can take as long as they like in the browser's picker.
+      timeout = setTimeout(() => {
+        this.#send({ kind: 'failed', ticket, error: 'Screen sharing timed out.' });
+      }, 60_000);
       const capture: Capture = { stream, ticket, publications: [] };
       this.#capture = capture;
       video.addEventListener('ended', () => this.#send({ kind: 'ended', ticket }), { once: true });

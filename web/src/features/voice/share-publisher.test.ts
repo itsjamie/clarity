@@ -2,7 +2,10 @@ import type { Room } from 'livekit-client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SharePublisher } from './share-publisher';
 
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 function setup(width = 1920, height = 1080) {
   const video = Object.assign(new EventTarget(), {
@@ -28,6 +31,25 @@ it('retires a late display grant before it can publish', async () => {
   expect(video.stop).toHaveBeenCalled();
   expect(sound.stop).toHaveBeenCalled();
   expect(publishTrack).not.toHaveBeenCalled();
+});
+
+it('waits for a slow choice in the picker but not for a stuck publication', async () => {
+  vi.useFakeTimers();
+  const { publisher, video, getDisplayMedia, publishTrack } = setup();
+  const stream: unknown = await getDisplayMedia();
+  let choose!: () => void;
+  getDisplayMedia.mockReturnValueOnce(new Promise(resolve => { choose = () => resolve(stream); }));
+  publishTrack.mockReturnValueOnce(new Promise(() => {}));
+  void publisher.start('text', false);
+  await vi.advanceTimersByTimeAsync(300_000);
+  expect(publisher.snapshot.kind).toBe('requesting');
+  choose();
+  await vi.advanceTimersByTimeAsync(59_000);
+  expect(publishTrack).toHaveBeenCalledOnce();
+  expect(publisher.snapshot.kind).toBe('requesting');
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(publisher.snapshot).toEqual({ kind: 'failed', error: 'Screen sharing timed out.' });
+  expect(video.stop).toHaveBeenCalled();
 });
 
 it('withdraws late video publication and never sends audio after stop', async () => {

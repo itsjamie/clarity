@@ -1009,6 +1009,7 @@ There is no automatic redial. The next user action can open a new socket.
   placement. The subscription owns both and discards them on retirement.
 - [Browser share](../web/src/features/voice/share-publisher-machine.ts)
   starts idle. A user gesture requests a picker from idle or failed.
+  Choosing has no time limit. Publication fails after 60 seconds.
   Publication success goes live. Pause and resume keep the source.
   Switching retains the old capture until a choice succeeds. Cancellation
   restores live. A new source starts a fresh publication. Stop or capture
