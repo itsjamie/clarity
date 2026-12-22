@@ -5,7 +5,7 @@ use super::{DbResult, Store, direct, exists, messages, principal};
 use clarity_protocol::{
     Attachment, FileAction, FileKind, FileRequest, FileResponse, GroupCommand, GroupError, code,
 };
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, metadata::Orientation};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::io::Cursor;
 
@@ -16,6 +16,7 @@ const TTL: i64 = 7 * 24 * 3600;
 // Enough to parse any metadata an accepted file can hold uncompressed.
 const METADATA_LIMIT: u64 = 4 * MAX_FILE as u64;
 const PIXEL_LIMIT: u64 = 96 * 1024 * 1024;
+const PREVIEW_SIDE: u32 = 384;
 
 pub(in crate::groups) struct Upload {
     name: String,
@@ -111,8 +112,12 @@ impl Upload {
             limits.max_alloc = Some(PIXEL_LIMIT);
             limits.reserve(source.total_bytes()).map_err(|_| bad)?;
             source.set_limits(limits).map_err(|_| bad)?;
+            // The preview drops the metadata, so turn its pixels upright.
+            let orientation = source.orientation().unwrap_or(Orientation::NoTransforms);
             let decoded = DynamicImage::from_decoder(source).map_err(|_| bad)?;
-            let thumbnail = decoded.thumbnail(w.min(384), h.min(384)).to_rgba8();
+            let mut thumbnail = decoded.thumbnail(w.min(PREVIEW_SIDE), h.min(PREVIEW_SIDE));
+            thumbnail.apply_orientation(orientation);
+            let thumbnail = thumbnail.to_rgba8();
             let mut output = Cursor::new(Vec::new());
             thumbnail
                 .write_to(&mut output, ImageFormat::Png)
@@ -126,6 +131,17 @@ impl Upload {
             preview,
         })
     }
+}
+
+/// Any small PNG passes. Another version of the image library can encode
+/// the same photo differently, and that must not reject a sound backup.
+fn valid_preview(preview: &[u8]) -> bool {
+    open_image(preview, ImageFormat::Png).is_ok_and(|source| {
+        let (w, h) = source.dimensions();
+        (1..=PREVIEW_SIDE).contains(&w)
+            && (1..=PREVIEW_SIDE).contains(&h)
+            && DynamicImage::from_decoder(source).is_ok()
+    })
 }
 
 /// Inspect one retained file at a time, including unpruned expired bytes.
@@ -154,7 +170,10 @@ pub(in crate::groups) fn verify_attachments(db: &Connection) -> anyhow::Result<(
             "attachment type mismatch"
         );
         anyhow::ensure!(
-            checked.preview.as_deref() == row.get_ref(3)?.as_blob_or_null()?,
+            match row.get_ref(3)?.as_blob_or_null()? {
+                Some(preview) => checked.preview.is_some() && valid_preview(preview),
+                None => checked.preview.is_none(),
+            },
             "attachment preview mismatch"
         );
     }

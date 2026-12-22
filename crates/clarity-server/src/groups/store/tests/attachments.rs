@@ -97,10 +97,27 @@ fn a_small_png_cannot_inflate_its_color_profile_past_the_metadata_limit() {
     let bomb = with_profile(64 * 1024 * 1024);
     assert!(bomb.len() < MAX_FILE);
     assert_eq!(kept(&bomb), None);
-    // Previews never depend on the profile, so stored ones still verify.
+    // Previews never depend on the profile.
     let plain = Upload::validate("a.png".into(), ordinary).unwrap();
     let skipped = Upload::validate("a.png".into(), bomb).unwrap();
     assert_eq!(plain.preview, skipped.preview);
+}
+
+#[test]
+fn previews_apply_the_rotation_a_phone_camera_records() {
+    // Orientation 6 asks viewers to turn the picture a quarter clockwise.
+    let exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let plain = image(ImageFormat::Jpeg);
+    let mut rotated = plain[..2].to_vec();
+    rotated.extend([0xff, 0xe1]);
+    rotated.extend((exif.len() as u16 + 2).to_be_bytes());
+    rotated.extend(exif);
+    rotated.extend(&plain[2..]);
+    for (data, size) in [(plain, (384, 216)), (rotated, (216, 384))] {
+        let preview = Upload::validate("a.jpg".into(), data).unwrap().preview;
+        let preview = image::load_from_memory(&preview.unwrap()).unwrap();
+        assert_eq!((preview.width(), preview.height()), size);
+    }
 }
 
 #[test]
@@ -225,6 +242,23 @@ fn valid_sqlite_snapshot_with_damaged_photo_or_preview_fails_content_verificatio
     let archive = root.join("snapshot.db");
     let digest = backup(&live, &archive).unwrap();
     assert_eq!(verify_archive(&archive, &digest).unwrap(), digest);
+    let png = |w, h| {
+        let mut data = Cursor::new(vec![]);
+        RgbImage::new(w, h)
+            .write_to(&mut data, ImageFormat::Png)
+            .unwrap();
+        data.into_inner()
+    };
+    let swap = "UPDATE attachments SET preview=?1";
+    // A different encoder's preview of the same photo is still sound.
+    db.0.execute(swap, [png(384, 216)]).unwrap();
+    std::fs::remove_file(&archive).unwrap();
+    let digest = backup(&live, &archive).unwrap();
+    assert_eq!(verify_archive(&archive, &digest).unwrap(), digest);
+    db.0.execute(swap, [png(385, 216)]).unwrap();
+    std::fs::remove_file(&archive).unwrap();
+    let digest = backup(&live, &archive).unwrap();
+    assert!(verify_archive(&archive, &digest).is_err());
     for (sql, reason) in [
         (
             "UPDATE attachments SET preview=NULL",
