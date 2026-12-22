@@ -1316,6 +1316,14 @@ async fn drive(
                         continue;
                     }
                     if let Call::Sending(sender) = &mut call {
+                        // This can overtake the release of the press before it.
+                        // An active sender drains no queue, so settle it first.
+                        if matches!(sender.state, Publication::Active { .. })
+                            && !sender.mode.allowed()
+                            && sender.mute(socket).await?
+                        {
+                            events.emit(VoiceEvent::Muted);
+                        }
                         if matches!(sender.state, Publication::Silent { .. }) {
                             events.emit(sender.resume(socket, mode).await?);
                         } else if !sender.mode.queue(mode) {

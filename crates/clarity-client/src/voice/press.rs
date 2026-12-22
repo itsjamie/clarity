@@ -96,9 +96,10 @@ pub(super) enum Transmission {
 }
 impl Transmission {
     /// Remember a request the pending negotiation cannot carry out yet. A
-    /// negotiation that already opens the microphone needs no second one.
+    /// negotiation that already opens the microphone needs no second one, but
+    /// one whose own key is up will not open it.
     pub(super) fn queue(&mut self, next: Self) -> bool {
-        if matches!(self, Self::Held(_)) {
+        if self.allowed() {
             return false;
         }
         *self = Self::Queued(Box::new(next));
@@ -184,10 +185,15 @@ mod tests {
             };
             assert!(!next.allowed());
         }
-        let (_held, press) = voice_press();
+        let (held, press) = voice_press();
         let mut open = Transmission::Held(press);
         let (_second, press) = voice_press();
         assert!(!open.queue(Transmission::Held(press)));
         assert!(open.allowed());
+        // Release and press again before the first release is processed.
+        drop(held);
+        let (_third, press) = voice_press();
+        assert!(open.queue(Transmission::Held(press)));
+        assert!(matches!(&open, Transmission::Queued(next) if next.allowed()));
     }
 }
