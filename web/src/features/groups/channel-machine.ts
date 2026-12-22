@@ -69,8 +69,8 @@ function marker(chat: ChannelState, page: Messages, query: History, groups: Grou
  * A transient failure refreshing that exact query enters interrupted. Only
  * the query and composer key survive. Explicit retry restores the page or
  * stays interrupted. A history or search cursor that no longer exists also
- * enters interrupted, retrying the latest page instead. An unfiltered or
- * uncursored read that finds nothing means the channel itself is gone.
+ * enters interrupted, retrying the latest page instead. A read without a
+ * cursor that finds nothing means the channel itself is gone.
  * A rejected write other than a denial changes nothing here, so the draft
  * survives when its reply target, reaction or read tail changed or vanished.
  * An explicit retry rejected this way stays in retry with the original post.

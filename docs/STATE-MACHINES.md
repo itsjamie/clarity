@@ -581,7 +581,7 @@ There is no automatic redial. The next user action can open a new socket.
   composer and offers the latest page instead. A rejected reply, reaction
   or read marker on a changed or deleted message keeps the current page
   and draft. A retried post rejected this way stays in Retry with its text.
-  Only a latest or uncursored read that finds nothing closes the view,
+  Only a read without a cursor that finds nothing closes the view,
   since the channel is gone. A disconnect, denial or access loss clears
   the interrupted view and draft.
   Sending returns to latest. On a transport loss or transient post failure Retry

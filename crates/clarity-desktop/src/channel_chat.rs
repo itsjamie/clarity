@@ -214,8 +214,8 @@ impl RefreshHint {
 /// Retry after a failed mark, edit or delete reads fresh history instead.
 /// So does a rejected reply, reaction or page cursor whose message changed
 /// or was deleted, keeping the draft. The reply choice stays pinned to the
-/// old revision until the user cancels or reselects. A latest or uncursored
-/// search read that finds nothing means the channel itself is gone.
+/// old revision until the user cancels or reselects. A latest read or new
+/// search that finds nothing means the channel itself is gone.
 /// Only explicit retry resends. Denial or malformed replies
 /// enter terminal Denied, scrubbing the draft. Reopen to start over.
 /// Reactions require a visible revision. Success refreshes the same page
