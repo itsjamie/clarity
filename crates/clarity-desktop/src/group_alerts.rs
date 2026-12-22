@@ -52,6 +52,7 @@ fn counts(groups: &[GroupSnapshot]) -> Counts {
 /// alerts. From Opening or Standby the first snapshot enters Following
 /// silently. Standby consumes the preserved promotion snapshot before
 /// checking the latest update in the same frame, even after a delay.
+/// A socket that closed still delivers its last snapshots before Backoff.
 /// Subsequent snapshots replace all counts and emit at most
 /// one alert on a same-mode increase in count or alert revision with
 /// matching unread activity. Older servers supply counts alone.
@@ -103,6 +104,30 @@ impl<S> Monitor<S> {
             Err(clarity_protocol::GroupError::Forbidden) => *self = Self::Denied,
             _ => self.fail(now),
         }
+    }
+
+    /// Apply what the socket delivered. Read `closed` before taking the
+    /// snapshots, so nothing can arrive in between and be dropped.
+    fn receive(
+        &mut self,
+        baseline: Option<Vec<GroupSnapshot>>,
+        latest: Option<Vec<GroupSnapshot>>,
+        closed: bool,
+        now: Instant,
+    ) -> bool {
+        if let Some(groups) = baseline
+            && matches!(self, Self::Standby(_))
+        {
+            self.observe(&groups);
+        }
+        let alert = match latest {
+            Some(groups) if matches!(self, Self::Following(..)) => self.observe(&groups),
+            _ => false,
+        };
+        if closed && matches!(self, Self::Standby(_) | Self::Following(..)) {
+            self.fail(now);
+        }
+        alert
     }
 
     pub(super) fn status(&self) -> &'static str {
@@ -165,30 +190,32 @@ impl Monitor {
                 self.fail(now);
             }
         }
-        match self {
-            Self::Following(s, _) | Self::Standby(s) if s.is_closed() => self.fail(now),
-            Self::Opening(_, rx) => match rx.try_recv() {
+        if let Self::Opening(_, rx) = self {
+            match rx.try_recv() {
                 Ok(reply) => self.initial(reply, now),
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 _ => self.fail(now),
-            },
-            _ => {}
-        }
-        if let Self::Standby(session) = self
-            && let Some(baseline) = session.take_promotion()
-        {
-            self.observe(&baseline);
-        }
-        match self {
-            Self::Backoff(at) => ctx.request_repaint_after(at.saturating_duration_since(now)),
-            Self::Following(s, _) => {
-                if let Some(groups) = s.take_roster() {
-                    return self.observe(&groups);
-                }
             }
-            _ => {}
         }
-        false
+        let alert = match self {
+            Self::Standby(session) => {
+                let closed = session.is_closed();
+                let baseline = session.take_promotion();
+                // Without a promotion the roster must wait for its baseline.
+                let latest = baseline.as_ref().and_then(|_| session.take_roster());
+                self.receive(baseline, latest, closed, now)
+            }
+            Self::Following(session, _) => {
+                let closed = session.is_closed();
+                let latest = session.take_roster();
+                self.receive(None, latest, closed, now)
+            }
+            _ => false,
+        };
+        if let Self::Backoff(at) = self {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
+        alert
     }
 }
 
@@ -217,6 +244,29 @@ mod tests {
         assert!(matches!(m, Monitor::Dormant));
         let mut m = Monitor::Standby(());
         m.fail(now);
+        assert!(matches!(m, Monitor::Backoff(_)));
+    }
+
+    #[test]
+    fn a_closed_socket_still_delivers_its_last_snapshots() {
+        let now = Instant::now();
+        let roster = |unread| {
+            let mut g = group();
+            g.channels[0].notification_mode = Some(NotificationMode::All);
+            g.channels[0].unread = Some(unread);
+            vec![g]
+        };
+        let mut m = Monitor::Following((), counts(&roster(1)));
+        assert!(m.receive(None, Some(roster(2)), true, now));
+        assert!(matches!(m, Monitor::Backoff(_)));
+        assert!(!m.receive(None, Some(roster(3)), true, now));
+        let mut m = Monitor::Standby(());
+        assert!(m.receive(Some(roster(1)), Some(roster(2)), true, now));
+        assert!(matches!(m, Monitor::Backoff(_)));
+        let mut m = Monitor::Standby(());
+        assert!(!m.receive(None, None, false, now));
+        assert!(matches!(m, Monitor::Standby(())));
+        assert!(!m.receive(None, None, true, now));
         assert!(matches!(m, Monitor::Backoff(_)));
     }
 

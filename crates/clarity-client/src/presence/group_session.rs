@@ -63,6 +63,13 @@ pub struct GroupSession {
     ended: Shared<oneshot::Receiver<GroupError>>,
 }
 
+/// The latest value if it is new, even after the worker has ended.
+/// `Receiver::has_changed` reports an error then and would hide it.
+fn unseen<T: Clone>(updates: &mut watch::Receiver<T>) -> Option<T> {
+    let latest = updates.borrow_and_update();
+    latest.has_changed().then(|| latest.clone())
+}
+
 impl Drop for GroupSession {
     fn drop(&mut self) {
         self.worker.abort();
@@ -143,23 +150,15 @@ impl GroupSession {
 
     /// Consume at most the latest update from this socket.
     pub fn take_roster(&mut self) -> Option<Vec<GroupSnapshot>> {
-        if self.roster.has_changed().ok()? {
-            let groups = self.roster.borrow_and_update().clone();
-            self.preview.clone_from(&self.roster);
-            groups
-        } else {
-            None
-        }
+        let groups = unseen(&mut self.roster)?;
+        self.preview.clone_from(&self.roster);
+        groups
     }
 
     /// A push can arrive just after a reply that the UI has yet to poll.
     /// Preview each change once without consuming it ahead of its reply.
     pub fn pending_roster(&mut self) -> Option<Vec<GroupSnapshot>> {
-        if self.preview.has_changed().ok()? {
-            self.preview.borrow_and_update().clone()
-        } else {
-            None
-        }
+        unseen(&mut self.preview)?
     }
 
     pub fn is_closed(&self) -> bool {
@@ -270,4 +269,19 @@ fn only_a_standby_alert_session_preserves_the_first_push_once() {
     standby.reply(&Err(GroupError::Conflict));
     assert_eq!(standby.promote(), Some(2));
     assert_eq!(standby.promote(), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_roster_outlives_the_worker_and_is_taken_once() {
+        let (updates, mut roster) = watch::channel(None);
+        assert_eq!(unseen(&mut roster), None);
+        updates.send_replace(Some(1));
+        drop(updates);
+        assert_eq!(unseen(&mut roster), Some(Some(1)));
+        assert_eq!(unseen(&mut roster), None);
+    }
 }
