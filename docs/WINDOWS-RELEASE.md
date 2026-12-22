@@ -12,7 +12,54 @@ The development package and public certificate are in `target\windows-package`. 
 
 Use `-Revision 1` (or a higher fourth version component) when packaging an upgrade to an installed development build with the same workspace version and signer.
 
+Every successful build writes a SHA-256 file beside the final MSIX,
+including the signature when present. The script stages packing and
+signing in a temporary directory. A previous build can still be present
+after a failed run. Stop on any error and use only the exact filenames
+from successful runs. Keep each `.msix.sha256` with its package.
+
+## Check an upgrade
+
+Run this offline check on a pair of packages before testing installation.
+Use the actual filenames and keep their checksum files in the same folder.
+
+```powershell
+.\deploy\windows\check-upgrade.ps1 -BasePackage .\ClarityShare-0.1.0-x64-development.msix -UpdatePackage .\ClarityShare-0.1.0.1-x64-development.msix
+```
+
+The check compares the checksum and filename with each package, then
+requires matching x64 identity, publisher, package type and an increasing
+manifest version. It also accepts pairs of unsigned test builds. Matching
+checksums alone cannot establish publisher trust. Verify each signature
+and the intended publisher independently before installation.
+
+The Windows workflow builds revisions zero and one from one checkout.
+On a fresh VM it checks the development certificate against the build
+job's SHA-256, verifies each package signer, installs both in sequence
+and checks the registered version and Start entry after each step. This
+exercises an in-place development update. Still test the real previous
+release with a persisted profile and the publisher's update feed before
+distribution.
+
 ## Clean installation
+
+After unpacking a candidate with the SDK, check the voice runtime from a
+fresh PowerShell session. Set `$unpacked` to the absolute unpacked path.
+These settings restrict the process to bundled plugins and a fresh
+registry. Close this shell when finished to restore the usual search paths.
+
+```powershell
+$env:PATH = "$unpacked\bin;$env:SystemRoot\System32;$env:SystemRoot"
+$env:GST_REGISTRY_1_0 = Join-Path $env:TEMP "voice-$([guid]::NewGuid()).bin"
+$env:GST_PLUGIN_SYSTEM_PATH_1_0 = Join-Path $unpacked 'lib\gstreamer-1.0'
+$env:GST_PLUGIN_PATH_1_0 = $env:GST_PLUGIN_SYSTEM_PATH_1_0
+& "$unpacked\bin\clarity.exe" check-voice
+if ($LASTEXITCODE) { throw 'Packaged voice runtime failed' }
+```
+
+The Windows install job runs this [offline check](NATIVE.md#offline-voice-diagnostic)
+on the unpacked signed payload. Continue with installed GUI and physical
+device tests on the target operating system.
 
 On a fresh Windows x64 test machine, copy the MSIX and, for a self-signed build, the corresponding CER. Compare the certificate thumbprint to the builder's record. To trust that specific development signer, run the following in an elevated PowerShell on the test machine, using the actual output filenames.
 

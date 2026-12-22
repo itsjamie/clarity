@@ -12,6 +12,59 @@ Presenter == encrypted WebRTC media ==> Viewer 1..10
 
 Caddy terminates application HTTPS and proxies HTTP and WebSocket traffic. `clarity-server` serves the embedded React build and owns all application policy. Coturn provides STUN and TURN only. Media flows directly between browsers when ICE permits, or as encrypted packets through coturn. It never passes through Axum.
 
+## Group calls
+
+The guest topology above stays independent of group calls. With
+[voice enabled](VOICE-LAB.md#opt-in-clarity-integration), group clients
+exchange WebRTC media with a self-hosted LiveKit SFU. Axum proxies the
+signaling upgrade after checking a single-use ticket for the current
+membership and channel. The SFU terminates transport encryption and can
+access media content. No group credentials are issued by a guest room.
+
+Both clients request microphone audio explicitly. Both can publish a
+screen on the same connection. Browsers can include display audio. Desktop can
+send one selected application on a separate Opus track. The publisher
+rechecks the selection after ICE and avoids a system mix during calls.
+Desktop sends one layer using hardware H.264 when available or
+software VP8. The first video line advertises both usable payloads
+because LiveKit derives its bundled codec map from that line even
+after it becomes inactive. Capture supports up to 1080p, targeting 30 fps
+for Text and 60 fps for Motion. A separate capture pipeline isolates
+source loss from the microphone. Each viewer
+selects up to two video publication IDs. Both clients pair audio by
+the presenter's call identity and mix it separately from speech. Native
+viewers request VP8 or H.264 video and optional Opus sound only for watched
+screens. The native mixer checks each audio publication against the
+subscriber offer and the current roster. Each decoded frame
+must match the selected participant and publication in the current
+subscriber SDP before replacing the latest frame in the GUI slot. The
+two-screen limit is a client resource policy. The SFU grant permits
+subscription to all media in that channel. Publishing a screen makes it
+available to every participant, including people who join later.
+
+## Group storage
+
+The [optional group service](GROUPS.md) uses a separate authenticated
+WebSocket and a single bounded worker thread for SQLite. Each request
+executes in an immediate transaction. The response snapshot reflects that
+transaction and is sent only after commit. No socket holds a cached role.
+A [DM request](GROUPS.md#direct-messages) references two current memberships
+in the same group. On acceptance, the worker creates a separate two-account
+membership with a single text channel. It excludes that pair from ordinary
+role checks, invitations, voice, presence and group management. A request
+or conversation appears only in that pair's authorized projections.
+Ending a DM replaces the pair with one archive membership in the same
+transaction. The remaining account can only read history and erase the
+archive. Both active and archived spaces are excluded from group roles.
+Text channel history lives in the same database. The worker filters by
+membership, channel and blocks before paginating by insertion order.
+Each membership has a read position per text channel. Advances require
+a currently visible message ID and never move backward. Snapshots include
+the requesting account's unread counts, capped at 100.
+Message bodies are returned only to a requesting client. Live group
+roster updates never include channel messages. Guest rooms, presence,
+media and guest room chat remain ephemeral.
+
 ## Rust workspace
 
 ### `clarity-protocol`

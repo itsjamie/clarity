@@ -22,12 +22,190 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tracing::instrument::WithSubscriber;
 
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::signaling::{Backoff, server_host, wait_out};
+use clarity_protocol::{
+    GroupCommand, GroupError, GroupReply, GroupRequest, GroupResponse, GroupResult,
+};
 
 pub use crate::signaling::Signer;
+
+/// Value for GROUPS_CREATOR_KEY when this device operates the server.
+pub fn group_creator_key(public_key: [u8; 32]) -> String {
+    BASE64.encode(public_key)
+}
+
+/// Decode a copied group public key, rejecting a truncated friend code.
+pub fn group_public_key(value: &str) -> Option<[u8; 32]> {
+    BASE64.decode(value.trim()).ok()?.try_into().ok()
+}
+
+/// Issue exactly one private-group command on a fresh, dedicated socket.
+/// Never replay after timeout. The server may already have committed it.
+pub async fn group_command(
+    config: PresenceConfig,
+    command: GroupCommand,
+) -> Result<GroupReply, GroupError> {
+    group_command_as(config, None, command).await
+}
+
+/// Select a primary membership without changing the key that signs the handshake.
+pub async fn group_command_as(
+    config: PresenceConfig,
+    primary: Option<[u8; 32]>,
+    command: GroupCommand,
+) -> Result<GroupReply, GroupError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        group_exchange(config, primary, command)
+            .with_subscriber(tracing::subscriber::NoSubscriber::default()),
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(Err(GroupError::Unavailable))
+}
+
+async fn group_exchange(
+    mut config: PresenceConfig,
+    primary: Option<[u8; 32]>,
+    command: GroupCommand,
+) -> Option<Result<GroupReply, GroupError>> {
+    config.url.push_str("?archives=1");
+    let mut socket = authenticate_groups(config).await?;
+    Some(
+        group_reply(&mut socket, primary, 1, command, None)
+            .await
+            .unwrap_or_else(Err),
+    )
+}
+
+mod files;
+pub use files::{FileClient, MAX_FILE_BYTES};
+
+async fn authenticate_groups(config: PresenceConfig) -> Option<Socket> {
+    authenticate_with_limits(config, None, false).await
+}
+
+async fn authenticate_with_limits(
+    config: PresenceConfig,
+    limits: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>,
+    alerts: bool,
+) -> Option<Socket> {
+    let mut request = build_request(&config).ok()?;
+    if alerts {
+        // Older hosts ignore the header and retain ordinary roster updates.
+        request
+            .headers_mut()
+            .insert("x-clarity-alerts", HeaderValue::from_static("1"));
+    }
+    let (mut socket, _) = tokio_tungstenite::connect_async_with_config(request, limits, false)
+        .await
+        .ok()?;
+    let PresenceServerMessage::Challenge {
+        nonce,
+        protocol_version: PROTOCOL_VERSION,
+        ..
+    } = recv(&mut socket).await?
+    else {
+        return None;
+    };
+    let payload = clarity_protocol::identity_challenge_payload(
+        clarity_protocol::IDENTITY_CONTEXT_GROUPS,
+        &server_host(&config.url),
+        &nonce,
+    );
+    send(
+        &mut socket,
+        &PresenceClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            public_key: BASE64.encode(&config.public_key),
+            signature: BASE64.encode((config.sign)(payload.as_bytes())),
+        },
+    )
+    .await
+    .ok()?;
+    let PresenceServerMessage::Ready {
+        code,
+        protocol_version: PROTOCOL_VERSION,
+        ..
+    } = recv(&mut socket).await?
+    else {
+        return None;
+    };
+    if code != clarity_protocol::code::encode(&config.public_key) {
+        return None;
+    }
+
+    Some(socket)
+}
+
+fn group_close(message: Message) -> GroupError {
+    match message {
+        Message::Close(Some(frame)) if matches!(u16::from(frame.code), 4003 | 1008) => {
+            GroupError::Forbidden
+        }
+        _ => GroupError::Unavailable,
+    }
+}
+
+// An outer error ends the socket. An ordinary command denial does not.
+async fn group_reply(
+    socket: &mut Socket,
+    primary: Option<[u8; 32]>,
+    request_id: u32,
+    command: GroupCommand,
+    push: Option<&(dyn Fn(Vec<clarity_protocol::GroupSnapshot>) + Sync)>,
+) -> Result<Result<GroupReply, GroupError>, GroupError> {
+    let lost = GroupError::Unavailable;
+    let request = GroupRequest {
+        request_id,
+        acting_for: primary.map(group_creator_key),
+        command,
+    };
+    socket
+        .send(Message::text(
+            serde_json::to_string(&request).map_err(|_| lost)?,
+        ))
+        .await
+        .map_err(|_| lost)?;
+    loop {
+        match socket.next().await.ok_or(lost)?.map_err(|_| lost)? {
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Text(text) => {
+                let response: GroupResponse = serde_json::from_str(&text).map_err(|_| lost)?;
+                if response.request_id == 0
+                    && let Some(push) = push
+                {
+                    let GroupResult::Ok {
+                        reply: GroupReply::Snapshot { groups },
+                    } = response.result
+                    else {
+                        return Err(lost);
+                    };
+                    push(groups);
+                    continue;
+                }
+                if response.request_id != request.request_id {
+                    return Err(lost);
+                }
+                return Ok(match response.result {
+                    GroupResult::Ok { reply } => Ok(reply),
+                    GroupResult::Error { error } => Err(error),
+                });
+            }
+            other => return Err(group_close(other)),
+        }
+    }
+}
+
+mod liveness;
+use liveness::Pulse;
+mod group_session;
+pub use group_session::GroupSession;
 
 /// Presence connection health. Each state is reported once, on entry:
 ///
@@ -69,6 +247,7 @@ pub enum PresenceEvent {
     Requests(Vec<String>),
 }
 
+#[derive(Clone)]
 pub struct PresenceConfig {
     /// WebSocket URL of the presence endpoint, e.g. `ws://host/api/v1/presence`.
     pub url: String,
@@ -303,8 +482,14 @@ async fn session(
         return Outcome::ConnectionLost;
     }
 
+    let mut pulse = Pulse::new();
     loop {
         tokio::select! {
+            _ = pulse.due() => {
+                if !pulse.check(socket).await {
+                    return Outcome::ConnectionLost;
+                }
+            }
             command = commands.recv() => match command {
                 None | Some(Command::Stop) => return Outcome::Stopped,
                 Some(Command::Subscribe(codes)) => {
@@ -324,6 +509,7 @@ async fn session(
                 let Some(Ok(frame)) = frame else {
                     return Outcome::ConnectionLost;
                 };
+                pulse.heard();
                 let Message::Text(text) = frame else {
                     continue; // ping/pong/binary
                 };

@@ -4,7 +4,9 @@ Use [Deployment](DEPLOYMENT.md) to provision DNS, the firewall, Caddy and
 coturn. Use [Releasing](RELEASING.md) for the exact image and rollback
 commands. Keep the previous verified bundle, its matching Compose files,
 a protected copy of the environment and the Caddy data volume. Test restores
-on an isolated host. Rooms, chat and live presence cannot be restored.
+on an isolated host. Guest rooms, their chat and live presence cannot be
+restored. For persistent group messages and attachments, follow
+[private group backup and recovery](GROUP-RECOVERY.md).
 
 The server image contains a static executable running as UID 10001.
 For an in-container check run `docker compose --env-file .env -f deploy/compose.yaml exec -T app /usr/local/bin/clarity-server --probe /readyz`.
@@ -13,7 +15,7 @@ The probe also accepts /healthz and /. There is no shell in the image.
 ## Before admitting users
 
 1. Validate the private configuration on the host. Run the following from
-   the repository root. Include the monitoring and image override files
+   the repository root. Include the voice, monitoring, alerting and image override files
    used at installation in every Compose invocation.
 
    ```sh
@@ -29,7 +31,10 @@ The probe also accepts /healthz and /. There is no shell in the image.
 3. Create a short-lived room with test content. Join from another network,
    confirm video, audio, authorization and removal, then close it. Check
    both a direct path and a forced relay using [diagnostics](WEBRTC-DIAGNOSTICS.md).
-4. Record the build digest, time, success counts, resource peaks and route
+4. If using the [operator webhook](MONITORING.md#optional-operator-webhook),
+   verify the intended receiver gets both outage and recovery notifications
+   in a rehearsal. Keep an independent probe for loss of the entire host.
+5. Record the build digest, time, success counts, resource peaks and route
    types. Exclude URLs with fragments, identities and transport payloads.
 
 ## During operation
@@ -54,9 +59,13 @@ rooms run until empty or DRAIN_SECONDS elapses. Allow five more seconds
 for cleanup and additional stop margin. Keep the reverse proxy and relay
 available while draining. A forced kill bypasses close notifications.
 
-Start the verified replacement using the release procedure. Check readiness,
+Verify a [pre-upgrade snapshot](GROUP-RECOVERY.md) and the existing data
+mount using the [release procedure](RELEASING.md). Keep the stopped app
+container for that check. Start the verified replacement. Check readiness,
 new admission and a decoded frame before reopening access. On failure,
-restore the previous image and compatible settings, recreate the monitoring
+check schema and retention compatibility before rolling back. If incompatible,
+recover the previous snapshot in isolation and reconcile access changes.
+Restore the previous image and compatible settings, recreate the monitoring
 sidecars with the app and repeat the checks. A single host has a service gap
 during replacement. Multiple independent replicas cannot share room state.
 

@@ -5,10 +5,13 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use clarity_protocol::{
-    ApiError, ChatMessage, ClientMessage, CreateRoomRequest, CreateRoomResponse, ErrorCode,
-    FriendPresence, HostedRoom, IceConfiguration, IceServer, PeerRole, PeerSnapshot,
-    PresenceClientMessage, PresenceServerMessage, ProtocolInfo, RoomAccessPolicy, RoomLifecycle,
-    RoomSnapshot, ServerMessage, SharingState, ViewerState,
+    ApiError, ChannelKind, ChannelMessage, ChatMessage, ClientMessage, CreateRoomRequest,
+    CreateRoomResponse, DirectConversation, DirectState, ErrorCode, FriendPresence, GroupChannel,
+    GroupCommand, GroupError, GroupInvite, GroupMember, GroupReply, GroupRequest, GroupResponse,
+    GroupResult, GroupRole, GroupSnapshot, HostedRoom, IceConfiguration, IceServer,
+    NotificationMode, PeerRole, PeerSnapshot, PresenceClientMessage, PresenceServerMessage,
+    ProtocolInfo, RoomAccessPolicy, RoomLifecycle, RoomSnapshot, ServerMessage, SharingState,
+    ViewerState,
 };
 use schemars::schema_for;
 use ts_rs::TS;
@@ -59,6 +62,31 @@ fn export_protocol() -> Result<()> {
         ServerMessage::decl(),
         PresenceClientMessage::decl(),
         PresenceServerMessage::decl(),
+        GroupRole::decl(),
+        NotificationMode::decl(),
+        ChannelKind::decl(),
+        GroupChannel::decl(),
+        GroupMember::decl(),
+        GroupInvite::decl(),
+        DirectState::decl(),
+        DirectConversation::decl(),
+        GroupSnapshot::decl(),
+        clarity_protocol::ReplyTarget::decl(),
+        clarity_protocol::ReplyPreview::decl(),
+        clarity_protocol::Reaction::decl(),
+        clarity_protocol::ReactionCount::decl(),
+        clarity_protocol::FileKind::decl(),
+        clarity_protocol::Attachment::decl(),
+        clarity_protocol::FileAction::decl(),
+        clarity_protocol::FileRequest::decl(),
+        clarity_protocol::FileResponse::decl(),
+        ChannelMessage::decl(),
+        GroupCommand::decl(),
+        GroupRequest::decl(),
+        GroupError::decl(),
+        GroupReply::decl(),
+        GroupResult::decl(),
+        GroupResponse::decl(),
     ]
     .map(|declaration| format!("export {declaration}"))
     .join("\n\n");
@@ -72,6 +100,10 @@ fn export_protocol() -> Result<()> {
     write_schema::<ServerMessage>(&root, "server-message.schema.json")?;
     write_schema::<CreateRoomRequest>(&root, "create-room-request.schema.json")?;
     write_schema::<CreateRoomResponse>(&root, "create-room-response.schema.json")?;
+    write_schema::<clarity_protocol::FileRequest>(&root, "file-request.schema.json")?;
+    write_schema::<clarity_protocol::FileResponse>(&root, "file-response.schema.json")?;
+    write_schema::<GroupRequest>(&root, "group-request.schema.json")?;
+    write_schema::<GroupResponse>(&root, "group-response.schema.json")?;
 
     println!("exported protocol artifacts to {}", root.display());
     Ok(())

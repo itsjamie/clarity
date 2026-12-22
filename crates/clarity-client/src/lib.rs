@@ -15,6 +15,7 @@ pub mod rooms;
 mod session_guard;
 pub mod signaling;
 pub mod viewer;
+pub mod voice;
 
 /// Media types that appear in this crate's public session APIs, re-exported so
 /// callers need not depend on `clarity-media` directly.
@@ -26,4 +27,4 @@ pub use clarity_media::{
 /// Windows has no system capture picker; the GUI lists these itself.
 #[cfg(windows)]
 pub use clarity_media::{CaptureSource, CaptureTarget, capture_sources, supports_process_loopback};
-pub use clarity_media::{OutgoingAudio, check_audio_inputs, ensure_gstreamer};
+pub use clarity_media::{OutgoingAudio, check_audio_inputs, drain_teardowns, ensure_gstreamer};

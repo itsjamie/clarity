@@ -1,6 +1,24 @@
 groups:
   - name: clarity
     rules:
+      - alert: ClarityGroupBackupUnverified
+        expr: |
+          (clarity_group_backup_verified_timestamp_seconds == 0)
+          or (time() - clarity_group_backup_verified_timestamp_seconds > 26 * 3600)
+          or (clarity_group_backup_verified_timestamp_seconds > time() + 60)
+          or (clarity_group_worker_up unless clarity_group_backup_verified_timestamp_seconds)
+        for: 1m
+        annotations:
+          summary: Check the backup job, off-host verification, status mount and host clock
+      - alert: ClarityVoiceEvictionUnconfirmed
+        expr: increase(clarity_group_voice_unconfirmed_evictions_total[5m]) > 0
+        annotations:
+          summary: Check relay removal permissions and isolate affected calls if media persists
+      - alert: ClarityVoiceControlUnavailable
+        expr: clarity_voice_control_up == 0
+        for: 1m
+        annotations:
+          summary: Check the voice service, shared network namespace and API credentials
       - alert: ClarityScrapeFailed
         expr: up{job="clarity"} == 0
         for: 1m
@@ -24,3 +42,22 @@ groups:
         for: 5m
         annotations:
           summary: Check relay health and browser media recovery
+      - alert: ClarityGroupWorkerStopped
+        expr: clarity_group_worker_up == 0
+        for: 1m
+        annotations:
+          summary: Check the SQLite worker and service shutdown logs
+      - alert: ClarityGroupQueuePressure
+        expr: |
+          (clarity_group_queue_depth / clarity_group_queue_capacity > 0.8)
+          or (increase(clarity_group_queue_rejected_total[5m]) > 0)
+        for: 1m
+        annotations:
+          summary: Check database latency and storage pressure before retrying group commands
+      - alert: ClarityGroupStorageErrors
+        expr: |
+          (increase(clarity_group_expiry_errors_total[5m]) > 0)
+          or (increase(clarity_group_unavailable_total[5m]) >= 5)
+        for: 1m
+        annotations:
+          summary: Check disk space, attachment expiry, SQLite errors and voice service availability

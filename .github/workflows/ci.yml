@@ -12,7 +12,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -37,10 +37,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             coturn \
+            dbus-daemon \
+            dunst \
+            espeak-ng \
+            fonts-dejavu-core \
+            gdb \
             gstreamer1.0-nice \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good \
+            gstreamer1.0-pulseaudio \
             gstreamer1.0-tools \
             gstreamer1.0-x \
             libglib2.0-dev \
@@ -48,6 +54,16 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             libgstreamer-plugins-bad1.0-dev \
             libwayland-dev \
+            libxkbcommon-x11-0 \
+            mesa-vulkan-drivers \
+            pulseaudio \
+            pulseaudio-utils \
+            python3-dbus \
+            python3-gi \
+            xauth \
+            xdg-desktop-portal \
+            xdg-desktop-portal-gtk \
+            xvfb \
             pkg-config
 
       # timeoverlay (the pango plugin) draws the clock on the synthetic test
@@ -102,8 +118,65 @@ jobs:
       - name: Rust lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      - name: Check Linux media debugger and test exit codes
+        run: bash scripts/test-linux-media-runner.sh
+
       - name: Rust tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/scripts/test-linux-media.sh
         run: cargo test --workspace --all-features --locked
+
+      - name: Repeat parallel Linux media tests with native timing and heap checks
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          media=$(cargo test --locked --all-features -p clarity-media --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
+          timeout --kill-after=20s 5m "$media" --test-threads=4
+          G_DEBUG=fatal-criticals bash scripts/test-linux-media.sh --check-heap "$media" --test-threads=4
+
+      - name: Exercise native group screen pop-out and return under X11
+        run: bash scripts/test-linux-popout.sh
+
+      - name: Exercise Linux voice device discovery and loss
+        run: |
+          set -euo pipefail
+          unit_binary() {
+            cargo test --locked --all-features -p "$1" --lib --no-run --message-format=json |
+              jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'
+          }
+          media=$(unit_binary clarity-media)
+          client=$(unit_binary clarity-client)
+          bash scripts/test-linux-voice-devices.sh "$media" "$client"
+
+      - name: Verify speech detection before and after local mute
+        run: |
+          set -euo pipefail
+          wav=$(mktemp --suffix=.wav)
+          trap 'rm -f "$wav"' EXIT
+          espeak-ng -s 145 -w "$wav" "Can you hear my voice in this channel? We are testing speech detection before and after local mute."
+          CLARITY_TEST_SPEECH_WAV="$wav" cargo test --locked --all-features -p clarity-media --lib \
+            speech_survives_opus_and_disappears_on_local_mute -- --ignored --nocapture | tee "$RUNNER_TEMP/voice-speech.log"
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/voice-speech.log"
+
+      - name: Exercise global shortcut cancellation and private desktop notifications
+        run: |
+          set -euo pipefail
+          binary=$(cargo test --locked --all-features -p clarity-desktop --bin clarity-gui --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "clarity-gui" and .profile.test) | .executable')
+          test -x "$binary"
+          /usr/bin/python3 scripts/test-shortcut-portal.py "$binary"
+          bash scripts/test-linux-notice.sh "$binary"
+
+      - name: Exercise live group writes on a full filesystem
+        run: |
+          set -euo pipefail
+          test_binary=$(cargo test --locked -p clarity-server --test presence --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "presence" and .profile.test) | .executable')
+          image=$(tar -cf - --files-from /dev/null | docker import -)
+          trap 'docker image rm "$image" >/dev/null' EXIT
+          bash scripts/test-group-workload.sh "$test_binary" "$image"
 
       - name: Verify native TURN rotation over TCP
         run: bash deploy/coturn/test-relay.sh native
@@ -111,12 +184,15 @@ jobs:
       - name: Rust release build
         run: cargo build --release --locked -p clarity-server
 
+      - name: Rehearse Groups backup and restore with interrupted writes
+        run: python3 scripts/test-groups-recovery.py target/release/clarity-server
+
       - name: Install Playwright Chromium
         working-directory: web
         run: pnpm exec playwright install --with-deps chromium
 
       - name: Build native peers for browser interoperability
-        run: cargo build --locked -p clarity-client --bin clarity --example browser_viewer
+        run: cargo build --locked -p clarity-client --bin clarity --example browser_viewer --example voice_peer
 
       - name: Verify browser to native media across TURN rotation
         run: bash deploy/coturn/test-relay.sh mixed
@@ -124,8 +200,44 @@ jobs:
       - name: Browser tests
         env:
           CLARITY_NATIVE_TESTS: '1'
+          CLARITY_TEST_GROUPS: '1'
         working-directory: web
-        run: pnpm playwright
+        # The DM scenario makes repeated connections from the same IP as
+        # all the other profiles. Run it on a fresh server at normal limits.
+        run: |
+          pnpm exec playwright test --grep-invert 'direct chat needs consent'
+          pnpm exec playwright test groups.spec.ts --grep 'direct chat needs consent'
+
+      - name: Verify linked readers across release server restarts
+        working-directory: web
+        env:
+          CLARITY_TEST_GROUPS: '1'
+          CLARITY_GROUPS_RESTART: '1'
+          CLARITY_TEST_SERVER_PORT: '3196'
+        run: pnpm exec playwright test groups.spec.ts --grep "linked readers"
+
+      - name: Exercise private voice with ten isolated Chromium profiles
+        working-directory: web
+        run: |
+          bash ../scripts/install-voice-lab.sh
+          node scripts/test-voice.mjs
+          node scripts/test-voice.mjs --restart
+          node scripts/test-voice.mjs --eviction-outage
+
+      - name: Verify browser and native voice after credential expiry
+        working-directory: web
+        env:
+          CLARITY_VOICE_NATIVE: '1'
+        run: |
+          node scripts/test-voice.mjs
+          node scripts/test-voice.mjs --restart
+
+      - name: Verify native voice recovery through TURN
+        env:
+          CLARITY_VOICE_NATIVE: '1'
+        run: |
+          bash deploy/coturn/test-relay.sh voice-udp
+          bash deploy/coturn/test-relay.sh voice-tcp
 
   container:
     runs-on: ubuntu-latest
@@ -136,11 +248,54 @@ jobs:
         run: bash deploy/coturn/test-start.sh
       - name: Check TURN allocation, authentication and exhaustion reporting
         run: bash deploy/coturn/test-allocation.sh
+      - name: Check local image pinning across upgrade and rollback
+        run: bash scripts/test-release-compose.sh
       - name: Build production image
         run: docker build --file deploy/Dockerfile --tag clarity-share:ci .
+      - name: Check archived voice image, authentication, outage and recovery
+        run: bash scripts/test-voice-archive.sh
+      - name: Verify snapshot recovery and disk exhaustion
+        run: |
+          container=$(docker create --network none clarity-share:ci)
+          trap 'docker rm -v "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/local/bin/clarity-server" "$RUNNER_TEMP/clarity-server"
+          python3 scripts/test-groups-recovery.py "$RUNNER_TEMP/clarity-server" --docker-image clarity-share:ci
+      - name: Rehearse group migration and encrypted recovery on fresh volumes
+        run: bash scripts/test-recovery-compose.sh clarity-share:ci
+      - name: Verify private group storage on the read-only runtime
+        run: |
+          container=$(docker run -d --read-only --cap-drop ALL -v /data \
+            -e APP_BIND_ADDRESS=0.0.0.0:8080 -e GROUPS_DB_PATH=/data/groups.sqlite3 \
+            -e GROUPS_CREATOR_KEY="$(openssl rand -base64 32)" \
+            -e ROOM_TOKEN_HMAC_KEY="$(openssl rand -hex 32)" \
+            -e RESUME_TOKEN_HMAC_KEY="$(openssl rand -hex 32)" \
+            -e TURN_SHARED_SECRET="$(openssl rand -hex 32)" clarity-share:ci)
+          trap 'docker rm -fv "$container" >/dev/null' EXIT
+          for attempt in {1..10}; do
+            if docker exec "$container" /usr/local/bin/clarity-server --probe /readyz; then
+              docker cp "$container:/data/groups.sqlite3" "$RUNNER_TEMP/groups.sqlite3"
+              test -s "$RUNNER_TEMP/groups.sqlite3"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
       - name: Validate deployment and private monitoring configuration
         env:
           GRAFANA_ADMIN_PASSWORD: disposable-ci-fixture
+          CLARITY_WEBHOOK_FILE: /dev/null
         run: |
+          bash scripts/test-backup-monitoring.sh
           docker compose --env-file .env.example -f deploy/compose.yaml -f deploy/monitoring.yaml config --quiet
+          docker compose --env-file .env.example -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/alerting.yaml config --quiet
           docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts.test.yml
+
+  alerting:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify private alert delivery, retry and recovery on loopback
+        run: bash scripts/test-alerting.sh

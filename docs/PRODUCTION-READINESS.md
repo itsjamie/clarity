@@ -1,229 +1,29 @@
 # Production readiness
 
-**Public release recommendation — NO-GO pending environment validation.**
-The implementation retains a single in-memory signaling service, direct
-per-viewer WebRTC connections and optional TURN. A restart loses rooms.
-Local measurements support staging trials with synthetic content. They
-do not establish a public concurrency or bandwidth guarantee.
+**Private group use — NO-GO** · **Public release — NO-GO**
 
-## Implemented and reviewed
+[Completed work, measurements and investigations](PRODUCTION-EVIDENCE.md)
 
-- [x] Enforce server-derived room deadlines and a 60-second recovery budget
-  in browser and native clients. Detect silent links and release capture,
-  replacement tracks, peers and stored credentials on terminal transitions.
-  A suspended process can run local cleanup only when execution resumes.
-- [x] Refresh ICE configurations, bound pending candidates and isolate peer
-  recovery. Native peers rebuild on an incomplete or exhausted relay update
-  budget. See [native media](NATIVE.md) and [state machines](STATE-MACHINES.md).
-- [x] Bound rooms, unclaimed reservations, WebSockets, handshake slots,
-  pending viewers, presence history, rate-limit keys and signaling queues.
-  [Capacity](CAPACITY.md) lists defaults and sizing assumptions.
-- [x] Drain with readiness withdrawn, reject new room creation, preserve
-  existing rooms during the grace period and await presence shutdown.
-- [x] Add private metrics, optional first-party browser playback reports,
-  dashboards, alerts and [operating procedures](OPERATIONS.md). Reports are
-  disabled by default and exclude native clients.
-- [x] Protect desktop identities with current-user DPAPI on Windows and
-  optional Secret Service on Linux. Preserve codes on migration, reject
-  stale profile writes and bind presence to the saved identity and server.
-- [x] Add isolated relay CI, dependency automation, audits, image scanning,
-  versioned artifact preparation and trusted signature verification.
-  [Release instructions](RELEASING.md) cover rollback with archived images.
-- [x] Conduct independent reviews. Fixed shared-NAT authentication limits,
-  server clock skew in renewal scheduling, partial relay setup, browser
-  playback reporting, source-swap cancellation, stale identity and presence
-  state, slow presence consumers, heartbeat races and signature verification.
+## Reliability
 
-## Local evidence on Windows x64, 2026-12-20
+- [ ] Confirm the [Windows channel-switch fix](PRODUCTION-EVIDENCE.md#windows-release-peer) in nightly CI and with installed clients. Check for access violations during rapid switches, reconnects and immediate leave/rejoin.
+- [ ] Confirm [screen resume](PRODUCTION-EVIDENCE.md#screen-resume) in nightly CI and on installed Windows and Linux viewers. Check for fresh Text and Motion frames, display audio and uninterrupted speech after repeated pauses.
+- [ ] Resolve the [Linux media test allocator abort](PRODUCTION-EVIDENCE.md#linux-allocator-investigation) and verify parallel runs on Linux CI.
+- [ ] Reduce [screen freezes under sustained congestion](VOICE-LAB.md#constrained-viewer). Verify Auto restores quality within 15 seconds on real displays without sacrificing voice, text clarity or full-rate motion.
 
-Work began at 80c7de8. Baseline server tests and 268 frontend tests passed.
-Results below are from this implementation branch. Use [Testing](TESTING.md)
-to reproduce them.
+## Devices and networks
 
-| Check | Result |
-| --- | --- |
-| Rust workspace | Format and strict Clippy passed. 410 passed, zero failed and 10 opt-in tests excluded from the default run. |
-| Web | Frozen install, protocol regeneration, TypeScript, ESLint, 295 unit tests and production guards passed. Vite warned about a minified chunk over 500 kB. |
-| Dependency checks | RustSec went from 18 vulnerabilities to zero. Four unmaintained-package warnings remain for ttf-parser, zbus_names, zvariant and zvariant_derive. pnpm went from 32 high or critical findings to zero known vulnerabilities. |
-| Native | Windows capture, source closure with Edge, muted WASAPI process mixing and all five extended synthetic audio tests passed. The 300-second audio run ended with a cumulative difference of −13 ms. |
-| Browser | Ten Chromium tests passed, including admission, synthetic source changes, removal, chat and both native interoperability directions. Firefox admission passed. WebKit on this host exercised the unsupported WebRTC path only. |
-| Relay | Disposable loopback Pion TURN with REST credentials. Chromium passed UDP, TCP, short-lived renewal, restart, outage expiry and ten-viewer isolation. Chromium to native TCP passed rotation with progressing video and audio. Native TCP passed decoded samples on first negotiation, after renewal and restart, and on a replacement connection. Native UDP gathered no relay candidates on this host. |
-| Repeated relay checks | One combined short-TTL mesh run stalled and one TCP run missed renewal. Separate repeats passed three of three for each with 20-second credentials. Cause remains unconfirmed. Run isolated coturn checks on release hardware. |
-| Signaling | Three waves of 100 rooms and 1,100 sockets admitted in 889, 896 and 864 ms. Actors and sockets returned to zero. 500 abandoned rooms expired with the test override. |
-| Builds | Windows release CLI, GUI, unsigned MSIX with SHA-256 checksum and embedded server passed. The Linux x86-64 server cross-built with a linker flag warning. Local production HTTP smoke passed for the frontend, health, readiness and metrics isolation. |
-| Operations | Compose rendering including monitoring, four Prometheus rules, workflow lint and local signed-bundle rejection tests passed. No image was published or deployed. |
+- [ ] Verify chat refresh, edits, deletion and revocation across two installed desktops with linked accounts.
+- [ ] Complete the [Windows and Linux hardware checks](TESTING.md) with installed clients. Cover denied permissions, device discovery and loss, audio routing and exclusion, echo, speech detection, monitor changes, GPU drivers and suspend through expiry.
+- [ ] Test F8 during gaming and Linux global shortcuts in the background, including reassignment, denial and portal shutdown. Verify PipeWire app audio, pop-outs, browser window controls and Wayland file picker focus and access.
+- [ ] Verify notifications on two installed desktops before and after handoff. Check for duplicates, suppression and lock-screen privacy.
+- [ ] Test chat, voice and screen viewing on physical iOS and Android devices. Cover WebKit media, permissions, keyboard overlap, audio routing, backgrounding, lock, sleep and network changes.
+- [ ] Run ten voice participants with two simultaneous shares under gaming load across independent networks. Measure speech quality, stream quality, audio isolation and recovery across Wi-Fi changes on browser and desktop.
+- [ ] Verify ten high-bitrate guest viewers and forced TURN on independent networks. Check relay headroom, trusted TLS, credential rotation and Caddy certificate renewal through coturn.
 
-## Verification on merged main
+## Operations and release
 
-The following push workflows passed on `0228239` on 2026-12-20.
-
-- [x] [Linux CI](https://github.com/itsjamie/clarity/actions/runs/50589058571)
-  checked generated files, Rust and frontend validation, release builds,
-  container configuration and native TCP and browser-to-native TURN rotation.
-- [x] [Browser and TURN](https://github.com/itsjamie/clarity/actions/runs/50589058138)
-  exercised isolated coturn over UDP, TCP and trusted TLS, signaling loss,
-  ten-viewer isolation and Firefox and WebKit admission checks. Admission
-  checks allow an unsupported-browser result where WebRTC is unavailable.
-- [x] [Release checks](https://github.com/itsjamie/clarity/actions/runs/50589058199)
-  tested Secret Service migration, dependency advisories and disposable-key
-  bundle verification. The production image passed its smoke test, Trivy
-  scan and Rust inventory check. The push did not archive a release image.
-- [x] [Windows](https://github.com/itsjamie/clarity/actions/runs/50589058122)
-  ran desktop-independent tests and installed a development-signed MSIX
-  on a fresh VM. The interactive capture and nightly jobs were outside
-  this run. Locally, unsigned MSIX revision 21 passed checksum verification
-  and both packaged executables matched the Windows release binaries.
-- [x] The separate [candidate build](https://github.com/itsjamie/clarity/actions/runs/50635268411)
-  scanned and archived the server image and packaged the Linux CLI and GUI.
-  The downloaded candidate matched the full commit and all five manifest
-  checksums. The Docker archive tag and configuration matched IMAGE and
-  IMAGE_ID. The configuration and layer hashes matched their blob names.
-  This unsigned candidate still requires publisher verification and signing.
-
-## Windows codec verification
-
-- [x] Tested the native media code from `0228239` on Windows x64 build
-  26300, GeForce RTX 5090, driver 617.14 and GStreamer 1.28.9. A local
-  headless harness based on [codec fallback](../crates/clarity-media/tests/codec_fallback.rs)
-  used a synthetic 1280 × 720 source at 30 fps, a 4,000 kb/s encoder
-  target, direct WebRTC and no audio. Each process started with the default
-  codec ranking. Successively denying higher-ranked viewer decoders with
-  `CLARITY_DECODE_DENY` produced AV1, H265, H264, VP9 and VP8 in order.
-  The first three used hardware encoders. Each run required the expected
-  codec in playback stats, 50 fresh 720p frame samples at 100 ms intervals
-  and completion of media teardown. All five passed on repeat.
-- [x] With an isolated GStreamer registry and plugin directory excluding
-  nvcodec, mediafoundation, qsv and amfcodec, the inventory reported all
-  three hardware codecs unavailable. VP9 passed with default settings and
-  VP8 passed when the viewer denied VP9. Both met the same decode and
-  teardown criteria. The installed plugins were unchanged.
-
-These checks establish negotiation and decoding on one driver. The source
-rate and bitrate target are inputs. Sustained output rate, visual quality,
-physical capture and mid-session device loss require separate measurements.
-
-## Endurance
-
-- [x] Two independent [native endurance tests](NATIVE.md#synthetic-endurance-check)
-  each completed 28,800 seconds with 28,792 one-second samples containing
-  fresh decoded video. The presenter and viewer both reported room expiry
-  in each run. Neither triggered the ten-second stall threshold. An earlier
-  interrupted 18-minute trial is excluded.
-
-| Windows x64 build, start (UTC) | Working set (MiB) | Private bytes (MiB) | Handles |
-| --- | ---: | ---: | ---: |
-| Development before final dependency and presence changes, 04:30 | 221.40–223.77 | 628.04–629.08 | 964–1,049 |
-| Merged `0228239`, 06:06 | 219.85–221.76 | 625.90–626.96 | 965–1,050 |
-
-Both runs started on 2026-12-20 and overlapped on one machine. Each
-process included the test server and both native peers. Ranges use 470
-minute samples per process after discarding the first ten. CPU was only
-spot-checked. This measures synthetic direct VP8 continuity and cleanup.
-It does not establish frame rate, sustained relay capacity, physical
-capture reliability or behavior during suspend.
-
-## Hetzner staging rehearsal, 2026-12-20
-
-- [x] Deployed the unsigned candidate from `0228239` on a two-vCPU Linux
-  host after archiving the previous image and configuration. Verified the
-  archive checksum and the OCI manifest, configuration and layer digests.
-  Reverted to the previous image, checked health, then redeployed the
-  candidate. Prometheus reported the app up, Grafana reported a healthy
-  database and public /metrics returned 404.
-- [x] With a presenter and viewer connected and a 12-second test drain,
-  SIGTERM produced 503 for readiness and room creation and 200 for health.
-  The app stopped in 13 seconds with exit code zero. The continuous
-  playback probe saw the peer close and exited with its media-loss error
-  after shutdown, as expected for this interruption.
-- [x] From Windows, Chromium decoded synthetic video over forced relay
-  using UDP (30 seconds), TCP (ten viewers for two minutes) and TLS
-  (25 seconds). All ten TCP viewers progressed and refreshed credentials.
-  A native viewer decoded both motion and audio during a 45-second run
-  with a browser presenter, 20-second credentials and an ICE restart
-  after renewal. Both selected relay candidates. Only the browser's
-  transport was confirmed as UDP. These clients shared one Windows host.
-- [x] Corrected CRLF in the staging coturn startup files. The candidate
-  returned 404 for direct requests to four frontend routes. A staging
-  Caddy rewrite temporarily served the index until the server fix shipped.
-- [x] Verified public DNS and HTTPS through Caddy. After allowing TCP 5349
-  in the host firewall, Chromium confirmed TLS relay delivery. The staging
-  certificate sync checks every six hours. A forced refresh with the current
-  certificate verified the served fingerprint. An active room deferred it.
-- [x] In a separate five-minute UDP test, ten viewers decoded fresh video at
-  all 60 checks. Total received video averaged 48.7 Mb/s between the first
-  and last samples. Of 600 viewer samples, 543 were 480p and 57 were 720p.
-  All four Prometheus rules fired and cleared with simulated metrics.
-
-## Follow-up on merged commit `c88303a`
-
-- [x] The [candidate workflow](https://github.com/itsjamie/clarity/actions/runs/50657456819)
-  passed after the main push checks. Verified the unsigned archive and
-  loaded image, deployed it and removed the temporary Caddy rewrite.
-  Direct HTTPS requests to /welcome, /onboarding, /friends and /settings
-  returned the same shell as /, with no rewrite in the running proxy.
-- [x] A disposable Windows viewer build restricted the server-provided
-  TURN URLs to UDP before handing them to the unmodified media library.
-  With Chromium also restricted to UDP and both peers forced to relay,
-  the native viewer decoded motion and audio before and after an ICE
-  restart during a 45-second run. This used the normal credential lifetime.
-- [x] Closed the signaling WebSocket three times per browser participant,
-  alternating between presenter and viewer. Reauthentication took
-  1,005–1,200 ms. Decoded frame counts advanced after all six interruptions
-  with relay candidates selected at both ends.
-- [x] Blocked both participants' signaling reconnects while leaving UDP
-  media available. The viewer decoded 120 additional frames in eight
-  seconds. The presenter ended both synthetic capture tracks at 60.017 s.
-  Both peer connections closed and the viewer removed its video element.
-  Each side attempted nine reconnects. This exercised signaling loss on
-  one Windows machine, without a physical network handoff.
-- [ ] Track the Linux media unit-test allocator abort seen before the
-  test environment write was removed. Ten parallel Linux suite runs on
-  the reviewed head passed, but the original cause remains unconfirmed.
-
-### Linux allocator investigation
-
-Compared `24fa6a7` (the revision that aborted in CI) with `c88303a`
-in an isolated Ubuntu 24.04 container on Hetzner using Rust 1.96.0,
-GStreamer 1.24.2 and four test threads. The media library test binaries
-were built with `cargo test --locked --all-features -p clarity-media --lib
---no-run` and test profile debug level 1. Each revision passed ten runs
-with `MALLOC_PERTURB_=137` and `GLIBC_TUNABLES=glibc.malloc.tcache_count=0`,
-then three runs with GCC's libasan preloaded and leak detection disabled.
-Each run passed 89 tests with five opt-in tests ignored. Preloading checks
-allocator calls without instrumenting every memory access.
-
-One Valgrind Memcheck run per revision reported zero address errors with
-undefined-value checks and leak detection disabled. Each run passed 87
-tests and failed two. Both missed the audio/video startup deadline. The
-earlier revision also missed synthetic tone samples and the merged build
-missed the rebuilt peer's offer deadline. Neither reproduced the abort.
-Keep the original timeouts and capture a native backtrace if it recurs.
-
-## Staging relay monitoring
-
-- [x] Verified a local authenticated allocation and release against the
-  staging relay. A host-local cron entry logs the result every five minutes
-  on staging. No notification destination is configured.
-  Disposable coturn fixtures separately rejected mismatched credentials,
-  returned 486 at quota and 508 on port exhaustion, and accepted new
-  allocations after cleanup. See [monitoring](MONITORING.md).
-
-## External release gates
-
-- [ ] Confirm native UDP relay selection with the unmodified shipping
-  client on a network where TCP and TLS relay paths are unavailable.
-- [ ] Repeat CI and candidate verification for a changed commit. Exercise
-  physical network handoffs, sustained high-bitrate
-  ten-viewer load across independent networks and relay headroom.
-  Verify certificate renewal including propagation from Caddy to coturn.
-- [ ] Complete the interactive [hardware matrix](TESTING.md) on Windows
-  and Linux. Include monitor removal, audio-device changes, physical audio
-  exclusion, suspend through expiry, Wi-Fi changes, multiple GPU drivers,
-  portal and PipeWire behavior, and WebKit media on a supported device.
-- [ ] Confirm the measured operating envelope and playback indicators in
-  staging and verify alert delivery.
-  Sign final artifacts with authorized publisher credentials and verify
-  installation and upgrade in disposable profiles before distribution.
-
-The existing public host now serves staging. No publisher signing or
-release publication was performed.
+- [ ] [Restore the operator’s encrypted backup](GROUP-RECOVERY.md) on a clean host. Rehearse upgrade and rollback with the actual Compose images and production volume configuration. Verify history, attachments, schema compatibility and access changes since backup.
+- [ ] Verify scheduled backups and [external alert delivery](MONITORING.md). Confirm [capacity limits](CAPACITY.md), storage latency, playback indicators and billed cost under sustained mixed traffic on staging.
+- [ ] Run hosted CI and [candidate verification](RELEASING.md) on the final commit, including relay tests, container scanning, reproducible Windows and Linux builds and independent review.
+- [ ] Sign release artifacts with authorized publisher credentials. Verify clean installation and [upgrades with existing profiles](WINDOWS-RELEASE.md#check-an-upgrade) in disposable environments before distribution.

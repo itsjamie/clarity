@@ -37,6 +37,17 @@ impl CaptureProfile {
     }
 }
 
+/// Local group alerts start Off. Explicit opt-in enables background
+/// monitoring. Quiet suspends it until resumed. Off revokes opt-in.
+/// No terminal state. No mode exposes conversation details.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupAlerts {
+    #[default]
+    Off,
+    Enabled,
+    Quiet,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -55,6 +66,7 @@ pub struct Settings {
     pub favorites: Vec<String>,
     pub notify_favorites: bool,
     pub notify_viewers: bool,
+    pub group_alerts: GroupAlerts,
     pub close_when_empty: bool,
     pub room_access: RoomAccess,
     /// Video codec preference for sharing, best first, as stable lowercase
@@ -102,6 +114,7 @@ impl Default for Settings {
             favorites: Vec::new(),
             notify_favorites: false,
             notify_viewers: false,
+            group_alerts: GroupAlerts::Off,
             close_when_empty: false,
             room_access: RoomAccess::FriendsOnly,
             codec_ranking: Vec::new(),
@@ -119,11 +132,25 @@ mod tests {
         // A file from an older build with only one known field still loads.
         let settings: Settings = serde_json::from_str(r#"{"always_relay":true}"#).expect("parse");
         assert!(settings.always_relay);
+        assert_eq!(settings.group_alerts, GroupAlerts::Off);
         assert_eq!(
             settings.signaling_server,
             Settings::default().signaling_server
         );
         assert_eq!(settings.capture_profile, CaptureProfile::Text);
+    }
+
+    #[test]
+    fn group_alert_preferences_survive_restart() {
+        for mode in [GroupAlerts::Off, GroupAlerts::Quiet, GroupAlerts::Enabled] {
+            let prefs = Settings {
+                group_alerts: mode,
+                ..Settings::default()
+            };
+            let loaded: Settings =
+                serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(loaded.group_alerts, mode);
+        }
     }
 
     #[test]

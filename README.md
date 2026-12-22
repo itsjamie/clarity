@@ -22,7 +22,7 @@ Clarity Share is an open-source screen-sharing application for one presenter and
 
 There is nothing for viewers to install and no meeting UI to work around. Send an expiring link; the viewer opens a focused, full-window canvas containing your share and only the controls they need.
 
-> Present from a supported browser, the native desktop app or the CLI. Viewers can join in a browser without installing software. Optional device identities enable contacts, presence and friends-only rooms. Text chat travels over the peer data channel.
+> Present from a supported browser, the native desktop app or the CLI. Viewers can join in a browser without installing software. Optional device identities enable contacts, presence and friends-only rooms. Guest chat travels over the peer data channel. Optional [private group text channels](docs/GROUPS.md#text-channels) retain history on the server.
 
 ## Why Clarity Share?
 
@@ -50,7 +50,7 @@ Presenter browser <-----------> clarity-server <-----------> Viewer browser
 4. The Rust server coordinates room policy and signaling. Media goes directly between browsers or through coturn as encrypted packets.
 5. Connection metrics drive per-viewer quality adaptation without degrading every other viewer.
 
-System audio is included only when the browser and selected source provide it. Clarity Share never requests microphone or camera access.
+System audio is included only when the browser and selected source provide it. Guest sharing never requests microphone or camera access. Optional [group voice](docs/GROUPS.md#browser-voice) asks for microphone access when you choose to speak or test your input.
 
 ## What you get
 
@@ -68,7 +68,7 @@ System audio is included only when the browser and selected source provide it. C
 ### Prerequisites
 
 - Rust 1.96 or newer with `rustfmt` and `clippy`
-- GStreamer 1.22+ development libraries with the base, good, and bad plugin sets (used by the native client crates); on Linux, native screen sharing additionally uses the PipeWire GStreamer plugin and an xdg-desktop-portal at runtime. For Windows, see [Native client on Windows](#native-client-on-windows)
+- GStreamer 1.22+ development libraries with the base, good, bad and libnice plugins for native clients. Linux group voice needs the PulseAudio plugin and a PulseAudio-compatible server. Linux screen sharing also uses the PipeWire GStreamer plugin and an xdg-desktop-portal. Run [`clarity check-voice`](docs/NATIVE.md#offline-voice-diagnostic) to test voice dependencies offline. For Windows, see [Native client on Windows](#native-client-on-windows).
 - Node.js 24
 - pnpm 11.9 through Corepack
 
@@ -188,7 +188,7 @@ This design does not provide verified viewer identity or application-layer end-t
 - Relayed sessions consume VPS ingress and egress and add latency.
 - Presentation requires a supported desktop browser or the native Linux or Windows client. Mobile browsers may view, but are not part of the tested support matrix.
 - Resolution, frame rate, codecs, hardware encoding, and system audio depend on the browser, operating system, source, and network.
-- There is no database, account system, recording, remote control, voice calling, SFU, or server-side transcoding.
+- Optional [private groups](docs/GROUPS.md) persist memberships, channel names and moderation data in SQLite. Guest rooms still expire. Experimental browser group voice requires a [private LiveKit server](docs/VOICE-LAB.md). The SFU can access audio. There is no recording, remote control or server-side transcoding.
 
 ## Development
 
@@ -234,7 +234,7 @@ Contributions and bug reports are welcome. Keep protocol changes in `clarity-pro
 
 - [Operations](docs/OPERATIONS.md), [monitoring](docs/MONITORING.md) and [capacity](docs/CAPACITY.md)
 - [Native media](docs/NATIVE.md), [device identities](docs/IDENTITY.md) and [relay verification](docs/RELAY.md)
-- [Testing](docs/TESTING.md), [troubleshooting](docs/TROUBLESHOOTING.md), [releasing](docs/RELEASING.md) and [readiness](docs/PRODUCTION-READINESS.md)
+- [Testing](docs/TESTING.md), [troubleshooting](docs/TROUBLESHOOTING.md), [releasing](docs/RELEASING.md), [readiness checklist](docs/PRODUCTION-READINESS.md) and [verification history](docs/PRODUCTION-EVIDENCE.md)
 
 - [Architecture](docs/ARCHITECTURE.md) - runtime topology, room actors, frontend boundaries, media lifecycle, and recovery
 - [State machines](docs/STATE-MACHINES.md) - every session, link, admission, capture, recovery, and UI-flow machine, and how the layers' machines correspond

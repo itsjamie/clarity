@@ -23,7 +23,7 @@ use clarity_protocol::{
 };
 use rand::RngCore;
 use time::OffsetDateTime;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::debug;
 
 use crate::Clock;
@@ -266,6 +266,9 @@ pub struct PresenceState {
     by_room: HashMap<String, HashSet<SessionId>>,
     last_seen: HashMap<String, OffsetDateTime>,
     standing: HashMap<String, HashMap<String, Edge>>,
+    // Symmetric projection of durable directional blocks. Keep subscriptions
+    // and request clocks intact while either side hides the relationship.
+    hidden: HashMap<String, HashSet<String>>,
     closed_rooms: HashMap<String, OffsetDateTime>,
 }
 
@@ -280,6 +283,7 @@ impl Default for PresenceState {
             by_room: HashMap::new(),
             last_seen: HashMap::new(),
             standing: HashMap::new(),
+            hidden: HashMap::new(),
             closed_rooms: HashMap::new(),
         }
     }
@@ -304,6 +308,49 @@ impl PresenceState {
     }
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn hidden(&self, a: &str, b: &str) -> bool {
+        self.hidden.get(a).is_some_and(|peers| peers.contains(b))
+    }
+
+    fn replace_blocks(&mut self, blocks: Vec<(String, String)>, now: OffsetDateTime) {
+        let mut hidden = HashMap::<String, HashSet<String>>::new();
+        for (a, b) in blocks {
+            hidden.entry(a.clone()).or_default().insert(b.clone());
+            hidden.entry(b).or_default().insert(a);
+        }
+        let previous = std::mem::replace(&mut self.hidden, hidden);
+        let empty = HashSet::new();
+        for code in self.by_code.keys() {
+            let old = previous.get(code).unwrap_or(&empty);
+            let new = self.hidden.get(code).unwrap_or(&empty);
+            if old == new {
+                continue;
+            }
+            // Replace the whole cached view, including any stale last-seen
+            // timestamps. Coalesce a batch into at most two frames per device.
+            if old
+                .symmetric_difference(new)
+                .any(|peer| self.code_subscribes(code, peer))
+            {
+                let friends = self
+                    .watchers_of(code)
+                    .into_iter()
+                    .map(|peer| self.presence_of(&peer, now))
+                    .collect();
+                self.send_to_code(code, snapshot(friends, now));
+            }
+            if old.symmetric_difference(new).any(|peer| {
+                // A request past TTL can still be cached before the sweep.
+                self.standing
+                    .get(peer)
+                    .and_then(|targets| targets.get(code))
+                    .is_some_and(|edge| matches!(edge, Edge::Requested { .. }))
+            }) {
+                self.send_to_code(code, requests(self.requests_of(code, now), now));
+            }
+        }
     }
 
     /// Registers a newly-authenticated connection. A fresh session has no
@@ -428,7 +475,7 @@ impl PresenceState {
         // Targets this identity just added or withdrew from: their pending set
         // may have gained or lost this code, so push the recomputed set.
         for target in added.iter().chain(&removed) {
-            if target != &code {
+            if target != &code && !self.hidden(&code, target) {
                 self.send_to_code(target, requests(self.requests_of(target, now), now));
             }
         }
@@ -492,7 +539,10 @@ impl PresenceState {
                 self.last_seen.remove(&oldest);
                 for (target, edge) in self.standing.remove(&oldest).unwrap_or_default() {
                     self.change_edge(&target, &oldest, |reverse| reverse.unreciprocated(now));
-                    if edge.is_request(now) && self.online(&target) {
+                    if edge.is_request(now)
+                        && self.online(&target)
+                        && !self.hidden(&oldest, &target)
+                    {
                         self.send_to_code(&target, requests(self.requests_of(&target, now), now));
                     }
                 }
@@ -566,7 +616,11 @@ impl PresenceState {
     fn watchers_of(&self, code: &str) -> HashSet<String> {
         self.sessions_for(code)
             .flat_map(|session| &session.subscriptions)
-            .filter(|peer| peer.as_str() != code && self.code_subscribes(peer, code))
+            .filter(|peer| {
+                peer.as_str() != code
+                    && !self.hidden(code, peer)
+                    && self.code_subscribes(peer, code)
+            })
             .cloned()
             .collect()
     }
@@ -577,7 +631,7 @@ impl PresenceState {
     fn watchers_including(&self, code: &str, removed_subs: &HashSet<String>) -> HashSet<String> {
         let mut watchers = self.watchers_of(code);
         for peer in removed_subs {
-            if peer != code && self.code_subscribes(peer, code) {
+            if peer != code && !self.hidden(code, peer) && self.code_subscribes(peer, code) {
                 watchers.insert(peer.clone());
             }
         }
@@ -632,6 +686,7 @@ impl PresenceState {
             .iter()
             .filter(|(requester, targets)| {
                 requester.as_str() != code
+                    && !self.hidden(code, requester)
                     && targets.get(code).is_some_and(|edge| edge.is_request(now))
             })
             .map(|(requester, _)| requester.clone())
@@ -649,13 +704,19 @@ impl PresenceState {
     /// sweep only affects when the withdrawal becomes visible.
     pub fn expire_requests(&mut self, now: OffsetDateTime) {
         let mut affected: HashSet<String> = HashSet::new();
-        for targets in self.standing.values_mut() {
+        for (requester, targets) in &mut self.standing {
             for (target, edge) in targets.iter_mut() {
                 let next = edge.aged(now);
                 if next != *edge {
                     debug!(from = edge.name(), to = next.name(), "friend edge changed");
                     *edge = next;
-                    affected.insert(target.clone());
+                    if !self
+                        .hidden
+                        .get(requester)
+                        .is_some_and(|peers| peers.contains(target))
+                    {
+                        affected.insert(target.clone());
+                    }
                 }
             }
         }
@@ -722,6 +783,10 @@ fn requests(codes: Vec<String>, now: OffsetDateTime) -> PresenceServerMessage {
 
 /// A command to the presence actor.
 enum PresenceCommand {
+    ReplaceBlocks {
+        blocks: Vec<(String, String)>,
+        applied: oneshot::Sender<()>,
+    },
     Connect {
         id: SessionId,
         code: String,
@@ -760,6 +825,32 @@ pub struct PresenceRegistry {
 }
 
 impl PresenceRegistry {
+    /// Queue startup policy before exposing the registry to any connections.
+    /// FIFO ordering ensures that no client can observe an empty policy.
+    pub fn initialize_blocks(
+        &self,
+        blocks: Vec<(String, String)>,
+    ) -> Result<(), PresenceUnavailable> {
+        let (applied, _) = oneshot::channel();
+        self.commands
+            .try_send(PresenceCommand::ReplaceBlocks { blocks, applied })
+            .map_err(|_| PresenceUnavailable)
+    }
+
+    /// Replace the entire durable block projection and acknowledge only once
+    /// the actor has applied it and queued affected clients' fresh views.
+    pub async fn replace_blocks(
+        &self,
+        blocks: Vec<(String, String)>,
+    ) -> Result<(), PresenceUnavailable> {
+        let (applied, ready) = oneshot::channel();
+        self.commands
+            .send(PresenceCommand::ReplaceBlocks { blocks, applied })
+            .await
+            .map_err(|_| PresenceUnavailable)?;
+        ready.await.map_err(|_| PresenceUnavailable)
+    }
+
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self::with_history_limit(clock, 4096)
     }
@@ -872,6 +963,10 @@ async fn run_presence_actor(
         let now = clock.now();
         match command {
             PresenceCommand::Connect { id, code, outbound } => state.connect(id, code, outbound),
+            PresenceCommand::ReplaceBlocks { blocks, applied } => {
+                state.replace_blocks(blocks, now);
+                let _ = applied.send(());
+            }
             PresenceCommand::Subscribe { id, codes } => state.subscribe(id, codes, now),
             PresenceCommand::Announce { id, hosting } => state.announce(id, hosting, now),
             PresenceCommand::RoomUpdated {
@@ -1028,6 +1123,109 @@ mod tests {
 
     const A: &str = "clr-AAAA-AAAA";
     const B: &str = "clr-BBBB-BBBB";
+
+    #[tokio::test]
+    async fn startup_blocks_precede_subscriptions_and_refresh_only_changed_views() {
+        let registry = PresenceRegistry::new(Arc::new(crate::SystemClock));
+        registry
+            .initialize_blocks(vec![(A.into(), B.into())])
+            .unwrap();
+        let (a, mut arx) = session();
+        let (b, mut brx) = session();
+        let a = registry.connect(A.into(), a).await.unwrap();
+        let b = registry.connect(B.into(), b).await.unwrap();
+        registry.subscribe(a, vec![B.into()]).await.unwrap();
+        registry.subscribe(b, vec![A.into()]).await.unwrap();
+        registry
+            .replace_blocks(vec![(B.into(), A.into())])
+            .await
+            .unwrap();
+        for rx in [&mut arx, &mut brx] {
+            assert!(
+                matches!(rx.try_recv(), Ok(PresenceServerMessage::Snapshot { friends, .. }) if friends.is_empty())
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(PresenceServerMessage::Requests { codes, .. }) if codes.is_empty())
+            );
+            assert!(rx.try_recv().is_err());
+        }
+        registry.replace_blocks(vec![]).await.unwrap();
+        assert!(view(&mut arx)[B].online);
+        assert!(view(&mut brx)[A].online);
+        registry.shutdown().await;
+        assert!(registry.replace_blocks(vec![]).await.is_err());
+    }
+
+    #[test]
+    fn blocking_hides_hosting_and_disconnect_without_leaking_last_seen() {
+        let mut state = PresenceState::new();
+        let (a, mut arx) = session();
+        let (b, mut brx) = session();
+        state.connect(1, A.into(), a);
+        state.connect(2, B.into(), b);
+        state.subscribe(1, vec![B.into()], at());
+        state.subscribe(2, vec![A.into()], at());
+        assert!(view(&mut arx)[B].online);
+        assert!(view(&mut brx)[A].online);
+        state.replace_blocks(vec![(A.into(), B.into())], at());
+        for rx in [&mut arx, &mut brx] {
+            assert!(
+                matches!(rx.try_recv(), Ok(PresenceServerMessage::Snapshot { friends, .. }) if friends.is_empty())
+            );
+        }
+        state.announce(
+            1,
+            Some(HostedRoom {
+                room_id: "room".into(),
+                viewer_url: "https://host/r/room#secret".into(),
+                viewer_count: 0,
+                sharing_state: SharingState::Live,
+            }),
+            at(),
+        );
+        state.subscribe(1, vec![B.into()], at());
+        state.room_updated("room", 1, SharingState::Paused, at());
+        state.disconnect(1, at());
+        assert!(brx.try_recv().is_err());
+        state.subscribe(2, vec![A.into()], at());
+        assert!(view(&mut brx).is_empty());
+    }
+
+    #[test]
+    fn blocking_before_the_expiry_sweep_withdraws_the_cached_request() {
+        let mut state = PresenceState::new();
+        let (a, _arx) = session();
+        let (b, mut brx) = session();
+        state.connect(1, A.into(), a);
+        state.connect(2, B.into(), b);
+        state.subscribe(1, vec![B.into()], at());
+        assert_eq!(last_requests(&mut brx), Some(vec![A.into()]));
+        state.replace_blocks(vec![(B.into(), A.into())], past_ttl());
+        assert_eq!(last_requests(&mut brx), Some(vec![]));
+    }
+
+    #[test]
+    fn blocks_suppress_pending_requests_until_both_removed_without_extending_ttl() {
+        let mut state = PresenceState::new();
+        let (a, _arx) = session();
+        let (b, mut brx) = session();
+        state.connect(1, A.into(), a);
+        state.connect(2, B.into(), b);
+        state.subscribe(1, vec![B.into()], at());
+        assert_eq!(last_requests(&mut brx), Some(vec![A.into()]));
+        state.replace_blocks(vec![(A.into(), B.into()), (B.into(), A.into())], at());
+        assert_eq!(last_requests(&mut brx), Some(vec![]));
+        state.replace_blocks(vec![(B.into(), A.into())], at());
+        assert!(brx.try_recv().is_err());
+        state.replace_blocks(vec![], at());
+        assert_eq!(last_requests(&mut brx), Some(vec![A.into()]));
+        state.replace_blocks(vec![(A.into(), B.into())], at());
+        assert_eq!(last_requests(&mut brx), Some(vec![]));
+        state.expire_requests(past_ttl());
+        state.replace_blocks(vec![], past_ttl());
+        assert!(brx.try_recv().is_err());
+        assert!(state.requests_of(B, past_ttl()).is_empty());
+    }
 
     #[test]
     fn offline_eviction_withdraws_requests_and_preserves_reconnected_identities() {

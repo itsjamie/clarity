@@ -10,6 +10,7 @@ clarity-client = { path = "../clarity-client" }
 clarity-core = { path = "../clarity-core" }
 clarity-identity = { path = "../clarity-identity" }
 clarity-protocol = { path = "../clarity-protocol" }
+dirs = "6"
 eframe = "0.36"
 egui = "0.36"
 egui_extras = { version = "0.36", features = ["svg"] }
@@ -17,13 +18,27 @@ png = "0.17"
 raw-window-handle = "0.6"
 secrecy = { workspace = true }
 serde_json = { workspace = true }
+time.workspace = true
 tokio = { workspace = true }
 url = { workspace = true }
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { workspace = true, features = ["global_shortcuts","file_chooser","notification"] }
+futures-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["ApplicationModel", "UI_Notifications", "Data_Xml_Dom"] }
 arboard = { version = "3.6", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
+winit = { version = "0.30", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+x11rb = "0.13"
 
 [[bin]]
 name = "clarity-gui"

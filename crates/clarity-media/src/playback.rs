@@ -321,6 +321,8 @@ impl Playback {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
         let endpoints = ice_endpoints(&config.ice);
+        #[cfg(test)]
+        endpoints.bind_local_fixture(&webrtc);
         if let Some(stun) = &endpoints.stun_server {
             webrtc.set_property("stun-server", stun);
         }
@@ -936,6 +938,14 @@ fn audio_sample_appsink(sink: AudioSampleSink) -> Result<gst::Element, String> {
 }
 
 pub(crate) fn frame_appsink(sink: FrameSink) -> Result<gst::Element, String> {
+    frame_callback(move |frame| {
+        *sink.lock().expect("frame lock") = Some(frame);
+    })
+}
+
+pub(crate) fn frame_callback(
+    deliver: impl Fn(VideoFrame) + Send + Sync + 'static,
+) -> Result<gst::Element, String> {
     let appsink = gst::ElementFactory::make("appsink")
         .build()
         .map_err(|_| "the media component `appsink` is unavailable".to_owned())?;
@@ -951,7 +961,7 @@ pub(crate) fn frame_appsink(sink: FrameSink) -> Result<gst::Element, String> {
         let this = values[0].get::<gst::Element>().ok()?;
         let sample = this.emit_by_name::<gst::Sample>("pull-sample", &[]);
         if let Some(frame) = frame_from_sample(&sample) {
-            *sink.lock().expect("frame lock") = Some(frame);
+            deliver(frame);
         }
         Some(gst::FlowReturn::Ok.to_value())
     });
@@ -972,8 +982,8 @@ fn frame_from_sample(sample: &gst::Sample) -> Option<VideoFrame> {
     })
 }
 
-/// `CLARITY_MEDIA_HEADLESS` decodes and consumes media without a window or
-/// audio device, for tests and displayless environments.
+/// Unit tests always use null sinks. Other builds can request the same
+/// behavior at startup with `CLARITY_MEDIA_HEADLESS`.
 fn headless() -> bool {
     // Parallel unit tests must not mutate the environment while GStreamer reads it.
     cfg!(test) || std::env::var_os("CLARITY_MEDIA_HEADLESS").is_some()

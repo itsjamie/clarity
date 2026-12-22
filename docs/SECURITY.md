@@ -1,5 +1,12 @@
 # Security model
 
+## Group access
+
+See [group permissions, identity checks and operator visibility](GROUPS.md).
+Guest room credentials cannot authenticate group requests. Group invitation
+codes are single-use bearer secrets. Send them privately and keep them out
+of URLs, logs, issue reports and screenshots.
+
 ## Credentials and invitations
 
 - Public room IDs contain 96 bits of OS randomness and are identifiers, not credentials.
@@ -19,7 +26,17 @@ Application logs omit room and peer IDs, friend codes, SDP, ICE candidates, cred
 
 ## Browser and HTTP policy
 
-The application emits CSP, HSTS in production, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and a Permissions Policy that denies camera and microphone while allowing self display capture. API secret responses are `Cache-Control: no-store`; hashed frontend assets are immutable. Unknown API paths return JSON rather than SPA HTML.
+The application emits CSP, HSTS in production, `Referrer-Policy: no-referrer`
+and `X-Content-Type-Options: nosniff`. Permissions Policy denies camera
+access and allows same-origin display capture. Same-origin microphone
+access is allowed only when voice is enabled and still requires browser
+permission. API secret responses use `Cache-Control: no-store`. Hashed
+frontend assets are immutable. Unknown API paths return JSON.
+
+The browser loads Space Grotesk and IBM Plex Mono from the Clarity
+origin. The web build uses the desktop font files and serves their
+notices at `/assets/font-licenses.txt`. No external font service or
+exception to the same-origin content policy is required.
 
 Production should keep frontend and API on one HTTPS origin. `ALLOWED_ORIGINS` is an explicit comma-separated allowlist; do not use wildcard origins. Credentials are sent only inside authenticated WSS messages, never in a WebSocket URL or query string.
 

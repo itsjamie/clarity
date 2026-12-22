@@ -19,6 +19,9 @@ jobs:
   native:
     runs-on: windows-2025
     timeout-minutes: 60
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+      certificate: ${{ steps.pack.outputs.certificate }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -50,9 +53,29 @@ jobs:
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm build
+      - name: Verify live SQLite backup and both restore modes
+        run: |
+          cargo build --locked -p clarity-server
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-groups-recovery.py target/debug/clarity-server.exe
       - run: cargo check --locked --all-targets -p clarity-client -p clarity-desktop -p clarity-media
+      - name: Verify stable Windows test paths
+        shell: pwsh
+        run: |
+          node scripts/test-windows.mjs -p clarity-media --lib voice_speech
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Test-Path target/debug/deps/clarity-test-clarity_media.exe) { throw 'Stale test executable' }
       - name: Desktop-independent Windows tests
         run: cargo test --locked -p clarity-client -p clarity-media -p clarity-desktop -p clarity-identity -p clarity-dpapi --lib --bins -- --test-threads=1
+      - name: Verify linked desktop chat, alert handoff and revocation on loopback
+        run: |
+          cargo test --locked -p clarity-desktop --bin clarity-gui linked_desktops_sync -- --ignored |
+            Tee-Object -Variable linked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not ($linked -match 'test result: ok\. 1 passed;')) { throw "Missing linked desktop test" }
+      - name: Replace live echo pipelines and check for retained playback
+        timeout-minutes: 5
+        run: cargo test --locked -p clarity-media --lib voice_rx::tests::switching_live_echo_calls_releases_every_shared_pipeline -- --exact --ignored --nocapture
       - name: Nightly headless Edge and native interop
         if: github.event_name == 'schedule'
         env:
@@ -69,15 +92,50 @@ jobs:
           CLARITY_MEDIA_HEADLESS: '1'
         run: cargo test --locked -p clarity-media --lib broadcast::audio_quality -- --ignored --skip wasapi --test-threads=1 --nocapture
       - name: Validate update metadata and development isolation
-        run: ./deploy/windows/test-feed.ps1
-      - name: Build and self-sign the test installer
-        run: ./deploy/windows/package.ps1 -SelfSign
+        run: |
+          ./deploy/windows/test-feed.ps1
+          ./deploy/windows/test-upgrade.ps1
+      - name: Build and self-sign consecutive test installers
+        id: pack
+        run: |
+          ./deploy/windows/package.ps1 -SelfSign
+          ./deploy/windows/package.ps1 -SelfSign -Revision 1
+          $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq clarity-desktop).version
+          $cert = Get-FileHash "target/windows-package/ClarityShare-$version-x64-development.cer" -Algorithm SHA256
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "certificate=$($cert.Hash)" >> $env:GITHUB_OUTPUT
+      - name: Nightly release peer channel switching and screen resume with Chromium
+        if: github.event_name == 'schedule'
+        timeout-minutes: 12
+        env:
+          CLARITY_VOICE_NATIVE: '1'
+          CLARITY_VOICE_RELEASE: '1'
+          CLARITY_TEST_SERVER_BINARY: 'target\debug\clarity-server.exe'
+        run: |
+          $lab = New-Item -Force -ItemType Directory -Path target/voice-lab
+          $archive = Join-Path $lab.FullName 'server.zip'
+          Invoke-WebRequest 'https://github.com/livekit/livekit/releases/download/v1.14.1/livekit_1.14.1_windows_amd64.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne 'e97e314cde8907ed0a99aebca43f569f9e1ddb0a04e995c37bd04c4acf202734') {
+            throw 'LiveKit checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $lab.FullName -Force
+          cargo build --locked --release -p clarity-client --example voice_peer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location web
+          pnpm exec playwright install chromium
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/test-voice.mjs --switch-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CLARITY_VOICE_QUALITY = '1'
+          node scripts/test-voice.mjs --resume-only
       - uses: actions/upload-artifact@v4
         with:
           name: clarity-windows-x64-test
           path: |
-            target/windows-package/*.msix
-            target/windows-package/*.cer
+            target/windows-package/*-x64-development.msix
+            target/windows-package/*-x64-development.msix.sha256
+            target/windows-package/*-x64-development.cer
           if-no-files-found: error
 
   install:
@@ -85,32 +143,53 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: clarity-windows-x64-test
           path: installer
-      - name: Install on a fresh VM and verify the Start entry and bundled client
+      - name: Verify, install and upgrade the desktop client on a fresh VM
         shell: pwsh
+        env:
+          VERSION: ${{ needs.native.outputs.version }}
+          CERTIFICATE_HASH: ${{ needs.native.outputs.certificate }}
         run: |
-          $cert = Get-Item installer/*.cer
-          $package = Get-Item installer/*.msix
-          Import-Certificate -FilePath $cert.FullName -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
-          if ((Get-AuthenticodeSignature $package.FullName).Status -ne 'Valid') { throw 'Invalid package signature' }
-          Add-AppxPackage -Path $package.FullName
-          $installed = Get-AppxPackage -Name ClarityShare.Desktop.Development
-          if (!$installed) { throw 'Missing package registration' }
-          $appId = $installed.PackageFamilyName + '!Clarity'
-          if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Missing Start menu entry' }
+          $prefix = "installer/ClarityShare-$env:VERSION"
+          $pair = ./deploy/windows/check-upgrade.ps1 "$prefix-x64-development.msix" "$prefix.1-x64-development.msix"
+          $cert = Get-Item -LiteralPath "$prefix-x64-development.cer"
+          if ((Get-FileHash $cert.FullName -Algorithm SHA256).Hash -cne $env:CERTIFICATE_HASH) {
+            throw 'Unexpected development certificate'
+          }
+          $trusted = Import-Certificate -FilePath $cert.FullName -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+          foreach ($package in $pair) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $package.Path
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $trusted.Thumbprint) {
+              throw 'Invalid package signature or signer'
+            }
+            Add-AppxPackage -Path $package.Path
+            $installed = Get-AppxPackage -Name ClarityShare.Desktop.Development
+            if (!$installed -or [version]$installed.Version -ne $package.Version) { throw 'Wrong installed version' }
+            $appId = $installed.PackageFamilyName + '!Clarity'
+            if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Missing Start menu entry' }
+          }
           # Only the GUI is registered for activation. WindowsApps can deny
           # direct execution of the bundled CLI, so test the same signed payload.
           $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
               Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
           if (!$sdk) { throw 'Missing Windows SDK packaging tools' }
           $unpacked = Join-Path $env:RUNNER_TEMP 'clarity-unpacked'
-          & $sdk.FullName unpack /p $package.FullName /d $unpacked
+          & $sdk.FullName unpack /p ($pair[1].Path) /d $unpacked
           if ($LASTEXITCODE) { throw 'Could not unpack the signed MSIX' }
           & (Join-Path $unpacked 'bin\clarity.exe') --help
           if ($LASTEXITCODE) { throw 'Packaged CLI failed to launch' }
+          $env:PATH = "$unpacked\bin;$env:SystemRoot\System32;$env:SystemRoot"
+          $env:GST_REGISTRY_1_0 = Join-Path $env:RUNNER_TEMP "voice-$([guid]::NewGuid()).bin"
+          $env:GST_PLUGIN_SYSTEM_PATH_1_0 = Join-Path $unpacked 'lib\gstreamer-1.0'
+          $env:GST_PLUGIN_PATH_1_0 = $env:GST_PLUGIN_SYSTEM_PATH_1_0
+          & (Join-Path $unpacked 'bin\clarity.exe') check-voice
+          if ($LASTEXITCODE) { throw 'Packaged voice runtime failed the offline Opus/RTP check' }
 
   capture:
     if: github.event_name == 'workflow_dispatch' && inputs.interactive && github.ref == 'refs/heads/main'
@@ -135,5 +214,15 @@ jobs:
           $env:PATH = "$env:GSTREAMER_1_0_ROOT_MSVC_X86_64\bin;$env:PATH"
           $env:PKG_CONFIG_PATH = "$env:GSTREAMER_1_0_ROOT_MSVC_X86_64\lib\pkgconfig"
           cargo test --locked -p clarity-media --test windows_capture -- --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p clarity-desktop --bin clarity-gui windows_attachment_picker_selects_and_cancels -- --ignored --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked -p clarity-server
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p clarity-desktop --bin clarity-gui tray::interactive:: -- --ignored --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p clarity-desktop --bin clarity-gui global_f8_detects_a_conflict -- --ignored --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p clarity-client --test presenter edge_viewer_stays_connected_when_a_shared_window_closes -- --ignored --nocapture

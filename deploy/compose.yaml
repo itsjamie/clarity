@@ -11,7 +11,11 @@ services:
     stop_grace_period: ${COMPOSE_STOP_GRACE:-75s}
     environment:
       APP_ENV: "${APP_ENV:-production}"
-      APP_BIND_ADDRESS: "${APP_BIND_ADDRESS:-0.0.0.0:8080}"
+      GROUPS_HISTORY_LIMIT: "${GROUPS_HISTORY_LIMIT:-1000}"
+      GROUPS_DB_PATH: /data/groups.sqlite3
+      GROUPS_CREATOR_KEY: "${GROUPS_CREATOR_KEY:-}"
+      # Caddy and the internal readiness probes use this container port.
+      APP_BIND_ADDRESS: "0.0.0.0:8080"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}"
       ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:?Set ALLOWED_ORIGINS in .env}"
       LOG_LEVEL: "${LOG_LEVEL:-info,clarity_server}"
@@ -46,6 +50,7 @@ services:
       JOIN_RATE_LIMIT: "${JOIN_RATE_LIMIT:-60}"
       AUTH_RATE_LIMIT: "${AUTH_RATE_LIMIT:-30}"
       SIGNAL_RATE_LIMIT: "${SIGNAL_RATE_LIMIT:-240}"
+      GROUP_COMMAND_RATE_LIMIT: "${GROUP_COMMAND_RATE_LIMIT:-}"
       TURN_HOST: "${TURN_HOST:?Set TURN_HOST in .env}"
       TURN_SHARED_SECRET: "${TURN_SHARED_SECRET:?Set TURN_SHARED_SECRET in .env}"
       TURN_PORT: "${TURN_PORT:-3478}"
@@ -58,6 +63,8 @@ services:
     expose:
       - "8080"
     read_only: true
+    volumes:
+      - groups_data:/data
     tmpfs:
       - /tmp:size=16m,noexec,nosuid,nodev
     cap_drop:
@@ -136,5 +143,6 @@ networks:
     driver: bridge
 
 volumes:
+  groups_data:
   caddy_data:
   caddy_config:

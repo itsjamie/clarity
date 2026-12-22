@@ -19,6 +19,7 @@ raw traces, credentials and identity files out of tickets.
 | One viewer stalls | Per-viewer loss, bitrate, route and recovery attempts | Retry that viewer first. If all stall, inspect presenter upload, encoder load and relay saturation. |
 | Stops after wake | Remaining room time, duration of lost signaling and local clock | Rejoin if still authorized. Expired rooms need new invitations. |
 | Native capture turns blank or audio changes | Source still exists, portal permission, output selection, plugin availability | Pause or stop first. Reselect intentionally, verify exclusions with test audio and confirm the remote result. |
+| Group voice fails after an app restart | Voice probe, `clarity_voice_control_up`, shared network namespace | [Recreate voice](DEPLOYMENT.md#optional-group-voice) so it rejoins the app's namespace. |
 | Dashboard empty | Loopback scrape, shared network namespace and report switches | Recreate sidecars with the app. Browser playback requires both opt-ins and actual viewer traffic. |
 
 For recovery deadlines see [Native](NATIVE.md). For suspected credential

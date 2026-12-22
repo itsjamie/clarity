@@ -52,6 +52,8 @@ impl CodecArg {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check installed voice plugins and Opus audio offline without using devices.
+    CheckVoice,
     /// Watch a shared screen from a viewer invitation link.
     View {
         /// The complete viewer invitation URL, including everything after `#`.
@@ -155,8 +157,17 @@ enum Command {
     AudioApps,
 }
 
+fn main() -> anyhow::Result<()> {
+    // Dropping the runtime retires the remaining session tasks first.
+    let result = run();
+    if !clarity_media::drain_teardowns(std::time::Duration::from_secs(10)) {
+        eprintln!("Clarity timed out waiting for media shutdown");
+    }
+    result
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -165,6 +176,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Command::CheckVoice => {
+            clarity_media::check_voice_runtime().map_err(anyhow::Error::msg)?;
+            println!("Voice plugins loaded and the offline Opus/RTP tone decoded.");
+            Ok(())
+        }
         Command::View {
             invitation,
             name,

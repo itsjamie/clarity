@@ -1,5 +1,27 @@
 @import './theme-values.css';
 
+/* Shared with the desktop app. Notices are served at /assets/font-licenses.txt. */
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("../../../crates/clarity-desktop/assets/fonts/SpaceGrotesk.ttf") format("truetype");
+  font-weight: 300 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("../../../crates/clarity-desktop/assets/fonts/IBMPlexMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("../../../crates/clarity-desktop/assets/fonts/IBMPlexMono-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-display: swap;
+}
+
 :root {
   color-scheme: dark;
   /* Palette and type follow the desktop design mock (oklch, hue 260 neutrals,

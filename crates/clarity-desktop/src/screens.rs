@@ -1313,6 +1313,29 @@ pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             ui.spacing_mut().item_spacing = vec2(0.0, 16.0);
             identity_card(ui, pal, state);
             capture_card(ui, pal, state);
+            settings_card(ui, pal, "Group alerts", |ui| {
+                use clarity_identity::GroupAlerts;
+                let mode = state.store.settings.group_alerts;
+                let mut next = mode;
+                ui.label("While Clarity runs, connect to Groups in the background. Friends may see you online. Alerts hide names and messages.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut next, GroupAlerts::Off, "Off");
+                    ui.radio_value(&mut next, GroupAlerts::Enabled, "Notify me");
+                    if mode != GroupAlerts::Off {
+                        ui.radio_value(&mut next, GroupAlerts::Quiet, "Quiet until resumed");
+                    }
+                });
+                ui.small("Choose all messages, mentions or muted in Groups. Quiet pauses group alerts on this device only.");
+                if next != mode {
+                    state.set_group_alerts(next);
+                }
+                if state.alert_save.is_err() {
+                    ui.label("Could not save group alerts. This change may be lost on restart.");
+                    if ui.button("Retry saving alerts").clicked() {
+                        state.set_group_alerts(state.store.settings.group_alerts);
+                    }
+                }
+            });
             #[cfg(windows)]
             settings_card(ui, pal, "Quick Share", |ui| {
                 if checkbox_row(
@@ -1361,8 +1384,7 @@ pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 state.startup.ui(ui);
                 if state.tray.available() && ui.button("Hide Clarity in the system tray").clicked()
                 {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    state.tray.hide(ui.ctx());
                 }
                 if let crate::quick_share::Hotkey::Unavailable(_, error) = &state.quick_hotkey {
                     ui.label(text(error, 12.0, pal.text_dim));
@@ -1889,7 +1911,7 @@ fn create_identity(state: &mut AppState) {
 // --- Shared page scaffolding ---
 
 /// A vertically scrolling screen body with the design's outer padding.
-fn scrolled_page(ui: &mut egui::Ui, _pal: &Palette, body: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn scrolled_page(ui: &mut egui::Ui, _pal: &Palette, body: impl FnOnce(&mut egui::Ui)) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {

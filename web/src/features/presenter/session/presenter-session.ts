@@ -621,7 +621,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
       this.#dispatchCapacity({ type: 'FAILED', requestId, reason: code });
       return;
     }
-    this.#diagnostics.record('signal.rejected', { code, message: message.message });
+    this.#diagnostics.record('signal.rejected', { code });
   }
 
   async #applySnapshot(snapshot: RoomSnapshot): Promise<void> {

@@ -47,6 +47,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Check image identity across Docker stores
+        run: python3 scripts/test-loaded-image.py
       - name: Check signed release verification with disposable keys
         shell: bash
         run: |
@@ -115,10 +117,21 @@ jobs:
       - name: Build and smoke-test production image
         id: build
         run: bash scripts/release.sh image
-      - name: Scan exact runtime image
+      - name: Save the smoke-tested image for scanning and reload
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          EXPECTED_ID: ${{ steps.build.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          bash scripts/release.sh save
+          test "$(cat target/candidate/IMAGE_ID)" = "$EXPECTED_ID"
+          archive="target/candidate/clarity-server-${IMAGE#clarity-share:}-linux-amd64.tar.gz"
+          gzip -dc "$archive" > target/runtime.tar
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Scan exact runtime archive
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ steps.build.outputs.image }}
+          input: target/runtime.tar
           scanners: vuln
           format: json
           output: trivy-report.json
@@ -130,9 +143,17 @@ jobs:
         run: |
           jq -r '.Results[]?.Vulnerabilities[]? | [.PkgName, .VulnerabilityID, .Severity, .FixedVersion] | @tsv' trivy-report.json
           jq -e 'any(.Results[]?.Packages[]?; .Name == "axum")' trivy-report.json
-      - name: Preserve the scanned image
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-        run: bash scripts/release.sh save
+      - name: Reload the scanned archive and rehearse recovery by image ID
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          EXPECTED_ID: ${{ steps.build.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          docker image rm "$IMAGE"
+          docker load -i "$ARCHIVE"
+          loaded=$(python3 scripts/check-loaded-image.py --require-oci --trivy-report trivy-report.json "$ARCHIVE" "$IMAGE" "$EXPECTED_ID")
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$loaded")" = "$GITHUB_SHA"
+          bash scripts/test-recovery-compose.sh "$loaded"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         with:

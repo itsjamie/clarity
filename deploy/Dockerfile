@@ -15,6 +15,7 @@ RUN corepack enable && corepack prepare pnpm@11.9.0 --activate
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 COPY web ./
+COPY crates/clarity-desktop/assets/fonts /workspace/crates/clarity-desktop/assets/fonts
 COPY --from=protocol-builder /workspace/web/src/generated ./src/generated
 ARG VITE_PLAYBACK_METRICS=false
 RUN pnpm lint && pnpm typecheck && pnpm test && pnpm build
@@ -35,7 +36,9 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     grep -Fq '.dep-v0' /tmp/elf-info && \
     ! grep -q INTERP /tmp/elf-info
 
+RUN mkdir -m 0700 /data
 FROM scratch AS runtime
+COPY --from=rust-builder --chown=10001:10001 /data /data
 COPY --from=rust-builder /tmp/clarity-server /usr/local/bin/clarity-server
 USER 10001:10001
 EXPOSE 8080

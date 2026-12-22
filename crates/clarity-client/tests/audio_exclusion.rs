@@ -11,6 +11,11 @@
 //! `PATH`. It skips silently otherwise. The fakes play quiet tones on the
 //! default output for the duration of the test.
 
+#![forbid(unsafe_code)]
+
+#[path = "../../test-support/headless.rs"]
+mod headless;
+
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -152,9 +157,9 @@ fn environment_ready() -> bool {
 /// decode.
 #[tokio::test]
 async fn excluded_application_audio_never_reaches_the_viewer() {
-    // SAFETY: set before the media stack spawns any env-reading threads;
-    // this test is alone in its process.
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("excluded_application_audio_never_reaches_the_viewer", &[]) {
+        return;
+    }
     if !environment_ready() {
         eprintln!("skipping: the audio tooling is unavailable here");
         return;
@@ -166,7 +171,7 @@ async fn excluded_application_audio_never_reaches_the_viewer() {
             return;
         }
     };
-    let _music = FakeApp::spawn("ClarityFakeMusic", MUSIC_HZ)
+    let _music = FakeApp::spawn("MusicFixture", MUSIC_HZ)
         .expect("the second fake app spawns like the first");
 
     // Both fakes must be visible on the graph before the policy decides.
@@ -175,9 +180,7 @@ async fn excluded_application_audio_never_reaches_the_viewer() {
     while tokio::time::Instant::now() < deadline {
         if let DefaultAudioDecision::Share(applications) =
             default_audio_exclusion(&["clarityfakevoice".to_owned()])
-            && applications
-                .iter()
-                .any(|app| app.label == "ClarityFakeMusic")
+            && applications.iter().any(|app| app.label == "MusicFixture")
         {
             kept = Some(applications);
             break;
@@ -189,11 +192,33 @@ async fn excluded_application_audio_never_reaches_the_viewer() {
         return;
     };
 
+    let playing = clarity_client::audio_apps::playing_applications().expect("live graph");
+    assert!(
+        playing.iter().any(|app| app.label == "ClarityFakeVoice"),
+        "the excluded fixture must be playing for the isolation check"
+    );
+
     // The policy half: the voice app is resolved off the share list.
     assert!(
         kept.iter().all(|app| app.label != "ClarityFakeVoice"),
-        "the excluded voice app must not be in the share list: {kept:?}"
+        "the excluded voice app must not be in the share list"
     );
+
+    // The group picker must offer the exact music target while keeping
+    // the call out of the list, even before the user makes a selection.
+    #[cfg(windows)]
+    let supported = clarity_client::supports_process_loopback();
+    #[cfg(not(windows))]
+    let supported = true;
+    if supported {
+        let choices = clarity_client::voice::share_applications().expect("group audio discovery");
+        let music = kept.iter().find(|app| app.label == "MusicFixture").unwrap();
+        assert!(
+            choices.contains(music),
+            "group picker lost the music stream"
+        );
+        assert!(choices.iter().all(|app| app.label != "ClarityFakeVoice"));
+    }
 
     // The capture half: stream exactly what the policy decided, and listen.
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
@@ -208,7 +233,12 @@ async fn excluded_application_audio_never_reaches_the_viewer() {
         audio: AudioCapture::Streams {
             targets: kept
                 .iter()
-                .filter(|app| app.label.starts_with("Clarity"))
+                .filter(|app| {
+                    matches!(
+                        app.label.as_str(),
+                        "MusicFixture" | "ClarityFakeVoice" | "ClarityLateApp"
+                    )
+                })
                 .map(|app| app.serial.to_string())
                 .collect(),
         },
@@ -317,7 +347,12 @@ async fn excluded_application_audio_never_reaches_the_viewer() {
         {
             let targets: Vec<String> = kept
                 .iter()
-                .filter(|app| app.label.starts_with("Clarity"))
+                .filter(|app| {
+                    matches!(
+                        app.label.as_str(),
+                        "MusicFixture" | "ClarityFakeVoice" | "ClarityLateApp"
+                    )
+                })
                 .map(|app| app.serial.to_string())
                 .collect();
             broadcast.set_audio_streams(&targets);

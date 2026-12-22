@@ -20,9 +20,11 @@ import { parseInviteLink } from '../lib/invite-link';
 import { shortcutHint } from '../lib/shortcut-hints';
 
 export function ShellSidebar({
+  routeSlot,
   onCreateRoom,
   onOpenPalette,
 }: {
+  routeSlot: React.Ref<HTMLDivElement>;
   onCreateRoom: () => void;
   onOpenPalette: () => void;
 }) {
@@ -42,6 +44,7 @@ export function ShellSidebar({
         <nav aria-label="Main navigation" className="shell-nav">
           <NavLink end to="/">Home</NavLink>
           <NavLink to="/friends">Friends{invites.length ? ' (' + invites.length + ')' : ''}</NavLink>
+          <NavLink to="/groups">Groups</NavLink>
           <NavLink to="/settings">Settings</NavLink>
         </nav>
       </div>
@@ -56,6 +59,7 @@ export function ShellSidebar({
       </div>
 
       <div className="shell-sidebar__scroll">
+        <div ref={routeSlot} />
         <div className="shell-sidebar__heading">
           <span>Live now</span>
           <span>{live.length}</span>

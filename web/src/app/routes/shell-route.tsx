@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Navigate, Outlet, useOutletContext } from 'react-router-dom';
 
 import { ShellSidebar } from '@/features/shell/components/shell-sidebar';
@@ -12,6 +12,7 @@ import '@/styles/shell.css';
 
 export function ShellRoute() {
   const identity = useSessionState(identityStore);
+  const [sidebar, setSidebar] = useState<HTMLDivElement | null>(null);
   const { openCreateRoom, openPalette } = useOutletContext<RootOutletContext>();
 
   useEffect(() => {
@@ -22,7 +23,7 @@ export function ShellRoute() {
 
   return (
     <div className="shell">
-      <ShellSidebar onCreateRoom={openCreateRoom} onOpenPalette={openPalette} />
+      <ShellSidebar onCreateRoom={openCreateRoom} onOpenPalette={openPalette} routeSlot={setSidebar} />
       <main className="shell__main">
         {identity.status === 'unsupported' ? (
           <p className="shell__banner" role="alert">
@@ -30,12 +31,13 @@ export function ShellRoute() {
             presence are unavailable. Rooms you are invited to still work.
           </p>
         ) : null}
-        <Outlet context={{ openCreateRoom } satisfies ShellOutletContext} />
+        <Outlet context={{ openCreateRoom, sidebar } satisfies ShellOutletContext} />
       </main>
     </div>
   );
 }
 
 export interface ShellOutletContext {
+  sidebar: HTMLDivElement | null;
   openCreateRoom: () => void;
 }

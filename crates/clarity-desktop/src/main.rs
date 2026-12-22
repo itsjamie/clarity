@@ -8,6 +8,9 @@
 
 mod capture;
 mod chrome;
+mod downloads;
+mod group_notice;
+mod groups;
 mod host;
 mod presence;
 mod presenter;
@@ -22,6 +25,8 @@ mod source_picker;
 #[cfg(windows)]
 mod startup;
 mod state;
+#[cfg(windows)]
+mod talk_windows;
 mod theme;
 #[cfg(windows)]
 mod tray;
@@ -102,7 +107,7 @@ fn main() -> eframe::Result<()> {
             .with_title("Clarity"),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Clarity",
         options,
         Box::new(move |cc| {
@@ -126,7 +131,7 @@ fn main() -> eframe::Result<()> {
             let mut app = ClarityApp::new(state);
             #[cfg(windows)]
             if background {
-                tray::pump(&mut app.state, &cc.egui_ctx);
+                tray::pump(&mut app.state, &mut app.groups, &cc.egui_ctx);
                 if app.state.tray.available() {
                     cc.egui_ctx
                         .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -144,7 +149,12 @@ fn main() -> eframe::Result<()> {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    // Once the app and its runtime are gone, no call can start new media.
+    if !clarity_client::drain_teardowns(std::time::Duration::from_secs(10)) {
+        eprintln!("Clarity timed out waiting for media shutdown");
+    }
+    result
 }
 
 struct ClarityApp {
@@ -156,6 +166,7 @@ struct ClarityApp {
     runtime: Option<tokio::runtime::Runtime>,
     presence: Option<presence::PresenceLink>,
     presence_binding: presence::Binding,
+    groups: groups::Groups,
 }
 
 impl ClarityApp {
@@ -167,6 +178,7 @@ impl ClarityApp {
             runtime: None,
             presence: None,
             presence_binding: presence::Binding::default(),
+            groups: groups::Groups::default(),
         }
     }
 
@@ -202,6 +214,7 @@ impl ClarityApp {
             .update(server, self.state.store.identity.as_ref())
         {
             self.presence = None;
+            self.groups = groups::Groups::default();
             self.state.presence_view = state::PresenceView::default();
             if self.state.store.identity.is_some()
                 && let Some(handle) = self.runtime()
@@ -357,6 +370,7 @@ impl ClarityApp {
         if crate::development_env("CLARITY_PRESENT_SYNTHETIC").is_some() {
             config.initial_source = Some(presenter::Source::Synthetic);
         }
+        self.groups.hide();
         self.state.set_session(Session::None);
         let view = host::PresenterView::creating(presenter::bitrate_for(config.profile));
         let link = presenter::PresenterLink::start(&handle, ctx, config);
@@ -389,6 +403,7 @@ impl ClarityApp {
             identity: session_identity(&self.state.store),
             force_relay: self.state.store.settings.always_relay,
         };
+        self.groups.hide();
         self.state.set_session(Session::None);
         let view = watch::ViewerView::joining(url);
         let link = viewer::ViewerLink::start(&handle, ctx, url, config, native_handle(frame));
@@ -452,10 +467,38 @@ impl eframe::App for ClarityApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drive_presence(ctx);
+        if !matches!(
+            self.state.mode,
+            Mode::Main {
+                screen: Screen::Groups
+            }
+        ) {
+            self.groups.hide();
+        } else {
+            self.groups.logic(
+                ctx,
+                matches!(self.state.overlay, Overlay::None)
+                    && matches!(self.state.session, Session::None)
+                    && !self.offline_mode(),
+            );
+        }
         self.drive_session(ctx, frame);
+        // Apply a queued Pause before polling unread changes on this frame.
+        #[cfg(windows)]
+        tray::pump(&mut self.state, &mut self.groups, ctx);
+        if !self.offline_mode()
+            && let Some(rt) = self.runtime.as_ref()
+            && self
+                .groups
+                .check_alerts(ctx, &self.state.store, rt.handle())
+        {
+            #[cfg(windows)]
+            self.state.tray.notify(group_notice::MESSAGE.into());
+            #[cfg(target_os = "linux")]
+            rt.spawn(group_notice::send());
+        }
         #[cfg(windows)]
         {
-            tray::pump(&mut self.state, ctx);
             let enabled = self.state.store.settings.quick_share
                 && !self.offline_mode()
                 && matches!(self.state.mode, Mode::Main { .. });
@@ -572,9 +615,11 @@ impl eframe::App for ClarityApp {
 
         chrome::title_bar(ui, &self.pal, &mut self.state);
 
-        if self.state.shows_sidebar() {
-            chrome::sidebar(ui, &self.pal, &mut self.state);
-        }
+        let jump = if self.state.shows_sidebar() {
+            chrome::sidebar(ui, &self.pal, &mut self.state, &mut self.groups)
+        } else {
+            None
+        };
 
         // With a hole, nothing opaque may cover the stage: the room's own
         // panels fill themselves, and `viewer_stage` covers the rest.
@@ -591,6 +636,21 @@ impl eframe::App for ClarityApp {
                     Screen::Home => screens::home(ui, &self.pal, &mut self.state),
                     Screen::Room => room::view(ui, &self.pal, &mut self.state),
                     Screen::Friends => screens::friends(ui, &self.pal, &mut self.state),
+                    Screen::Groups => {
+                        let runtime = self
+                            .runtime
+                            .as_ref()
+                            .filter(|_| !self.offline_mode())
+                            .map(|rt| rt.handle());
+                        self.groups.show(
+                            ui,
+                            &self.pal,
+                            &self.state.store,
+                            runtime,
+                            matches!(self.state.session, Session::None),
+                            jump.as_ref(),
+                        );
+                    }
                     Screen::Settings => screens::settings(ui, &self.pal, &mut self.state),
                 },
             });

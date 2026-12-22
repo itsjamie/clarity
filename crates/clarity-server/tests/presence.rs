@@ -4,6 +4,9 @@
 
 use std::{collections::HashSet, net::SocketAddr};
 
+#[path = "presence/groups.rs"]
+mod groups;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clarity_core::{RoomActorConfig, TurnConfig};
@@ -87,6 +90,7 @@ fn test_config(address: SocketAddr) -> AppConfig {
         websocket_connection_rate_limit: 100,
         auth_rate_limit: 100,
         signal_rate_limit: 1_000,
+        group_command_rate_limit: 1_000,
         turn: TurnConfig {
             urls: vec!["stun:turn.example.test:3478".into()],
             shared_secret: SecretString::from(

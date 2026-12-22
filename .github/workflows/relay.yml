@@ -44,5 +44,11 @@ jobs:
         run: bash deploy/coturn/test-relay.sh tls
       - name: Check signaling loss and ten-viewer relay isolation
         run: bash deploy/coturn/test-relay.sh mesh
+      - name: Verify group voice paths, rotation and reauthorization
+        run: |
+          bash scripts/install-voice-lab.sh
+          bash deploy/coturn/test-relay.sh voice-udp
+          bash deploy/coturn/test-relay.sh voice-tcp
+          bash deploy/coturn/test-relay.sh voice-tls
       - name: Verify Firefox and WebKit admission
         run: pnpm --dir web playwright:admission

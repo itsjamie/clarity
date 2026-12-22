@@ -1,10 +1,72 @@
 # Verification guide
 
+## Private groups
+
+Run `cargo test --locked -p clarity-server` for permission, restart, ban,
+expiry, migration and simultaneous redemption coverage. In `web/`, run
+both batches with the test ports free. Repeated direct-message reloads
+share a single IP with all other profiles and can otherwise exhaust
+the connection allowance in under a minute.
+
+```sh
+pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts --grep-invert "direct chat needs consent"
+pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts --grep "direct chat needs consent"
+```
+
+Each batch uses a fresh SQLite file in `target/`,
+a disposable owner and a second Chromium profile. It creates a channel,
+redeems a code, reloads and verifies removal on refresh. No real user keys
+or invitations are needed.
+
+To check offline delivery and linked read positions, run the following from
+the repository root with Chromium installed and loopback port 3196 free.
+
+```sh
+pnpm --dir web build
+cargo build --locked --release -p clarity-server
+pnpm --dir web exec cross-env CLARITY_TEST_GROUPS=1 CLARITY_GROUPS_RESTART=1 CLARITY_TEST_SERVER_PORT=3196 playwright test groups.spec.ts --grep "linked readers"
+```
+
+The test launches a disposable server with a temporary SQLite database.
+It first loads the welcome page with external requests blocked, checks
+the font faces and rejects off-origin links in the document head.
+It compares the HTML on all eight direct routes and every file under
+`dist/assets` byte for byte against the release server. Build the web
+assets before the server and leave them unchanged until this test ends.
+One Chromium profile sends messages while two linked profiles are offline.
+The test kills and restarts its own server twice, once after sending and
+once after marking the messages read. It disables reader focus and periodic
+polling so a stale divider cannot disappear through an incidental refresh.
+
+## General setup
+
 Use an isolated profile, local test content and disposable credentials. Do
 not run load tests against a public instance. Install the [native prerequisites](../README.md)
 and use the Rust, Node and pnpm versions in [CI](../.github/workflows/ci.yml).
 Commands are relative to the repository root. Windows needs the MSVC GStreamer
 bin directory on PATH and its lib/pkgconfig directory on PKG_CONFIG_PATH.
+
+### Repeated Windows Firewall prompts
+
+On Windows x64 MSVC, use the following optional command from the repo
+root with Node on PATH. It accepts the arguments after `cargo test --locked`.
+
+```powershell
+node scripts/test-windows.mjs -p clarity-media -p clarity-client
+```
+
+Windows Firewall remembers decisions by executable path. Cargo can change
+the filename hash after a dependency or build configuration change.
+The wrapper gives each known networked media test a predictable name in
+`target/debug/deps` or `target/release/deps` and removes its copy after
+the test. Other tests run directly. Use one invocation per profile at a
+time. If interrupted, check that the test process has exited before
+deleting a stale `clarity-test-*.exe` copy identified by the error.
+
+A first prompt is still possible for each path. Decline inbound network
+access for local-only tests. Any permission you grant for a path can apply
+to later builds at that path. The script never edits firewall rules or UAC.
+Use ordinary Cargo for custom runners and cross-target builds.
 
 ## Repeatable checks
 
@@ -29,6 +91,46 @@ pnpm --dir web audit --audit-level high
 Run [release checks](RELEASING.md) on the same source. A passing cross-build
 does not establish runtime behavior. Record skipped tests alongside failures.
 Use the Windows workflow's hosted exclusions only on non-interactive workers.
+
+### Linux media crash diagnostics
+
+On x86-64 Linux with GDB and a C compiler, repeat CI's debugger check and
+run the media unit tests from the repository root with these commands.
+
+```sh
+bash scripts/test-linux-media-runner.sh
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash $PWD/scripts/test-linux-media.sh" \
+  cargo test --locked --all-features -p clarity-media --lib
+```
+
+Only the hashed `clarity_media` unit binary runs under GDB. A five-minute
+timeout interrupts GDB to collect stacks before the job expires. Override
+`CLARITY_MEDIA_TEST_TIMEOUT` for slower local runs. On a fatal
+signal, keep the first signal line and the crashing thread's stack from
+the Rust tests log. The runner prints up to 24 frames per thread with
+argument values suppressed and disables core files. Review ordinary test
+output for private data before sharing. The debugger can change thread
+timing, so also repeat a suspected race without the runner.
+
+On pushes to main and manual CI runs, two additional passes use four
+test threads each. The first runs directly. The second loads glibc's
+debug allocator into the test process under GDB with `MALLOC_CHECK_=3`
+and stops on GLib critical errors so their native stacks are visible.
+The runner fixture checks the process memory map for the library. This
+can catch some heap corruption without recompiling GStreamer. It cannot
+establish that all native memory accesses are safe.
+
+To reproduce both passes on x86-64 Debian or Ubuntu with `jq` installed,
+use Bash from the repository root.
+
+```bash
+set -euo pipefail
+ulimit -c 0
+media=$(cargo test --locked --all-features -p clarity-media --lib --no-run --message-format=json |
+  jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
+timeout --kill-after=20s 5m "$media" --test-threads=4
+G_DEBUG=fatal-criticals bash scripts/test-linux-media.sh --check-heap "$media" --test-threads=4
+```
 
 ## Browser and transport checks
 
@@ -59,10 +161,90 @@ Inspect growth after warm-up and require clean expiry at both endpoints.
 
 ## Desktop acceptance
 
+On Linux, install the native and test dependencies from the CI workflow.
+Run the following from the repository root. The first test opens the
+two-share gallery on a private Xvfb display and sends WM_DELETE_WINDOW
+to its own visible child viewport. It requires both textures to keep
+consuming new frames after returning inline.
+
+```bash
+bash scripts/test-linux-popout.sh
+set -euo pipefail
+binary=$(cargo test --locked --all-features -p clarity-desktop --bin clarity-gui --no-run --message-format=json |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "clarity-gui" and .profile.test) | .executable')
+test -x "$binary"
+/usr/bin/python3 scripts/test-shortcut-portal.py "$binary"
+```
+
+The Python harness creates a private session bus and simulates the
+GlobalShortcuts portal. The native driver must tolerate a denied request,
+display a reassigned trigger, and retire held presses on release, binding
+change, session close and loss of the service. It needs no microphone,
+physical keystrokes or existing desktop session. Also exercise the
+real portal, window manager, background shortcut and microphone during
+interactive acceptance.
+
+For the GTK file chooser check, use the same unprivileged Linux test
+binary with `xdg-desktop-portal`, `xdg-desktop-portal-gtk`, `dbus-run-session`,
+`xdotool`, `xauth`, Xvfb and a desktop font installed. Run
+`bash scripts/test-linux-picker.sh "$binary"`. The script starts a private
+display and session bus with a temporary home and an XDG Downloads path
+containing a space. It selects the generated text file, checks its bytes,
+then dismisses separate dialogs with Cancel and Escape. It needs no
+existing user session. Repeat on a real Wayland desktop to verify window
+parenting, focus and access through a sandboxed document portal.
+
+For Linux group notifications, run `bash scripts/test-linux-notice.sh "$binary"`
+with the desktop test binary. Install Xvfb, xauth, dbus-run-session,
+xdg-desktop-portal, xdg-desktop-portal-gtk, Dunst, python3-dbus and a
+desktop font. The script runs on a private X11 display and session bus.
+It pauses Dunst before sending the desktop notice through the portal,
+requires one queued notice and zero displayed, then resumes delivery.
+It checks the displayed notice in Dunst history for the exact title and
+generic body. Separately check the installed app under your desktop's
+notification policy and on the lock screen.
+
 Run the following on an interactive Windows test machine. The process-mix
 test uses muted fixture applications and inserts known signals before mixing.
+Run without an `XDG_DOWNLOAD_DIR` override. The picker test creates one
+synthetic text file in Windows Downloads, selects it in the common dialog,
+cancels a second dialog and removes the file. Leave the dialogs alone
+while the test drives their filename and action controls.
+
+On Windows, exercise the Groups view and alert monitors in two headless
+egui contexts with separate signing keys and a fresh loopback database.
+The test runs in a temporary profile and sends no Windows notifications.
 
 ```sh
+cargo build --locked -p clarity-server
+cargo test --locked -p clarity-desktop --bin clarity-gui linked_desktops_sync -- --ignored
+```
+
+Both readers must see the post, read marker, edit and deletion. The
+linked reader keeps its draft until revocation. Alert requests must
+move from the primary to the linked reader and back to the primary
+without replaying old activity. The test withholds linked desktop frames
+until the socket has received both the handoff and a subsequent post.
+The first frame must request one alert. Check actual notification delivery,
+suppression and lock-screen visibility separately on installed clients.
+
+Use an unlocked Windows desktop with Explorer running and notifications
+allowed for the tray checks. The menu test invokes the real popup via
+Windows accessibility and verifies Pause and Resume in a temporary
+profile. With alerts off, neither action should be present. The delivery
+test starts the sibling debug server on loopback with a temporary database
+and minimizes a small eframe window. A third identity posts to two linked
+readers. The primary must request the first notice. After it goes quiet,
+the linked reader must request the second notice on a new post. Windows
+must report both notices displayed while the window remains minimized.
+Separately check Do Not Disturb and delivery across two installed apps.
+
+```sh
+cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
+cargo test --locked -p clarity-desktop --bin clarity-gui windows_attachment_picker_selects_and_cancels -- --ignored --test-threads=1
+cargo build --locked -p clarity-server
+cargo test --locked -p clarity-desktop --bin clarity-gui tray::interactive:: -- --ignored --test-threads=1
+cargo test --locked -p clarity-desktop --bin clarity-gui global_f8_detects_a_conflict -- --ignored --test-threads=1
 cargo test --locked -p clarity-media --test windows_capture -- --test-threads=1
 cargo test --locked -p clarity-client --test presenter edge_viewer_stays_connected_when_a_shared_window_closes -- --ignored --exact
 cargo test --locked -p clarity-media --lib broadcast::audio_quality -- --ignored --test-threads=1 --nocapture

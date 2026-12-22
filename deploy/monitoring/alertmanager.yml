@@ -1,0 +1,13 @@
+route:
+  receiver: operator
+  group_by: [alertname]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+receivers:
+  - name: operator
+    webhook_configs:
+      - url_file: /run/secrets/clarity_webhook
+        send_resolved: true
+        http_config:
+          follow_redirects: false

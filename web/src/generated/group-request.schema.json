@@ -1,0 +1,962 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GroupRequest",
+  "type": "object",
+  "properties": {
+    "actingFor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "command": {
+      "$ref": "#/$defs/GroupCommand"
+    },
+    "requestId": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "requestId",
+    "command"
+  ],
+  "$defs": {
+    "ChannelKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "voice"
+      ]
+    },
+    "GroupCommand": {
+      "description": "The verified socket signer acts only for itself or an authorized account.\nA command's code identifies the target of a membership operation.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "mode": {
+              "$ref": "#/$defs/NotificationMode"
+            },
+            "type": {
+              "type": "string",
+              "const": "setNotifications"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "requestDirect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "acceptDirect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "endDirect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "eraseArchive"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "dismissDirect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "editMessage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messageId",
+            "revision",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "deleteMessage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messageId",
+            "revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "through": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "markRead"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "through"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "nonce": {
+              "type": "string"
+            },
+            "replyTo": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReplyTarget"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "postMessage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "nonce",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "history"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "active": {
+              "type": "boolean"
+            },
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "query": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reaction": {
+              "$ref": "#/$defs/Reaction"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "setReaction"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messageId",
+            "revision",
+            "reaction",
+            "active"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "searchMessages"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "query",
+            "groupId",
+            "channelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "joinVoice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "refreshVoice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "leaveVoice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "includeVoice": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "setPresence"
+            },
+            "visible": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "visible"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "listBlocks"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "block"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "unblock"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "issueRecovery"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "recover"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "token"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "listDevices"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "publicKey": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "linkDevice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "publicKey"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "publicKey": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "revokeDevice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "publicKey"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "list"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "create"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "rename"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "delete"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/ChannelKind"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "createChannel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "name",
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "renameChannel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "deleteChannel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/GroupRole"
+            },
+            "type": {
+              "type": "string",
+              "const": "setRole"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code",
+            "role"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "transfer"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "kick"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "ban"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "unban"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "leave"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "ttlSeconds": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "createInvite"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "ttlSeconds"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "inviteId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "revokeInvite"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "inviteId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "redeem"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "token"
+          ]
+        }
+      ]
+    },
+    "GroupRole": {
+      "type": "string",
+      "enum": [
+        "owner",
+        "moderator",
+        "member"
+      ]
+    },
+    "NotificationMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "mentions",
+        "muted"
+      ]
+    },
+    "Reaction": {
+      "description": "At most one choice per account on each live message revision.",
+      "type": "string",
+      "enum": [
+        "like",
+        "love",
+        "laugh",
+        "celebrate",
+        "surprised"
+      ]
+    },
+    "ReplyTarget": {
+      "description": "Reference to the exact version seen when composing a reply.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "revision"
+      ]
+    }
+  }
+}

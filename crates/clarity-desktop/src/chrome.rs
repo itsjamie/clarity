@@ -53,11 +53,14 @@ pub fn title_bar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                         "Minimize"
                     },
                 ) {
-                    ui.ctx().send_viewport_cmd(if to_tray {
-                        egui::ViewportCommand::Visible(false)
-                    } else {
-                        egui::ViewportCommand::Minimized(true)
-                    });
+                    #[cfg(windows)]
+                    if to_tray {
+                        state.tray.hide(ui.ctx());
+                    }
+                    if !to_tray {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
                 }
                 let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
                 if traffic_light(
@@ -97,6 +100,7 @@ fn window_title(state: &AppState) -> String {
             (Screen::Room, Session::Watching { view, .. }) => view.headline(),
             (Screen::Room, Session::None) => "Room",
             (Screen::Friends, _) => "Add friend",
+            (Screen::Groups, _) => "Private groups",
             (Screen::Settings, _) => "Settings",
         },
     };
@@ -314,7 +318,13 @@ fn search_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
     resp
 }
 
-pub fn sidebar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
+pub fn sidebar(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    state: &mut AppState,
+    groups: &mut crate::groups::Groups,
+) -> Option<crate::groups::Jump> {
+    let mut jump = None;
     egui::Panel::left("sidebar")
         .exact_size(SIDEBAR_W)
         .resizable(false)
@@ -368,6 +378,9 @@ pub fn sidebar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+                                    if state.on_screen(Screen::Groups) {
+                                        jump = groups.sidebar(ui, pal, &state.store.contacts);
+                                    }
                                     live_now(ui, pal, state);
                                     ui.add_space(4.0);
                                     friends_list(ui, pal, state);
@@ -375,6 +388,7 @@ pub fn sidebar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                         });
                 });
         });
+    jump
 }
 
 /// The bottom-of-sidebar identity card: this device's name and friend code, a
@@ -570,6 +584,20 @@ fn friends_list(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         .count();
     if add_friend_button(ui, pal, invites).clicked() {
         state.go(Screen::Friends);
+    }
+    if ui
+        .selectable_label(
+            matches!(
+                state.mode,
+                Mode::Main {
+                    screen: Screen::Groups
+                }
+            ),
+            "Private groups",
+        )
+        .clicked()
+    {
+        state.go(Screen::Groups);
     }
 }
 

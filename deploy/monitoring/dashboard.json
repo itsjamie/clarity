@@ -26,12 +26,12 @@
         {
           "expr": "clarity_rooms",
           "refId": "A",
-          "legendFormat": "rooms"
+          "legendFormat": "Allocated rooms"
         },
         {
           "expr": "clarity_room_limit",
           "refId": "B",
-          "legendFormat": "room_limit"
+          "legendFormat": "Room limit"
         }
       ]
     },
@@ -53,22 +53,22 @@
         {
           "expr": "clarity_presenter_connections",
           "refId": "A",
-          "legendFormat": "presenter_connections"
+          "legendFormat": "Presenters"
         },
         {
           "expr": "clarity_viewer_connections",
           "refId": "B",
-          "legendFormat": "viewer_connections"
+          "legendFormat": "Viewers"
         },
         {
           "expr": "clarity_presence_websockets",
           "refId": "C",
-          "legendFormat": "presence_websockets"
+          "legendFormat": "Presence sockets"
         },
         {
           "expr": "clarity_unauthenticated_websockets",
           "refId": "D",
-          "legendFormat": "unauthenticated_websockets"
+          "legendFormat": "Unauthenticated sockets"
         }
       ]
     },
@@ -90,17 +90,17 @@
         {
           "expr": "rate(clarity_auth_success_total[5m])",
           "refId": "A",
-          "legendFormat": "auth_success_total"
+          "legendFormat": "Successful"
         },
         {
           "expr": "rate(clarity_auth_failure_total[5m])",
           "refId": "B",
-          "legendFormat": "auth_failure_total"
+          "legendFormat": "Failed"
         },
         {
           "expr": "rate(clarity_signaling_resumes_total[5m])",
           "refId": "C",
-          "legendFormat": "signaling_resumes_total"
+          "legendFormat": "Resumed"
         }
       ]
     },
@@ -122,17 +122,17 @@
         {
           "expr": "rate(clarity_room_creations_total[5m])",
           "refId": "A",
-          "legendFormat": "room_creations_total"
+          "legendFormat": "Created"
         },
         {
           "expr": "rate(clarity_rooms_closed_total[5m])",
           "refId": "B",
-          "legendFormat": "rooms_closed_total"
+          "legendFormat": "Closed"
         },
         {
           "expr": "rate(clarity_rooms_expired_total[5m])",
           "refId": "C",
-          "legendFormat": "rooms_expired_total"
+          "legendFormat": "Expired"
         }
       ]
     },
@@ -154,17 +154,17 @@
         {
           "expr": "increase(clarity_http_rate_limited_total[5m])",
           "refId": "A",
-          "legendFormat": "http_rate_limited_total"
+          "legendFormat": "Rate limited"
         },
         {
           "expr": "increase(clarity_http_unavailable_total[5m])",
           "refId": "B",
-          "legendFormat": "http_unavailable_total"
+          "legendFormat": "Unavailable"
         },
         {
           "expr": "increase(clarity_heartbeat_timeouts_total[5m])",
           "refId": "C",
-          "legendFormat": "heartbeat_timeouts_total"
+          "legendFormat": "Heartbeat timeouts"
         }
       ]
     },
@@ -186,12 +186,12 @@
         {
           "expr": "clarity_queued_commands",
           "refId": "A",
-          "legendFormat": "queued_commands"
+          "legendFormat": "Queued commands"
         },
         {
           "expr": "clarity_full_room_queues",
           "refId": "B",
-          "legendFormat": "full_room_queues"
+          "legendFormat": "Full room queues"
         }
       ]
     },
@@ -213,12 +213,12 @@
         {
           "expr": "increase(clarity_ice_refresh_total[5m])",
           "refId": "A",
-          "legendFormat": "ice_refresh_total"
+          "legendFormat": "Credential refreshes"
         },
         {
           "expr": "increase(clarity_ice_restart_signals_total[5m])",
           "refId": "B",
-          "legendFormat": "ice_restart_signals_total"
+          "legendFormat": "Restart signals"
         }
       ]
     },
@@ -241,6 +241,119 @@
           "expr": "increase(clarity_playback_total[15m])",
           "refId": "A",
           "legendFormat": "{{event}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Private group workload",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "clarity_group_queue_depth",
+          "refId": "A",
+          "legendFormat": "Queued jobs"
+        },
+        {
+          "expr": "clarity_group_file_transfers",
+          "refId": "B",
+          "legendFormat": "File transfers"
+        },
+        {
+          "expr": "clarity_group_voice_tasks",
+          "refId": "C",
+          "legendFormat": "Voice tasks"
+        },
+        {
+          "expr": "clarity_voice_control_up",
+          "refId": "D",
+          "legendFormat": "Voice control up (1 = healthy)"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Private group errors over 5 minutes",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "clarity"
+      },
+      "targets": [
+        {
+          "expr": "increase(clarity_group_queue_rejected_total[5m])",
+          "refId": "A",
+          "legendFormat": "Rejected jobs"
+        },
+        {
+          "expr": "increase(clarity_group_unavailable_total[5m])",
+          "refId": "B",
+          "legendFormat": "Unavailable replies"
+        },
+        {
+          "expr": "increase(clarity_group_file_busy_total[5m])",
+          "refId": "C",
+          "legendFormat": "Busy transfers"
+        },
+        {
+          "expr": "increase(clarity_group_expiry_errors_total[5m])",
+          "refId": "D",
+          "legendFormat": "Expiry failures"
+        },
+        {
+          "expr": "increase(clarity_group_rate_limited_total[5m])",
+          "refId": "E",
+          "legendFormat": "Rate limited commands"
+        },
+        {
+          "expr": "increase(clarity_group_voice_unconfirmed_evictions_total[5m])",
+          "refId": "F",
+          "legendFormat": "Unconfirmed voice removals"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Optional operator webhook",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 40, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "clarity" },
+      "targets": [
+        {
+          "expr": "up{job=\"clarity-alertmanager\"}",
+          "refId": "A",
+          "legendFormat": "Alertmanager reachable (1 = yes)"
+        },
+        {
+          "expr": "alertmanager_config_last_reload_successful{job=\"clarity-alertmanager\"}",
+          "refId": "B",
+          "legendFormat": "Configuration loaded (1 = yes)"
+        },
+        {
+          "expr": "sum(increase(alertmanager_notification_requests_failed_total{job=\"clarity-alertmanager\",integration=\"webhook\"}[15m]))",
+          "refId": "C",
+          "legendFormat": "Failed attempts over 15 minutes"
+        },
+        {
+          "expr": "sum(increase(alertmanager_notifications_failed_total{job=\"clarity-alertmanager\",integration=\"webhook\"}[15m]))",
+          "refId": "D",
+          "legendFormat": "Failed notifications over 15 minutes"
         }
       ]
     }

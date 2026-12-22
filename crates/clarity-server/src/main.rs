@@ -11,6 +11,13 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg.to_string_lossy().starts_with("--groups-"))
+    {
+        return clarity_server::snapshot::command(&args);
+    }
     if std::env::args().nth(1).as_deref() == Some("--probe") {
         let path = std::env::args().nth(2).context("missing probe path")?;
         let bind = AppConfig::bind_address_from_env()?;
@@ -19,6 +26,10 @@ async fn main() -> Result<()> {
             .context("HTTP probe timed out")?;
     }
     let config = AppConfig::from_env().context("invalid Clarity Share configuration")?;
+    if args.first().is_some_and(|arg| arg == "--probe-voice") {
+        ensure!(args.len() == 1, "unexpected voice probe arguments");
+        return clarity_server::probe_voice(config).await;
+    }
     init_tracing(&config);
     let address = config.bind_address;
     let state = AppState::try_new(config)?;

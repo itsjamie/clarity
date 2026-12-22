@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FileResponse",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "ready"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "nonce": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "stored"
+        }
+      },
+      "required": [
+        "type",
+        "nonce"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/FileKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "content"
+        }
+      },
+      "required": [
+        "type",
+        "kind",
+        "name",
+        "size"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/GroupError"
+        },
+        "type": {
+          "type": "string",
+          "const": "error"
+        }
+      },
+      "required": [
+        "type",
+        "error"
+      ]
+    }
+  ],
+  "$defs": {
+    "FileKind": {
+      "type": "string",
+      "enum": [
+        "png",
+        "jpeg",
+        "text"
+      ]
+    },
+    "GroupError": {
+      "type": "string",
+      "enum": [
+        "invalid",
+        "forbidden",
+        "notFound",
+        "conflict",
+        "limitReached",
+        "invalidInvite",
+        "unavailable",
+        "rateLimited"
+      ]
+    }
+  }
+}

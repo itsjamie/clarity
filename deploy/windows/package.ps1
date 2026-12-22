@@ -34,6 +34,7 @@ if ($SelfSign) {
     $cert = Get-Item "Cert:\CurrentUser\My\$SigningThumbprint"
     if (!$cert.HasPrivateKey) { throw 'The selected signing certificate needs a private key.' }
 }
+$work = $null
 Push-Location $repo
 try {
     cargo build --release --locked -p clarity-desktop -p clarity-client
@@ -42,7 +43,8 @@ try {
     $version = ($metadata.packages | Where-Object name -eq clarity-desktop).version
     $target = $metadata.target_directory
     $out = (New-Item -Force -ItemType Directory "$target\windows-package").FullName
-    $stage = (New-Item -ItemType Directory "$out\stage-$([guid]::NewGuid())").FullName
+    $work = (New-Item -ItemType Directory "$out\stage-$([guid]::NewGuid())").FullName
+    $stage = (New-Item -ItemType Directory "$work\payload").FullName
     foreach ($dir in 'bin','lib\gstreamer-1.0','share','Assets') {
         New-Item -ItemType Directory "$stage\$dir" | Out-Null
     }
@@ -70,8 +72,9 @@ try {
     if (!$Unsigned) { $manifest.Package.Identity.Publisher = $cert.Subject; $suffix = '' }
     if ($SelfSign) { $suffix = '-development'; $manifest.Package.Identity.Name = 'ClarityShare.Desktop.Development' }
     $manifest.Save("$stage\AppxManifest.xml")
-    $package = "$out\ClarityShare-$version-x64$suffix.msix"
-    & $sdk.FullName pack /o /d $stage /p $package
+    $asset = "ClarityShare-$version-x64$suffix.msix"
+    $package = Join-Path $work $asset
+    & $sdk.FullName pack /d $stage /p $package
     if ($LASTEXITCODE) { throw 'MSIX packing failed.' }
     if (!$Unsigned) {
         $sign = Join-Path $sdk.DirectoryName signtool.exe
@@ -88,14 +91,25 @@ try {
             & $sign verify /pa $package
             if ($LASTEXITCODE) { throw 'MSIX signature verification failed.' }
             . "$PSScriptRoot\feed.ps1"
-            New-ClarityFeed -Manifest $manifest -PackagePath $package -OutputDirectory $out
-            Write-Output "Release tag v$($manifest.Package.Identity.Version) needs this MSIX and ClarityShare.appinstaller"
+            New-ClarityFeed -Manifest $manifest -PackagePath $package -OutputDirectory $work
         }
     }
-    Write-Output $package
+    # Hash the final bytes, including any signature. Keep a failed pack or
+    # signing attempt out of the directory used for artifact collection.
+    $digest = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$digest  $asset" | Set-Content -LiteralPath "$package.sha256" -Encoding ASCII
+    Move-Item -LiteralPath $package -Destination $out -Force
+    Move-Item -LiteralPath "$package.sha256" -Destination $out -Force
+    if ($SelfSign) {
+        Move-Item -LiteralPath ([IO.Path]::ChangeExtension($package,'cer')) -Destination $out -Force
+    } elseif (!$Unsigned) {
+        Move-Item -LiteralPath "$work\ClarityShare.appinstaller" -Destination $out -Force
+        Write-Output "Release tag v$($manifest.Package.Identity.Version) needs this MSIX and ClarityShare.appinstaller"
+    }
+    Write-Output (Join-Path $out $asset)
 } finally {
     Pop-Location
-    if ($stage -and (Split-Path (Resolve-Path $stage).Path -Parent) -eq $out) {
-        Remove-Item -LiteralPath $stage -Recurse -Force
+    if ($work -and (Split-Path (Resolve-Path $work).Path -Parent) -eq $out) {
+        Remove-Item -LiteralPath $work -Recurse -Force
     }
 }

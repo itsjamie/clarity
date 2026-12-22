@@ -3,6 +3,11 @@
 //! session glue the GUI's presenter drives (with a real capture in place of the
 //! synthetic source).
 
+#![forbid(unsafe_code)]
+
+#[path = "../../test-support/headless.rs"]
+mod headless;
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -87,6 +92,7 @@ fn test_config(address: SocketAddr) -> AppConfig {
         websocket_connection_rate_limit: 100,
         auth_rate_limit: 100,
         signal_rate_limit: 10_000,
+        group_command_rate_limit: 10_000,
         turn: TurnConfig {
             urls: vec!["stun:turn.example.test:3478".into()],
             shared_secret: SecretString::from(
@@ -291,8 +297,9 @@ fn viewer_chat_containing(needle: &'static str) -> impl FnMut(&ViewerUpdate) -> 
 
 #[tokio::test]
 async fn presenter_synthetic_broadcast_reaches_a_viewer() {
-    // Decode and negotiate without opening windows or audio devices.
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("presenter_synthetic_broadcast_reaches_a_viewer", &[]) {
+        return;
+    }
 
     let server = spawn_server().await;
     let base = Url::parse(&server.http_base).expect("url");
@@ -360,7 +367,9 @@ async fn presenter_synthetic_broadcast_reaches_a_viewer() {
 
 #[tokio::test]
 async fn idle_room_shares_stops_and_reshares_without_closing() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("idle_room_shares_stops_and_reshares_without_closing", &[]) {
+        return;
+    }
 
     let server = spawn_server().await;
     let base = Url::parse(&server.http_base).expect("url");
@@ -435,7 +444,9 @@ async fn idle_room_shares_stops_and_reshares_without_closing() {
 
 #[tokio::test]
 async fn join_requests_wait_for_explicit_approval() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("join_requests_wait_for_explicit_approval", &[]) {
+        return;
+    }
 
     let server = spawn_server().await;
     let base = Url::parse(&server.http_base).expect("url");
@@ -608,18 +619,7 @@ async fn synthetic_media_endurance() {
 
 #[tokio::test]
 async fn both_media_sessions_expire_when_signaling_is_severed() {
-    // Set headless mode before GStreamer starts, without mutating the
-    // environment of other tests running on the same process.
-    if std::env::var_os("CLARITY_MEDIA_HEADLESS").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .env("CLARITY_MEDIA_HEADLESS", "1")
-            .args([
-                "--exact",
-                "both_media_sessions_expire_when_signaling_is_severed",
-            ])
-            .status()
-            .expect("start isolated media test");
-        assert!(status.success());
+    if headless::ran_in_child("both_media_sessions_expire_when_signaling_is_severed", &[]) {
         return;
     }
     let server = spawn_server().await;
@@ -677,7 +677,12 @@ async fn both_media_sessions_expire_when_signaling_is_severed() {
 
 #[tokio::test]
 async fn viewer_resume_expiry_falls_back_to_fresh_authentication() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child(
+        "viewer_resume_expiry_falls_back_to_fresh_authentication",
+        &[],
+    ) {
+        return;
+    }
 
     // A viewer grace too short to ever resume; the presenter keeps the
     // default so its own reconnect resumes normally.
@@ -754,7 +759,9 @@ async fn viewer_resume_expiry_falls_back_to_fresh_authentication() {
 
 #[tokio::test]
 async fn friends_only_room_admits_a_proven_friend() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("friends_only_room_admits_a_proven_friend", &[]) {
+        return;
+    }
 
     let server = spawn_server().await;
     let base = Url::parse(&server.http_base).expect("url");

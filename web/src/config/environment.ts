@@ -10,6 +10,10 @@ export function presenceUrl(location: Location = window.location): string {
   return `${protocol}//${location.host}/api/v1/presence`;
 }
 
+export function groupsUrl(location: Location = window.location): string {
+  return new URL('/api/v1/groups', signalingUrl(location)).href;
+}
+
 export function isSyntheticCaptureEnabled(): boolean {
   return (
     import.meta.env.MODE === 'test' &&

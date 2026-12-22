@@ -366,6 +366,7 @@ pub enum Screen {
     Home,
     Room,
     Friends,
+    Groups,
     Settings,
 }
 
@@ -587,6 +588,7 @@ pub struct AppState {
 
     /// Device-local identity, contacts, and settings.
     pub store: clarity_identity::Store,
+    pub alert_save: Result<(), clarity_identity::StoreError>,
     /// Editable copies of the identity's names, bound to the Settings and
     /// Onboarding inputs and written back on change.
     pub name_draft: String,
@@ -676,6 +678,7 @@ impl AppState {
             name_edit_draft: String::new(),
             report_note: None,
             store,
+            alert_save: Ok(()),
             name_draft,
             device_draft,
             server_draft,
@@ -918,8 +921,12 @@ impl AppState {
         !self.theatre_active() && matches!(self.mode, Mode::Main { .. })
     }
 
-    /// Shows a main screen, closing any overlay. Ignored during the first
-    /// run.
+    pub fn set_group_alerts(&mut self, mode: clarity_identity::GroupAlerts) {
+        self.store.settings.group_alerts = mode;
+        self.alert_save = self.store.persist_settings();
+    }
+
+    /// Shows a main screen, closing any overlay. Ignored during the first run.
     pub fn go(&mut self, screen: Screen) {
         if let Mode::Main { screen: current } = &mut self.mode {
             *current = screen;

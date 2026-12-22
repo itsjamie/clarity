@@ -2,6 +2,11 @@
 //! exchanging SDP and ICE directly. Exercises the full native media path —
 //! encode, DTLS-SRTP, decode — with no server or browser involved.
 
+#![forbid(unsafe_code)]
+
+#[path = "../../test-support/headless.rs"]
+mod headless;
+
 use std::time::Duration;
 
 use clarity_media::{
@@ -187,10 +192,9 @@ async fn exchange_chat(
 
 #[tokio::test]
 async fn broadcast_streams_to_playback_over_loopback() {
-    // Media renders to null sinks so the test runs without a display.
-    // SAFETY: set before any threads that read the environment are spawned by
-    // the media stack; this test is alone in its process.
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("broadcast_streams_to_playback_over_loopback", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -277,7 +281,9 @@ async fn broadcast_streams_to_playback_over_loopback() {
 /// behavior and is not asserted here.
 #[tokio::test]
 async fn adaptive_broadcast_delivers_audio_and_video() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("adaptive_broadcast_delivers_audio_and_video", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -364,7 +370,9 @@ async fn adaptive_broadcast_delivers_audio_and_video() {
 /// the codec falls back), so the test never fails without hardware AV1.
 #[tokio::test]
 async fn av1_broadcast_streams_to_playback() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("av1_broadcast_streams_to_playback", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -487,7 +495,9 @@ async fn connected_viewer(
 /// exactly as the session layer does when an ICE restart fails to recover.
 #[tokio::test]
 async fn rebuilt_viewer_reconnects_and_flows() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("rebuilt_viewer_reconnects_and_flows", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -548,7 +558,9 @@ async fn rebuilt_viewer_reconnects_and_flows() {
 
 #[tokio::test]
 async fn decoded_frames_reach_the_frame_sink() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("decoded_frames_reach_the_frame_sink", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -617,7 +629,9 @@ async fn decoded_frames_reach_the_frame_sink() {
 
 #[tokio::test]
 async fn chat_flows_both_ways_over_the_data_channel() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("chat_flows_both_ways_over_the_data_channel", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -680,9 +694,9 @@ async fn chat_flows_both_ways_over_the_data_channel() {
 /// preview `FrameSink`, and RGBA frames arrive even with no viewer connected.
 #[tokio::test]
 async fn presenter_preview_frames_reach_the_sink() {
-    // SAFETY: set before the media stack spawns any env-reading threads; this
-    // test is alone in its process.
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("presenter_preview_frames_reach_the_sink", &[]) {
+        return;
+    }
 
     let preview: clarity_media::FrameSink = std::sync::Arc::new(std::sync::Mutex::new(None));
     let (_broadcast, _events) = match Broadcast::start(BroadcastConfig {
@@ -731,7 +745,9 @@ async fn presenter_preview_frames_reach_the_sink() {
 /// the same connection, and frames keep arriving afterwards.
 #[tokio::test]
 async fn ice_restart_keeps_media_flowing() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("ice_restart_keeps_media_flowing", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -841,7 +857,9 @@ async fn ice_restart_keeps_media_flowing() {
 /// ways afterwards.
 #[tokio::test]
 async fn replace_source_swaps_mid_stream() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("replace_source_swaps_mid_stream", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -923,7 +941,12 @@ async fn replace_source_swaps_mid_stream() {
 /// connection, and a later `replace_source` resumes real frames on it.
 #[tokio::test]
 async fn idle_then_replace_source_resumes_on_the_same_connection() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child(
+        "idle_then_replace_source_resumes_on_the_same_connection",
+        &[],
+    ) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
@@ -1010,7 +1033,9 @@ async fn idle_then_replace_source_resumes_on_the_same_connection() {
 /// swap must not disturb media or chat on the negotiated connection.
 #[tokio::test]
 async fn audio_head_follows_the_source_out_of_idle() {
-    unsafe { std::env::set_var("CLARITY_MEDIA_HEADLESS", "1") };
+    if headless::ran_in_child("audio_head_follows_the_source_out_of_idle", &[]) {
+        return;
+    }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: SourceConfig::Idle,

@@ -278,7 +278,6 @@ impl VideoCodec {
 
     /// Some drivers register an encoder even when the adapter cannot open it.
     /// Exercise the same encoder settings, browser profile and packetizer as a viewer.
-    #[cfg(windows)]
     fn probe_h264(self) -> bool {
         let Ok((chain, _)) = self.build_encode(2_000, 96) else {
             return false;
@@ -595,6 +594,47 @@ impl VideoCodec {
         chain.push(caps);
         Ok((chain, encoder))
     }
+}
+
+/// Group publishers use one upstream layer. Use the same constrained
+/// baseline profile, zero-latency settings and SPS/PPS repetition as guest
+/// rooms. Group calls negotiate their own RTP extensions.
+pub(super) fn group_h264_available() -> bool {
+    let codec = VideoCodec::resolve(VideoCodecId::H264);
+    if !codec.is_available() {
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*PROBED.get_or_init(|| codec.probe_h264()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn group_h264(kbps: u32) -> Option<Vec<gst::Element>> {
+    let (chain, encoder) = VideoCodec::resolve(VideoCodecId::H264)
+        .build_encode(kbps, 102)
+        .ok()?;
+    if encoder
+        .find_property("gop-size")
+        .is_some_and(|p| p.value_type() == i32::static_type())
+    {
+        encoder.set_property("gop-size", 60i32);
+    }
+    chain.last()?.set_property(
+        "caps",
+        gst::Caps::builder("application/x-rtp")
+            .field("media", "video")
+            .field("encoding-name", "H264")
+            .field("clock-rate", 90000i32)
+            .field("payload", 102i32)
+            .field("packetization-mode", "1")
+            .build(),
+    );
+    Some(chain)
 }
 
 /// A locally generated test pattern with a burned-in timestamp; everything
@@ -2148,6 +2188,8 @@ impl Broadcast {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
         let ice = self.shared.ice.lock().expect("ice lock").clone();
+        #[cfg(test)]
+        ice.bind_local_fixture(&webrtc);
         if let Some(stun) = &ice.stun_server {
             webrtc.set_property("stun-server", stun);
         }
@@ -3715,7 +3757,7 @@ fn restore_source_head(
 /// returns it with the capture grant that backs it, if any. The elements are
 /// not yet part of a pipeline. `frame_rate` is the profile's target, which a
 /// screen source that paces itself (Windows) is asked to produce.
-fn build_source_head(
+pub(crate) fn build_source_head(
     source: SourceConfig,
     frame_rate: i32,
     events: &mpsc::UnboundedSender<BroadcastEvent>,
@@ -3857,7 +3899,7 @@ fn build_source_head(
 /// Pins the normalization capsfilter to the source's actual pixel dimensions
 /// as soon as — and whenever — they are known, so caps fixation never guesses
 /// a size and a mid-stream resolution change re-pins automatically.
-fn wire_caps_notify(
+pub(crate) fn wire_caps_notify(
     head: &[gst::Element],
     normalize: &gst::Element,
     raw_format: &'static str,
@@ -4816,7 +4858,7 @@ fn system_audio_source() -> Result<gst::Element, String> {
 }
 
 #[cfg(not(windows))]
-fn application_source(target_object: &str) -> Result<gst::Element, String> {
+pub(super) fn application_source(target_object: &str) -> Result<gst::Element, String> {
     gst::ElementFactory::make("pipewiresrc")
         .property("target-object", target_object)
         .property("do-timestamp", true)
@@ -4828,7 +4870,7 @@ fn application_source(target_object: &str) -> Result<gst::Element, String> {
 /// capture takes the process's whole tree (its children too), which is why
 /// the caller's exclusion policy checks trees before naming a target.
 #[cfg(windows)]
-fn application_source(target_object: &str) -> Result<gst::Element, String> {
+pub(super) fn application_source(target_object: &str) -> Result<gst::Element, String> {
     let process: u32 = target_object
         .parse()
         .map_err(|_| format!("`{target_object}` is not a process id"))?;
@@ -5436,6 +5478,7 @@ mod tests {
                     BroadcastEvent::IceCandidate { peer_id, candidate, sdp_m_line_index }
                         if peer_id == LIVE =>
                     {
+                        assert_eq!(candidate.split_whitespace().nth(4), Some("127.0.0.1"));
                         playback.add_remote_candidate(sdp_m_line_index, &candidate);
                     }
                     BroadcastEvent::Ended { reason } => panic!("broadcast ended: {reason}"),
@@ -5446,6 +5489,7 @@ mod tests {
                         broadcast.accept_answer(LIVE, &sdp).expect("answer applies");
                     }
                     PlaybackEvent::IceCandidate { candidate, sdp_m_line_index } => {
+                        assert_eq!(candidate.split_whitespace().nth(4), Some("127.0.0.1"));
                         broadcast.add_remote_candidate(LIVE, sdp_m_line_index, &candidate);
                     }
                     PlaybackEvent::Stats(stats) if stats.bitrate_kbps.unwrap_or(0) > 0 => {

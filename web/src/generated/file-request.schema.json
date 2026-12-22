@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FileRequest",
+  "description": "Each file transfer uses a fresh authenticated group socket. The initial\ntext request and response are followed by bounded binary chunks only\nafter Ready or Content. There are no download URLs or bearer tokens.",
+  "type": "object",
+  "properties": {
+    "actingFor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "action": {
+      "$ref": "#/$defs/FileAction"
+    },
+    "channelId": {
+      "type": "string"
+    },
+    "groupId": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "groupId",
+    "channelId",
+    "action"
+  ],
+  "$defs": {
+    "FileAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "nonce": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "upload"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "name",
+            "size",
+            "nonce",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "messageId": {
+              "type": "string"
+            },
+            "preview": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "fetch"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "messageId",
+            "preview"
+          ]
+        }
+      ]
+    }
+  }
+}

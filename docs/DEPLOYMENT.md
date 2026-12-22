@@ -5,6 +5,76 @@ attributes change. Deploy from a fresh checkout or use
 `git archive --format=tar -o deploy.tar HEAD deploy scripts .env.example`
 and extract on Linux. Keep the host's private environment file separate.
 
+Compose binds the app to `0.0.0.0:8080` inside its container so Caddy
+can reach it at `app:8080`. The `APP_BIND_ADDRESS` setting in the sample
+environment applies to standalone runs only.
+
+## Optional private groups
+
+Follow [Groups setup and recovery](GROUPS.md) to configure the creator's
+public key and protect the persistent `groups_data` volume. The default
+configuration leaves group access disabled. Set up [group backups and restore drills](GROUP-RECOVERY.md) before inviting members. Never use `down -v` on a host
+with persistent data. Record the actual volume name after provisioning
+or recovery. [Reviewed releases](RELEASING.md#running-the-reviewed-server-image)
+require it as `CLARITY_GROUPS_VOLUME`, including on guest-only deployments.
+A host running a release from before groups has no such volume yet. Create
+and adopt one during its
+[first upgrade](RELEASING.md#first-upgrade-from-a-release-without-groups).
+
+## Optional group voice
+
+On Linux amd64, enable private groups first. For a host with a directly
+assigned public IPv4, set `VOICE_MEDIA_IP` to that address and store a new
+`openssl rand -hex 32` value as `VOICE_API_SECRET` in the private .env.
+Allow UDP 17882 through the host and provider firewalls. Keep TCP 17880
+on loopback. Clarity authorizes signaling through the existing HTTPS
+origin. The LiveKit operator can access media. Explain that to members.
+Keep coturn configured for clients that cannot use direct UDP.
+
+The optional voice overlay and the local call lab enable LiveKit's
+[send-side bandwidth estimation](https://github.com/livekit/livekit/blob/v1.14.1/config-sample.yaml#L125-L141).
+They also set `rtc.congestion_control.stream_allocator.probe_mode` to
+`media` for [recovery after congestion](VOICE-LAB.md#constrained-viewer).
+Apply the overlay during a planned call drain. Confirm playback and
+microphone continuity on the target networks. If higher-layer probes
+cause dropouts on a constrained link, restore `probe_mode: padding` and
+recreate the voice service after draining calls. Removing the whole
+`rtc.congestion_control` block also reverts send-side estimation.
+
+From the repository root on a new host, after configuring the base stack,
+build the separate checksum-pinned LiveKit 1.14.1 image and start both
+services with the overlay. For reviewed deployments and upgrades, first
+[preserve the current relay](RELEASING.md#preserving-and-restoring-group-voice)
+and follow the [release instructions](RELEASING.md#running-the-reviewed-server-image)
+to pin both image IDs and drain calls before replacement.
+
+```bash
+bash scripts/build-voice-image.sh &&
+docker compose --env-file .env -f deploy/compose.yaml -f deploy/voice.yaml up -d --build &&
+docker compose --env-file .env -f deploy/compose.yaml -f deploy/voice.yaml exec -T app /usr/local/bin/clarity-server --probe-voice
+```
+
+Retry the probe after startup. It makes an authenticated, randomly
+filtered room query. Also join with two members on separate networks,
+unmute, share a screen and verify playback in each direction. Check
+[voice monitoring](MONITORING.md#private-group-workload) if the probe fails.
+Keep the overlay on subsequent Compose commands.
+
+Voice and the monitoring services join the app's network namespace. If
+the app container restarts by itself, for example after a crash, they can
+stay in the old namespace and calls stop working. Check the probe after
+any unplanned app restart. If it fails, recreate them with the overlays
+in use:
+
+```bash
+docker compose --env-file .env -f deploy/compose.yaml -f deploy/voice.yaml up -d --no-deps --force-recreate voice
+```
+
+To disable voice, drain
+calls, run `stop voice` and `rm -f voice` with the overlay, then recreate
+the app and any monitoring services without the voice overlay. Close
+UDP 17882. Preserve the group volume.
+
 ## Room admission
 
 `MAX_ROOMS` defaults to 500 per server, including rooms waiting for a presenter.

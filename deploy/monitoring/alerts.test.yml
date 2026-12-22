@@ -1,0 +1,130 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: clarity_group_worker_up
+        values: '1x9'
+      - series: clarity_group_backup_verified_timestamp_seconds
+        values: '_ _ 120 0 0 300 900 900 480'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts:
+          - exp_annotations: &backup
+              summary: Check the backup job, off-host verification, status mount and host clock
+      - eval_time: 2m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts:
+          - exp_annotations: *backup
+      - eval_time: 5m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts:
+          - exp_annotations: *backup
+      - eval_time: 8m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: clarity_group_backup_verified_timestamp_seconds
+        values: '60x1564'
+    alert_rule_test:
+      - eval_time: 1561m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts: []
+      - eval_time: 1563m
+        alertname: ClarityGroupBackupUnverified
+        exp_alerts:
+          - exp_annotations: *backup
+  - interval: 1m
+    input_series:
+      - series: clarity_group_voice_unconfirmed_evictions_total
+        values: '4 0 1x6'
+      - series: clarity_voice_control_up
+        values: '1x8'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ClarityVoiceEvictionUnconfirmed
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityVoiceEvictionUnconfirmed
+        exp_alerts:
+          - exp_annotations:
+              summary: Check relay removal permissions and isolate affected calls if media persists
+      - eval_time: 2m
+        alertname: ClarityVoiceControlUnavailable
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ClarityVoiceEvictionUnconfirmed
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: clarity_voice_control_up
+        values: '1 0 0 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ClarityVoiceControlUnavailable
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityVoiceControlUnavailable
+        exp_alerts:
+          - exp_annotations:
+              summary: Check the voice service, shared network namespace and API credentials
+      - eval_time: 3m
+        alertname: ClarityVoiceControlUnavailable
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: clarity_group_worker_up
+        values: '1 0 0 1'
+      - series: clarity_group_queue_capacity
+        values: '64x8'
+      - series: clarity_group_queue_depth
+        values: '0 52 53 0x5'
+      - series: clarity_group_queue_rejected_total
+        values: '0 0 0 1x5'
+      - series: clarity_group_expiry_errors_total
+        values: '0 1x7'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ClarityVoiceControlUnavailable
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ClarityGroupWorkerStopped
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityGroupWorkerStopped
+        exp_alerts:
+          - exp_annotations:
+              summary: Check the SQLite worker and service shutdown logs
+      - eval_time: 3m
+        alertname: ClarityGroupWorkerStopped
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityGroupQueuePressure
+        exp_alerts:
+          - exp_annotations:
+              summary: Check database latency and storage pressure before retrying group commands
+      - eval_time: 5m
+        alertname: ClarityGroupQueuePressure
+        exp_alerts:
+          - exp_annotations:
+              summary: Check database latency and storage pressure before retrying group commands
+      - eval_time: 8m
+        alertname: ClarityGroupQueuePressure
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ClarityGroupStorageErrors
+        exp_alerts:
+          - exp_annotations:
+              summary: Check disk space, attachment expiry, SQLite errors and voice service availability
+      - eval_time: 8m
+        alertname: ClarityGroupStorageErrors
+        exp_alerts: []

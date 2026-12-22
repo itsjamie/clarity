@@ -23,9 +23,226 @@ password initializes the new Grafana volume. Rotate it in Grafana afterwards.
 The Clarity Share dashboard and data source are provisioned automatically.
 Retention is limited to 14 days or 1 GB of Prometheus data.
 
-Prometheus evaluates the included rules locally. Add your own Alertmanager
-routing for notifications. A co-located monitor cannot alert during a total
-host outage. Use an independent HTTPS probe of /readyz for that case.
+Prometheus evaluates the included rules locally. The default discovery
+list is empty. No notifications leave the host. A co-located monitor
+cannot alert during a total host outage. Use an independent HTTPS probe
+of /readyz for that case.
+
+### Scheduled group backups
+
+When private groups are enabled, Prometheus expects evidence of a
+[verified off-host backup](GROUP-RECOVERY.md#storage-and-schedule).
+`ClarityGroupBackupUnverified` fires after one minute if the result
+is missing, failed, older than 26 hours or over one minute in the future.
+Guest-only installations have no group worker and need no receipt.
+
+On Linux create a dedicated directory owned by the scheduled job user,
+with group 10001 and mode 0750 for the standard app image. Set
+`CLARITY_BACKUP_STATUS_DIR` to its absolute path in the private Compose
+environment and in the scheduler. Add `-f deploy/backup-monitoring.yaml`
+after the monitoring overlay when provisioning or replacing the app.
+This mounts only the status directory read-only. Keep backups, keys and
+logs elsewhere. Use a different directory for each deployment and start
+with an empty one after restoring or changing volumes.
+
+Have the daily scheduler run the following from the repository root,
+replacing the example executable with the operator's synchronous job.
+It must create a fresh snapshot, verify it, transfer it encrypted and
+verify retrieval and decryption off-host before returning zero.
+
+```bash
+bash scripts/monitor-group-backup.sh /opt/operator/backup-and-verify-clarity
+```
+
+The wrapper uses `flock` to reject concurrent runs. It atomically writes
+the job start time on success or zero on failure and returns the job's
+exit code. The private scrape exposes only this Unix timestamp as
+`clarity_group_backup_verified_timestamp_seconds`. A missing or malformed
+file reports zero. Check scheduler failures independently, including a
+killed job or unwritable status directory that leaves an older timestamp.
+The timestamp reflects the job's exit status. Verify a restore before
+trusting the job and configure the webhook below for external delivery.
+
+### Optional operator webhook
+
+Use a private HTTPS endpoint that accepts Alertmanager webhook JSON and
+returns a 2xx response. The receiver gets rule names, labels, timestamps,
+internal service URLs and operator guidance. Treat its URL as a secret.
+Do not use a chat webhook that requires a different payload format.
+
+On the Linux host, put only the URL on one line in a file outside the
+checkout. Set `CLARITY_WEBHOOK_FILE` in the private .env to its absolute
+path. Compose mounts the file into Alertmanager. Keep its parent directory
+private and give the container's unprivileged user read access to the file.
+Do not put the URL in the environment, shell history or Git.
+
+On an existing monitored stack, keep any voice and release overrides
+in the Compose command. With the app already running, update only the
+two monitoring services. For example, on a base monitored installation
+
+```bash
+stack=(docker compose --env-file .env -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/alerting.yaml)
+"${stack[@]}" config --quiet &&
+  "${stack[@]}" up -d --no-deps --force-recreate prometheus alertmanager
+```
+
+Alertmanager listens only on 127.0.0.1:9093 inside the app network
+namespace. Clustering is disabled. The route groups by alert name,
+waits ten seconds for a new group, sends updates at one-minute intervals
+and repeats ongoing alerts every four hours. It sends resolutions
+and refuses HTTP redirects. Verify both firing and resolution at the
+chosen destination in an authorized rehearsal. A successful scrape
+alone cannot confirm delivery.
+
+The **Optional operator webhook** panel uses the same private discovery
+file as notification routing. It stays empty without the overlay.
+Prometheus scrapes Alertmanager on loopback and retains configuration
+health and aggregate webhook request and notification counts alongside
+its own scrape statistics. No receiver URL is needed in Grafana.
+
+If reachability or configuration health drops to zero, check the running
+container, shared network namespace, configuration and secret file access.
+Failed attempts can be transient. A failed notification means the send
+did not succeed. Check the receiver's availability, TLS and response
+codes without copying its URL into logs or tickets. Verify a test delivery
+after remediation. An unavailable Alertmanager cannot notify you of its
+own outage, so monitor the check below independently.
+
+Keep the overlay on upgrades and rollback. After rotating the file,
+recreate Alertmanager to refresh its mount. To disable delivery, stop
+and remove only Alertmanager with the overlay, then recreate Prometheus
+without the alerting overlay to restore empty discovery. Keep its data
+volume and the other services intact.
+
+Run `bash scripts/test-alerting.sh` on Linux with Docker Compose
+supporting `!reset` to exercise the route without contacting an operator.
+The disposable project shares a network namespace with only loopback.
+It increments the unconfirmed eviction counter while voice control is
+healthy, then triggers a separate control outage after the first alert
+has reached the receiver. For each alert the receiver rejects the first
+firing request with HTTP 503, accepts the retry and requires a resolution.
+Allow up to eight minutes for scrapes, evaluation, expiry of the real
+five-minute window and delivery.
+
+### Check the provisioned stack
+
+Wait at least a minute for two scrapes and a rule evaluation. On the host
+or through a trusted loopback SSH forward, use the current Grafana admin
+password, which may have changed since provisioning. In Bash run
+
+```bash
+(
+  read -rs -p 'Grafana password: ' GRAFANA_ADMIN_PASSWORD && echo &&
+  export GRAFANA_ADMIN_PASSWORD &&
+  python3 scripts/check-monitoring.py --voice
+)
+```
+
+Use `--groups` for groups without voice, omit both flags for a guest-only
+host and set `--port` for a different local forward. The check compares
+panel titles, types, positions, legends, data sources, queries and alert
+names with the checkout. It queries Prometheus through Grafana and
+requires finite samples, healthy scrapes and inactive rules. A pending
+alert also fails the check.
+
+With `--groups` or `--voice`, the check also queries the latest backup
+receipt directly. It requires one positive timestamp within the last
+26 hours and tolerates up to 60 seconds of forward clock skew. This
+catches a failed job as soon as Prometheus scrapes it, even before the
+next alert evaluation. After a successful retry, allow the alert to clear.
+
+To rehearse this on Linux, cache the Prometheus and Grafana images from
+`deploy/monitoring.yaml`, `python:3.13-alpine` and a local Clarity app
+image. Run `bash scripts/test-backup-stack.sh clarity-share:ci` with
+your app image name. The disposable project uses loopback only and
+checks missing, successful, failed and recovered job results through
+Grafana. The job commands simulate outcomes without copying any data.
+
+Add `--alerting` if the operator webhook is enabled. For example, use
+`python3 scripts/check-monitoring.py --voice --alerting` with the password
+provided as above. This requires a single local Alertmanager destination,
+a healthy scrape, a successful configuration load and no final webhook
+failures observed over the last 15 minutes. Individual failed attempts
+remain visible even if the retry succeeds. This read-only check sends
+no test alert. Keep the separate receiver delivery rehearsal.
+
+If a provisioned panel differs after an upgrade, check that the mounted
+JSON matches the release. Recreate just the Grafana service with the
+same Compose files and environment to refresh the file mount and reload
+provisioning. Retain the dashboard volume. Repeat the check.
+
+For a layout check, open the six-hour view with data in all panels.
+Scroll to the private group panels to load the lower rows. Check both
+columns at desktop width and the single column at phone width. Verify
+that all eight playback event labels fit and that the signs of an outage
+are readable. Test external notification delivery separately.
+
+## Private group workload
+
+The private listener emits the following fixed series only when groups
+are enabled. Scraping uses in-memory counters and never queries SQLite.
+A missing series may mean the group configuration is absent. Confirm that
+the intended instance is serving groups before interpreting a quiet graph.
+
+- `clarity_group_worker_up` reports whether the SQLite queue accepts
+  senders. Zero for a minute warrants checking shutdown and worker logs.
+  A stalled worker can still show one. Compare `clarity_group_queue_depth`
+  with `clarity_group_queue_capacity` (64 jobs). The alert fires after
+  one minute above 80% or a sustained five-minute window containing a
+  rejected submission (`clarity_group_queue_rejected_total`). Check disk
+  latency, CPU and transaction contention before increasing limits.
+- `clarity_group_unavailable_total` counts unavailable replies observed
+  after successful submission, including lost replies and disabled voice.
+  Five in five minutes or any attachment cleanup failure
+  (`clarity_group_expiry_errors_total`) triggers the storage alert after
+  one minute. Check disk space, permissions and voice configuration.
+  Preserve the database and WAL together when investigating failed writes.
+- `clarity_group_rate_limited_total` counts group commands refused by
+  the socket, shared source or recovery budget. Check for synchronized
+  polling behind one address and repeated recovery attempts. Consult
+  [shared address sizing](CAPACITY.md#shared-address-workload) before
+  changing the source allowance.
+- `clarity_group_file_transfers` counts occupied slots out of four.
+  `clarity_group_file_busy_total` counts attempts denied a slot. Check for
+  slow transfers and retry with backoff.
+- `clarity_group_voice_enabled` reports configuration.
+  When enabled, `clarity_voice_control_up` checks an authenticated
+  loopback request at scrape time. A minute of failures triggers
+  `ClarityVoiceControlUnavailable`. Check the voice container, shared
+  app network namespace and matching credentials. Avoid printing the
+  environment. Repeat the [voice probe](DEPLOYMENT.md#optional-group-voice).
+  Guest readiness stays independent. If control is healthy but audio
+  fails, check the advertised IPv4, UDP 17882 and TURN allocation.
+  `clarity_group_voice_tasks` counts held permits out of 128 including
+  admission and eviction work. Verify SFU health and eviction if it stays
+  high after users leave. It cannot establish successful audio delivery.
+- `clarity_group_voice_unconfirmed_evictions_total` counts claimed voice
+  grants for which all removal attempts failed to confirm departure.
+  It includes follow-on removals when Clarity retires the rest of a room.
+  One incident can affect several grants. The counter carries no labels.
+  A positive increase over five minutes triggers
+  `ClarityVoiceEvictionUnconfirmed` even if the room-list probe succeeds.
+  See **Private group errors over 5 minutes** in Grafana.
+
+### Responding to an unconfirmed voice removal
+
+Treat the old media room as potentially active. Clarity closes its
+signaling connections and moves future admissions to a fresh room.
+Standard clients stop capture and authorized users can rejoin muted.
+If continued media access is unacceptable, stop the voice service using
+the active Compose overlays. This interrupts every voice channel and
+shared screen on the relay. Keep the app running for chat.
+
+Check the app's `Voice eviction could not be confirmed` warnings, relay
+availability, credentials, room administration permissions and timeouts
+on `RemoveParticipant`. Keep requests, tokens and participant details
+out of logs. After remediation, start the relay if stopped, run the
+[voice probe](DEPLOYMENT.md#optional-group-voice) and check a disposable
+call through join and leave. Confirm the counter stays flat after
+cleanup. A cleared alert only means the recent increase aged out.
+
+Run `promtool test rules deploy/monitoring/alerts.test.yml` from the
+repository root to check firing and recovery without sending notifications.
 
 ## Interpreting measurements
 

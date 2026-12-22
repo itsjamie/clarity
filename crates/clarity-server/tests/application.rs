@@ -48,6 +48,7 @@ async fn direct_browser_routes_serve_the_same_shell_as_home() {
     let shell = home.bytes().await.unwrap();
     for path in [
         "welcome",
+        "groups",
         "onboarding",
         "friends",
         "settings",
@@ -137,6 +138,7 @@ fn test_config(address: SocketAddr) -> AppConfig {
         websocket_connection_rate_limit: 100,
         auth_rate_limit: 100,
         signal_rate_limit: 1_000,
+        group_command_rate_limit: 1_000,
         turn: TurnConfig {
             urls: vec![
                 "stun:turn.example.test:3478".into(),

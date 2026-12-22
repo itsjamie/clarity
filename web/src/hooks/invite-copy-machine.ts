@@ -1,6 +1,7 @@
 /** Idle starts a clipboard request. Only its own completion may show
  * copied or manual. A matching timeout or dismissal returns to idle.
- * No terminal state. Request identity isolates retries and room changes. */
+ * No terminal state. Request identity isolates retries. Mount a fresh
+ * instance for each room or group value so late writes cannot confirm it. */
 export type InviteCopy =
   | { kind: 'idle' }
   | { kind: 'copying' | 'copied' | 'manual'; request: symbol };

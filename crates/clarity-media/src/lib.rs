@@ -40,6 +40,22 @@ mod playback;
 mod rate;
 mod stats;
 mod teardown;
+mod voice_devices;
+pub use voice_devices::{AudioDevice, VoiceDevices};
+mod voice_processing;
+pub use voice_processing::VoiceProcessing;
+mod voice_runtime;
+mod voice_rx;
+pub use voice_runtime::check_voice_runtime;
+mod voice_sdp;
+mod voice_speech;
+mod voice_test;
+mod voice_tx;
+pub use voice_rx::{PacketLoss, Quiet, ScreenStats, VoiceOutput, VoiceReceiver, VoiceRxEvent};
+pub use voice_test::MicTest;
+pub use voice_tx::{
+    Resumed, ScreenEncoder, ScreenEncoding, ScreenSender, VoiceInput, VoicePublisher, VoiceTxEvent,
+};
 
 #[cfg(windows)]
 pub use audio_sessions::{

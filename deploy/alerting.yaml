@@ -1,0 +1,26 @@
+services:
+  prometheus:
+    volumes:
+      - ./monitoring/alertmanager-targets.yml:/etc/prometheus/alert-targets.yml:ro
+
+  alertmanager:
+    image: prom/alertmanager:v0.30.1@sha256:286ad8838533a5a01d89bd09643f43d2b68b65203123b5700e54a8f80ff9c1f4
+    restart: unless-stopped
+    network_mode: service:app
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=127.0.0.1:9093
+      - --cluster.listen-address=
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alert_data:/alertmanager
+    secrets:
+      - clarity_webhook
+
+secrets:
+  clarity_webhook:
+    file: "${CLARITY_WEBHOOK_FILE:?Set the absolute path of the operator webhook file}"
+
+volumes:
+  alert_data:

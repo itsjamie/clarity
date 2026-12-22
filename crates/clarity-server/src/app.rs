@@ -43,6 +43,7 @@ pub struct AppState {
     pub sockets: crate::limits::SocketLimits,
     pub metrics: crate::metrics::Metrics,
     pub playback_reports: bool,
+    pub(crate) groups: Option<crate::groups::Groups>,
     stop_room_events: tokio::sync::watch::Sender<()>,
 }
 
@@ -56,11 +57,29 @@ impl std::fmt::Debug for AppState {
 }
 
 impl AppState {
+    /// Opt into durable groups with one designated group creator.
+    pub fn with_groups(
+        mut self,
+        path: &std::path::Path,
+        creator: [u8; 32],
+    ) -> anyhow::Result<Self> {
+        self.groups = Some(crate::groups::Groups::open(
+            path,
+            creator,
+            self.presence.clone(),
+            None,
+        )?);
+        Ok(self)
+    }
+
     /// Called after room actors and socket readers have ended. Drain the
     /// remaining room events before shutting down their presence consumer.
     pub async fn shutdown_presence(&self) {
         self.stop_room_events.send_replace(());
         self.stop_room_events.closed().await;
+        if let Some(groups) = &self.groups {
+            groups.shutdown().await;
+        }
         self.presence.shutdown().await;
     }
 
@@ -73,6 +92,7 @@ impl AppState {
 
     pub fn try_new(config: AppConfig) -> anyhow::Result<Self> {
         let mut state = Self::starting(config, crate::limits::LimitConfig::from_env()?);
+        state.groups = crate::groups::Groups::from_env(state.presence.clone(), state.turn.clone())?;
         state.playback_reports = std::env::var("VITE_PLAYBACK_METRICS").as_deref() == Ok("true");
         Ok(state)
     }
@@ -136,6 +156,7 @@ impl AppState {
             sockets: crate::limits::SocketLimits::new(&limits),
             metrics,
             playback_reports: false,
+            groups: None,
             stop_room_events,
         }
     }
@@ -146,6 +167,7 @@ impl AppState {
 struct FrontendAssets;
 
 pub fn build_router(state: AppState) -> Router {
+    let voice_enabled = state.groups.as_ref().is_some_and(|g| g.voice.is_some());
     let maximum_body = state.config.websocket_max_message_bytes;
     let production = state.config.environment == Environment::Production;
     let metrics = state.metrics.clone();
@@ -155,6 +177,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/rooms", post(create_room))
         .route("/api/v1/ws", get(ws::upgrade))
         .route("/api/v1/presence", get(crate::presence_ws::upgrade));
+    if state.groups.is_some() {
+        router = router.route("/api/v1/groups", get(crate::groups::upgrade));
+        if voice_enabled {
+            router = router
+                .route(
+                    "/api/v1/voice/rtc",
+                    get(crate::groups::voice_proxy::upgrade),
+                )
+                .route(
+                    "/api/v1/voice/rtc/v1",
+                    get(crate::groups::voice_proxy::upgrade),
+                );
+        }
+    }
     if state.playback_reports {
         router = router.route(
             "/api/v1/playback",
@@ -186,7 +222,7 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::HeaderName::from_static("permissions-policy"),
-            HeaderValue::from_static("camera=(), microphone=(), display-capture=(self)"),
+            HeaderValue::from_static(if voice_enabled { "camera=(), microphone=(self), display-capture=(self)" }else{ "camera=(), microphone=(), display-capture=(self)" }),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
@@ -385,7 +421,7 @@ async fn spa_fallback(State(_state): State<AppState>, uri: Uri, request: Request
     // Keep direct navigation in sync with web/src/app/router.tsx.
     let valid_spa_path = matches!(
         path.trim_end_matches('/'),
-        "" | "welcome" | "onboarding" | "friends" | "settings"
+        "" | "welcome" | "onboarding" | "friends" | "settings" | "groups"
     ) || path.starts_with("present/")
         || path.starts_with("r/");
     if !valid_spa_path {

@@ -12,6 +12,9 @@ function files(directory) {
 }
 
 for (const path of files(root)) {
+  if (path === join(root, 'assets', 'voice-gaps.js')) {
+    throw new Error('Production output contains the voice lab meter');
+  }
   if (readFileSync(path).includes(marker)) {
     throw new Error(`Production output contains synthetic capture code: ${path}`);
   }

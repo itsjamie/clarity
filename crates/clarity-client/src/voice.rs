@@ -1,0 +1,2070 @@
+//! Group LiveKit signaling over a Clarity-controlled group lease.
+//! A call owns its sockets and media, including during negotiation.
+use crate::presence::{GroupSession, PresenceConfig};
+pub use clarity_media::{
+    AudioDevice, MicTest, VoiceDevices, VoiceInput, VoiceOutput, VoiceProcessing,
+};
+use clarity_media::{Resumed, VoicePublisher, VoiceReceiver, VoiceRxEvent, VoiceTxEvent};
+use clarity_protocol::{GroupCommand, GroupReply, IceConfiguration};
+use futures_util::{SinkExt, StreamExt};
+use livekit_protocol::{
+    self as lk, SignalTarget, signal_request::Message as Out, signal_response::Message as In,
+};
+use prost::Message as _;
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest, http::header::ORIGIN},
+};
+use tracing::instrument::WithSubscriber;
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+mod audio;
+mod recovery;
+use crate::session_guard::Sample;
+use recovery::{Failure, Recovery};
+type Result<T> = std::result::Result<T, Failure>;
+const LOST: Failure = Failure::Transport;
+const INVALID: Failure = Failure::Stop("unexpected voice signal");
+const WAIT: Duration = Duration::from_secs(15);
+
+mod share;
+pub use clarity_media::ScreenEncoding;
+use share::Share;
+pub use share::{ShareAudio, ShareStatus, share_applications};
+mod quality;
+pub use clarity_media::{PacketLoss, ScreenStats};
+pub use quality::ScreenQuality;
+mod screens;
+pub use screens::{FirstFrame, RefreshAttempt, RemoteScreen, WATCH_LIMIT};
+mod press;
+use press::Transmission;
+pub use press::{VoicePress, VoiceRelease, voice_press};
+
+pub enum VoiceCommand {
+    Share {
+        source: Box<crate::SourceConfig>,
+        motion: bool,
+        audio: ShareAudio,
+        encoding: ScreenEncoding,
+    },
+    PauseShare(bool),
+    StopShare,
+    Watch {
+        peer: VoicePeer,
+        enable: bool,
+    },
+    ScreenQuality {
+        peer: VoicePeer,
+        save: bool,
+    },
+    ScreenVolume {
+        peer: VoicePeer,
+        percent: u16,
+    },
+    Hold(VoicePress),
+    Unmute,
+    Mute,
+    Deafen(bool),
+    Volume {
+        peer: VoicePeer,
+        level: f64,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct VoicePeer {
+    pub sid: String,
+    pub code: String,
+    /// Latest microphone publication reported by the SFU. A listen-only
+    /// participant and a muted publication are both silent.
+    pub microphone: RemoteMic,
+    pub screen: RemoteScreen,
+}
+
+impl VoicePeer {
+    // A publication update must not invalidate a pending volume command.
+    pub fn same_participant(&self, other: &Self) -> bool {
+        self.sid == other.sid && self.code == other.code
+    }
+}
+
+/// A participant starts Silent. Each full participant update replaces
+/// the previous state. Only an unmuted audio microphone is Open. Removal
+/// or departure retires the participant and its publication state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteMic {
+    Silent,
+    Open,
+}
+
+fn microphone(track: &lk::TrackInfo) -> bool {
+    track.source() == lk::TrackSource::Microphone && track.r#type == i32::from(lk::TrackType::Audio)
+}
+
+impl RemoteMic {
+    fn from_tracks(tracks: &[lk::TrackInfo]) -> Self {
+        if tracks.iter().any(|t| microphone(t) && !t.muted) {
+            Self::Open
+        } else {
+            Self::Silent
+        }
+    }
+}
+impl std::fmt::Debug for VoicePeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VoicePeer { .. }")
+    }
+}
+
+struct Roster {
+    local: String,
+    peers: std::collections::BTreeMap<String, (VoicePeer, Vec<String>)>,
+}
+impl Roster {
+    fn peer(&self, sid: &str) -> Option<&VoicePeer> {
+        self.peers.get(sid).map(|(peer, _)| peer)
+    }
+
+    /// A fresh connection starts empty. Join and participant updates replace
+    /// each listed peer's publications. Subscribe only to new microphone
+    /// SIDs, even when muted. LiveKit retires subscriptions on unpublish
+    /// or departure. A signaling failure discards the entire roster.
+    fn update(&mut self, participants: Vec<lk::ParticipantInfo>) -> Vec<String> {
+        let mut subscribe = Vec::new();
+        for participant in participants {
+            let sid = &participant.sid;
+            if sid == &self.local || sid.is_empty() || sid.len() > 128 {
+                continue;
+            }
+            if participant.state() == lk::participant_info::State::Disconnected {
+                self.peers.remove(sid);
+            } else if let Some(code) = clarity_protocol::code::normalize(&participant.name)
+                && (self.peers.len() < 128 || self.peers.contains_key(sid))
+            {
+                let tracks: Vec<_> = participant
+                    .tracks
+                    .iter()
+                    .filter(|t| microphone(t) && !t.sid.is_empty() && t.sid.len() <= 128)
+                    .map(|t| t.sid.clone())
+                    .collect();
+                for track in &tracks {
+                    if !self
+                        .peers
+                        .get(sid)
+                        .is_some_and(|(_, prior)| prior.contains(track))
+                    {
+                        subscribe.push(track.clone());
+                    }
+                }
+                let screen = RemoteScreen::update(self.peer(sid), &code, &participant.tracks);
+                self.peers.insert(
+                    sid.clone(),
+                    (
+                        VoicePeer {
+                            sid: sid.clone(),
+                            code,
+                            screen,
+                            microphone: RemoteMic::from_tracks(&participant.tracks),
+                        },
+                        tracks,
+                    ),
+                );
+            }
+        }
+        subscribe
+    }
+
+    fn snapshot(&self) -> Vec<VoicePeer> {
+        self.peers.values().map(|(peer, _)| peer.clone()).collect()
+    }
+
+    async fn reconcile_screens(
+        &self,
+        socket: &mut Socket,
+        receiver: &VoiceReceiver,
+        prior: Vec<String>,
+    ) -> Result<()> {
+        self.routes(receiver);
+        let current = self.screen_tracks();
+        for (subscribe, from, other) in [(false, &prior, &current), (true, &current, &prior)] {
+            let changed = from
+                .iter()
+                .filter(|id| !other.contains(id))
+                .cloned()
+                .collect();
+            subscriptions(socket, changed, subscribe).await?;
+        }
+        for request in self.restored_layers(&prior) {
+            send(socket, request).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn subscriptions(
+    socket: &mut Socket,
+    track_sids: Vec<String>,
+    subscribe: bool,
+) -> Result<()> {
+    if !track_sids.is_empty() {
+        send(
+            socket,
+            Out::Subscription(lk::UpdateSubscription {
+                track_sids,
+                subscribe,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum VoiceEvent {
+    Sharing(ShareStatus),
+    /// A relay-only candidate was signaled. This does not imply ICE success.
+    PublisherRelayCandidate,
+    SubscriberRelayCandidate,
+    Recovering,
+    RestoredDeafened,
+    Connected,
+    Publishing,
+    Muted,
+    Speech {
+        peer: VoicePeer,
+        at: std::time::Instant,
+    },
+    /// Audibility on a selected display track in the synthetic lab.
+    ScreenSound,
+    Audio {
+        peer: VoicePeer,
+        at: std::time::Instant,
+    },
+    Deafened,
+    Listening,
+    Roster(Vec<VoicePeer>),
+    InputFailed,
+    AudioUnavailable,
+    Ended,
+}
+
+// Only a weak reference crosses into the UI. A synchronous gain cut
+// must not wait for SDP, ICE or a blocked signaling write.
+#[derive(Clone, Default)]
+struct MicGate(Arc<Mutex<Binding<Weak<VoicePublisher>>>>);
+
+/// Vacant accepts the first gated publisher. Bound can be replaced on
+/// reconnect. Retired is terminal, including for late capture setup.
+#[derive(Default)]
+enum Binding<T> {
+    #[default]
+    Vacant,
+    Bound(T),
+    Retired,
+}
+
+impl<T> Binding<T> {
+    fn bind(&mut self, value: T) -> bool {
+        if matches!(self, Self::Retired) {
+            return false;
+        }
+        *self = Self::Bound(value);
+        true
+    }
+    fn retire(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Retired) {
+            Self::Bound(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+impl MicGate {
+    fn silence(&self) {
+        if let Binding::Bound(weak) = &*self.0.lock().expect("voice gate")
+            && let Some(publisher) = weak.upgrade()
+        {
+            publisher.silence()
+        }
+    }
+    fn bind(&self, media: &Arc<VoicePublisher>) -> bool {
+        self.0
+            .lock()
+            .expect("voice gate")
+            .bind(Arc::downgrade(media))
+    }
+    fn retire(&self) {
+        let prior = self.0.lock().expect("voice gate").retire();
+        if let Some(publisher) = prior.and_then(|p| p.upgrade()) {
+            publisher.retire();
+        }
+    }
+}
+
+// The command port is handed to the UI only with the matching ICE event.
+// A queued unmute or key press cannot cross a transport generation.
+enum Delivery {
+    Event(Box<VoiceEvent>),
+    Ready(mpsc::UnboundedSender<VoiceCommand>, Hearing),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Hearing {
+    #[default]
+    Listening,
+    Deafened,
+}
+
+#[derive(Default)]
+struct Playback {
+    hearing: Hearing,
+    levels: std::collections::BTreeMap<String, (String, f64)>,
+}
+
+impl Playback {
+    fn remember(&mut self, command: &VoiceCommand) {
+        match command {
+            VoiceCommand::Deafen(value) => {
+                self.hearing = if *value {
+                    Hearing::Deafened
+                } else {
+                    Hearing::Listening
+                }
+            }
+            VoiceCommand::Volume { peer, level }
+                if self.levels.len() < 128 || self.levels.contains_key(&peer.sid) =>
+            {
+                self.levels
+                    .insert(peer.sid.clone(), (peer.code.clone(), *level));
+            }
+            _ => {}
+        }
+    }
+
+    fn reconcile(&mut self, roster: &Roster) {
+        self.levels
+            .retain(|sid, (code, _)| roster.peer(sid).is_some_and(|peer| peer.code == *code));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Admission {
+    Fresh,
+    Switching,
+}
+
+impl Admission {
+    /// How long to wait before repeating a refused first admission, if at
+    /// all. A switch can meet its own old seat once. Any join can find the
+    /// channel briefly unavailable while the server evicts someone who just
+    /// left, which settles in about a second. Each kind of refusal has its own
+    /// allowance, since a switch can meet both. Recovery has its own backoff.
+    fn retry(
+        self,
+        recovery: Recovery,
+        error: clarity_protocol::GroupError,
+        earlier: &[clarity_protocol::GroupError],
+    ) -> Option<Duration> {
+        use clarity_protocol::GroupError::{Conflict, Unavailable};
+        if !matches!(recovery, Recovery::Joining) {
+            return None;
+        }
+        match (self, error, earlier.iter().filter(|e| **e == error).count()) {
+            (Self::Switching, Conflict, 0) => Some(Duration::from_millis(500)),
+            (_, Unavailable, attempt @ 0..3) => {
+                Some(Duration::from_millis(500) * (attempt as u32 + 1))
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Events<F> {
+    subscriber: Arc<tokio::sync::Mutex<()>>,
+    admission: Admission,
+    input: VoiceInput,
+    recovery: Mutex<Recovery>,
+    playback: Arc<Mutex<Playback>>,
+    gate: MicGate,
+    tx: mpsc::UnboundedSender<Delivery>,
+    wake: F,
+}
+impl<F: Fn()> Events<F> {
+    fn emit(&self, event: VoiceEvent) {
+        self.deliver(Delivery::Event(Box::new(event)));
+    }
+    /// Report a capture that could not start. The call keeps listening.
+    fn not_opened(&self, dormant: bool, share: &mut Share) {
+        if dormant {
+            *share = Share::Idle;
+            self.emit(VoiceEvent::Sharing(ShareStatus::Failed));
+        } else {
+            self.emit(VoiceEvent::InputFailed);
+        }
+    }
+    fn deliver(&self, event: Delivery) {
+        if self.tx.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+/// One desktop's voice controls. Keep this across Leave and Join. The weak
+/// reference expires with the last worker or subscriber teardown and never
+/// keeps a call, account, microphone or output alive.
+#[derive(Default)]
+pub struct VoiceLine(Weak<tokio::sync::Mutex<()>>);
+
+impl VoiceLine {
+    fn subscriber(
+        &mut self,
+        previous: Option<&VoiceCall>,
+    ) -> (Arc<tokio::sync::Mutex<()>>, Admission) {
+        let prior = previous
+            .map(|call| call.subscriber.clone())
+            .or_else(|| self.0.upgrade());
+        let (subscriber, admission) = match prior {
+            Some(lock) => (lock, Admission::Switching),
+            None => (Arc::default(), Admission::Fresh),
+        };
+        self.0 = Arc::downgrade(&subscriber);
+        (subscriber, admission)
+    }
+}
+
+/// One handle per call. Its private event stream cannot feed a later call.
+pub struct VoiceCall {
+    subscriber: Arc<tokio::sync::Mutex<()>>,
+    gate: MicGate,
+    playback: Arc<Mutex<Playback>>,
+    /// Permission for the current unmute. Dropping it revokes that unmute.
+    unmuted: Mutex<Option<VoiceRelease>>,
+    commands: Option<mpsc::UnboundedSender<VoiceCommand>>,
+    events: mpsc::UnboundedReceiver<Delivery>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for VoiceCall {
+    fn drop(&mut self) {
+        self.gate.retire();
+        self.task.abort();
+    }
+}
+
+impl VoiceCall {
+    pub fn start(
+        rt: &Handle,
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
+        group_id: String,
+        channel_id: String,
+        (input, output): (VoiceInput, VoiceOutput),
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::replace(
+            rt,
+            config,
+            primary,
+            (group_id, channel_id),
+            (input, output),
+            None,
+            wake,
+        )
+    }
+
+    /// Synchronously revoke capture. The new worker waits for the previous
+    /// worker to exit before dialing. No identity, event stream, shortcut or
+    /// participant mix is inherited. Only deafen carries across channels.
+    pub fn replace(
+        rt: &Handle,
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
+        destination: (String, String),
+        devices: (VoiceInput, VoiceOutput),
+        previous: Option<Self>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::join_on(
+            (rt, &mut VoiceLine::default()),
+            config,
+            primary,
+            destination,
+            devices,
+            previous,
+            wake,
+        )
+    }
+
+    /// Join or switch on a persistent line. A fresh join shares only the
+    /// shutdown barrier with a call that is still retiring.
+    pub fn join_on(
+        (rt, line): (&Handle, &mut VoiceLine),
+        config: PresenceConfig,
+        primary: Option<[u8; 32]>,
+        (group_id, channel_id): (String, String),
+        (input, output): (VoiceInput, VoiceOutput),
+        previous: Option<Self>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (subscriber, admission) = line.subscriber(previous.as_ref());
+        let hearing = match &previous {
+            Some(call) => {
+                call.gate.retire();
+                call.task.abort();
+                call.playback.lock().expect("playback").hearing
+            }
+            None => Hearing::Listening,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let gate = MicGate::default();
+        let playback = Arc::new(Mutex::new(Playback {
+            hearing,
+            ..Default::default()
+        }));
+        let events = Events {
+            subscriber: subscriber.clone(),
+            admission,
+            input,
+            tx,
+            wake,
+            gate: gate.clone(),
+            playback: playback.clone(),
+            recovery: Mutex::default(),
+        };
+        let task = rt.spawn(async move {
+            if let Some(mut old) = previous
+                && timeout(WAIT, &mut old.task).await.is_err()
+            {
+                events.emit(VoiceEvent::Ended);
+                return;
+            }
+            // Tungstenite trace can include complete requests and SDP.
+            let reason = audio::guard(
+                &events.input,
+                &output,
+                supervise(
+                    config,
+                    primary,
+                    group_id,
+                    channel_id,
+                    output.clone(),
+                    &events,
+                ),
+            )
+            .with_subscriber(tracing::subscriber::NoSubscriber::default())
+            .await;
+            tracing::debug!(reason = reason.reason(), "voice ended");
+            events.gate.silence();
+            events.emit(if reason == Failure::Audio {
+                VoiceEvent::AudioUnavailable
+            } else {
+                VoiceEvent::Ended
+            });
+        });
+        Self {
+            subscriber,
+            gate,
+            unmuted: Mutex::default(),
+            commands: None,
+            events: rx,
+            playback,
+            task,
+        }
+    }
+
+    fn accept(&mut self, delivery: Delivery) -> VoiceEvent {
+        match delivery {
+            Delivery::Ready(port, hearing) => {
+                self.commands = Some(port);
+                match hearing {
+                    Hearing::Listening => VoiceEvent::Connected,
+                    Hearing::Deafened => VoiceEvent::RestoredDeafened,
+                }
+            }
+            Delivery::Event(event) => {
+                let event = *event;
+                if matches!(
+                    event,
+                    VoiceEvent::Recovering | VoiceEvent::AudioUnavailable | VoiceEvent::Ended
+                ) {
+                    self.commands = None;
+                }
+                event
+            }
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<VoiceEvent> {
+        let delivery = self.events.recv().await?;
+        Some(self.accept(delivery))
+    }
+
+    pub fn try_recv(&mut self) -> std::result::Result<VoiceEvent, mpsc::error::TryRecvError> {
+        let delivery = self.events.try_recv()?;
+        Ok(self.accept(delivery))
+    }
+
+    /// Last accepted setting for this exact participant, including local mute.
+    pub fn level(&self, peer: &VoicePeer) -> f64 {
+        self.playback
+            .lock()
+            .expect("voice playback")
+            .levels
+            .get(&peer.sid)
+            .filter(|(code, _)| *code == peer.code)
+            .map_or(1.0, |(_, level)| *level)
+    }
+
+    /// An undeliverable mute must terminate the call. The port is unbounded
+    /// because renewing access can hold the worker for seconds, and only
+    /// one person's input feeds it. The gate silences a mute without waiting,
+    /// and revoking the permission stops a worker that is still opening the
+    /// device from raising the gain again.
+    pub fn send(&self, command: VoiceCommand) -> bool {
+        let silences = matches!(command, VoiceCommand::Mute | VoiceCommand::Deafen(true));
+        if silences {
+            self.unmuted.lock().expect("unmute permission").take();
+            self.gate.silence();
+        }
+        let command = match command {
+            VoiceCommand::Unmute => {
+                let (release, press) = voice_press();
+                *self.unmuted.lock().expect("unmute permission") = Some(release);
+                VoiceCommand::Hold(press)
+            }
+            other => other,
+        };
+        let port = self.commands.as_ref().filter(|port| !port.is_closed());
+        // A volume chosen while the connection drops applies after recovery.
+        if port.is_some() || matches!(command, VoiceCommand::Volume { .. }) {
+            self.playback
+                .lock()
+                .expect("voice playback")
+                .remember(&command);
+        }
+        if let Some(port) = port
+            && port.send(command).is_ok()
+        {
+            return true;
+        }
+        if self.commands.is_some() && !silences {
+            // The UI has not drained Recovering yet. Never replay a stale
+            // press on the replacement connection.
+            true
+        } else {
+            self.gate.retire();
+            self.task.abort();
+            false
+        }
+    }
+}
+
+async fn supervise(
+    config: PresenceConfig,
+    primary: Option<[u8; 32]>,
+    group_id: String,
+    channel_id: String,
+    output: VoiceOutput,
+    events: &Events<impl Fn() + Sync>,
+) -> Failure {
+    loop {
+        let expire = async {
+            loop {
+                let Some(left) = events.recovery.lock().expect("recovery").budget() else {
+                    return std::future::pending::<()>().await;
+                };
+                if left.is_zero() {
+                    return;
+                }
+                tokio::time::sleep(left.min(Duration::from_secs(1))).await;
+            }
+        };
+        let failure = tokio::select! {
+            biased;
+            _ = expire => Failure::Stop("voice recovery expired"),
+            result = run(config.clone(), primary, group_id.clone(), channel_id.clone(), output.clone(), events) =>
+                result.err().unwrap_or(INVALID),
+        };
+        events.gate.silence();
+        let delay = events
+            .recovery
+            .lock()
+            .expect("recovery")
+            .interrupted(failure, Sample::now());
+        let Some(delay) = delay else { return failure };
+        events.emit(VoiceEvent::Recovering);
+        tokio::time::sleep(delay).await;
+        if !events
+            .recovery
+            .lock()
+            .expect("recovery")
+            .begin(Sample::now())
+        {
+            return Failure::Stop("voice recovery expired");
+        }
+    }
+}
+
+async fn run(
+    config: PresenceConfig,
+    primary: Option<[u8; 32]>,
+    group_id: String,
+    channel_id: String,
+    output: VoiceOutput,
+    events: &Events<impl Fn() + Sync>,
+) -> Result<()> {
+    let mut url = url::Url::parse(&config.url).map_err(|_| INVALID)?;
+    // Wait before admission so a fresh seat and token cannot expire while
+    // the previous subscriber retires its WebRTC/SCTP association.
+    let lease = timeout(WAIT, events.subscriber.clone().lock_owned())
+        .await
+        .map_err(|_| LOST)?;
+    let origin = config.origin.clone();
+    let groups = GroupSession::start(&Handle::current(), config, primary, || {});
+    let request = || async {
+        let (tx, rx) = oneshot::channel();
+        groups.submit(
+            GroupCommand::JoinVoice {
+                group_id: group_id.clone(),
+                channel_id: channel_id.clone(),
+            },
+            tx,
+        )?;
+        rx.await
+            .unwrap_or(Err(clarity_protocol::GroupError::Unavailable))
+    };
+    let join = async {
+        // Socket teardown and the new admission travel on independent
+        // connections. Only retry a seat that has yet to clear, never a denial.
+        let mut refused = Vec::new();
+        loop {
+            let result = request().await;
+            let Err(error) = &result else { return result };
+            let recovery = *events.recovery.lock().expect("recovery");
+            let Some(delay) = events.admission.retry(recovery, *error, &refused) else {
+                return result;
+            };
+            refused.push(*error);
+            tokio::time::sleep(delay).await;
+        }
+    };
+    let GroupReply::VoiceJoined {
+        token,
+        ice: Some(ice),
+        group_id: g,
+        channel_id: c,
+        ..
+    } = timeout(WAIT, join)
+        .await
+        .map_err(|_| LOST)?
+        .map_err(Failure::admission)?
+    else {
+        return Err(Failure::Stop("voice admission failed"));
+    };
+    if g != group_id || c != channel_id {
+        return Err(INVALID);
+    }
+    url.set_path("/api/v1/voice/rtc");
+    url.set_query(None);
+    url.query_pairs_mut()
+        .append_pair("access_token", &token)
+        .append_pair("protocol", "12")
+        .append_pair("auto_subscribe", "0");
+    let mut req = url.as_str().into_client_request().map_err(|_| INVALID)?;
+    req.headers_mut()
+        .insert(ORIGIN, origin.parse().map_err(|_| INVALID)?);
+    let connected = async {
+        let (mut socket, _) = timeout(WAIT, tokio_tungstenite::connect_async(req))
+            .await
+            .map_err(|_| LOST)?
+            .map_err(|err| match err {
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if response.status().is_client_error() && response.status().as_u16() != 429 =>
+                {
+                    Failure::Stop("voice proxy refused connection")
+                }
+                _ => LOST,
+            })?;
+        let In::Join(join) = timeout(WAIT, receive(&mut socket))
+            .await
+            .map_err(|_| LOST)??
+        else {
+            return Err(Failure::Stop("voice join rejected"));
+        };
+        if !join.subscriber_primary || join.participant.is_none() {
+            return Err(Failure::Stop("unsupported voice transport"));
+        }
+        let force_relay = join
+            .client_configuration
+            .is_some_and(|c| c.force_relay() == lk::ClientConfigSetting::Enabled)
+            || (matches!(output, VoiceOutput::Test { .. })
+                && std::env::var_os("CLARITY_VOICE_RELAY").is_some());
+        let mut roster = Roster {
+            local: join.participant.ok_or(INVALID)?.sid,
+            peers: Default::default(),
+        };
+        subscriptions(&mut socket, roster.update(join.other_participants), true).await?;
+        events.emit(VoiceEvent::Roster(roster.snapshot()));
+        drive(
+            &mut socket,
+            ice,
+            (output, lease),
+            events,
+            roster,
+            &groups,
+            force_relay,
+        )
+        .await
+    };
+    let result = tokio::select! {
+        biased;
+        reason = groups.closed() => return Err(Failure::admission(reason)),
+        result = connected => result,
+    };
+    if result == Err(LOST) {
+        // Eviction closes both sockets. Drop media first, then allow a
+        // concurrent Groups policy close to win over RTC transport loss.
+        events.gate.silence();
+        if let Ok(reason) = timeout(Duration::from_millis(500), groups.closed()).await {
+            return Err(Failure::admission(reason));
+        }
+    }
+    result
+}
+
+async fn receive(socket: &mut Socket) -> Result<In> {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Binary(data))) => {
+                return lk::SignalResponse::decode(data)
+                    .ok()
+                    .and_then(|s| s.message)
+                    .ok_or(INVALID);
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return Err(LOST),
+        }
+    }
+}
+async fn send(socket: &mut Socket, message: Out) -> Result<()> {
+    let bytes = lk::SignalRequest {
+        message: Some(message),
+    }
+    .encode_to_vec();
+    timeout(
+        Duration::from_secs(3),
+        socket.send(Message::Binary(bytes.into())),
+    )
+    .await
+    .map_err(|_| LOST)?
+    .map_err(|_| LOST)
+}
+
+fn trickle(target: SignalTarget, line: u32, value: String, force_relay: bool) -> Result<Out> {
+    if force_relay {
+        let mut fields = value.split_ascii_whitespace().skip(6);
+        if fields.next() != Some("typ") || fields.next() != Some("relay") {
+            return Err(Failure::Stop("unexpected direct candidate"));
+        }
+    }
+    Ok(Out::Trickle(lk::TrickleRequest {
+        candidate_init: serde_json::json!({"candidate":value,"sdpMLineIndex":line}).to_string(),
+        target: target.into(),
+        r#final: false,
+    }))
+}
+
+fn track_id(sdp: &str) -> Option<String> {
+    sdp.lines()
+        .filter_map(|l| l.strip_prefix("a="))
+        .find_map(|line| {
+            let (_, id) = line.split_once("msid:clarity-voice ")?;
+            Some(id.split_whitespace().next()?.to_owned())
+        })
+}
+
+/// After explicit unmute opens a microphone the publisher sends
+/// AddTrack. Only the matching acknowledgment moves Announcing to Offered.
+/// Answer starts Connecting. Publisher ICE activates the publication. Mute moves Active to Silent, unmute
+/// resumes it. Unmute during a silent negotiation waits for it to finish.
+/// Cancellation during negotiation keeps the track silent. Each Active
+/// period ends in one Muted event. A mute that finds the track silent or
+/// still negotiating adds none, so it cannot answer a later unmute. Any error
+/// drops both transports. There is no automatic microphone restart.
+enum Publication {
+    Announcing {
+        cid: String,
+        offer: String,
+        deadline: Instant,
+    },
+    Offered {
+        sid: String,
+        deadline: Instant,
+    },
+    Connecting {
+        sid: String,
+        deadline: Instant,
+    },
+    Active {
+        sid: String,
+    },
+    Silent {
+        sid: String,
+    },
+}
+impl Publication {
+    fn published(&mut self, id: &str, sid: String) -> Result<String> {
+        let Self::Announcing {
+            cid,
+            offer,
+            deadline,
+        } = self
+        else {
+            return Err(INVALID);
+        };
+        if cid != id || sid.is_empty() {
+            return Err(INVALID);
+        }
+        let sdp = std::mem::take(offer);
+        *self = Self::Offered {
+            sid,
+            deadline: *deadline,
+        };
+        Ok(sdp)
+    }
+    fn answered(&mut self) -> Result<()> {
+        let Self::Offered { sid, deadline } = self else {
+            return Err(INVALID);
+        };
+        *self = Self::Connecting {
+            sid: std::mem::take(sid),
+            deadline: *deadline,
+        };
+        Ok(())
+    }
+    fn activate(&mut self) -> Result<()> {
+        let Self::Connecting { sid, .. } = self else {
+            return Err(INVALID);
+        };
+        *self = Self::Active {
+            sid: std::mem::take(sid),
+        };
+        Ok(())
+    }
+    fn mute(&mut self, muted: bool) -> Result<String> {
+        let sid = match (&*self, muted) {
+            (Self::Active { sid }, true) | (Self::Silent { sid }, false) => sid.clone(),
+            _ => return Err(INVALID),
+        };
+        *self = if muted {
+            Self::Silent { sid: sid.clone() }
+        } else {
+            Self::Active { sid: sid.clone() }
+        };
+        Ok(sid)
+    }
+    /// End an Active period. None means there was no open track to close.
+    fn close(&mut self) -> Option<String> {
+        self.mute(true).ok()
+    }
+}
+
+/// The media server names the reconnections it wants, for example after a
+/// failed negotiation or before a restart. Every other Leave is a removal.
+fn left(leave: &lk::LeaveRequest) -> Failure {
+    use lk::leave_request::Action;
+    if leave.can_reconnect || matches!(leave.action(), Action::Resume | Action::Reconnect) {
+        LOST
+    } else {
+        Failure::Stop("voice policy changed")
+    }
+}
+
+/// Fresh relay settings for the first capture. None means the server is
+/// busy. The call can still listen, so only this request fails.
+fn renewed(
+    reply: std::result::Result<GroupReply, clarity_protocol::GroupError>,
+) -> std::result::Result<Option<IceConfiguration>, Failure> {
+    match reply.map_err(Failure::admission) {
+        Ok(GroupReply::VoiceRefreshed { ice, .. }) => Ok(Some(ice)),
+        Ok(_) => Err(Failure::Stop("voice renewal denied")),
+        Err(Failure::Transport) => Ok(None),
+        Err(reason) => Err(reason),
+    }
+}
+
+struct Sender {
+    mode: Transmission,
+    media: Arc<VoicePublisher>,
+    events: mpsc::UnboundedReceiver<VoiceTxEvent>,
+    state: Publication,
+}
+
+impl Sender {
+    /// True only if this closed an open microphone, which the UI must hear.
+    async fn mute(&mut self, socket: &mut Socket) -> Result<bool> {
+        // Disabling push-to-talk and clicking Mute can race key release.
+        if matches!(self.state, Publication::Silent { .. })
+            || matches!(self.mode, Transmission::Dormant)
+        {
+            return Ok(false);
+        }
+        self.mode = Transmission::Cancelled;
+        self.media.set_muted(true);
+        let Some(sid) = self.state.close() else {
+            // Finish pending negotiation silently, even after undeafen.
+            return Ok(false);
+        };
+        send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await?;
+        Ok(true)
+    }
+    /// Reopen the microphone on a settled, silent sender. The event tells the
+    /// UI the outcome. Muted means the request ended first. InputFailed means
+    /// the microphone could not start. Both leave the sender silent and any
+    /// share running, so another request can try again.
+    async fn resume(
+        &mut self,
+        socket: &mut Socket,
+        mode: Transmission,
+    ) -> std::result::Result<VoiceEvent, Failure> {
+        if !mode.allowed() {
+            return Ok(VoiceEvent::Muted);
+        }
+        match self.media.resume_silent() {
+            Resumed::Ready => {}
+            Resumed::InputFailed => return Ok(VoiceEvent::InputFailed),
+            Resumed::Failed => return Err(Failure::Audio),
+        }
+        if !mode.open(&self.media) {
+            self.media.set_muted(true);
+            return Ok(VoiceEvent::Muted);
+        }
+        let sid = self.state.mute(false)?;
+        self.mode = mode;
+        send(
+            socket,
+            Out::Mute(lk::MuteTrackRequest { sid, muted: false }),
+        )
+        .await?;
+        Ok(VoiceEvent::Publishing)
+    }
+    async fn next(&mut self) -> Result<Input> {
+        let receive = async {
+            let event = match self.state {
+                Publication::Announcing { deadline, .. }
+                | Publication::Connecting { deadline, .. }
+                | Publication::Offered { deadline, .. } => {
+                    tokio::time::timeout_at(deadline, self.events.recv())
+                        .await
+                        .map_err(|_| "publisher timeout")?
+                }
+                _ => self.events.recv().await,
+            };
+            Ok(Input::Publisher(event.ok_or(LOST)?))
+        };
+        tokio::select! {
+            biased;
+            _ = self.mode.released() => Ok(Input::Release),
+            event = receive => event,
+        }
+    }
+}
+
+/// Joining waits for subscriber ICE. Connected starts Listening. Unmute or
+/// a screen share can create a sender. Screen-only starts silent.
+/// Leave, eviction and media errors terminate
+/// this instance. The next instance always starts with a new ticket.
+enum Call<T> {
+    Joining(Instant),
+    Listening,
+    Sending(T),
+    Deafened,
+    Paused(T),
+}
+impl<T> Call<T> {
+    fn connected(&mut self) -> bool {
+        if matches!(self, Self::Joining(_)) {
+            *self = Self::Listening;
+            true
+        } else {
+            false
+        }
+    }
+    fn deafen(&mut self, deafen: bool) -> Result<()> {
+        *self = match (std::mem::replace(self, Self::Listening), deafen) {
+            (Self::Listening, true) => Self::Deafened,
+            (Self::Sending(tx), true) => Self::Paused(tx),
+            (Self::Paused(tx), false) => Self::Sending(tx),
+            (Self::Deafened, false) => Self::Listening,
+            (previous, _) => {
+                *self = previous;
+                return Err(INVALID);
+            }
+        };
+        Ok(())
+    }
+}
+impl Call<Box<Sender>> {
+    fn sender(&mut self) -> Result<&mut Sender> {
+        match self {
+            Self::Sending(sender) | Self::Paused(sender) => Ok(sender),
+            _ => Err(INVALID),
+        }
+    }
+    async fn next(&mut self) -> Result<Input> {
+        match self {
+            Self::Sending(sender) | Self::Paused(sender) => sender.next().await,
+            Self::Joining(at) => {
+                tokio::time::sleep_until(*at).await;
+                Err(LOST)
+            }
+            Self::Listening | Self::Deafened => std::future::pending().await,
+        }
+    }
+}
+
+/// Ready sends one ping on the next tick. Waiting requires that ping's
+/// echoed timestamp before the deadline. Stale pongs do nothing and
+/// timeout is terminal, even if unrelated messages keep arriving. Time the
+/// loop spends handling input extends the deadline, because a pong that has
+/// already arrived cannot be read meanwhile.
+#[derive(Default)]
+enum Heartbeat {
+    #[default]
+    Ready,
+    Waiting {
+        stamp: i64,
+        deadline: Instant,
+    },
+}
+impl Heartbeat {
+    fn tick(&mut self, now: Instant, stamp: i64) -> Result<Option<Out>> {
+        match self {
+            Self::Ready => {
+                *self = Self::Waiting {
+                    stamp,
+                    deadline: now + WAIT,
+                };
+                Ok(Some(Out::PingReq(lk::Ping {
+                    timestamp: stamp,
+                    rtt: 0,
+                })))
+            }
+            Self::Waiting { deadline, .. } if now >= *deadline => Err(LOST),
+            _ => Ok(None),
+        }
+    }
+    fn extend(&mut self, handled: Duration) {
+        if let Self::Waiting { deadline, .. } = self {
+            *deadline += handled;
+        }
+    }
+    fn pong(&mut self, now: Instant, echo: i64) {
+        if matches!(self, Self::Waiting{stamp,deadline} if *stamp==echo && now<*deadline) {
+            *self = Self::Ready;
+        }
+    }
+}
+
+enum Input {
+    Tick,
+    Feedback,
+    RestoreScreens,
+    Release,
+    Prepared(Option<Box<share::Prepared<clarity_media::ScreenSender>>>),
+    Command(VoiceCommand),
+    Publisher(VoiceTxEvent),
+    Subscriber(VoiceRxEvent),
+    Signal(Box<In>),
+}
+
+async fn drive(
+    socket: &mut Socket,
+    ice: IceConfiguration,
+    (output, lease): (VoiceOutput, tokio::sync::OwnedMutexGuard<()>),
+    events: &Events<impl Fn() + Sync>,
+    mut roster: Roster,
+    groups: &GroupSession,
+    force_relay: bool,
+) -> Result<()> {
+    let (receiver, mut incoming) =
+        VoiceReceiver::with_subscription(&ice, output, force_relay, lease)
+            .map_err(|_| Failure::Audio)?;
+    // Do not play a single frame before restored preferences are installed.
+    receiver.set_deafened(true);
+    roster.routes(&receiver);
+    let (port, mut commands) = mpsc::unbounded_channel();
+    let mut call = Call::Joining(Instant::now() + WAIT);
+    let mut share = Share::Idle;
+    let mut heartbeat = Heartbeat::default();
+    let mut feedback = tokio::time::interval(Duration::from_secs(2));
+    feedback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ping = tokio::time::interval(Duration::from_secs(5));
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut woke = Instant::now();
+    loop {
+        heartbeat.extend(woke.elapsed());
+        let input = tokio::select! {
+            _ = ping.tick() => Input::Tick,
+            _ = feedback.tick() => Input::Feedback,
+            // Recompute after every roster change. Nothing spawned here can
+            // outlive a pause, unwatch or replacement subscription.
+            _ = async {
+                match roster.next_screen_refresh() {
+                    Some(until) => tokio::time::sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            } => Input::RestoreScreens,
+            command = commands.recv() => Input::Command(command.ok_or(LOST)?),
+            event = call.next() => event?,
+            result = share.prepared() => Input::Prepared(result.map(Box::new)),
+            event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
+            signal = receive(socket) => Input::Signal(Box::new(signal?)),
+        };
+        woke = Instant::now();
+        match input {
+            Input::Prepared(result) => {
+                let status = share.announce(socket, result.map(|p| *p)).await?;
+                events.emit(VoiceEvent::Sharing(status));
+            }
+            Input::RestoreScreens => {
+                let prior = roster.screen_tracks();
+                if roster.restore_due_screens(Instant::now()) {
+                    roster.reconcile_screens(socket, &receiver, prior).await?;
+                    events.emit(VoiceEvent::Roster(roster.snapshot()));
+                }
+            }
+            Input::Feedback => {
+                if share.expired(Instant::now()) {
+                    return Err(LOST);
+                }
+                if share.lost() {
+                    share.stop(socket, &mut call).await?;
+                    events.emit(VoiceEvent::Sharing(share.status()));
+                }
+                let (speech, readings) = receiver.screen_stats();
+                let prior = roster.screen_tracks();
+                let (changed, requests) = roster.sample_screens(speech, &readings, Instant::now());
+                if prior != roster.screen_tracks() {
+                    roster.reconcile_screens(socket, &receiver, prior).await?;
+                }
+                for request in requests {
+                    send(socket, request).await?;
+                }
+                if changed {
+                    events.emit(VoiceEvent::Roster(roster.snapshot()));
+                }
+                if let Call::Sending(sender) = &call
+                    && matches!(sender.state, Publication::Active { .. })
+                {
+                    sender.media.sample_bitrate();
+                }
+            }
+            Input::Tick => {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+                if let Some(packet) = heartbeat.tick(Instant::now(), now as i64)? {
+                    send(socket, packet).await?;
+                }
+            }
+            Input::Command(command) => match command {
+                VoiceCommand::StopShare => {
+                    share.stop(socket, &mut call).await?;
+                    events.emit(VoiceEvent::Sharing(share.status()));
+                }
+                VoiceCommand::PauseShare(paused) => {
+                    if let Some((tracks, track)) = share.pause(paused) {
+                        track.pause(paused);
+                        for sid in tracks.ids() {
+                            send(socket, Out::Mute(lk::MuteTrackRequest { sid: sid.into(), muted: paused })).await?;
+                        }
+                    }
+                    events.emit(VoiceEvent::Sharing(share.status()));
+                }
+                command @ (VoiceCommand::Hold(_) | VoiceCommand::Share { .. }) => {
+                    let dormant = matches!(command, VoiceCommand::Share { .. });
+                    let mut mode = match command {
+                        VoiceCommand::Share { source, motion, audio, encoding } => {
+                            if !matches!(share, Share::Idle) {
+                                events.emit(VoiceEvent::Sharing(share.status()));
+                                continue;
+                            }
+                            share = Share::Waiting(source, motion, audio, encoding);
+                            events.emit(VoiceEvent::Sharing(ShareStatus::Starting));
+                            if let Ok(sender) = call.sender() {
+                                if matches!(sender.state, Publication::Active { .. } | Publication::Silent { .. }) {
+                                    let status = share.start(&sender.media)?;
+                                    events.emit(VoiceEvent::Sharing(status));
+                                }
+                                continue;
+                            }
+                            Transmission::Dormant
+                        }
+                        VoiceCommand::Hold(press) => Transmission::Held(press),
+                        _ => unreachable!(),
+                    };
+                    if !dormant && !mode.allowed() {
+                        events.emit(VoiceEvent::Muted);
+                        continue;
+                    }
+                    if let Call::Sending(sender) = &mut call {
+                        // This can overtake the release of the press before it.
+                        // An active sender drains no queue, so settle it first.
+                        if matches!(sender.state, Publication::Active { .. })
+                            && !sender.mode.allowed()
+                            && sender.mute(socket).await?
+                        {
+                            events.emit(VoiceEvent::Muted);
+                        }
+                        if matches!(sender.state, Publication::Silent { .. }) {
+                            events.emit(sender.resume(socket, mode).await?);
+                        } else if !sender.mode.queue(mode) {
+                            events.emit(VoiceEvent::Muted);
+                        }
+                        continue;
+                    }
+                    if !(matches!(call, Call::Listening) || dormant && matches!(call, Call::Deafened)) {
+                        return Err(INVALID);
+                    }
+                    // A listener can wait hours before first speaking. Recheck
+                    // membership and request fresh TURN credentials before capture.
+                    let (tx, rx) = oneshot::channel();
+                    groups
+                        .submit(GroupCommand::RefreshVoice, tx)
+                        .map_err(|_| LOST)?;
+                    let reply = timeout(WAIT, rx).await.map_err(|_| LOST)?.map_err(|_| LOST)?;
+                    let Some(ice) = renewed(reply)? else {
+                        events.not_opened(dormant, &mut share);
+                        continue;
+                    };
+                    receiver.capture_released().await;
+                    if !dormant && !mode.allowed() {
+                        events.emit(VoiceEvent::Muted);
+                        continue;
+                    }
+                    let publisher = if dormant {
+                        receiver.dormant_publisher(&ice, events.input.clone())
+                    } else {
+                        receiver.publisher(&ice, events.input.clone())
+                    };
+                    let Ok((media, rx)) = publisher else {
+                        events.not_opened(dormant, &mut share);
+                        continue;
+                    };
+                    let media = Arc::new(media);
+                    if !events.gate.bind(&media) {
+                        return Err(Failure::Stop("voice retired"));
+                    }
+                    let offer = tokio::select! {
+                        biased;
+                        _ = mode.released() => {
+                            events.emit(VoiceEvent::Muted);
+                            continue;
+                        }
+                        result = media.offer() => result,
+                    };
+                    let Ok(offer) = offer else {
+                        events.not_opened(dormant, &mut share);
+                        continue;
+                    };
+                    if !dormant && !mode.allowed() {
+                        events.emit(VoiceEvent::Muted);
+                        continue;
+                    }
+                    let cid = track_id(&offer).ok_or("missing microphone track")?;
+                    send(
+                        socket,
+                        Out::AddTrack(lk::AddTrackRequest {
+                            cid: cid.clone(),
+                            name: "microphone".into(),
+                            muted: dormant,
+                            r#type: lk::TrackType::Audio.into(),
+                            source: lk::TrackSource::Microphone.into(),
+                            disable_red: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                    let sender = Box::new(Sender {
+                        mode,
+                        media,
+                        events: rx,
+                        state: Publication::Announcing {
+                            cid,
+                            offer,
+                            deadline: Instant::now() + WAIT,
+                        },
+                    });
+                    call = if matches!(call, Call::Deafened) {
+                        Call::Paused(sender)
+                    } else {
+                        Call::Sending(sender)
+                    };
+                }
+                VoiceCommand::Watch { peer, enable } => {
+                    let prior = roster.screen_tracks();
+                    if let Some(sid) = roster.watch(&peer, enable) {
+                        roster.reconcile_screens(socket, &receiver, prior).await?;
+                        if enable {
+                            // The SFU can remember a cap after unsubscribing.
+                            send(socket, ScreenQuality::Auto.request(sid)).await?;
+                        }
+                        events.emit(VoiceEvent::Roster(roster.snapshot()));
+                    }
+                }
+                VoiceCommand::ScreenQuality { peer, save } => {
+                    if let Some(request) = roster.quality(&peer, save) {
+                        send(socket, request).await?;
+                        events.emit(VoiceEvent::Roster(roster.snapshot()));
+                    }
+                }
+                VoiceCommand::ScreenVolume { peer, percent } => {
+                    if roster.screen_volume(&peer, percent) {
+                        roster.routes(&receiver);
+                        events.emit(VoiceEvent::Roster(roster.snapshot()));
+                    }
+                }
+                VoiceCommand::Volume { peer, level } => {
+                    if roster
+                        .peer(&peer.sid)
+                        .is_some_and(|current| current.same_participant(&peer))
+                    {
+                        receiver.set_volume(&peer.sid, level)
+                    }
+                }
+                VoiceCommand::Deafen(value) => {
+                    if value
+                        && let Call::Sending(sender) = &mut call
+                    {
+                        sender.mute(socket).await?;
+                    }
+                    call.deafen(value)?;
+                    receiver.set_deafened(value);
+                    events.emit(if value {
+                        VoiceEvent::Deafened
+                    } else {
+                        VoiceEvent::Listening
+                    });
+                }
+                // The handle turns this into Hold with its own permission.
+                VoiceCommand::Unmute => return Err(INVALID),
+                VoiceCommand::Mute => {
+                    // A key release may have closed the microphone and said
+                    // so while this request was on its way. A cancelled
+                    // unmute may never have made a sender.
+                    if let Ok(sender) = call.sender()
+                        && sender.mute(socket).await?
+                    {
+                        events.emit(VoiceEvent::Muted);
+                    }
+                }
+            },
+            Input::Release => {
+                let sender = call.sender()?;
+                if matches!(sender.state, Publication::Active { .. }) {
+                    sender.mute(socket).await?;
+                    events.emit(VoiceEvent::Muted);
+                } else {
+                    // Finish the announced track silently. It may be reused
+                    // only after a fresh intentional key press.
+                    sender.mode = Transmission::Cancelled;
+                    sender.media.set_muted(true);
+                }
+            }
+            Input::Publisher(event) => match event {
+                VoiceTxEvent::Candidate { line, value } => {
+                    send(
+                        socket,
+                        trickle(SignalTarget::Publisher, line, value, force_relay)?,
+                    )
+                    .await?;
+                    if force_relay {
+                        events.emit(VoiceEvent::PublisherRelayCandidate);
+                    }
+                }
+                VoiceTxEvent::Connected => {
+                    let sender = call.sender()?;
+                    if matches!(sender.state, Publication::Active { .. } | Publication::Silent { .. }) {
+                        continue;
+                    }
+                    sender.state.activate()?;
+                    if matches!(sender.mode, Transmission::Dormant) {
+                        sender.media.set_muted(true);
+                        sender.state.mute(true)?;
+                    } else if matches!(sender.mode, Transmission::Queued(_)) {
+                        let queued = std::mem::replace(&mut sender.mode, Transmission::Cancelled);
+                        sender.mute(socket).await?;
+                        events.emit(match queued {
+                            Transmission::Queued(next) => sender.resume(socket, *next).await?,
+                            _ => VoiceEvent::Muted,
+                        });
+                    } else if sender.mode.open(&sender.media) {
+                        events.emit(VoiceEvent::Publishing);
+                    } else {
+                        sender.mute(socket).await?;
+                        events.emit(VoiceEvent::Muted);
+                    }
+                    if matches!(share, Share::Waiting(..)) {
+                        let status = share.start(&sender.media)?;
+                        events.emit(VoiceEvent::Sharing(status));
+                    }
+                }
+                VoiceTxEvent::TransportLost => return Err(LOST),
+                VoiceTxEvent::Failed => return Err(Failure::Audio),
+            },
+            Input::Subscriber(event) => match event {
+                VoiceRxEvent::Candidate { line, value } => {
+                    send(
+                        socket,
+                        trickle(SignalTarget::Subscriber, line, value, force_relay)?,
+                    )
+                    .await?;
+                    if force_relay {
+                        events.emit(VoiceEvent::SubscriberRelayCandidate);
+                    }
+                }
+                VoiceRxEvent::Connected => {
+                    if call.connected() {
+                        events
+                            .recovery
+                            .lock()
+                            .expect("recovery")
+                            .connected(Sample::now())?;
+                        let hearing = {
+                            let mut playback = events.playback.lock().expect("voice playback");
+                            playback.reconcile(&roster);
+                            for (sid, (_, level)) in &playback.levels {
+                                receiver.set_volume(sid, *level);
+                            }
+                            playback.hearing
+                        };
+                        if hearing == Hearing::Deafened {
+                            call.deafen(true)?;
+                        }
+                        receiver.set_deafened(hearing == Hearing::Deafened);
+                        events.deliver(Delivery::Ready(port.clone(), hearing));
+                    }
+                }
+                VoiceRxEvent::Speech { track, at } => {
+                    if let Some(peer) = roster.peer(&track) {
+                        events.emit(VoiceEvent::Speech {
+                            peer: peer.clone(),
+                            at,
+                        });
+                    }
+                }
+                VoiceRxEvent::Audio { track, at } => {
+                    if let Some(peer) = roster.peer(&track) {
+                        events.emit(VoiceEvent::Audio {
+                            peer: peer.clone(),
+                            at,
+                        });
+                    } else if roster.peers.values().any(|(peer, _)| {
+                        matches!(&peer.screen, RemoteScreen::Watching { audio: Some(id), .. } if id == &track)
+                    }) {
+                        events.emit(VoiceEvent::ScreenSound);
+                    }
+                }
+                VoiceRxEvent::TransportLost => return Err(LOST),
+                VoiceRxEvent::Failed => return Err(Failure::Audio),
+            },
+            Input::Signal(signal) => match *signal {
+                In::PongResp(response) => {
+                    heartbeat.pong(Instant::now(), response.last_ping_timestamp)
+                }
+                In::Update(update) => {
+                    for p in &update.participants {
+                        if p.state() == lk::participant_info::State::Disconnected {
+                            receiver.retire_participant(&p.sid);
+                        }
+                    }
+                    let prior = roster.screen_tracks();
+                    let microphones = roster.update(update.participants);
+                    roster.reconcile_screens(socket, &receiver, prior).await?;
+                    subscriptions(socket, microphones, true).await?;
+                    let peers = roster.snapshot();
+                    events
+                        .playback
+                        .lock()
+                        .expect("voice playback")
+                        .reconcile(&roster);
+                    events.emit(VoiceEvent::Roster(peers));
+                }
+                In::Offer(offer) => {
+                    let sdp = receiver
+                        .answer(&offer.sdp)
+                        .await
+                        .map_err(|_| "subscriber offer rejected")?;
+                    send(
+                        socket,
+                        Out::Answer(lk::SessionDescription {
+                            r#type: "answer".into(),
+                            sdp,
+                            id: offer.id,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                }
+                In::TrackPublished(track) => {
+                    let sid = track.track.ok_or(INVALID)?.sid;
+                    if matches!(share, Share::Announcing { .. }) {
+                        send(socket, share.published(&track.cid, sid)?).await?;
+                    } else {
+                        let sdp = call.sender()?.state.published(&track.cid, sid)?;
+                        share::send_offer(socket, sdp).await?;
+                    }
+                }
+                In::Answer(answer) => {
+                    let sender = call.sender()?;
+                    let screen = matches!(share, Share::Offered { .. } | Share::Removing { .. });
+                    if !screen {
+                        sender.state.answered()?;
+                    }
+                    sender.media.answer(&answer.sdp).await.map_err(|_| "publisher answer rejected")?;
+                    if screen {
+                        if let Some(tx) = share.answered()? {
+                            share.remove(socket, &sender.media, tx).await?;
+                        } else if let Share::Live(_, tx) = &mut share {
+                            tx.begin();
+                        }
+                        events.emit(VoiceEvent::Sharing(share.status()));
+                    }
+                }
+                In::Trickle(t) if !t.candidate_init.is_empty() => {
+                    let init: serde_json::Value =
+                        serde_json::from_str(&t.candidate_init).map_err(|_| INVALID)?;
+                    let Some(value) = init["candidate"].as_str().filter(|v| !v.is_empty()) else {
+                        continue;
+                    };
+                    let line = u32::try_from(init["sdpMLineIndex"].as_u64().unwrap_or(0))
+                        .map_err(|_| INVALID)?;
+                    match SignalTarget::try_from(t.target).map_err(|_| INVALID)? {
+                        SignalTarget::Subscriber => receiver.candidate(line, value),
+                        SignalTarget::Publisher => call.sender()?.media.candidate(line, value),
+                    }
+                }
+                In::TrackUnpublished(track) if !track.track_sid.is_empty() && !share.owns(&track.track_sid) &&
+                    matches!(&call.sender()?.state, Publication::Active{sid}|Publication::Silent{sid} if sid != &track.track_sid) => {}
+                In::Leave(leave) => return Err(left(&leave)),
+                In::TrackUnpublished(_) | In::Mute(_) => {
+                    return Err(Failure::Stop("voice policy changed"));
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn immediate_rejoin_waits_even_when_only_the_teardown_worker_owns_the_lease() {
+        let mut line = VoiceLine::default();
+        let (first, admission) = line.subscriber(None);
+        assert!(matches!(admission, Admission::Fresh));
+        let retiring = first.lock_owned().await;
+        let (rejoin, admission) = line.subscriber(None);
+        assert!(matches!(admission, Admission::Switching));
+        assert!(rejoin.try_lock().is_err());
+        // A cancelled join must not break the next join's barrier.
+        drop(rejoin);
+        let (again, _) = line.subscriber(None);
+        assert!(again.try_lock().is_err());
+        assert!(VoiceLine::default().subscriber(None).0.try_lock().is_ok());
+        drop(retiring);
+        assert!(again.try_lock().is_ok());
+        drop(again);
+        assert!(matches!(line.subscriber(None).1, Admission::Fresh));
+    }
+
+    #[test]
+    fn voice_switch_only_retries_conflict_on_the_first_admission() {
+        use clarity_protocol::GroupError::{Conflict, Forbidden};
+        let half = Duration::from_millis(500);
+        let switching = Admission::Switching;
+        let joining = Recovery::Joining;
+        assert_eq!(switching.retry(joining, Conflict, &[]), Some(half));
+        assert_eq!(switching.retry(joining, Conflict, &[Conflict]), None);
+        assert_eq!(Admission::Fresh.retry(joining, Conflict, &[]), None);
+        assert_eq!(switching.retry(Recovery::Online, Conflict, &[]), None);
+        assert_eq!(switching.retry(joining, Forbidden, &[]), None);
+    }
+
+    #[test]
+    fn a_switch_can_meet_an_eviction_and_its_own_old_seat() {
+        use clarity_protocol::GroupError::{Conflict, Unavailable};
+        let half = Duration::from_millis(500);
+        let retry =
+            |error, earlier: &[_]| Admission::Switching.retry(Recovery::Joining, error, earlier);
+        assert_eq!(retry(Conflict, &[Unavailable]), Some(half));
+        assert_eq!(retry(Unavailable, &[Conflict]), Some(half));
+        assert_eq!(retry(Conflict, &[Unavailable, Conflict]), None);
+    }
+
+    #[test]
+    fn a_first_join_waits_for_a_channel_to_settle_after_someone_leaves() {
+        use clarity_protocol::GroupError::{Forbidden, RateLimited, Unavailable};
+        for admission in [Admission::Fresh, Admission::Switching] {
+            let delays: Vec<_> = (0..5)
+                .map_while(|n| {
+                    admission.retry(Recovery::Joining, Unavailable, &vec![Unavailable; n])
+                })
+                .collect();
+            assert_eq!(delays, [500, 1000, 1500].map(Duration::from_millis));
+            assert_eq!(admission.retry(Recovery::Online, Unavailable, &[]), None);
+            for error in [Forbidden, RateLimited] {
+                assert_eq!(admission.retry(Recovery::Joining, error, &[]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_switched_microphone_rejects_late_capture_and_reconnects() {
+        let mut binding = Binding::default();
+        assert!(binding.bind(1));
+        assert!(binding.bind(2));
+        assert_eq!(binding.retire(), Some(2));
+        assert!(!binding.bind(3));
+        assert_eq!(binding.retire(), None);
+        let mut opening = Binding::default();
+        assert_eq!(opening.retire(), None);
+        assert!(!opening.bind(1));
+    }
+
+    #[test]
+    fn voice_relay_policy_rejects_direct_candidates_for_both_transports() {
+        for target in [SignalTarget::Subscriber, SignalTarget::Publisher] {
+            let direct = "candidate:1 1 UDP 42 127.0.0.1 4567 typ host";
+            assert!(trickle(target, 0, direct.into(), false).is_ok());
+            assert!(trickle(target, 0, direct.into(), true).is_err());
+            assert!(trickle(target, 0, format!("{direct} typ relay"), true).is_err());
+            assert!(trickle(target, 0, direct.replace("host", "relay"), true).is_ok());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_commands_cannot_reach_a_new_transport_and_leave_cancels_redial() {
+        let (tx, events) = mpsc::unbounded_channel();
+        let (redial, result) = oneshot::channel();
+        let mut call = VoiceCall {
+            subscriber: Default::default(),
+            gate: MicGate::default(),
+            playback: Default::default(),
+            unmuted: Mutex::default(),
+            commands: None,
+            events,
+            task: tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = redial.send(());
+            }),
+        };
+        let (old, mut old_rx) = mpsc::unbounded_channel();
+        tx.send(Delivery::Ready(old, Hearing::Listening)).unwrap();
+        assert_eq!(call.recv().await, Some(VoiceEvent::Connected));
+        assert!(call.send(VoiceCommand::Unmute));
+        // Muting revokes the unmute before the worker reads either command.
+        let Some(VoiceCommand::Hold(press)) = old_rx.recv().await else {
+            panic!("unmute carries a permission");
+        };
+        assert!(press.is_held());
+        assert!(call.send(VoiceCommand::Mute));
+        assert!(!press.is_held());
+        assert!(matches!(old_rx.recv().await, Some(VoiceCommand::Mute)));
+        for silence in [VoiceCommand::Mute, VoiceCommand::Deafen(true)] {
+            assert!(call.send(VoiceCommand::Unmute));
+            let Some(VoiceCommand::Hold(next)) = old_rx.recv().await else {
+                panic!("unmute carries a permission");
+            };
+            assert!(next.is_held());
+            assert!(call.send(silence));
+            assert!(!next.is_held());
+            old_rx.recv().await;
+        }
+        assert!(call.send(VoiceCommand::Deafen(false)));
+        drop(old_rx);
+        assert!(call.send(VoiceCommand::Unmute));
+        let peer = VoicePeer {
+            sid: "sid".into(),
+            code: "member".into(),
+            microphone: RemoteMic::Open,
+            screen: RemoteScreen::None,
+        };
+        assert!(call.send(VoiceCommand::Volume {
+            peer: peer.clone(),
+            level: 1.5
+        }));
+        assert_eq!(call.level(&peer), 1.5);
+        // Muting one person for yourself never ends the call.
+        assert!(call.send(VoiceCommand::Volume {
+            peer: peer.clone(),
+            level: 0.0
+        }));
+        assert_eq!(call.level(&peer), 0.0);
+        tx.send(Delivery::Event(Box::new(VoiceEvent::Recovering)))
+            .unwrap();
+        let (new, mut new_rx) = mpsc::unbounded_channel();
+        tx.send(Delivery::Ready(new, Hearing::Deafened)).unwrap();
+        assert_eq!(call.try_recv(), Ok(VoiceEvent::Recovering));
+        assert!(call.commands.is_none());
+        assert_eq!(call.try_recv(), Ok(VoiceEvent::RestoredDeafened));
+        assert!(matches!(
+            new_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(call.send(VoiceCommand::Deafen(false)));
+        assert!(matches!(
+            new_rx.recv().await,
+            Some(VoiceCommand::Deafen(false))
+        ));
+        // The worker can be busy renewing access. No input may end the call.
+        for step in 0..500 {
+            assert!(call.send(VoiceCommand::Volume {
+                peer: peer.clone(),
+                level: f64::from(step) / 500.0,
+            }));
+        }
+        assert!(call.send(VoiceCommand::Mute));
+        for _ in 0..500 {
+            assert!(matches!(new_rx.try_recv(), Ok(VoiceCommand::Volume { .. })));
+        }
+        assert!(matches!(new_rx.try_recv(), Ok(VoiceCommand::Mute)));
+        drop(new_rx);
+        assert!(!call.send(VoiceCommand::Mute));
+        drop(call);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(result.await.is_err());
+    }
+
+    #[test]
+    fn new_and_reconnected_rosters_subscribe_only_to_remote_microphones() {
+        use lk::TrackSource::{Microphone, ScreenShare, ScreenShareAudio};
+        use lk::TrackType::{Audio, Video};
+        let fresh = || Roster {
+            local: "me".into(),
+            peers: Default::default(),
+        };
+        let track = |sid: &str, source: lk::TrackSource, kind: lk::TrackType| lk::TrackInfo {
+            sid: sid.into(),
+            source: source.into(),
+            r#type: kind.into(),
+            muted: true,
+            ..Default::default()
+        };
+        let mut participant = lk::ParticipantInfo {
+            sid: "remote".into(),
+            name: "clr-ABCD-EFGH".into(),
+            tracks: vec![
+                track("video", ScreenShare, Video),
+                track("system", ScreenShareAudio, Audio),
+                track("invalid", Microphone, Video),
+                track("mic", Microphone, Audio),
+            ],
+            ..Default::default()
+        };
+        let mut roster = fresh();
+        let local = lk::ParticipantInfo {
+            sid: "me".into(),
+            ..participant.clone()
+        };
+        assert_eq!(roster.update(vec![local, participant.clone()]), ["mic"]);
+        participant.tracks[3].muted = false;
+        assert!(roster.update(vec![participant.clone()]).is_empty());
+        assert_eq!(fresh().update(vec![participant.clone()]), ["mic"]);
+        participant.tracks.pop();
+        assert!(roster.update(vec![participant.clone()]).is_empty());
+        participant.tracks.push(track("late", Microphone, Audio));
+        assert_eq!(roster.update(vec![participant.clone()]), ["late"]);
+        participant.state = lk::participant_info::State::Disconnected.into();
+        assert!(roster.update(vec![participant]).is_empty());
+        assert!(roster.peer("remote").is_none());
+    }
+
+    #[test]
+    fn only_live_microphone_publications_open_the_remote_indicator() {
+        let mut track = lk::TrackInfo {
+            source: lk::TrackSource::Microphone.into(),
+            r#type: lk::TrackType::Audio.into(),
+            ..Default::default()
+        };
+        assert_eq!(RemoteMic::from_tracks(&[]), RemoteMic::Silent);
+        assert_eq!(
+            RemoteMic::from_tracks(std::slice::from_ref(&track)),
+            RemoteMic::Open
+        );
+        track.muted = true;
+        assert_eq!(
+            RemoteMic::from_tracks(std::slice::from_ref(&track)),
+            RemoteMic::Silent
+        );
+        track.muted = false;
+        track.source = lk::TrackSource::ScreenShareAudio.into();
+        assert_eq!(RemoteMic::from_tracks(&[track]), RemoteMic::Silent);
+    }
+
+    #[test]
+    fn only_unchanged_participants_keep_their_levels_across_recovery() {
+        let mut playback = Playback::default();
+        let peer = |sid: &str, code: &str| VoicePeer {
+            sid: sid.into(),
+            code: code.into(),
+            microphone: RemoteMic::Open,
+            screen: RemoteScreen::None,
+        };
+        let alice = peer("a", "alice");
+        for member in [alice.clone(), peer("b", "bob"), peer("c", "cara")] {
+            playback.remember(&VoiceCommand::Volume {
+                peer: member,
+                level: 0.0,
+            });
+        }
+        playback.remember(&VoiceCommand::Deafen(true));
+        let roster = Roster {
+            local: "me".into(),
+            peers: [alice, peer("b", "dan"), peer("d", "cara")]
+                .into_iter()
+                .map(|p| (p.sid.clone(), (p, Vec::new())))
+                .collect(),
+        };
+        playback.reconcile(&roster);
+        assert_eq!(playback.levels.len(), 1);
+        assert_eq!(playback.levels["a"].1, 0.0);
+        assert!(matches!(playback.hearing, Hearing::Deafened));
+        playback.remember(&VoiceCommand::Deafen(false));
+        assert!(matches!(playback.hearing, Hearing::Listening));
+    }
+
+    #[test]
+    fn only_matching_voice_pongs_before_deadline_rearm_the_heartbeat() {
+        let mut pulse = Heartbeat::default();
+        let now = Instant::now();
+        assert!(pulse.tick(now, 13).unwrap().is_some());
+        pulse.pong(now, 12);
+        assert!(pulse.tick(now, 14).unwrap().is_none());
+        pulse.pong(now, 13);
+        assert!(pulse.tick(now, 15).unwrap().is_some());
+        pulse.pong(now + WAIT, 15);
+        assert!(pulse.tick(now + WAIT, 16).is_err());
+    }
+    #[test]
+    fn a_pong_that_waited_for_a_slow_unmute_still_counts() {
+        let now = Instant::now();
+        let slow = Duration::from_secs(20);
+        let mut pulse = Heartbeat::default();
+        pulse.extend(slow);
+        assert!(pulse.tick(now, 7).unwrap().is_some());
+        pulse.extend(slow);
+        assert!(pulse.tick(now + slow, 8).unwrap().is_none());
+        pulse.pong(now + slow, 7);
+        assert!(pulse.tick(now + slow, 9).unwrap().is_some());
+        // The server still has to answer in its own time.
+        assert!(pulse.tick(now + slow + WAIT, 10).is_err());
+    }
+    #[test]
+    fn publisher_requires_its_own_acknowledgment_and_never_unmutes_on_a_stale_answer() {
+        let mut p = Publication::Announcing {
+            cid: "id".into(),
+            offer: "sdp".into(),
+            deadline: Instant::now() + WAIT,
+        };
+        assert!(p.activate().is_err());
+        assert!(p.published("old", "s".into()).is_err());
+        assert!(p.published("id", String::new()).is_err());
+        assert_eq!(p.published("id", "sid".into()).unwrap(), "sdp");
+        assert!(p.mute(false).is_err());
+        assert!(p.activate().is_err());
+        p.answered().unwrap();
+        assert!(p.answered().is_err());
+        p.activate().unwrap();
+        assert_eq!(p.mute(true).unwrap(), "sid");
+        assert!(p.activate().is_err());
+        assert_eq!(p.mute(false).unwrap(), "sid");
+    }
+    #[test]
+    fn a_mute_after_a_key_release_closes_nothing_and_stays_unanswered() {
+        let mut p = Publication::Announcing {
+            cid: "id".into(),
+            offer: "sdp".into(),
+            deadline: Instant::now() + WAIT,
+        };
+        assert!(p.close().is_none());
+        p.published("id", "sid".into()).unwrap();
+        assert!(p.close().is_none());
+        p.answered().unwrap();
+        assert!(p.close().is_none());
+        p.activate().unwrap();
+        // The release closes the track. The late Mute finds it silent.
+        assert_eq!(p.close().as_deref(), Some("sid"));
+        assert!(p.close().is_none());
+        p.mute(false).unwrap();
+        assert_eq!(p.close().as_deref(), Some("sid"));
+    }
+    #[test]
+    fn a_leave_that_asks_for_a_reconnection_enters_recovery() {
+        use lk::leave_request::Action;
+        let leave = |can_reconnect, action: Action| {
+            left(&lk::LeaveRequest {
+                can_reconnect,
+                action: action.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(leave(true, Action::Disconnect), LOST);
+        assert_eq!(leave(false, Action::Resume), LOST);
+        assert_eq!(leave(false, Action::Reconnect), LOST);
+        assert!(matches!(leave(false, Action::Disconnect), Failure::Stop(_)));
+    }
+
+    #[test]
+    fn a_busy_server_fails_only_the_unmute_and_keeps_the_call() {
+        use clarity_protocol::GroupError::*;
+        for error in [Unavailable, Conflict, RateLimited] {
+            assert!(matches!(renewed(Err(error)), Ok(None)));
+        }
+        assert!(matches!(renewed(Err(Forbidden)), Err(Failure::Stop(_))));
+        let other = GroupReply::Snapshot { groups: vec![] };
+        assert!(matches!(renewed(Ok(other)), Err(Failure::Stop(_))));
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: "soon".into(),
+        };
+        let reply = GroupReply::VoiceRefreshed {
+            ice,
+            server_timestamp: "now".into(),
+        };
+        assert!(matches!(renewed(Ok(reply)), Ok(Some(ice)) if ice.expires_at == "soon"));
+    }
+
+    #[test]
+    fn deafen_keeps_the_existing_sender_and_never_opens_one() {
+        let mut call = Call::<u32>::Listening;
+        call.deafen(true).unwrap();
+        assert!(matches!(call, Call::Deafened));
+        assert!(call.deafen(true).is_err());
+        call.deafen(false).unwrap();
+        assert!(matches!(call, Call::Listening));
+        call = Call::Sending(7);
+        call.deafen(true).unwrap();
+        assert!(matches!(call, Call::Paused(7)));
+        call.deafen(false).unwrap();
+        assert!(matches!(call, Call::Sending(7)));
+    }
+    #[test]
+    fn only_first_subscriber_connection_reports_listening() {
+        let mut call = Call::Joining(Instant::now());
+        assert!(call.connected());
+        assert!(!call.connected());
+        assert!(call.sender().is_err());
+    }
+}

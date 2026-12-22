@@ -54,7 +54,8 @@ export function FriendsRoute() {
           <p className="shell-panel__note">
             Your code is your key pair's public half, so Rotate makes a new key
             pair and the old code stops working. Friends you've added stay on
-            your list; people who added you will need your new code.
+            your list. People who added you will need your new code. Rotating
+            also loses access to your groups. Transfer ownership first.
           </p>
         </section>
 
@@ -171,7 +172,7 @@ function RotateButton({ onResult }: { onResult: (error: string | null) => void }
       className="shell-button shell-button--ghost"
       disabled={busy}
       onClick={() => {
-        if (!window.confirm('Rotate your friend code? This replaces your key pair and the old code stops working.')) return;
+        if (!window.confirm('Rotate your friend code? You will lose access to groups, including any you own. This replaces your key pair and the old code stops working.')) return;
         setBusy(true);
         onResult(null);
         void identityStore

@@ -1,6 +1,9 @@
 //! The hidden owner lives on its own message thread. Menu actions carry the room
-//! that opened the menu so a late selection cannot stop a replacement room.
+//! or group call that opened the menu so a late selection cannot stop a
+//! replacement.
+use crate::groups::{CallAction, CallStatus, Groups, Microphone};
 use crate::state::{AppState, Session};
+use clarity_identity::GroupAlerts;
 use clarity_protocol::SharingState;
 use std::{cell::RefCell, ptr::null_mut};
 use windows_sys::Win32::{
@@ -8,11 +11,70 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
+#[cfg(test)]
+#[path = "tray_windows_test.rs"]
+mod interactive;
+
 const CALLBACK: u32 = WM_APP + 42;
+/// What the icon, tooltip and menu describe. A room and a group call never
+/// run together. Room commands need the exact snapshot. Call commands only
+/// need the same call, so an unrelated microphone or share change cannot
+/// swallow a request to stop.
 #[derive(Clone, PartialEq, Eq)]
 enum Snapshot {
     Ready,
     Room(String, SharingState),
+    Call(CallStatus),
+}
+
+impl Snapshot {
+    fn tip(&self) -> String {
+        match self {
+            Self::Ready => "Clarity".into(),
+            Self::Room(_, SharingState::Live) => "Clarity · Sharing".into(),
+            Self::Room(_, SharingState::Paused) => "Clarity · Paused".into(),
+            Self::Room(_, SharingState::Idle) => "Clarity · Room open".into(),
+            Self::Call(call) => {
+                let microphone = match call.microphone {
+                    Microphone::Closed => "Microphone off",
+                    Microphone::Opening => "Starting microphone",
+                    Microphone::Live => "Microphone on",
+                };
+                let sharing = if call.sharing {
+                    " · Sharing screen"
+                } else {
+                    ""
+                };
+                format!("Clarity · In voice · {microphone}{sharing}")
+            }
+        }
+    }
+}
+
+const STOP_SHARING: i32 = 3;
+const MUTE_CALL: i32 = 10;
+const LEAVE_CALL: i32 = 11;
+
+fn call_menu(call: CallStatus) -> Vec<(i32, &'static str)> {
+    let mut items = Vec::new();
+    if call.microphone != Microphone::Closed {
+        items.push((MUTE_CALL, "Mute microphone"));
+    }
+    if call.sharing {
+        items.push((STOP_SHARING, "Stop sharing"));
+    }
+    items.push((LEAVE_CALL, "Leave voice"));
+    items
+}
+
+fn call_action(current: Option<CallStatus>, shown: CallStatus, id: i32) -> Option<CallAction> {
+    let current = current.filter(|call| call.id == shown.id)?;
+    match id {
+        MUTE_CALL if current.microphone != Microphone::Closed => Some(CallAction::Mute),
+        STOP_SHARING if current.sharing => Some(CallAction::StopShare),
+        LEAVE_CALL => Some(CallAction::Leave),
+        _ => None,
+    }
 }
 enum Action {
     Unavailable,
@@ -24,6 +86,7 @@ const RESTORE_ICON: u32 = WM_APP + 44;
 thread_local! {
     // SAFETY: RegisterWindowMessageW copies the terminated name during this call.
     static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    static ALERTS: std::cell::Cell<GroupAlerts> = const { std::cell::Cell::new(GroupAlerts::Off) };
     static MENU:RefCell<Option<Snapshot>>=const { RefCell::new(None) };
     static ACTION:RefCell<Option<std::sync::mpsc::Sender<Action>>> = const { RefCell::new(None) };
     static REPAINT:RefCell<Option<egui::Context>>=const { RefCell::new(None) };
@@ -128,6 +191,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         };
                         AppendMenuW(menu, MF_STRING, 6, wide(label).as_ptr());
                     }
+                }
+                if let Snapshot::Call(call) = &snapshot {
+                    for (id, label) in call_menu(*call) {
+                        AppendMenuW(menu, MF_STRING, id as usize, wide(label).as_ptr());
+                    }
+                }
+                match ALERTS.get() {
+                    GroupAlerts::Enabled => {
+                        AppendMenuW(menu, MF_STRING, 8, wide("Pause group alerts").as_ptr());
+                    }
+                    GroupAlerts::Quiet => {
+                        AppendMenuW(menu, MF_STRING, 9, wide("Resume group alerts").as_ptr());
+                    }
+                    GroupAlerts::Off => {}
                 }
                 AppendMenuW(menu, MF_STRING, 4, wide("Open Clarity").as_ptr());
                 if snapshot == Snapshot::Ready {
@@ -277,15 +354,7 @@ impl Owner {
             } else {
                 self.icon
             };
-            copy(
-                &mut data.szTip,
-                match snapshot {
-                    Snapshot::Ready => "Clarity",
-                    Snapshot::Room(_, SharingState::Live) => "Clarity · Sharing",
-                    Snapshot::Room(_, SharingState::Paused) => "Clarity · Paused",
-                    Snapshot::Room(_, SharingState::Idle) => "Clarity · Room open",
-                },
-            );
+            copy(&mut data.szTip, &snapshot.tip());
             if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 && Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                 // Never hide the application without a working way back.
                 DestroyWindow(self.owner);
@@ -316,6 +385,9 @@ impl Drop for Owner {
 }
 
 enum Update {
+    #[cfg(test)]
+    Observe(std::sync::mpsc::Sender<interactive::Event>),
+    Alerts(GroupAlerts),
     Room(Snapshot),
     Notify(String),
     Live {
@@ -327,6 +399,7 @@ enum Update {
 
 #[derive(Default)]
 pub struct Tray {
+    alerts: GroupAlerts,
     attendance: Attendance,
     last: Option<Snapshot>,
     worker: Option<Worker>,
@@ -364,6 +437,11 @@ impl Worker {
                         } else if msg.message == UPDATE {
                             while let Ok(update) = rx.try_recv() {
                                 match update {
+                                    #[cfg(test)]
+                                    Update::Observe(events) => {
+                                        interactive::observe(owner.owner, events)
+                                    }
+                                    Update::Alerts(mode) => ALERTS.set(mode),
                                     Update::Room(snapshot) => owner.sync(&ctx, snapshot),
                                     Update::Notify(message) => owner.notify(&message),
                                     Update::Live { name, code, room } => {
@@ -523,6 +601,16 @@ impl Tray {
     pub fn available(&self) -> bool {
         self.worker.is_some()
     }
+
+    /// Hiding never ends a call, so say where its controls went.
+    pub fn hide(&self, ctx: &egui::Context) {
+        if matches!(self.last, Some(Snapshot::Call(_))) {
+            self.notify(
+                "You are still in voice. Use the tray icon to mute, stop sharing or leave.".into(),
+            );
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
 }
 
 pub fn show(ctx: &egui::Context) {
@@ -531,7 +619,7 @@ pub fn show(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
-pub fn pump(state: &mut AppState, ctx: &egui::Context) {
+pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
     let room = state
         .session
         .hosting()
@@ -539,12 +627,14 @@ pub fn pump(state: &mut AppState, ctx: &egui::Context) {
             let open = view.open()?;
             (!open.closing).then(|| Snapshot::Room(open.room_id.clone(), open.share.sharing()))
         })
+        .or_else(|| groups.call().map(Snapshot::Call))
         .unwrap_or(Snapshot::Ready);
     let tray = &mut state.tray;
     if tray.last.as_ref() != Some(&room) {
         if let Some(worker) = &tray.worker {
             worker.send(Update::Room(room.clone()));
         } else {
+            tray.alerts = GroupAlerts::Off;
             tray.worker = Worker::start(ctx.clone(), room.clone());
         }
         tray.last = Some(room.clone());
@@ -578,6 +668,10 @@ pub fn pump(state: &mut AppState, ctx: &egui::Context) {
         tray.attendance = Attendance::Waiting;
     }
     let Some(worker) = &tray.worker else { return };
+    if tray.alerts != state.store.settings.group_alerts {
+        tray.alerts = state.store.settings.group_alerts;
+        worker.send(Update::Alerts(tray.alerts));
+    }
     if let Session::Hosting { link, .. } = &mut state.session
         && let Some(msg) = link.feedback.take()
     {
@@ -617,8 +711,23 @@ pub fn pump(state: &mut AppState, ctx: &egui::Context) {
         }
         Err(_) => return,
     };
+    if let Some(next) = alert_action(state.store.settings.group_alerts, id) {
+        state.set_group_alerts(next);
+        if state.alert_save.is_err() {
+            show(ctx);
+        }
+        ctx.request_repaint();
+        return;
+    }
     if id == 4 {
         show(ctx);
+        return;
+    }
+    if let Snapshot::Call(shown) = snapshot {
+        if let Some(action) = call_action(groups.call(), shown, id) {
+            groups.control_call(action);
+            ctx.request_repaint();
+        }
         return;
     }
     if room != snapshot {
@@ -668,5 +777,103 @@ fn cleanup_only_fires_once_after_the_last_viewer_of_this_room_leaves() {
         state.observe("a", 0, true, now);
         assert_eq!(state.observe(room, 0, auto, later), expected);
         assert_eq!(state.observe(room, 0, true, later), Change::None);
+    }
+}
+
+#[test]
+fn call_menu_only_offers_ways_to_send_less() {
+    let mut call = CallStatus {
+        id: uuid::Uuid::new_v4(),
+        microphone: Microphone::Closed,
+        sharing: false,
+    };
+    assert_eq!(call_menu(call), [(LEAVE_CALL, "Leave voice")]);
+    assert_eq!(
+        Snapshot::Call(call).tip(),
+        "Clarity · In voice · Microphone off"
+    );
+    call.microphone = Microphone::Opening;
+    assert_eq!(
+        call_menu(call),
+        [(MUTE_CALL, "Mute microphone"), (LEAVE_CALL, "Leave voice")]
+    );
+    assert_eq!(
+        call_action(Some(call), call, MUTE_CALL),
+        Some(CallAction::Mute)
+    );
+    call.microphone = Microphone::Live;
+    call.sharing = true;
+    assert_eq!(
+        call_menu(call),
+        [
+            (MUTE_CALL, "Mute microphone"),
+            (STOP_SHARING, "Stop sharing"),
+            (LEAVE_CALL, "Leave voice")
+        ]
+    );
+    assert_eq!(
+        Snapshot::Call(call).tip(),
+        "Clarity · In voice · Microphone on · Sharing screen"
+    );
+}
+
+#[test]
+fn tray_commands_follow_their_own_call_through_changes_but_never_a_later_one() {
+    let shown = CallStatus {
+        id: uuid::Uuid::new_v4(),
+        microphone: Microphone::Live,
+        sharing: true,
+    };
+    let muted = CallStatus {
+        microphone: Microphone::Closed,
+        ..shown
+    };
+    let stopped = CallStatus {
+        sharing: false,
+        ..shown
+    };
+    let later = CallStatus {
+        id: uuid::Uuid::new_v4(),
+        ..shown
+    };
+    for (id, action) in [
+        (MUTE_CALL, CallAction::Mute),
+        (STOP_SHARING, CallAction::StopShare),
+        (LEAVE_CALL, CallAction::Leave),
+    ] {
+        assert_eq!(call_action(Some(shown), shown, id), Some(action));
+        assert_eq!(call_action(Some(later), shown, id), None);
+        assert_eq!(call_action(None, shown, id), None);
+    }
+    assert_eq!(call_action(Some(muted), shown, MUTE_CALL), None);
+    assert_eq!(
+        call_action(Some(muted), shown, STOP_SHARING),
+        Some(CallAction::StopShare)
+    );
+    assert_eq!(call_action(Some(stopped), shown, STOP_SHARING), None);
+    assert_eq!(
+        call_action(Some(stopped), shown, LEAVE_CALL),
+        Some(CallAction::Leave)
+    );
+    for id in [1, 2, 5, 6, 7] {
+        assert_eq!(call_action(Some(shown), shown, id), None);
+    }
+}
+
+fn alert_action(mode: GroupAlerts, id: i32) -> Option<GroupAlerts> {
+    match (mode, id) {
+        (GroupAlerts::Enabled, 8) => Some(GroupAlerts::Quiet),
+        (GroupAlerts::Quiet, 9) => Some(GroupAlerts::Enabled),
+        _ => None,
+    }
+}
+
+#[test]
+fn stale_tray_commands_cannot_enable_alerts_or_reverse_a_newer_choice() {
+    use GroupAlerts::*;
+    assert_eq!(alert_action(Enabled, 8), Some(Quiet));
+    assert_eq!(alert_action(Quiet, 9), Some(Enabled));
+    for (mode, id) in [(Off, 8), (Off, 9), (Quiet, 8), (Enabled, 9), (Enabled, 4)] {
+        assert_eq!(alert_action(mode, id), None);
     }
 }

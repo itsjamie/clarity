@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useReducer, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
-import { inviteCopyTransition } from '../session/invite-copy-machine';
+import { useInviteCopy } from '@/hooks/use-invite-copy';
 import { Button } from '@/components/ui/button';
 import {
   PUBLIC_ROOM_VIEWERS,
@@ -60,7 +60,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   const identityDisplayName = useSessionState(identityStore).displayName;
   const now = useNow();
   const navigate = useNavigate();
-  const [copy, dispatchCopy] = useReducer(inviteCopyTransition, { kind: 'idle' });
+  const { copy, write, dismiss } = useInviteCopy();
   const [confirmClose, setConfirmClose] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>('chat');
   const { theatre, toggleTheatre } = useTheatreMode();
@@ -75,12 +75,6 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
   useEffect(() => {
     if (identityDisplayName) session.setDisplayName(identityDisplayName);
   }, [identityDisplayName, session]);
-
-  useEffect(() => {
-    if (copy.kind !== 'copied') return;
-    const timer = window.setTimeout(() => dispatchCopy({ kind: 'reset', request: copy.request }), 2_000);
-    return () => window.clearTimeout(timer);
-  }, [copy]);
 
   const { capture } = state;
   const ended = capture.kind === 'ended';
@@ -160,16 +154,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
     };
   });
 
-  const copyInvite = async () => {
-    const request = Symbol();
-    dispatchCopy({ kind: 'start', request });
-    try {
-      await navigator.clipboard.writeText(state.viewerUrl);
-      dispatchCopy({ kind: 'success', request });
-    } catch {
-      dispatchCopy({ kind: 'blocked', request });
-    }
-  };
+  const copyInvite = () => write(state.viewerUrl);
 
   const leaveRoom = () => {
     session.leave();
@@ -248,7 +233,7 @@ export function PresenterWorkspace(props: PresenterWorkspaceProps) {
           <input id="manual-invite" type="text" autoComplete="off" spellCheck={false} readOnly value={state.viewerUrl}
             onFocus={(event) => event.currentTarget.select()}
             onClick={(event) => event.currentTarget.select()} />
-          <Button onClick={() => dispatchCopy({ kind: 'reset', request: copy.request })}>Done</Button>
+          <Button onClick={dismiss}>Done</Button>
         </div>
       )}
       {confirmClose ? (

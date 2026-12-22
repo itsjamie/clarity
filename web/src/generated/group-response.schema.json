@@ -1,0 +1,755 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GroupResponse",
+  "type": "object",
+  "properties": {
+    "requestId": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "result": {
+      "$ref": "#/$defs/GroupResult"
+    }
+  },
+  "required": [
+    "requestId",
+    "result"
+  ],
+  "$defs": {
+    "Attachment": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "expiresAt": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "$ref": "#/$defs/FileKind"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "available"
+            }
+          },
+          "required": [
+            "type",
+            "kind",
+            "name",
+            "size",
+            "expiresAt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "expired"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "ChannelKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "voice"
+      ]
+    },
+    "ChannelMessage": {
+      "description": "A retained text-channel message. Opaque IDs are pagination cursors.\nAuthor is the selected account, never the underlying signing device.",
+      "type": "object",
+      "properties": {
+        "attachment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Attachment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "author": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "mentioned": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reactions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ReactionCount"
+          }
+        },
+        "reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplyPreview"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sentAt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "unread": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "author",
+        "body",
+        "sentAt"
+      ]
+    },
+    "DirectConversation": {
+      "type": "object",
+      "properties": {
+        "endedAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "peer": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/DirectState"
+        }
+      },
+      "required": [
+        "peer",
+        "state"
+      ]
+    },
+    "DirectState": {
+      "type": "string",
+      "enum": [
+        "incoming",
+        "outgoing",
+        "active",
+        "archived"
+      ]
+    },
+    "FileKind": {
+      "type": "string",
+      "enum": [
+        "png",
+        "jpeg",
+        "text"
+      ]
+    },
+    "GroupChannel": {
+      "type": "object",
+      "properties": {
+        "alertRevision": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ChannelKind"
+        },
+        "mentions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "notificationMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotificationMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unread": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind"
+      ]
+    },
+    "GroupError": {
+      "type": "string",
+      "enum": [
+        "invalid",
+        "forbidden",
+        "notFound",
+        "conflict",
+        "limitReached",
+        "invalidInvite",
+        "unavailable",
+        "rateLimited"
+      ]
+    },
+    "GroupInvite": {
+      "description": "Revocation metadata only. A snapshot never contains an invite token.",
+      "type": "object",
+      "properties": {
+        "expiresAt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "expiresAt"
+      ]
+    },
+    "GroupMember": {
+      "type": "object",
+      "properties": {
+        "blocked": {
+          "type": "boolean",
+          "default": false
+        },
+        "code": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean",
+          "default": false
+        },
+        "role": {
+          "$ref": "#/$defs/GroupRole"
+        },
+        "voiceChannelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "role"
+      ]
+    },
+    "GroupReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ack": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "hasOlder": {
+              "type": "boolean"
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ChannelMessage"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "messages"
+            }
+          },
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messages",
+            "hasOlder"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ice": {
+              "$ref": "#/$defs/IceConfiguration"
+            },
+            "serverTimestamp": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "voiceRefreshed"
+            }
+          },
+          "required": [
+            "type",
+            "serverTimestamp",
+            "ice"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "ice": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IceConfiguration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "serverTimestamp": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "voiceJoined"
+            }
+          },
+          "required": [
+            "type",
+            "token",
+            "channelId",
+            "groupId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "codes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "blocks"
+            }
+          },
+          "required": [
+            "type",
+            "codes"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "recoveryIssued"
+            }
+          },
+          "required": [
+            "type",
+            "token"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "publicKey": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "recovered"
+            }
+          },
+          "required": [
+            "type",
+            "publicKey"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "publicKeys": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "devices"
+            }
+          },
+          "required": [
+            "type",
+            "publicKeys"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groups": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/GroupSnapshot"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "snapshot"
+            }
+          },
+          "required": [
+            "type",
+            "groups"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groups": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/GroupSnapshot"
+              }
+            },
+            "inviteId": {
+              "type": "string"
+            },
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "inviteCreated"
+            }
+          },
+          "required": [
+            "type",
+            "groups",
+            "inviteId",
+            "token"
+          ]
+        }
+      ]
+    },
+    "GroupResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "reply": {
+              "$ref": "#/$defs/GroupReply"
+            },
+            "type": {
+              "type": "string",
+              "const": "ok"
+            }
+          },
+          "required": [
+            "type",
+            "reply"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/GroupError"
+            },
+            "type": {
+              "type": "string",
+              "const": "error"
+            }
+          },
+          "required": [
+            "type",
+            "error"
+          ]
+        }
+      ]
+    },
+    "GroupRole": {
+      "type": "string",
+      "enum": [
+        "owner",
+        "moderator",
+        "member"
+      ]
+    },
+    "GroupSnapshot": {
+      "type": "object",
+      "properties": {
+        "bans": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupChannel"
+          }
+        },
+        "direct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectConversation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "invites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupInvite"
+          }
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupMember"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "showPresence": {
+          "type": "boolean",
+          "default": false
+        },
+        "showVoice": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "voiceEnabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "channels",
+        "members",
+        "bans",
+        "invites"
+      ]
+    },
+    "IceConfiguration": {
+      "type": "object",
+      "properties": {
+        "expiresAt": {
+          "type": "string"
+        },
+        "iceServers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IceServer"
+          }
+        }
+      },
+      "required": [
+        "expiresAt",
+        "iceServers"
+      ]
+    },
+    "IceServer": {
+      "type": "object",
+      "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "urls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "urls"
+      ]
+    },
+    "NotificationMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "mentions",
+        "muted"
+      ]
+    },
+    "Reaction": {
+      "description": "At most one choice per account on each live message revision.",
+      "type": "string",
+      "enum": [
+        "like",
+        "love",
+        "laugh",
+        "celebrate",
+        "surprised"
+      ]
+    },
+    "ReactionCount": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "mine": {
+          "type": "boolean"
+        },
+        "reaction": {
+          "$ref": "#/$defs/Reaction"
+        }
+      },
+      "required": [
+        "reaction",
+        "count",
+        "mine"
+      ]
+    },
+    "ReplyPreview": {
+      "description": "Computed for each reader. Hidden targets reveal neither ID nor author.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "author": {
+              "type": "string"
+            },
+            "excerpt": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "visible"
+            }
+          },
+          "required": [
+            "kind",
+            "author",
+            "excerpt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unavailable"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    }
+  }
+}
