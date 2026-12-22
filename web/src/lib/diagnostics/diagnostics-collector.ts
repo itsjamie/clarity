@@ -44,11 +44,16 @@ export interface DiagnosticsExport {
 }
 
 // Error text can echo signaling input, SDP lines or local device names.
-const SENSITIVE_KEY = /secret|token|credential|password|sdp|candidate|address|ip|url|message$|name$|deviceLabel$|(?:peer|room|device|group|request)Id$|roomCode$/iu;
+const SENSITIVE_KEY = /secret|token|credential|password|sdp|candidate|address|ip|url|message$|name$|deviceLabel$|(?:room|device|group|request)Id$|roomCode$/iu;
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/gu;
 const IPV6 = /\b[\da-f]{0,4}(?::[\da-f]{0,4}){2,}\b/giu;
 
+const PEER_KEY = /peerId$/iu;
+
+/** Peer IDs become labels such as peer-1. One collector uses the same label
+ * for the same peer, so its events can be told apart without the ID. */
 export class DiagnosticsCollector {
+  readonly #peers = new Map<string, string>();
   readonly #events: DiagnosticEvent[] = [];
   readonly #maximumEvents: number;
 
@@ -60,7 +65,7 @@ export class DiagnosticsCollector {
     this.#events.push({
       at: new Date().toISOString(),
       type: sanitizeString(type),
-      details: sanitize(details),
+      details: this.#sanitize(details),
     });
     while (this.#events.length > this.#maximumEvents) this.#events.shift();
   }
@@ -69,24 +74,32 @@ export class DiagnosticsCollector {
     return {
       schemaVersion: 1,
       generatedAt: new Date().toISOString(),
-      context: sanitize(context) as Record<string, unknown>,
+      context: this.#sanitize(context) as Record<string, unknown>,
       events: this.#events.map((event) => ({ ...event })),
     };
   }
-}
 
-function sanitize(value: unknown): unknown {
-  if (typeof value === 'string') return sanitizeString(value);
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value;
-  if (Array.isArray(value)) return value.map(sanitize);
-  if (typeof value === 'object' && value !== null) {
-    const result: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(value)) {
-      result[key] = SENSITIVE_KEY.test(key) ? '[REDACTED]' : sanitize(child);
-    }
-    return result;
+  #peer(id: unknown): string {
+    if (typeof id !== 'string') return '[REDACTED]';
+    const label = this.#peers.get(id) ?? 'peer-' + (this.#peers.size + 1);
+    this.#peers.set(id, label);
+    return label;
   }
-  return undefined;
+
+  #sanitize(value: unknown): unknown {
+    if (typeof value === 'string') return sanitizeString(value);
+    if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value;
+    if (Array.isArray(value)) return value.map(child => this.#sanitize(child));
+    if (typeof value === 'object') {
+      const result: Record<string, unknown> = {};
+      for (const [key, child] of Object.entries(value)) {
+        result[key] = PEER_KEY.test(key) ? this.#peer(child)
+          : SENSITIVE_KEY.test(key) ? '[REDACTED]' : this.#sanitize(child);
+      }
+      return result;
+    }
+    return undefined;
+  }
 }
 
 function sanitizeString(value: string): string {

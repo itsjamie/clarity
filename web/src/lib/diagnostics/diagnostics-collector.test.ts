@@ -12,6 +12,18 @@ describe('sanitized diagnostics export', () => {
     expect(JSON.stringify(report)).not.toContain('private');
   });
 
+  it('labels each peer consistently without exposing its ID', () => {
+    const collector = new DiagnosticsCollector();
+    collector.record('peer.created', { peerId: 'secret-a' });
+    collector.record('peer.created', { peerId: 'secret-b' });
+    collector.record('peer.removed', { peerId: 'secret-a' });
+    const report = collector.export({ peers: [{ peerId: 'secret-b' }] });
+    expect(report.events.map(event => event.details)).toEqual([
+      { peerId: 'peer-1' }, { peerId: 'peer-2' }, { peerId: 'peer-1' },
+    ]);
+    expect(report.context).toEqual({ peers: [{ peerId: 'peer-2' }] });
+  });
+
   it('reports audio and video health without raw peer or device metadata', () => {
     const sample = {
       sampledAt: 0, candidatePath: 'direct' as const, bitrate: 1_200_000, roundTripTimeMs: 32,
