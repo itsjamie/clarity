@@ -1087,7 +1087,7 @@ mod tests {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                             assert!(!std::iter::from_fn(|| incoming.try_recv().ok())
                                 .any(|event| matches!(event, VoiceRxEvent::Audio { .. })));
-                            assert!(publisher.resume_silent());
+                            assert_eq!(publisher.resume_silent(), crate::Resumed::Ready);
                             assert!(publisher.open_gain());
                             allowed = true;
                         },

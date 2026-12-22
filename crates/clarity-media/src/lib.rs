@@ -54,7 +54,7 @@ mod voice_tx;
 pub use voice_rx::{PacketLoss, ScreenStats, VoiceOutput, VoiceReceiver, VoiceRxEvent};
 pub use voice_test::MicTest;
 pub use voice_tx::{
-    ScreenEncoder, ScreenEncoding, ScreenSender, VoiceInput, VoicePublisher, VoiceTxEvent,
+    Resumed, ScreenEncoder, ScreenEncoding, ScreenSender, VoiceInput, VoicePublisher, VoiceTxEvent,
 };
 
 #[cfg(windows)]

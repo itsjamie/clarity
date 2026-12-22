@@ -32,6 +32,16 @@ impl AudioDevice {
         &self.name
     }
 
+    /// A device that was unplugged after it was chosen.
+    #[cfg(test)]
+    pub(crate) fn missing() -> Self {
+        Self {
+            id: "clarity-missing-device".into(),
+            name: "Missing".into(),
+            factory: SOURCE,
+        }
+    }
+
     pub(crate) fn apply(&self, element: &gst::Element) -> Result<(), ()> {
         if element.factory().is_none_or(|f| f.name() != self.factory) {
             return Err(());

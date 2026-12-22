@@ -4,7 +4,7 @@ use crate::presence::{GroupSession, PresenceConfig};
 pub use clarity_media::{
     AudioDevice, MicTest, VoiceDevices, VoiceInput, VoiceOutput, VoiceProcessing,
 };
-use clarity_media::{VoicePublisher, VoiceReceiver, VoiceRxEvent, VoiceTxEvent};
+use clarity_media::{Resumed, VoicePublisher, VoiceReceiver, VoiceRxEvent, VoiceTxEvent};
 use clarity_protocol::{GroupCommand, GroupReply, IceConfiguration};
 use futures_util::{SinkExt, StreamExt};
 use livekit_protocol::{
@@ -1014,22 +1014,26 @@ impl Sender {
         send(socket, Out::Mute(lk::MuteTrackRequest { sid, muted: true })).await?;
         Ok(true)
     }
-    /// Reopen the microphone on a settled, silent sender. False means the
-    /// request ended first, and the sender stays silent.
+    /// Reopen the microphone on a settled, silent sender. The event tells the
+    /// UI the outcome. Muted means the request ended first. InputFailed means
+    /// a screen share has no usable microphone. Both leave the sender silent
+    /// and the share running, so another request can try again.
     async fn resume(
         &mut self,
         socket: &mut Socket,
         mode: Transmission,
-    ) -> std::result::Result<bool, Failure> {
+    ) -> std::result::Result<VoiceEvent, Failure> {
         if !mode.allowed() {
-            return Ok(false);
+            return Ok(VoiceEvent::Muted);
         }
-        if !self.media.resume_silent() {
-            return Err(Failure::Audio);
+        match self.media.resume_silent() {
+            Resumed::Ready => {}
+            Resumed::InputFailed => return Ok(VoiceEvent::InputFailed),
+            Resumed::Failed => return Err(Failure::Audio),
         }
         if !mode.open(&self.media) {
             self.media.set_muted(true);
-            return Ok(false);
+            return Ok(VoiceEvent::Muted);
         }
         let sid = self.state.mute(false)?;
         self.mode = mode;
@@ -1038,7 +1042,7 @@ impl Sender {
             Out::Mute(lk::MuteTrackRequest { sid, muted: false }),
         )
         .await?;
-        Ok(true)
+        Ok(VoiceEvent::Publishing)
     }
     async fn next(&mut self) -> Result<Input> {
         let receive = async {
@@ -1301,11 +1305,7 @@ async fn drive(
                     }
                     if let Call::Sending(sender) = &mut call {
                         if matches!(sender.state, Publication::Silent { .. }) {
-                            events.emit(if sender.resume(socket, mode).await? {
-                                VoiceEvent::Publishing
-                            } else {
-                                VoiceEvent::Muted
-                            });
+                            events.emit(sender.resume(socket, mode).await?);
                         } else if !sender.mode.queue(mode) {
                             events.emit(VoiceEvent::Muted);
                         }
@@ -1477,14 +1477,9 @@ async fn drive(
                     } else if matches!(sender.mode, Transmission::Queued(_)) {
                         let queued = std::mem::replace(&mut sender.mode, Transmission::Cancelled);
                         sender.mute(socket).await?;
-                        let opened = match queued {
+                        events.emit(match queued {
                             Transmission::Queued(next) => sender.resume(socket, *next).await?,
-                            _ => false,
-                        };
-                        events.emit(if opened {
-                            VoiceEvent::Publishing
-                        } else {
-                            VoiceEvent::Muted
+                            _ => VoiceEvent::Muted,
                         });
                     } else if sender.mode.open(&sender.media) {
                         events.emit(VoiceEvent::Publishing);

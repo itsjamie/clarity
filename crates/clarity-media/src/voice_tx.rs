@@ -77,8 +77,9 @@ pub struct VoicePublisher {
 /// A screen-first publisher negotiates with synthetic silence in Dormant.
 /// An explicit resume installs the requested microphone and becomes Configured.
 /// Muting stops the installed element without replacing the negotiated RTP
-/// sender. A failed replacement leaves it Dormant, and CaptureGate failure
-/// retires either state permanently.
+/// sender. A failed replacement puts the silence back and leaves it Dormant,
+/// so a later resume can try again. CaptureGate failure retires either state
+/// permanently.
 enum Source<E = gst::Element> {
     Dormant { silence: E, input: VoiceInput },
     Configured(E),
@@ -110,22 +111,57 @@ impl<E> Source<E> {
     }
 }
 
-/// Swap the silent element for the real input behind the same queue.
-fn replace_silence(
-    bin: &gst::Bin,
-    silence: &gst::Element,
-    input: &VoiceInput,
-) -> Result<gst::Element, ()> {
-    let source = gst::parse::launch(input.source()).map_err(|_| ())?;
-    input.configure(&source)?;
+/// Put one stopped source in front of the queue in place of another. Locked,
+/// so the new one starts only when asked to.
+fn swap_source(bin: &gst::Bin, old: &gst::Element, new: &gst::Element) -> Result<(), ()> {
     let queue = bin.by_name("input_queue").ok_or(())?;
-    silence.set_locked_state(true);
-    silence.set_state(gst::State::Null).map_err(|_| ())?;
-    silence.unlink(&queue);
-    bin.remove(silence).map_err(|_| ())?;
-    bin.add(&source).map_err(|_| ())?;
-    source.link(&queue).map_err(|_| ())?;
-    Ok(source)
+    old.set_locked_state(true);
+    old.set_state(gst::State::Null).map_err(|_| ())?;
+    if old.parent().is_some() {
+        old.unlink(&queue);
+        bin.remove(old).map_err(|_| ())?;
+    }
+    new.set_locked_state(true);
+    bin.add(new).map_err(|_| ())?;
+    new.link(&queue).map_err(|_| ())
+}
+
+/// The outcome of asking a silent publisher for its microphone. Ready has it
+/// running behind a closed gate. InputFailed could not start it but kept the
+/// publisher and any screen share, so another attempt is allowed. Failed
+/// means the publisher is retired.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Resumed {
+    Ready,
+    InputFailed,
+    Failed,
+}
+
+/// Watches a new source while it starts. Idle passes every error on. Opening
+/// claims the errors of that one source, and the first moves it to Refused,
+/// which keeps claiming them. Finish returns to Idle from either and reports
+/// whether the source started without an error.
+#[derive(Default, Debug, PartialEq, Eq)]
+enum Trial<E = gst::Object> {
+    #[default]
+    Idle,
+    Opening(E),
+    Refused(E),
+}
+
+impl<E: PartialEq> Trial<E> {
+    fn claims(&mut self, source: &E) -> bool {
+        *self = match std::mem::take(self) {
+            Self::Opening(e) if e == *source => Self::Refused(e),
+            other => other,
+        };
+        matches!(self, Self::Refused(e) if e == source)
+    }
+
+    fn finish(&mut self) -> bool {
+        matches!(std::mem::take(self), Self::Opening(_))
+    }
 }
 
 /// Silent starts muted. Only an explicit open can enter Open. Silence
@@ -156,6 +192,7 @@ struct Capture {
     bin: gst::Bin,
     failures: mpsc::UnboundedSender<VoiceTxEvent>,
     screens: Mutex<Vec<Weak<screen::Branch>>>,
+    trial: Mutex<Trial>,
 }
 
 impl Capture {
@@ -178,6 +215,11 @@ impl Capture {
     // to the branch that posted them. Retired branches cannot stop a new one.
     fn bus_error(&self, message: &gst::MessageRef) {
         if let Some(src) = message.src()
+            && self.trial.lock().expect("input trial").claims(src)
+        {
+            return;
+        }
+        if let Some(src) = message.src()
             && self
                 .screens
                 .lock()
@@ -189,6 +231,37 @@ impl Capture {
             return;
         }
         self.fail();
+    }
+
+    /// Start the requested input in place of the silence. Its errors end
+    /// only this attempt, which then puts the silence back.
+    fn try_input(
+        &self,
+        silence: &gst::Element,
+        input: &VoiceInput,
+    ) -> Result<gst::Element, Resumed> {
+        let source = gst::parse::launch(input.source()).map_err(|_| Resumed::InputFailed)?;
+        input
+            .configure(&source)
+            .map_err(|()| Resumed::InputFailed)?;
+        *self.trial.lock().expect("input trial") = Trial::Opening(source.clone().upcast());
+        let started = swap_source(&self.bin, silence, &source).is_ok() && {
+            source.set_locked_state(false);
+            source.sync_state_with_parent().is_ok()
+        };
+        let quiet = self.trial.lock().expect("input trial").finish();
+        if started && quiet {
+            return Ok(source);
+        }
+        // Stopping it can report more errors, which are still its own.
+        *self.trial.lock().expect("input trial") = Trial::Opening(source.clone().upcast());
+        let restored = swap_source(&self.bin, &source, silence);
+        self.trial.lock().expect("input trial").finish();
+        Err(if restored.is_ok() {
+            Resumed::InputFailed
+        } else {
+            Resumed::Failed
+        })
     }
 
     fn fail(&self) {
@@ -361,6 +434,7 @@ impl VoicePublisher {
             gate: Mutex::default(),
             failures: tx.clone(),
             screens: Mutex::default(),
+            trial: Mutex::default(),
         });
         if let Some((parent, echo)) = shared {
             {
@@ -669,30 +743,32 @@ impl VoicePublisher {
         self.capture.change(CaptureGate::Open)
     }
 
-    pub fn resume_silent(&self) -> bool {
+    pub fn resume_silent(&self) -> Resumed {
         if !self.capture.change(CaptureGate::Silent) {
-            return false;
+            return Resumed::Failed;
         }
         let mut source = self.source.lock().expect("voice input");
         let replaced = source
             .requested()
-            .map(|(silence, input)| replace_silence(&self.capture.bin, silence, input));
+            .map(|(silence, input)| self.capture.try_input(silence, input));
         match replaced {
-            None => {}
             Some(Ok(input)) => {
                 source.installed(input);
+                return Resumed::Ready;
             }
-            Some(Err(())) => {
+            Some(Err(Resumed::InputFailed)) => return Resumed::InputFailed,
+            Some(Err(_)) => {
                 self.capture.fail();
-                return false;
+                return Resumed::Failed;
             }
+            None => {}
         }
         source.element().set_locked_state(false);
         if source.element().sync_state_with_parent().is_err() {
             self.capture.fail();
-            return false;
+            return Resumed::Failed;
         }
-        true
+        Resumed::Ready
     }
 
     /// Gate any in-flight buffers before releasing the capture device. Only
@@ -706,7 +782,7 @@ impl VoicePublisher {
                 source.element().set_locked_state(false);
                 self.capture.fail();
             }
-        } else if self.resume_silent() {
+        } else if self.resume_silent() == Resumed::Ready {
             self.open_gain();
         }
     }
@@ -779,7 +855,7 @@ mod tests {
         assert!(offer.contains("msid:clarity-voice "));
         publisher.set_muted(true);
         publisher.retire();
-        assert!(!publisher.resume_silent());
+        assert_eq!(publisher.resume_silent(), Resumed::Failed);
         let source = publisher.source.lock().unwrap();
         assert!(matches!(*source, Source::Dormant { .. }));
         assert_eq!(source.element().factory().unwrap().name(), "audiotestsrc");
@@ -835,7 +911,7 @@ mod tests {
         publisher.set_muted(true);
         let silence = publisher.source.lock().unwrap().element().clone();
         let sender = publisher.peer.static_pad("sink_0").unwrap();
-        assert!(publisher.resume_silent());
+        assert_eq!(publisher.resume_silent(), Resumed::Ready);
         let source = publisher.source.lock().unwrap().element().clone();
         assert_ne!(source, silence);
         assert!(silence.parent().is_none());
@@ -844,9 +920,61 @@ mod tests {
         assert!(publisher.open_gain());
         publisher.set_muted(true);
         assert_eq!(source.current_state(), gst::State::Null);
-        assert!(publisher.resume_silent());
+        assert_eq!(publisher.resume_silent(), Resumed::Ready);
         assert_eq!(source, *publisher.source.lock().unwrap().element());
         assert_eq!(sender, publisher.peer.static_pad("sink_0").unwrap());
+    }
+
+    #[test]
+    fn a_trial_claims_only_the_errors_of_its_own_source() {
+        let mut trial = Trial::default();
+        assert!(!trial.claims(&1));
+        assert!(!trial.finish());
+        trial = Trial::Opening(1);
+        assert!(!trial.claims(&2));
+        assert!(trial.finish());
+        assert_eq!(trial, Trial::Idle);
+        trial = Trial::Opening(1);
+        assert!(trial.claims(&1));
+        assert!(trial.claims(&1));
+        assert!(!trial.claims(&2));
+        assert!(!trial.finish());
+        assert!(!trial.claims(&1));
+    }
+
+    #[tokio::test]
+    async fn an_unusable_microphone_restores_silence_and_keeps_the_publisher() {
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let missing = VoiceInput::Microphone {
+            device: Some(crate::AudioDevice::missing()),
+            processing: VoiceProcessing::OFF,
+        };
+        let (publisher, mut events) =
+            VoicePublisher::build(&ice, missing, false, None, true).unwrap();
+        publisher.offer().await.unwrap();
+        publisher.set_muted(true);
+        let silence = publisher.source.lock().unwrap().element().clone();
+        for _ in 0..2 {
+            assert_eq!(publisher.resume_silent(), Resumed::InputFailed);
+            let source = publisher.source.lock().unwrap();
+            assert!(matches!(*source, Source::Dormant { .. }));
+            assert_eq!(*source.element(), silence);
+            assert_eq!(silence.current_state(), gst::State::Null);
+            assert!(silence.static_pad("src").unwrap().is_linked());
+        }
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, VoiceTxEvent::Failed))
+        );
+        // The sender still works once an input is available.
+        if let Source::Dormant { input, .. } = &mut *publisher.source.lock().unwrap() {
+            *input = VoiceInput::TEST;
+        }
+        assert_eq!(publisher.resume_silent(), Resumed::Ready);
+        assert!(publisher.open_gain());
     }
 
     #[tokio::test]
@@ -872,7 +1000,7 @@ mod tests {
         gst::element_error!(source, gst::ResourceError::Read, ("synthetic device loss"));
         assert!(publisher.capture.gain.property::<bool>("mute"));
         assert!(!publisher.open_gain());
-        assert!(!publisher.resume_silent());
+        assert_eq!(publisher.resume_silent(), Resumed::Failed);
         assert!(publisher.capture.gain.property::<bool>("mute"));
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
