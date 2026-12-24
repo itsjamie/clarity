@@ -156,8 +156,6 @@ fn set_max_bitrate(encoder: &gst::Element, kbps: u32) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodecId {
     Av1,
-    H265,
-    H264,
     Vp9,
     Vp8,
 }
@@ -165,14 +163,12 @@ pub enum VideoCodecId {
 impl VideoCodecId {
     /// Every codec the engine knows, in the default preference order:
     /// hardware first by quality per bit, software last.
-    pub const ALL: [Self; 5] = [Self::Av1, Self::H265, Self::H264, Self::Vp9, Self::Vp8];
+    pub const ALL: [Self; 3] = [Self::Av1, Self::Vp9, Self::Vp8];
 
     /// The stable lowercase identifier settings persist.
     pub fn id(self) -> &'static str {
         match self {
             Self::Av1 => "av1",
-            Self::H265 => "h265",
-            Self::H264 => "h264",
             Self::Vp9 => "vp9",
             Self::Vp8 => "vp8",
         }
@@ -208,7 +204,7 @@ pub fn video_codec_inventory() -> Vec<VideoCodecCapability> {
     VideoCodecId::ALL
         .into_iter()
         .map(|id| {
-            let codec = VideoCodec::resolve(id);
+            let codec = VideoCodec::from_id(id);
             VideoCodecCapability {
                 codec: id,
                 hardware: codec.is_hardware(),
@@ -225,60 +221,14 @@ pub fn video_codec_inventory() -> Vec<VideoCodecCapability> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VideoCodec {
     Av1Nvenc,
-    H265Nvenc,
-    H264(H264Encoder),
     Vp9,
     Vp8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum H264Encoder {
-    Nvenc,
-    #[cfg(windows)]
-    MediaFoundation(&'static str),
-}
-
 impl VideoCodec {
-    fn resolve(id: VideoCodecId) -> Self {
-        #[cfg(windows)]
-        if id == VideoCodecId::H264 {
-            let nvenc = Self::H264(H264Encoder::Nvenc);
-            return if nvenc.is_available() {
-                nvenc
-            } else {
-                Self::media_foundation().unwrap_or(nvenc)
-            };
-        }
-        Self::from_id(id)
-    }
-
-    /// GStreamer exposes one factory per adapter and may also register a software MFT.
-    #[cfg(windows)]
-    fn media_foundation() -> Option<Self> {
-        static SELECTED: std::sync::OnceLock<Option<VideoCodec>> = std::sync::OnceLock::new();
-        *SELECTED.get_or_init(|| {
-            let mut candidates: Vec<_> = gst::Registry::get()
-                .features_by_plugin("mediafoundation")
-                .into_iter()
-                .filter_map(|feature| feature.downcast::<gst::ElementFactory>().ok())
-                .filter(|factory| factory.klass().split('/').any(|class| class == "Hardware"))
-                .map(|factory| factory.name())
-                .filter(|name| name.starts_with("mfh264") && name.ends_with("enc"))
-                .collect();
-            candidates.sort_by_key(|name| (name.as_str() != "mfh264enc", name.clone()));
-            candidates
-                .into_iter()
-                .map(|name| {
-                    let interned = gst::glib::Quark::from_str(name.as_str());
-                    Self::H264(H264Encoder::MediaFoundation(interned.as_str()))
-                })
-                .find(|codec| codec.probe_h264())
-        })
-    }
-
     /// Some drivers register an encoder even when the adapter cannot open it.
     /// Exercise the same encoder settings, browser profile and packetizer as a viewer.
-    fn probe_h264(self) -> bool {
+    fn probe_av1(self) -> bool {
         let Ok((chain, _)) = self.build_encode(2_000, 96) else {
             return false;
         };
@@ -321,8 +271,6 @@ impl VideoCodec {
     fn from_id(id: VideoCodecId) -> Self {
         match id {
             VideoCodecId::Av1 => Self::Av1Nvenc,
-            VideoCodecId::H265 => Self::H265Nvenc,
-            VideoCodecId::H264 => Self::H264(H264Encoder::Nvenc),
             VideoCodecId::Vp9 => Self::Vp9,
             VideoCodecId::Vp8 => Self::Vp8,
         }
@@ -336,10 +284,10 @@ impl VideoCodec {
         let ranked: Vec<Self> = if ranking.is_empty() {
             VideoCodecId::ALL
                 .iter()
-                .map(|id| Self::resolve(*id))
+                .map(|id| Self::from_id(*id))
                 .collect()
         } else {
-            ranking.iter().map(|id| Self::resolve(*id)).collect()
+            ranking.iter().map(|id| Self::from_id(*id)).collect()
         };
         let mut available: Vec<Self> = ranked
             .into_iter()
@@ -352,11 +300,6 @@ impl VideoCodec {
     }
 
     fn is_available(self) -> bool {
-        #[cfg(windows)]
-        if self == Self::H264(H264Encoder::Nvenc) {
-            static NVENC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            return *NVENC.get_or_init(|| self.probe_h264());
-        }
         self.required_elements()
             .iter()
             .all(|name| gst::ElementFactory::find(name).is_some())
@@ -366,8 +309,6 @@ impl VideoCodec {
     fn encoding_name(self) -> &'static str {
         match self {
             Self::Av1Nvenc => "AV1",
-            Self::H265Nvenc => "H265",
-            Self::H264(_) => "H264",
             Self::Vp9 => "VP9",
             Self::Vp8 => "VP8",
         }
@@ -381,10 +322,6 @@ impl VideoCodec {
     fn required_elements(self) -> &'static [&'static str] {
         match self {
             Self::Av1Nvenc => &["nvav1enc", "av1parse", "rtpav1pay"],
-            Self::H265Nvenc => &["nvh265enc", "h265parse", "rtph265pay"],
-            Self::H264(H264Encoder::Nvenc) => &["nvh264enc", "h264parse", "rtph264pay"],
-            #[cfg(windows)]
-            Self::H264(H264Encoder::MediaFoundation(_)) => &["h264parse", "rtph264pay"],
             Self::Vp9 => &["vp9enc", "rtpvp9pay"],
             Self::Vp8 => &["vp8enc", "rtpvp8pay"],
         }
@@ -395,7 +332,7 @@ impl VideoCodec {
     /// wants another format converts locally.
     fn raw_format(self) -> &'static str {
         match self {
-            Self::Av1Nvenc | Self::H265Nvenc | Self::H264(_) => "NV12",
+            Self::Av1Nvenc => "NV12",
             Self::Vp9 | Self::Vp8 => "I420",
         }
     }
@@ -495,65 +432,6 @@ impl VideoCodec {
             encoder.set_property("threads", 4i32);
         };
         let (encoder, middle): (gst::Element, Vec<gst::Element>) = match self {
-            Self::H264(backend) => {
-                let encoder = make(match backend {
-                    H264Encoder::Nvenc => "nvh264enc",
-                    #[cfg(windows)]
-                    H264Encoder::MediaFoundation(name) => name,
-                })?;
-                match backend {
-                    H264Encoder::Nvenc => configure_nvenc(&encoder),
-                    #[cfg(windows)]
-                    H264Encoder::MediaFoundation(_) => {
-                        encoder.set_property("low-latency", true);
-                        encoder.set_property_from_str("rc-mode", "pcvbr");
-                        self.set_rate(&encoder, initial_kbps, initial_kbps);
-                    }
-                }
-                // Constrain to the profile every browser and the native decoder
-                // accept; this drives the encoder's output before the parser.
-                let profile = gst::ElementFactory::make("capsfilter")
-                    .property(
-                        "caps",
-                        gst::Caps::builder("video/x-h264")
-                            .field("profile", "constrained-baseline")
-                            .build(),
-                    )
-                    .build()
-                    .map_err(|_| "`capsfilter` is unavailable".to_owned())?;
-                let parse = make("h264parse")?;
-                parse.set_property("config-interval", -1i32);
-                let pay = make("rtph264pay")?;
-                pay.set_property("pt", pt);
-                // Repeat SPS/PPS on every keyframe so a viewer that joins or
-                // recovers mid-stream can start decoding without waiting.
-                pay.set_property("config-interval", -1i32);
-                pay.set_property_from_str("aggregate-mode", "zero-latency");
-                (encoder, vec![profile, parse, pay])
-            }
-            Self::H265Nvenc => {
-                let encoder = make("nvh265enc")?;
-                configure_nvenc(&encoder);
-                // Main profile is the widest H.265 decode support (Safari's
-                // hardware path included); parse/payloader repeat VPS/SPS/PPS
-                // on keyframes for mid-stream joins, as with H.264.
-                let profile = gst::ElementFactory::make("capsfilter")
-                    .property(
-                        "caps",
-                        gst::Caps::builder("video/x-h265")
-                            .field("profile", "main")
-                            .build(),
-                    )
-                    .build()
-                    .map_err(|_| "`capsfilter` is unavailable".to_owned())?;
-                let parse = make("h265parse")?;
-                parse.set_property("config-interval", -1i32);
-                let pay = make("rtph265pay")?;
-                pay.set_property("pt", pt);
-                pay.set_property("config-interval", -1i32);
-                pay.set_property_from_str("aggregate-mode", "zero-latency");
-                (encoder, vec![profile, parse, pay])
-            }
             Self::Av1Nvenc => {
                 let encoder = make("nvav1enc")?;
                 configure_nvenc(&encoder);
@@ -596,26 +474,18 @@ impl VideoCodec {
     }
 }
 
-/// Group publishers use one upstream layer. Use the same constrained
-/// baseline profile, zero-latency settings and SPS/PPS repetition as guest
-/// rooms. Group calls negotiate their own RTP extensions.
-pub(super) fn group_h264_available() -> bool {
-    let codec = VideoCodec::resolve(VideoCodecId::H264);
+/// Confirm NVENC can produce AV1 RTP before advertising it to the group.
+pub(super) fn group_av1_available() -> bool {
+    let codec = VideoCodec::from_id(VideoCodecId::Av1);
     if !codec.is_available() {
         return false;
     }
-    #[cfg(not(windows))]
-    {
-        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*PROBED.get_or_init(|| codec.probe_h264()) {
-            return false;
-        }
-    }
-    true
+    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| codec.probe_av1())
 }
 
-pub(super) fn group_h264(kbps: u32) -> Option<Vec<gst::Element>> {
-    let (chain, encoder) = VideoCodec::resolve(VideoCodecId::H264)
+pub(super) fn group_av1(kbps: u32) -> Option<Vec<gst::Element>> {
+    let (chain, encoder) = VideoCodec::from_id(VideoCodecId::Av1)
         .build_encode(kbps, 102)
         .ok()?;
     if encoder
@@ -628,10 +498,9 @@ pub(super) fn group_h264(kbps: u32) -> Option<Vec<gst::Element>> {
         "caps",
         gst::Caps::builder("application/x-rtp")
             .field("media", "video")
-            .field("encoding-name", "H264")
+            .field("encoding-name", "AV1")
             .field("clock-rate", 90000i32)
             .field("payload", 102i32)
-            .field("packetization-mode", "1")
             .build(),
     );
     Some(chain)
@@ -3773,9 +3642,16 @@ pub(crate) fn build_source_head(
                 .property_from_str("pattern", "smpte")
                 .build()
                 .map_err(start_error)?;
-            let overlay = gst::ElementFactory::make("timeoverlay")
-                .build()
-                .map_err(start_error)?;
+            // The Windows package omits Pango and its Cairo dependency.
+            // The test pattern works without a timestamp.
+            let mut elements = vec![source];
+            if gst::ElementFactory::find("timeoverlay").is_some() {
+                elements.push(
+                    gst::ElementFactory::make("timeoverlay")
+                        .build()
+                        .map_err(start_error)?,
+                );
+            }
             let capsfilter = gst::ElementFactory::make("capsfilter")
                 .property(
                     "caps",
@@ -3790,7 +3666,8 @@ pub(crate) fn build_source_head(
                 )
                 .build()
                 .map_err(start_error)?;
-            Ok((vec![source, overlay, capsfilter], None))
+            elements.push(capsfilter);
+            Ok((elements, None))
         }
         SourceConfig::Idle => {
             let source = gst::ElementFactory::make("videotestsrc")
@@ -5020,19 +4897,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn media_foundation_encodes_browser_compatible_h264_on_a_capable_adapter() {
-        if !video_codec_inventory()
-            .iter()
-            .any(|row| row.codec == VideoCodecId::H264 && row.available)
-            || !gst::ElementFactory::find("mfh264enc")
-                .is_some_and(|factory| factory.klass().contains("Hardware"))
-        {
-            return;
-        }
-        assert!(VideoCodec::media_foundation().is_some());
-    }
     use crate::playback::{Playback, PlaybackConfig, PlaybackEvent};
     use clarity_protocol::IceConfiguration;
 

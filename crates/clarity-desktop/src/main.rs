@@ -3,7 +3,6 @@
 //! This renders the design's window chrome, sidebar, and screens. Screen
 //! content is presentational for now; the Room view is the seam where the real
 //! `clarity-client` sessions and live video will attach.
-
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
@@ -97,8 +96,22 @@ fn main() -> eframe::Result<()> {
     let background = cfg!(windows)
         && store.identity.is_some()
         && std::env::args_os().any(|arg| arg == "--background");
+    let icon = egui_extras::image::load_svg_bytes(
+        include_bytes!("../assets/clarity-logo.svg"),
+        &Default::default(),
+    )
+    .expect("bundled Clarity logo");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData {
+                width: icon.width() as u32,
+                height: icon.height() as u32,
+                rgba: icon
+                    .pixels
+                    .iter()
+                    .flat_map(|c| c.to_srgba_unmultiplied())
+                    .collect(),
+            })
             .with_inner_size([1360.0, 872.0])
             .with_min_inner_size([1040.0, 680.0])
             .with_decorations(false)
@@ -112,6 +125,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             configure_style(&cc.egui_ctx, &Palette::clarity());
             let mut state = AppState::new(store);
             if crate::development_env("CLARITY_SEED_DEMO").is_some() {
@@ -145,7 +159,20 @@ fn main() -> eframe::Result<()> {
             }
             // Last, so a scene can place overlays and tabs over seeded state.
             if let Some(scene) = crate::development_env("CLARITY_SCENE") {
-                app.state.apply_scene(&scene.to_string_lossy());
+                let spec = scene.to_string_lossy();
+                app.state.apply_scene(if spec == "groups.empty" {
+                    "groups"
+                } else {
+                    &spec
+                });
+                if app.offline_mode()
+                    && crate::development_env("CLARITY_SEED_DEMO").is_some()
+                    && let Some(identity) = &app.state.store.identity
+                    && (scene == "groups" || scene == "groups.empty")
+                {
+                    app.groups
+                        .seed_preview(identity.friend_code(), scene == "groups");
+                }
             }
             Ok(Box::new(app))
         }),
@@ -467,6 +494,16 @@ impl eframe::App for ClarityApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drive_presence(ctx);
+        if !self.offline_mode()
+            && let Some(rt) = self.runtime.as_ref()
+        {
+            self.groups.load_icons(
+                ctx,
+                &self.state.store,
+                rt.handle(),
+                self.state.on_screen(Screen::Home),
+            );
+        }
         if !matches!(
             self.state.mode,
             Mode::Main {
@@ -642,6 +679,9 @@ impl eframe::App for ClarityApp {
                             .as_ref()
                             .filter(|_| !self.offline_mode())
                             .map(|rt| rt.handle());
+                        let key = egui::Id::new("quick-reactions");
+                        let prefs = self.state.store.settings.quick_reactions;
+                        ui.data_mut(|d| d.insert_temp(key, prefs));
                         self.groups.show(
                             ui,
                             &self.pal,
@@ -650,6 +690,14 @@ impl eframe::App for ClarityApp {
                             matches!(self.state.session, Session::None),
                             jump.as_ref(),
                         );
+                        if let Some(next) = ui.data(|d| d.get_temp::<[bool; 5]>(key))
+                            && next != prefs
+                        {
+                            self.state.store.settings.quick_reactions = next;
+                            if self.state.store.persist_settings().is_err() {
+                                ui.label("Could not save quick reactions.");
+                            }
+                        }
                     }
                     Screen::Settings => screens::settings(ui, &self.pal, &mut self.state),
                 },
@@ -971,7 +1019,27 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
 fn configure_style(ctx: &egui::Context, pal: &Palette) {
     use egui::{FontFamily, FontId, TextStyle};
     ctx.all_styles_mut(|style| {
-        style.visuals.dark_mode = true;
+        style.visuals = egui::Visuals::dark();
+        let widgets = &mut style.visuals.widgets;
+        widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, pal.border);
+        widgets.noninteractive.fg_stroke.color = pal.text_muted;
+        for (widget, fill, edge) in [
+            (&mut widgets.inactive, pal.raised, pal.border),
+            (
+                &mut widgets.hovered,
+                ui::lighten(pal.raised, 0.06),
+                pal.border_strong,
+            ),
+            (&mut widgets.active, pal.accent_dim, pal.accent),
+            (&mut widgets.open, pal.accent_wash, pal.accent_dim),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.bg_stroke = egui::Stroke::new(1.0, edge);
+            widget.fg_stroke.color = pal.text_bright;
+            widget.corner_radius = egui::CornerRadius::same(theme::CONTROL_RADIUS);
+            widget.expansion = 0.0;
+        }
         style.visuals.override_text_color = Some(pal.text);
         style.visuals.window_fill = pal.window;
         style.visuals.panel_fill = pal.window;
@@ -979,16 +1047,13 @@ fn configure_style(ctx: &egui::Context, pal: &Palette) {
         style.visuals.selection.bg_fill = pal.accent_dim;
         style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, pal.accent);
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.text_styles = [
-            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-            (
-                TextStyle::Button,
-                FontId::new(12.5, FontFamily::Proportional),
-            ),
+            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(13.0, theme::medium())),
             (
                 TextStyle::Small,
-                FontId::new(11.0, FontFamily::Proportional),
+                FontId::new(12.5, FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,

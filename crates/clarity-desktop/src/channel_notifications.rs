@@ -131,7 +131,7 @@ fn suffix(draft: &str, code: &str) -> Option<String> {
         " "
     };
     let text = format!("{pad}@{code} ");
-    (draft.len() + text.len() <= 1500).then_some(text)
+    (draft.len() + text.len() <= super::channel_chat::MAX_MESSAGE_BYTES).then_some(text)
 }
 
 pub(super) fn picker(
@@ -258,7 +258,7 @@ pub(super) mod tests {
         let code = "clr-ABCD-EFGH";
         assert_eq!(suffix("hi", code).as_deref(), Some(" @clr-ABCD-EFGH "));
         assert_eq!(suffix("hi\n", code).as_deref(), Some("@clr-ABCD-EFGH "));
-        assert!(suffix(&"a".repeat(1484), code).is_some());
-        assert!(suffix(&"a".repeat(1485), code).is_none());
+        assert!(suffix(&"a".repeat(3056), code).is_some());
+        assert!(suffix(&"a".repeat(3057), code).is_none());
     }
 }

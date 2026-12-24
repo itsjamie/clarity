@@ -970,7 +970,7 @@ microphone, then starts and stops two shares with a separate 880 Hz Opus
 track. Each stop must remove the viewer and the Watch button.
 Chromium matches the live video track to its inbound RTP
 statistics and checks the actual decoded codec for each share.
-Set `CLARITY_EXPECT_H264=1` on a hardware runner to require H.264
+Set `CLARITY_EXPECT_AV1=1` on a hardware runner to require AV1
 for every Auto share. Chromium checks decoded sound on playing elements, turns the
 screen volume down and up, pauses and resumes, then stops the share.
 The 440 Hz microphone must stay audible when the screen is silent.
@@ -984,7 +984,7 @@ runs twelve offers on one publisher. It checks at most two video sections
 and two audio sections, fresh track IDs, cancellation before the first
 frame and decoded video after a software retry. A second injected
 encoder fault after negotiation must leave the microphone usable. A separate video
-section per codec avoids LiveKit interpreting a VP8 restart as H.264.
+section per codec avoids LiveKit interpreting a VP8 restart as AV1.
 After a stop the publisher offers receive-only with no source identifiers.
 The publisher has no subscriptions. The subscriber transport handles all
 playback. The [Pion fork used by the lab](https://github.com/livekit/webrtc-pion/blob/v4.2.25-warp.5/peerconnection.go#L1312-L1322)

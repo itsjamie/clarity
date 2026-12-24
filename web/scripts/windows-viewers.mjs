@@ -118,8 +118,8 @@ try {
     const after = await Promise.all(pages.map(sample));
     const viewers = after.map((row, i) => {
       if (row.id !== before[i].id || row.decoded <= before[i].decoded) throw new Error('Viewer video stalled or restarted.');
-      if (row.width !== 2560 || row.height !== 1440 || row.codec !== 'video/H264') {
-        throw new Error('Expected 1440p H.264, received ' + JSON.stringify(row));
+      if (row.width !== 2560 || row.height !== 1440 || row.codec !== 'video/AV1') {
+        throw new Error('Expected 1440p AV1, received ' + JSON.stringify(row));
       }
       return { codec: row.codec, width: row.width, height: row.height,
         framesDecoded: row.decoded - before[i].decoded, framesDropped: row.dropped - before[i].dropped };

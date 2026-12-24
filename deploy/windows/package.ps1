@@ -37,7 +37,7 @@ if ($SelfSign) {
 $work = $null
 Push-Location $repo
 try {
-    cargo build --release --locked -p clarity-desktop -p clarity-client
+    cargo build --release --locked -p clarity-desktop -p clarity-client -p clarity-launcher
     if ($LASTEXITCODE) { throw 'Release build failed.' }
     $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
     $version = ($metadata.packages | Where-Object name -eq clarity-desktop).version
@@ -45,16 +45,13 @@ try {
     $out = (New-Item -Force -ItemType Directory "$target\windows-package").FullName
     $work = (New-Item -ItemType Directory "$out\stage-$([guid]::NewGuid())").FullName
     $stage = (New-Item -ItemType Directory "$work\payload").FullName
-    foreach ($dir in 'bin','lib\gstreamer-1.0','share','Assets') {
+    foreach ($dir in 'bin','share\licenses','Assets') {
         New-Item -ItemType Directory "$stage\$dir" | Out-Null
     }
-    Copy-Item "$target\release\clarity.exe","$target\release\clarity-gui.exe","$gst\bin\*.dll","$($crt.FullName)\*.dll" "$stage\bin"
-    # The Python plugin loader requires an external Python runtime. Clarity uses native plugins.
-    Copy-Item "$gst\lib\gstreamer-1.0\*.dll" "$stage\lib\gstreamer-1.0" -Exclude gstpython.dll
-    Copy-Item "$gst\libexec\gstreamer-1.0\gst-plugin-scanner.exe" "$stage\bin"
+    Copy-Item "$target\release\clarity.exe","$target\release\clarity-gui.exe","$target\release\clarity-launcher.exe","$($crt.FullName)\*.dll" "$stage\bin"
     Copy-Item "$repo\LICENSE" $stage
-    Copy-Item "$gst\etc" $stage -Recurse
-    Copy-Item "$gst\share\licenses","$gst\share\fontconfig" "$stage\share" -Recurse
+    Copy-Item "$gst\share\licenses\dump-versions\LGPL-2.1-or-later.txt","$repo\deploy\windows\GStreamer.txt" "$stage\share\licenses"
+    Copy-Item "$repo\crates\clarity-desktop\assets\fonts\NotoEmoji-OFL.txt" "$stage\share\licenses"
     Copy-Item "$repo\crates\clarity-desktop\assets\clarity-logo.svg" "$stage\Assets\source.svg"
     Push-Location "$stage\Assets"
     try {

@@ -626,7 +626,7 @@ impl VoicePublisher {
                     continue;
                 };
                 let stream = match source {
-                    "clarity-h264" | "clarity-screen" => "clarity-screen",
+                    "clarity-av1" | "clarity-screen" => "clarity-screen",
                     "clarity-sound" => "clarity-sound",
                     _ => continue,
                 };
@@ -639,22 +639,6 @@ impl VoicePublisher {
                 }
             }
         }
-        // SPS/PPS travel in-band on every keyframe. Use the interoperable
-        // constrained-baseline mapping on the wire. With encoder-specific
-        // sprop parameters the SFU can select only VP8 on a mixed offer.
-        const BASELINE: &str =
-            "102 packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1";
-        for media in message.medias_mut().filter(|m| m.media() == Some("video")) {
-            let fmtp = media.attributes().position(|attr| {
-                attr.key() == "fmtp" && attr.value().is_some_and(|v| v.starts_with("102 "))
-            });
-            if let Some(index) = fmtp {
-                media
-                    .remove_attribute(index as u32)
-                    .map_err(|_| SDP_ERROR)?;
-                media.add_attribute("fmtp", Some(BASELINE));
-            }
-        }
         // LiveKit negotiates the bundled video payload map from the first
         // video line, even after it stops. Preserve the active format first
         // and offer the other supported format for future screen switches.
@@ -662,10 +646,9 @@ impl VoicePublisher {
             .medias_mut()
             .find(|media| media.media() == Some("video"))
         {
-            if !video.formats().any(|pt| pt == "102") && crate::broadcast::group_h264_available() {
+            if !video.formats().any(|pt| pt == "102") && crate::broadcast::group_av1_available() {
                 video.add_format("102");
-                video.add_attribute("rtpmap", Some("102 H264/90000"));
-                video.add_attribute("fmtp", Some(BASELINE));
+                video.add_attribute("rtpmap", Some("102 AV1/90000"));
                 video.add_attribute("rtcp-fb", Some("102 nack pli"));
             }
             if !video.formats().any(|pt| pt == "96")

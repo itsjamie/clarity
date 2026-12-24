@@ -255,9 +255,10 @@ fn block_filters_both_signers_and_accounts_before_paging_without_preventing_shar
 fn invalid_body_nonce_voice_and_cross_group_channel_are_rejected() {
     let mut db = Store::memory();
     let chat = Channel::create(&mut db);
-    for body in [" ", "\t\n", "a\0b", "a\rb", &"a".repeat(1501)] {
+    for body in [" ", "\t\n", "a\0b", "a\rb", &"a".repeat(3073)] {
         assert_eq!(db.act(1, chat.post(body)), Err(GroupError::Invalid));
     }
+    db.act(1, chat.post(&"é".repeat(1536))).unwrap();
     let mut bad = chat.post("text");
     if let PostMessage { nonce, .. } = &mut bad {
         nonce.clear();
@@ -637,19 +638,19 @@ fn snapshot_upgrade_failure_and_rollback_keep_v14_history_and_access() {
     let archive = dir.join("pre-upgrade.db");
     let retry = dir.join("retry.db");
     let rollback = dir.join("rollback.db");
-    let mut db = Store::open(&live).unwrap();
+    // Seed through v15 so posting works with the original body constraint.
+    let conn = Connection::open(&live).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    for migration in &MIGRATIONS[..15] {
+        conn.execute_batch(migration).unwrap();
+    }
+    let mut db = Store(conn, 1000);
     let chat = Channel::create(&mut db);
     db.add(2, &chat.group);
     db.act(1, chat.post("prior version")).unwrap();
     let history = db.act(2, chat.history(None)).unwrap();
     db.0.execute_batch(
         "DROP TRIGGER clear_attachment; DROP TABLE attachments;
-DROP TRIGGER cancel_blocked_requests;
-CREATE TRIGGER cancel_blocked_requests AFTER INSERT ON blocks BEGIN
-    DELETE FROM direct_requests WHERE
-        (NEW.account=recipient AND NEW.target IN (sender,signer)) OR
-        (NEW.account IN (sender,signer) AND NEW.target=recipient);
-END;
 PRAGMA user_version=14;",
     )
     .unwrap();

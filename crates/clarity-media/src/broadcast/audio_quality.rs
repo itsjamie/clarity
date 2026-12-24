@@ -583,8 +583,8 @@ async fn audio_transport_disruption() {
 async fn audio_under_encoder_load() {
     if !super::video_codec_inventory()
         .iter()
-        .any(|c| c.codec == VideoCodecId::H264 && c.available && c.hardware)
-        || gst::ElementFactory::find("nvh264enc").is_none()
+        .any(|c| c.codec == VideoCodecId::Av1 && c.available && c.hardware)
+        || gst::ElementFactory::find("nvav1enc").is_none()
     {
         eprintln!("skipping: NVENC unavailable");
         return;
@@ -598,9 +598,9 @@ async fn audio_under_encoder_load() {
     let mut call = Call::start().await;
     let mut loads = Vec::new();
     for encoder in [
-        "nvh264enc",
-        "nvh264enc",
-        "nvh264enc",
+        "nvav1enc",
+        "nvav1enc",
+        "nvav1enc",
         "vp8enc deadline=1 threads=4",
         "vp8enc deadline=1 threads=4",
     ] {

@@ -259,7 +259,8 @@ pub(super) type Panel = Call<Session>;
 /// Muted or Deafened. Audio loss retires the session in AudioUnavailable
 /// until dismissal or a new muted join. Other failure, denial or loss
 /// of the voice destination in a roster enters Ended even while joining.
-/// Leave always returns to Idle. Switching detaches the current session before joining
+/// Leave always returns to Idle. Sidebar and inline Join/Switch share the same
+/// destination checks. Switching detaches the current session before joining
 /// a different channel. A deafened switch restores Deafened. Each session owns
 /// its receiver, so late events cannot affect a later join. No terminal states.
 #[derive(Default)]
@@ -654,98 +655,118 @@ impl Panel {
                 Some(("Retry microphone", Action::Unmute)),
             ),
         };
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong(&self.session().expect("active call").label);
-            let selectable = matches!(self, Self::Muted(_) | Self::InputFailed(_));
-            let pending = matches!(self, Self::Joining(_) | Self::Recovering(_));
-            let session = self.session().expect("active call");
-            let talk = &mut session.talk;
-            if !pending && (selectable || talk.enabled()) {
-                talk.controls(ui, &session.runtime);
-            }
-            let button = button.filter(|(_, action)| {
-                (!talk.enabled() || matches!(action, Action::Undeafen))
-                    && !(session.share.starting() && matches!(action, Action::Unmute))
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(status);
-                let action =
-                    button.and_then(|(label, action)| ui.button(label).clicked().then_some(action));
-                let action =
-                    if matches!(self, Self::Muted(_) | Self::Live(_) | Self::InputFailed(_))
-                        && ui.button("Deafen").clicked()
+        egui::Frame::NONE
+            .fill(pal.card)
+            .inner_margin(egui::Margin::symmetric(22, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                ui.spacing_mut().interact_size.y = 30.0;
+                let selectable = matches!(self, Self::Muted(_) | Self::InputFailed(_));
+                let pending = matches!(self, Self::Joining(_) | Self::Recovering(_));
+                let session = self.session().expect("active call");
+                let talk = &mut session.talk;
+                let label = session.label.clone();
+                let button = button.filter(|(_, action)| {
+                    (!talk.enabled() || matches!(action, Action::Undeafen))
+                        && !(session.share.starting() && matches!(action, Action::Unmute))
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(crate::ui::heading(label, 16.0, pal.text_bright));
+                    ui.label(crate::ui::text(
+                        status,
+                        14.0,
+                        if pending { pal.amber } else { pal.text },
+                    ));
+                    let action = button
+                        .and_then(|(label, action)| ui.button(label).clicked().then_some(action));
+                    let action =
+                        if matches!(self, Self::Muted(_) | Self::Live(_) | Self::InputFailed(_))
+                            && ui.button("Deafen").clicked()
+                        {
+                            Some(Action::Deafen)
+                        } else {
+                            action
+                        };
+                    if let Some(action) = action
+                        && let Some(command) = self.transition(action)
+                        && !self.session().expect("pending command").call.send(command)
                     {
-                        Some(Action::Deafen)
-                    } else {
-                        action
-                    };
-                if let Some(action) = action
-                    && let Some(command) = self.transition(action)
-                    && !self.session().expect("pending command").call.send(command)
+                        self.transition(Action::Event(VoiceEvent::Ended));
+                    }
+                    if ui
+                        .button(crate::ui::strong("Leave voice", 14.0, pal.red))
+                        .clicked()
+                    {
+                        self.leave();
+                    }
+                });
+                if pending {
+                    return;
+                }
+                if let Some(session) = self.session()
+                    && (selectable || session.talk.enabled())
+                {
+                    session.talk.controls(ui, &session.runtime);
+                }
+                let listening = !matches!(
+                    self,
+                    Self::Deafening(_) | Self::Deafened(_) | Self::Restoring(_)
+                );
+                let stable = matches!(
+                    self,
+                    Self::Live(_) | Self::Muted(_) | Self::InputFailed(_) | Self::Deafened(_)
+                );
+                if let Some(session) = self.session()
+                    && let Some(command) = session.share.show(ui, &session.runtime, stable)
+                    && !session.call.send(command)
                 {
                     self.transition(Action::Event(VoiceEvent::Ended));
-                }
-                if ui.button("Leave voice").clicked() {
-                    self.leave();
-                }
-            });
-            if pending {
-                return;
-            }
-            let listening = !matches!(
-                self,
-                Self::Deafening(_) | Self::Deafened(_) | Self::Restoring(_)
-            );
-            let stable = matches!(
-                self,
-                Self::Live(_) | Self::Muted(_) | Self::InputFailed(_) | Self::Deafened(_)
-            );
-            if let Some(session) = self.session()
-                && let Some(command) = session.share.show(ui, &session.runtime, stable)
-                && !session.call.send(command)
-            {
-                self.transition(Action::Event(VoiceEvent::Ended));
-                return;
-            }
-            if let Some(session) = self.session()
-                && !session.peers.is_empty()
-            {
-                let Some(watching) =
-                    screens::gallery(ui, &mut session.peers, |command| session.call.send(command))
-                else {
-                    self.transition(Action::Event(VoiceEvent::Ended));
                     return;
-                };
-                let sent = egui::ScrollArea::vertical()
-                    .id_salt("voice-participants")
-                    .max_height(128.0)
-                    .show(ui, |ui| {
-                        for peer in &mut session.peers {
-                            let request = ui
-                                .push_id(peer.member.sid.clone(), |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let volume = peer.controls(ui, listening);
-                                        screens::controls(ui, &peer.member, watching < WATCH_LIMIT)
-                                            .or(volume)
-                                    })
-                                    .inner
-                                })
-                                .inner;
-                            if let Some(command) = request
-                                && !session.call.send(command)
-                            {
-                                return false;
-                            }
-                        }
-                        true
-                    })
-                    .inner;
-                if !sent {
-                    self.transition(Action::Event(VoiceEvent::Ended));
                 }
-            }
-            ui.small("Leaving Groups ends voice. The voice server can access audio and video.");
-        });
+                if let Some(session) = self.session()
+                    && !session.peers.is_empty()
+                {
+                    let Some(watching) = screens::gallery(ui, &mut session.peers, |command| {
+                        session.call.send(command)
+                    }) else {
+                        self.transition(Action::Event(VoiceEvent::Ended));
+                        return;
+                    };
+                    let sent = egui::ScrollArea::vertical()
+                        .id_salt("voice-participants")
+                        .max_height(128.0)
+                        .show(ui, |ui| {
+                            for peer in &mut session.peers {
+                                let request = ui
+                                    .push_id(peer.member.sid.clone(), |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let volume = peer.controls(ui, listening);
+                                            screens::controls(
+                                                ui,
+                                                &peer.member,
+                                                watching < WATCH_LIMIT,
+                                            )
+                                            .or(volume)
+                                        })
+                                        .inner
+                                    })
+                                    .inner;
+                                if let Some(command) = request
+                                    && !session.call.send(command)
+                                {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .inner;
+                    if !sent {
+                        self.transition(Action::Event(VoiceEvent::Ended));
+                    }
+                }
+                ui.small("Leaving Groups ends voice. The voice server can access audio and video.");
+            });
     }
 }
 

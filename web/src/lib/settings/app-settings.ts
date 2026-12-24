@@ -78,7 +78,7 @@ export function loadAppSettings(
         ? candidate.forceRelay
         : DEFAULT_SETTINGS.forceRelay,
       codecMode: candidate.codecMode === 'AV1' || candidate.codecMode === 'VP9' ||
-        candidate.codecMode === 'VP8' || candidate.codecMode === 'H264'
+        candidate.codecMode === 'VP8'
         ? candidate.codecMode : DEFAULT_SETTINGS.codecMode,
       qualityStrategy: candidate.qualityStrategy === 'fixed' ? 'fixed' : DEFAULT_SETTINGS.qualityStrategy,
       captureMode: isCaptureMode(candidate.captureMode)

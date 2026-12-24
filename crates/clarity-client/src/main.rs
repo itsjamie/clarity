@@ -29,8 +29,6 @@ struct Cli {
 enum CodecArg {
     Auto,
     Av1,
-    H265,
-    H264,
     Vp9,
     Vp8,
 }
@@ -42,8 +40,6 @@ impl CodecArg {
         match self {
             Self::Auto => Vec::new(),
             Self::Av1 => vec![VideoCodecId::Av1],
-            Self::H265 => vec![VideoCodecId::H265],
-            Self::H264 => vec![VideoCodecId::H264],
             Self::Vp9 => vec![VideoCodecId::Vp9],
             Self::Vp8 => vec![VideoCodecId::Vp8],
         }
@@ -54,6 +50,9 @@ impl CodecArg {
 enum Command {
     /// Check installed voice plugins and Opus audio offline without using devices.
     CheckVoice,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    CheckRuntime,
     /// Watch a shared screen from a viewer invitation link.
     View {
         /// The complete viewer invitation URL, including everything after `#`.
@@ -96,8 +95,8 @@ enum Command {
         /// Display name attached to your chat messages.
         #[arg(long)]
         name: Option<String>,
-        /// Video codec preference. `auto` offers hardware AV1, H.265, and
-        /// H.264, then software VP9 and VP8, and each viewer takes the best
+        /// Video codec preference. `auto` offers hardware AV1,
+        /// then software VP9 and VP8, and each viewer takes the best
         /// it can decode; a specific codec pins the offer to it alone.
         #[arg(long, value_enum, default_value_t = CodecArg::Auto)]
         codec: CodecArg,
@@ -176,6 +175,8 @@ async fn run() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(windows)]
+        Command::CheckRuntime => clarity_media::check_desktop_runtime().map_err(anyhow::Error::msg),
         Command::CheckVoice => {
             clarity_media::check_voice_runtime().map_err(anyhow::Error::msg)?;
             println!("Voice plugins loaded and the offline Opus/RTP tone decoded.");

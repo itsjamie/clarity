@@ -99,7 +99,7 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Vite proxies API and WebSoc
 
 ### Native client on Windows
 
-Install the x64 MSIX and launch **Clarity Share** from Start. The package includes GStreamer and the Visual C++ runtime. A development MSIX requires trust in its accompanying public signing certificate on the test machine. See [Windows packaging and release tests](docs/WINDOWS-RELEASE.md).
+Install the x64 MSIX and launch **Clarity Share** from Start. The package includes the Visual C++ runtime. Clarity checks for a separate GStreamer 1.28+ MSVC x64 installation. If needed, choose **Download and install** to verify and open the official Windows installer (541 MB), or **Select existing installation** and choose gstreamer-1.0-0.dll in the bin folder of a trusted installation. Complete the installer to continue. A development MSIX requires trust in its accompanying public signing certificate on the test machine. See [Windows packaging and release tests](docs/WINDOWS-RELEASE.md).
 
 To build the native desktop client (`clarity-gui`) and CLI from source on Windows 10 1903 or newer, use the MSVC Rust toolchain.
 
@@ -128,7 +128,7 @@ How Windows differs from Linux:
 - **Picking a source.** Windows has no system screen-share picker, so "Share my screen" opens Clarity's own list of displays and windows. Capture uses Windows Graphics Capture (`d3d11screencapturesrc`). The CLI shares the primary display.
 - **System audio** works as on Linux: each application that is playing is captured separately (Windows process loopback, which needs Windows 11 or build 20348+), voice chat stays out by default, and applications that start playing mid-share join within half a second. Process loopback captures a whole process tree, so an application that launched an excluded one (Discord started from Steam, say) is left out too rather than risk carrying the call. On older Windows 10 builds the share is silent instead of falling back to the full output mix; `clarity present --all-audio` shares everything.
 - **Audio scope.** Before picking a source, the desktop picker lists currently eligible applications and exclusions. Refresh updates the list. The room creation dialog offers an explicit full-output mix, including calls. This choice applies to that room.
-- **H.264 encoding.** Clarity probes NVENC and falls back to Windows Media Foundation hardware encoding. Each probe sends real frames through the browser-compatible encoder and packetizer. Software VP8 remains available when the hardware choices cannot encode.
+- **AV1 encoding.** Clarity prefers NVENC AV1. Group sharing probes the hardware encoder and falls back to software VP8. Guest rooms support software VP9 and VP8 as fallbacks.
 - **Video playback** renders through the egui texture path. The native video overlay (`CLARITY_NATIVE_VIDEO`) is Wayland-only.
 - **Local state** lives in `%LOCALAPPDATA%\Clarity` unless `CLARITY_CONFIG_DIR` is set.
 

@@ -208,11 +208,12 @@ impl Change {
             Self::Editing { body, .. } => {
                 ui.add(
                     egui::TextEdit::multiline(body)
-                        .char_limit(1500)
                         .desired_rows(2)
                         .desired_width(f32::INFINITY),
                 );
-                ui.small(format!("{} / 1500 bytes", body.len()));
+                if body.len() > super::MAX_MESSAGE_BYTES {
+                    ui.small("Message too long. Shorten it before saving.");
+                }
                 ("Save edit", valid(body) && *body != message.body)
             }
             Self::Saving { body, .. } => {

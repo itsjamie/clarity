@@ -36,7 +36,7 @@ fn linked_edits_survive_restart_and_stale_writes_cannot_replace_or_restore_text(
     for cmd in [edit.clone(), deletion.clone()] {
         assert_eq!(db.act(1, cmd), Err(GroupError::NotFound));
     }
-    for invalid in ["", "  ", "abc\0def", &"🙂".repeat(376)] {
+    for invalid in ["", "  ", "abc\0def", &"🙂".repeat(769)] {
         assert_eq!(
             db.act(2, chat.edit(id, 0, invalid)),
             Err(GroupError::Invalid)

@@ -402,10 +402,18 @@ impl Playback {
                     );
                     return;
                 };
-                answer_webrtc
-                    .emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
                 match answer.sdp().as_text() {
+                    Ok(text) if advertises_unsupported_video(&text) => {
+                        end(
+                            &answer_shared,
+                            "the presenter requires unsupported H.264 or H.265 video",
+                        );
+                    }
                     Ok(text) => {
+                        answer_webrtc.emit_by_name::<()>(
+                            "set-local-description",
+                            &[&answer, &None::<gst::Promise>],
+                        );
                         let _ = answer_shared
                             .events
                             .send(PlaybackEvent::Answer { sdp: text });
@@ -1010,19 +1018,9 @@ fn audio_sink_name() -> &'static str {
 /// still fails the pipeline.
 fn renderable_encodings() -> std::collections::HashSet<&'static str> {
     let available = |name: &str| gst::ElementFactory::find(name).is_some();
-    let candidates: [(&str, &str, &[&str]); 6] = [
+    let candidates: [(&str, &str, &[&str]); 4] = [
         ("VP8", "rtpvp8depay", &["vp8dec"]),
         ("VP9", "rtpvp9depay", &["vp9dec"]),
-        (
-            "H264",
-            "rtph264depay",
-            &["vah264dec", "avdec_h264", "openh264dec"],
-        ),
-        (
-            "H265",
-            "rtph265depay",
-            &["vah265dec", "nvh265dec", "avdec_h265", "libde265dec"],
-        ),
         ("AV1", "rtpav1depay", &["vaav1dec", "dav1ddec", "av1dec"]),
         ("OPUS", "rtpopusdepay", &["opusdec"]),
     ];
@@ -1141,6 +1139,21 @@ fn preferences_from_offer(
             Some(caps)
         })
         .collect()
+}
+
+// With no common codec, an unset preference lets webrtcbin answer with a
+// system codec. Check the generated answer before committing or sending it.
+fn advertises_unsupported_video(sdp: &str) -> bool {
+    sdp.lines().any(|line| {
+        line.starts_with("a=rtpmap:")
+            && line.split_ascii_whitespace().nth(1).is_some_and(|codec| {
+                codec.split('/').next().is_some_and(|name| {
+                    ["H264", "H265", "HEVC"]
+                        .iter()
+                        .any(|blocked| name.eq_ignore_ascii_case(blocked))
+                })
+            })
+    })
 }
 
 fn apply_codec_preferences(webrtc: &gst::Element, preferences: &[Option<gst::Caps>]) {
@@ -1284,8 +1297,6 @@ fn end(shared: &Shared, reason: &str) {
 pub fn ensure_gstreamer() -> Result<(), PlaybackError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
-        #[cfg(windows)]
-        use_bundled_plugin_scanner();
         gst::init().map_err(|error| error.to_string())?;
         // Registered once, here, rather than as part of a plugin: the
         // OnceLock guarantees this body runs at most once even if
@@ -1294,23 +1305,6 @@ pub fn ensure_gstreamer() -> Result<(), PlaybackError> {
     })
     .clone()
     .map_err(PlaybackError::Init)
-}
-
-#[cfg(windows)]
-fn use_bundled_plugin_scanner() {
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    // Windows resolves the scanner's DLL imports relative to the scanner itself.
-    // The MSIX puts it beside Clarity and the runtime DLLs in bin.
-    let scanner = executable.with_file_name("gst-plugin-scanner.exe");
-    if scanner.is_file() {
-        // SAFETY: Windows supports process environment updates on multithreaded programs.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("GST_PLUGIN_SCANNER_1_0", scanner);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1368,6 +1362,16 @@ mod tests {
         let preferences = preferences_from_offer(&offer, &audio_only);
         assert!(preferences[0].is_none());
         assert!(preferences[1].is_some());
+    }
+
+    #[test]
+    fn system_codec_fallback_rejects_h264_and_hevc() {
+        assert!(advertises_unsupported_video(
+            "m=video 9 RTP/AVP 102\r\na=rtpmap:102 h264/90000\r\n"
+        ));
+        assert!(advertises_unsupported_video("a=rtpmap:103 H265/90000\r\n"));
+        assert!(advertises_unsupported_video("a=rtpmap:104 hevc/90000\r\n"));
+        assert!(!advertises_unsupported_video("a=rtpmap:102 AV1/90000\r\n"));
     }
 
     #[test]

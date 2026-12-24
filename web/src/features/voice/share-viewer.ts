@@ -1,4 +1,5 @@
 import { Track, VideoQuality, type Room, type RemoteTrack, type RemoteTrackPublication } from 'livekit-client';
+import { isExcludedVideoCodec } from '@/lib/webrtc/codec-capability-service';
 import { adapt, interval, type Counters, type ShareQuality } from './share-quality-machine';
 import { viewing, type Viewing } from './share-view-machine';
 import { VoicePlayback } from './voice-playback';
@@ -12,7 +13,8 @@ type Monitor = {
 function screens(room: Room) {
   return [...room.remoteParticipants.values()].flatMap(person => {
     const publications = [...person.trackPublications.values()];
-    const video = publications.find(p => p.kind === Track.Kind.Video && p.source === Track.Source.ScreenShare);
+    const video = publications.find(p => p.kind === Track.Kind.Video &&
+      p.source === Track.Source.ScreenShare && !isExcludedVideoCodec(p.mimeType));
     const audio = publications.find(p => p.kind === Track.Kind.Audio && p.source === Track.Source.ScreenShareAudio);
     return video ? [{ id: video.trackSid, identity: person.identity, video, audio }] : [];
   });

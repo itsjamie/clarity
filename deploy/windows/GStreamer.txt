@@ -1,0 +1,5 @@
+Clarity Share uses GStreamer (https://gstreamer.freedesktop.org/).
+GStreamer and its use are covered by the GNU Lesser General Public License.
+See LGPL-2.1-or-later.txt in this directory. The runtime is installed
+separately. You may replace it with an interface-compatible modified
+version and reverse engineer Clarity to debug your modifications.

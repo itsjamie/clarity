@@ -224,9 +224,9 @@ impl Controls {
 
     pub(super) fn label(&self) -> &'static str {
         match self.phase {
-            Phase::Live(VideoCodecId::H264) => " - Sharing screen (H.264)",
+            Phase::Live(VideoCodecId::Av1) => " - Sharing screen (AV1)",
             Phase::Live(_) => " · Sharing screen (VP8)",
-            Phase::Paused(VideoCodecId::H264) => " - Screen paused (H.264)",
+            Phase::Paused(VideoCodecId::Av1) => " - Screen paused (AV1)",
             Phase::Paused(_) => " · Screen paused (VP8)",
             Phase::Starting => " · Starting share",
             Phase::Stopping | Phase::Switching => " · Stopping share",
@@ -260,32 +260,34 @@ impl Controls {
             if matches!(self.phase, Phase::Failed) {
                 ui.label("Screen sharing failed. Choose a source to try again.");
             }
-            self.sound.picker(ui, rt);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Encoder");
-                ui.selectable_value(&mut self.encoding, ScreenEncoding::Auto, "Auto")
-                    .on_hover_text("Prefer hardware H.264 when available");
-                ui.selectable_value(&mut self.encoding, ScreenEncoding::Vp8, "VP8")
-                    .on_hover_text("Use software encoding if someone cannot watch H.264");
-            });
-            ui.horizontal_wrapped(|ui| {
-                for profile in [CaptureProfile::Text, CaptureProfile::Motion] {
-                    ui.selectable_value(&mut self.profile, profile, profile.title());
-                }
-                if ui
-                    .add_enabled(
-                        stable
-                            && matches!(
-                                self.sound,
-                                Sound::Off | Sound::Selected(_) | Sound::Unavailable
-                            ),
-                        egui::Button::new("Share screen"),
-                    )
-                    .clicked()
-                {
-                    self.phase.apply(Event::Choose);
-                }
-                ui.small("Visible to everyone in this call");
+            ui.collapsing("Share screen", |ui| {
+                self.sound.picker(ui, rt);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Encoder");
+                    ui.selectable_value(&mut self.encoding, ScreenEncoding::Auto, "Auto")
+                        .on_hover_text("Prefer hardware AV1 when available");
+                    ui.selectable_value(&mut self.encoding, ScreenEncoding::Vp8, "VP8")
+                        .on_hover_text("Use software encoding if someone cannot watch AV1");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for profile in [CaptureProfile::Text, CaptureProfile::Motion] {
+                        ui.selectable_value(&mut self.profile, profile, profile.title());
+                    }
+                    if ui
+                        .add_enabled(
+                            stable
+                                && matches!(
+                                    self.sound,
+                                    Sound::Off | Sound::Selected(_) | Sound::Unavailable
+                                ),
+                            egui::Button::new("Share screen"),
+                        )
+                        .clicked()
+                    {
+                        self.phase.apply(Event::Choose);
+                    }
+                    ui.small("Visible to everyone in this call");
+                });
             });
         }
         if matches!(self.phase, Phase::Choosing) {
@@ -465,7 +467,7 @@ mod tests {
         for phase in [
             Phase::Starting,
             Phase::Live(VideoCodecId::Vp8),
-            Phase::Paused(VideoCodecId::H264),
+            Phase::Paused(VideoCodecId::Av1),
         ] {
             let mut controls = Controls {
                 phase,
@@ -509,11 +511,11 @@ mod tests {
         phase.apply(Submit);
         phase.apply(Status(S::Starting));
         assert!(matches!(phase, Phase::Starting));
-        phase.apply(Status(S::Live(VideoCodecId::H264)));
+        phase.apply(Status(S::Live(VideoCodecId::Av1)));
         assert!(matches!(phase, Phase::Live(_)));
-        phase.apply(Status(S::Paused(VideoCodecId::H264)));
+        phase.apply(Status(S::Paused(VideoCodecId::Av1)));
         assert!(matches!(phase, Phase::Paused(_)));
-        phase.apply(Status(S::Live(VideoCodecId::H264)));
+        phase.apply(Status(S::Live(VideoCodecId::Av1)));
         assert!(matches!(phase, Phase::Live(_)));
         phase.apply(Switch);
         phase.apply(Status(S::Stopping));
@@ -540,7 +542,7 @@ mod tests {
         ] {
             let mut phase = initial;
             phase.apply(Stop);
-            phase.apply(Status(S::Live(VideoCodecId::H264)));
+            phase.apply(Status(S::Live(VideoCodecId::Av1)));
             assert!(matches!(phase, Phase::Stopping));
             phase.apply(Status(S::Idle));
             assert!(matches!(phase, Phase::Idle));

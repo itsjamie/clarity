@@ -174,60 +174,77 @@ pub fn resolve(choice: &str, foreground: u64) -> Option<(clarity_client::Capture
         })
 }
 
-pub fn settings(ui: &mut egui::Ui, state: &mut crate::state::AppState) {
+pub fn settings(
+    ui: &mut egui::Ui,
+    pal: &crate::theme::Palette,
+    state: &mut crate::state::AppState,
+) {
+    use crate::ui::settings_select;
     let prefs = &mut state.store.settings;
     let mut changed = false;
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("modifiers")
-            .selected_text(&prefs.quick_modifiers)
-            .show_ui(ui, |ui| {
+    ui.columns(2, |cols| {
+        settings_select(
+            &mut cols[0],
+            pal,
+            "modifiers",
+            "Shortcut modifiers",
+            &prefs.quick_modifiers.clone(),
+            |ui| {
                 for label in ["Ctrl+Alt+Shift", "Ctrl+Alt", "Ctrl+Shift"] {
                     changed |= ui
                         .selectable_value(&mut prefs.quick_modifiers, label.to_owned(), label)
                         .changed();
                 }
-            });
-        egui::ComboBox::from_id_salt("letter")
-            .selected_text(prefs.quick_key.to_string())
-            .show_ui(ui, |ui| {
+            },
+        );
+        settings_select(
+            &mut cols[1],
+            pal,
+            "letter",
+            "Shortcut key",
+            &prefs.quick_key.to_string(),
+            |ui| {
                 for key in 'A'..='Z' {
                     changed |= ui
                         .selectable_value(&mut prefs.quick_key, key, key.to_string())
                         .changed();
                 }
-            });
+            },
+        );
     });
     let label = match prefs.quick_source.as_str() {
         "primary" => "Primary display",
         "window" => "Active window",
         _ => "Saved display",
     };
-    egui::ComboBox::from_label("Quick Share source")
-        .selected_text(label)
-        .show_ui(ui, |ui| {
-            for (id, name) in [("primary", "Primary display"), ("window", "Active window")] {
+    settings_select(ui, pal, "quick-source", "Share by default", label, |ui| {
+        for (id, name) in [("primary", "Primary display"), ("window", "Active window")] {
+            changed |= ui
+                .selectable_value(&mut prefs.quick_source, id.to_string(), name)
+                .changed();
+        }
+        for source in clarity_client::capture_sources() {
+            if let Some(id) = source.target.display_id() {
                 changed |= ui
-                    .selectable_value(&mut prefs.quick_source, id.to_string(), name)
+                    .selectable_value(
+                        &mut prefs.quick_source,
+                        id,
+                        format!("{} \u{b7} {}", source.name, source.detail),
+                    )
                     .changed();
             }
-            for source in clarity_client::capture_sources() {
-                if let Some(id) = source.target.display_id() {
-                    changed |= ui
-                        .selectable_value(
-                            &mut prefs.quick_source,
-                            id,
-                            format!("{} · {}", source.name, source.detail),
-                        )
-                        .changed();
-                }
-            }
-        });
-    changed |= ui
-        .checkbox(
-            &mut prefs.notify_first_frame,
-            "Notify when the first viewer receives video",
-        )
-        .changed();
+        }
+    });
+    if crate::ui::switch_row(
+        ui,
+        pal,
+        prefs.notify_first_frame,
+        "Notify me when the first viewer receives video",
+        "",
+    ) {
+        prefs.notify_first_frame = !prefs.notify_first_frame;
+        changed = true;
+    }
     if changed {
         state.quick_error = None;
         let _ = state.store.persist_settings();

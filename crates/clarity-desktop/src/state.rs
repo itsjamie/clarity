@@ -133,7 +133,7 @@ pub struct ViewerCard {
     pub packets_sent: Option<u64>,
     pub audio_target_kbps: Option<u32>,
     pub target_kbps: u32,
-    /// The codec encoding this viewer's stream ("AV1", "H264", "VP8").
+    /// The codec encoding this viewer's stream ("AV1", "VP8").
     pub codec: Option<String>,
 }
 
@@ -640,7 +640,11 @@ impl AppState {
             ),
             None => (String::new(), default_device_name()),
         };
-        let server_draft = store.settings.signaling_server.clone();
+        let server_draft = initial_server(
+            &store.settings.signaling_server,
+            store.identity.is_none(),
+            option_env!("CLARITY_ONBOARDING_SERVER"),
+        );
         Self {
             mode,
             overlay: Overlay::None,
@@ -1051,6 +1055,7 @@ impl AppState {
                 "home" => self.mode = screen(Screen::Home),
                 "room" => self.mode = screen(Screen::Room),
                 "friends" => self.mode = screen(Screen::Friends),
+                "groups" => self.mode = screen(Screen::Groups),
                 "settings" => self.mode = screen(Screen::Settings),
                 "onboarding" => self.mode = Mode::FirstRun { error: None },
                 "palette" => {
@@ -1085,9 +1090,35 @@ impl AppState {
     }
 }
 
+/// A packaged community build may suggest an address on the welcome form.
+/// The user can edit it before continuing. Saved profiles always win.
+fn initial_server(saved: &str, first_run: bool, suggested: Option<&str>) -> String {
+    if first_run && saved == clarity_identity::Settings::default().signaling_server {
+        suggested
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(saved)
+            .to_owned()
+    } else {
+        saved.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onboarding_suggestion_never_overrides_a_profile_or_custom_server() {
+        let default = clarity_identity::Settings::default().signaling_server;
+        let suggested = "https://friends.example";
+        assert_eq!(initial_server(&default, true, Some(suggested)), suggested);
+        assert_eq!(initial_server(&default, true, None), default);
+        assert_eq!(initial_server(&default, false, Some(suggested)), default);
+        assert_eq!(
+            initial_server("https://other.example", true, Some(suggested)),
+            "https://other.example"
+        );
+    }
 
     const ROOM_A: &str = "https://clarity.example/r/ROOMAAAA#key";
     const ROOM_B: &str = "https://clarity.example/r/ROOMBBBB#key";

@@ -12,6 +12,8 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 #[path = "channel_files.rs"]
 mod files;
+#[path = "gif_picker.rs"]
+mod gif_picker;
 #[path = "message_change.rs"]
 mod message_change;
 use message_change::{Change, Target};
@@ -30,8 +32,8 @@ const HISTORY_SCROLL: &str = "channel history";
 #[path = "linked_chat_test.rs"]
 mod linked;
 
-/// Closed opens one channel on selection. The inline toggle closes it
-/// on reselection. Sidebar focus on the same conversation keeps the draft.
+/// Closed opens one channel on selection. Close chat or a DM toggle closes it
+/// explicitly. Focusing the same conversation keeps the draft.
 /// Switching replaces the worker, draft and reply receiver. Disappearing
 /// membership, channel or account also closes. A change to or from archive
 /// access closes even if the IDs match. A newly visible block in this
@@ -53,6 +55,7 @@ pub(super) struct Conversation {
     reply: ReplyChoice,
     search_input: String,
     change: Change,
+    gifs: gif_picker::Picker,
     files: files::Files,
     binding: Binding<GroupSession>,
     /// The last frame that showed the newest message in the focused window.
@@ -107,6 +110,7 @@ impl ReplyChoice {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 enum Filter {
     All,
     Matching(String),
@@ -136,21 +140,88 @@ struct Page {
     position: Position,
     filter: Filter,
     messages: Vec<ChannelMessage>,
+    // Number of rows covered by the most recent tail response.
+    tail_len: usize,
     has_older: bool,
     before: Option<String>,
 }
 
 /// Navigation and post acknowledgements start a fresh scroll area.
-/// Rendering consumes Reset once. Preserve leaves egui in control across
-/// refreshes and in-place changes. Dropping the page retires the effect.
+/// Rendering consumes Reset or Prepend once into Preserve. Prepend measures
+/// the inserted rows to anchor the old first message. Preserve leaves egui
+/// in control. Dropping the page retires any pending scroll effect.
 #[derive(Default)]
 enum Position {
     Reset,
+    Prepend(usize),
     #[default]
     Preserve,
 }
 
 impl Page {
+    fn older(&self) -> Option<Request> {
+        self.has_older.then_some(())?;
+        Some(self.fetch(Some(self.messages.first()?.id.clone())))
+    }
+
+    fn reaction_cursor(&self, id: &str) -> Option<String> {
+        let prefix = self.messages.len().saturating_sub(self.tail_len);
+        if let Some(i) = self.messages[..prefix].iter().position(|m| m.id == id) {
+            return Some(self.messages[i + 1].id.clone());
+        }
+        self.before.clone()
+    }
+
+    fn merge(&mut self, mut old: Page, request: &Request) {
+        if old.filter != self.filter {
+            return;
+        }
+        if matches!(
+            request,
+            Request::Read(Some(_)) | Request::Search(_, Some(_))
+        ) && old.older().as_ref() == Some(request)
+        {
+            let ids: std::collections::HashSet<_> = old.messages.iter().map(|m| &m.id).collect();
+            self.messages.retain(|m| !ids.contains(&m.id));
+            self.has_older &= !self.messages.is_empty();
+            self.position = Position::Prepend(self.messages.len());
+            self.before = old.before;
+            self.tail_len = old.tail_len;
+            self.messages.append(&mut old.messages);
+            return;
+        }
+        if let Request::React(id, ..) = request
+            && old.reaction_cursor(id) != old.before
+        {
+            // The server returned the slice ending at the reacted message.
+            if let Some(updated) = self.messages.pop().filter(|m| m.id == *id)
+                && let Some(row) = old.messages.iter_mut().find(|m| m.id == *id)
+            {
+                *row = updated;
+            }
+            old.position = Position::Preserve;
+            *self = old;
+            return;
+        }
+        if matches!(
+            request,
+            Request::Refresh | Request::Mark(_) | Request::React(..)
+        ) && self.has_older
+            && let Some(first) = self.messages.first()
+            && let Some(index) = old.messages.iter().position(|m| m.id == first.id)
+        {
+            old.messages.truncate(index);
+            if matches!(request, Request::Mark(_)) {
+                for m in &mut old.messages {
+                    m.unread = Some(false);
+                }
+            }
+            old.messages.append(&mut self.messages);
+            self.messages = old.messages;
+            self.has_older = old.has_older;
+        }
+    }
+
     fn fetch(&self, before: Option<String>) -> Request {
         match &self.filter {
             Filter::All => Request::Read(before),
@@ -215,7 +286,7 @@ impl RefreshHint {
     }
 }
 
-/// Initial requests the latest page. Ready accepts older/latest, search, send or
+/// Initial requests the latest page. Ready accepts scroll-back, search, send or
 /// timed refresh of the displayed page. Only Ready on the latest page can
 /// mark through its last ID. Auto-mark requires an unread post on that
 /// page and a focused view of the final post's lower edge, including
@@ -239,7 +310,8 @@ impl RefreshHint {
 /// Reactions require a visible revision. Success refreshes the same page
 /// without resetting the composer. Failure retries history, never a write.
 /// Searches keep their filter on refresh and older pages and never mark read.
-/// Refresh repeats the displayed query without repositioning. Explicit
+/// Scrolling near the top prepends a matching page and keeps the tail live.
+/// Refresh replaces its overlapping suffix without repositioning. Explicit
 /// navigation and successful sends reposition only after a matching reply.
 /// A changed roster count brings the next latest-page read forward. Pending
 /// coalesces the count until the reply and schedules at most one follow-up
@@ -281,55 +353,179 @@ enum Request {
     Send(String),
 }
 
-fn reaction_row(
+const EMOJI: [&str; 5] = ["👍", "❤", "😂", "🎉", "😮"];
+
+fn insert_at(draft: &mut String, range: std::ops::Range<usize>, text: &str) -> usize {
+    let start = range.start.min(draft.chars().count());
+    let end = range.end.min(draft.chars().count());
+    let byte = |n| draft.char_indices().nth(n).map_or(draft.len(), |(i, _)| i);
+    draft.replace_range(byte(start)..byte(end), text);
+    start + text.chars().count()
+}
+
+fn insert(composer: &egui::Response, draft: &mut String, text: &str) {
+    let mut state = egui::TextEdit::load_state(&composer.ctx, composer.id).unwrap_or_default();
+    let end = draft.chars().count();
+    let range = state.cursor.char_range().map_or(end..end, |r| {
+        let range = r.as_sorted_char_range();
+        range.start.0..range.end.0
+    });
+    let pos = insert_at(draft, range, text);
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(pos),
+        )));
+    state.store(&composer.ctx, composer.id);
+    composer.request_focus();
+}
+
+fn message_actions(
     ui: &mut egui::Ui,
+    rect: egui::Rect,
     message: &ChannelMessage,
-    writable: bool,
-    navigate: bool,
+    enabled: bool,
+    reply: &mut ReplyChoice,
+    focus: &mut bool,
 ) -> Option<Request> {
-    let counts = message.reactions.as_ref()?;
-    let mut selected = None;
-    ui.push_id(("reactions", &message.id, message.revision), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if writable && let Some(revision) = message.revision {
-                ui.add_enabled_ui(navigate, |ui| {
-                    ui.menu_button("React", |ui| {
-                        for (reaction, label) in REACTIONS {
-                            let mine = counts.iter().any(|r| r.reaction == reaction && r.mine);
-                            let text = if mine {
-                                format!("Remove {label}")
-                            } else {
-                                label.to_owned()
-                            };
-                            if ui.selectable_label(mine, text).clicked() {
-                                selected =
-                                    Some(Request::React(message.id.clone(), revision, reaction));
-                                ui.close();
-                            }
-                        }
-                    });
-                });
+    let rev = message.revision?;
+    let id = ui.make_persistent_id(("message-actions", &message.id, rev));
+    let popup = id.with("picker");
+    if !ui.rect_contains_pointer(rect) && !egui::Popup::is_id_open(ui.ctx(), popup) {
+        return None;
+    }
+    let mut selection = None;
+    let key = egui::Id::new("quick-reactions");
+    let mut quick = ui
+        .data(|d| d.get_temp::<[bool; 5]>(key))
+        .unwrap_or([true, true, true, false, false]);
+    let pal = crate::theme::Palette::clarity();
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(egui::Rect::from_min_size(
+                rect.min,
+                egui::vec2(rect.width(), 30.),
+            ))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    if !enabled {
+        bar.disable();
+    }
+    bar.spacing_mut().item_spacing.x = 3.;
+    egui::Frame::NONE
+        .fill(pal.raised)
+        .corner_radius(8)
+        .inner_margin(3)
+        .show(&mut bar, |ui| {
+            if ui.button("Reply").clicked() {
+                reply.select(message);
+                *focus = true;
             }
-            for (reaction, label) in REACTIONS {
-                if let Some(item) = counts.iter().find(|r| r.reaction == reaction) {
-                    let mine = if item.mine { " (you)" } else { "" };
-                    ui.small(format!("{label} {}{mine}", item.count));
+            if let Some(counts) = &message.reactions {
+                let more = ui
+                    .button("☺ +")
+                    .on_hover_text("All reactions and quick picks");
+                egui::Popup::menu(&more)
+                    .id(popup)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.vertical(|ui| {
+                            ui.strong("Reactions");
+                            ui.horizontal(|ui| {
+                                for (i, (reaction, label)) in REACTIONS.iter().enumerate() {
+                                    let mine =
+                                        counts.iter().any(|r| r.mine && r.reaction == *reaction);
+                                    if ui
+                                        .selectable_label(
+                                            mine,
+                                            egui::RichText::new(EMOJI[i]).size(19.),
+                                        )
+                                        .on_hover_text(if mine {
+                                            format!("Remove {label}")
+                                        } else {
+                                            label.to_string()
+                                        })
+                                        .clicked()
+                                    {
+                                        selection = Some(*reaction);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            ui.strong("Show on hover");
+                            for (i, (_, label)) in REACTIONS.iter().enumerate() {
+                                if ui.checkbox(&mut quick[i], *label).changed() {
+                                    ui.data_mut(|d| d.insert_temp(key, quick));
+                                }
+                            }
+                        });
+                    });
+                for (i, (reaction, label)) in REACTIONS.iter().enumerate().rev() {
+                    if quick[i]
+                        && ui
+                            .button(egui::RichText::new(EMOJI[i]).size(17.))
+                            .on_hover_text(*label)
+                            .clicked()
+                    {
+                        selection = Some(*reaction);
+                    }
                 }
             }
         });
-    });
-    selected
+    selection.map(|r| Request::React(message.id.clone(), rev, r))
 }
+
+pub(super) const MAX_MESSAGE_BYTES: usize = 3072;
 
 fn valid(body: &str) -> bool {
     !body.trim().is_empty()
-        && body.len() <= 1500
+        && body.len() <= MAX_MESSAGE_BYTES
         && !body
             .chars()
             .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
 }
 
 impl Chat {
+    pub(super) fn seed_preview(&mut self) {
+        self.focus("demo", "general");
+        let Self::Open(chat) = self else { return };
+        let messages: Vec<_> = [
+            ("Mara", "Anyone around for a game tonight?"),
+            ("Dan", "I'm in. Want to start around eight?"),
+            ("Mara", "Sounds good! I'll be in Lounge a little early."),
+            ("Dan", "Great, I'll bring the playlist."),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, body))| ChannelMessage {
+            id: i.to_string(),
+            author: name.into(),
+            body: body.into(),
+            sent_at: 1798052400 + i as u64 * 60,
+            unread: Some(false),
+            revision: Some(0),
+            mentioned: Some(false),
+            attachment: None,
+            reactions: Some(vec![]),
+            reply: None,
+        })
+        .collect();
+        chat.state = State::Ready {
+            due: Instant::now() + REFRESH,
+            page: Page {
+                auto_mark: AutoMark::Paused,
+                position: Position::Reset,
+                filter: Filter::All,
+                tail_len: messages.len(),
+                messages,
+                has_older: false,
+                before: None,
+            },
+        };
+    }
+
     pub(super) fn selected(&self, channel: &str) -> bool {
         matches!(self, Self::Open(chat) if chat.channel == channel)
     }
@@ -372,6 +568,7 @@ impl Chat {
                 reply: ReplyChoice::Plain,
                 search_input: String::new(),
                 change: Change::Idle,
+                gifs: Default::default(),
                 files: files::Files::default(),
                 binding: Binding::Detached,
                 tail_seen: None,
@@ -484,6 +681,7 @@ impl Chat {
                 chat.panel(ui, &store.contacts, code, now, source, &mut transfer)
             })
             .inner;
+        chat.gifs.drive(ui.ctx(), runtime);
         if let Some(job) = transfer {
             let client = group_config(store).map(|config| clarity_client::presence::FileClient {
                 config,
@@ -580,7 +778,7 @@ impl Conversation {
                     active: !counts
                         .iter()
                         .any(|item| item.mine && item.reaction == *reaction),
-                    before: page.before.clone(),
+                    before: page.reaction_cursor(id),
                     query: match &page.filter {
                         Filter::All => None,
                         Filter::Matching(term) => Some(term.clone()),
@@ -714,7 +912,7 @@ impl Conversation {
                     self.reply.clear();
                     self.search_input.clear();
                 }
-                let page = Page {
+                let mut page = Page {
                     auto_mark: AutoMark::default(),
                     position: match request {
                         Request::Refresh | Request::React(..) | Request::Mark(_) => {
@@ -722,7 +920,9 @@ impl Conversation {
                         }
                         Request::Apply(_)
                             if previous.as_ref().is_some_and(|p| {
-                                p.before.is_none() && matches!(p.filter, Filter::All)
+                                p.before.is_none()
+                                    && p.messages.len() == p.tail_len
+                                    && matches!(p.filter, Filter::All)
                             }) =>
                         {
                             Position::Preserve
@@ -730,16 +930,22 @@ impl Conversation {
                         _ => Position::Reset,
                     },
                     filter: match &request {
-                        Request::Refresh | Request::React(..) => {
-                            previous.expect("refresh requires a page").filter
-                        }
+                        Request::Refresh | Request::React(..) => previous
+                            .as_ref()
+                            .expect("refresh requires a page")
+                            .filter
+                            .clone(),
                         Request::Search(term, _) => Filter::Matching(term.clone()),
                         _ => Filter::All,
                     },
+                    tail_len: messages.len(),
                     messages,
                     has_older,
                     before,
                 };
+                if let Some(previous) = previous {
+                    page.merge(previous, &request);
+                }
                 self.change.saved();
                 self.change.reconcile(&page.messages);
                 // A malformed mark reply must not drive an automatic write loop.
@@ -807,6 +1013,14 @@ impl Conversation {
                         previous.map_or(Request::Read(None), |page| page.fetch(page.before.clone()))
                     }
                     Request::React(..) => Request::Read(None),
+                    // Retry has discarded the anchor and its newer rows.
+                    Request::Read(Some(_)) | Request::Search(_, Some(_))
+                        if previous
+                            .as_ref()
+                            .is_some_and(|p| p.older().as_ref() == Some(&request)) =>
+                    {
+                        previous.unwrap().fetch(None)
+                    }
                     other => other,
                 };
                 State::Retry { request, error }
@@ -830,9 +1044,11 @@ impl Conversation {
         (group, channel): (&GroupSnapshot, &clarity_protocol::GroupChannel),
         transfer: &mut Option<files::Job>,
     ) -> Option<Request> {
-        if let State::Ready { page, .. } = &mut self.state
-            && matches!(std::mem::take(&mut page.position), Position::Reset)
-        {
+        let position = match &mut self.state {
+            State::Ready { page, .. } => std::mem::take(&mut page.position),
+            _ => Position::Preserve,
+        };
+        if matches!(position, Position::Reset) {
             egui::scroll_area::State::default().store(
                 ui.ctx(),
                 ui.make_persistent_id(egui::IdSalt::new(HISTORY_SCROLL)),
@@ -893,6 +1109,7 @@ impl Conversation {
             let field = ui.add_enabled(
                 can_type && self.change.idle(),
                 egui::TextEdit::singleline(&mut self.search_input)
+                    .margin(egui::Margin::symmetric(10, 6))
                     .hint_text("Search messages")
                     .char_limit(128)
                     .desired_width(160.0),
@@ -908,22 +1125,16 @@ impl Conversation {
             }
             if let Filter::Matching(term) = &page.filter {
                 ui.label(format!("Results for {term}"));
+                if ui
+                    .add_enabled(navigate, egui::Button::new("Clear search"))
+                    .clicked()
+                {
+                    self.search_input.clear();
+                    action = Some(Request::Read(None));
+                }
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(navigate && page.has_older, egui::Button::new("Older"))
-                .clicked()
-                && let Some(first) = page.messages.first()
-            {
-                action = Some(page.fetch(Some(first.id.clone())));
-            }
-            if ui
-                .add_enabled(navigate, egui::Button::new("Latest"))
-                .clicked()
-            {
-                action = Some(Request::Read(None));
-            }
             if writable
                 && let Some(mark) = page.mark(channel.unread.unwrap_or_default() > 0)
                 && ui
@@ -939,27 +1150,52 @@ impl Conversation {
             });
         });
         let mut last_visible = false;
-        let scroll = egui::ScrollArea::vertical()
+        let mut inserted_height = 0.0;
+        let upward = ui.input(|i| i.smooth_scroll_delta().y > 0.0);
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt(HISTORY_SCROLL)
-            .max_height(260.0)
-            .stick_to_bottom(page.before.is_none())
+            .max_height(if group.direct.is_some() {
+                260.0
+            } else {
+                (ui.clip_rect().height() - 350.0).max(160.0)
+            })
+            .auto_shrink([false, group.direct.is_some()])
+            .stick_to_bottom(page.before.is_none() && !matches!(position, Position::Prepend(_)))
             .show(ui, |ui| {
+                let top = ui.cursor().top();
                 if page.messages.is_empty() {
                     ui.label("No messages here yet.");
                 }
                 let first_unread = page.first_unread();
                 for (i, message) in page.messages.iter().enumerate() {
+                    if matches!(position, Position::Prepend(n) if i == n) {
+                        inserted_height = ui.cursor().top() - top;
+                    }
                     if writable && Some(i) == first_unread {
                         ui.separator();
                         ui.strong("Unread messages");
                     }
+                    let start = ui.cursor().min;
                     let author = if message.author == code {
                         "You"
                     } else {
                         contacts.name_of(&message.author).unwrap_or(&message.author)
                     };
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(author);
+                        let pal = crate::theme::Palette::clarity();
+                        crate::ui::avatar(
+                            ui,
+                            26.0,
+                            &crate::ui::initials(author),
+                            pal.accent_wash,
+                            pal.accent,
+                        );
+                        ui.label(
+                            egui::RichText::new(author)
+                                .strong()
+                                .size(15.0)
+                                .color(pal.text_bright),
+                        );
                         if writable && message.mentioned == Some(true) {
                             ui.strong("Mentioned you");
                         }
@@ -985,16 +1221,55 @@ impl Conversation {
                             ReplyPreview::Unavailable => ui.small("Original message unavailable"),
                         };
                     }
-                    if writable
-                        && message.revision.is_some()
-                        && ui
-                            .add_enabled(navigate, egui::Button::new("Reply"))
-                            .clicked()
-                    {
-                        self.reply.select(message);
-                        focus_composer = true;
+                    if message.body.split_whitespace().any(gif_picker::gif_url) {
+                        ui.horizontal_wrapped(|ui| {
+                            for part in message.body.split_inclusive(char::is_whitespace) {
+                                if gif_picker::gif_url(part.trim()) {
+                                    ui.hyperlink_to("Open GIF", part.trim());
+                                } else {
+                                    ui.label(part);
+                                }
+                            }
+                        });
+                    } else {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&message.body).size(15.0)).wrap(),
+                        );
                     }
-                    ui.add(egui::Label::new(&message.body).wrap());
+                    if let Some(counts) = &message.reactions
+                        && !counts.is_empty()
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, (reaction, label)) in REACTIONS.iter().enumerate() {
+                                if let Some(item) = counts.iter().find(|r| r.reaction == *reaction)
+                                {
+                                    ui.label(format!(
+                                        "{} {}{}",
+                                        EMOJI[i],
+                                        item.count,
+                                        if item.mine { " · you" } else { "" }
+                                    ))
+                                    .on_hover_text(*label);
+                                }
+                            }
+                        });
+                    }
+                    let rect = egui::Rect::from_min_max(
+                        start,
+                        egui::pos2(ui.max_rect().right(), ui.cursor().top()),
+                    );
+                    if writable
+                        && let Some(request) = message_actions(
+                            ui,
+                            rect,
+                            message,
+                            navigate,
+                            &mut self.reply,
+                            &mut focus_composer,
+                        )
+                    {
+                        action = Some(request);
+                    }
                     if writable
                         && let Some(request) = ui
                             .push_id((&message.id, message.revision), |ui| {
@@ -1007,9 +1282,6 @@ impl Conversation {
                     if let Some(job) = self.files.row(ui, message) {
                         *transfer = Some(job);
                     }
-                    if let Some(selection) = reaction_row(ui, message, writable, navigate) {
-                        action = Some(selection);
-                    }
                     if i + 1 == page.messages.len() {
                         // The inner list can be at its end while the outer
                         // panel clips the file or reactions below the caption.
@@ -1019,7 +1291,23 @@ impl Conversation {
                     ui.add_space(6.0);
                 }
             });
-        if let Some(job) = self.files.controls(ui, writable) {
+        if inserted_height > 0.0 {
+            scroll.state.offset.y += inserted_height;
+            scroll.state.store(ui.ctx(), scroll.id);
+            ui.ctx()
+                .request_discard("anchor conversation after loading earlier messages");
+        }
+        let at_bottom =
+            scroll.state.offset.y + scroll.inner_rect.height() + 1.0 >= scroll.content_size.y;
+        if navigate
+            && action.is_none()
+            && matches!(position, Position::Preserve)
+            && scroll.state.offset.y <= 48.0
+            && (!at_bottom || (upward && ui.rect_contains_pointer(scroll.inner_rect)))
+        {
+            action = page.older();
+        }
+        if let Some(job) = self.files.controls(ui) {
             *transfer = Some(job);
         }
         if !writable {
@@ -1044,15 +1332,85 @@ impl Conversation {
                 }
             });
         }
-        let composer = ui.add_enabled(
-            can_type,
-            egui::TextEdit::multiline(&mut self.draft)
-                .id_salt("channel-composer")
-                .char_limit(1500)
-                .hint_text("Write a message")
-                .desired_width(f32::INFINITY)
-                .desired_rows(2),
+        let id = ui.make_persistent_id("channel-composer");
+        let pal = crate::theme::Palette::clarity();
+        let hint = group.direct.as_ref().map_or_else(
+            || format!("Message #{}", channel.name),
+            |dm| {
+                format!(
+                    "Message @{}",
+                    contacts.name_of(&dm.peer).unwrap_or(&dm.peer)
+                )
+            },
         );
+        let composer = egui::Frame::NONE
+            .fill(pal.raised)
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(5., 4.);
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    ui.style_mut().visuals.widgets.inactive.weak_bg_fill =
+                        egui::Color32::TRANSPARENT;
+                    if let Some(job) = self.files.attach(ui) {
+                        *transfer = Some(job);
+                    }
+                    let width = (ui.available_width() - 86.).max(60.);
+                    let composer = ui.add_enabled(
+                        can_type,
+                        egui::TextEdit::multiline(&mut self.draft)
+                            .id(id)
+                            .return_key(egui::KeyboardShortcut::new(
+                                egui::Modifiers::SHIFT,
+                                egui::Key::Enter,
+                            ))
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::symmetric(4, 7))
+                            .hint_text(hint)
+                            .desired_width(width)
+                            .desired_rows(1),
+                    );
+                    ui.add_enabled_ui(can_type, |ui| {
+                        let gif = ui.button(egui::RichText::new("GIF").strong());
+                        egui::Popup::menu(&gif)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                if let Some(url) = self.gifs.show(ui) {
+                                    let link = if self.draft.is_empty() {
+                                        url
+                                    } else {
+                                        format!(" {url} ")
+                                    };
+                                    insert(&composer, &mut self.draft, &link);
+                                }
+                            });
+                        ui.menu_button(egui::RichText::new("☺").size(22.), |ui| {
+                            for row in [
+                                "😀😃😄😁😂😊",
+                                "😎😍😜😮😢😡",
+                                "👍👎👏🙏👌💪",
+                                "❤🎉🔥✨⭐🚀",
+                            ] {
+                                ui.horizontal(|ui| {
+                                    for ch in row.chars() {
+                                        if ui.button(egui::RichText::new(ch).size(19.)).clicked() {
+                                            insert(&composer, &mut self.draft, &ch.to_string());
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                        })
+                        .response
+                        .on_hover_text("Insert emoji");
+                    });
+                    composer
+                })
+                .inner
+            })
+            .inner;
         if focus_composer {
             composer.request_focus();
         }
@@ -1067,16 +1425,19 @@ impl Conversation {
                     &composer,
                 );
             }
-            if ui
-                .add_enabled(
-                    idle && self.change.idle() && valid(&self.draft) && self.reply.valid_on(page),
-                    egui::Button::new("Send"),
-                )
-                .clicked()
+            let sendable = idle && self.change.idle() && valid(&self.draft) && self.reply.valid_on(page);
+            let enter = !composer.gained_focus() && composer.has_focus() && composer.enabled() && ui.input(|i| i.events.iter().any(|event| matches!(event,
+                egui::Event::Key {key:egui::Key::Enter, pressed:true, repeat:false, modifiers, ..} if modifiers.is_none()
+            )));
+            if ui.add_enabled(sendable, egui::Button::new("Send").min_size(egui::vec2(78.0,32.0))).clicked()
+                || (sendable && enter)
             {
                 action = Some(Request::Send(Uuid::new_v4().to_string()));
             }
-            ui.small(format!("{} / 1500 bytes", self.draft.len()));
+            ui.small("Enter to send · Shift+Enter for a new line");
+            if self.draft.len() > MAX_MESSAGE_BYTES {
+                ui.small("Message too long. Shorten it before sending.");
+            }
         });
         // A dialog's backdrop is a layer above this one.
         let covered = ui
@@ -1092,8 +1453,6 @@ impl Conversation {
                     && i.viewport().visible() != Some(false)
                     && !i.events.contains(&egui::Event::WindowFocused(false))
             });
-        let at_bottom =
-            scroll.state.offset.y + scroll.inner_rect.height() + 1.0 >= scroll.content_size.y;
         let tail_visible = last_visible && at_bottom;
         if focused && tail_visible && page.before.is_none() && matches!(page.filter, Filter::All) {
             self.tail_seen = Some(ui.ctx().cumulative_frame_nr());
@@ -1427,7 +1786,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn latest_returns_to_the_tail_after_scrolling_up() {
+    fn scrolling_up_requests_history_and_anchors_the_visible_message() {
         let mut c = open();
         let now = Instant::now();
         let ctx = egui::Context::default();
@@ -1443,7 +1802,14 @@ pub(super) mod tests {
         };
         let frame = |c: &mut Conversation, scroll_up: bool| {
             let mut offset = 0.0;
-            let mut output = ctx.run_ui(Default::default(), |ui| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 760.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
                 let salt = HISTORY_SCROLL;
                 if scroll_up {
                     // Put the same egui scroll area at a non-sticky offset.
@@ -1453,7 +1819,7 @@ pub(super) mod tests {
                         .vertical_scroll_offset(42.0)
                         .show(ui, |ui| ui.add_space(1000.0));
                 } else {
-                    c.panel(
+                    let next = c.panel(
                         ui,
                         &contacts,
                         "me",
@@ -1461,6 +1827,13 @@ pub(super) mod tests {
                         (&groups[0], &groups[0].channels[0]),
                         &mut None,
                     );
+                    let near_top = matches!(&c.state, State::Ready { page, .. } if page.has_older)
+                        && egui::scroll_area::State::load(
+                            &ctx,
+                            ui.make_persistent_id(egui::IdSalt::new(salt)),
+                        )
+                        .is_some_and(|s| s.offset.y == 42.0);
+                    assert_eq!(next == Some(Request::Read(Some("old".into()))), near_top);
                 }
                 offset = egui::scroll_area::State::load(
                     &ctx,
@@ -1497,10 +1870,17 @@ pub(super) mod tests {
         c.finish(long_page(Some("nonce")), now);
         assert_eq!(frame(&mut c, false), bottom);
         assert!(c.draft.is_empty());
+        frame(&mut c, true);
         c.begin(Request::Read(Some("old".into())), oneshot::channel().1)
             .unwrap();
-        c.finish(long_page(None), now);
-        assert_eq!(frame(&mut c, false), 0.0);
+        let mut earlier = long_page(None);
+        if let Ok(GroupReply::Messages { messages, .. }) = &mut earlier {
+            messages[0].id = "earlier".into();
+        }
+        c.finish(earlier, now);
+        let anchored = frame(&mut c, false);
+        assert!(anchored > bottom + 42.0);
+        assert_eq!(frame(&mut c, false), anchored);
     }
 
     #[test]
@@ -1824,7 +2204,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn roster_hints_leave_archives_older_pages_and_searches_alone() {
+    fn roster_hints_refresh_expanded_history_but_skip_archives_and_searches() {
         for request in [
             Request::Read(Some("old".into())),
             Request::Search("game".into(), None),
@@ -1832,6 +2212,7 @@ pub(super) mod tests {
         ] {
             let mut c = open();
             let archive = matches!(request, Request::Read(None));
+            let expanded = matches!(request, Request::Read(Some(_)));
             let groups = |n| {
                 let mut groups = counts(n);
                 if archive {
@@ -1856,7 +2237,8 @@ pub(super) mod tests {
             chat.roster_changed(&groups(1), &groups(2), now);
             chat.refresh_latest(now);
             let Chat::Open(c) = chat else { panic!() };
-            assert!(matches!(c.state, State::Ready { due, .. } if due == now + REFRESH));
+            let expected = if expanded { now } else { now + REFRESH };
+            assert!(matches!(c.state, State::Ready { due, .. } if due == expected));
         }
     }
 
@@ -2125,6 +2507,119 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn hover_actions_are_scoped_to_the_message_and_do_not_move_history() {
+        let GroupReply::Messages { messages, .. } = reply(None).unwrap() else {
+            unreachable!()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let draw = |pos| {
+            let mut selected = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect =
+                        egui::Rect::from_min_size(egui::pos2(10., 10.), egui::vec2(500., 60.));
+                    let before = ui.cursor();
+                    selected = message_actions(
+                        ui,
+                        rect,
+                        &messages[0],
+                        true,
+                        &mut ReplyChoice::Plain,
+                        &mut false,
+                    );
+                    assert_eq!(before, ui.cursor());
+                },
+            );
+            output.textures_delta.clear();
+            assert!(selected.is_none());
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Reply"))
+        };
+        assert!(!draw(egui::pos2(40., 90.)));
+        assert!(draw(egui::pos2(40., 40.)));
+        assert!(!draw(egui::pos2(40., 90.)));
+    }
+
+    #[test]
+    fn quick_reactions_have_visible_glyphs() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            // has_glyph compares font faces, so check the actual atlas entries.
+            let mut entries = std::collections::HashSet::new();
+            for s in std::iter::once("\u{10ffff}").chain(EMOJI) {
+                let galley = ui.painter().layout_no_wrap(
+                    s.into(),
+                    egui::FontId::proportional(17.),
+                    egui::Color32::WHITE,
+                );
+                let uv = galley.rows[0].glyphs[0].uv_rect;
+                assert!(entries.insert(uv.min), "duplicate glyph for {s}");
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn emoji_insertion_replaces_unicode_selection() {
+        let mut draft = "a🙂bc".to_owned();
+        assert_eq!(insert_at(&mut draft, 1..3, "❤"), 2);
+        assert_eq!(draft, "a❤c");
+    }
+
+    #[test]
+    fn enter_sends_only_from_the_composer_and_shift_enter_inserts_a_line() {
+        let ctx = egui::Context::default();
+        let mut c = open();
+        c.draft = "draft".into();
+        let groups = counts(0);
+        let mut frame = |focus: bool, modifiers: egui::Modifiers| {
+            let mut action = None;
+            let input = egui::RawInput {
+                events: [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    })
+                    .into(),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if focus {
+                    ui.memory_mut(|m| m.request_focus(ui.make_persistent_id("channel-composer")));
+                }
+                action = c.panel(
+                    ui,
+                    &Default::default(),
+                    "me",
+                    Instant::now(),
+                    (&groups[0], &groups[0].channels[0]),
+                    &mut None,
+                );
+            });
+            output.textures_delta.clear();
+            (action, c.draft.clone())
+        };
+        assert!(frame(false, egui::Modifiers::NONE).0.is_none());
+        let (action, draft) = frame(true, egui::Modifiers::SHIFT);
+        assert!(action.is_none() && draft.contains('\n'));
+        assert!(matches!(
+            frame(true, egui::Modifiers::NONE).0,
+            Some(Request::Send(_))
+        ));
+    }
+
+    #[test]
     fn typing_continues_through_background_reads_and_pauses_only_for_a_send() {
         let ctx = egui::Context::default();
         let contacts = clarity_identity::Contacts::default();
@@ -2244,6 +2739,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn duplicate_history_stops_paging_and_lost_anchor_retries_the_tail() {
+        let mut c = open();
+        let now = Instant::now();
+        c.begin(Request::Read(Some("old".into())), oneshot::channel().1)
+            .unwrap();
+        c.finish(reply(None), now);
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        assert_eq!(page.messages.len(), 1);
+        assert!(page.older().is_none());
+
+        let mut c = open();
+        c.begin(Request::Read(Some("old".into())), oneshot::channel().1)
+            .unwrap();
+        c.finish(Err(GroupError::Unavailable), now);
+        assert!(matches!(
+            c.state,
+            State::Retry {
+                request: Request::Read(None),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn paging_preserves_draft_and_post_returns_to_latest() {
         let mut c = open();
         c.draft = "draft".into();
@@ -2255,9 +2776,51 @@ pub(super) mod tests {
             c.begin(Request::Send("nonce".into()), oneshot::channel().1)
                 .is_none()
         );
-        c.finish(reply(None), now);
-        assert!(
-            matches!(&c.state, State::Ready{page:Page{before:Some(id),..},due} if id=="old" && *due==now+REFRESH)
+        let mut earlier = reply(None);
+        if let Ok(GroupReply::Messages { messages, .. }) = &mut earlier {
+            messages[0].id = "earlier".into();
+        }
+        c.finish(earlier, now);
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        assert!(page.older() == Some(Request::Read(Some("earlier".into()))));
+        assert_eq!(page.reaction_cursor("earlier").as_deref(), Some("old"));
+        assert!(matches!(
+            c.begin(Request::React("earlier".into(), 0, Reaction::Like), oneshot::channel().1),
+            Some(GroupCommand::SetReaction { before: Some(id), .. }) if id == "old"
+        ));
+        let mut reacted = reply(None);
+        if let Ok(GroupReply::Messages { messages, .. }) = &mut reacted {
+            messages[0].id = "earlier".into();
+            messages[0].body = "updated".into();
+        }
+        c.finish(reacted, now);
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        assert_eq!(page.messages[0].body, "updated");
+        assert_eq!(page.messages[1].id, "old");
+        assert!(matches!(
+            c.begin(Request::Refresh, oneshot::channel().1),
+            Some(GroupCommand::History { before: None, .. })
+        ));
+        let mut tail = reply(None);
+        if let Ok(GroupReply::Messages { messages, .. }) = &mut tail {
+            let mut new = messages[0].clone();
+            new.id = "new".into();
+            messages.push(new);
+        }
+        c.finish(tail, now);
+        let State::Ready { page, .. } = &c.state else {
+            panic!()
+        };
+        assert_eq!(
+            page.messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["earlier", "old", "new"]
         );
         assert_eq!(c.draft, "draft");
         c.begin(Request::Send("nonce".into()), oneshot::channel().1)
@@ -2333,8 +2896,8 @@ pub(super) mod tests {
 
     #[test]
     fn drafts_limit_utf8_bytes_and_forbid_control_codes() {
-        assert!(valid(&"é".repeat(750)));
-        assert!(!valid(&"é".repeat(751)));
+        assert!(valid(&"é".repeat(1536)));
+        assert!(!valid(&"é".repeat(1537)));
         assert!(!valid(" \n\t"));
         assert!(!valid("text\0"));
         assert!(valid("hi\n\tfriend"));

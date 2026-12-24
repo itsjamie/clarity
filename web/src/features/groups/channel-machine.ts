@@ -270,8 +270,12 @@ export function searchTerm(input: string) {
   return input.replace(/\p{Cc}+/gu, ' ').trim();
 }
 
+export function messageTooLong(body: string) {
+  return new TextEncoder().encode(body).length > 3072;
+}
+
 export function validMessage(body: string) {
-  return !!body.trim() && new TextEncoder().encode(body).length <= 1500 &&
+  return !!body.trim() && !messageTooLong(body) &&
     !Array.from(body).some(char => char !== '\n' && char !== '\t' && /\p{Cc}/u.test(char));
 }
 

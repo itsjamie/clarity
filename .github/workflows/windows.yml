@@ -66,7 +66,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (Test-Path target/debug/deps/clarity-test-clarity_media.exe) { throw 'Stale test executable' }
       - name: Desktop-independent Windows tests
-        run: cargo test --locked -p clarity-client -p clarity-media -p clarity-desktop -p clarity-identity -p clarity-dpapi --lib --bins -- --test-threads=1
+        run: cargo test --locked -p clarity-launcher -p clarity-client -p clarity-media -p clarity-desktop -p clarity-identity -p clarity-dpapi --lib --bins -- --test-threads=1
       - name: Verify linked desktop chat, alert handoff and revocation on loopback
         run: |
           cargo test --locked -p clarity-desktop --bin clarity-gui linked_desktops_sync -- --ignored |
@@ -182,12 +182,27 @@ jobs:
           $unpacked = Join-Path $env:RUNNER_TEMP 'clarity-unpacked'
           & $sdk.FullName unpack /p ($pair[1].Path) /d $unpacked
           if ($LASTEXITCODE) { throw 'Could not unpack the signed MSIX' }
+          if (Get-ChildItem $unpacked -Recurse -Include 'gst*.dll','gst*.exe','*264*.dll','*265*.dll','avcodec*.dll') {
+            throw 'Unexpected media runtime in the MSIX'
+          }
+          $launcher = Join-Path $unpacked 'bin\clarity-launcher.exe'
+          $check = Start-Process $launcher -ArgumentList '--check-runtime' -WindowStyle Hidden -Wait -PassThru
+          if ($check.ExitCode -ne 1) { throw 'Expected a missing runtime on the clean VM' }
+          $uri = 'https://gstreamer.freedesktop.org/pkg/windows/1.28.9/msvc/gstreamer-1.0-msvc-x86_64-1.28.9.exe'
+          $installer = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
+          Invoke-WebRequest $uri -OutFile $installer
+          if ((Get-FileHash $installer).Hash -ne 'ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076') {
+            throw 'GStreamer checksum mismatch'
+          }
+          $root = 'C:\clarity-gst'
+          $proc = Start-Process $installer -ArgumentList "/ALLUSERS /VERYSILENT /NORESTART /DIR=$root" -PassThru -Wait -WindowStyle Hidden
+          if ($proc.ExitCode) { throw "GStreamer installer exited $($proc.ExitCode)" }
+          $env:GST_REGISTRY_1_0 = Join-Path $env:RUNNER_TEMP "voice-$([guid]::NewGuid()).bin"
+          $check = Start-Process $launcher -ArgumentList '--check-runtime' -WindowStyle Hidden -Wait -PassThru
+          if ($check.ExitCode) { throw 'Launcher failed to discover the new installation' }
+          $env:PATH = "$root\bin;$env:SystemRoot\System32;$env:SystemRoot"
           & (Join-Path $unpacked 'bin\clarity.exe') --help
           if ($LASTEXITCODE) { throw 'Packaged CLI failed to launch' }
-          $env:PATH = "$unpacked\bin;$env:SystemRoot\System32;$env:SystemRoot"
-          $env:GST_REGISTRY_1_0 = Join-Path $env:RUNNER_TEMP "voice-$([guid]::NewGuid()).bin"
-          $env:GST_PLUGIN_SYSTEM_PATH_1_0 = Join-Path $unpacked 'lib\gstreamer-1.0'
-          $env:GST_PLUGIN_PATH_1_0 = $env:GST_PLUGIN_SYSTEM_PATH_1_0
           & (Join-Path $unpacked 'bin\clarity.exe') check-voice
           if ($LASTEXITCODE) { throw 'Packaged voice runtime failed the offline Opus/RTP check' }
 

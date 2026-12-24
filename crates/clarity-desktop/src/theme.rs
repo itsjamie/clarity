@@ -77,17 +77,17 @@ impl Palette {
     pub fn clarity() -> Self {
         Self {
             page: oklch(0.10, 0.004, 260.0),
-            window: oklch(0.14, 0.005, 260.0),
-            panel: oklch(0.125, 0.005, 260.0),
-            card: oklch(0.17, 0.008, 260.0),
-            card_alt: oklch(0.16, 0.006, 260.0),
-            input: oklch(0.155, 0.006, 260.0),
+            window: oklch(0.205, 0.016, 260.0),
+            panel: oklch(0.175, 0.014, 260.0),
+            card: oklch(0.245, 0.018, 260.0),
+            card_alt: oklch(0.23, 0.017, 260.0),
+            input: oklch(0.165, 0.014, 260.0),
             stage: oklch(0.085, 0.004, 260.0),
-            raised: oklch(0.20, 0.01, 260.0),
+            raised: oklch(0.30, 0.023, 260.0),
 
-            accent: oklch(0.64, 0.19, 288.0),
-            accent_dim: oklch_a(0.64, 0.19, 288.0, 0.16),
-            accent_wash: oklch_a(0.64, 0.19, 288.0, 0.10),
+            accent: oklch(0.735, 0.15, 288.0),
+            accent_dim: oklch_a(0.735, 0.15, 288.0, 0.16),
+            accent_wash: oklch_a(0.735, 0.15, 288.0, 0.10),
             accent_text: oklch(0.90, 0.05, 288.0),
             on_accent: oklch(0.17, 0.03, 288.0),
 
@@ -97,9 +97,9 @@ impl Palette {
 
             text_bright: oklch(0.96, 0.004, 260.0),
             text: oklch(0.85, 0.008, 260.0),
-            text_muted: oklch(0.66, 0.012, 260.0),
-            text_dim: oklch(0.52, 0.012, 260.0),
-            text_faint: oklch(0.45, 0.012, 260.0),
+            text_muted: oklch(0.745, 0.022, 260.0),
+            text_dim: oklch(0.68, 0.023, 260.0),
+            text_faint: oklch(0.61, 0.022, 260.0),
 
             border: white_alpha(0.09),
             border_soft: white_alpha(0.07),
@@ -121,6 +121,10 @@ pub fn install_fonts(ctx: &egui::Context) {
     // Three static Space Grotesk weights (ab_glyph renders a variable font's
     // base master only, so weight comes from separate files) plus Plex Mono.
     load("sg", include_bytes!("../assets/fonts/SpaceGrotesk-400.ttf"));
+    load("emoji", include_bytes!("../assets/fonts/NotoEmoji.ttf"));
+    for family in fonts.families.values_mut() {
+        family.insert(1.min(family.len()), "emoji".to_owned());
+    }
     load(
         "sg-medium",
         include_bytes!("../assets/fonts/SpaceGrotesk-500.ttf"),

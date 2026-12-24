@@ -1,16 +1,16 @@
 /* Generated from theme.rs by pnpm generate:theme. */
 :root {
   --clarity-page: oklch(0.1 0.004 260);
-  --clarity-window: oklch(0.14 0.005 260);
-  --clarity-panel: oklch(0.125 0.005 260);
-  --clarity-card: oklch(0.17 0.008 260);
-  --clarity-card-alt: oklch(0.16 0.006 260);
-  --clarity-input: oklch(0.155 0.006 260);
+  --clarity-window: oklch(0.205 0.016 260);
+  --clarity-panel: oklch(0.175 0.014 260);
+  --clarity-card: oklch(0.245 0.018 260);
+  --clarity-card-alt: oklch(0.23 0.017 260);
+  --clarity-input: oklch(0.165 0.014 260);
   --clarity-stage: oklch(0.085 0.004 260);
-  --clarity-raised: oklch(0.2 0.01 260);
-  --clarity-accent: oklch(0.64 0.19 288);
-  --clarity-accent-dim: oklch(0.64 0.19 288 / 0.16);
-  --clarity-accent-wash: oklch(0.64 0.19 288 / 0.1);
+  --clarity-raised: oklch(0.3 0.023 260);
+  --clarity-accent: oklch(0.735 0.15 288);
+  --clarity-accent-dim: oklch(0.735 0.15 288 / 0.16);
+  --clarity-accent-wash: oklch(0.735 0.15 288 / 0.1);
   --clarity-accent-text: oklch(0.9 0.05 288);
   --clarity-on-accent: oklch(0.17 0.03 288);
   --clarity-green: oklch(0.72 0.14 150);
@@ -18,9 +18,9 @@
   --clarity-red: oklch(0.68 0.15 25);
   --clarity-text-bright: oklch(0.96 0.004 260);
   --clarity-text: oklch(0.85 0.008 260);
-  --clarity-text-muted: oklch(0.66 0.012 260);
-  --clarity-text-dim: oklch(0.52 0.012 260);
-  --clarity-text-faint: oklch(0.45 0.012 260);
+  --clarity-text-muted: oklch(0.745 0.022 260);
+  --clarity-text-dim: oklch(0.68 0.023 260);
+  --clarity-text-faint: oklch(0.61 0.022 260);
   --clarity-border: oklch(1 0 0 / 0.09);
   --clarity-border-soft: oklch(1 0 0 / 0.07);
   --clarity-border-strong: oklch(1 0 0 / 0.16);

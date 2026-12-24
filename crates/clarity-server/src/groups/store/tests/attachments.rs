@@ -431,3 +431,46 @@ fn full_sqlite_file_rolls_back_attachment_and_accepts_retry_after_space_returns(
     drop(reopened);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn longer_messages_preserve_v16_files_mentions_reactions_and_sequence() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    for migration in &MIGRATIONS[..16] {
+        conn.execute_batch(migration).unwrap();
+    }
+    let mut db = Store(conn, 1000);
+    let chat = Channel::create(&mut db);
+    db.add(2, &chat.group);
+    let data = b"hello";
+    let mut request = upload(&chat, "note.txt", data);
+    if let FileAction::Upload { body, .. } = &mut request.action {
+        *body = format!("@{}", identity(2));
+    }
+    db.transfer(publish(&request, data), 100).unwrap();
+    let id = page(db.act(1, chat.history(None)).unwrap()).0.remove(0).id;
+    db.act(2, chat.react(&id, clarity_protocol::Reaction::Love, true))
+        .unwrap();
+    let before = db.act(2, chat.history(None)).unwrap();
+    db.0.execute_batch("UPDATE sqlite_sequence SET seq=42 WHERE name='channel_messages'")
+        .unwrap();
+    let tx = db.0.transaction().unwrap();
+    tx.execute_batch(MIGRATIONS[16]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(before, db.act(2, chat.history(None)).unwrap());
+    assert!(exists(&db.0, "SELECT 1 FROM mentions", []).unwrap());
+    assert!(exists(&db.0, "SELECT 1 FROM reactions", []).unwrap());
+    assert_eq!(
+        db.transfer(fetch(&chat, &id, 2, false), 101).unwrap().1,
+        data
+    );
+    db.act(1, chat.post(&"x".repeat(3072))).unwrap();
+    assert!(
+        exists(
+            &db.0,
+            "SELECT 1 FROM channel_messages WHERE sequence=43",
+            []
+        )
+        .unwrap()
+    );
+}

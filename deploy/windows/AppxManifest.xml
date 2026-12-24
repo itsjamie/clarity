@@ -16,11 +16,11 @@
   </Dependencies>
   <Resources><Resource Language="en-us"/></Resources>
   <Applications>
-    <Application Id="Clarity" Executable="bin\clarity-gui.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="Clarity" Executable="bin\clarity-launcher.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="Clarity Share" Description="Share a window or display"
           BackgroundColor="transparent" Square150x150Logo="Assets\Tile.png" Square44x44Logo="Assets\Icon.png"/>
       <Extensions>
-        <desktop:Extension Category="windows.startupTask" Executable="bin\clarity-gui.exe"
+        <desktop:Extension Category="windows.startupTask" Executable="bin\clarity-launcher.exe"
             EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--background">
           <desktop:StartupTask TaskId="ClarityStartup" Enabled="false" DisplayName="Clarity Share"/>
         </desktop:Extension>

@@ -604,7 +604,8 @@ pub(crate) async fn upgrade(
         _ => (Watch::Disabled, false),
     };
     let handshake = state.sockets.reserve(true)?;
-    let size = state.config.websocket_max_message_bytes.min(4096);
+    // Leave room for JSON escaping and command metadata around a 3 KiB body.
+    let size = state.config.websocket_max_message_bytes.min(8 * 1024);
     Ok(websocket
         .max_message_size(size)
         .max_frame_size(size)
