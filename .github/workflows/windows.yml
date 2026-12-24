@@ -44,7 +44,7 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: 11.9.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Build web assets embedded by the client integration-test server
@@ -215,7 +215,7 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: 11.9.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Prepare the web viewer for the real capture recovery test
