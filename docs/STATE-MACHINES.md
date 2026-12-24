@@ -120,6 +120,25 @@ The same concept appears in several layers. A change to one machine usually mean
 
 ## Desktop app (`clarity-desktop`)
 
+**Windows runtime setup, Setup** (crates/clarity-launcher/src/windows.rs)
+
+The MSIX starts the launcher before the desktop. An existing usable runtime
+starts Clarity directly. Background activation never prompts. Otherwise Choose
+accepts a download or a trusted local selection. Working owns a private reply
+channel for download progress, installer completion and the runtime check.
+Manual selection skips to the check. Only the active channel can enter Ready.
+Failures return to Choose. Successful launch enters terminal Launched once.
+Closing setup ends the flow without starting a new session.
+
+**Welcome and navigation, `Mode`** (`state.rs`)
+
+FirstRun asks for a display name and an editable server address. A build
+can suggest an address only for an unconfigured first run. Saving the
+profile opens Main at Home. Failure stays on FirstRun with an error.
+Home shortcuts and the sidebar use the same Main navigation as the command
+palette. Moving between screens dismisses the overlay and commits the server
+draft. Navigation stays unavailable during FirstRun.
+
 **Running session: `Session`** (`crates/clarity-desktop/src/state.rs`)
 - States: `None | Hosting { link, view } | Watching { link, view }`. Each link lives inside its variant, so two sessions can never run at once.
 - Starting a session goes through the pure policy `decide(role, start)`:
@@ -299,6 +318,22 @@ These were found and deliberately left alone, because changing them needs a prot
 - **`gcc/`, the congestion-control port, keeps its internal flags.** They are part of the ported algorithm.
 
 ## Desktop groups
+
+**Desktop navigation, `Directory` and `Workspace`** (`groups.rs`)
+
+Home starts one List from Empty. Loading owns its receiver until a result
+or foreground snapshot sets Ready. The rail retains only IDs and names
+on hide. Changing server or account clears the cache. Selecting an icon
+moves Directory to Opening until a current roster confirms membership.
+Selected opens the first text channel once and retains subsequent choices.
+Removal, leaving Groups or choosing the directory clears selection.
+
+**GIF search, `Search`** (`gif_picker.rs`)
+
+Submitting a query replaces Idle or any previous search with Queued.
+Loading owns the only receiver that may deliver Finished results or an
+error. Changing conversation drops the picker. Selection inserts a URL
+into the draft and sending still requires the normal send action.
 
 Group availability is a projection of device consent, membership, blocks
 and authenticated presence connections. The last socket for a signing key
@@ -589,7 +624,7 @@ There is no automatic redial. The next user action can open a new socket.
   filtered page preserves the term for refresh and older requests, with
   explicit retry on desktop after a transient failure in a writable chat.
   Filtered pages never offer an automatic or manual read marker.
-  Latest and successful post, edit or delete clear the filter.
+  Browser Latest, desktop Clear search and successful post, edit or delete clear the filter.
 
 - [Browser ChannelState](../web/src/features/groups/channel-machine.ts)
   starts closed. A matching history, read, post, edit or delete response with the right
@@ -636,20 +671,28 @@ There is no automatic redial. The next user action can open a new socket.
   worker. Switching discards the previous receiver and draft. The Groups
   sidebar passes a single-frame Jump with group and optional channel IDs.
   Only a current text channel or active unblocked DM can open a chat.
-  Targeting the open conversation keeps its draft. Voice links scroll
-  without joining or switching calls. Reselecting the inline chat control,
+  Targeting the open conversation keeps its draft. Group details scrolls
+  to the roster without closing chat. Close chat, the inline DM toggle,
   hiding, changing accounts or losing access closes chat. Initial requests
-  latest. Pending owns one reply receiver. Only the correct channel and
-  acknowledgement enter Ready. Ready accepts older, latest, a five-second
-  refresh or a post. A pushed or requested roster with a changed unread
+  latest. Enter in the focused composer requests the same validated send
+  as the Send button. Shift+Enter inserts a line. Pending owns one reply
+  receiver. Only the correct channel and
+  acknowledgement enter Ready. Near the top, Ready requests rows before
+  the first loaded ID with the current filter. Pending prevents duplicate
+  requests. A matching reply prepends unseen rows. An empty or duplicate
+  page stops pagination. Refresh replaces the overlapping tail, falling
+  back to the new page if there is no overlap. An older reaction requests
+  the slice ending at its target and updates that row in place.
+  A pushed or requested roster with a changed unread
   count moves the latest page's deadline forward on a mismatch.
   Pending coalesces the count, including zero after a linked device
   marks the conversation read, and checks the matching reply before
   scheduling one follow-up read. Manual Refresh advances that deadline
   even when counts match. During a pending command, the manual hint
   supersedes unread counts and survives later pushes until the reply.
-  Older pages, searches and archives ignore both hints. The normal
-  timer repeats the displayed filter and cursor on writable conversations.
+  Expanded conversations still refresh the newest page. Searches and
+  archives ignore both hints. The five-second timer repeats the displayed
+  filter on writable conversations.
   A busy or rate-limited timer refresh keeps the page and any open edit
   until the next one. A refused read marker keeps the page too, even when
   its message was just deleted, and automatic marking pauses until that
@@ -658,8 +701,11 @@ There is no automatic redial. The next user action can open a new socket.
   Each page carries a one-use Position. Explicit navigation and an
   acknowledged send enter Reset only on the matching reply. The first
   render resets the conversation's scroll area and consumes Reset into
-  Preserve. Latest and fresh searches start at the bottom, Older at
-  the top. Refresh, reactions, read markers and changes within the
+  Preserve. Fresh conversations and searches start at the bottom.
+  Prepend measures the new rows once, offsets the viewport by their
+  height and returns to Preserve. A failed scroll-back retries from
+  the newest page of the same filter after losing the anchor.
+  Refresh, reactions, read markers and changes within the
   latest page preserve the reader's position. Leaving a filtered or
   older view after a successful edit or deletion resets to latest.
   New visible blocks retire the page and outstanding
@@ -729,7 +775,10 @@ There is no automatic redial. The next user action can open a new socket.
 
 - [Desktop voice controls](../crates/clarity-desktop/src/group_voice.rs)
   accept a new session from Idle, AudioUnavailable or Ended. The group
-  and channel IDs identify the current destination. Selecting a different
+  and channel IDs identify the current destination. Sidebar Join and Switch
+  intents require a matching enabled voice channel in the current roster,
+  available audio routes and permission to join. They preserve chat.
+  Selecting a different
   channel detaches the old session from any active state, releases its
   shortcut and starts Joining with a fresh receiver. Joining becomes
   Muted on connection, or Deafened if a switch retained deafen.
@@ -848,7 +897,7 @@ There is no automatic redial. The next user action can open a new socket.
 - [Native share](../crates/clarity-client/src/voice/share.rs) waits for
   publisher ICE. Preparing then prepares the encoder and revalidates any selected audio
   source while the call keeps handling signals and controls. A failed
-  capture returns to Idle and a stop takes effect once it settles. Auto prefers a working hardware H.264 encoder and falls back
+  capture returns to Idle and a stop takes effect once it settles. Auto prefers a working hardware AV1 encoder and falls back
   to VP8. Explicit VP8 stays on software. Live and Paused carry the
   actual codec. Before announcement, a failed hardware start retries
   the same source once with software. The first encoded RTP packet

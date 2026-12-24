@@ -161,6 +161,10 @@ impl Setup {
         self.task.apply(Action::Cancel);
     }
 
+    pub(super) fn busy(&self) -> bool {
+        self.task.busy()
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
         if let Task::Scanning(rx) = &mut self.task {
             match rx.try_recv() {

@@ -42,7 +42,7 @@ pub struct SenderStats {
     /// controller's decision when adaptive, the configured ceiling otherwise.
     pub target_kbps: u32,
     pub audio_target_kbps: Option<u32>,
-    /// The video codec encoding this viewer's stream ("AV1", "H264", "VP8").
+    /// The video codec encoding this viewer's stream ("AV1", "VP8").
     pub codec: Option<String>,
 }
 

@@ -4,8 +4,8 @@ use crate::{
     broadcast::{build_source_head, wire_caps_notify},
 };
 
-/// Auto prefers a working hardware H.264 encoder. VP8 is available for
-/// calls with viewers that cannot decode H.264.
+/// Auto prefers a working hardware AV1 encoder. VP8 is available for
+/// calls with viewers that cannot decode AV1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenEncoding {
     #[default]
@@ -18,9 +18,9 @@ pub enum ScreenEncoding {
 impl ScreenEncoding {
     pub async fn prepare(self, motion: bool) -> Result<ScreenEncoder, String> {
         tokio::task::spawn_blocking(move || {
-            let available = crate::broadcast::group_h264_available();
+            let available = crate::broadcast::group_av1_available();
             let hardware = if available && self == Self::Auto {
-                crate::broadcast::group_h264(if motion { 6000 } else { 4000 })
+                crate::broadcast::group_av1(if motion { 6000 } else { 4000 })
             } else {
                 None
             };
@@ -287,7 +287,7 @@ impl VoicePublisher {
             None
         };
         let (codec, video) = if let Some(track) = accelerated {
-            (VideoCodecId::H264, track)
+            (VideoCodecId::Av1, track)
         } else {
             let branch = gst::parse::bin_from_description(
                 "appsrc name=feed is-live=true format=time do-timestamp=true max-buffers=2 leaky-type=downstream \
@@ -376,7 +376,7 @@ impl VoicePublisher {
             .name("src")
             .build();
         bin.add_pad(&src).map_err(|_| ERROR)?;
-        let mut track = self.attach(capture, bin, "clarity-h264")?;
+        let mut track = self.attach(capture, bin, "clarity-av1")?;
         Self::await_rtp(&mut track).await?;
         Ok(track)
     }
@@ -701,7 +701,9 @@ mod tests {
                 assert_eq!(screen.codec(), VideoCodecId::Vp8);
             }
             assert!((1..=2).contains(&sdp.matches("m=video ").count()));
-            if crate::broadcast::group_h264_available() {
+            assert!(!sdp.contains("H264"));
+            if crate::broadcast::group_av1_available() {
+                assert!(sdp.contains("a=rtpmap:102 AV1/90000"));
                 let first = sdp.lines().find(|l| l.starts_with("m=video ")).unwrap();
                 assert!(
                     first.ends_with(" 96 102"),

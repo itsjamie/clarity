@@ -43,10 +43,10 @@ pub fn mono_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
 /// An uppercase, letter-spaced mono section label like "LIVE NOW".
 pub fn section_label(ui: &mut Ui, pal: &Palette, label: &str, trailing: Option<&str>) {
     ui.horizontal(|ui| {
-        ui.label(mono_text(label.to_uppercase(), 9.5, pal.text_dim));
+        ui.label(strong(label, 14.0, pal.text_bright));
         if let Some(t) = trailing {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(mono_text(t, 9.5, pal.text_dim));
+                ui.label(strong(t, 12.0, pal.text_muted));
             });
         }
     });
@@ -164,7 +164,7 @@ fn filled_button(
         egui::StrokeKind::Inside,
     );
     p.galley(rect.center() - galley.size() / 2.0, galley, fg);
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(crate) fn lighten(c: Color32, amount: f32) -> Color32 {
@@ -185,7 +185,7 @@ pub fn v_divider(ui: &mut Ui, height: f32, color: Color32) {
 
 /// A form field's label — the medium-weight caption sitting above an input.
 pub fn field_label(ui: &mut Ui, pal: &Palette, label: &str) {
-    ui.label(strong(label, 11.5, pal.text_muted));
+    ui.label(strong(label, 13.0, pal.text_muted));
 }
 
 /// Up to two uppercase initials from a display name, for avatars. Falls back to
@@ -225,7 +225,7 @@ pub fn text_field(
     let mut response = None;
     ui.scope(|ui| {
         let v = ui.visuals_mut();
-        v.extreme_bg_color = pal.page;
+        v.extreme_bg_color = pal.input;
         v.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.border_strong);
         v.widgets.active.bg_stroke = Stroke::new(1.0, pal.accent.gamma_multiply(0.7));
@@ -241,50 +241,103 @@ pub fn text_field(
             .margin(Margin::symmetric(13, vertical))
             .font(FontId::new(font_size, family))
             .text_color(pal.text_bright)
-            .background_color(pal.page);
+            .background_color(pal.input);
         response = Some(ui.add(edit));
     });
     response.expect("text field always produces a response")
 }
 
-/// A checkbox with a title and a muted one-line explanation beside it. Returns
-/// true on the frame it is toggled so callers can persist the change.
-pub fn checkbox_row(ui: &mut Ui, pal: &Palette, checked: bool, title: &str, sub: &str) -> bool {
-    ui.horizontal_top(|ui| {
-        let (box_rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-        let box_rect = box_rect.translate(vec2(0.0, 2.0));
-        if checked {
-            ui.painter()
-                .rect_filled(box_rect, CornerRadius::same(4), pal.accent);
-            // A check mark drawn as two strokes.
-            let c = box_rect.center();
-            ui.painter().add(Shape::line(
-                vec![
-                    c + vec2(-4.0, 0.0),
-                    c + vec2(-1.0, 3.0),
-                    c + vec2(4.0, -3.5),
-                ],
-                Stroke::new(1.8_f32, pal.on_accent),
-            ));
+/// Settings switches share a single click and keyboard target with their label.
+pub fn switch_row(ui: &mut Ui, pal: &Palette, checked: bool, title: &str, sub: &str) -> bool {
+    let width = ui.available_width();
+    let wrap = (width - 58.0).max(1.0);
+    let label = ui.painter().layout(
+        title.into(),
+        egui::FontId::proportional(14.0),
+        pal.text_bright,
+        wrap,
+    );
+    let hint = ui.painter().layout(
+        sub.into(),
+        egui::FontId::proportional(12.5),
+        pal.text_dim,
+        wrap,
+    );
+    let height = label.size().y
+        + if sub.is_empty() {
+            0.0
         } else {
-            ui.painter().rect(
-                box_rect,
-                CornerRadius::same(4),
-                Color32::TRANSPARENT,
-                Stroke::new(1.0_f32, pal.border_strong),
-                egui::StrokeKind::Inside,
-            );
-        }
-        ui.add_space(11.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-            ui.label(text(title, 12.5, pal.text));
-            ui.label(text(sub, 11.5, pal.text_dim));
-        });
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-    })
-    .inner
+            4.0 + hint.size().y
+        };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, height.max(24.0) + 8.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), checked, title)
+    });
+    let top = egui::pos2(rect.left(), rect.center().y - height / 2.0);
+    let painter = ui.painter();
+    let below = top + vec2(0.0, label.size().y + 4.0);
+    painter.galley(top, label, pal.text);
+    if !sub.is_empty() {
+        painter.galley(below, hint, pal.text_dim);
+    }
+    let center = rect.right_center() - vec2(20.0, 0.0);
+    let track = egui::Rect::from_center_size(center, vec2(40.0, 22.0));
+    painter.rect_filled(
+        track,
+        11,
+        if checked {
+            pal.accent
+        } else {
+            pal.border_strong
+        },
+    );
+    if response.hovered() || response.has_focus() {
+        painter.rect_stroke(
+            track.expand(2.0),
+            13,
+            Stroke::new(1.0, pal.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+    painter.circle_filled(
+        center + vec2(if checked { 9.0 } else { -9.0 }, 0.0),
+        8.0,
+        if checked {
+            pal.on_accent
+        } else {
+            pal.text_bright
+        },
+    );
+    response.clicked()
+}
+
+/// Shared labeled selector with a bounded, scrollable menu for long device lists.
+pub fn settings_select(
+    ui: &mut Ui,
+    pal: &Palette,
+    id: &str,
+    label: &str,
+    value: &str,
+    menu: impl FnOnce(&mut Ui),
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 7.0;
+        field_label(ui, pal, label);
+        ui.spacing_mut().interact_size.y = 40.0;
+        ui.spacing_mut().button_padding.x = 12.0;
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = pal.window;
+        egui::ComboBox::from_id_salt(id)
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(text(value, 13.0, pal.text_bright))
+            .show_ui(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 30.0;
+                ui.spacing_mut().item_spacing.y = 3.0;
+                menu(ui);
+            });
+    });
 }
 
 /// A small downward chevron, painted because the ▾ glyph is absent from the

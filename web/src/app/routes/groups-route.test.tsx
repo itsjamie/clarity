@@ -488,6 +488,13 @@ describe('Groups route', () => {
       ],
     } } });
     expect(screen.getByText('Mentioned you')).toBeVisible();
+    const field = screen.getByLabelText('Message');
+    fireEvent.change(field, { target: { value: 'é'.repeat(1536) } });
+    expect(screen.getByText('Send')).toBeEnabled();
+    expect(screen.queryByText(/\/ [\d,]+ bytes/)).toBeNull();
+    fireEvent.change(field, { target: { value: 'é'.repeat(1536) + 'a' } });
+    expect(screen.getByText('Send')).toBeDisabled();
+    expect(screen.getByText(/Message too long/)).toBeVisible();
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Hi' } });
     fireEvent.change(screen.getByRole('combobox', { name: 'Mention' }), { target: { value: peer } });
     expect(screen.getByLabelText('Message')).toHaveValue('Hi @' + peer + ' ');

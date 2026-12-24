@@ -79,7 +79,7 @@ Prefer server-side fixes that keep existing clients working over new message typ
 
 - **Linux CI (Ubuntu)**
   - The synthetic test source uses `timeoverlay`, which ships in `gstreamer1.0-x`, not in plugins-base.
-  - Runners have no GPU, so the NVENC codecs (AV1, H265, H264) are unavailable.
+  - Runners have no GPU, so NVENC AV1 is unavailable.
   - Tests that need hardware must check `clarity_media::video_codec_inventory()` and skip.
 - **Windows**
   - Install GStreamer for MSVC (see the README).

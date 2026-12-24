@@ -35,6 +35,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("reactions.sql"),
     include_str!("attachments.sql"),
     include_str!("hidden_requests.sql"),
+    include_str!("longer_messages.sql"),
 ];
 
 const MAX_GROUPS: usize = 128;
@@ -1826,7 +1827,7 @@ mod tests {
         assert_eq!(
             db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            16
+            17
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
@@ -2139,7 +2140,7 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=17").unwrap();
+        db.0.execute_batch("PRAGMA user_version=18").unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();

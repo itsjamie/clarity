@@ -53,7 +53,7 @@ pub fn view(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 /// start or leave, in place of any fabricated room.
 fn empty_room(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(pal.stage))
+        .frame(Frame::NONE.fill(pal.window))
         .show(ui, |ui| {
             let column = Rect::from_center_size(ui.max_rect().center(), vec2(420.0, 220.0));
             ui.scope_builder(
@@ -64,12 +64,12 @@ fn empty_room(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                     ui.label(heading("You're not in a room", 22.0, pal.text_bright));
                     ui.add_space(10.0);
                     ui.label(text(
-                        "Open a room to share your screen, or join a friend's room from Home.",
+                        "Create a room to share your screen, or join a friend's room from Home.",
                         13.5,
                         pal.text_muted,
                     ));
                     ui.add_space(22.0);
-                    if accent_button(ui, pal, "Open a room", 40.0).clicked() {
+                    if accent_button(ui, pal, "Create room", 40.0).clicked() {
                         state.open_create();
                     }
                     ui.add_space(8.0);

@@ -78,3 +78,30 @@ pub use stats::{AudioStats, SenderStats, StreamStats};
 pub use teardown::drain_teardowns;
 
 pub use playback::ensure_gstreamer;
+
+/// Check the Windows shared runtime before the desktop process starts.
+#[cfg(windows)]
+pub fn check_desktop_runtime() -> Result<(), String> {
+    let (major, minor, ..) = gstreamer::version();
+    if major != 1 || minor < 28 {
+        return Err(format!(
+            "Expected GStreamer 1.28 or newer, found {major}.{minor}"
+        ));
+    }
+    ensure_gstreamer().map_err(|e| e.to_string())?;
+    for name in [
+        "webrtcbin",
+        "nicesrc",
+        "opusenc",
+        "opusdec",
+        "rtpav1pay",
+        "rtpav1depay",
+        "vp8enc",
+        "vp9enc",
+    ] {
+        if gstreamer::ElementFactory::find(name).is_none() {
+            return Err(format!("Missing or blocked GStreamer element {name}"));
+        }
+    }
+    Ok(())
+}

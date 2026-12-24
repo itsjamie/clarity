@@ -1,16 +1,43 @@
-export type CodecMode = 'auto' | 'AV1' | 'VP9' | 'H264' | 'VP8';
+export type CodecMode = 'auto' | 'AV1' | 'VP9' | 'VP8';
 
 const MIME_BY_MODE: Readonly<Record<Exclude<CodecMode, 'auto'>, string>> = {
   AV1: 'video/AV1',
   VP9: 'video/VP9',
-  H264: 'video/H264',
   VP8: 'video/VP8',
 };
 
-const QUALITY_ORDER = ['AV1', 'VP9', 'H264', 'VP8'] as const;
+const QUALITY_ORDER = ['AV1', 'VP9', 'VP8'] as const;
 
 type SenderCapabilities = NonNullable<ReturnType<typeof RTCRtpSender.getCapabilities>>;
 type CodecCapability = SenderCapabilities['codecs'][number];
+
+export function isExcludedVideoCodec(mimeType?: string): boolean {
+  return /^video\/(?:H26[45]|HEVC)$/iu.test(mimeType ?? '');
+}
+
+function allowed(codec: CodecCapability): boolean {
+  return !isExcludedVideoCodec(codec.mimeType);
+}
+
+const EXCLUDED_MAPPING = /^a=rtpmap:\d+\s+(?:H26[45]|HEVC)\//imu;
+
+export function restrictVideoReception(connection: RTCPeerConnection, offer: string): void {
+  if (!EXCLUDED_MAPPING.test(offer)) return;
+  for (const transceiver of connection.getTransceivers?.() ?? []) {
+    if (transceiver.receiver.track.kind !== 'video') continue;
+    const codecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs.filter(allowed);
+    if (codecs?.some(codec => modeForMime(codec.mimeType))) {
+      transceiver.setCodecPreferences?.(codecs);
+    }
+  }
+}
+
+// Older browsers can ignore preferences or revert to the full codec list.
+export function checkLocalCodecs(description: RTCSessionDescriptionInit): void {
+  if (EXCLUDED_MAPPING.test(description.sdp ?? '')) {
+    throw new Error('This browser could not negotiate video without H.264 or H.265.');
+  }
+}
 
 export class CodecCapabilityService {
   public supportedModes(): CodecMode[] {
@@ -20,7 +47,7 @@ export class CodecCapabilityService {
     const mimeTypes = new Set(capabilities.codecs.map((codec) => codec.mimeType.toLowerCase()));
     return [
       'auto',
-      ...(['AV1', 'VP9', 'H264', 'VP8'] as const).filter((mode) =>
+      ...QUALITY_ORDER.filter((mode) =>
         mimeTypes.has(MIME_BY_MODE[mode].toLowerCase()),
       ),
     ];
@@ -35,11 +62,12 @@ export class CodecCapabilityService {
     }
     const capabilities = RTCRtpSender.getCapabilities?.('video');
     if (!capabilities) return { applied: false, selected: mode };
+    const codecs = capabilities.codecs.filter(allowed);
     const preference = mode === 'auto'
-      ? await this.#automaticPreferences(capabilities.codecs)
-      : explicitPreferences(capabilities.codecs, mode);
-    const selected = firstPrimaryMode(preference) ?? mode;
-    if (preference.length === 0 || selected === 'auto') return { applied: false, selected };
+      ? await this.#automaticPreferences(codecs)
+      : explicitPreferences(codecs, mode);
+    const selected = firstPrimaryMode(preference);
+    if (!selected) return { applied: false, selected: mode };
     transceiver.setCodecPreferences(preference);
     return { applied: true, selected };
   }
@@ -51,7 +79,7 @@ export class CodecCapabilityService {
       if (!supported.has(MIME_BY_MODE[mode].toLowerCase())) continue;
       if (await encodingShouldBePreferred(MIME_BY_MODE[mode])) smoothModern.push(mode);
     }
-    const legacyModes = ['H264', 'VP8'] as const;
+    const legacyModes = ['VP8'] as const;
     const deferredModern = (['AV1', 'VP9'] as const).filter(
       (mode) => !smoothModern.includes(mode),
     );
@@ -75,7 +103,7 @@ function explicitPreferences(
 ): CodecCapability[] {
   const mime = MIME_BY_MODE[mode].toLowerCase();
   const preferred = codecs.filter((codec) => codec.mimeType.toLowerCase() === mime);
-  if (preferred.length === 0) return [];
+  if (preferred.length === 0) return [...codecs];
   const remaining = codecs.filter((codec) => codec.mimeType.toLowerCase() !== mime);
   return [...preferred, ...remaining];
 }

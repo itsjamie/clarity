@@ -2,206 +2,132 @@
 //! Onboarding, plus the command palette and the create-room modal overlays.
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, Sense, Stroke, vec2,
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, vec2,
 };
 
 use crate::state::{AppState, Attempt, Mode, Overlay, PresenceLinkState, Screen, Session, Tone};
 use crate::theme::Palette;
 use crate::ui::{
-    accent_button, avatar, card, checkbox_row, chevron_down, field_label, heading, mono_text,
-    paint_hatch, section_label, strong, text,
+    accent_button, avatar, card, chevron_down, field_label, heading, mono_text, section_label,
+    strong, switch_row, text,
 };
 
+const PAGE_WIDTH: f32 = 940.0;
+
 pub fn home(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            Frame::NONE
-                .inner_margin(Margin {
-                    left: 40,
-                    right: 40,
-                    top: 34,
-                    bottom: 44,
-                })
-                .show(ui, |ui| home_body(ui, pal, state));
-        });
-}
-
-/// The Home body: a single column of live-room cards, or an empty state. There
-/// is no inline create form; a room is created from the modal (`open_create`),
-/// launched from the sidebar, ⌘N, or the palette.
-fn home_body(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    let mut join = None;
-    let w = ui.available_width().min(940.0);
-    ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
-        if state.presence_view.live().next().is_none() {
-            no_rooms_card(ui, pal, state);
-        } else {
-            for (index, (name, room)) in state.hosted_rooms().enumerate() {
-                if index > 0 {
-                    ui.add_space(14.0);
-                }
-                let clicked = if room.sharing_state == clarity_protocol::SharingState::Idle {
-                    idle_room_card(ui, pal, name, room.viewer_count)
-                } else {
-                    live_room_card(ui, pal, name, room.viewer_count, room.sharing_state)
-                };
-                if clicked {
-                    join = Some(room.viewer_url.clone());
-                }
-            }
-        }
-    });
-    if let Some(url) = join {
-        state.join_room(url);
-    }
-}
-
-fn no_rooms_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    let link = state.presence_view.link;
-    let mut create = false;
-    card(
-        ui,
-        pal.card_alt,
-        pal.border,
-        Margin::symmetric(20, 36),
-        |ui| {
-            ui.vertical_centered(|ui| {
-            ui.label(strong("Nothing live yet", 16.0, pal.text));
-            ui.add_space(8.0);
-            // Until presence is up, say why friends' rooms can't appear.
-            let sub = if link.connected() {
-                "Create a room to share your screen, or wait for a friend to share — theirs appears here."
-            } else {
-                link.banner().1
-            };
-            ui.label(text(sub, 12.5, pal.text_dim));
-            ui.add_space(18.0);
-            create = accent_button(ui, pal, "Create a room", 38.0)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked();
-        });
-        },
-    );
-    if create {
-        state.open_create();
-    }
-}
-
-fn live_room_card(
-    ui: &mut egui::Ui,
-    pal: &Palette,
-    name: &str,
-    here: u32,
-    sharing: clarity_protocol::SharingState,
-) -> bool {
-    let mut join = false;
-    let live = sharing == clarity_protocol::SharingState::Live;
-    Frame::NONE
-        .fill(pal.card)
-        .stroke(Stroke::new(1.0_f32, pal.accent_dim.gamma_multiply(2.2)))
-        .corner_radius(CornerRadius::same(12))
-        .show(ui, |ui| {
-            let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 212.0), Sense::hover());
-            paint_hatch(ui.painter(), rect, pal.raised, pal.card, 6.0);
-            if live {
-                live_badge(ui, rect.left_top() + vec2(14.0, 12.0), pal);
-            }
-            ui.painter().text(
-                rect.left_bottom() + vec2(14.0, -12.0),
-                egui::Align2::LEFT_BOTTOM,
-                "live preview",
-                egui::FontId::new(10.0, crate::theme::mono()),
-                pal.text_dim,
+    scrolled_page(ui, pal, |ui| {
+        constrained(ui, PAGE_WIDTH, |ui| {
+            let name = state
+                .store
+                .identity
+                .as_ref()
+                .map(|i| i.display_name())
+                .unwrap_or_default();
+            ui.add(
+                egui::Label::new(heading(format!("Hi, {name}"), 30.0, pal.text_bright)).truncate(),
             );
-
-            Frame::NONE
-                .inner_margin(Margin {
-                    left: 18,
-                    right: 18,
-                    top: 16,
-                    bottom: 18,
-                })
-                .show(ui, |ui| {
+            ui.add_space(14.0);
+            card(ui, pal.card, pal.border, Margin::same(0), |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 172.0), Sense::hover());
+                let mut content = rect.shrink(24.0);
+                if rect.width() >= 680.0 {
+                    coast(ui, rect);
+                    content.max.x = rect.right() - 300.0;
+                }
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+                    ui.label(heading("Connect with friends", 22.0, pal.text_bright));
+                    ui.label(text(
+                        "Join a group for chat and voice, or add a friend with their code.",
+                        14.0,
+                        pal.text_muted,
+                    ));
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
-                            let headline = match sharing {
-                                clarity_protocol::SharingState::Live => {
-                                    format!("{name} is sharing")
-                                }
-                                clarity_protocol::SharingState::Paused => {
-                                    format!("{name} paused their share")
-                                }
-                                clarity_protocol::SharingState::Idle => {
-                                    format!("{name} has a room open")
-                                }
-                            };
-                            let mut job = egui::text::LayoutJob::default();
-                            job.append(
-                                &headline,
-                                0.0,
-                                egui::TextFormat::simple(
-                                    egui::FontId::new(16.0, crate::theme::medium()),
-                                    pal.text_bright,
-                                ),
-                            );
-                            ui.label(job);
-                            let watchers = match here {
-                                0 => "no one watching yet · peer to peer".to_owned(),
-                                1 => "1 watching · peer to peer".to_owned(),
-                                n => format!("{n} watching · peer to peer"),
-                            };
-                            ui.label(text(&watchers, 12.5, pal.text_muted));
-                        });
+                        if accent_button(ui, pal, "Join a group", 38.0).clicked() {
+                            state.go(Screen::Groups);
+                        }
+                        if crate::ui::neutral_button(ui, pal, "Add a friend", 38.0).clicked() {
+                            state.go(Screen::Friends);
+                        }
+                    });
+                });
+            });
+            ui.add_space(18.0);
+            incoming_invites(ui, pal, state);
+            ui.label(heading("Screen sharing", 20.0, pal.text_bright));
+            ui.add_space(5.0);
+            let mut join = None;
+            if state.hosted_rooms().next().is_none() {
+                card(ui, pal.card_alt, pal.border, Margin::same(20), |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(strong("Friends’ rooms appear here", 16.0, pal.text_bright));
+                    ui.label(text("Choose Create room to share your screen, or Join by link if someone sent you a room link.", 14.0, pal.text_muted));
+                });
+            }
+            for (name, room) in state.hosted_rooms() {
+                use clarity_protocol::SharingState;
+                let (label, color) = match room.sharing_state {
+                    SharingState::Live => ("Sharing now", pal.green),
+                    SharingState::Paused => ("Sharing paused", pal.amber),
+                    SharingState::Idle => ("Room open", pal.text_muted),
+                };
+                card(ui, pal.card, pal.border, Margin::same(18), |ui| {
+                    ui.horizontal(|ui| {
+                        avatar(
+                            ui,
+                            44.0,
+                            &crate::ui::initials(name),
+                            pal.accent_dim,
+                            pal.accent_text,
+                        );
+                        ui.add_space(6.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width() - 120.0, 44.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.add(
+                                    egui::Label::new(strong(name, 16.0, pal.text_bright))
+                                        .truncate(),
+                                );
+                                ui.label(text(
+                                    format!(
+                                        "{label}  ·  {} here",
+                                        room.viewer_count.saturating_add(1)
+                                    ),
+                                    13.0,
+                                    color,
+                                ));
+                            },
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if accent_button(ui, pal, "Join", 36.0).clicked() {
-                                join = true;
+                            if accent_button(ui, pal, "Join room", 36.0).clicked() {
+                                join = Some(room.viewer_url.clone());
                             }
                         });
                     });
                 });
-        });
-    join
+            }
+            if let Some(url) = join {
+                state.join_room(url);
+            }
+            if !state.presence_view.link.connected() {
+                ui.add_space(12.0);
+                connection_banner(ui, pal, state.presence_view.link);
+            }
+        })
+    });
 }
 
-/// The design's compact row for a friend's open-but-idle room: no preview,
-/// a plain "Open, nobody sharing yet" line, and still joinable (the room —
-/// and its chat — outlives sharing).
-fn idle_room_card(ui: &mut egui::Ui, pal: &Palette, name: &str, here: u32) -> bool {
-    let mut join = false;
-    card(
-        ui,
-        pal.card_alt,
-        pal.border,
-        Margin::symmetric(18, 16),
-        |ui| {
-            ui.horizontal(|ui| {
-                avatar(ui, 34.0, &crate::ui::initials(name), pal.raised, pal.text);
-                ui.add_space(14.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-                    ui.label(strong(format!("{name}'s room"), 14.0, pal.text));
-                    let sub = match here {
-                        0 => "Open, nobody sharing yet".to_owned(),
-                        1 => "Open, nobody sharing yet · 1 here".to_owned(),
-                        n => format!("Open, nobody sharing yet · {n} here"),
-                    };
-                    ui.label(text(sub, 12.0, pal.text_dim));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if crate::ui::neutral_button(ui, pal, "Join", 34.0)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        join = true;
-                    }
-                });
-            });
-        },
-    );
-    join
+fn coast(ui: &egui::Ui, rect: Rect) {
+    let art = Rect::from_min_size(rect.right_bottom() - vec2(360.0, 172.0), vec2(360.0, 172.0));
+    egui::Image::new(egui::include_image!("../assets/coast.svg"))
+        .corner_radius(egui::CornerRadius {
+            se: 11,
+            ..Default::default()
+        })
+        .paint_at(ui, art);
 }
 
 /// The dimmed full-window scrim behind a modal; clicking it closes the
@@ -255,7 +181,7 @@ pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppStat
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
             ui.horizontal(|ui| {
-                ui.label(mono_text("CREATE A ROOM", 10.0, pal.text_dim));
+                ui.label(heading("Create room", 20.0, pal.text_bright));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if modal_close(ui, pal).clicked() {
                         state.close_overlay();
@@ -315,7 +241,9 @@ pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppStat
                     AudioScope::All => "All system audio, including calls".into(),
                     AudioScope::Application(name) => format!("{name} and child processes"),
                 };
-                egui::ComboBox::from_label("Room audio")
+                field_label(ui, pal, "Room audio");
+                egui::ComboBox::from_id_salt("room-audio")
+                    .width(ui.available_width())
                     .selected_text(label)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut state.room_audio, AudioScope::Off, "Video only");
@@ -368,7 +296,7 @@ pub fn create_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppStat
             }
 
             ui.add_space(2.0);
-            if accent_button(ui, pal, "Open room", 44.0)
+            if accent_button(ui, pal, "Create room", 44.0)
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
@@ -435,7 +363,7 @@ pub fn join_room_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState)
             };
             ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
             ui.horizontal(|ui| {
-                ui.label(mono_text("JOIN A ROOM", 10.0, pal.text_dim));
+                ui.label(heading("Join by link", 20.0, pal.text_bright));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = modal_close(ui, pal).clicked();
                 });
@@ -534,7 +462,7 @@ pub fn busy_modal(ctx: &egui::Context, pal: &Palette, state: &mut AppState) {
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
             ui.horizontal(|ui| {
-                ui.label(mono_text("ALREADY HOSTING", 10.0, pal.text_dim));
+                ui.label(heading("Already hosting", 20.0, pal.text_bright));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     dismiss = modal_close(ui, pal).clicked();
                 });
@@ -677,9 +605,13 @@ fn labeled_dropdown(
     options: &[&str],
     selected: usize,
 ) -> Option<usize> {
-    field_label(ui, pal, label);
-    ui.add_space(7.0);
-    dropdown(ui, pal, id, options, selected)
+    let mut next = selected;
+    crate::ui::settings_select(ui, pal, id, label, options[selected], |ui| {
+        for (i, option) in options.iter().enumerate() {
+            ui.selectable_value(&mut next, i, *option);
+        }
+    });
+    (next != selected).then_some(next)
 }
 
 fn profile_button(
@@ -732,29 +664,6 @@ fn profile_button(
     if resp.clicked() {
         on_click();
     }
-}
-
-fn live_badge(ui: &mut egui::Ui, at: Pos2, pal: &Palette) {
-    let text_str = "LIVE";
-    let galley = ui.painter().layout_no_wrap(
-        text_str.into(),
-        egui::FontId::new(10.0, crate::theme::mono()),
-        pal.text,
-    );
-    let w = galley.size().x + 26.0;
-    let rect = Rect::from_min_size(at, vec2(w, 20.0));
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(255),
-        Color32::from_black_alpha(200),
-    );
-    ui.painter()
-        .circle_filled(rect.left_center() + vec2(11.0, 0.0), 2.5, pal.green);
-    ui.painter().galley(
-        rect.left_center() + vec2(18.0, -galley.size().y / 2.0),
-        galley,
-        pal.text,
-    );
 }
 
 /// What clicking a palette row does.
@@ -834,6 +743,11 @@ fn palette_entries(state: &AppState) -> [(&'static str, Vec<PaletteEntry>); 3] {
             action: PaletteAction::Go(Screen::Friends),
         },
         PaletteEntry {
+            label: "Open groups".to_owned(),
+            hint: String::new(),
+            action: PaletteAction::Go(Screen::Groups),
+        },
+        PaletteEntry {
             label: "Open settings".to_owned(),
             hint: format!("{modifier} ,"),
             action: PaletteAction::Go(Screen::Settings),
@@ -882,7 +796,7 @@ fn palette_entries(state: &AppState) -> [(&'static str, Vec<PaletteEntry>); 3] {
         .collect();
     [
         ("Actions", actions),
-        ("Live now", rooms),
+        ("Open rooms", rooms),
         ("Friends", friends),
     ]
 }
@@ -985,39 +899,39 @@ fn palette_row(ui: &mut egui::Ui, pal: &Palette, label: &str, hint: &str) -> egu
 pub fn friends(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     scrolled_page(ui, pal, |ui| {
         ui.label(heading("Add a friend", 30.0, pal.text_bright));
-        ui.add_space(14.0);
-        constrained(ui, 620.0, |ui| {
+        constrained(ui, PAGE_WIDTH, |ui| {
             ui.label(text(
-                "Clarity has no accounts. Your identity lives on this device as a key pair; \
-                 a friend code is its public half. Trade codes once and you'll see each \
-                 other's rooms from then on.",
+                "Send your friend code or enter theirs. Once the request is accepted, you’ll see each other’s rooms.",
                 14.0,
                 pal.text_muted,
             ));
         });
 
-        ui.add_space(30.0);
-        constrained(ui, 900.0, |ui| {
+        ui.add_space(14.0);
+        incoming_invites(ui, pal, state);
+        constrained(ui, PAGE_WIDTH, |ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
+            if ui.available_width() < 720.0 {
+                your_code_card(ui, pal, state, 0.0);
+                ui.add_space(8.0);
+                their_code_card(ui, pal, state);
+                return;
+            }
             ui.columns(2, |cols| {
-                your_code_card(&mut cols[0], pal, state);
                 their_code_card(&mut cols[1], pal, state);
+                let height = cols[1].min_rect().height();
+                your_code_card(&mut cols[0], pal, state, height);
             });
         });
 
-        ui.add_space(34.0);
-        incoming_invites(ui, pal, state);
+        ui.add_space(24.0);
         let pending: Vec<clarity_identity::Contact> =
             state.store.contacts.pending().cloned().collect();
-        constrained(ui, 900.0, |ui| {
-            section_label(ui, pal, "Waiting on them", None);
+        constrained(ui, PAGE_WIDTH, |ui| {
+            section_label(ui, pal, "Sent requests", None);
             ui.add_space(10.0);
             if pending.is_empty() {
-                ui.label(text(
-                    "No invites waiting. Enter a friend's code above to send one.",
-                    12.5,
-                    pal.text_dim,
-                ));
+                ui.label(text("No pending requests.", 12.5, pal.text_dim));
             } else {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 let mut cancel = None;
@@ -1051,7 +965,7 @@ pub fn friends(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     });
 }
 
-fn your_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
+fn your_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, height: f32) {
     let code = state
         .store
         .identity
@@ -1060,7 +974,9 @@ fn your_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         .unwrap_or_else(|| "clr-????-????".to_owned());
     card(ui, pal.card, pal.border, Margin::same(22), |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        section_label(ui, pal, "Your code", None);
+        // Match the adjacent form, excluding card padding and stroke.
+        ui.set_min_height((height - 46.0).max(0.0));
+        section_label(ui, pal, "Share your friend code", None);
         ui.add_space(16.0);
         code_plate(ui, pal, &code);
         ui.add_space(12.0);
@@ -1070,7 +986,7 @@ fn your_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                 ui.ctx().copy_text(code.clone());
             }
             ui.add_space(8.0);
-            if outline_button_wide(ui, pal, w, "Rotate").clicked()
+            if outline_button_wide(ui, pal, w, "Change code").clicked()
                 && let Some(mut identity) = state.store.identity.clone()
             {
                 let result = identity
@@ -1088,7 +1004,7 @@ fn your_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
         identity_save_error(ui, pal);
         ui.add_space(16.0);
         ui.label(text(
-            "Rotating invalidates the old code. Friends you've already added stay.",
+            "Send this code privately. Changing it retires the old code and keeps your existing friends.",
             12.0,
             pal.text_dim,
         ));
@@ -1098,7 +1014,7 @@ fn your_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 fn their_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     card(ui, pal.card, pal.border, Margin::same(22), |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        section_label(ui, pal, "Their code", None);
+        section_label(ui, pal, "Enter a friend code", None);
         ui.add_space(16.0);
         crate::ui::text_field(
             ui,
@@ -1110,7 +1026,7 @@ fn their_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             true,
         );
         ui.add_space(12.0);
-        field_label(ui, pal, "Name them (only you see this)");
+        field_label(ui, pal, "Nickname (optional, only visible to you)");
         ui.add_space(7.0);
         crate::ui::text_field(
             ui,
@@ -1126,7 +1042,8 @@ fn their_code_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             ui.label(text(error, 11.5, pal.red));
         }
         ui.add_space(16.0);
-        if accent_button_wide(ui, pal, ui.available_width(), "Add friend", 42.0).clicked() {
+        if accent_button_wide(ui, pal, ui.available_width(), "Send friend request", 42.0).clicked()
+        {
             add_friend(state);
         }
     });
@@ -1177,7 +1094,7 @@ fn code_plate(ui: &mut egui::Ui, pal: &Palette, code: &str) {
     );
 }
 
-/// The "Invites for you" section: codes the server reports as waiting on this
+/// The "Friend requests" section: codes the server reports as waiting on this
 /// identity, minus contacts already added and requests dismissed earlier.
 /// Renders nothing when there are none. Accepting is just adding the requester
 /// as a contact — the per-frame subscription sync makes the pair mutual, which
@@ -1194,7 +1111,7 @@ fn incoming_invites(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     if incoming.is_empty() {
         return;
     }
-    constrained(ui, 900.0, |ui| {
+    constrained(ui, PAGE_WIDTH, |ui| {
         section_label(
             ui,
             pal,
@@ -1308,37 +1225,89 @@ fn pending_invite(ui: &mut egui::Ui, pal: &Palette, name: &str, meta: &str) -> b
 pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     scrolled_page(ui, pal, |ui| {
         ui.label(heading("Settings", 30.0, pal.text_bright));
-        ui.add_space(26.0);
-        constrained(ui, 760.0, |ui| {
+        ui.add_space(14.0);
+        constrained(ui, PAGE_WIDTH, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 16.0);
             identity_card(ui, pal, state);
-            capture_card(ui, pal, state);
-            settings_card(ui, pal, "Group alerts", |ui| {
+
+            settings_card(ui, pal, "Notifications", |ui| {
                 use clarity_identity::GroupAlerts;
                 let mode = state.store.settings.group_alerts;
                 let mut next = mode;
-                ui.label("While Clarity runs, connect to Groups in the background. Friends may see you online. Alerts hide names and messages.");
-                ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut next, GroupAlerts::Off, "Off");
-                    ui.radio_value(&mut next, GroupAlerts::Enabled, "Notify me");
-                    if mode != GroupAlerts::Off {
-                        ui.radio_value(&mut next, GroupAlerts::Quiet, "Quiet until resumed");
+                let label = match mode {
+                    GroupAlerts::Off => "Off",
+                    GroupAlerts::Enabled => "Notify me",
+                    GroupAlerts::Quiet => "Quiet until resumed",
+                };
+                crate::ui::settings_select(
+                    ui,
+                    pal,
+                    "group-alerts",
+                    "Group messages",
+                    label,
+                    |ui| {
+                        ui.selectable_value(&mut next, GroupAlerts::Off, "Off");
+                        ui.selectable_value(&mut next, GroupAlerts::Enabled, "Notify me");
+                        if mode != GroupAlerts::Off {
+                            ui.selectable_value(
+                                &mut next,
+                                GroupAlerts::Quiet,
+                                "Quiet until resumed",
+                            );
+                        }
+                    },
+                );
+                let hint = match mode {
+                    GroupAlerts::Off => {
+                        "Turning on alerts connects you to Groups in the background. Friends may see you online. Alerts hide names and messages."
                     }
-                });
-                ui.small("Choose all messages, mentions or muted in Groups. Quiet pauses group alerts on this device only.");
+                    GroupAlerts::Enabled => {
+                        "Alerts hide names and messages. Choose which messages trigger alerts in Groups. Friends may see you online."
+                    }
+                    GroupAlerts::Quiet => {
+                        "Alerts are paused on this device. You stay connected to Groups and friends may see you online."
+                    }
+                };
+                ui.label(text(hint, 12.5, pal.text_dim));
                 if next != mode {
                     state.set_group_alerts(next);
                 }
                 if state.alert_save.is_err() {
                     ui.label("Could not save group alerts. This change may be lost on restart.");
-                    if ui.button("Retry saving alerts").clicked() {
+                    if crate::ui::neutral_button(ui, pal, "Retry saving alerts", 36.0).clicked() {
                         state.set_group_alerts(state.store.settings.group_alerts);
                     }
                 }
+                #[cfg(windows)]
+                {
+                    let prefs = &mut state.store.settings;
+                    if switch_row(
+                        ui,
+                        pal,
+                        prefs.notify_favorites,
+                        "Pinned friends start sharing",
+                        "",
+                    ) {
+                        prefs.notify_favorites = !prefs.notify_favorites;
+                        let _ = state.store.persist_settings();
+                    }
+                    let prefs = &mut state.store.settings;
+                    if switch_row(
+                        ui,
+                        pal,
+                        prefs.notify_viewers,
+                        "Viewers join or leave my room",
+                        "",
+                    ) {
+                        prefs.notify_viewers = !prefs.notify_viewers;
+                        let _ = state.store.persist_settings();
+                    }
+                }
             });
+            capture_card(ui, pal, state);
             #[cfg(windows)]
             settings_card(ui, pal, "Quick Share", |ui| {
-                if checkbox_row(
+                if switch_row(
                     ui,
                     pal,
                     state.store.settings.quick_share,
@@ -1348,7 +1317,7 @@ pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                     state.store.settings.quick_share = !state.store.settings.quick_share;
                     let _ = state.store.persist_settings();
                 }
-                crate::quick_share::settings(ui, state);
+                crate::quick_share::settings(ui, pal, state);
                 if state.store.settings.quick_share {
                     ui.label(text(
                         "Stop sharing with Ctrl+Alt+Shift+F10. The room stays open.",
@@ -1359,45 +1328,28 @@ pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
                         ui.label("Stop shortcut unavailable. Use the tray menu.");
                     }
                 }
-                let prefs = &mut state.store.settings;
-                let mut changed = ui
-                    .checkbox(
-                        &mut prefs.notify_favorites,
-                        "Notify me when pinned friends start sharing",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut prefs.notify_viewers,
-                        "Notify me when viewers join or leave",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut prefs.close_when_empty,
-                        "Close my room 5 minutes after the last viewer leaves",
-                    )
-                    .changed();
-                if changed {
-                    let _ = state.store.persist_settings();
-                }
-                state.startup.ui(ui);
-                if state.tray.available() && ui.button("Hide Clarity in the system tray").clicked()
-                {
-                    state.tray.hide(ui.ctx());
-                }
                 if let crate::quick_share::Hotkey::Unavailable(_, error) = &state.quick_hotkey {
                     ui.label(text(error, 12.0, pal.text_dim));
                 }
             });
-            ui.collapsing("Advanced video", |ui| codec_card(ui, pal, state));
+            #[cfg(windows)]
+            settings_card(ui, pal, "Windows", |ui| {
+                state.startup.ui(ui, pal);
+                if state.tray.available()
+                    && crate::ui::neutral_button(ui, pal, "Hide Clarity in the system tray", 36.0)
+                        .clicked()
+                {
+                    state.tray.hide(ui.ctx());
+                }
+            });
             network_card(ui, pal, state);
+            ui.collapsing("Advanced video", |ui| codec_card(ui, pal, state));
         });
     });
 }
 
 fn identity_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    settings_card(ui, pal, "Identity", |ui| {
+    settings_card(ui, pal, "Profile", |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         let mut changed = false;
         ui.columns(2, |cols| {
@@ -1408,9 +1360,8 @@ fn identity_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             record_identity_save(ui, commit_identity_names(state));
         }
         identity_save_error(ui, pal);
-        ui.add_space(14.0);
         ui.label(text(
-            "Your identity is stored on this device. Losing the key changes your friend code.",
+            "This profile lives on this device. If you lose it, you’ll need a new friend code.",
             12.0,
             pal.text_dim,
         ));
@@ -1420,7 +1371,7 @@ fn identity_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 fn capture_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     let profile = state.store.settings.capture_profile;
     let max = state.store.settings.max_capture.clone();
-    settings_card(ui, pal, "Capture defaults", |ui| {
+    settings_card(ui, pal, "Screen sharing", |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         let mut next_profile = profile;
         let mut next_max = max.clone();
@@ -1443,7 +1394,7 @@ fn capture_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             if let Some(i) = labeled_dropdown(
                 &mut cols[1],
                 pal,
-                "Max capture",
+                "Maximum resolution",
                 "settings-max",
                 &maxes,
                 msel,
@@ -1456,24 +1407,38 @@ fn capture_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
             state.store.settings.max_capture = next_max;
             let _ = state.store.persist_settings();
         }
-        ui.add_space(16.0);
         #[cfg(windows)]
-        if ui
-            .checkbox(
-                &mut state.store.settings.hdr_tone_mapping,
-                "HDR to SDR tone mapping (experimental, requires Direct3D 12)",
-            )
-            .changed()
         {
-            let _ = state.store.persist_settings();
+            let prefs = &mut state.store.settings;
+            if switch_row(
+                ui,
+                pal,
+                prefs.hdr_tone_mapping,
+                "Convert HDR to SDR",
+                "Experimental. Requires Direct3D 12.",
+            ) {
+                prefs.hdr_tone_mapping = !prefs.hdr_tone_mapping;
+                let _ = state.store.persist_settings();
+            }
+            let prefs = &mut state.store.settings;
+            if switch_row(
+                ui,
+                pal,
+                prefs.close_when_empty,
+                "Close empty rooms",
+                "Close my room five minutes after the last viewer leaves.",
+            ) {
+                prefs.close_when_empty = !prefs.close_when_empty;
+                let _ = state.store.persist_settings();
+            }
         }
         let audio = state.store.settings.include_system_audio;
-        if checkbox_row(
+        if switch_row(
             ui,
             pal,
             audio,
-            "Include system audio when the source allows it",
-            "Clarity never asks for your microphone or camera.",
+            "Include system audio",
+            "Shares sound from the selected source when available.",
         ) {
             state.store.settings.include_system_audio = !audio;
             let _ = state.store.persist_settings();
@@ -1483,28 +1448,29 @@ fn capture_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 
 fn network_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     settings_card(ui, pal, "Network", |ui| {
-        field_label(ui, pal, "Signaling server");
-        ui.add_space(7.0);
-        // Committed when the field loses focus (Enter included) or the
-        // screen changes; the presence link then reconnects to it once.
-        if crate::ui::text_field(
-            ui,
-            pal,
-            &mut state.server_draft,
-            "https://clarity.example",
-            40.0,
-            12.5,
-            true,
-        )
-        .lost_focus()
-        {
-            state.commit_server_draft();
-        }
-        ui.add_space(14.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+            field_label(ui, pal, "Clarity server");
+
+            // Committed when the field loses focus (Enter included) or the
+            // screen changes; the presence link then reconnects to it once.
+            if crate::ui::text_field(
+                ui,
+                pal,
+                &mut state.server_draft,
+                "https://clarity.example",
+                40.0,
+                12.5,
+                true,
+            )
+            .lost_focus()
+            {
+                state.commit_server_draft();
+            }
+        });
         connection_banner(ui, pal, state.presence_view.link);
-        ui.add_space(14.0);
         let relay = state.store.settings.always_relay;
-        if checkbox_row(
+        if switch_row(
             ui,
             pal,
             relay,
@@ -1593,7 +1559,7 @@ fn codec_card(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     use clarity_client::VideoCodecId;
     settings_card(ui, pal, "Codec preference", |ui| {
         if !matches!(state.codecs, CodecScan::Scanning(_))
-            && ui.button("Refresh encoders").clicked()
+            && crate::ui::neutral_button(ui, pal, "Refresh encoders", 36.0).clicked()
         {
             state.codecs = CodecScan::Idle;
         }
@@ -1742,18 +1708,23 @@ fn rank_button(ui: &mut egui::Ui, pal: &Palette, up: bool) -> bool {
 }
 
 fn settings_card(ui: &mut egui::Ui, pal: &Palette, label: &str, body: impl FnOnce(&mut egui::Ui)) {
-    card(ui, pal.card, pal.border, Margin::same(22), |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        section_label(ui, pal, label, None);
-        ui.add_space(16.0);
+    card(ui, pal.card, pal.border, Margin::same(24), |ui| {
+        ui.spacing_mut().item_spacing = vec2(16.0, 14.0);
+        ui.set_min_width(ui.available_width());
+        let title = ui.label(heading(label, 18.0, pal.text_bright));
+        if crate::development_env("CLARITY_SETTINGS_SECTION").as_deref()
+            == Some(std::ffi::OsStr::new(label))
+        {
+            title.scroll_to_me(Some(Align::Min));
+        }
         body(ui);
     });
 }
 
 /// A labelled editable field; returns true while its text is changing.
 fn labeled_edit(ui: &mut egui::Ui, pal: &Palette, label: &str, buffer: &mut String) -> bool {
+    ui.spacing_mut().item_spacing.y = 7.0;
     field_label(ui, pal, label);
-    ui.add_space(7.0);
     crate::ui::text_field(ui, pal, buffer, "", 40.0, 13.0, false).changed()
 }
 
@@ -1785,91 +1756,80 @@ fn connection_banner(ui: &mut egui::Ui, pal: &Palette, link: PresenceLinkState) 
 // --- Onboarding ---
 
 pub fn onboarding(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    let avail = ui.available_rect_before_wrap();
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_center_size(
-                avail.center(),
-                vec2(520.0, avail.height()),
-            ))
-            .layout(Layout::top_down(Align::Min)),
-        |ui| {
-            ui.add_space((avail.height() - 600.0).max(0.0) / 2.0);
-            crate::chrome::logo_mark(ui, pal, 34.0);
-            ui.add_space(24.0);
-            ui.label(mono_text(
-                "FIRST RUN",
-                10.0,
-                pal.accent_text.gamma_multiply(0.85),
-            ));
-            ui.add_space(14.0);
-            ui.label(heading("Nothing to sign up for.", 40.0, pal.text_bright));
-            ui.add_space(18.0);
-            ui.label(text(
-                "Clarity makes a key pair on this device and calls that your identity. \
-                 Pick a name your friends will recognise — you can change it any time.",
-                14.5,
-                pal.text_muted,
-            ));
-            ui.add_space(30.0);
-            field_label(ui, pal, "Display name");
-            ui.add_space(8.0);
-            let submit =
-                crate::ui::text_field(ui, pal, &mut state.name_draft, "Jamie", 48.0, 15.0, false)
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            ui.add_space(((avail.height() - 540.0) / 2.0).max(18.0));
+            ui.horizontal(|ui| {
+                ui.add_space(((avail.width() - 490.0) / 2.0 - 8.0).max(0.0));
+                constrained(ui, 490.0, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    card(ui, pal.card, pal.border, Margin::ZERO, |ui| {
+                        let (rect, _) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 172.0), Sense::hover());
+                        coast(ui, rect);
+                        ui.painter().text(
+                            rect.left_center() + vec2(28.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            "Clarity",
+                            egui::FontId::new(36.0, crate::theme::bold()),
+                            pal.text_bright,
+                        );
+                    });
+                    ui.add_space(12.0);
+                    ui.label(heading(
+                        "What should friends call you?",
+                        24.0,
+                        pal.text_bright,
+                    ));
+                    ui.label(text(
+                        "Your profile stays on this device. You can change your name later.",
+                        14.0,
+                        pal.text_muted,
+                    ));
+                    ui.add_space(8.0);
+                    field_label(ui, pal, "Display name");
+                    let submit = crate::ui::text_field(
+                        ui,
+                        pal,
+                        &mut state.name_draft,
+                        "Your name",
+                        44.0,
+                        15.0,
+                        false,
+                    )
                     .lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(16.0);
-            field_label(ui, pal, "Clarity server");
-            ui.add_space(8.0);
-            crate::ui::text_field(
-                ui,
-                pal,
-                &mut state.server_draft,
-                "https://clarity.example",
-                44.0,
-                13.0,
-                true,
-            );
-            ui.add_space(6.0);
-            ui.label(text(
-                "The server that hands out rooms and connects you to friends. \
-                 You can change it later in Settings.",
-                11.5,
-                pal.text_dim,
-            ));
-            ui.add_space(16.0);
-            let clicked =
-                accent_button_wide(ui, pal, ui.available_width(), "Create my identity", 48.0)
-                    .clicked();
-            if clicked || submit {
-                create_identity(state);
-            }
-            if let Mode::FirstRun { error: Some(error) } = &state.mode {
-                ui.add_space(10.0);
-                ui.label(text(error.as_str(), 11.5, pal.red));
-            }
-            ui.add_space(28.0);
-            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter()
-                .rect_filled(line, CornerRadius::ZERO, pal.border_soft);
-            ui.add_space(20.0);
-            for (n, point) in [
-                ("01", "No account, no email, no password."),
-                (
-                    "02",
-                    "Screens and chat go peer to peer and are never stored.",
-                ),
-                ("03", "You add friends by trading a short code."),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(mono_text(n, 12.0, pal.accent_text));
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(6.0);
+                    field_label(ui, pal, "Clarity server");
+                    crate::ui::text_field(
+                        ui,
+                        pal,
+                        &mut state.server_draft,
+                        "https://clarity.example",
+                        40.0,
+                        14.0,
+                        false,
+                    );
+                    ui.label(text(
+                        "Use the same server address as your friends.",
+                        13.0,
+                        pal.text_muted,
+                    ));
                     ui.add_space(10.0);
-                    ui.label(text(point, 12.5, pal.text_muted));
+                    if accent_button_wide(ui, pal, ui.available_width(), "Continue", 44.0).clicked()
+                        || submit
+                    {
+                        create_identity(state);
+                    }
+                    if let Mode::FirstRun { error: Some(error) } = &state.mode {
+                        ui.label(text(error, 13.0, pal.red));
+                    }
+                    ui.add_space(16.0);
                 });
-                ui.add_space(9.0);
-            }
-        },
-    );
+            });
+        });
 }
 
 /// Creates and persists the identity from the onboarding draft, then goes
@@ -1922,7 +1882,10 @@ pub(crate) fn scrolled_page(ui: &mut egui::Ui, _pal: &Palette, body: impl FnOnce
                     top: 38,
                     bottom: 48,
                 })
-                .show(ui, body);
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(PAGE_WIDTH));
+                    body(ui);
+                });
         });
 }
 
@@ -1992,7 +1955,7 @@ fn wide_button(
         egui::FontId::new(12.5, crate::theme::medium()),
         fg,
     );
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[cfg(test)]

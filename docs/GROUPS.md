@@ -182,7 +182,7 @@ erasing your last membership revokes linked devices and recovery codes.
 ## Text channels
 
 Choose **Open chat** beside a text channel. Desktop users select **#**
-followed by the channel name. Each message can contain up to 1,500 UTF-8
+followed by the channel name. Each message can contain up to 3,072 UTF-8
 bytes, including line breaks and tabs. Content is plain text. The server
 assigns the author from the authenticated account and timestamps each
 message in UTC. Current members can read retained messages, including
@@ -405,7 +405,7 @@ and associates invitations with the issuing device until removed.
 ## Limits and recovery
 
 The database worker has 64 queue slots and a two-second busy timeout.
-Group command frames are limited to 4 KiB. Each socket is capped at
+Group command frames are limited to 8 KiB. Each socket is capped at
 `SIGNAL_RATE_LIMIT` commands per minute. The combined limit for all group
 sockets on one IPv4 address or IPv6 /64 is `GROUP_COMMAND_RATE_LIMIT`.
 Unset or empty inherits `SIGNAL_RATE_LIMIT` (default 240). See the
@@ -414,6 +414,11 @@ changing it. The store allows 128 groups, 16
 memberships per identity, and per group 32 members, 32 channels, 32 active
 invitations and 128 bans. Names allow 1–48 trimmed characters. Invitations
 last 60 seconds to seven days.
+
+Schema 17 raises the message limit to 3,072 UTF-8 bytes for channels and
+DMs. Back up before upgrading and deploy the server before clients.
+The migration temporarily copies messages and attachments. Allow extra
+disk space for those copies and the SQLite write-ahead log.
 
 Schema 16 keeps a pending DM request when its recipient blocks the sender.
 

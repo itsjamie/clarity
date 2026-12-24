@@ -20,29 +20,25 @@ use clarity_protocol::IceConfiguration;
 
 const VIEWER: &str = "viewer-1";
 
-/// A viewer that cannot decode the two top-ranked codecs negotiates the
-/// third: the answer accepts H264, the broadcast swaps its encoder from AV1
-/// to H264 on the same connection, and media flows.
+/// A viewer that cannot decode AV1 negotiates VP9.
+/// The broadcast swaps its encoder from AV1
+/// to VP9 on the same connection, and media flows.
 #[tokio::test]
-async fn falls_back_when_the_viewer_cannot_decode_the_top_codecs() {
+async fn falls_back_when_the_viewer_cannot_decode_av1() {
     if headless::ran_in_child(
-        "falls_back_when_the_viewer_cannot_decode_the_top_codecs",
-        &[("CLARITY_DECODE_DENY", "AV1,H265")],
+        "falls_back_when_the_viewer_cannot_decode_av1",
+        &[("CLARITY_DECODE_DENY", "AV1")],
     ) {
         return;
     }
 
-    // The fallback starts from AV1 and lands on H264, both NVENC encoders.
-    // Without them (any machine without an NVIDIA GPU, CI runners included)
-    // the broadcast still starts, offering only VP9 and VP8, so there is no
-    // fallback to test.
     let inventory = video_codec_inventory();
     let encodes = |codec| {
         inventory
             .iter()
             .any(|capability| capability.codec == codec && capability.available)
     };
-    if !(encodes(VideoCodecId::Av1) && encodes(VideoCodecId::H264)) {
+    if !(encodes(VideoCodecId::Av1) && encodes(VideoCodecId::Vp9)) {
         return;
     }
 
@@ -93,7 +89,7 @@ async fn falls_back_when_the_viewer_cannot_decode_the_top_codecs() {
     let mut first_offer = true;
     loop {
         if let Some(codec) = &negotiated {
-            assert_eq!(codec, "H264", "the answer's pick drives the encoder");
+            assert_eq!(codec, "VP9", "the answer's pick drives the encoder");
             break;
         }
         tokio::select! {
@@ -107,7 +103,8 @@ async fn falls_back_when_the_viewer_cannot_decode_the_top_codecs() {
                     // codec, so it advertises that codec alone.
                     if first_offer {
                         assert!(sdp.contains("AV1"), "the offer advertises AV1");
-                        assert!(sdp.contains("H264"), "the offer advertises H264");
+                        assert!(!sdp.contains("H264") && !sdp.contains("H265"));
+                        assert!(sdp.contains("VP9"), "the offer advertises VP9");
                         first_offer = false;
                     }
                     playback.accept_offer(&sdp).expect("offer applies");

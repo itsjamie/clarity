@@ -14,6 +14,7 @@ import { forceRelayEnabled } from '@/lib/settings/app-settings';
 import { MAX_PENDING_CANDIDATES, toRtcIceServers, updateIceServers } from '@/lib/webrtc/ice-servers';
 import {
   CodecCapabilityService,
+  checkLocalCodecs,
   type CodecMode,
 } from '@/lib/webrtc/codec-capability-service';
 import {
@@ -556,6 +557,7 @@ export class PresenterConnectionManager {
     // as for a requested restart to apply their refreshed relay settings.
     const previous = entry.connection.currentLocalDescription?.sdp.match(/^a=ice-ufrag:(\S+)/mu)?.[1];
     const offer = await entry.connection.createOffer({ iceRestart });
+    checkLocalCodecs(offer);
     const next = offer.sdp?.match(/^a=ice-ufrag:(\S+)/mu)?.[1];
     const implicitRestart = !iceRestart && !!previous && !!next && previous !== next;
     if (!this.#entryIsActive(entry)) return;

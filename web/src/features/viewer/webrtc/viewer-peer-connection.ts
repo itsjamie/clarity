@@ -8,6 +8,7 @@ import {
   trySendChatPayload,
 } from '@/lib/chat/chat-channel';
 import { forceRelayEnabled } from '@/lib/settings/app-settings';
+import { checkLocalCodecs, restrictVideoReception } from '@/lib/webrtc/codec-capability-service';
 import { MAX_PENDING_CANDIDATES, toRtcIceServers, updateIceServers } from '@/lib/webrtc/ice-servers';
 import {
   WebRtcStatsCollector,
@@ -84,7 +85,9 @@ export class ViewerPeerConnection {
     for (const candidate of this.#queuedCandidates.splice(0)) {
       await connection.addIceCandidate(candidate);
     }
+    restrictVideoReception(connection, sdp);
     const answer = await connection.createAnswer();
+    checkLocalCodecs(answer);
     await connection.setLocalDescription(answer);
     this.#options.sendSignal({
       type: 'signal:answer',

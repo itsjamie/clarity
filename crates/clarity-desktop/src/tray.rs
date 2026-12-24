@@ -237,8 +237,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 }
 
 fn clarity_icon() -> HICON {
-    let Ok(image) = egui_extras::image::load_svg_bytes(
+    let Ok(image) = egui_extras::image::load_svg_bytes_with_size(
         include_bytes!("../assets/clarity-logo.svg"),
+        egui::load::SizeHint::Width(32),
         &Default::default(),
     ) else {
         return null_mut();

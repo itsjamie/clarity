@@ -175,7 +175,7 @@ fn position(db: &Connection, channel: &str, id: &str, actor: &str, signer: &str)
 }
 
 pub(super) fn validate_body(body: &str) -> DbResult<()> {
-    if body.len() > 1500
+    if body.len() > 3072
         || body.trim().is_empty()
         || body
             .chars()

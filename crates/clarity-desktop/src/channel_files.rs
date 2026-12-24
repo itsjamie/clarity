@@ -235,15 +235,28 @@ impl Files {
         action
     }
 
-    pub(super) fn controls(&mut self, ui: &mut egui::Ui, writable: bool) -> Option<Job> {
-        let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            if writable && matches!(self.0, State::Idle | State::Notice(_)) {
-                if ui.button("Attach file").clicked() {
-                    action = Some(Job::Pick);
+    pub(super) fn attach(&self, ui: &mut egui::Ui) -> Option<Job> {
+        let mut job = None;
+        ui.add_enabled_ui(matches!(self.0, State::Idle | State::Notice(_)), |ui| {
+            ui.menu_button(egui::RichText::new("+").size(24.), |ui| {
+                if ui.button("Attach image or text file").clicked() {
+                    job = Some(Job::Pick);
+                    ui.close();
                 }
                 ui.small("PNG, JPEG or TXT up to 4 MiB. Shared separately for 7 days.");
-            }
+            })
+            .response
+            .on_hover_text("Add attachment");
+        });
+        job
+    }
+
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui) -> Option<Job> {
+        if matches!(self.0, State::Idle) {
+            return None;
+        }
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
             let dismiss = match &self.0 {
                 State::Idle => return,
                 State::Running(job, _) => {

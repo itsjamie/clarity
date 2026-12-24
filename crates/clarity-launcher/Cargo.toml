@@ -1,0 +1,16 @@
+[package]
+name = "clarity-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+dirs = "6"
+eframe = "0.36"
+reqwest.workspace = true
+sha2.workspace = true
+tempfile = "3"
+tokio.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading"] }

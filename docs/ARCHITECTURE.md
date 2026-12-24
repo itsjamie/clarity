@@ -25,7 +25,7 @@ Both clients request microphone audio explicitly. Both can publish a
 screen on the same connection. Browsers can include display audio. Desktop can
 send one selected application on a separate Opus track. The publisher
 rechecks the selection after ICE and avoids a system mix during calls.
-Desktop sends one layer using hardware H.264 when available or
+Desktop sends one layer using hardware AV1 when available or
 software VP8. The first video line advertises both usable payloads
 because LiveKit derives its bundled codec map from that line even
 after it becomes inactive. Capture supports up to 1080p, targeting 30 fps
@@ -33,7 +33,7 @@ for Text and 60 fps for Motion. A separate capture pipeline isolates
 source loss from the microphone. Each viewer
 selects up to two video publication IDs. Both clients pair audio by
 the presenter's call identity and mix it separately from speech. Native
-viewers request VP8 or H.264 video and optional Opus sound only for watched
+viewers request VP8 or AV1 video and optional Opus sound only for watched
 screens. The native mixer checks each audio publication against the
 subscriber offer and the current roster. Each decoded frame
 must match the selected participant and publication in the current
@@ -109,7 +109,7 @@ history. See [identity storage](IDENTITY.md) for migration behavior.
 
 Media engine for native clients. `Playback` receives one presenter's WebRTC stream and renders it into a dedicated window: presenter offers and ICE candidates go in as protocol domain values, and the SDP answer, local candidates, connection states, and receive statistics come out on an event channel. Remote candidates are accepted in any order relative to the offer, repeated offers renegotiate the same connection, and missing audio is reported rather than failed. Codec preferences follow the presenter's offer order filtered to what the machine can decode, and the answer preserves the transport-wide congestion control extension the presenter's bandwidth ramp depends on.
 
-`Broadcast` sends one video source to up to the room's viewer capacity, each viewer on an independent connection with its own encoder, mirroring the per-viewer quality model of the web presenter. Video is encoded with hardware H.264 (NVENC) when available — a steady CBR bitrate at high resolution without CPU cost — and falls back to software VP8 otherwise; the source is normalized once to the chosen encoder's pixel format ahead of the tee, so per-viewer branches only encode. The broadcast is the offerer; viewer ids are caller-chosen, operations on unknown viewers are ignored, per-viewer bitrate is adjustable live, and pausing stops media flow without renegotiation. Sources are a synthetic test pattern or a screen capture: `CaptureStream` negotiates the compositor's ScreenCast portal — system picker, cursor embedding, and opt-in restore tokens for silent reuse — and hands `Broadcast` a live PipeWire stream that is revoked when the broadcast ends. By default no grant is retained anywhere and the picker appears on every run.
+`Broadcast` sends one video source to up to the room's viewer capacity, each viewer on an independent connection with its own encoder, mirroring the per-viewer quality model of the web presenter. Video is encoded with NVENC AV1 where supported, with VP9 and VP8 software options; the source is normalized once to the chosen encoder's pixel format ahead of the tee, so per-viewer branches only encode. The broadcast is the offerer; viewer ids are caller-chosen, operations on unknown viewers are ignored, per-viewer bitrate is adjustable live, and pausing stops media flow without renegotiation. Sources are a synthetic test pattern or a screen capture: `CaptureStream` negotiates the compositor's ScreenCast portal — system picker, cursor embedding, and opt-in restore tokens for silent reuse — and hands `Broadcast` a live PipeWire stream that is revoked when the broadcast ends. By default no grant is retained anywhere and the picker appears on every run.
 
 Each adaptive viewer negotiates transport-wide congestion control and is steered by its own controller in the style of Google Congestion Control: delay overuse or heavy loss multiplicatively decreases the rate anchored to the observed receive rate, mild loss holds, and a clean window ramps toward the configured ceiling. Fixed viewers hold their ceiling regardless of feedback.
 

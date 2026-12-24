@@ -1,0 +1,33 @@
+# Clarity Windows binary audit
+
+**2026-12-23 · Hold public redistribution pending the checks below.** This is a technical license and signing review of the trimmed unsigned x64 MSIX. The development-signed package with the same version has different contents.
+
+| Artifact | Value |
+| --- | --- |
+| File | ClarityShare-0.1.0.30-x64-unsigned.msix |
+| SHA-256 | `6A1C2221FDC0896CF086A0A6CAD238572D9D258F0290D8D6ED8F0EE4B9BDBF65` |
+| Local SDK | GStreamer MSVC x64 1.28.9, Cerbero 1.28.9 |
+| Inventory | [194 EXEs and DLLs with hashes, signatures, license screening and imports](windows-binaries-0.1.0.30.csv) |
+
+## What Windows verified
+
+All 35 plugins, the scanner and 146 runtime DLLs copied from GStreamer were unsigned. Both Clarity executables were unsigned. Windows reported valid Microsoft signatures on all ten Visual C++ runtime DLLs. Preserve those files unchanged and confirm the build environment's [Visual Studio redistribution rights](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution).
+
+Across the installed SDK, all 417 DLLs checked in bin and lib/gstreamer-1.0 were unsigned. The [official Windows distribution](https://gstreamer.freedesktop.org/data/pkg/windows/) offers installer verification files. A detached installer signature does not authenticate each DLL to Windows at load time. I found no documented upstream option guaranteeing individually Authenticode-signed DLLs.
+
+Under Smart App Control, the unpacked GUI opened and the voice check decoded audio. Event 3077 identified the scanner, gstd3d11-1.0-0.dll and openh264-7.dll. It also recorded PowerShell attempting to load clarity.exe, although a direct CLI launch worked. The D3D11, D3D12, Media Foundation and NVCodec plugins all import that same D3D11 runtime. The OpenH264 plugin imports openh264-7.dll. A zero blacklist count missed these load errors. Test actual screen capture and inspect the event log on a fresh installation of the final signed MSIX.
+
+## Release decisions
+
+1. **Reduce the runtime before signing.** Starting from the three EXEs and all 35 plugins, recursive PE imports reached 87 files including those roots. The remaining 107 DLLs comprise 100 unsigned SDK files and seven Microsoft files. The packaging script still copies the entire SDK bin DLL set. Test omission in staging with a cold registry, capture, playback, voice and hardware codecs. Runtime loading by name can escape this analysis.
+2. **Drop unused GPL components first.** dca-0.dll, dvdnav-4.dll, dvdread-8.dll, x264-164.dll and x265.dll are outside that graph. The SDK includes GPL texts for them. Shipping separate files does not by itself establish the license of Clarity, but distributing those binaries still requires satisfying their terms, including applicable source obligations. Review linkage separately if retained. Also resolve zbar, MinGW runtime exceptions and winpthreads notices if retained. The SDK's generic runtime metadata is insufficient to establish those rights.
+3. **Provide matching source and notices.** The package contains license texts. I found no corresponding source distribution or recipient instructions in the package or release workflow. Archive exact sources, Cerbero recipes, patches, build flags and required notices for the shipped versions. Publish matching source alongside the release. Confirm users can exercise applicable LGPL replacement or relinking rights with MSIX and the distribution terms. Review [GStreamer's guidance](https://gstreamer.freedesktop.org/documentation/frequently-asked-questions/licensing.html) and [FFmpeg's checklist](https://ffmpeg.org/legal.html). The bundled avcodec reports LGPL 2.1 or later. FFmpeg is reachable through gstlibav. Verify all build options and static dependencies before relying on that declaration.
+4. **Correct the Rust RTP disclosure.** gstrsrtp.dll contains MPL-2.0 and the [0.15.4 crate](https://docs.rs/crate/gst-plugin-rtp/0.15.4/source/Cargo.toml.orig) declares MPL-2.0. The SDK's gst-plugins-rs summary lists Apache, MIT and LGPL. An MPL text under srt does not explain how to get this plugin's source. Identify the exact Rust plugin revision from the inventory and provide [MPL section 3.2 source access](https://www.mozilla.org/en-US/MPL/2.0/#distribution-of-executable-form). Check the Rust transitive notices too. Reconcile missing dedicated gst-plugins-good and gst-libav folders, BSD plugin attributions and the statically included libraries such as libvpx before release.
+5. **Review codec rights separately.** The OpenH264 BSD notice permits binary redistribution subject to conditions. [Cisco's FAQ](https://www.openh264.org/faq.html) ties its patent royalty arrangement to Cisco distribution. Do not assume that arrangement covers Clarity's bundled copy. Signing cannot resolve this. Review the H.264 distribution plan, including FFmpeg and hardware paths. LCEVC and VVdeC carry Clear BSD notices without patent grants and are outside the static graph.
+6. **Sign only reviewed release inputs.** Keep existing valid vendor signatures. Pin and independently authenticate SDK downloads, review retained binaries and sign staged copies under the release publisher identity before signing the MSIX. Microsoft's [online service terms](https://www.microsoft.com/licensing/terms/product/ForOnlineServices/all) prohibit violating others' rights. I found no blanket third-party signing authorization in the [public Azure terms](https://www.microsoft.com/licensing/terms/productoffering/MicrosoftAzure/MCA). Verify the actual subscriber agreement accepted for the signing account and the applicable redistribution terms before signing. No account-specific agreement was available for this audit.
+
+## Evidence and limits
+
+I extracted the MSIX, decoded escaped package names, ran Get-AuthenticodeSignature and compared SHA-256 for every executable and DLL with the SDK, VC143 redist or local release output. All matched. This establishes local copy integrity only. I used dumpbin /dependents for edges, and the installed share/versions.txt, packaged share/licenses, plugin strings and upstream references for screening. The CSV lists bundled direct imports only. Component families group related GStreamer runtime libraries under the framework. Version hints describe the local installation or package. Notice folders are leads, not proof that every attribution is present.
+
+The audit covers separately packaged EXEs and DLLs. It does not certify the upstream build chain, enumerate every statically linked crate or codec, assess patent applicability by jurisdiction, or grant legal clearance. Recheck after any package change.

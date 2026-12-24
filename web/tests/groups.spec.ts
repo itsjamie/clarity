@@ -1977,9 +1977,9 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     const mark = read().length;
     peer.stdin.write(command + '\n');
     await wait('Sharing(Live(', mark);
-    const codec = read().slice(mark).includes('Sharing(Live(H264))') ? 'H264' : 'VP8';
+    const codec = read().slice(mark).includes('Sharing(Live(Av1))') ? 'AV1' : 'VP8';
     if (command === 'share') expect(codec).toBe('VP8');
-    else if (process.env.CLARITY_EXPECT_H264 === '1') expect(codec).toBe('H264');
+    else if (process.env.CLARITY_EXPECT_AV1 === '1') expect(codec).toBe('AV1');
     const account = await watchNewShare(page);
     const video = page.getByLabel('Screen from ' + account, { exact: true });
     const frames = () => video.evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);

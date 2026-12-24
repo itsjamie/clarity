@@ -380,8 +380,8 @@ describe('channel messages', () => {
     expect(validMessage('a\nb\tc')).toBe(true);
     expect(validMessage(' \t')).toBe(false);
     expect(validMessage('a\u0000b')).toBe(false);
-    expect(validMessage('é'.repeat(750))).toBe(true);
-    expect(validMessage('é'.repeat(751))).toBe(false);
+    expect(validMessage('é'.repeat(1536))).toBe(true);
+    expect(validMessage('é'.repeat(1537))).toBe(false);
   });
 
   it('requires current text membership and preserves unrelated notices', () => {

@@ -1,24 +1,39 @@
 # Private groups on desktop
 
-Open **Private groups** below the Friends list. The desktop client uses
-the saved device identity and the signaling server in Settings. Keep the
-same public key when returning to a group. Changing the local key gives
-you a different identity.
+Enter your display name and check that your friends use the same Clarity
+server. You can change the address under **Settings → Network**.
 
-- To host, click **Copy public key**. Set the server's `GROUPS_CREATOR_KEY`
-  to that value and configure persistent storage before creating a group.
-  Only the configured key can create groups. Never share your private key.
-- To join, paste a single-use invitation and select **Join**.
-- Owners and moderators can open **Manage channels and invites** to create
-  named text or voice channels, issue an invitation or revoke one.
+- **Join a group** on Home opens Groups. Paste the invite from a group
+  owner or moderator and choose **Join group**. If you already have groups,
+  expand **Join or create a group** first.
+- **Add a friend** opens the friend code exchange. Copy your code or enter
+  theirs and choose **Send friend request**. Check Home for incoming requests.
+  Accepting a friend request doesn't grant access to groups.
+- **Create a group** is available to the device chosen by the server owner.
+  For a new server, expand **Create a group → Server setup**, click **Copy
+  public key** and follow [server setup](GROUPS.md#first-group).
+- Owners and moderators select **Invite a friend** beside the group name.
+  Open **Manage channels and invites** to create text or voice channels
+  or revoke an invitation.
   **Copy invite** copies a bearer token that expires after one hour.
   Send it privately. The short ID lets you identify the invitation to
   revoke. Copy the token before leaving this screen or making a request.
-- **Refresh** fetches changes made by others. The desktop keeps one
+- **Refresh groups** fetches changes made by others. The desktop keeps one
   authenticated connection open while you use Groups. Leaving the screen
   or switching accounts closes it and clears the view. Socket loss clears
   the snapshot and any displayed codes. After a timeout, refresh before
   trying again because a write may have succeeded.
+
+## Finding channels
+
+Choose a group's initials in the left rail to open its first text channel.
+The next column shows only that group's text and voice channels. The Clarity
+icon returns to friends and rooms. Use **+** on the rail for groups and DMs.
+Leaving Groups ends voice. Switching channels discards the old draft.
+Press **Enter** to send or **Shift+Enter** for a new line. Choose **Group
+details** to find members and invites without closing chat. Selecting the
+same channel returns to the draft. Closing chat or changing conversations
+discards the draft.
 
 ## Online status
 
@@ -66,9 +81,9 @@ before them read. **Mark read** also works if all unread posts are on
 earlier pages. This updates all linked devices on the selected account.
 **Retry send** uses the original ID after an interrupted request. Leaving
 Groups, closing the chat or losing access to it discards an unsent draft.
-Choose **React** beneath a message to add or replace a reaction. Your
-current choice is marked **(you)** in the counts. Use **Remove** in
-the menu to clear it. Linked devices share a choice. After a connection
+Hover over a message to react or reply. Open the smiley menu to see all
+five reactions and choose which ones appear on hover on this device.
+Select your reaction again to clear it. Linked devices share a choice. After a connection
 loss, reload the history to check whether the change reached the server.
 
 Choose **Reply** beside a message to focus the composer. The selection
@@ -90,7 +105,11 @@ Review [who can read stored messages](GROUPS.md#text-channels) before posting.
 
 ## Files in chat
 
-Choose **Attach file** on Windows or Linux, review the name and size,
+Use the smiley in the composer to insert emoji. **GIF** searches GifSnap.
+The service receives your query and preview requests. Pick a preview to
+insert a link into your draft. Recipients can open it in their browser.
+
+Choose **+ → Attach image or text file** on Windows or Linux, review the name and size,
 then choose **Send file**. Linux requires a desktop file chooser portal.
 The app keeps a copy in memory until you send or cancel. Retrying sends
 the same bytes even if the file on disk changed. Closing the chat drops
@@ -109,7 +128,7 @@ See [file limits and retention](GROUPS.md#text-channels).
 
 ## Conversation notifications
 
-In **Private groups**, expand **Conversation notifications** to select
+In **Groups**, expand **Conversation notifications** to select
 **All messages**, **Mentions only** or **Muted** for each text channel
 and DM. The activity count includes each matching conversation once.
 Unread counts remain visible in all modes. Use **@ Mention** in the
@@ -124,7 +143,7 @@ The notice contains no names, channel titles or message text. Windows uses
 the tray and Linux uses the desktop notification portal. The OS may hide
 or combine notices. A new post does not raise one while that conversation's
 latest messages are in view in the focused window. Check the connection status in
-**Private groups**.
+**Groups**.
 
 Choose **Quiet until resumed** to disconnect the alert subscription.
 Windows also offers **Pause group alerts** and **Resume group alerts** in
@@ -156,7 +175,9 @@ a new name and select Rename beside a channel or Rename group. See
 
 ## Voice
 
-In **Groups**, choose **Find devices** to list local microphones and
+In **Groups**, use **Join** beside a voice channel to join muted while
+keeping your chat open. Use **Switch** to move to another call.
+Under **Group settings → Microphone and speakers**, choose **Find devices** to list local microphones and
 speakers. The default choice follows the system settings. Select an
 input and output before joining. Choices last until you leave Groups
 or switch accounts. **Test microphone locally** opens the selected
@@ -250,10 +271,9 @@ are audible, potentially including other tabs. Linux shares one PipeWire
 playback stream. Clarity and Discord are filtered from the list. If the
 selection disappears before capture starts, choose a source again.
 
-Leave **Encoder** on **Auto** to use hardware H.264 where available.
-Clarity probes NVENC and, on Windows, hardware Media Foundation. If
-neither works, or the hardware encoder fails to start sending packets,
-Auto retries with software VP8. If someone cannot decode H.264,
+Leave **Encoder** on **Auto** to use hardware AV1 where available.
+Clarity probes NVENC. If the probe fails or the encoder cannot send packets,
+Auto retries with software VP8. If someone cannot decode AV1,
 stop the share, select **VP8** and share again. The call shows the
 active codec during sharing and pause.
 
@@ -273,7 +293,7 @@ choose a source again.
 #### Watch a screen
 
 Choose **Watch** beside a participant sharing their screen. You can
-watch two screens at once. The desktop client receives VP8 or H.264 video and
+watch two screens at once. The desktop client receives VP8 or AV1 video and
 optional shared sound alongside the call's microphone audio.
 
 When the presenter includes sound, adjust **Screen audio** between 0%
@@ -349,14 +369,15 @@ last group. You can still review and remove them.
 
 ## Linked devices
 
-1. Exchange public keys directly between your devices. Each device uses
-   **Copy public key**. Never exchange a private key.
+1. Open **Groups → Privacy, devices and recovery → Linked devices**.
+   Use **Copy device code** on each device. The device code is its public
+   key. Exchange codes directly between your devices. Never exchange a private key.
 2. On the primary device with existing memberships, open **Linked devices**
    and paste the other device’s public key. Verify every character before
    granting access. The other device will have your membership privileges,
    including the ability to transfer ownership and delete groups you own.
 3. On the other device, enter the primary public key under **Linked devices**
-   and choose **Use this primary’s memberships**. The group identity changes
+   and choose **Use groups from the other device**. The group identity changes
    while your local key continues to sign requests. Friends and presence
    keep using your local identity.
 4. Choose **Return to this device’s groups** to switch back. The desktop
@@ -380,7 +401,7 @@ last group. You can still review and remove them.
    outstanding invitations issued by that account. It preserves group roles.
    It does not restore your local signing key, friends or presence identity.
 4. After restart or if the recovery reply is lost, enter the saved **original**
-   public key in **Linked devices → Use this primary’s memberships** on the
+   public key in **Linked devices → Use groups from the other device** on the
    replacement device. Check your groups before retrying a timed-out action.
    The controller can now authorize devices and issue a fresh recovery code.
    Save the new code offline. Ordinary linked devices cannot perform these

@@ -49,7 +49,7 @@ impl Startup {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, pal: &crate::theme::Palette) {
         self.poll();
         match self {
             Self::Unknown => self.request(ui.ctx(), None),
@@ -57,12 +57,15 @@ impl Startup {
                 ui.spinner();
             }
             Self::Ready(status) if matches!(*status, Status::Enabled | Status::Disabled) => {
-                let mut enabled = *status == Status::Enabled;
-                if ui
-                    .checkbox(&mut enabled, "Start in the system tray when I sign in")
-                    .changed()
-                {
-                    self.request(ui.ctx(), Some(enabled));
+                let enabled = *status == Status::Enabled;
+                if crate::ui::switch_row(
+                    ui,
+                    pal,
+                    enabled,
+                    "Start in the system tray when I sign in",
+                    "",
+                ) {
+                    self.request(ui.ctx(), Some(!enabled));
                 }
             }
             _ => {
@@ -76,7 +79,7 @@ impl Startup {
                     Self::Ready(_) => "Your organization disabled startup.",
                     _ => "Startup requires the installed Windows package.",
                 });
-                if ui.small_button("Check startup again").clicked() {
+                if crate::ui::neutral_button(ui, pal, "Check startup again", 36.0).clicked() {
                     self.request(ui.ctx(), None);
                 }
             }

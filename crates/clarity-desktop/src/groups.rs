@@ -259,8 +259,76 @@ impl<T> Binding<T> {
     }
 }
 
+/// Directory shows DMs and group management. Picking an icon enters Opening
+/// until a current roster resolves it to Selected and its first text channel.
+/// Removal, hiding and returning to the directory reset selection. No terminal state.
+#[derive(Default)]
+enum Workspace {
+    #[default]
+    Directory,
+    Opening(String),
+    Selected(String),
+}
+
+impl Workspace {
+    fn choose(&mut self, id: String) {
+        if !self.matches(&id) {
+            *self = Self::Opening(id);
+        }
+    }
+    fn matches(&self, id: &str) -> bool {
+        matches!(self, Self::Selected(g)|Self::Opening(g) if g==id)
+    }
+    fn resolve(&mut self, groups: &[GroupSnapshot], chat: &mut channel_chat::Chat) {
+        if matches!(self, Self::Directory) {
+            return;
+        }
+        let Some(g) = groups
+            .iter()
+            .find(|g| g.direct.is_none() && self.matches(&g.id))
+        else {
+            *self = Self::Directory;
+            return;
+        };
+        if matches!(self, Self::Opening(_)) {
+            if let Some(c) = g.channels.iter().find(|c| c.kind == ChannelKind::Text) {
+                chat.focus(&g.id, &c.id);
+            } else {
+                *chat = Default::default();
+            }
+            *self = Self::Selected(g.id.clone());
+        }
+    }
+}
+
+/// Empty starts one background List on Home. Loading owns its session and
+/// receiver. Completion or a foreground snapshot replaces it with Ready
+/// (names and IDs only). Errors yield no icons. Server/account changes reset it.
+/// No terminal state. Cached labels never authorize a channel or a call.
+#[derive(Default)]
+enum Directory {
+    #[default]
+    Empty,
+    Loading(GroupSession, oneshot::Receiver<Reply>),
+    Ready(Vec<(String, String)>),
+}
+impl Directory {
+    fn snapshot(groups: &[GroupSnapshot]) -> Self {
+        Self::Ready(
+            groups
+                .iter()
+                .filter(|g| g.direct.is_none())
+                .map(|g| (g.id.clone(), g.name.clone()))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct Groups {
+    directory: Directory,
+    server: String,
+    workspace: Workspace,
     alerts: alerts::Monitor,
     chat: channel_chat::Chat,
     /// The last snapshot the open chat was checked against. The view drops
@@ -281,6 +349,65 @@ pub struct Groups {
 }
 
 impl Groups {
+    pub fn load_icons(
+        &mut self,
+        ctx: &egui::Context,
+        store: &Store,
+        rt: &tokio::runtime::Handle,
+        home: bool,
+    ) {
+        if self.server != store.settings.signaling_server {
+            self.directory = Directory::Empty;
+            self.server = store.settings.signaling_server.clone();
+        }
+        match &mut self.directory {
+            Directory::Empty if home => {
+                let Some(config) = group_config(store) else {
+                    return;
+                };
+                let ctx = ctx.clone();
+                let session =
+                    GroupSession::start(rt, config, self.primary, move || ctx.request_repaint());
+                let (tx, rx) = oneshot::channel();
+                self.directory = if session.submit(GroupCommand::List, tx).is_ok() {
+                    Directory::Loading(session, rx)
+                } else {
+                    Directory::Ready(vec![])
+                };
+            }
+            Directory::Loading(session, rx) => {
+                self.directory = match rx.try_recv() {
+                    Ok(Ok(GroupReply::Snapshot { groups })) => Directory::snapshot(&groups),
+                    Err(oneshot::error::TryRecvError::Empty) if !session.is_closed() => return,
+                    _ => Directory::Ready(vec![]),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub fn icons(&self) -> &[(String, String)] {
+        match &self.directory {
+            Directory::Ready(items) => items,
+            _ => &[],
+        }
+    }
+    pub fn selected_group(&self, id: &str) -> bool {
+        self.workspace.matches(id)
+    }
+    pub fn in_group(&self) -> bool {
+        !matches!(self.workspace, Workspace::Directory)
+    }
+    pub fn open_group(&mut self, id: String) {
+        self.workspace.choose(id);
+        if let View::Roster { groups, .. } | View::Refreshing { groups, .. } = &self.view {
+            self.workspace.resolve(groups, &mut self.chat);
+        }
+    }
+    pub fn directory(&mut self) {
+        self.workspace = Workspace::Directory;
+    }
+
     pub fn check_alerts(
         &mut self,
         ctx: &egui::Context,
@@ -325,6 +452,8 @@ impl Groups {
     pub fn hide(&mut self) {
         *self = Self {
             primary: self.primary,
+            directory: std::mem::take(&mut self.directory),
+            server: std::mem::take(&mut self.server),
             voice_line: std::mem::take(&mut self.voice_line),
             alerts: std::mem::take(&mut self.alerts),
             ..Self::default()
@@ -333,6 +462,7 @@ impl Groups {
 
     fn select(&mut self, primary: Option<[u8; 32]>) {
         self.alerts = alerts::Monitor::default();
+        self.directory = Directory::Empty;
         self.primary = primary;
         self.hide();
     }
@@ -340,9 +470,11 @@ impl Groups {
     /// Every snapshot, whatever the view is doing, ends calls and chats that
     /// lost access. An open chat survives commands and transient failures.
     fn confirm(&mut self, groups: &[GroupSnapshot]) {
+        self.directory = Directory::snapshot(groups);
         self.voice.reconcile(groups);
         self.chat
             .roster_changed(&self.confirmed, groups, Instant::now());
+        self.workspace.resolve(groups, &mut self.chat);
         self.confirmed = groups.to_vec();
     }
 
@@ -372,6 +504,8 @@ impl Groups {
                         }
                 ) =>
             {
+                self.directory = Directory::Ready(vec![]);
+                self.directory();
                 self.chat = channel_chat::Chat::default();
             }
             _ => {}
@@ -428,6 +562,61 @@ impl Groups {
         }
     }
 
+    /// Offline screenshot fixture. Never routed to a live session.
+    pub(crate) fn seed_preview(&mut self, code: String, populated: bool) {
+        let mut groups = Vec::new();
+        if populated {
+            let channel = |name: &str, kind| clarity_protocol::GroupChannel {
+                id: name.into(),
+                name: name.into(),
+                kind,
+                unread: None,
+                mentions: None,
+                alert_revision: None,
+                notification_mode: None,
+            };
+            groups.push(GroupSnapshot {
+                id: "demo".into(),
+                name: "Weekend crew".into(),
+                direct: None,
+                voice_enabled: Some(true),
+                show_presence: false,
+                show_voice: None,
+                bans: vec![],
+                invites: vec![],
+                members: vec![
+                    GroupMember {
+                        code: "Mara".into(),
+                        role: GroupRole::Member,
+                        blocked: false,
+                        online: true,
+                        voice_channel_id: Some("Lounge".into()),
+                    },
+                    GroupMember {
+                        code,
+                        role: GroupRole::Owner,
+                        blocked: false,
+                        online: false,
+                        voice_channel_id: None,
+                    },
+                ],
+                channels: vec![
+                    channel("general", ChannelKind::Text),
+                    channel("game-night", ChannelKind::Text),
+                    channel("photos", ChannelKind::Text),
+                    channel("Lounge", ChannelKind::Voice),
+                    channel("Game room", ChannelKind::Voice),
+                ],
+            });
+        }
+        self.view.start(&GroupCommand::List, oneshot::channel().1);
+        self.complete(Ok(GroupReply::Snapshot { groups }));
+        if populated {
+            self.open_group("demo".into());
+            self.chat.seed_preview();
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -449,17 +638,102 @@ impl Groups {
             |key| clarity_protocol::code::encode(&key),
         );
         let mut action = matches!(self.view, View::Initial).then_some(GroupCommand::List);
+        if let View::Roster { groups, .. } | View::Refreshing { groups, .. } = &self.view
+            && self.view.accepts_choices()
+            && let Some(target) = jump
+        {
+            target.focus(groups, &mut self.chat);
+            if let Jump::JoinVoice(..) = target
+                && let Some((group, channel)) = groups.iter().find_map(|g| {
+                    g.channels
+                        .iter()
+                        .find(|c| target.joins(g, c))
+                        .map(|c| (g, c))
+                })
+                && self.voice.destination(group, channel) != group_voice::Destination::Current
+                && voice_allowed
+                && let (Some(rt), Some(config), Some(routes)) =
+                    (runtime, group_config(store), self.setup.routes())
+            {
+                self.voice.join(
+                    ui.ctx(),
+                    (rt, &mut self.voice_line),
+                    config,
+                    self.primary,
+                    (group, channel),
+                    routes,
+                );
+            }
+        }
         self.voice.controls(ui, pal);
         if voice_allowed
             && self.voice.can_join()
+            && self.setup.busy()
             && let Some(rt) = runtime
         {
-            self.setup.show(ui, rt);
+            // Progress and Stop must stay visible across requests, even when the page is scrolled.
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(40, 12))
+                .show(ui, |ui| self.setup.show(ui, rt));
         }
-        let routes = self.setup.routes();
         crate::screens::scrolled_page(ui, pal, |ui| {
-            ui.label(heading("Private groups", 30.0, pal.text_bright));
-            ui.label(format!("Group identity: {code}"));
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+            let top = ui.cursor().min;
+            let mut details = false;
+            if let View::Roster { groups, .. } | View::Refreshing { groups, .. } = &self.view {
+                self.chat.reconcile(groups);
+                if let Some((group, channel)) = groups
+                    .iter()
+                    .filter(|g| self.workspace.matches(&g.id))
+                    .find_map(|g| {
+                        g.channels
+                            .iter()
+                            .find(|c| c.kind == ChannelKind::Text && self.chat.selected(&c.id))
+                            .map(|c| (g, c))
+                    })
+                {
+                    ui.push_id((&group.id, &channel.id, "conversation"), |ui| {
+                        if jump.is_some_and(|j| j.channel(&group.id, &channel.id)) {
+                            ui.scroll_to_cursor(Some(egui::Align::Min));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(heading(
+                                format!("# {}", channel.name),
+                                24.0,
+                                pal.text_bright,
+                            ));
+                            ui.label(crate::ui::text(&group.name, 15.0, pal.text_muted));
+                            details =
+                                crate::ui::neutral_button(ui, pal, "Group details", 32.0).clicked();
+                            if crate::ui::outline_button(ui, pal, "Close chat", 32.0)
+                                .on_hover_text("Close this conversation and discard its draft")
+                                .clicked()
+                            {
+                                self.chat.toggle(&group.id, &channel.id);
+                            }
+                        });
+                        ui.separator();
+                        self.chat
+                            .show(ui, store, runtime, self.primary, &code, (group, channel));
+                    });
+                    ui.add_space(90.0);
+                    ui.separator();
+                }
+            }
+            if matches!(jump, Some(Jump::JoinVoice(..)))
+                && (!voice_allowed || self.setup.routes().is_none())
+            {
+                ui.scroll_to_cursor(Some(egui::Align::Min));
+                ui.colored_label(
+                    pal.amber,
+                    if voice_allowed {
+                        "Finish microphone and speaker setup before joining."
+                    } else {
+                        "Leave your current room before joining voice."
+                    },
+                );
+            }
+            ui.label(heading("Groups", 30.0, pal.text_bright));
             match store.settings.group_alerts {
                 clarity_identity::GroupAlerts::Enabled => {
                     ui.small(self.alerts.status());
@@ -469,9 +743,12 @@ impl Groups {
                 }
                 clarity_identity::GroupAlerts::Off => {}
             }
-            ui.add_space(10.0);
-            ui.label("Manage membership and channels. Refresh to see changes made by others.");
-            ui.add_space(12.0);
+            ui.label(crate::ui::text(
+                "Select a text channel to chat. Join a voice channel to listen or share your screen. You start muted.",
+                14.0,
+                pal.text_muted,
+            ));
+            ui.add_space(14.0);
             if matches!(self.view, View::Waiting(..)) {
                 ui.spinner();
                 return;
@@ -485,7 +762,7 @@ impl Groups {
             if let View::Loaded(GroupReply::RecoveryIssued { token }) = &self.view {
                 let key = group_creator_key(self.primary.unwrap_or_else(|| identity.public_key()));
                 ui.label("Save this account public key with the single-use recovery code in a secure offline location. Anyone with the code can take control. Clear the clipboard after saving.");
-                ui.label("After restart or a lost recovery reply, enter this public key under Linked devices on the replacement device.");
+                ui.label("After restarting or losing a recovery reply, enter this public key in Privacy, devices and recovery → Linked devices on the replacement device.");
                 ui.monospace(&key);
                 if ui.button("Copy account public key").clicked() {
                     ui.ctx().copy_text(key);
@@ -499,8 +776,10 @@ impl Groups {
                 return;
             }
             if let Some(primary) = self.primary {
-                ui.label("Account public key (save to resume after restart)");
-                ui.monospace(group_creator_key(primary));
+                ui.label(format!("Using linked profile {code}"));
+                ui.collapsing("Save account details for your next sign-in", |ui| {
+                    ui.monospace(group_creator_key(primary));
+                });
                 if ui.button("Return to this device’s groups").clicked() {
                     self.select(None);
                     action = Some(GroupCommand::List);
@@ -508,52 +787,129 @@ impl Groups {
                 }
             }
             let has_membership = direct::has_membership(&self.view, &code);
-            ui.collapsing("Personal blocks", |ui| {
-                ui.label("Hide direct messages, presence, friend requests and shared room updates in both directions. Membership and guest links are unaffected. Blocks remain after leaving your last group.");
-                if ui.button("Review blocks").clicked() {
-                    action = Some(GroupCommand::ListBlocks);
-                }
-                if has_membership {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.block_code).hint_text("Friend code").char_limit(48));
-                        if let Some(target) = block_target(&code, &self.block_code) {
-                            if confirmed(ui, "Block by code", &format!("Block {target}")) {
-                                action = Some(GroupCommand::Block { code: target });
+            let mut join_form = |ui: &mut egui::Ui| {
+                crate::ui::card(ui, pal.card, pal.border, egui::Margin::same(22), |ui| {
+                    ui.set_min_width(ui.available_width());
+                    crate::ui::section_label(ui, pal, "Join a group", None);
+                    ui.label(crate::ui::text(
+                        "Ask a group owner or moderator for a one-time invite. Paste it below.",
+                        13.0,
+                        pal.text_muted,
+                    ));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.token)
+                                .password(true)
+                                .desired_width((ui.available_width() - 145.0).min(500.0))
+                                .margin(egui::Margin::symmetric(12, 9))
+                                .hint_text("Paste group invite"),
+                        );
+                        ui.add_enabled_ui(!self.token.trim().is_empty(), |ui| {
+                            if crate::ui::accent_button(ui, pal, "Join group", 36.0).clicked() {
+                                action = Some(GroupCommand::Redeem {
+                                    token: self.token.trim().to_owned(),
+                                });
                             }
-                        } else if !self.block_code.trim().is_empty() {
-                            ui.label("Enter another person's friend code.");
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.collapsing("Create a group", |ui| {
+                        ui.label("Only the person chosen by the server owner can create groups on their main device.");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.name).char_limit(48).hint_text("Group name"));
+                            let can_create = self.primary.is_none() && !self.name.trim().is_empty();
+                            if ui.add_enabled(can_create, egui::Button::new("Create group")).clicked() {
+                                action = Some(GroupCommand::Create { name: self.name.trim().to_owned() });
+                            }
+                        });
+                        ui.collapsing("Server setup", |ui| {
+                            ui.label("Set GROUPS_CREATOR_KEY on the server to this device’s public key.");
+                            if ui.button("Copy public key").clicked() {
+                                ui.ctx().copy_text(group_creator_key(identity.public_key()));
+                            }
+                        });
+                    });
+                });
+            };
+            if !has_membership {
+                join_form(ui);
+            } else {
+                ui.collapsing("Join or create a group", join_form);
+            }
+            let mut selected = None;
+            egui::CollapsingHeader::new("Group settings")
+                .default_open(!has_membership)
+                .show(ui, |ui| {
+                crate::ui::card(ui, pal.card, pal.border, egui::Margin::same(16), |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    crate::ui::section_label(ui, pal, "Devices and privacy", None);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Refresh groups").clicked() {
+                            action = Some(GroupCommand::List);
                         }
                     });
-                } else {
-                    ui.label("Refresh to check access. Adding a block requires a group or an accepted DM.");
+                });
+                if voice_allowed
+                    && self.voice.can_join()
+                    && !self.setup.busy()
+                    && let Some(rt) = runtime
+                {
+                    ui.collapsing("Microphone and speakers", |ui| self.setup.show(ui, rt));
                 }
-            });
-            ui.collapsing("Account recovery", |ui| {
-                ui.label("Only the primary or its recovered controller can replace the recovery code. The previous code stops working immediately.");
-                if has_membership && confirmed(ui, "Issue recovery code", "Replace any existing code") {
-                    action = Some(GroupCommand::IssueRecovery);
-                }
-                if self.primary.is_none() {
-                    ui.label("On a new device, enter the saved code. This replaces the previous controller, revokes linked devices and cancels pending invitations issued by the account. Keep the original account public key for future sign-ins.");
-                    ui.add(egui::TextEdit::singleline(&mut self.recovery).password(true).char_limit(512).hint_text("Single-use recovery code"));
-                    if !self.recovery.trim().is_empty() && confirmed(ui, "Recover group account", "Replace controller and revoke devices") {
-                        action = Some(GroupCommand::Recover { token: self.recovery.trim().to_owned() });
+
+
+                ui.collapsing("Privacy, devices and recovery", |ui| {
+                ui.label(format!("Group profile: {code}"));
+                ui.collapsing("Personal blocks", |ui| {
+                    ui.label("Hide direct messages, presence, friend requests and shared room updates in both directions. Membership and guest links are unaffected. Blocks remain after leaving your last group.");
+                    if ui.button("Review blocks").clicked() {
+                        action = Some(GroupCommand::ListBlocks);
                     }
-                }
-            });
-            {
-                let mut selected = None;
+                    if has_membership {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.block_code).hint_text("Friend code").char_limit(48));
+                            if let Some(target) = block_target(&code, &self.block_code) {
+                                if confirmed(ui, "Block by code", &format!("Block {target}")) {
+                                    action = Some(GroupCommand::Block { code: target });
+                                }
+                            } else if !self.block_code.trim().is_empty() {
+                                ui.label("Enter another person's friend code.");
+                            }
+                        });
+                    } else {
+                        ui.label("Refresh to check access. Adding a block requires a group or an accepted DM.");
+                    }
+                });
+                ui.collapsing("Account recovery", |ui| {
+                    ui.label("Only the primary or its recovered controller can replace the recovery code. The previous code stops working immediately.");
+                    if has_membership && confirmed(ui, "Issue recovery code", "Replace any existing code") {
+                        action = Some(GroupCommand::IssueRecovery);
+                    }
+                    if self.primary.is_none() {
+                        ui.label("On a new device, enter the saved code. This replaces the previous controller, revokes linked devices and cancels pending invitations issued by the account. Keep the original account public key for future sign-ins.");
+                        ui.add(egui::TextEdit::singleline(&mut self.recovery).password(true).char_limit(512).hint_text("Single-use recovery code"));
+                        if !self.recovery.trim().is_empty() && confirmed(ui, "Recover group account", "Replace controller and revoke devices") {
+                            action = Some(GroupCommand::Recover { token: self.recovery.trim().to_owned() });
+                        }
+                    }
+                });
                 ui.collapsing("Linked devices", |ui| {
                     if self.primary.is_some() {
                         ui.label("Only a recovered controller can manage this account’s devices. Ordinary linked devices cannot grant access.");
                     }
-                    ui.label("Exchange public keys directly between your own devices. Check the full key before granting access to all your memberships and roles.");
-                    ui.monospace(group_creator_key(identity.public_key()));
-                    ui.add(egui::TextEdit::singleline(&mut self.device_key).char_limit(48).hint_text("Other device’s public key"));
+                    ui.label("Exchange codes only between your own devices. Compare every character before granting access. The other device will have all your group permissions, including access to direct messages.");
+                    let device_code = group_creator_key(identity.public_key());
+                    ui.monospace(&device_code);
+                    if ui.button("Copy device code").clicked() {
+                        ui.ctx().copy_text(device_code);
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.device_key).char_limit(48).hint_text("Other device’s code"));
                     let key = group_public_key(&self.device_key).filter(|k| *k != identity.public_key());
                     if let Some(key) = key {
                         ui.monospace(group_creator_key(key));
-                        if self.primary.is_none() && ui.button("Use this primary’s memberships").clicked() {
+                        if self.primary.is_none() && ui.button("Use groups from the other device").clicked() {
                             selected = Some(key);
                         }
                         ui.push_id(key, |ui| {
@@ -562,66 +918,22 @@ impl Groups {
                             }
                         });
                     } else if !self.device_key.is_empty() {
-                        ui.label("Enter a different device’s full public key.");
+                        ui.label("Enter the full code from your other device.");
                     }
                     if ui.button("Review linked devices").clicked() {
                         action = Some(GroupCommand::ListDevices);
                     }
                 });
-                if let Some(key) = selected {
-                    self.select(Some(key));
-                    action = Some(GroupCommand::List);
-                    return;
-                }
+            });
+                });
+            });
+            let routes = self.setup.routes();
+            if let Some(key) = selected {
+                self.select(Some(key));
+                action = Some(GroupCommand::List);
+                return;
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Refresh").clicked() {
-                    action = Some(GroupCommand::List);
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.token)
-                        .password(true)
-                        .hint_text("Single-use invitation"),
-                );
-                if ui
-                    .add_enabled(!self.token.trim().is_empty(), egui::Button::new("Join"))
-                    .clicked()
-                {
-                    action = Some(GroupCommand::Redeem {
-                        token: self.token.trim().to_owned(),
-                    });
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.name)
-                        .char_limit(48)
-                        .hint_text("New group name"),
-                );
-                if ui
-                    .add_enabled(
-                        self.primary.is_none() && !self.name.trim().is_empty(),
-                        egui::Button::new("Create group"),
-                    )
-                    .on_hover_text("Requires the server's configured creator key")
-                    .clicked()
-                {
-                    action = Some(GroupCommand::Create {
-                        name: self.name.trim().to_owned(),
-                    });
-                }
-                if ui
-                    .button("Copy public key")
-                    .on_hover_text("For GROUPS_CREATOR_KEY on your server")
-                    .clicked()
-                {
-                    ui.ctx()
-                        .copy_text(clarity_client::presence::group_creator_key(
-                            identity.public_key(),
-                        ));
-                }
-            });
-            ui.add_space(14.0);
+            ui.add_space(12.0);
             let groups = match &self.view {
                 View::Loaded(
                     GroupReply::VoiceJoined { .. }
@@ -679,57 +991,70 @@ impl Groups {
                     }
                     return;
                 }
-                View::Loaded(GroupReply::InviteCreated {
-                    groups,
-                    token,
-                    invite_id,
-                }) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.monospace(invite_id.chars().take(8).collect::<String>());
-                        if ui.button("Copy invite").clicked() {
-                            ui.ctx().copy_text(token.clone());
-                        }
-                        ui.label("Valid for one hour. Copy before refreshing and share privately.");
-                    });
-                    groups
-                }
+                View::Loaded(GroupReply::InviteCreated { groups, .. }) => groups,
             };
             self.chat.reconcile(groups);
-            if let Some(target) = jump {
-                target.focus(groups, &mut self.chat);
-            }
+
             if let Some(command) =
                 channel_notifications::show(ui, groups, store, self.view.accepts_choices())
             {
                 action = Some(command);
             }
-            if let Some(command) = direct::show(
-                ui,
-                groups,
-                store,
-                &mut self.chat,
-                runtime,
-                (self.primary, &code),
-                jump,
-            ) {
+            if !self.in_group()
+                && groups.iter().any(|group| group.direct.is_some())
+                && let Some(command) = direct::show(
+                    ui,
+                    groups,
+                    store,
+                    &mut self.chat,
+                    runtime,
+                    (self.primary, &code),
+                    jump,
+                )
+            {
                 action = Some(command);
-            }
-            if !groups.iter().any(|g| g.direct.is_none()) {
-                ui.label("Ask a friend for an invite to join a group.");
             }
             self.channels
                 .retain(|id, _| groups.iter().any(|g| g.direct.is_none() && &g.id == id));
-            for group in groups.iter().filter(|g| g.direct.is_none()) {
+            for group in groups.iter().filter(|g| self.workspace.matches(&g.id)) {
                 ui.push_id(&group.id, |ui| {
-                    if jump.is_some_and(|target| target.group(&group.id)) {
+                    if jump.is_some_and(|target| target.group(&group.id)) || (details && group.channels.iter().any(|c|self.chat.selected(&c.id))) {
                         ui.scroll_to_cursor(Some(egui::Align::Min));
                     }
-                    ui.separator();
-                    ui.label(heading(&group.name, 20.0, pal.text_bright));
+                    crate::ui::card(ui,pal.card,pal.border,egui::Margin::same(22),|ui|{
+                    ui.set_min_width(ui.available_width());
+                    let role = group.members.iter().find(|m| m.code == code).map(|m| m.role);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(heading(&group.name, 22.0, pal.text_bright));
+                        if matches!(role, Some(GroupRole::Owner | GroupRole::Moderator))
+                            && crate::ui::accent_button(ui,pal,"Invite a friend",36.0)
+                                .on_hover_text("Create a one-time invite valid for one hour")
+                                .clicked()
+                        {
+                            action = Some(GroupCommand::CreateInvite {
+                                group_id: group.id.clone(),
+                                ttl_seconds: 3600,
+                            });
+                        }
+                    });
+                    if let View::Loaded(GroupReply::InviteCreated { token, invite_id, .. }) = &self.view
+                        && group.invites.iter().any(|invite| invite.id == *invite_id)
+                    {
+                        crate::ui::card(ui, pal.accent_wash, pal.accent_dim, egui::Margin::same(14), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if crate::ui::accent_button(ui, pal, "Copy invite", 34.0).clicked() {
+                                    ui.ctx().copy_text(token.clone());
+                                }
+                                ui.label("Send privately to one friend. Copy before refreshing. Expires in one hour.");
+                                ui.monospace(invite_id.chars().take(8).collect::<String>());
+                            });
+                        });
+                    }
+                    ui.collapsing("Online visibility", |ui| {
                     // Only the server snapshot persists the choice. A failed
                     // write never leaves an optimistic local visibility flag.
                     let mut visible = group.show_presence;
-                    if ui.checkbox(&mut visible, "Show me online in this group from this device").changed() {
+                    if ui.checkbox(&mut visible, "Show me online in this group on this device").changed() {
                         action = Some(GroupCommand::SetPresence {
                             group_id: group.id.clone(),
                             visible,
@@ -744,24 +1069,20 @@ impl Groups {
                             });
                         }
                     ui.small("Online visibility also applies outside Groups. People in your voice channel can always see you.");
-                    let role = group
-                        .members
-                        .iter()
-                        .find(|m| m.code == code)
-                        .map(|m| m.role);
+                    });
+                    ui.separator();
+                    crate::ui::section_label(ui,pal,"Channels",None);
+                    ui.spacing_mut().interact_size.y=32.0;
                     for channel in &group.channels {
-                        if jump.is_some_and(|target| target.channel(&group.id, &channel.id)) {
-                            ui.scroll_to_cursor(Some(egui::Align::Min));
-                        }
+
                         if channel.kind == ChannelKind::Text {
                             ui.push_id(&channel.id, |ui| {
                                 if ui.selectable_label(self.chat.selected(&channel.id), channel_chat::channel_label(&channel.name, channel.unread,channel.mentions)).clicked() {
-                                    self.chat.toggle(&group.id, &channel.id);
+                                    self.chat.focus(&group.id, &channel.id);
+                                    ui.scroll_to_rect(egui::Rect::from_min_size(top,egui::Vec2::ZERO),Some(egui::Align::Min));
                                     ui.ctx().request_repaint();
                                 }
-                                if self.chat.selected(&channel.id) {
-                                    self.chat.show(ui, store, runtime, self.primary, &code, (group,channel));
-                                }
+
                             });
                             continue;
                         }
@@ -798,6 +1119,7 @@ impl Groups {
                             }
                         });
                     }
+                    ui.separator();
                     members(ui, pal, store, group, groups, &code, &mut action);
                     if matches!(role, Some(GroupRole::Owner | GroupRole::Moderator)) {
                         manage(
@@ -808,7 +1130,7 @@ impl Groups {
                             &mut action,
                         );
                     }
-                    ui.add_space(10.0);
+                    });
                 });
             }
         });
@@ -1123,12 +1445,6 @@ fn manage(
                 });
             });
         }
-        if ui.button("Create one-hour invite").clicked() {
-            *action = Some(GroupCommand::CreateInvite {
-                group_id: group.id.clone(),
-                ttl_seconds: 3600,
-            });
-        }
         for invite in &group.invites {
             ui.horizontal_wrapped(|ui| {
                 ui.monospace(invite.id.chars().take(8).collect::<String>());
@@ -1147,7 +1463,7 @@ fn explanation(error: GroupError) -> &'static str {
     match error {
         GroupError::Invalid => "Check the name or invitation and try again.",
         GroupError::Forbidden => {
-            "Permission denied. Check your role, device grant and server creator key."
+            "You don’t have permission to do that. Ask the group owner or server owner for help."
         }
         GroupError::NotFound => "No longer available. Refresh to see your current memberships.",
         GroupError::Conflict => {
@@ -1158,7 +1474,7 @@ fn explanation(error: GroupError) -> &'static str {
         }
         GroupError::InvalidInvite => "Invitation unavailable. Ask for a fresh invitation.",
         GroupError::Unavailable => {
-            "Check the server address and whether groups are enabled. Refresh before retrying a change."
+            "Groups couldn’t connect. Check the server address in Settings, then refresh before trying again."
         }
         GroupError::RateLimited => "Too many requests. Wait a minute and refresh.",
     }

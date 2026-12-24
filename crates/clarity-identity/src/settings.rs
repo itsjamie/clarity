@@ -66,11 +66,13 @@ pub struct Settings {
     pub favorites: Vec<String>,
     pub notify_favorites: bool,
     pub notify_viewers: bool,
+    /// Like, love, laugh, celebrate and surprised, in protocol display order.
+    pub quick_reactions: [bool; 5],
     pub group_alerts: GroupAlerts,
     pub close_when_empty: bool,
     pub room_access: RoomAccess,
     /// Video codec preference for sharing, best first, as stable lowercase
-    /// ids (`av1`, `h265`, `h264`, `vp9`, `vp8`). Every ranked codec the
+    /// ids (`av1`, `vp9`, `vp8`). Every ranked codec the
     /// machine can encode is offered; the viewer's answer picks the first it
     /// can decode. An empty list means the engine's default order. Unknown
     /// ids are ignored, so a newer build's ranking loads harmlessly here.
@@ -114,6 +116,7 @@ impl Default for Settings {
             favorites: Vec::new(),
             notify_favorites: false,
             notify_viewers: false,
+            quick_reactions: [true, true, true, false, false],
             group_alerts: GroupAlerts::Off,
             close_when_empty: false,
             room_access: RoomAccess::FriendsOnly,

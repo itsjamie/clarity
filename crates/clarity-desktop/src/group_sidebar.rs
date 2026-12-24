@@ -1,11 +1,11 @@
 //! The foreground Groups view owns the only roster and conversation.
-//! Sidebar clicks are consumed in the same frame by matching visible rows.
+//! Sidebar clicks are consumed against the current snapshot in the same frame.
 use super::{
     Groups, RefreshMode, View,
     channel_chat::{Chat, channel_label, conversation_label},
     direct,
     group_voice::Destination,
-    listed_in, visible_online,
+    listed_in,
 };
 use crate::{theme::Palette, ui::section_label};
 use clarity_identity::Contacts;
@@ -14,9 +14,21 @@ use clarity_protocol::{ChannelKind, DirectState, GroupSnapshot};
 pub enum Jump {
     Group(String),
     Channel(String, String),
+    JoinVoice(String, String),
 }
 
 impl Jump {
+    pub(super) fn joins(
+        &self,
+        group: &GroupSnapshot,
+        channel: &clarity_protocol::GroupChannel,
+    ) -> bool {
+        matches!(self, Self::JoinVoice(g,c) if g == &group.id && c == &channel.id)
+            && group.direct.is_none()
+            && group.voice_enabled == Some(true)
+            && channel.kind == ChannelKind::Voice
+    }
+
     pub(super) fn focus(&self, groups: &[GroupSnapshot], chat: &mut Chat) {
         let Self::Channel(id, target) = self else {
             return;
@@ -58,6 +70,7 @@ impl Groups {
             _ => return None,
         };
         let mut jump = None;
+        let directory = !self.in_group();
         ui.scope(|ui| {
             // A timed read starts by itself, so it must not swallow a click.
             if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed(_)))
@@ -65,10 +78,10 @@ impl Groups {
                 ui.disable();
             }
             ui.spacing_mut().item_spacing.y = 3.0;
-            if groups.iter().any(|g| g.direct.is_some()) {
+            if directory && groups.iter().any(|g| g.direct.is_some()) {
                 section_label(ui, pal, "Direct messages", None);
             }
-            for group in groups {
+            for group in groups.iter().filter(|_| directory) {
                 let Some(dm) = &group.direct else { continue };
                 let name = contacts.name_of(&dm.peer).unwrap_or(&dm.peer);
                 let channel = direct::channel(group);
@@ -95,18 +108,23 @@ impl Groups {
                     });
                 }
             }
-            if groups.iter().any(|g| g.direct.is_none()) {
-                section_label(ui, pal, "Groups", None);
-            }
-            for group in groups.iter().filter(|g| g.direct.is_none()) {
+
+            for group in groups.iter().filter(|g| self.workspace.matches(&g.id)) {
                 ui.push_id(&group.id, |ui| {
-                    if ui
-                        .selectable_label(false, egui::RichText::new(&group.name).strong())
+                    ui.add_space(6.0);
+
+                    ui.spacing_mut().interact_size.y = 30.0;
+                    if ui.add_sized([ui.available_width(),34.0], egui::Button::selectable(false, "").left_text(crate::ui::heading(&group.name, 16.0, pal.text_bright)).truncate())
+                        .on_hover_text("Group details, members and invites")
                         .clicked()
                     {
                         jump = Some(Jump::Group(group.id.clone()));
                     }
-                    for channel in &group.channels {
+                    for (kind,title) in [(ChannelKind::Text,"TEXT CHANNELS"),(ChannelKind::Voice,"VOICE CHANNELS")] {
+                    if (kind == ChannelKind::Voice && group.voice_enabled != Some(true)) || !group.channels.iter().any(|c| c.kind == kind) {continue;}
+                    ui.add_space(6.0);
+                    ui.label(crate::ui::strong(title,11.0,pal.text_muted));
+                    for channel in group.channels.iter().filter(|c| c.kind == kind) {
                         let (selected, label) = match channel.kind {
                             ChannelKind::Text => (
                                 self.chat.selected(&channel.id),
@@ -114,18 +132,23 @@ impl Groups {
                             ),
                             ChannelKind::Voice if group.voice_enabled == Some(true) => (
                                 self.voice.destination(group, channel) == Destination::Current,
-                                format!("Voice · {}", channel.name),
+                                format!("{} · {}", match self.voice.destination(group,channel) {
+                                    Destination::Join => "Join", Destination::Switch => "Switch", Destination::Current => "In voice"
+                                }, channel.name),
                             ),
                             ChannelKind::Voice => continue,
                         };
                         if ui
                             .push_id((&channel.id, "jump"), |ui| {
-                                ui.selectable_label(selected, label)
+                                ui.add_sized([ui.available_width(),32.0], egui::Button::selectable(selected, "").left_text(&label).truncate())
+                                    .on_hover_text(if kind == ChannelKind::Text || selected {label} else {format!("{label} muted. Switching leaves your current call. Leaving Groups ends voice.")})
                             })
                             .inner
                             .clicked()
                         {
-                            jump = Some(Jump::Channel(group.id.clone(), channel.id.clone()));
+                            if kind == ChannelKind::Voice {
+                                if !selected { jump = Some(Jump::JoinVoice(group.id.clone(),channel.id.clone())); }
+                            } else { jump = Some(Jump::Channel(group.id.clone(), channel.id.clone())); }
                         }
                         if channel.kind == ChannelKind::Voice {
                             ui.indent(&channel.id, |ui| {
@@ -134,27 +157,15 @@ impl Groups {
                                 }
                                 for m in group.members.iter().filter(|m| listed_in(m, &channel.id))
                                 {
-                                    ui.colored_label(
-                                        pal.green,
-                                        contacts.name_of(&m.code).unwrap_or(&m.code),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        crate::ui::status_dot(ui,7.0,pal.green);
+                                        ui.add_space(6.0);
+                                        ui.add(egui::Label::new(contacts.name_of(&m.code).unwrap_or(&m.code)).truncate());
+                                    });
                                 }
                             });
                         }
                     }
-                    let online = group.members.iter().filter(|m| visible_online(m));
-                    let count = online.clone().count();
-                    if count != 0 {
-                        egui::CollapsingHeader::new(format!("Online ({count})"))
-                            .id_salt("online")
-                            .show(ui, |ui| {
-                                for m in online {
-                                    ui.colored_label(
-                                        pal.green,
-                                        contacts.name_of(&m.code).unwrap_or(&m.code),
-                                    );
-                                }
-                            });
                     }
                 });
             }
@@ -206,6 +217,11 @@ mod tests {
 
     fn panel(group: GroupSnapshot) -> Groups {
         Groups {
+            workspace: if group.direct.is_none() {
+                super::super::Workspace::Selected(group.id.clone())
+            } else {
+                Default::default()
+            },
             view: View::Roster {
                 groups: vec![group],
                 due: std::time::Instant::now(),
@@ -277,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_targets_only_the_chosen_group_and_channel_and_never_joins_voice() {
+    fn voice_intent_targets_only_enabled_voice_and_preserves_chat() {
         let mut groups = panel(group());
         assert!(click(&mut groups, "Friends").group("id"));
         let jump = click(&mut groups, "# general  ·  2 unread");
@@ -287,11 +303,60 @@ mod tests {
         assert!(!groups.chat.selected("general"));
         jump.focus(&[group()], &mut groups.chat);
         assert!(groups.chat.selected("general"));
-        let voice = click(&mut groups, "Voice · Lounge");
-        assert!(voice.channel("id", "Lounge"));
+        let voice = click(&mut groups, "Join · Lounge");
+        let mut snapshot = group();
+        let channel = snapshot
+            .channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Voice)
+            .unwrap()
+            .clone();
+        assert!(voice.joins(&snapshot, &channel));
+        assert!(!voice.joins(&snapshot, &snapshot.channels[0]));
+        snapshot.voice_enabled = Some(false);
+        assert!(!voice.joins(&snapshot, &channel));
+        snapshot.voice_enabled = Some(true);
+        snapshot.id = "other".into();
+        assert!(!voice.joins(&snapshot, &channel));
         voice.focus(&[group()], &mut groups.chat);
         assert!(groups.chat.selected("general"));
         assert!(groups.voice.can_join());
+    }
+
+    #[test]
+    fn rail_selection_waits_for_access_and_limits_channels_to_one_group() {
+        let mut app = Groups::default();
+        let mut other = group();
+        other.id = "another".into();
+        other.channels[0].id = "second".into();
+        other.channels[0].name = "different".into();
+        let roster = vec![group(), other];
+        app.open_group("id".into());
+        assert!(!app.chat.selected("general"));
+        app.confirm(&roster);
+        assert!(app.chat.selected("general"));
+        assert_eq!(app.icons().len(), 2);
+        app.view = View::Roster {
+            groups: roster.clone(),
+            due: std::time::Instant::now(),
+            held: None,
+        };
+        let labels = draw(&mut app, &context(), vec![]).1;
+        assert!(!labels.iter().any(|(s, _)| s.contains("different")));
+        app.open_group("another".into());
+        assert!(app.chat.selected("second"));
+        app.confirm(&roster[..1]);
+        assert!(!app.in_group());
+        app.open_group("id".into());
+        app.directory();
+        assert!(!app.in_group());
+        app.hide();
+        assert_eq!(app.icons().len(), 1);
+        app.select(Some([2; 32]));
+        assert!(app.icons().is_empty());
+        app.open_group("unknown".into());
+        app.confirm(&roster);
+        assert!(!app.in_group());
     }
 
     #[test]

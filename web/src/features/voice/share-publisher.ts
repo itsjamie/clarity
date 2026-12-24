@@ -98,7 +98,7 @@ export class SharePublisher {
         video.contentHint = hd ? 'motion' : profile;
         if (!hd && profile === 'text' && video.contentHint !== 'text') video.contentHint = 'detail';
         capture.publications.push(await participant.publishTrack(video, {
-          source: Track.Source.ScreenShare, simulcast: true,
+          source: Track.Source.ScreenShare, simulcast: true, videoCodec: 'vp8', backupCodec: false,
           screenShareEncoding: { priority: 'low', maxBitrate: fps === 60 ? 6_000_000 : 4_000_000, maxFramerate: fps },
           // Budget both fallbacks together. Text retains glyphs at 5 fps.
           // Motion gives up half of each axis for more frequent updates.

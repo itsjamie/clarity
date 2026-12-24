@@ -230,16 +230,17 @@ pub(super) fn append_codecs(caps: &mut gst::CapsRef) {
     for (name, supported) in [
         ("VP8", available("rtpvp8depay") && available("vp8dec")),
         (
-            "H264",
-            available("rtph264depay")
-                && available("h264parse")
+            "AV1",
+            available("rtpav1depay")
+                && available("av1parse")
                 && available("decodebin")
                 && [
-                    "vah264dec",
-                    "avdec_h264",
-                    "openh264dec",
-                    "d3d11h264dec",
-                    "nvh264dec",
+                    "dav1ddec",
+                    "av1dec",
+                    "vaav1dec",
+                    "nvav1dec",
+                    "d3d11av1dec",
+                    "d3d12av1dec",
                 ]
                 .into_iter()
                 .any(available),
@@ -265,7 +266,7 @@ pub(super) fn append_codecs(caps: &mut gst::CapsRef) {
 fn codec(caps: &gst::CapsRef) -> Option<&'static str> {
     match caps.structure(0)?.get::<&str>("encoding-name").ok()? {
         "VP8" => Some("VP8"),
-        "H264" => Some("H264"),
+        "AV1" => Some("AV1"),
         _ => None,
     }
 }
@@ -428,7 +429,7 @@ fn video_decoder(
 ) -> Result<gst::Bin, ()> {
     let chain = match encoding {
         "VP8" => "rtpvp8depay request-keyframe=true ! vp8dec",
-        "H264" => "rtph264depay request-keyframe=true ! h264parse ! decodebin",
+        "AV1" => "rtpav1depay request-keyframe=true ! av1parse ! decodebin",
         _ => return Err(()),
     };
     let branch = gst::parse::bin_from_description(
@@ -656,12 +657,12 @@ mod tests {
     fn isolated_video_accepts_only_supported_rtp() {
         ensure_gstreamer().unwrap();
         let caps = gst::Caps::builder("application/x-rtp")
-            .field("encoding-name", "unknown")
+            .field("encoding-name", "H264")
             .build();
         assert!(codec(&caps).is_none());
         let mut allowed = gst::Caps::new_empty();
         append_codecs(allowed.make_mut());
-        for encoding in ["VP8", "H264"] {
+        for encoding in ["VP8", "AV1"] {
             if !allowed
                 .iter()
                 .any(|item| item.get::<&str>("encoding-name").ok() == Some(encoding))
@@ -670,15 +671,15 @@ mod tests {
             }
             let chain = if encoding == "VP8" {
                 "vp8enc deadline=1 ! rtpvp8pay"
-            } else if gst::ElementFactory::find("openh264enc").is_some() {
-                "openh264enc ! h264parse ! rtph264pay config-interval=-1"
+            } else if crate::broadcast::group_av1_available() {
+                "videoconvert ! video/x-raw,format=NV12 ! nvav1enc ! av1parse ! rtpav1pay"
             } else {
                 continue;
             };
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             // Pace the 400 ms fixture like live RTP. Bursting it into the
             // 200 ms leaky queue can evict the only keyframe before decode.
-            let pipe = gst::parse::launch(&format!("videotestsrc is-live=true num-buffers=12 pattern=red ! video/x-raw,width=160,height=96,format=I420,framerate=30/1 ! {chain} ! identity ! fakesink name=out sync=false")).unwrap().downcast::<gst::Pipeline>().unwrap();
+            let pipe = gst::parse::launch(&format!("videotestsrc is-live=true num-buffers=12 pattern=red ! video/x-raw,width=320,height=240,format=I420,framerate=30/1 ! {chain} ! identity ! fakesink name=out sync=false")).unwrap().downcast::<gst::Pipeline>().unwrap();
             let pad = pipe.by_name("out").unwrap().static_pad("sink").unwrap();
             let decoder = Decoder::new(encoding, &pad, move |frame| {
                 let _ = tx.try_send(frame);
@@ -694,7 +695,7 @@ mod tests {
             let result = rx.recv_timeout(Duration::from_secs(5));
             pipe.set_state(gst::State::Null).unwrap();
             let frame = result.expect(encoding);
-            assert_eq!((frame.width, frame.height), (160, 96));
+            assert_eq!((frame.width, frame.height), (320, 240));
             assert!(frame.data[0] > 200 && frame.data[1] < 50);
         }
     }

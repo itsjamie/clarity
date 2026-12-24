@@ -19,7 +19,7 @@ import { hasMembership } from '@/features/groups/groups-machine';
 import { anchor, attention, countLabel, mentionToken, recipients } from '@/features/groups/notifications';
 import { readPoint } from '@/features/groups/read-boundary';
 import { entryTransition } from '@/features/groups/entry-machine';
-import { activeConversation, backgroundRead, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, validMessage, type ChannelState, type Editor, type EditorEvent } from '@/features/groups/channel-machine';
+import { activeConversation, backgroundRead, draftTransition, reactionCommand, chooseReply, resolveReply, editTransition, searchTerm, messageTooLong, validMessage, type ChannelState, type Editor, type EditorEvent } from '@/features/groups/channel-machine';
 import { parseAccount, selectAccount, storedAccount, type AccountSelection } from '@/features/groups/account-machine';
 import { checkPrimaryKey, primaryKeyTransition } from '@/features/groups/primary-key-machine';
 import { normalizeFriendCode } from '@/lib/identity/friend-code';
@@ -539,7 +539,7 @@ function Composer({ groupId, channelId, send, busy, direct, choices, reply, canc
         <button type="button" className={ghost} disabled={busy} onClick={cancel}>Cancel reply</button>
       </div>}
       <label className="shell-field">Message
-        <textarea ref={input} rows={3} maxLength={1500} value={body} onChange={event => setBody(event.target.value)} />
+        <textarea ref={input} rows={3} value={body} onChange={event => setBody(event.target.value)} />
       </label>
       <div className="groups-row">
         {choices.length > 0 && (
@@ -550,7 +550,7 @@ function Composer({ groupId, channelId, send, busy, direct, choices, reply, canc
               if (!field || !choices.includes(code)) return;
               const { selectionStart, selectionEnd } = field;
               const token = mentionToken(body, selectionStart, selectionEnd, code);
-              if (body.length - (selectionEnd - selectionStart) + token.length > field.maxLength) {
+              if (messageTooLong(body.slice(0, selectionStart) + token + body.slice(selectionEnd))) {
                 field.focus();
                 window.alert('Shorten your message to add this mention.');
                 return;
@@ -567,7 +567,7 @@ function Composer({ groupId, channelId, send, busy, direct, choices, reply, canc
             </select>
           </label>
         )}
-        <span>{new TextEncoder().encode(body).length} / 1,500 bytes</span>
+        {messageTooLong(body) && <span role="status">Message too long. Shorten it before sending.</span>}
         <button type="submit" className={accent} disabled={busy || !valid}>Send</button>
       </div>
       <p className="shell-panel__note">{direct
@@ -642,11 +642,11 @@ function OwnMessage({ groupId, channelId, messageId, revision, body, send, busy,
       send({ type: 'editMessage', ...target, body: state.body });
     }}>
       <label className="shell-field">Edit message
-        <textarea rows={3} maxLength={1500} value={state.body} readOnly={state.kind === 'saving'}
+        <textarea rows={3} value={state.body} readOnly={state.kind === 'saving'}
           onChange={event => dispatch({ kind: 'input', body: event.target.value })} />
       </label>
       <div className="groups-row">
-        <span>{new TextEncoder().encode(state.body).length} / 1,500 bytes</span>
+        {messageTooLong(state.body) && <span role="status">Message too long. Shorten it before saving.</span>}
         <button type="submit" className={accent} disabled={busy || !valid}>Save changes</button>
         <button type="button" className={ghost} disabled={busy}
           onClick={() => dispatch({ kind: 'cancel' })}>Cancel edit</button>

@@ -1,4 +1,4 @@
-import { CodecCapabilityService } from './codec-capability-service';
+import { checkLocalCodecs, CodecCapabilityService, restrictVideoReception } from './codec-capability-service';
 
 type CodecCapability = NonNullable<ReturnType<typeof RTCRtpSender.getCapabilities>>['codecs'][number];
 
@@ -6,6 +6,8 @@ const codecs: CodecCapability[] = [
   { mimeType: 'video/VP8', clockRate: 90_000 },
   { mimeType: 'video/rtx', clockRate: 90_000 },
   { mimeType: 'video/H264', clockRate: 90_000, sdpFmtpLine: 'profile-level-id=42e01f' },
+  { mimeType: 'video/H265', clockRate: 90_000 },
+  { mimeType: 'video/HEVC', clockRate: 90_000 },
   { mimeType: 'video/AV1', clockRate: 90_000, sdpFmtpLine: 'profile=0' },
   { mimeType: 'video/VP9', clockRate: 90_000, sdpFmtpLine: 'profile-id=0' },
   { mimeType: 'video/red', clockRate: 90_000 },
@@ -42,10 +44,24 @@ describe('automatic codec preference', () => {
     expect(preference.map((codec) => codec.mimeType)).toEqual([
       'video/AV1',
       'video/VP9',
-      'video/H264',
       'video/VP8',
       'video/rtx',
       'video/red',
     ]);
+  });
+
+  it.each(['H264', 'H265', 'HEVC'])('excludes %s from explicit offers and receiver preferences', async (codecName) => {
+    const capabilities = { getCapabilities: () => ({ codecs }) };
+    vi.stubGlobal('RTCRtpSender', capabilities);
+    vi.stubGlobal('RTCRtpReceiver', capabilities);
+    const setCodecPreferences = vi.fn<(list: CodecCapability[]) => void>();
+    const transceiver = { setCodecPreferences, receiver: { track: { kind: 'video' } } } as unknown as RTCRtpTransceiver;
+    await new CodecCapabilityService().applyPreference(transceiver, 'VP9');
+    restrictVideoReception({ getTransceivers: () => [transceiver] } as RTCPeerConnection, 'a=rtpmap:102 ' + codecName + '/90000');
+    expect(setCodecPreferences).toHaveBeenCalledTimes(2);
+    for (const [list] of setCodecPreferences.mock.calls) {
+      expect(list.map(codec => codec.mimeType)).not.toContain('video/' + codecName);
+    }
+    expect(() => checkLocalCodecs({ type: 'offer', sdp: 'a=rtpmap:102 ' + codecName.toLowerCase() + '/90000' })).toThrow();
   });
 });

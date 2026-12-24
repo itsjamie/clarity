@@ -2,13 +2,37 @@
 
 ## Build and sign the x64 MSIX
 
-Run from the repository root with the Rust MSVC toolchain, Visual Studio C++ build tools, the Windows SDK and GStreamer 1.28.9 MSVC x64 development installation. Set `GSTREAMER_1_0_ROOT_MSVC_X86_64` to its root directory. The script builds the GUI and CLI and packages the GStreamer runtime, plugin scanner, runtime data, license notices and Visual C++ runtime alongside them.
+Run from the repository root with the Rust MSVC toolchain, Visual Studio C++ build tools, the Windows SDK and GStreamer 1.28.9 MSVC x64 development installation. Set `GSTREAMER_1_0_ROOT_MSVC_X86_64` to its root directory. The MSIX contains the launcher, GUI, CLI, notices and Visual C++ runtime. The build still uses the GStreamer SDK for linking and SVG rendering.
 
 ```powershell
 .\deploy\windows\package.ps1 -SelfSign
 ```
 
 The development package and public certificate are in `target\windows-package`. The script creates or reuses a non-exportable code-signing key in the current user's Personal store. It gives development packages a separate application identity. For a release signed by your publisher, use `-SigningThumbprint <thumbprint>` with a code-signing certificate in that same store. The release path timestamps and verifies the signature. CI signs with an ephemeral runner's development certificate and tests installation on a second, fresh VM.
+
+Both signing modes sign the MSIX only. The bundled executables and DLLs keep their original signature status. Trusting the development certificate for installation does not establish [Smart App Control trust](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/code-signing-for-smart-app-control) for those files.
+
+`package.ps1` keeps GStreamer outside the MSIX. Start and sign-in activation use
+the independent launcher. It checks a remembered selection, the MSVC x64
+environment and registry entries, then common install paths. The packaged
+CLI probes the version and essential WebRTC, Opus, AV1 and VPx elements.
+Background launch exits quietly if setup is needed.
+
+For a foreground launch with no usable runtime, choose **Download and install**.
+The launcher fetches the official 1.28.9 EXE directly over HTTPS, checks the
+pinned size and SHA-256, then runs the interactive installer. Finish installation
+with the full runtime. If automatic detection fails, choose **Select existing
+installation** and select the trusted runtime's bin\gstreamer-1.0-0.dll.
+The selection is stored under %LOCALAPPDATA%\Clarity\gstreamer-root.txt.
+For unpacked builds, run clarity-launcher.exe --setup to change the selection. The standalone CLI still
+needs the runtime bin directory on PATH.
+
+When updating the version, check the official checksum, update the launcher
+and Windows workflow together, and run the ignored verify_upstream_download
+test. This downloads the installer without executing it. Test cancellation,
+offline retry, a custom location and Smart App Control on a clean VM.
+The external runtime may include additional codecs. Clarity uses AV1 and VPx.
+Separate installation does not establish a patent or redistribution exemption.
 
 Use `-Revision 1` (or a higher fourth version component) when packaging an upgrade to an installed development build with the same workspace version and signer.
 
@@ -17,6 +41,11 @@ including the signature when present. The script stages packing and
 signing in a temporary directory. A previous build can still be present
 after a failed run. Stop on any error and use only the exact filenames
 from successful runs. Keep each `.msix.sha256` with its package.
+
+For a private build, set `$env:CLARITY_ONBOARDING_SERVER` to the community's
+HTTPS address before packaging to prefill the editable welcome form.
+An existing profile keeps its saved server. Leave this variable unset for
+general distribution.
 
 ## Check an upgrade
 
@@ -45,14 +74,13 @@ distribution.
 
 After unpacking a candidate with the SDK, check the voice runtime from a
 fresh PowerShell session. Set `$unpacked` to the absolute unpacked path.
-These settings restrict the process to bundled plugins and a fresh
-registry. Close this shell when finished to restore the usual search paths.
+Install the runtime separately. Check automatic discovery with a fresh registry.
 
 ```powershell
-$env:PATH = "$unpacked\bin;$env:SystemRoot\System32;$env:SystemRoot"
 $env:GST_REGISTRY_1_0 = Join-Path $env:TEMP "voice-$([guid]::NewGuid()).bin"
-$env:GST_PLUGIN_SYSTEM_PATH_1_0 = Join-Path $unpacked 'lib\gstreamer-1.0'
-$env:GST_PLUGIN_PATH_1_0 = $env:GST_PLUGIN_SYSTEM_PATH_1_0
+$check = Start-Process "$unpacked\bin\clarity-launcher.exe" -ArgumentList '--check-runtime' -PassThru -Wait -WindowStyle Hidden
+if ($check.ExitCode) { throw 'Runtime discovery failed' }
+$env:PATH = "$env:GSTREAMER_1_0_ROOT_MSVC_X86_64\bin;$env:SystemRoot\System32;$env:SystemRoot"
 & "$unpacked\bin\clarity.exe" check-voice
 if ($LASTEXITCODE) { throw 'Packaged voice runtime failed' }
 ```
@@ -69,13 +97,11 @@ Import-Certificate -FilePath .\ClarityShare-0.1.0-x64-development.cer -CertStore
 
 Open the MSIX, install it and launch **Clarity Share** from Start as the ordinary test user. Select the test signaling server, open an **Anyone with the link** room, click **Share my screen**, and select a window with identifiable moving content. Join from Edge on a second machine. Verify the selected window, its movement and the chosen audio scope. Repeat with the per-room full-mix choice and a non-sensitive call test tone. Use a recent Windows build and an older supported build to check the filtered-audio and video-only picker messages.
 
-For an automated package smoke test on a hardware H.264 machine, unpack the MSIX with the Windows SDK's `makeappx unpack /p <package> /d <directory>`. Build the web frontend and `clarity-server`, then run the following from `web` with its locked dependencies installed and Edge available. It starts a loopback-only server and a synthetic presenter from the unpacked package, opens independent Edge viewer contexts, checks H.264 and decoded dimensions, and records samples under `web/test-results/windows-viewers`.
+For an automated package smoke test on a hardware AV1 machine, unpack the MSIX with the Windows SDK's `makeappx unpack /p <package> /d <directory>`. Build the web frontend and `clarity-server`, then run the following from `web` with its locked dependencies installed and Edge available. It starts a loopback-only server and a synthetic presenter from the unpacked package, opens independent Edge viewer contexts, checks AV1 and decoded dimensions, and records samples under `web/test-results/windows-viewers`.
 
 ```powershell
 node scripts/windows-package-smoke.mjs <unpacked-directory> ..\target\release\clarity-server.exe
 ```
-
-Append `--media-foundation` to repeat the test using a temporary plugin directory that omits NVENC. A passing run confirms that real Edge viewers decoded hardware Media Foundation H.264. The smoke test removes the temporary directory on exit.
 
 Append `--audio` to sample the synthetic presenter's 440 Hz tone in muted, headless Edge viewers. The JSON report includes quiet and noisy windows, peak amplitude, packet loss, jitter and concealed samples.
 
@@ -101,13 +127,13 @@ Run the following physical scenarios with the installed GUI and an Edge viewer. 
 
 The interactive release workflow also runs `edge_viewer_stays_connected_when_a_shared_window_closes`. It opens two animated, differently colored Windows fixtures, closes the first, waits for the Edge viewer's idle message, and checks replacement pixels on the original peer connection.
 
-## Intel and AMD performance runs
+## NVENC AV1 performance runs
 
-Use an Intel-only and an AMD-only laptop in turn. Record the GPU, driver, Windows build, power mode and display scaling. Select H.264 first in Clarity settings, use a 2560×1440 source with the scrolling-text fixture at 100% browser zoom, allow at least four viewers, and keep the workload moving throughout both samples.
+Use an NVIDIA GPU with AV1 encoding support. Record the GPU, driver, Windows build, power mode and display scaling. Select AV1 first in Clarity settings, use a 2560×1440 source with the scrolling-text fixture at 100% browser zoom, allow at least four viewers, and keep the workload moving throughout both samples.
 
 Run `node scripts/windows-viewers.mjs` from `web` on the viewer machine with `CLARITY_TEST_INVITE` set. The report records per-viewer codec, decoded dimensions and changes in decoded and dropped frame counts over ten seconds. It saves the viewer picture for both one and four viewers. Read the small type and distinguish I/1/l and O/0 in both images. Record presenter CPU from Task Manager over each interval. For a same-machine run, set `CLARITY_TEST_PRESENTER_PID` to the local presenter PID to record its process CPU percentage automatically. Use separate `CLARITY_TEST_OUTPUT` directories for each hardware configuration.
 
-Compare the same scene and viewer count with a software codec baseline before deciding whether to invest in GPU-resident scaling and capture. The automated H.264 check intentionally fails if a run negotiates a different codec.
+Compare the same scene and viewer count with a software codec baseline before deciding whether to invest in GPU-resident scaling and capture. The automated AV1 check intentionally fails if a run negotiates a different codec.
 
 ## GitHub Releases and automatic updates
 
