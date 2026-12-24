@@ -154,7 +154,7 @@ jobs:
           loaded=$(python3 scripts/check-loaded-image.py --require-oci --trivy-report trivy-report.json "$ARCHIVE" "$IMAGE" "$EXPECTED_ID")
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$loaded")" = "$GITHUB_SHA"
           bash scripts/test-recovery-compose.sh "$loaded"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         with:
           name: scanned-image-${{ github.sha }}
@@ -202,7 +202,7 @@ jobs:
           path: target/candidate/
       - name: Build Linux clients and verify bundle
         run: bash scripts/release.sh package
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clarity-candidate-${{ github.sha }}
           path: target/candidate/
