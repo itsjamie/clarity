@@ -223,7 +223,8 @@ fn native_window_close_restores_inline_playback_with_two_screens() {
     eframe::run_native(
         "Clarity pop-out test",
         options,
-        Box::new(move |_| {
+        Box::new(move |cc| {
+            crate::prepare(&cc.egui_ctx);
             Ok(Box::new(Gallery {
                 rows,
                 start: Instant::now(),
