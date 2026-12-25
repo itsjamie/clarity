@@ -110,6 +110,8 @@ async fn pump_until(
                 PlaybackEvent::IceCandidate { candidate, sdp_m_line_index } => {
                     broadcast.add_remote_candidate(viewer, sdp_m_line_index, &candidate);
                 }
+                PlaybackEvent::ConnectionState(state) => eprintln!("{what}: connection {state:?}"),
+                PlaybackEvent::IceState(state) => eprintln!("{what}: ICE {state:?}"),
                 PlaybackEvent::Ended { reason } => panic!("playback ended: {reason}"),
                 _ => {}
             },
@@ -570,14 +572,19 @@ async fn connected_viewer(
 /// exactly as the session layer does when an ICE restart fails to recover.
 #[tokio::test]
 async fn rebuilt_viewer_reconnects_and_flows() {
-    if headless::ran_in_child("rebuilt_viewer_reconnects_and_flows", &[]) {
+    // Exercise the rebuild with the same local transport and baseline decoder
+    // on both connections, independent of host interfaces and codec ranking.
+    if headless::ran_in_child(
+        "rebuilt_viewer_reconnects_and_flows",
+        &[("CLARITY_LOCAL_MEDIA", "1")],
+    ) {
         return;
     }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
         audio: AudioCapture::Disabled,
-        video_codecs: vec![],
+        video_codecs: vec![VideoCodecId::Vp8],
         frame_rate: 30,
         ice: empty_ice(),
         force_relay: false,
