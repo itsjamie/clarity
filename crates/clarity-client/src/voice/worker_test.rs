@@ -5,6 +5,10 @@ use std::sync::LazyLock;
 use tokio::{sync::Notify, task::JoinSet};
 use tokio_tungstenite::{accept_async, client_async};
 
+#[cfg(windows)]
+#[path = "../../../test-support/headless.rs"]
+mod headless;
+
 /// The made-up microphone, by the name it is looked for with.
 pub(super) static TONE: LazyLock<AudioDevice> =
     LazyLock::new(|| AudioDevice::microphone("tone".into(), "Tone".into()));
@@ -544,6 +548,14 @@ async fn a_chosen_microphone_that_refuses_closes_and_the_next_choice_opens_nothi
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn speakers_that_are_gone_are_told_once_and_others_play_when_chosen() {
+    // The test publisher binds to loopback. A named output, unlike Test,
+    // needs the same binding explicitly even when the device is missing.
+    if headless::ran_in_child(
+        "voice::worker_test::speakers_that_are_gone_are_told_once_and_others_play_when_chosen",
+        &[("CLARITY_LOCAL_MEDIA", "1")],
+    ) {
+        return;
+    }
     let missing = AudioDevice::speakers("clarity-missing-device".into(), "Missing".into());
     let missing = VoiceOutput::Speakers(Some(missing));
     let mut call = Call::start(TELLS, (VoiceInput::TEST, missing.clone())).await;
