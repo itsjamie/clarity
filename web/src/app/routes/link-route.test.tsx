@@ -96,6 +96,7 @@ describe('A link for another device', () => {
     expect(await screen.findByText(others)).toBeVisible();
     expect(here()).toBeNull();
     // The other device removed this one, so there is nothing to lose.
+    await waitFor(() => expect(GroupsSocket.all).toHaveLength(3));
     await GroupsSocket.last.signIn();
     GroupsSocket.last.refuse('forbidden');
     expect(screen.queryByText(others)).toBeNull();
@@ -118,6 +119,7 @@ describe('A link for another device', () => {
     openApp(link);
     expect(await heading('This browser uses an account you recovered')).toHaveFocus();
     expect(screen.queryByRole('button', { name: 'Link this browser' })).toBeNull();
+    await waitFor(() => expect(GroupsSocket.all).toHaveLength(1));
     await GroupsSocket.last.signIn();
     GroupsSocket.last.roster(crew);
     expect(screen.queryByRole('button', { name: 'Link this browser' })).toBeNull();
