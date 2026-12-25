@@ -202,10 +202,14 @@ jobs:
           CLARITY_NATIVE_TESTS: '1'
           CLARITY_TEST_GROUPS: '1'
         working-directory: web
-        # The DM scenario makes repeated connections from the same IP as
-        # all the other profiles. Run it on a fresh server at normal limits.
+        # Each invocation starts a fresh database. The shared creator can
+        # belong to only 16 groups, including those left by retries. Split
+        # within spec files but keep one worker for the shared local ports.
         run: |
-          pnpm exec playwright test --grep-invert 'direct chat needs consent'
+          for shard in {1..8}; do
+            pnpm exec playwright test --fully-parallel --workers=1 --shard="$shard/8" --grep-invert 'direct chat needs consent'
+          done
+          # This case also needs a fresh per-IP connection budget.
           pnpm exec playwright test groups.spec.ts --grep 'direct chat needs consent'
 
       - name: Verify linked readers across release server restarts
