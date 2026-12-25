@@ -574,17 +574,28 @@ mod tests {
                 .build();
             let packet = gst::Buffer::from_slice([128u8, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
             screens.decode(0, Some(&key), pad, &caps, &packet);
-            screens.decoder().unwrap()
+            screens.decoder()
         };
         let (pad, next) = (
             gst::Pad::new(gst::PadDirection::Sink),
             gst::Pad::new(gst::PadDirection::Sink),
         );
-        let first = decoder(&pad, "VP8");
-        assert_eq!(decoder(&pad, "VP8"), first);
-        let second = decoder(&next, "VP8");
+        let first = decoder(&pad, "VP8").unwrap();
+        assert_eq!(decoder(&pad, "VP8").unwrap(), first);
+        let second = decoder(&next, "VP8").unwrap();
         assert_ne!(second, first);
-        assert_ne!(decoder(&next, "AV1"), second);
+        // Even without an AV1 depayloader, switching codecs must retire VP8.
+        let mut allowed = gst::Caps::new_empty();
+        append_codecs(allowed.make_mut());
+        let av1 = decoder(&next, "AV1");
+        if allowed
+            .iter()
+            .any(|item| item.get::<&str>("encoding-name").ok() == Some("AV1"))
+        {
+            assert!(av1.is_some(), "advertised AV1 decoder failed to start");
+        }
+        assert_ne!(av1.as_ref(), Some(&second));
+        assert_ne!(decoder(&next, "VP8").unwrap(), second);
         screens.select(vec![]);
     }
 
