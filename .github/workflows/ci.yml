@@ -12,7 +12,9 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A cold workspace build and tests can take 45 minutes before the
+    # release build, browser tests and voice checks start.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
