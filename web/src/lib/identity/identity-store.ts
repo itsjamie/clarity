@@ -4,6 +4,7 @@
 // presents to friends live in localStorage beside it.
 
 import type { ExternalStateStore } from '@/hooks/use-session-state';
+import { browserStorage, type BrowserStorage } from '@/lib/storage/browser-storage';
 import { friendCodeForPublicKey } from './friend-code';
 import {
   identityTransition,
@@ -22,24 +23,35 @@ export interface StoredIdentityKeys {
 
 export interface IdentityKeyStorage {
   load(): Promise<StoredIdentityKeys | null>;
+  /** Keeps these keys unless there are some already, and tells which ones stay. */
+  add(keys: StoredIdentityKeys): Promise<StoredIdentityKeys>;
+  /** Keeps these keys in place of any others. */
   save(keys: StoredIdentityKeys): Promise<void>;
 }
+
+/** What Settings calls this device until somebody chooses a name for it. */
+export const DEFAULT_DEVICE_LABEL = 'This browser';
 
 const identityKeys = {
   displayName: 'clarity:identity:display-name',
   deviceLabel: 'clarity:identity:device-label',
+  /** Only there once its owner knows that others see the display name. */
+  nameExplained: 'clarity:identity:name-explained',
 } as const;
+
+/** What the app used to save for people who left the name empty. */
+const LEFT_EMPTY = 'Anonymous';
 
 interface IdentityStoreOptions {
   keys?: IdentityKeyStorage;
-  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+  storage?: BrowserStorage;
   subtle?: SubtleCrypto;
 }
 
 export class IdentityStore implements ExternalStateStore<IdentityState> {
   readonly #listeners = new Set<() => void>();
   readonly #keys: IdentityKeyStorage;
-  readonly #storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+  readonly #storage: BrowserStorage;
   readonly #subtle: SubtleCrypto | undefined;
   #privateKey: CryptoKey | null = null;
   #loading: Promise<void> | null = null;
@@ -47,11 +59,23 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
 
   public constructor(options: IdentityStoreOptions = {}) {
     this.#keys = options.keys ?? new IndexedDbKeyStorage();
-    this.#storage = options.storage ?? window.localStorage;
+    this.#storage = options.storage ?? browserStorage('localStorage');
     this.#subtle = options.subtle ?? globalThis.crypto?.subtle;
+    const displayName = this.#storage.getItem(identityKeys.displayName);
+    const nameExplained = this.#storage.getItem(identityKeys.nameExplained) !== null;
     this.#state = initialIdentityState({
-      displayName: this.#storage.getItem(identityKeys.displayName) ?? '',
-      deviceLabel: this.#storage.getItem(identityKeys.deviceLabel) ?? 'This browser',
+      // Since then, only someone who wants to be called that is.
+      displayName: displayName === LEFT_EMPTY && !nameExplained ? '' : displayName,
+      deviceLabel: this.#storage.getItem(identityKeys.deviceLabel) ?? DEFAULT_DEVICE_LABEL,
+      nameExplained,
+    });
+    // Another tab renamed this person. Groups would get the old name back
+    // from a tab that still had it.
+    window.addEventListener('storage', ({ storageArea, key, newValue }) => {
+      if (storageArea !== this.#storage || newValue === null) return;
+      if (key === identityKeys.displayName) this.#apply({ type: 'renamed', displayName: newValue });
+      if (key === identityKeys.deviceLabel) this.#apply({ type: 'renamed', deviceLabel: newValue });
+      if (key === identityKeys.nameExplained) this.#apply({ type: 'renamed', nameExplained: true });
     });
   }
 
@@ -69,10 +93,37 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
   }
 
   /**
-   * Generates a fresh identity for this browser, replacing any existing one.
-   * On failure an existing identity stays loaded and the promise rejects.
+   * Makes the identity of this browser. One that another tab made since this
+   * one looked stays, because groups and friends may know it by now, and nobody
+   * could bring it back. It also keeps its name when there is no new one.
+   * Without a name, somebody still has to ask for one. Rejects when this browser
+   * cannot make or keep an identity.
    */
-  public async create(displayName: string, deviceLabel?: string): Promise<void> {
+  public async create(displayName?: string, deviceLabel?: string): Promise<void> {
+    const made = await this.#generate();
+    // Where these can't be saved there are no keys either, and nobody is left with half a profile.
+    if (displayName) this.setDisplayName(displayName);
+    if (deviceLabel !== undefined) this.setDeviceLabel(deviceLabel);
+    const kept = await this.#keys.add(made);
+    if (!displayName) {
+      // The name of an identity that is gone.
+      if (kept === made) this.#storage.removeItem(identityKeys.displayName);
+      this.#apply({ type: 'renamed', displayName: this.#storage.getItem(identityKeys.displayName) });
+    }
+    await this.#adopt(kept);
+  }
+
+  /**
+   * Generates a new key pair, invalidating the old friend code. Names stay.
+   * A failed rotation keeps the current identity and rejects.
+   */
+  public async rotate(): Promise<void> {
+    const made = await this.#generate();
+    await this.#keys.save(made);
+    await this.#adopt(made);
+  }
+
+  async #generate(): Promise<StoredIdentityKeys> {
     if (!this.#subtle) {
       this.#apply({ type: 'key-generation-failed' });
       throw new Error('This browser cannot create an identity key.');
@@ -88,19 +139,7 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
       throw new Error('This browser cannot create an Ed25519 identity key.');
     }
     const publicKeyRaw = await this.#subtle.exportKey('raw', pair.publicKey);
-    const createdAt = Date.now();
-    await this.#keys.save({ privateKey: pair.privateKey, publicKeyRaw, createdAt });
-    this.setDisplayName(displayName);
-    if (deviceLabel !== undefined) this.setDeviceLabel(deviceLabel);
-    await this.#adopt(pair.privateKey, publicKeyRaw, createdAt);
-  }
-
-  /**
-   * Generates a new key pair, invalidating the old friend code. Names stay.
-   * A failed rotation keeps the current identity and rejects.
-   */
-  public async rotate(): Promise<void> {
-    await this.create(this.#state.displayName, this.#state.deviceLabel);
+    return { privateKey: pair.privateKey, publicKeyRaw, createdAt: Date.now() };
   }
 
   /** Signs `message` with the identity's private key (64-byte Ed25519). */
@@ -116,10 +155,22 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
     return new Uint8Array(signature);
   }
 
+  /** Every field for this name says who sees it. */
   public setDisplayName(displayName: string): void {
     const trimmed = displayName.trim();
     this.#storage.setItem(identityKeys.displayName, trimmed);
     this.#apply({ type: 'renamed', displayName: trimmed });
+    this.explainName();
+  }
+
+  /** The owner of the name knows by now that others see it. */
+  public explainName(): void {
+    try {
+      this.#storage.setItem(identityKeys.nameExplained, 'yes');
+    } catch {
+      // The storage is full, so the next visit says it once more.
+    }
+    this.#apply({ type: 'renamed', nameExplained: true });
   }
 
   public setDeviceLabel(deviceLabel: string): void {
@@ -139,9 +190,10 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
         this.#apply({ type: 'missing', supported: await this.#supportsEd25519() });
         return;
       }
-      await this.#adopt(stored.privateKey, stored.publicKeyRaw, stored.createdAt);
+      await this.#adopt(stored);
     } catch {
-      this.#apply({ type: 'missing', supported: await this.#supportsEd25519() });
+      // Where nothing can be read, nothing would be kept either.
+      this.#apply({ type: 'missing', supported: false });
     }
   }
 
@@ -154,11 +206,7 @@ export class IdentityStore implements ExternalStateStore<IdentityState> {
     }
   }
 
-  async #adopt(
-    privateKey: CryptoKey,
-    publicKeyRaw: ArrayBuffer,
-    createdAt: number,
-  ): Promise<void> {
+  async #adopt({ privateKey, publicKeyRaw, createdAt }: StoredIdentityKeys): Promise<void> {
     const publicKey = new Uint8Array(publicKeyRaw);
     const friendCode = await friendCodeForPublicKey(publicKey, this.#subtle);
     this.#privateKey = privateKey;
@@ -198,6 +246,21 @@ class IndexedDbKeyStorage implements IdentityKeyStorage {
         database.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get(RECORD_KEY),
       );
       return isStoredIdentityKeys(record) ? record : null;
+    } finally {
+      database.close();
+    }
+  }
+
+  public async add(keys: StoredIdentityKeys): Promise<StoredIdentityKeys> {
+    const database = await this.#open();
+    try {
+      // Looking and saving are one transaction, so of two tabs at the same
+      // moment the second one finds the keys of the first.
+      const store = database.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME);
+      const there = await request<unknown>(store.get(RECORD_KEY));
+      if (isStoredIdentityKeys(there)) return there;
+      await request(store.put(keys, RECORD_KEY));
+      return keys;
     } finally {
       database.close();
     }

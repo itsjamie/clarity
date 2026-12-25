@@ -12,10 +12,12 @@ that includes these commands and supports the database version.
   immutable snapshot read-only. It checks the digest before opening SQLite
   and rejects simultaneous membership and ban records for the same group
   and identity. From schema 15 it checks that files belong to undeleted
-  text posts, revalidates retained uploads and compares regenerated previews
-  byte for byte. It accepts cleared expiry markers and checks expired bytes
-  still awaiting cleanup. Budget CPU and memory for decoding one image at
-  a time. Use the same tool image on retrieval since encoders can change.
+  text posts, validates retained uploads again and expects a small PNG as the
+  preview of each picture. It does not compare the two. It accepts cleared
+  expiry markers and checks expired bytes still awaiting cleanup. Budget CPU
+  and memory for decoding one image at a time.
+  From schema 21 it also reads each voice message and video once. All parts
+  must be there and fit the name and size, and a still must be a small JPEG.
 - `clarity-server --groups-restore SNAPSHOT NEW_FILE SHA256` copies a
   standalone snapshot and checks its SHA-256 against the trusted backup
   record. A copy of a live main file can omit committed transactions.
@@ -38,12 +40,15 @@ If verification fails, keep the copy private, investigate and try an earlier
 verified backup before reopening access. Verification cannot detect every
 valid-looking substitution or any revocations made after the snapshot.
 
-A snapshot contains group membership, grants, bans, blocks, invitation
-digests, messages, reads, attachments and thumbnails. It may include old
-bytes in free pages. Treat it as sensitive even after retention cleanup.
-Guest rooms, in-flight uploads, live calls, device identity keys, service
-configuration and TLS state are separate. See [deployment](DEPLOYMENT.md)
-for other files to protect.
+A snapshot contains group membership, the names people share, grants, bans,
+blocks, invitation digests, messages, reactions, reads, attachments,
+thumbnails, voice messages and videos. It may include old bytes in free pages. Treat it as
+sensitive even after retention cleanup. It can also have parts of a voice
+message or video that was still arriving or already deleted. Nobody can read
+them through the server, which removes them when it starts from the copy.
+Guest rooms, uploads of other files that are under way, live calls, device
+identity keys, service configuration and TLS state are separate. See
+[deployment](DEPLOYMENT.md) for other files to protect.
 
 ## Storage and schedule
 
@@ -70,6 +75,14 @@ a last verified off-host copy older than 26 hours, or less than twice the
 current database size free plus the peak WAL and migration allowance.
 Test the allowance with real usage. A long backup can hold WAL pages.
 If space is tight, drain and stop writes first.
+
+Voice messages and videos can take `GROUPS_MEDIA_MB` (1 GB by default) in the
+database, and as much again in every copy of it. Eight copies then need 8 GB.
+SQLite uses the space of expired files again but never makes the file
+smaller, so a backup stays as large as the database has ever been. A lower
+setting only keeps it from growing. With a database of 1 GB, backup,
+verification and restore took two to six seconds each on a desktop computer
+with an SSD. Expect more on a small host and for the way off it.
 
 ## Take a snapshot with Compose
 
@@ -249,7 +262,7 @@ bash scripts/test-recovery-compose.sh clarity-share:ci
 ```
 
 CI runs this against the container build. It migrates synthetic schema 14
-data, takes a live schema 16 snapshot with a text attachment, encrypts it
+data, takes a live schema 21 snapshot with a text attachment, encrypts it
 using a disposable passphrase and restores it into a fresh volume. Each
 startup checks readiness and the selected mount. A second snapshot checks
 history, owner, moderator, ban and file bytes. The isolated app runs with

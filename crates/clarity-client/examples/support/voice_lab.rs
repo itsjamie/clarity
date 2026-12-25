@@ -2,7 +2,7 @@
 //! fresh in-memory identity and discarded output. The caller owns the
 //! optional interactive fixture. The standard peer has no capture access.
 use clarity_client::{
-    presence::{PresenceConfig, group_command},
+    presence::{FILE_CAPTION, PresenceConfig, group_command},
     voice::*,
 };
 use clarity_protocol::{ChannelKind, GroupCommand, GroupReply};
@@ -102,14 +102,7 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
     let mut connections = JoinSet::new();
     let mut voice_config = config();
     voice_config.url = format!("ws://127.0.0.1:{forward_port}/api/v1/groups");
-    let processing = if VoiceProcessing::supported() {
-        VoiceProcessing {
-            noise_suppression: true,
-            automatic_gain: true,
-        }
-    } else {
-        VoiceProcessing::OFF
-    };
+    let processing = VoiceProcessing::available();
     let mut line = VoiceLine::default();
     let mut connect = |channel: &str, previous| {
         VoiceCall::join_on(
@@ -117,12 +110,7 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
             voice_config.clone(),
             None,
             (group.id.clone(), channel.to_owned()),
-            (
-                VoiceInput::Test(processing),
-                VoiceOutput::Test {
-                    echo_cancel: VoiceProcessing::echo_supported(),
-                },
-            ),
+            (VoiceInput::Test(processing), VoiceOutput::Test),
             previous,
             || {},
         )
@@ -136,7 +124,7 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
             _=display.tick()=>{
                 for peer in &peers {
                     if let RemoteScreen::Watching{frames,paused:false,..} = &peer.screen
-                        && let Some(frame)=frames.lock().unwrap().take() {
+                        && let Some(frame)=frames.take() {
                         let mid = (frame.height as usize / 2 * frame.width as usize + frame.width as usize / 2) * 4;
                         let pixel = &frame.data[mid..mid+3];
                         if pixel[0]>180 && pixel[2]<60 {println!("Red frame");}
@@ -288,7 +276,7 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
                     continue;
                 }
                 println!("{event:?}");
-                if event==VoiceEvent::Ended {break;}
+                if matches!(event, VoiceEvent::Ended(_)) {break;}
             }
         }
     }
@@ -353,8 +341,14 @@ async fn check_files(config: PresenceConfig, group: &str, channel: &str) {
     };
     let message = messages.last().unwrap();
     let attachment = message.attachment.as_ref().expect("browser image");
-    let image = client.fetch(&message.id, attachment, false).await.unwrap();
-    let thumbnail = client.fetch(&message.id, attachment, true).await.unwrap();
+    let image = client
+        .fetch(&message.id, attachment, false, &|_| ())
+        .await
+        .unwrap();
+    let thumbnail = client
+        .fetch(&message.id, attachment, true, &|_| ())
+        .await
+        .unwrap();
     for (bytes, width) in [(image, 640u32), (thumbnail, 384u32)] {
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(bytes[16..20], width.to_be_bytes());
@@ -362,7 +356,13 @@ async fn check_files(config: PresenceConfig, group: &str, channel: &str) {
     let nonce = uuid::Uuid::new_v4().to_string();
     for _ in 0..2 {
         client
-            .upload("native.txt", &vec![b'n'; 8193], &nonce)
+            .upload(
+                "native.txt",
+                &vec![b'n'; 8193],
+                FILE_CAPTION,
+                &nonce,
+                &|_| (),
+            )
             .await
             .unwrap();
     }

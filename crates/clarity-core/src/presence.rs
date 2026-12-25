@@ -19,15 +19,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clarity_protocol::{
-    ErrorCode, FriendPresence, HostedRoom, PROTOCOL_VERSION, PresenceServerMessage, SharingState,
+    ErrorCode, FriendPresence, HostedRoom, PROTOCOL_VERSION, PresenceServerMessage, SharedName,
+    SharingState,
 };
 use rand::RngCore;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::debug;
 
-use crate::Clock;
 use crate::clock::format_time;
+use crate::{Audience, Clock};
 
 /// Identifies one presence connection. A single identity may hold several (one
 /// per device); it counts as online while any remain.
@@ -224,11 +225,18 @@ pub fn verify_identity_for_hosts(
     outcome
 }
 
+/// A room that somebody has open, and which of their friends are told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hosting {
+    pub room: HostedRoom,
+    pub audience: Audience,
+}
+
 struct Session {
     code: String,
     outbound: PresenceHandle,
     subscriptions: HashSet<String>,
-    hosting: Option<HostedRoom>,
+    hosting: Option<Hosting>,
 }
 
 /// The presence graph indexes sessions by identity and hosted room. Codes,
@@ -252,11 +260,17 @@ struct Session {
 /// lapsed edge comes back as a fresh request (telling the two apart would
 /// need state the client keeps).
 ///
+/// `names` holds what each identity calls itself, for its friends and for the
+/// people it asked to be one. Nobody else is told. It lasts as long as the
+/// identity is online or in the offline history, so that a friend who is away
+/// and a request from somebody who left still have a name.
+///
 /// `closed_rooms` remembers rooms the room actors reported closed, so an
 /// announcement that arrives after its room's close is dropped. Offline
 /// history and closed rooms independently evict the oldest entries at
-/// capacity. Forgetting an offline identity also withdraws its requests
-/// and lapses the other side of its friendships. Live sessions are exempt.
+/// capacity. Forgetting an offline identity also withdraws its requests,
+/// drops its name and lapses the other side of its friendships. Live sessions
+/// are exempt.
 pub struct PresenceState {
     history_limit: usize,
     offline_order: BTreeSet<(OffsetDateTime, String)>,
@@ -264,6 +278,7 @@ pub struct PresenceState {
     sessions: HashMap<SessionId, Session>,
     by_code: HashMap<String, HashSet<SessionId>>,
     by_room: HashMap<String, HashSet<SessionId>>,
+    names: HashMap<String, String>,
     last_seen: HashMap<String, OffsetDateTime>,
     standing: HashMap<String, HashMap<String, Edge>>,
     // Symmetric projection of durable directional blocks. Keep subscriptions
@@ -281,6 +296,7 @@ impl Default for PresenceState {
             sessions: HashMap::new(),
             by_code: HashMap::new(),
             by_room: HashMap::new(),
+            names: HashMap::new(),
             last_seen: HashMap::new(),
             standing: HashMap::new(),
             hidden: HashMap::new(),
@@ -337,7 +353,7 @@ impl PresenceState {
                 let friends = self
                     .watchers_of(code)
                     .into_iter()
-                    .map(|peer| self.presence_of(&peer, now))
+                    .map(|peer| self.presence_of(&peer, code, now))
                     .collect();
                 self.send_to_code(code, snapshot(friends, now));
             }
@@ -348,7 +364,7 @@ impl PresenceState {
                     .and_then(|targets| targets.get(code))
                     .is_some_and(|edge| matches!(edge, Edge::Requested { .. }))
             }) {
-                self.send_to_code(code, requests(self.requests_of(code, now), now));
+                self.send_to_code(code, self.requests(code, now));
             }
         }
     }
@@ -359,8 +375,8 @@ impl PresenceState {
     pub fn connect(&mut self, id: SessionId, code: String, outbound: PresenceHandle) {
         if let Some(previous) = self.sessions.get(&id) {
             remove_index_entry(&mut self.by_code, &previous.code, id);
-            if let Some(room) = &previous.hosting {
-                remove_index_entry(&mut self.by_room, &room.room_id, id);
+            if let Some(hosting) = &previous.hosting {
+                remove_index_entry(&mut self.by_room, &hosting.room.room_id, id);
             }
         }
         self.by_code.entry(code.clone()).or_default().insert(id);
@@ -376,6 +392,26 @@ impl PresenceState {
                 hosting: None,
             },
         );
+    }
+
+    /// What this identity calls itself from now on, empty for no name. Friends
+    /// who see it and people with an open request from it learn a change at
+    /// once.
+    pub fn rename(&mut self, id: SessionId, name: String, now: OffsetDateTime) {
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let code = session.code.clone();
+        if self.names.insert(code.clone(), name.clone()) == Some(name) {
+            return;
+        }
+        self.notify_watchers(&code, now);
+        let edges = self.standing.get(&code).into_iter().flatten();
+        for (target, _) in edges.filter(|(_, edge)| edge.is_request(now)) {
+            if *target != code && !self.hidden(&code, target) {
+                self.send_to_code(target, self.requests(target, now));
+            }
+        }
     }
 
     /// Replaces a session's watch set. Sends the subscriber a snapshot of the
@@ -456,16 +492,16 @@ impl PresenceState {
 
         let friends: Vec<FriendPresence> = now_visible
             .iter()
-            .map(|peer| self.presence_of(peer, now))
+            .map(|peer| self.presence_of(peer, &code, now))
             .collect();
         self.send_to_code(&code, snapshot(friends, now));
-        self.send_to_code(&code, requests(self.requests_of(&code, now), now));
+        self.send_to_code(&code, self.requests(&code, now));
 
         // Peers whose view of this identity changed: newly-mutual peers learn it
         // is here; no-longer-mutual peers see it drop away.
         for peer in now_visible.union(&previously_visible) {
             let presence = if self.mutual(&code, peer) {
-                self.presence_of(&code, now)
+                self.presence_of(&code, peer, now)
             } else {
                 self.offline_presence(&code, now)
             };
@@ -476,7 +512,7 @@ impl PresenceState {
         // may have gained or lost this code, so push the recomputed set.
         for target in added.iter().chain(&removed) {
             if target != &code && !self.hidden(&code, target) {
-                self.send_to_code(target, requests(self.requests_of(target, now), now));
+                self.send_to_code(target, self.requests(target, now));
             }
         }
     }
@@ -498,7 +534,7 @@ impl PresenceState {
     }
 
     /// Updates what this identity is sharing and tells its visible friends.
-    pub fn announce(&mut self, id: SessionId, hosting: Option<HostedRoom>, now: OffsetDateTime) {
+    pub fn announce(&mut self, id: SessionId, hosting: Option<Hosting>, now: OffsetDateTime) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -506,12 +542,13 @@ impl PresenceState {
         // different paths in no fixed order; a close that got here first
         // wins, so friends are never shown a room that has already ended.
         if let Some(previous) = &session.hosting {
-            remove_index_entry(&mut self.by_room, &previous.room_id, id);
+            remove_index_entry(&mut self.by_room, &previous.room.room_id, id);
         }
-        session.hosting = hosting.filter(|room| !self.closed_rooms.contains_key(&room.room_id));
-        if let Some(room) = &session.hosting {
+        session.hosting =
+            hosting.filter(|hosting| !self.closed_rooms.contains_key(&hosting.room.room_id));
+        if let Some(hosting) = &session.hosting {
             self.by_room
-                .entry(room.room_id.clone())
+                .entry(hosting.room.room_id.clone())
                 .or_default()
                 .insert(id);
         }
@@ -527,8 +564,8 @@ impl PresenceState {
         };
         let code = session.code;
         remove_index_entry(&mut self.by_code, &code, id);
-        if let Some(room) = &session.hosting {
-            remove_index_entry(&mut self.by_room, &room.room_id, id);
+        if let Some(hosting) = &session.hosting {
+            remove_index_entry(&mut self.by_room, &hosting.room.room_id, id);
         }
         if !self.online(&code) {
             self.last_seen.insert(code.clone(), now);
@@ -537,20 +574,21 @@ impl PresenceState {
                 && let Some((_, oldest)) = self.offline_order.pop_first()
             {
                 self.last_seen.remove(&oldest);
+                self.names.remove(&oldest);
                 for (target, edge) in self.standing.remove(&oldest).unwrap_or_default() {
                     self.change_edge(&target, &oldest, |reverse| reverse.unreciprocated(now));
                     if edge.is_request(now)
                         && self.online(&target)
                         && !self.hidden(&oldest, &target)
                     {
-                        self.send_to_code(&target, requests(self.requests_of(&target, now), now));
+                        self.send_to_code(&target, self.requests(&target, now));
                     }
                 }
             }
         }
         for peer in self.watchers_including(&code, &session.subscriptions) {
             let presence = if self.mutual(&code, &peer) {
-                self.presence_of(&code, now)
+                self.presence_of(&code, &peer, now)
             } else {
                 self.offline_presence(&code, now)
             };
@@ -571,8 +609,8 @@ impl PresenceState {
         for id in self.by_room.get(room_id).into_iter().flatten() {
             let session = self.sessions.get_mut(id).expect("indexed host session");
             let hosting = session.hosting.as_mut().expect("indexed hosted room");
-            hosting.viewer_count = viewer_count;
-            hosting.sharing_state = sharing_state;
+            hosting.room.viewer_count = viewer_count;
+            hosting.room.sharing_state = sharing_state;
             hosts.insert(session.code.clone());
         }
         for code in hosts {
@@ -606,9 +644,8 @@ impl PresenceState {
     }
 
     fn notify_watchers(&self, code: &str, now: OffsetDateTime) {
-        let presence = self.presence_of(code, now);
         for peer in self.watchers_of(code) {
-            self.send_to_code(&peer, update(presence.clone(), now));
+            self.send_to_code(&peer, update(self.presence_of(code, &peer, now), now));
         }
     }
 
@@ -651,16 +688,21 @@ impl PresenceState {
         self.by_code.contains_key(code)
     }
 
-    fn hosting_of(&self, code: &str) -> Option<HostedRoom> {
+    /// The room `code` has open, if `friend` may hear of it.
+    fn hosting_of(&self, code: &str, friend: &str) -> Option<HostedRoom> {
         self.sessions_for(code)
-            .find_map(|session| session.hosting.clone())
+            .filter_map(|session| session.hosting.as_ref())
+            .find(|hosting| hosting.audience.includes(friend))
+            .map(|hosting| hosting.room.clone())
     }
 
-    fn presence_of(&self, code: &str, now: OffsetDateTime) -> FriendPresence {
+    /// `code` as `friend` sees it.
+    fn presence_of(&self, code: &str, friend: &str, now: OffsetDateTime) -> FriendPresence {
         FriendPresence {
             code: code.to_owned(),
+            name: self.names.get(code).cloned(),
             online: self.online(code),
-            hosting: self.hosting_of(code),
+            hosting: self.hosting_of(code, friend),
             last_seen_seconds_ago: self.last_seen_seconds_ago(code, now),
         }
     }
@@ -668,6 +710,7 @@ impl PresenceState {
     fn offline_presence(&self, code: &str, now: OffsetDateTime) -> FriendPresence {
         FriendPresence {
             code: code.to_owned(),
+            name: self.names.get(code).cloned(),
             online: false,
             hosting: None,
             last_seen_seconds_ago: self.last_seen_seconds_ago(code, now),
@@ -693,6 +736,25 @@ impl PresenceState {
             .collect();
         codes.sort();
         codes
+    }
+
+    /// The pending friend requests of `code`, with the names of the people
+    /// who sent them.
+    fn requests(&self, code: &str, now: OffsetDateTime) -> PresenceServerMessage {
+        let codes = self.requests_of(code, now);
+        let names = codes.iter().filter_map(|code| {
+            let name = self.names.get(code).filter(|name| !name.is_empty())?;
+            Some(SharedName {
+                code: code.clone(),
+                name: name.clone(),
+            })
+        });
+        PresenceServerMessage::Requests {
+            protocol_version: PROTOCOL_VERSION,
+            server_timestamp: format_time(now),
+            names: Some(names.collect()),
+            codes,
+        }
     }
 
     /// Lapses requests older than [`REQUEST_TTL`] and pushes the emptied
@@ -721,7 +783,7 @@ impl PresenceState {
             }
         }
         for target in affected {
-            self.send_to_code(&target, requests(self.requests_of(&target, now), now));
+            self.send_to_code(&target, self.requests(&target, now));
         }
     }
 
@@ -773,14 +835,6 @@ fn update(friend: FriendPresence, now: OffsetDateTime) -> PresenceServerMessage 
     }
 }
 
-fn requests(codes: Vec<String>, now: OffsetDateTime) -> PresenceServerMessage {
-    PresenceServerMessage::Requests {
-        protocol_version: PROTOCOL_VERSION,
-        server_timestamp: format_time(now),
-        codes,
-    }
-}
-
 /// A command to the presence actor.
 enum PresenceCommand {
     ReplaceBlocks {
@@ -795,10 +849,11 @@ enum PresenceCommand {
     Subscribe {
         id: SessionId,
         codes: Vec<String>,
+        name: Option<String>,
     },
     Announce {
         id: SessionId,
-        hosting: Option<HostedRoom>,
+        hosting: Option<Hosting>,
     },
     RoomUpdated {
         room_id: String,
@@ -879,13 +934,17 @@ impl PresenceRegistry {
         Ok(id)
     }
 
+    /// Replaces a session's watch set, and what the identity calls itself
+    /// unless `name` is absent. Check the name before, see
+    /// [`clarity_protocol::profile::parse`].
     pub async fn subscribe(
         &self,
         id: SessionId,
         codes: Vec<String>,
+        name: Option<String>,
     ) -> Result<(), PresenceUnavailable> {
         self.commands
-            .send(PresenceCommand::Subscribe { id, codes })
+            .send(PresenceCommand::Subscribe { id, codes, name })
             .await
             .map_err(|_| PresenceUnavailable)
     }
@@ -893,7 +952,7 @@ impl PresenceRegistry {
     pub async fn announce(
         &self,
         id: SessionId,
-        hosting: Option<HostedRoom>,
+        hosting: Option<Hosting>,
     ) -> Result<(), PresenceUnavailable> {
         self.commands
             .send(PresenceCommand::Announce { id, hosting })
@@ -967,7 +1026,12 @@ async fn run_presence_actor(
                 state.replace_blocks(blocks, now);
                 let _ = applied.send(());
             }
-            PresenceCommand::Subscribe { id, codes } => state.subscribe(id, codes, now),
+            PresenceCommand::Subscribe { id, codes, name } => {
+                if let Some(name) = name {
+                    state.rename(id, name, now);
+                }
+                state.subscribe(id, codes, now);
+            }
             PresenceCommand::Announce { id, hosting } => state.announce(id, hosting, now),
             PresenceCommand::RoomUpdated {
                 room_id,
@@ -1037,7 +1101,7 @@ mod tests {
 
         drop(receiver);
         assert_eq!(
-            registry.subscribe(1, Vec::new()).await,
+            registry.subscribe(1, Vec::new(), None).await,
             Err(PresenceUnavailable)
         );
     }
@@ -1124,6 +1188,18 @@ mod tests {
     const A: &str = "clr-AAAA-AAAA";
     const B: &str = "clr-BBBB-BBBB";
 
+    fn hosting(room_id: &str) -> Hosting {
+        Hosting {
+            room: HostedRoom {
+                room_id: room_id.to_owned(),
+                viewer_url: format!("https://host/r/{room_id}#secret"),
+                viewer_count: 0,
+                sharing_state: SharingState::Live,
+            },
+            audience: Audience::Friends,
+        }
+    }
+
     #[tokio::test]
     async fn startup_blocks_precede_subscriptions_and_refresh_only_changed_views() {
         let registry = PresenceRegistry::new(Arc::new(crate::SystemClock));
@@ -1134,8 +1210,11 @@ mod tests {
         let (b, mut brx) = session();
         let a = registry.connect(A.into(), a).await.unwrap();
         let b = registry.connect(B.into(), b).await.unwrap();
-        registry.subscribe(a, vec![B.into()]).await.unwrap();
-        registry.subscribe(b, vec![A.into()]).await.unwrap();
+        registry
+            .subscribe(a, vec![B.into()], Some("Ada".into()))
+            .await
+            .unwrap();
+        registry.subscribe(b, vec![A.into()], None).await.unwrap();
         registry
             .replace_blocks(vec![(B.into(), A.into())])
             .await
@@ -1150,8 +1229,11 @@ mod tests {
             assert!(rx.try_recv().is_err());
         }
         registry.replace_blocks(vec![]).await.unwrap();
-        assert!(view(&mut arx)[B].online);
-        assert!(view(&mut brx)[A].online);
+        let seen = view(&mut arx).remove(B).unwrap();
+        // An older client says nothing about a name.
+        assert_eq!((seen.online, seen.name), (true, None));
+        let seen = view(&mut brx).remove(A).unwrap();
+        assert_eq!((seen.online, seen.name.as_deref()), (true, Some("Ada")));
         registry.shutdown().await;
         assert!(registry.replace_blocks(vec![]).await.is_err());
     }
@@ -1173,16 +1255,7 @@ mod tests {
                 matches!(rx.try_recv(), Ok(PresenceServerMessage::Snapshot { friends, .. }) if friends.is_empty())
             );
         }
-        state.announce(
-            1,
-            Some(HostedRoom {
-                room_id: "room".into(),
-                viewer_url: "https://host/r/room#secret".into(),
-                viewer_count: 0,
-                sharing_state: SharingState::Live,
-            }),
-            at(),
-        );
+        state.announce(1, Some(hosting("room")), at());
         state.subscribe(1, vec![B.into()], at());
         state.room_updated("room", 1, SharingState::Paused, at());
         state.disconnect(1, at());
@@ -1240,14 +1313,17 @@ mod tests {
         state.disconnect(1, at());
         assert_eq!(last_requests(&mut rx), Some(vec![A.into()]));
         state.connect(3, A.into(), session().0);
+        state.rename(3, "Ada".into(), at());
         state.connect(4, "other".into(), session().0);
         state.disconnect(4, at());
         assert!(state.standing.contains_key(A));
+        assert!(state.names.contains_key(A));
         state.disconnect(3, at() + time::Duration::seconds(1));
         state.connect(5, "other".into(), session().0);
         state.disconnect(5, at() + time::Duration::seconds(2));
         assert_eq!(last_requests(&mut rx), Some(vec![]));
         assert!(!state.standing.contains_key(A));
+        assert!(state.names.is_empty());
         assert_eq!(state.last_seen.len(), 1);
         assert_eq!(state.offline_order.len(), 1);
     }
@@ -1324,6 +1400,80 @@ mod tests {
         }
         assert_eq!(b_presence, 0, "B sees no presence from an unrequited add");
         assert_eq!(b_requests, Some(vec![A.to_owned()]));
+    }
+
+    /// Drains a receiver into the names in the last pending-request set.
+    fn requesters(rx: &mut mpsc::Receiver<PresenceServerMessage>) -> Option<Vec<(String, String)>> {
+        let mut last = None;
+        while let Ok(message) = rx.try_recv() {
+            if let PresenceServerMessage::Requests { names, .. } = message {
+                let names = names.expect("this server knows names").into_iter();
+                last = Some(names.map(|known| (known.code, known.name)).collect());
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn a_request_says_who_asks_also_after_they_left() {
+        let mut state = PresenceState::new();
+        let (b_tx, mut b_rx) = session();
+        state.connect(1, A.to_owned(), session().0);
+        state.connect(2, B.to_owned(), b_tx);
+        state.rename(1, "Ada".into(), at());
+        state.subscribe(1, vec![B.to_owned()], at());
+        let ada = |name: &str| Some(vec![(A.to_owned(), name.to_owned())]);
+        assert_eq!(requesters(&mut b_rx), ada("Ada"));
+        // Another name reaches B at once, the same one says nothing.
+        state.rename(1, "Ada L".into(), at());
+        assert_eq!(requesters(&mut b_rx), ada("Ada L"));
+        state.rename(1, "Ada L".into(), at());
+        assert!(b_rx.try_recv().is_err());
+        // No name leaves the request.
+        state.rename(1, String::new(), at());
+        assert_eq!(requesters(&mut b_rx), Some(vec![]));
+        assert_eq!(state.requests_of(B, at()), [A]);
+        state.rename(1, "Ada".into(), at());
+        state.disconnect(1, at());
+        state.subscribe(2, vec![], at());
+        assert_eq!(requesters(&mut b_rx), ada("Ada"));
+    }
+
+    #[test]
+    fn whoever_asks_learns_no_name_until_they_are_added_back() {
+        let mut state = PresenceState::new();
+        let (a_tx, mut a_rx) = session();
+        state.connect(1, A.to_owned(), a_tx);
+        state.connect(2, B.to_owned(), session().0);
+        state.rename(2, "Ben".into(), at());
+        state.subscribe(1, vec![B.to_owned()], at());
+        state.rename(2, "Benjamin".into(), at());
+        assert!(view(&mut a_rx).is_empty());
+        state.subscribe(2, vec![A.to_owned()], at());
+        assert_eq!(view(&mut a_rx)[B].name.as_deref(), Some("Benjamin"));
+    }
+
+    #[test]
+    fn friends_learn_a_new_name_at_once_and_keep_it_while_away() {
+        let mut state = PresenceState::new();
+        let (b_tx, mut b_rx) = session();
+        state.connect(1, A.to_owned(), session().0);
+        state.connect(2, B.to_owned(), b_tx);
+        state.subscribe(1, vec![B.to_owned()], at());
+        state.subscribe(2, vec![A.to_owned()], at());
+        assert_eq!(view(&mut b_rx)[A].name, None);
+        state.rename(1, "Ada".into(), at());
+        assert_eq!(view(&mut b_rx)[A].name.as_deref(), Some("Ada"));
+        state.disconnect(1, at());
+        let gone = view(&mut b_rx).remove(A).unwrap();
+        assert_eq!((gone.online, gone.name.as_deref()), (false, Some("Ada")));
+        // Blocked, nothing gets through any more.
+        state.connect(1, A.to_owned(), session().0);
+        state.subscribe(1, vec![B.to_owned()], at());
+        state.replace_blocks(vec![(A.into(), B.into())], at());
+        while b_rx.try_recv().is_ok() {}
+        state.rename(1, "Somebody else".into(), at());
+        assert!(b_rx.try_recv().is_err());
     }
 
     #[test]
@@ -1561,26 +1711,16 @@ mod tests {
         state.subscribe(2, vec![A.to_owned()], at());
         let _ = view(&mut b_rx);
 
-        let room = HostedRoom {
-            room_id: "room1".to_owned(),
-            viewer_url: "https://host/r/room1#secret".to_owned(),
-            viewer_count: 0,
-            sharing_state: SharingState::Idle,
-        };
         state.room_closed("room1", at());
-        state.announce(1, Some(room.clone()), at());
+        state.announce(1, Some(hosting("room1")), at());
         assert!(view(&mut b_rx).get(A).is_some_and(|p| p.hosting.is_none()));
 
         // Another room is announced normally, and the tombstone is forgotten
         // after its retention.
-        let other = HostedRoom {
-            room_id: "room2".to_owned(),
-            ..room
-        };
-        state.announce(1, Some(other.clone()), at());
+        state.announce(1, Some(hosting("room2")), at());
         assert_eq!(
             view(&mut b_rx).get(A).and_then(|p| p.hosting.clone()),
-            Some(other)
+            Some(hosting("room2").room)
         );
         state.forget_closed_rooms(at() + CLOSED_ROOM_RETENTION);
         assert!(state.closed_rooms.is_empty());
@@ -1637,24 +1777,58 @@ mod tests {
         let (second, _second_rx) = session();
         state.connect(1, A.to_owned(), first);
         state.connect(2, A.to_owned(), second);
-        let room = |name: &str| HostedRoom {
-            room_id: name.to_owned(),
-            viewer_url: format!("https://host/r/{name}"),
-            viewer_count: 0,
-            sharing_state: SharingState::Live,
-        };
-        state.announce(1, Some(room("old")), at());
-        state.announce(2, Some(room("old")), at());
-        state.announce(1, Some(room("new")), at());
+        state.announce(1, Some(hosting("old")), at());
+        state.announce(2, Some(hosting("old")), at());
+        state.announce(1, Some(hosting("new")), at());
         state.room_updated("old", 3, SharingState::Paused, at());
         state.room_closed("old", at());
-        assert_eq!(state.hosting_of(A), Some(room("new")));
+        assert_eq!(state.hosting_of(A, B), Some(hosting("new").room));
         state.disconnect(2, at());
         assert!(state.online(A));
         state.disconnect(1, at());
         state.room_updated("new", 1, SharingState::Live, at());
         assert!(state.by_room.is_empty());
         assert!(!state.online(A));
+    }
+
+    /// A friend who was left out of a friends-only room sees its host online
+    /// and nothing of the room, whichever way the news travels.
+    #[test]
+    fn a_friends_only_room_is_told_only_to_the_friends_on_its_list() {
+        const C: &str = "clr-CCCC-CCCC";
+        let mut state = PresenceState::new();
+        let (listed, mut listed_rx) = session();
+        let (left_out, mut left_out_rx) = session();
+        state.connect(1, A.to_owned(), session().0);
+        state.connect(2, B.to_owned(), listed);
+        state.connect(3, C.to_owned(), left_out);
+        state.subscribe(1, vec![B.to_owned(), C.to_owned()], at());
+        let mut sees = |state: &mut PresenceState| {
+            let [b, c] = [view(&mut listed_rx), view(&mut left_out_rx)].map(|mut friends| {
+                let host = friends.remove(A).expect("the host");
+                assert!(host.online);
+                host.hosting.map(|room| (room.room_id, room.viewer_count))
+            });
+            // The same again for whoever connects now.
+            assert_eq!(state.hosting_of(A, B).is_some(), b.is_some());
+            assert_eq!(state.hosting_of(A, C).is_some(), c.is_some());
+            (b, c)
+        };
+        state.announce(
+            1,
+            Some(Hosting {
+                audience: Audience::Listed(HashSet::from([B.to_owned()])),
+                ..hosting("room")
+            }),
+            at(),
+        );
+        state.subscribe(2, vec![A.to_owned()], at());
+        state.subscribe(3, vec![A.to_owned()], at());
+        assert_eq!(sees(&mut state), (Some(("room".to_owned(), 0)), None));
+        state.room_updated("room", 1, SharingState::Paused, at());
+        assert_eq!(sees(&mut state), (Some(("room".to_owned(), 1)), None));
+        state.room_closed("room", at());
+        assert_eq!(sees(&mut state), (None, None));
     }
 
     #[test]
@@ -1669,16 +1843,10 @@ mod tests {
         let _ = view(&mut b_rx); // drain the initial online update
 
         // A starts sharing: B sees the hosted room.
-        let room = HostedRoom {
-            room_id: "room1".to_owned(),
-            viewer_url: "https://host/r/room1#secret".to_owned(),
-            viewer_count: 3,
-            sharing_state: SharingState::Live,
-        };
-        state.announce(1, Some(room.clone()), at());
+        state.announce(1, Some(hosting("room1")), at());
         assert_eq!(
             view(&mut b_rx).get(A).and_then(|p| p.hosting.clone()),
-            Some(room)
+            Some(hosting("room1").room)
         );
 
         // The room actor reports a change: B sees the authoritative count and

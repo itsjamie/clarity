@@ -35,6 +35,24 @@
       "description": "The verified socket signer acts only for itself or an authorized account.\nA command's code identifies the target of a membership operation.",
       "oneOf": [
         {
+          "description": "Set the name this account shows in all its groups and DMs. An empty\nname clears it. Older servers do not know this command and close the\nsocket, so send it only after a snapshot with member names.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "setProfile"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "channelId": {
@@ -306,6 +324,53 @@
           ]
         },
         {
+          "description": "Add or take back one emoji of the shared list. Older servers do not\nknow this command and close the socket, so send it only for a message\nthat came with `emojiReactions`.",
+          "type": "object",
+          "properties": {
+            "active": {
+              "type": "boolean"
+            },
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "type": "string"
+            },
+            "emoji": {
+              "type": "string"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "query": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "react"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "groupId",
+            "channelId",
+            "messageId",
+            "emoji",
+            "active"
+          ]
+        },
+        {
+          "description": "For clients that only know the five old choices. Adding one takes back\nthe account's other ones of the five. The revision is not compared.",
           "type": "object",
           "properties": {
             "active": {
@@ -583,6 +648,44 @@
           "required": [
             "type",
             "publicKey"
+          ]
+        },
+        {
+          "description": "Ask for a code that links one more device. Whoever may link a device\nmay do this, and a new code ends the last one. Older servers do not\nknow this command or the next one and close the socket, so send them\nonly after a response with `links`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "issueDeviceLink"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Make the signing device one of the account that issued the code. It\nhas no `actingFor`. The name is what the device calls itself. The\nserver keeps the part of it that `profile::shareable` allows.\n\nEach refusal has one meaning. `invalidInvite`: the code does not work,\nor no longer. `invalid`: this very device issued it. `limitReached`: the\naccount has as many devices as it may have. `forbidden`: this device\nhad the account until a recovery replaced it, and needs a new identity\nbefore it can come back.",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "redeemDeviceLink"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "code"
           ]
         },
         {
@@ -930,7 +1033,7 @@
       ]
     },
     "Reaction": {
-      "description": "At most one choice per account on each live message revision.",
+      "description": "The five choices from before any emoji could be used. Each stands for one\nemoji of the shared list.",
       "type": "string",
       "enum": [
         "like",

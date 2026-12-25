@@ -13,7 +13,18 @@ export const CHAT_MAX_PAYLOAD_BYTES = 8 * 1_024;
 export const CHAT_MAX_QUEUED_MESSAGES = 32;
 export const CHAT_MAX_BUFFERED_BYTES = 64 * 1_024;
 
+/** The most a sender can take in a payload: JSON writes a character in at most 6 bytes. */
+const SENDER_BYTES = CHAT_MAX_SENDER_CHARACTERS * 6;
+
 const encoder = new TextEncoder();
+
+/** Whether a text can go out as one message, whatever its sender is called. */
+export function fitsChat(text: string): boolean {
+  return (
+    hasAtMostCharacters(text, CHAT_MAX_TEXT_CHARACTERS) &&
+    chatPayloadBytes(JSON.stringify({ sender: '', text })) + SENDER_BYTES <= CHAT_MAX_PAYLOAD_BYTES
+  );
+}
 
 export function encodeChatMessage(message: ChatMessage): string {
   if (

@@ -121,6 +121,7 @@ pub(super) fn verify_archive(path: &Path, expected: &str) -> Result<String> {
     if version >= 15 {
         super::store::files::verify_attachments(&db)?;
     }
+    super::store::media::verify_media(&db)?;
     Ok(digest)
 }
 
@@ -302,8 +303,10 @@ mod tests {
             }
             fs::remove_file(&dest).unwrap();
         }
-        db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO bans VALUES('unknown','missing')")
-            .unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=OFF; INSERT INTO bans(group_id,code) VALUES('unknown','missing')",
+        )
+        .unwrap();
         assert!(backup(&source, &dest).is_err());
         assert!(!dest.exists());
         db.execute_batch("DELETE FROM bans; DROP TRIGGER clear_attachment")

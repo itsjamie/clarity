@@ -14,16 +14,20 @@ dirs = "6"
 eframe = "0.36"
 egui = "0.36"
 egui_extras = { version = "0.36", features = ["svg"] }
-image = { version = "0.25", default-features = false, features = ["gif"] }
+harfrust = "0.12"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 reqwest.workspace = true
 png = "0.17"
 raw-window-handle = "0.6"
 secrecy = { workspace = true }
 serde_json = { workspace = true }
-time.workspace = true
+skrifa = "0.44"
+time = { workspace = true, features = ["local-offset"] }
 tokio = { workspace = true }
+unicode-segmentation = "1"
 url = { workspace = true }
 uuid.workspace = true
+vello_cpu = { version = "0.1", features = ["png", "text"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, features = ["global_shortcuts","file_chooser","notification"] }

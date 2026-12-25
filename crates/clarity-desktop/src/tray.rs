@@ -16,54 +16,181 @@ use windows_sys::Win32::{
 mod interactive;
 
 const CALLBACK: u32 = WM_APP + 42;
-/// What the icon, tooltip and menu describe. A room and a group call never
+/// What goes on in the app. A room and a group call never
 /// run together. Room commands need the exact snapshot. Call commands only
 /// need the same call, so an unrelated microphone or share change cannot
 /// swallow a request to stop.
 #[derive(Clone, PartialEq, Eq)]
 enum Snapshot {
     Ready,
+    /// The user's own room.
     Room(String, SharingState),
+    /// Somebody else's, by its code.
+    Watching(String),
     Call(CallStatus),
 }
 
 impl Snapshot {
+    /// One line for each thing that goes on, in the words of the window.
     fn tip(&self) -> String {
-        match self {
-            Self::Ready => "Clarity".into(),
-            Self::Room(_, SharingState::Live) => "Clarity · Sharing".into(),
-            Self::Room(_, SharingState::Paused) => "Clarity · Paused".into(),
-            Self::Room(_, SharingState::Idle) => "Clarity · Room open".into(),
+        const SHARING: &str = "Sharing your screen";
+        let about = match self {
+            Self::Ready => vec![],
+            Self::Room(_, SharingState::Live) => vec![SHARING],
+            Self::Room(_, SharingState::Paused) => vec!["Share paused"],
+            Self::Room(_, SharingState::Idle) => vec!["Your room is open"],
+            Self::Watching(_) => vec!["In a room"],
             Self::Call(call) => {
-                let microphone = match call.microphone {
-                    Microphone::Closed => "Microphone off",
-                    Microphone::Opening => "Starting microphone",
-                    Microphone::Live => "Microphone on",
-                };
-                let sharing = if call.sharing {
-                    " · Sharing screen"
-                } else {
-                    ""
-                };
-                format!("Clarity · In voice · {microphone}{sharing}")
+                let mut about = vec![match call.microphone {
+                    Microphone::Closed => "In a call, muted",
+                    Microphone::Opening => "In a call, microphone starting",
+                    Microphone::Live => "In a call, microphone on",
+                }];
+                about.extend(call.sharing.then_some(SHARING));
+                about
+            }
+        };
+        [&[crate::APP], &about[..]].concat().join("\n")
+    }
+
+    /// Closing the window ends nothing, so say what goes on and where its controls went.
+    fn goes_on(&self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::Room(_, SharingState::Live) => {
+                Some("You're still sharing your screen. Use the tray icon to pause or stop.")
+            }
+            Self::Room(..) => Some("Your room stays open. Use the tray icon to come back to it."),
+            Self::Watching(_) => Some("You're still in the room. Use the tray icon to leave it."),
+            Self::Call(_) => {
+                Some("You're still in the call. Use the tray icon to mute, stop sharing or leave.")
             }
         }
     }
 }
 
+/// What the icon, tooltip and menu describe.
+#[derive(Clone, PartialEq, Eq)]
+struct Shown {
+    about: Snapshot,
+    /// Names the recording of the screen that goes on beside it, so that a menu that stayed open
+    /// cannot stop the next one.
+    recording: Option<String>,
+}
+
+const RECORDING: &str = "Recording your screen";
+
+impl Shown {
+    fn tip(&self) -> String {
+        let mut tip = self.about.tip();
+        if self.recording.is_some() {
+            tip += &format!("\n{RECORDING}");
+        }
+        tip
+    }
+
+    fn goes_on(&self) -> Option<String> {
+        let about = self.about.goes_on();
+        match self.recording {
+            Some(_) => Some(format!(
+                "You're still recording your screen. {}",
+                about.unwrap_or("Use the tray icon to stop.")
+            )),
+            None => about.map(str::to_owned),
+        }
+    }
+
+    /// The menu, in parts with a line between them: what goes on now, whether
+    /// new messages are announced, and the app. `toolbar` tells whether the
+    /// floating controls show. The words are those of the window.
+    fn menu(&self, alerts: GroupAlerts, toolbar: bool) -> [Vec<Item>; 3] {
+        let recording = self.recording.iter();
+        let mut now: Vec<_> = recording
+            .map(|_| item(STOP_RECORDING, "Stop recording"))
+            .collect();
+        now.extend(match &self.about {
+            Snapshot::Ready => vec![],
+            Snapshot::Room(_, sharing) => room_menu(*sharing, toolbar),
+            Snapshot::Watching(_) => vec![item(LEAVE_ROOM, "Leave room")],
+            Snapshot::Call(call) => call_menu(*call),
+        });
+        // One choice with two ids, so that a menu that stayed open cannot turn
+        // around what was chosen in the meantime.
+        let messages = "Notify me of new messages";
+        let alerts = match alerts {
+            GroupAlerts::Off => vec![],
+            GroupAlerts::Enabled => vec![Item {
+                checked: true,
+                ..item(QUIET, messages)
+            }],
+            GroupAlerts::Quiet => vec![item(NOTIFY, messages)],
+        };
+        let open = item(OPEN, format!("Open {}", crate::APP));
+        [now, alerts, vec![open, item(QUIT, crate::closing::QUIT)]]
+    }
+}
+
+const COPY_LINK: i32 = 1;
+/// Or go on, when it is paused.
+const PAUSE: i32 = 2;
 const STOP_SHARING: i32 = 3;
+const OPEN: i32 = 4;
+const QUIT: i32 = 5;
+const TOOLBAR: i32 = 6;
+/// Not in the menu: Windows would show the toolbar to the viewers.
+const TOOLBAR_REFUSED: i32 = 7;
+const QUIET: i32 = 8;
+const NOTIFY: i32 = 9;
 const MUTE_CALL: i32 = 10;
 const LEAVE_CALL: i32 = 11;
+const LEAVE_ROOM: i32 = 12;
+const STOP_RECORDING: i32 = 13;
 
-fn call_menu(call: CallStatus) -> Vec<(i32, &'static str)> {
+/// A line of the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Item {
+    id: i32,
+    label: String,
+    checked: bool,
+}
+
+fn item(id: i32, label: impl Into<String>) -> Item {
+    Item {
+        id,
+        label: label.into(),
+        checked: false,
+    }
+}
+
+fn room_menu(sharing: SharingState, toolbar: bool) -> Vec<Item> {
+    let copy = item(COPY_LINK, "Copy invite link");
+    let pause = match sharing {
+        SharingState::Idle => return vec![copy],
+        SharingState::Live => "Pause",
+        SharingState::Paused => "Resume",
+    };
+    let controls = match toolbar {
+        true => "Hide floating controls",
+        false => "Show floating controls",
+    };
+    vec![
+        item(STOP_SHARING, "Stop sharing"),
+        item(PAUSE, pause),
+        item(TOOLBAR, controls),
+        copy,
+    ]
+}
+
+/// It never offers to unmute: nobody opens a microphone from here by mistake.
+fn call_menu(call: CallStatus) -> Vec<Item> {
     let mut items = Vec::new();
     if call.microphone != Microphone::Closed {
-        items.push((MUTE_CALL, "Mute microphone"));
+        items.push(item(MUTE_CALL, "Mute"));
     }
     if call.sharing {
-        items.push((STOP_SHARING, "Stop sharing"));
+        items.push(item(STOP_SHARING, "Stop sharing"));
     }
-    items.push((LEAVE_CALL, "Leave voice"));
+    items.push(item(LEAVE_CALL, "Leave call"));
     items
 }
 
@@ -78,7 +205,7 @@ fn call_action(current: Option<CallStatus>, shown: CallStatus, id: i32) -> Optio
 }
 enum Action {
     Unavailable,
-    Menu(Snapshot, i32),
+    Menu(Shown, i32),
     Join { code: String, room: String },
 }
 
@@ -87,7 +214,7 @@ thread_local! {
     // SAFETY: RegisterWindowMessageW copies the terminated name during this call.
     static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     static ALERTS: std::cell::Cell<GroupAlerts> = const { std::cell::Cell::new(GroupAlerts::Off) };
-    static MENU:RefCell<Option<Snapshot>>=const { RefCell::new(None) };
+    static MENU:RefCell<Option<Shown>>=const { RefCell::new(None) };
     static ACTION:RefCell<Option<std::sync::mpsc::Sender<Action>>> = const { RefCell::new(None) };
     static REPAINT:RefCell<Option<egui::Context>>=const { RefCell::new(None) };
 }
@@ -108,10 +235,10 @@ fn copy(dst: &mut [u16], s: &str) {
     *dst.last_mut().unwrap() = 0;
 }
 
-fn dispatch(snapshot: Snapshot, id: i32) {
+fn dispatch(shown: Shown, id: i32) {
     ACTION.with_borrow(|sender| {
         if let Some(sender) = sender {
-            let _ = sender.send(Action::Menu(snapshot, id));
+            let _ = sender.send(Action::Menu(shown, id));
         }
     });
     REPAINT.with_borrow(|ctx| {
@@ -123,7 +250,7 @@ fn dispatch(snapshot: Snapshot, id: i32) {
 
 // The toolbar is the tray owner itself. It has no invite or user-supplied
 // text and is shown only if Windows accepts capture exclusion.
-fn toggle_toolbar(hwnd: HWND, snapshot: &Snapshot) {
+fn toggle_toolbar(hwnd: HWND, shown: &Shown) {
     // SAFETY: the caller owns this window on the tray thread.
     unsafe {
         if IsWindowVisible(hwnd) != 0 {
@@ -131,13 +258,13 @@ fn toggle_toolbar(hwnd: HWND, snapshot: &Snapshot) {
             return;
         }
         if !matches!(
-            snapshot,
+            shown.about,
             Snapshot::Room(_, SharingState::Live | SharingState::Paused)
         ) {
             return;
         }
         if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
-            dispatch(snapshot.clone(), 7);
+            dispatch(shown.clone(), TOOLBAR_REFUSED);
             return;
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -158,63 +285,39 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         if msg == WM_COMMAND && l != 0 {
             let id = (w & 0xffff) as i32;
             if GetDlgItem(hwnd, id) == l as HWND
-                && let Some(snapshot) = MENU.with_borrow(Clone::clone)
+                && let Some(shown) = MENU.with_borrow(Clone::clone)
             {
                 match id {
-                    1..=3 => dispatch(snapshot, id),
-                    6 => toggle_toolbar(hwnd, &snapshot),
+                    COPY_LINK | PAUSE | STOP_SHARING => dispatch(shown, id),
+                    TOOLBAR => toggle_toolbar(hwnd, &shown),
                     _ => {}
                 }
             }
             return 0;
         }
         if msg == CALLBACK && matches!(l as u32, WM_RBUTTONUP | WM_LBUTTONUP) {
-            if let Some(snapshot) = MENU.with_borrow(Clone::clone) {
-                let menu = CreatePopupMenu();
-                if menu.is_null() {
+            if let Some(shown) = MENU.with_borrow(Clone::clone) {
+                let popup = CreatePopupMenu();
+                if popup.is_null() {
                     return 0;
                 }
-                if let Snapshot::Room(_, sharing) = &snapshot {
-                    AppendMenuW(menu, MF_STRING, 1, wide("Copy invite").as_ptr());
-                    if *sharing != SharingState::Idle {
-                        let label = if *sharing == SharingState::Paused {
-                            "Resume"
-                        } else {
-                            "Pause"
-                        };
-                        AppendMenuW(menu, MF_STRING, 2, wide(label).as_ptr());
-                        AppendMenuW(menu, MF_STRING, 3, wide("Stop sharing").as_ptr());
-                        let label = if IsWindowVisible(hwnd) == 0 {
-                            "Show floating controls"
-                        } else {
-                            "Hide floating controls"
-                        };
-                        AppendMenuW(menu, MF_STRING, 6, wide(label).as_ptr());
+                let toolbar = IsWindowVisible(hwnd) != 0;
+                let parts = shown.menu(ALERTS.get(), toolbar);
+                for part in parts.iter().filter(|part| !part.is_empty()) {
+                    if GetMenuItemCount(popup) > 0 {
+                        AppendMenuW(popup, MF_SEPARATOR, 0, null_mut());
                     }
-                }
-                if let Snapshot::Call(call) = &snapshot {
-                    for (id, label) in call_menu(*call) {
-                        AppendMenuW(menu, MF_STRING, id as usize, wide(label).as_ptr());
+                    for item in part {
+                        let check = if item.checked { MF_CHECKED } else { 0 };
+                        let label = wide(&item.label);
+                        AppendMenuW(popup, MF_STRING | check, item.id as usize, label.as_ptr());
                     }
-                }
-                match ALERTS.get() {
-                    GroupAlerts::Enabled => {
-                        AppendMenuW(menu, MF_STRING, 8, wide("Pause group alerts").as_ptr());
-                    }
-                    GroupAlerts::Quiet => {
-                        AppendMenuW(menu, MF_STRING, 9, wide("Resume group alerts").as_ptr());
-                    }
-                    GroupAlerts::Off => {}
-                }
-                AppendMenuW(menu, MF_STRING, 4, wide("Open Clarity").as_ptr());
-                if snapshot == Snapshot::Ready {
-                    AppendMenuW(menu, MF_STRING, 5, wide("Quit Clarity").as_ptr());
                 }
                 let mut pos = POINT::default();
                 GetCursorPos(&mut pos);
                 SetForegroundWindow(hwnd);
                 let id = TrackPopupMenu(
-                    menu,
+                    popup,
                     TPM_RETURNCMD | TPM_RIGHTBUTTON,
                     pos.x,
                     pos.y,
@@ -222,12 +325,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     hwnd,
                     null_mut(),
                 );
-                DestroyMenu(menu);
+                DestroyMenu(popup);
                 PostMessageW(hwnd, WM_NULL, 0, 0);
-                if id == 6 {
-                    toggle_toolbar(hwnd, &snapshot);
+                if id == TOOLBAR {
+                    toggle_toolbar(hwnd, &shown);
                 } else if id != 0 {
-                    dispatch(snapshot, id);
+                    dispatch(shown, id);
                 }
             }
             return 0;
@@ -282,7 +385,7 @@ impl Owner {
         let mut data = self.data();
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_NOSOUND;
-        copy(&mut data.szInfoTitle, "Clarity Share");
+        copy(&mut data.szInfoTitle, crate::APP);
         copy(&mut data.szInfo, message);
         // SAFETY: notification data is initialized and valid for this call.
         unsafe {
@@ -290,15 +393,15 @@ impl Owner {
         }
     }
 
-    fn sync(&mut self, ctx: &egui::Context, snapshot: Snapshot) {
-        MENU.set(Some(snapshot.clone()));
+    fn sync(&mut self, ctx: &egui::Context, shown: Shown) {
+        MENU.set(Some(shown.clone()));
         // SAFETY: the window and icon are owned by this thread.
         unsafe {
             if self.owner.is_null() {
                 self.owner = CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                     wide("STATIC").as_ptr(),
-                    wide("Clarity Share").as_ptr(),
+                    wide(crate::APP).as_ptr(),
                     WS_POPUP | WS_CAPTION | WS_SYSMENU,
                     40,
                     40,
@@ -314,10 +417,10 @@ impl Owner {
                 }
                 SetWindowLongPtrW(self.owner, GWLP_WNDPROC, procedure as *const () as isize);
                 for (id, label, left, width) in [
-                    (1, "Copy link", 0, 112),
-                    (2, "Pause", 112, 98),
-                    (3, "Stop", 210, 88),
-                    (6, "Hide", 298, 82),
+                    (COPY_LINK, "Copy invite link", 0, 134),
+                    (PAUSE, "Pause", 134, 78),
+                    (STOP_SHARING, "Stop sharing", 212, 108),
+                    (TOOLBAR, "Hide", 320, 60),
                 ] {
                     CreateWindowExW(
                         0,
@@ -337,11 +440,11 @@ impl Owner {
                 self.icon = clarity_icon();
                 REPAINT.set(Some(ctx.clone()));
             }
-            match &snapshot {
-                Snapshot::Room(_, SharingState::Live) | Snapshot::Room(_, SharingState::Paused) => {
-                    let paused = matches!(snapshot, Snapshot::Room(_, SharingState::Paused));
+            match &shown.about {
+                Snapshot::Room(_, sharing @ (SharingState::Live | SharingState::Paused)) => {
+                    let paused = *sharing == SharingState::Paused;
                     let label = if paused { "Resume" } else { "Pause" };
-                    SetWindowTextW(GetDlgItem(self.owner, 2), wide(label).as_ptr());
+                    SetWindowTextW(GetDlgItem(self.owner, PAUSE), wide(label).as_ptr());
                 }
                 _ => {
                     ShowWindow(self.owner, SW_HIDE);
@@ -355,7 +458,7 @@ impl Owner {
             } else {
                 self.icon
             };
-            copy(&mut data.szTip, &snapshot.tip());
+            copy(&mut data.szTip, &shown.tip());
             if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 && Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                 // Never hide the application without a working way back.
                 DestroyWindow(self.owner);
@@ -389,7 +492,7 @@ enum Update {
     #[cfg(test)]
     Observe(std::sync::mpsc::Sender<interactive::Event>),
     Alerts(GroupAlerts),
-    Room(Snapshot),
+    Shown(Shown),
     Notify(String),
     Live {
         name: String,
@@ -402,7 +505,7 @@ enum Update {
 pub struct Tray {
     alerts: GroupAlerts,
     attendance: Attendance,
-    last: Option<Snapshot>,
+    last: Option<Shown>,
     worker: Option<Worker>,
 }
 
@@ -414,7 +517,7 @@ struct Worker {
 
 const UPDATE: u32 = WM_APP + 43;
 impl Worker {
-    fn start(ctx: egui::Context, room: Snapshot) -> Option<Self> {
+    fn start(ctx: egui::Context, shown: Shown) -> Option<Self> {
         let (ready, started) = std::sync::mpsc::channel();
         let (updates, rx) = std::sync::mpsc::channel();
         let (sender, actions) = std::sync::mpsc::channel();
@@ -423,7 +526,7 @@ impl Worker {
             .spawn(move || {
                 ACTION.set(Some(sender.clone()));
                 let mut owner = Owner::default();
-                owner.sync(&ctx, room);
+                owner.sync(&ctx, shown);
                 if owner.owner.is_null() || ready.send(owner.owner as isize).is_err() {
                     return;
                 }
@@ -432,8 +535,8 @@ impl Worker {
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                         if msg.message == RESTORE_ICON {
-                            if let Some(snapshot) = MENU.with_borrow(Clone::clone) {
-                                owner.sync(&ctx, snapshot);
+                            if let Some(shown) = MENU.with_borrow(Clone::clone) {
+                                owner.sync(&ctx, shown);
                             }
                         } else if msg.message == UPDATE {
                             while let Ok(update) = rx.try_recv() {
@@ -443,7 +546,7 @@ impl Worker {
                                         interactive::observe(owner.owner, events)
                                     }
                                     Update::Alerts(mode) => ALERTS.set(mode),
-                                    Update::Room(snapshot) => owner.sync(&ctx, snapshot),
+                                    Update::Shown(shown) => owner.sync(&ctx, shown),
                                     Update::Notify(message) => owner.notify(&message),
                                     Update::Live { name, code, room } => {
                                         if live_toast(
@@ -456,7 +559,8 @@ impl Worker {
                                         .is_err()
                                         {
                                             owner.notify(&format!(
-                                                "{name} started sharing. Open Clarity to join."
+                                                "{name} started sharing. Open {} to join.",
+                                                crate::APP
                                             ));
                                         }
                                     }
@@ -566,7 +670,7 @@ fn live_toast(
     // Windows sees the local display label only. The activation handler keeps
     // the room identity in memory and never serializes an invitation link.
     let xml = XmlDocument::new()?;
-    xml.LoadXml(windows::core::h!(r#"<toast><visual><binding template="ToastGeneric"><text></text><text>Click to join in Clarity</text></binding></visual></toast>"#))?;
+    xml.LoadXml(windows::core::h!(r#"<toast><visual><binding template="ToastGeneric"><text></text><text>Click to join</text></binding></visual></toast>"#))?;
     xml.GetElementsByTagName(windows::core::h!("text"))?
         .Item(0)?
         .SetInnerText(&format!("{name} started sharing").into())?;
@@ -583,6 +687,26 @@ fn live_toast(
 }
 
 impl Tray {
+    /// Without an icon. Returns what it is told to say, too, one time each.
+    #[cfg(test)]
+    pub(crate) fn overheard() -> (Self, impl Fn() -> Vec<String>) {
+        let (updates, told) = std::sync::mpsc::channel();
+        let worker = Worker {
+            window: 0,
+            updates,
+            actions: std::sync::mpsc::channel().1,
+        };
+        let tray = Self {
+            worker: Some(worker),
+            ..Self::default()
+        };
+        let words = |update| match update {
+            Update::Notify(words) => Some(words),
+            _ => None,
+        };
+        (tray, move || told.try_iter().filter_map(words).collect())
+    }
+
     pub fn friend_live(&self, name: &str, code: &str, room: &str) {
         if let Some(worker) = &self.worker {
             worker.send(Update::Live {
@@ -603,12 +727,13 @@ impl Tray {
         self.worker.is_some()
     }
 
-    /// Hiding never ends a call, so say where its controls went.
-    pub fn hide(&self, ctx: &egui::Context) {
-        if matches!(self.last, Some(Snapshot::Call(_))) {
-            self.notify(
-                "You are still in voice. Use the tray icon to mute, stop sharing or leave.".into(),
-            );
+    /// `first`: nobody told this user yet that Clarity goes on in the tray.
+    pub fn hide(&self, ctx: &egui::Context, first: bool) {
+        const RUNNING: &str = "Clarity Share is still running, so messages and calls reach you. \
+                               Use the tray icon to open it again or to quit.";
+        let goes_on = self.last.as_ref().and_then(Shown::goes_on);
+        if let Some(words) = goes_on.or(first.then(|| RUNNING.into())) {
+            self.notify(words);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -621,30 +746,39 @@ pub fn show(ctx: &egui::Context) {
 }
 
 pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
-    let room = state
+    let about = state
         .session
         .hosting()
         .and_then(|view| {
             let open = view.open()?;
             (!open.closing).then(|| Snapshot::Room(open.room_id.clone(), open.share.sharing()))
         })
-        .or_else(|| groups.call().map(Snapshot::Call))
+        .or_else(|| {
+            let room = state.session.watching().filter(|view| !view.ended())?;
+            let code = room.room_code.clone().unwrap_or_default();
+            Some(Snapshot::Watching(code))
+        })
+        .or_else(|| groups.call_status().map(Snapshot::Call))
         .unwrap_or(Snapshot::Ready);
+    let current = Shown {
+        about,
+        recording: groups.recording().map(str::to_owned),
+    };
     let tray = &mut state.tray;
-    if tray.last.as_ref() != Some(&room) {
+    if tray.last.as_ref() != Some(&current) {
         if let Some(worker) = &tray.worker {
-            worker.send(Update::Room(room.clone()));
+            worker.send(Update::Shown(current.clone()));
         } else {
             tray.alerts = GroupAlerts::Off;
-            tray.worker = Worker::start(ctx.clone(), room.clone());
+            tray.worker = Worker::start(ctx.clone(), current.clone());
         }
-        tray.last = Some(room.clone());
+        tray.last = Some(current.clone());
     }
     let now = std::time::Instant::now();
     if let Some(view) = state.session.hosting()
         && let Some(open) = view.open()
         && !open.closing
-        && !open.reconnecting
+        && open.reconnecting.is_none()
     {
         let auto = state.store.settings.close_when_empty && open.requests.is_empty();
         let change = tray
@@ -654,7 +788,7 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
             ctx.request_repaint_after(deadline.saturating_duration_since(now));
         }
         if change == Change::Close {
-            tray.notify("Room closed after five minutes without viewers.".into());
+            tray.notify("Your room closed after five minutes without viewers.".into());
             state.close_room();
             return;
         }
@@ -678,16 +812,17 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
     {
         worker.send(Update::Notify(msg));
     }
-    let (snapshot, id) = match worker.actions.try_recv() {
+    let (shown, id) = match worker.actions.try_recv() {
         Ok(Action::Unavailable) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             tray.worker = None;
             show(ctx);
             return;
         }
-        Ok(Action::Menu(snapshot, id)) => (snapshot, id),
+        Ok(Action::Menu(shown, id)) => (shown, id),
         Ok(Action::Join { code, room }) => {
-            if matches!(state.session, Session::None)
-                && state.pending_start.is_none()
+            // The toast may be old. Joining asks like any other Join when a
+            // room or a call is in the way.
+            if state.starting.is_none()
                 && state.store.settings.notify_favorites
                 && state.store.settings.favorites.contains(&code)
                 && matches!(
@@ -706,6 +841,7 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
                 && hosted.sharing_state == SharingState::Live
             {
                 state.join_room(hosted.viewer_url.clone());
+                ctx.request_repaint();
             }
             show(ctx);
             return;
@@ -714,41 +850,57 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
     };
     if let Some(next) = alert_action(state.store.settings.group_alerts, id) {
         state.set_group_alerts(next);
-        if state.alert_save.is_err() {
+        if state.settings_save.is_err() {
             show(ctx);
         }
         ctx.request_repaint();
         return;
     }
-    if id == 4 {
+    if id == OPEN {
         show(ctx);
         return;
     }
-    if let Snapshot::Call(shown) = snapshot {
-        if let Some(action) = call_action(groups.call(), shown, id) {
+    // It asks about whatever goes on by now.
+    if id == QUIT {
+        state.quit();
+        ctx.request_repaint();
+        return;
+    }
+    if id == STOP_RECORDING {
+        if shown.recording.is_some() && shown.recording == current.recording {
+            groups.stop_recording();
+            // The look at it opens there.
+            show(ctx);
+        }
+        return;
+    }
+    if let Snapshot::Call(shown) = shown.about {
+        if let Some(action) = call_action(groups.call_status(), shown, id) {
             groups.control_call(action);
             ctx.request_repaint();
         }
         return;
     }
-    if room != snapshot {
+    if current.about != shown.about {
         return;
     }
-    match (snapshot, id) {
-        (Snapshot::Ready, 5) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-        (Snapshot::Room(..), 1) => {
-            if let Session::Hosting { view, link } = &mut state.session
-                && let Some(open) = view.open()
-            {
-                link.copy(&open.viewer_url, view.sharing());
+    match (shown.about, id) {
+        (Snapshot::Watching(_), LEAVE_ROOM) => {
+            state.leave_session();
+            ctx.request_repaint();
+        }
+        (Snapshot::Room(..), COPY_LINK) => {
+            if let Session::Hosting { view, link } = &mut state.session {
+                link.copy(view);
                 ctx.request_repaint();
             }
         }
-        (Snapshot::Room(_, SharingState::Paused), 2) => state.resume_share(),
-        (Snapshot::Room(_, SharingState::Live), 2) => state.pause_share(),
-        (Snapshot::Room(..), 3) => state.stop_share(),
-        (Snapshot::Room(..), 7) => worker.send(Update::Notify(
-            "Windows could not exclude the toolbar from capture. Use tray controls.".into(),
+        (Snapshot::Room(_, SharingState::Paused), PAUSE) => state.resume_share(),
+        (Snapshot::Room(_, SharingState::Live), PAUSE) => state.pause_share(),
+        (Snapshot::Room(..), STOP_SHARING) => state.stop_share(),
+        (Snapshot::Room(..), TOOLBAR_REFUSED) => worker.send(Update::Notify(
+            "Windows would show the floating controls to your viewers. Use the tray icon instead."
+                .into(),
         )),
         _ => {}
     }
@@ -782,22 +934,39 @@ fn cleanup_only_fires_once_after_the_last_viewer_of_this_room_leaves() {
 }
 
 #[test]
+fn closing_the_window_says_what_goes_on() {
+    let room = |sharing| Snapshot::Room("ROOM1234".into(), sharing);
+    let live = room(SharingState::Live);
+    assert!(
+        live.goes_on()
+            .is_some_and(|words| words.contains("still sharing your screen"))
+    );
+    assert_eq!(live.tip(), "Clarity Share\nSharing your screen");
+    for sharing in [SharingState::Idle, SharingState::Paused] {
+        let words = room(sharing).goes_on().expect("a hint");
+        assert!(!words.contains("sharing"), "nobody sees the screen now");
+    }
+    // Its sound goes on too.
+    let watching = Snapshot::Watching("ROOM1234".into()).goes_on();
+    assert!(watching.is_some_and(|words| words.contains("leave")));
+    assert_eq!(Snapshot::Ready.goes_on(), None);
+}
+
+#[test]
 fn call_menu_only_offers_ways_to_send_less() {
     let mut call = CallStatus {
         id: uuid::Uuid::new_v4(),
         microphone: Microphone::Closed,
         sharing: false,
     };
-    assert_eq!(call_menu(call), [(LEAVE_CALL, "Leave voice")]);
+    let leave = item(LEAVE_CALL, "Leave call");
+    assert_eq!(call_menu(call), std::slice::from_ref(&leave));
     assert_eq!(
         Snapshot::Call(call).tip(),
-        "Clarity · In voice · Microphone off"
+        "Clarity Share\nIn a call, muted"
     );
     call.microphone = Microphone::Opening;
-    assert_eq!(
-        call_menu(call),
-        [(MUTE_CALL, "Mute microphone"), (LEAVE_CALL, "Leave voice")]
-    );
+    assert_eq!(call_menu(call), [item(MUTE_CALL, "Mute"), leave.clone()]);
     assert_eq!(
         call_action(Some(call), call, MUTE_CALL),
         Some(CallAction::Mute)
@@ -807,15 +976,131 @@ fn call_menu_only_offers_ways_to_send_less() {
     assert_eq!(
         call_menu(call),
         [
-            (MUTE_CALL, "Mute microphone"),
-            (STOP_SHARING, "Stop sharing"),
-            (LEAVE_CALL, "Leave voice")
+            item(MUTE_CALL, "Mute"),
+            item(STOP_SHARING, "Stop sharing"),
+            leave
         ]
     );
     assert_eq!(
         Snapshot::Call(call).tip(),
-        "Clarity · In voice · Microphone on · Sharing screen"
+        "Clarity Share\nIn a call, microphone on\nSharing your screen"
     );
+}
+
+#[cfg(test)]
+fn beside(about: &Snapshot, recording: Option<&str>) -> Shown {
+    Shown {
+        about: about.clone(),
+        recording: recording.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_recording_shows_beside_whatever_else_goes_on() {
+    let call = Snapshot::Call(CallStatus {
+        id: uuid::Uuid::new_v4(),
+        microphone: Microphone::Closed,
+        sharing: false,
+    });
+    for (about, tip, goes_on, offers) in [
+        (
+            Snapshot::Ready,
+            "Clarity Share\nRecording your screen",
+            "You're still recording your screen. Use the tray icon to stop.",
+            &["Stop recording"][..],
+        ),
+        (
+            call,
+            "Clarity Share\nIn a call, muted\nRecording your screen",
+            "You're still recording your screen. You're still in the call. Use the tray icon to \
+             mute, stop sharing or leave.",
+            &["Stop recording", "Leave call"],
+        ),
+        (
+            Snapshot::Room("room".into(), SharingState::Live),
+            "Clarity Share\nSharing your screen\nRecording your screen",
+            "You're still recording your screen. You're still sharing your screen. Use the tray \
+             icon to pause or stop.",
+            &[
+                "Stop recording",
+                "Stop sharing",
+                "Pause",
+                "Show floating controls",
+                "Copy invite link",
+            ],
+        ),
+    ] {
+        let shown = beside(&about, Some("one"));
+        assert_eq!(shown.tip(), tip);
+        assert_eq!(shown.goes_on().as_deref(), Some(goes_on));
+        let [now, ..] = shown.menu(GroupAlerts::Off, false);
+        let labels: Vec<_> = now.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, offers);
+        // Without it nothing says so.
+        let without = beside(&about, None);
+        assert_eq!(without.tip(), about.tip());
+        assert_eq!(without.goes_on().as_deref(), about.goes_on());
+    }
+}
+
+#[test]
+fn the_menu_speaks_of_what_goes_on_then_of_messages_then_of_the_app() {
+    let shown = |snapshot: &Snapshot, alerts, toolbar| -> Vec<String> {
+        let parts = beside(snapshot, None).menu(alerts, toolbar);
+        let parts = parts.iter().filter(|part| !part.is_empty());
+        let words = |part: &Vec<Item>| {
+            let words = part.iter().map(|item| match item.checked {
+                true => format!("✓ {}", item.label),
+                false => item.label.clone(),
+            });
+            words.collect::<Vec<_>>().join(", ")
+        };
+        parts.map(words).collect()
+    };
+    const APP: &str = "Open Clarity Share, Quit Clarity Share";
+    use GroupAlerts::*;
+    let ready = Snapshot::Ready;
+    assert_eq!(shown(&ready, Off, false), [APP]);
+    assert_eq!(
+        shown(&ready, Enabled, false),
+        ["✓ Notify me of new messages", APP]
+    );
+    assert_eq!(
+        shown(&ready, Quiet, false),
+        ["Notify me of new messages", APP]
+    );
+    let room = |sharing| Snapshot::Room("room".into(), sharing);
+    for (sharing, toolbar, now) in [
+        (SharingState::Idle, false, "Copy invite link"),
+        (
+            SharingState::Live,
+            false,
+            "Stop sharing, Pause, Show floating controls, Copy invite link",
+        ),
+        (
+            SharingState::Paused,
+            true,
+            "Stop sharing, Resume, Hide floating controls, Copy invite link",
+        ),
+    ] {
+        assert_eq!(shown(&room(sharing), Off, toolbar), [now, APP]);
+    }
+    let watching = Snapshot::Watching("room".into());
+    assert_eq!(shown(&watching, Off, false), ["Leave room", APP]);
+}
+
+#[test]
+fn the_icon_says_the_same_as_the_title_bar() {
+    let room = |sharing| Snapshot::Room("room".into(), sharing).tip();
+    assert_eq!(Snapshot::Ready.tip(), "Clarity Share");
+    assert_eq!(
+        room(SharingState::Live),
+        "Clarity Share\nSharing your screen"
+    );
+    assert_eq!(room(SharingState::Paused), "Clarity Share\nShare paused");
+    assert_eq!(room(SharingState::Idle), "Clarity Share\nYour room is open");
+    let watching = Snapshot::Watching("room".into());
+    assert_eq!(watching.tip(), "Clarity Share\nIn a room");
 }
 
 #[test]
@@ -856,15 +1141,15 @@ fn tray_commands_follow_their_own_call_through_changes_but_never_a_later_one() {
         call_action(Some(stopped), shown, LEAVE_CALL),
         Some(CallAction::Leave)
     );
-    for id in [1, 2, 5, 6, 7] {
+    for id in [COPY_LINK, PAUSE, QUIT, TOOLBAR, TOOLBAR_REFUSED] {
         assert_eq!(call_action(Some(shown), shown, id), None);
     }
 }
 
 fn alert_action(mode: GroupAlerts, id: i32) -> Option<GroupAlerts> {
     match (mode, id) {
-        (GroupAlerts::Enabled, 8) => Some(GroupAlerts::Quiet),
-        (GroupAlerts::Quiet, 9) => Some(GroupAlerts::Enabled),
+        (GroupAlerts::Enabled, QUIET) => Some(GroupAlerts::Quiet),
+        (GroupAlerts::Quiet, NOTIFY) => Some(GroupAlerts::Enabled),
         _ => None,
     }
 }
@@ -872,9 +1157,15 @@ fn alert_action(mode: GroupAlerts, id: i32) -> Option<GroupAlerts> {
 #[test]
 fn stale_tray_commands_cannot_enable_alerts_or_reverse_a_newer_choice() {
     use GroupAlerts::*;
-    assert_eq!(alert_action(Enabled, 8), Some(Quiet));
-    assert_eq!(alert_action(Quiet, 9), Some(Enabled));
-    for (mode, id) in [(Off, 8), (Off, 9), (Quiet, 8), (Enabled, 9), (Enabled, 4)] {
+    assert_eq!(alert_action(Enabled, QUIET), Some(Quiet));
+    assert_eq!(alert_action(Quiet, NOTIFY), Some(Enabled));
+    for (mode, id) in [
+        (Off, QUIET),
+        (Off, NOTIFY),
+        (Quiet, QUIET),
+        (Enabled, NOTIFY),
+        (Enabled, OPEN),
+    ] {
         assert_eq!(alert_action(mode, id), None);
     }
 }

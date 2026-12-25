@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub(super) struct Session {
-    id: Uuid,
+    pub(super) id: Uuid,
     pub(super) end: CancellationToken,
 }
 impl Session {
@@ -181,7 +181,9 @@ impl Voice {
             seats: Mutex::default(),
             budget: Arc::new(Semaphore::new(TASK_BUDGET)),
             unconfirmed_evictions: AtomicU64::new(0),
+            // Plain HTTP on loopback, so no certificates are loaded.
             client: reqwest::Client::builder()
+                .tls_built_in_root_certs(false)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_millis(650))

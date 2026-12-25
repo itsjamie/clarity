@@ -34,6 +34,20 @@ it('recovers on a still picture that sends too few packets for a loss rate', () 
   expect(interval({ ...before, timestamp: 2100, packetsReceived: 40 }, before).quiet).toBeUndefined();
 });
 
+it('takes no packet for lost that was sent again, unless the connection is too narrow', () => {
+  const before = { timestamp: 100, ssrc: 1, packetsReceived: 0, packetsLost: 0, bytesReceived: 0 };
+  const after = (packetsReceived: number, packetsLost: number, retransmittedPacketsReceived?: number) =>
+    interval({ ...before, timestamp: 2100, packetsReceived, packetsLost, retransmittedPacketsReceived }, before);
+  expect(after(92, 8, 8).loss).toBe(0);
+  expect(after(92, 8, 3).loss).toBe(0.05);
+  expect(after(92, 8, 20).loss).toBe(0);
+  // Not every browser tells.
+  expect(after(92, 8).loss).toBe(0.08);
+  expect(after(80, 20, 20).loss).toBe(0.2);
+  expect(after(3, 1, 1).quiet).toBe('clean');
+  expect(after(3, 1).quiet).toBeUndefined();
+});
+
 it('protects speech even without video samples and preserves manual savings', () => {
   const pressure = { kind: 'sample', speech: true } as const;
   const limited = adapt(auto, pressure);

@@ -18,3 +18,16 @@ it('bounds subscriptions, retires lost tracks and ignores late controls', () => 
   expect(closed.kind).toBe('closed');
   expect(watch(closed,'a')).toBe(closed);
 });
+
+it('puts a screen in the place of the one that makes room for it', () => {
+  const available = ['a', 'b', 'c'];
+  const swap = (state: Viewing, id: string, instead: string) => viewing(state, { kind: 'watch', id, instead, available });
+  const two: Viewing = { kind: 'watching', ids: ['a', 'b'] };
+  expect(swap(two, 'c', 'a')).toEqual({ kind: 'watching', ids: ['c', 'b'] });
+  expect(swap(two, 'c', 'b')).toEqual({ kind: 'watching', ids: ['a', 'c'] });
+  expect(swap(two, 'b', 'a')).toBe(two);
+  expect(swap(two, 'gone', 'a')).toBe(two);
+  // The other one ended while the question was open.
+  expect(swap({ kind: 'watching', ids: ['b'] }, 'c', 'a')).toEqual({ kind: 'watching', ids: ['b', 'c'] });
+  expect(swap(two, 'c', 'old')).toBe(two);
+});

@@ -1,8 +1,5 @@
-export const MINIMUM_VIEWERS = 1;
 export const MAXIMUM_VIEWERS = 10;
-export const PUBLIC_ROOM_VIEWERS = 10;
 export const DEFAULT_APPROVAL_VIEWERS = 4;
 
-export function isValidViewerLimit(value: number): boolean {
-  return Number.isInteger(value) && value >= MINIMUM_VIEWERS && value <= MAXIMUM_VIEWERS;
-}
+/** How many people a room can let in. */
+export const VIEWER_LIMITS = Array.from({ length: MAXIMUM_VIEWERS }, (_, index) => index + 1);

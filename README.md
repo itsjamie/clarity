@@ -16,18 +16,18 @@
   <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-7c3aed">
 </p>
 
-![Clarity Share showing the room setup and distraction-free viewer](docs/assets/clarity-share-hero.png)
+![The desktop app: the screen of a friend in a call, and behind it the chat of the group](docs/assets/clarity-share-hero.png)
 
 Clarity Share is an open-source screen-sharing application for one presenter and up to ten viewers. It is designed for detailed text, design work, code, and motion that should remain legible after it leaves your screen.
 
 There is nothing for viewers to install and no meeting UI to work around. Send an expiring link; the viewer opens a focused, full-window canvas containing your share and only the controls they need.
 
-> Present from a supported browser, the native desktop app or the CLI. Viewers can join in a browser without installing software. Optional device identities enable contacts, presence and friends-only rooms. Guest chat travels over the peer data channel. Optional [private group text channels](docs/GROUPS.md#text-channels) retain history on the server.
+> Present from a supported browser, the native desktop app or the CLI. Viewers can join in a browser without installing software. Optional device identities enable contacts, presence and friends-only rooms. Guest chat travels over the peer data channel. Optional [private groups](#private-groups) keep their messages on the server.
 
 ## Why Clarity Share?
 
 - **Detail-first capture.** Text and Motion modes target different frame-rate and bitrate profiles, with selectable 2560 x 1440 (default) or 3840 x 2160 capture targets and up to 60 FPS where the browser, source, and network allow it.
-- **A viewer made for the content.** Fit, zoom, fullscreen, volume, and diagnostics stay out of the way until needed.
+- **A viewer made for the content.** Picture size, full screen, volume and stats stay out of the way until needed.
 - **Independent quality per viewer.** Every admitted viewer gets a dedicated peer connection, encoding profile, stats collector, adaptation controller, and recovery path.
 - **Access that expires.** Rooms last from one to eight hours, accept one to ten viewers, and can admit anyone with the link, require presenter approval or restrict admission to selected friend codes.
 - **Privacy you can reason about.** Media travels browser-to-browser when possible, falling back to your own TURN relay when direct connectivity fails. The application server never ingests media.
@@ -62,6 +62,16 @@ System audio is included only when the browser and selected source provide it. G
 | Live upload history and per-viewer stats | Direct/relay path and stream diagnostics | Health and readiness endpoints |
 | Approve, reject, remove, or recover viewers | Optional display name | Structured, secret-redacted logs |
 | Change source without rebuilding the room | Signaling and media reconnection | Docker Compose for one Linux VPS |
+
+## Private groups
+
+A server can also host private groups of up to 32 friends, in the browser and in the desktop app:
+
+- **Text channels and direct messages** with replies, mentions, reactions, GIFs, pictures, voice messages, videos and recordings of your screen.
+- **Voice channels** in which several people can share their screens at once. Everybody joins muted. They need a [LiveKit server](docs/VOICE-LAB.md#opt-in-clarity-integration) of your own.
+- **Getting in with a link.** An invitation works once, for one person. A QR code links your other devices.
+
+Groups are off until the operator [turns them on](docs/GROUPS.md#first-group). The operator can read what is written there and open the files.
 
 ## Quick start
 
@@ -99,11 +109,11 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Vite proxies API and WebSoc
 
 ### Native client on Windows
 
-Install the x64 MSIX and launch **Clarity Share** from Start. The package includes the Visual C++ runtime. Clarity checks for a separate GStreamer 1.28+ MSVC x64 installation. If needed, choose **Download and install** to verify and open the official Windows installer (541 MB), or **Select existing installation** and choose gstreamer-1.0-0.dll in the bin folder of a trusted installation. Complete the installer to continue. A development MSIX requires trust in its accompanying public signing certificate on the test machine. See [Windows packaging and release tests](docs/WINDOWS-RELEASE.md).
+Install the x64 MSIX and launch **Clarity Share** from Start. The package includes the Visual C++ runtime. Clarity uses a GStreamer 1.28 or newer (MSVC x64) installation when it finds one. Otherwise choose **Download and install**: Clarity downloads the official package (541 MB), verifies it and keeps a private copy for your account (352 MB), without an administrator password and without changing anything else on the PC. A development MSIX requires trust in its accompanying public signing certificate on the test machine. See [Windows packaging and release tests](docs/WINDOWS-RELEASE.md).
 
 To build the native desktop client (`clarity-gui`) and CLI from source on Windows 10 1903 or newer, use the MSVC Rust toolchain.
 
-1. Install GStreamer 1.24 or newer for MSVC x86_64, including the development files. `winget install gstreamerproject.gstreamer` installs to `C:\Program Files\gstreamer\1.0\msvc_x86_64` and ships `pkg-config.exe`.
+1. Install GStreamer 1.28 or newer for MSVC x86_64, including the development files. `winget install gstreamerproject.gstreamer` installs to `C:\Program Files\gstreamer\1.0\msvc_x86_64` and ships `pkg-config.exe`.
 2. Point the build at it and put its DLLs on `PATH` (in PowerShell):
 
    ```powershell
@@ -115,19 +125,19 @@ To build the native desktop client (`clarity-gui`) and CLI from source on Window
 
    The GStreamer `bin` folder must also be on `PATH` when `clarity-gui.exe` runs outside this shell.
 
-In **Settings → Quick Share**, enable the shortcut (default **Ctrl+Alt+Shift+S**). Choose a key combination and the primary display, a specific display, or the active window. Press the shortcut with Clarity running, then paste the copied invite into your conversation. Anyone with the link can watch a new Quick Share room. During an existing room the shortcut copies its current invite and preserves access settings. Use the Windows tray icon to copy, pause, resume or stop sharing. Stopping keeps the room open. Close the room in Clarity to end it for everyone.
+In **Settings → Quick Share**, turn on **Use Quick Share** (the shortcut starts as **Ctrl+Alt+Shift+S**). Choose a key combination and the primary display, a specific display, or the active window. Press the shortcut with Clarity running, then paste the copied invite into your conversation. Anyone with the link can watch a new Quick Share room. In an open room the shortcut copies the invite again and keeps who can watch. Once nothing is shared there, it shares again. Use the Windows tray icon to copy, pause, resume or stop sharing. Stopping keeps the room open. Close the room in Clarity to end it for everyone. Closing the window leaves Clarity running in the tray. Quit it from there, or turn that off in **Settings → Startup and window**.
 
-On Windows, Quick Share settings also offer optional startup in the tray, viewer notifications and automatic room closure five minutes after the last viewer leaves. With Quick Share enabled, **Ctrl+Alt+Shift+F10** stops an active share and keeps the room open. The tray menu can show floating controls during a share. Before opening a room you can select one application's audio and run a two-second local sound check. Enable HDR tone mapping for supported Windows capture sources.
+Other settings on Windows help to share without the window. **Startup and window** starts Clarity in the tray when you sign in. **Notifications** tells you when somebody asks to join your room, joins or leaves it, or starts watching. **Screen sharing** closes a room five minutes after the last person leaves and adjusts the colors of HDR displays. With Quick Share enabled, **Ctrl+Alt+Shift+F10** stops an active share and keeps the room open. The tray menu can show floating controls during a share. Before opening a room you can select one application's audio and run a two-second local sound check.
 
-Pin a friend with the star in the sidebar. Right-click their name to copy a share request, then paste it into your chat. You can opt in to notifications when pinned friends go live.
+Right-click a friend in the sidebar of Home to pin them, or to copy a share request that you paste into your chat. You can opt in to notifications when pinned friends go live.
 
-Click the shared video in the Windows or web viewer to inspect a detail at 1:1. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds or **Shift-drag** to draw a temporary trail. Use Data saver in viewer diagnostics to request lower video quality just for your connection. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can disable this notification in Quick Share settings. Expand **Advanced video** to check or refresh encoder availability.
+Click the shared video in the desktop or web viewer to inspect a detail at its actual size. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds or **Shift-drag** to draw a temporary trail. In the desktop app **F11** fills the display and **Open in a window** gives the video a window of its own. Turn on **Save bandwidth** under **Picture quality** there, or in the Stats of the web viewer, to request lower video quality just for your connection. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can turn this notification off under **Settings → Notifications**. **Settings → Video** shows which formats this computer can send and lets you put the best one first. After you installed a graphics driver or a codec, **Check again** finds it without a restart.
 
 How Windows differs from Linux:
 
-- **Picking a source.** Windows has no system screen-share picker, so "Share my screen" opens Clarity's own list of displays and windows. Capture uses Windows Graphics Capture (`d3d11screencapturesrc`). The CLI shares the primary display.
+- **Picking a source.** Windows has no system screen-share picker, so **Share screen** opens Clarity's own list of displays and windows. A click chooses, and **Start sharing** shares it. Capture uses Windows Graphics Capture (`d3d11screencapturesrc`). The CLI shares the primary display.
 - **System audio** works as on Linux: each application that is playing is captured separately (Windows process loopback, which needs Windows 11 or build 20348+), voice chat stays out by default, and applications that start playing mid-share join within half a second. Process loopback captures a whole process tree, so an application that launched an excluded one (Discord started from Steam, say) is left out too rather than risk carrying the call. On older Windows 10 builds the share is silent instead of falling back to the full output mix; `clarity present --all-audio` shares everything.
-- **Audio scope.** Before picking a source, the desktop picker lists currently eligible applications and exclusions. Refresh updates the list. The room creation dialog offers an explicit full-output mix, including calls. This choice applies to that room.
+- **Audio scope.** The picker of a room says which applications' sound goes along. **Look again** updates that. The room creation dialog offers an explicit full-output mix, including calls. This choice applies to that room.
 - **AV1 encoding.** Clarity prefers NVENC AV1. Group sharing probes the hardware encoder and falls back to software VP8. Guest rooms support software VP9 and VP8 as fallbacks.
 - **Video playback** renders through the egui texture path. The native video overlay (`CLARITY_NATIVE_VIDEO`) is Wayland-only.
 - **Local state** lives in `%LOCALAPPDATA%\Clarity` unless `CLARITY_CONFIG_DIR` is set.
@@ -188,7 +198,7 @@ This design does not provide verified viewer identity or application-layer end-t
 - Relayed sessions consume VPS ingress and egress and add latency.
 - Presentation requires a supported desktop browser or the native Linux or Windows client. Mobile browsers may view, but are not part of the tested support matrix.
 - Resolution, frame rate, codecs, hardware encoding, and system audio depend on the browser, operating system, source, and network.
-- Optional [private groups](docs/GROUPS.md) persist memberships, channel names and moderation data in SQLite. Guest rooms still expire. Experimental browser group voice requires a [private LiveKit server](docs/VOICE-LAB.md). The SFU can access audio. There is no recording, remote control or server-side transcoding.
+- Optional [private groups](docs/GROUPS.md) keep memberships, the names of members and their devices, channels, messages and moderation data in SQLite, and files for up to seven days. Guest rooms still expire. Experimental browser group voice requires a [private LiveKit server](docs/VOICE-LAB.md). The SFU can access audio and shared screens. There is no recording of calls, no remote control and no server-side transcoding.
 
 ## Development
 

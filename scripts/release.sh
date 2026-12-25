@@ -102,7 +102,8 @@ case "$1" in
     cargo build --release --locked -p clarity-desktop -p clarity-client --bins
     linux="clarity-clients-$release-linux-amd64.tar.gz"
     tar --sort=name --mtime="@$(git show -s --format=%ct HEAD)" --owner=0 --group=0 --numeric-owner \
-      -cf - LICENSE README.md -C target/release clarity clarity-gui | gzip -n > "$candidate/$linux"
+      -cf - LICENSE README.md -C target/release clarity clarity-gui \
+      -C "$PWD/crates/clarity-protocol/data" gemoji-LICENSE.txt | gzip -n > "$candidate/$linux"
     bash scripts/check-linux-clients.sh "$candidate/$linux"
     echo "$sha" > "$candidate/COMMIT"
     echo "$image" > "$candidate/IMAGE"

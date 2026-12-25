@@ -269,12 +269,33 @@ pub enum RoomCommand {
     },
     /// Checks a presenter credential without creating or touching a session.
     /// Used by the presence channel to prove a hosting announcement comes
-    /// from the room's presenter.
+    /// from the room's presenter. The answer is who may hear of the room, or
+    /// `None` for a wrong credential.
     VerifyPresenter {
         credential: SecretString,
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<Option<Audience>>,
     },
     Shutdown,
+}
+
+/// Which friends of its presenter may hear that a room is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Audience {
+    /// All of them. The room lets them in, or lets them ask.
+    Friends,
+    /// The codes on the list of a friends-only room. It turns everybody else
+    /// away, so nobody else is told.
+    Listed(HashSet<String>),
+}
+
+impl Audience {
+    #[must_use]
+    pub fn includes(&self, code: &str) -> bool {
+        match self {
+            Self::Friends => true,
+            Self::Listed(codes) => codes.contains(code),
+        }
+    }
 }
 
 /// A peer's signaling link: whether a live transport connection can carry
@@ -690,6 +711,13 @@ impl RoomState {
             &self.presenter_digest,
             &self.secrets.presenter_digest(credential),
         )
+    }
+
+    fn audience(&self) -> Audience {
+        match self.access_policy {
+            RoomAccessPolicy::Public | RoomAccessPolicy::ApprovalRequired => Audience::Friends,
+            RoomAccessPolicy::FriendsOnly => Audience::Listed(self.allowed_friend_codes.clone()),
+        }
     }
 
     fn authenticate_presenter(
@@ -1811,7 +1839,7 @@ async fn run_room_actor(
                     }
                     RoomCommand::Snapshot { reply } => { let _ = reply.send(room.snapshot(now)); }
                     RoomCommand::VerifyPresenter { credential, reply } => {
-                        let _ = reply.send(room.verify_presenter(&credential));
+                        let _ = reply.send(room.verify_presenter(&credential).then(|| room.audience()));
                     }
                     RoomCommand::Shutdown => room.close(now, false),
                 }
@@ -2428,6 +2456,21 @@ mod tests {
                 .and_then(|peer| peer.friend_code.as_deref()),
             Some("clr-AAAA-AAAA")
         );
+    }
+
+    #[test]
+    fn only_friends_a_room_lets_in_or_lets_ask_may_hear_of_it() {
+        for (policy, others) in [
+            (RoomAccessPolicy::Public, true),
+            (RoomAccessPolicy::ApprovalRequired, true),
+            (RoomAccessPolicy::FriendsOnly, false),
+        ] {
+            let (mut room, ..) = fixture_with_policy(policy);
+            room.allowed_friend_codes = HashSet::from(["clr-AAAA-AAAA".to_owned()]);
+            let audience = room.audience();
+            assert!(audience.includes("clr-AAAA-AAAA"), "{policy:?}");
+            assert_eq!(audience.includes("clr-BBBB-BBBB"), others, "{policy:?}");
+        }
     }
 
     #[test]

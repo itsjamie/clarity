@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GifPage",
+  "type": "object",
+  "properties": {
+    "gifs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Gif"
+      }
+    },
+    "next": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "gifs"
+  ],
+  "$defs": {
+    "Gif": {
+      "type": "object",
+      "properties": {
+        "height": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "still": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "title",
+        "width",
+        "height",
+        "still"
+      ]
+    }
+  }
+}

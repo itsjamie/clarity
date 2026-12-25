@@ -114,7 +114,7 @@ async fn fifteen_writers_retain_every_acknowledged_message_once_after_restart() 
     std::fs::remove_file(path).unwrap();
 }
 
-async fn enroll(
+pub(super) async fn enroll(
     server: &TestServer,
     identities: &[Identity],
 ) -> (Vec<ClientWebSocket>, String, String) {

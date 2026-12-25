@@ -10,10 +10,15 @@
 #   ./shot.sh room friends          # just these, into ./shots/
 #   OUT=/tmp/x ./shot.sh home.palette
 #
-# Scene tokens (dot/comma/space separated, order-independent):
-#   screens   home room friends settings onboarding
-#   overlays  palette theatre motion text
-# e.g. "room.theatre", "home.palette"
+# Scene tokens, with dots between them. Each one changes what the ones before
+# it show:
+#   screens   home room friends groups settings onboarding
+#   settings  the name of a section, such as quick-share or screen-sharing
+#   overlays  palette create join busy theatre
+# e.g. "room.theatre", "home.palette", "settings.quick-share"
+#
+# CLARITY_SEED_DEMO=1 adds people, groups and a call without a server. SCENES in
+# src/group_demo.rs lists the tokens for their views, such as "groups.call".
 
 set -euo pipefail
 cd "$(dirname "$0")"

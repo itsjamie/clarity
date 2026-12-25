@@ -1,5 +1,7 @@
 //! One authenticated socket per selected device and group account.
-use super::{PresenceConfig, Pulse, authenticate_with_limits, group_reply};
+use super::{
+    Answer, NoSocket, PresenceConfig, Pulse, Socket, authenticate_with_limits, group_reply,
+};
 use clarity_protocol::{
     GroupCommand, GroupError, GroupReply, GroupResponse, GroupResult, GroupSnapshot,
 };
@@ -50,17 +52,32 @@ impl<T> Handoff<T> {
     }
 }
 
+/// Why a session is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// The server has no groups. They work once its owner turns them on.
+    NotEnabled,
+    Closed(GroupError),
+}
+
+impl From<GroupError> for SessionEnd {
+    fn from(error: GroupError) -> Self {
+        Self::Closed(error)
+    }
+}
+
 /// One outstanding command at a time. The worker owns the authenticated
 /// socket. While idle it pings, so a connection that died without closing
 /// ends the session and lets alerts reconnect. Dropping the handle cancels even a pending dial or write.
 /// Notifications only wake the owner, never publish data from a prior socket.
 pub struct GroupSession {
+    told: watch::Receiver<Told>,
     roster: watch::Receiver<Option<Vec<GroupSnapshot>>>,
     preview: watch::Receiver<Option<Vec<GroupSnapshot>>>,
     promotion: Option<oneshot::Receiver<Vec<GroupSnapshot>>>,
     sender: mpsc::Sender<Request>,
     worker: JoinHandle<()>,
-    ended: Shared<oneshot::Receiver<GroupError>>,
+    ended: Shared<oneshot::Receiver<SessionEnd>>,
 }
 
 /// The latest value if it is new, even after the worker has ended.
@@ -76,7 +93,83 @@ impl Drop for GroupSession {
     }
 }
 
+/// Each socket starts Waiting. Its matching command replies select Allowed,
+/// Restricted or Legacy (permission omitted). Linked devices stay Restricted.
+/// Pushes never change permission. Dropping the socket retires all states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Creation {
+    Waiting,
+    Allowed,
+    Restricted,
+    Legacy,
+}
+impl Creation {
+    fn reply(linked: bool, permission: Option<bool>) -> Self {
+        match (linked, permission) {
+            (true, _) | (_, Some(false)) => Self::Restricted,
+            (false, Some(true)) => Self::Allowed,
+            (false, None) => Self::Legacy,
+        }
+    }
+}
+
+/// What the answers on this socket say about the server beside their results.
+#[derive(Clone, Copy)]
+struct Told {
+    creation: Creation,
+    links: bool,
+}
+
+impl Told {
+    const NOTHING: Self = Self {
+        creation: Creation::Waiting,
+        links: false,
+    };
+}
+
+#[cfg(test)]
 impl GroupSession {
+    /// A session for the tests of a call. It renews access to the channel and
+    /// answers nothing else.
+    pub(crate) fn stand_in(ice: clarity_protocol::IceConfiguration) -> Self {
+        let (sender, mut requests) = mpsc::channel::<Request>(1);
+        let (_, roster) = watch::channel(None);
+        let (_, told) = watch::channel(Told::NOTHING);
+        let (_, ended) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            while let Some((GroupCommand::RefreshVoice, reply)) = requests.recv().await {
+                let _ = reply.send(Ok(GroupReply::VoiceRefreshed {
+                    ice: ice.clone(),
+                    server_timestamp: String::new(),
+                }));
+            }
+        });
+        Self {
+            told,
+            preview: roster.clone(),
+            promotion: None,
+            roster,
+            sender,
+            worker,
+            ended: ended.shared(),
+        }
+    }
+}
+
+impl GroupSession {
+    pub fn show_create_group(&self) -> bool {
+        matches!(
+            self.told.borrow().creation,
+            Creation::Allowed | Creation::Legacy
+        )
+    }
+
+    /// The server knows links into groups and codes for devices. It says so
+    /// with its first answer, and an older one never does.
+    pub fn links(&self) -> bool {
+        self.told.borrow().links
+    }
+
     pub fn start(
         rt: &Handle,
         config: PresenceConfig,
@@ -106,6 +199,7 @@ impl GroupSession {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(1);
         let (updates, roster) = watch::channel(None);
+        let (tell, told) = watch::channel(Told::NOTHING);
         let (handoff, promotion) = if alerts {
             let (tx, rx) = oneshot::channel();
             (Handoff::Opening(tx), Some(rx))
@@ -116,13 +210,14 @@ impl GroupSession {
         let worker = rt.spawn(async move {
             // Spawned workers do not inherit the caller's trace suppression.
             // Group frames contain invitation, recovery and voice credentials.
-            let reason = serve(config, primary, receiver, updates, &wake, handoff)
+            let reason = serve(config, primary, receiver, updates, &wake, handoff, tell)
                 .with_subscriber(tracing::subscriber::NoSubscriber::default())
                 .await;
             let _ = finish.send(reason);
             wake();
         });
         Self {
+            told,
             preview: roster.clone(),
             promotion,
             roster,
@@ -166,25 +261,51 @@ impl GroupSession {
     }
 
     pub async fn closed(&self) -> GroupError {
-        self.ended.clone().await.unwrap_or(GroupError::Unavailable)
+        match self.ended.clone().await {
+            Ok(SessionEnd::Closed(error)) => error,
+            Ok(SessionEnd::NotEnabled) | Err(_) => GroupError::Unavailable,
+        }
+    }
+
+    /// Why it is over, once it is. Everything the worker sent has arrived
+    /// by then.
+    pub fn ended(&self) -> Option<SessionEnd> {
+        let lost = SessionEnd::Closed(GroupError::Unavailable);
+        Some(self.ended.clone().now_or_never()?.unwrap_or(lost))
     }
 }
 
 async fn serve(
     mut config: PresenceConfig,
     primary: Option<[u8; 32]>,
+    requests: mpsc::Receiver<Request>,
+    updates: watch::Sender<Option<Vec<GroupSnapshot>>>,
+    wake: &(impl Fn() + Sync),
+    handoff: Handoff<oneshot::Sender<Vec<GroupSnapshot>>>,
+    tell: watch::Sender<Told>,
+) -> SessionEnd {
+    let alerts = matches!(handoff, Handoff::Opening(_));
+    config.url.push_str("?watch=roster&archives=1");
+    let socket = match timeout(DEADLINE, authenticate_with_limits(config, None, alerts)).await {
+        Ok(Ok(socket)) => socket,
+        Ok(Err(NoSocket::NotEnabled)) => return SessionEnd::NotEnabled,
+        Ok(Err(NoSocket::Unavailable)) | Err(_) => return GroupError::Unavailable.into(),
+    };
+    answer(socket, primary, requests, updates, wake, handoff, tell)
+        .await
+        .into()
+}
+
+/// Carries commands and pushes until the socket ends, and says why it did.
+async fn answer(
+    mut socket: Socket,
+    primary: Option<[u8; 32]>,
     mut requests: mpsc::Receiver<Request>,
     updates: watch::Sender<Option<Vec<GroupSnapshot>>>,
     wake: &(impl Fn() + Sync),
     mut handoff: Handoff<oneshot::Sender<Vec<GroupSnapshot>>>,
+    tell: watch::Sender<Told>,
 ) -> GroupError {
-    let alerts = matches!(handoff, Handoff::Opening(_));
-    config.url.push_str("?watch=roster&archives=1");
-    let Ok(Some(mut socket)) =
-        timeout(DEADLINE, authenticate_with_limits(config, None, alerts)).await
-    else {
-        return GroupError::Unavailable;
-    };
     let mut pulse = Pulse::new();
     for id in 1..=u32::MAX {
         let (command, mut reply) = loop {
@@ -202,6 +323,7 @@ async fn serve(
                         let Ok(GroupResponse {
                             request_id: 0,
                             result: GroupResult::Ok { reply: GroupReply::Snapshot { groups } },
+                            ..
                         }) = serde_json::from_str(&text) else {
                             return GroupError::Unavailable;
                         };
@@ -230,7 +352,15 @@ async fn serve(
             result = timeout(DEADLINE, group_reply(&mut socket, primary, id, command,Some(&push))) => result,
         };
         let result = match result {
-            Ok(Ok(reply)) => reply,
+            Ok(Ok(Answer {
+                result,
+                can_create,
+                links,
+            })) => {
+                let creation = Creation::reply(primary.is_some(), can_create);
+                tell.send_replace(Told { creation, links });
+                result
+            }
             Ok(Err(reason)) => {
                 if reason == GroupError::Forbidden {
                     let _ = reply.send(Err(reason));
@@ -284,4 +414,13 @@ mod tests {
         assert_eq!(unseen(&mut roster), Some(Some(1)));
         assert_eq!(unseen(&mut roster), None);
     }
+}
+#[test]
+fn creation_permission_is_scoped_to_the_primary_socket() {
+    for permission in [None, Some(true), Some(false)] {
+        assert_eq!(Creation::reply(true, permission), Creation::Restricted);
+    }
+    assert_eq!(Creation::reply(false, None), Creation::Legacy);
+    assert_eq!(Creation::reply(false, Some(false)), Creation::Restricted);
+    assert_eq!(Creation::reply(false, Some(true)), Creation::Allowed);
 }

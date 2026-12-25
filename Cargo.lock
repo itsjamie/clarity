@@ -932,6 +932,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "futures-util",
+ "harfrust",
  "image",
  "png 0.17.16",
  "raw-window-handle",
@@ -939,10 +940,13 @@ dependencies = [
  "resvg",
  "secrecy",
  "serde_json",
+ "skrifa",
  "time",
  "tokio",
+ "unicode-segmentation",
  "url",
  "uuid",
+ "vello_cpu",
  "windows",
  "windows-sys 0.61.2",
  "winit",
@@ -979,11 +983,15 @@ dependencies = [
  "anyhow",
  "dirs",
  "eframe",
+ "egui",
+ "egui_extras",
+ "png 0.17.16",
  "reqwest",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]
@@ -1020,6 +1028,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "ts-rs",
+ "unicode-general-category",
+ "url",
 ]
 
 [[package]]
@@ -2038,6 +2048,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "log",
  "peniko",
+ "png 0.18.1",
  "skrifa",
  "smallvec",
  "vello_common",
@@ -2558,12 +2569,23 @@ dependencies = [
  "byteorder-lite",
  "color_quant",
  "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png 0.18.1",
  "tiff",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error 2.0.1",
 ]
 
 [[package]]
@@ -3108,6 +3130,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "num_threads"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -5147,7 +5178,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e1d5e639ff6bab73cb6885cc7e7b1de96c3f32c68ec55f3952614bec1092244"
 dependencies = [
  "deranged",
+ "libc",
  "num-conv",
+ "num_threads",
  "powerfmt",
  "serde_core",
  "time-core",
@@ -5734,6 +5767,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
+ "png 0.18.1",
  "smallvec",
  "thiserror 2.0.19",
 ]
@@ -5747,6 +5781,7 @@ dependencies = [
  "bytemuck",
  "glifo",
  "hashbrown 0.17.1",
+ "png 0.18.1",
  "vello_common",
 ]
 

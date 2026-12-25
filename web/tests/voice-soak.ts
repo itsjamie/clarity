@@ -3,6 +3,7 @@ import { appendFile, readdir, stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { channelRow, composer, messages, messageWith, sendButton, showCall } from './groups-helper';
 
 // Keep peer identifiers in the renderer. The report contains aggregate
 // counters only, never signaling, candidate addresses, names or messages.
@@ -88,9 +89,8 @@ export async function sustainCall(peers: Page[], group: string, seconds: number)
   const folder = '../target/voice-lab/mixed-' + id;
   const log = folder + '/samples.jsonl';
   const chats = await Promise.all(peers.slice(3, 5).map(async page => {
-    const region = page.getByRole('region', { name: group });
-    await region.getByRole('button', { name: 'Open general' }).click();
-    return region.getByRole('region', { name: 'Messages in general' });
+    await channelRow(page, group, 'general').click();
+    return messages(page);
   }));
   const interval = seconds < 300 ? 10 : 60;
   let last: Awaited<ReturnType<typeof sample>>[] = [];
@@ -116,10 +116,10 @@ export async function sustainCall(peers: Page[], group: string, seconds: number)
     if (elapsed >= nextPost) {
       const text = 'Endurance check ' + ++posts;
       try {
-        await chats[0]!.getByRole('textbox', { name: 'Message', exact: true }).fill(text, { timeout: 5000 });
+        await composer(chats[0]!).fill(text, { timeout: 5000 });
         const sent = performance.now();
-        await chats[0]!.getByRole('button', { name: 'Send', exact: true }).click({ timeout: 5000 });
-        await expect(chats[1]!.getByText(text, { exact: true })).toBeVisible({ timeout: 15_000 });
+        await sendButton(chats[0]!).click({ timeout: 5000 });
+        await expect(messageWith(chats[1]!, text)).toBeVisible({ timeout: 15_000 });
         messageMs = Math.round(performance.now() - sent);
       } catch {
         healthy = false;
@@ -147,4 +147,5 @@ export async function sustainCall(peers: Page[], group: string, seconds: number)
     await sleep(Math.max(1000, 2 + (Math.min(seconds, ++tick * interval) * 1000) - (performance.now() - start)));
   }
   expect(failures, 'mixed media samples with missing delivery, unexpected recovery or suspension').toBe(0);
+  await Promise.all(peers.slice(3, 5).map(showCall));
 }

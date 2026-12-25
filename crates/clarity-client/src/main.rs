@@ -156,13 +156,27 @@ enum Command {
     AudioApps,
 }
 
-fn main() -> anyhow::Result<()> {
-    // Dropping the runtime retires the remaining session tasks first.
-    let result = run();
-    if !clarity_media::drain_teardowns(std::time::Duration::from_secs(10)) {
-        eprintln!("Clarity timed out waiting for media shutdown");
+fn main() {
+    let result = match clarity_media::use_runtime() {
+        Ok(()) => {
+            // Dropping the runtime retires the remaining session tasks first.
+            let result = run();
+            if !clarity_media::drain_teardowns(std::time::Duration::from_secs(10)) {
+                eprintln!("Clarity Share timed out waiting for media shutdown");
+            }
+            result
+        }
+        Err(problem) => Err(problem.into()),
+    };
+    if let Err(error) = result {
+        eprintln!("Error: {error:?}");
+        // The launcher tells a blocked runtime from a broken one by this code.
+        std::process::exit(
+            error
+                .downcast_ref::<clarity_media::RuntimeProblem>()
+                .map_or(1, clarity_media::RuntimeProblem::exit_code),
+        );
     }
-    result
 }
 
 #[tokio::main]
@@ -176,7 +190,7 @@ async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         #[cfg(windows)]
-        Command::CheckRuntime => clarity_media::check_desktop_runtime().map_err(anyhow::Error::msg),
+        Command::CheckRuntime => Ok(clarity_media::check_desktop_runtime()?),
         Command::CheckVoice => {
             clarity_media::check_voice_runtime().map_err(anyhow::Error::msg)?;
             println!("Voice plugins loaded and the offline Opus/RTP tone decoded.");
@@ -614,6 +628,7 @@ fn report_presenter(update: PresenterUpdate) {
             SignalingState::Reconnecting => warn!("connection lost; reconnecting"),
             SignalingState::Closed | SignalingState::Failed => {}
         },
+        PresenterUpdate::SourceApplied(_) => {}
         PresenterUpdate::SharingState(state) => match state {
             SharingState::Idle => info!("not sharing; the room stays open"),
             SharingState::Live => info!("sharing is live"),
@@ -622,6 +637,7 @@ fn report_presenter(update: PresenterUpdate) {
         PresenterUpdate::RoomExpiry { expires_in_seconds } => {
             tracing::debug!(expires_in_seconds, "room expiry");
         }
+        PresenterUpdate::Grace(_) => {}
         PresenterUpdate::JoinRequested {
             peer_id,
             display_name,
@@ -637,6 +653,7 @@ fn report_presenter(update: PresenterUpdate) {
         PresenterUpdate::ViewerJoined {
             peer_id,
             display_name,
+            ..
         } => {
             info!(
                 viewer = %peer_id,

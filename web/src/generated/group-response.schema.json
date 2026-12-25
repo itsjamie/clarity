@@ -3,6 +3,18 @@
   "title": "GroupResponse",
   "type": "object",
   "properties": {
+    "canCreateGroup": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "links": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "requestId": {
       "type": "integer",
       "format": "uint32",
@@ -92,8 +104,27 @@
         "body": {
           "type": "string"
         },
+        "emojiReactions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/EmojiReaction"
+          }
+        },
         "id": {
           "type": "string"
+        },
+        "media": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Media"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "mentioned": {
           "type": [
@@ -147,6 +178,40 @@
         "sentAt"
       ]
     },
+    "DeviceLink": {
+      "description": "What became of the code that an account made last for one more device. It\nnever holds the code itself. Only the device that may make codes sees it.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "usedBy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "DeviceName": {
+      "description": "What a linked device calls itself, such as \"Pixel 9, Chrome\". It follows\nthe rules of `profile`, and a device without a name is left out.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "publicKey": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "publicKey",
+        "name"
+      ]
+    },
     "DirectConversation": {
       "type": "object",
       "properties": {
@@ -157,6 +222,12 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "peer": {
           "type": "string"
@@ -179,6 +250,25 @@
         "archived"
       ]
     },
+    "EmojiReaction": {
+      "description": "One emoji under a message, with everybody who chose it, first come first.\nAccounts, never devices. People this reader cannot see are left out.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "emoji": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "emoji",
+        "by"
+      ]
+    },
     "FileKind": {
       "type": "string",
       "enum": [
@@ -190,6 +280,14 @@
     "GroupChannel": {
       "type": "object",
       "properties": {
+        "activity": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "alertRevision": {
           "type": [
             "integer",
@@ -250,7 +348,10 @@
         "limitReached",
         "invalidInvite",
         "unavailable",
-        "rateLimited"
+        "rateLimited",
+        "busy",
+        "accountFull",
+        "serverFull"
       ]
     },
     "GroupInvite": {
@@ -281,6 +382,12 @@
         "code": {
           "type": "string"
         },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "online": {
           "type": "boolean",
           "default": false
@@ -310,6 +417,14 @@
                 "string",
                 "null"
               ]
+            },
+            "activity": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
             },
             "channelId": {
               "type": "string"
@@ -408,6 +523,15 @@
                 "type": "string"
               }
             },
+            "names": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/SharedName"
+              }
+            },
             "type": {
               "type": "string",
               "const": "blocks"
@@ -453,6 +577,25 @@
         {
           "type": "object",
           "properties": {
+            "link": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeviceLink"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "names": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/DeviceName"
+              }
+            },
             "publicKeys": {
               "type": "array",
               "items": {
@@ -467,6 +610,54 @@
           "required": [
             "type",
             "publicKeys"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "seconds": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "deviceLinkIssued"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "code",
+            "seconds"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "publicKey": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "deviceLinked"
+            }
+          },
+          "required": [
+            "type",
+            "publicKey"
           ]
         },
         {
@@ -564,6 +755,15 @@
     "GroupSnapshot": {
       "type": "object",
       "properties": {
+        "banNames": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/SharedName"
+          }
+        },
         "bans": {
           "type": "array",
           "items": {
@@ -586,6 +786,12 @@
             }
           ]
         },
+        "gifs": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -594,6 +800,16 @@
           "items": {
             "$ref": "#/$defs/GroupInvite"
           }
+        },
+        "media": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaLimits"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "members": {
           "type": "array",
@@ -674,6 +890,116 @@
         "urls"
       ]
     },
+    "Media": {
+      "description": "A voice message or a video. Its bytes travel like those of a file.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "expiresAt": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "height": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
+            "kind": {
+              "$ref": "#/$defs/MediaKind"
+            },
+            "milliseconds": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "name": {
+              "type": "string"
+            },
+            "poster": {
+              "type": "boolean"
+            },
+            "size": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "available"
+            },
+            "waveform": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "integer",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0
+              }
+            },
+            "width": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "kind",
+            "name",
+            "size",
+            "milliseconds",
+            "poster",
+            "expiresAt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "expired"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "MediaKind": {
+      "type": "string",
+      "enum": [
+        "voice",
+        "video"
+      ]
+    },
+    "MediaLimits": {
+      "description": "The largest voice message or video that this server takes, in bytes. The\nstill does not count.",
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "size"
+      ]
+    },
     "NotificationMode": {
       "type": "string",
       "enum": [
@@ -683,7 +1009,7 @@
       ]
     },
     "Reaction": {
-      "description": "At most one choice per account on each live message revision.",
+      "description": "The five choices from before any emoji could be used. Each stands for one\nemoji of the shared list.",
       "type": "string",
       "enum": [
         "like",
@@ -749,6 +1075,22 @@
             "kind"
           ]
         }
+      ]
+    },
+    "SharedName": {
+      "description": "The last name known for a code that is listed without a member entry.\nCodes without one are left out.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "name"
       ]
     }
   }

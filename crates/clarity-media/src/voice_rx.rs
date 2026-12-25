@@ -5,6 +5,7 @@ use crate::{
     ensure_gstreamer,
     ice::{RelayRotation, ice_endpoints},
     teardown::spawn_teardown,
+    timers::OnTime,
     voice_tx::Echo,
 };
 use clarity_protocol::IceConfiguration;
@@ -21,67 +22,26 @@ use std::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 mod audio;
+mod follow;
+mod guests;
+mod hold;
+#[cfg(test)]
+mod listen_test;
 mod metrics;
+mod output;
 mod screens;
 use crate::voice_sdp::{self, Endpoint};
 use audio::{Binding, Routing};
+use follow::Follow;
+pub(crate) use guests::CallMix;
+use guests::Listed;
+#[cfg(test)]
+pub(crate) use guests::tests::EmptyCall;
 pub use metrics::{PacketLoss, Quiet, ScreenStats};
+pub(crate) use output::PCM;
+use output::Speakers;
+pub use output::{SpeakersId, VoiceOutput};
 use screens::Screens;
-
-#[derive(Clone)]
-pub enum VoiceOutput {
-    Speakers {
-        device: Option<crate::AudioDevice>,
-        echo_cancel: bool,
-    },
-    /// Discard decoded audio and report non-silent samples to the test harness.
-    Test { echo_cancel: bool },
-}
-
-impl VoiceOutput {
-    fn echo(&self) -> bool {
-        match self {
-            Self::Speakers { echo_cancel, .. } | Self::Test { echo_cancel } => *echo_cancel,
-        }
-    }
-
-    fn sink(&self) -> &'static str {
-        match self {
-            Self::Test { .. } => "fakesink sync=false async=false",
-            Self::Speakers { device: None, .. } => "autoaudiosink",
-            Self::Speakers {
-                device: Some(_), ..
-            } => crate::voice_devices::SINK,
-        }
-    }
-
-    fn configure(&self, bin: &gst::Bin) -> Result<(), ()> {
-        if let Self::Speakers {
-            device: Some(device),
-            ..
-        } = self
-        {
-            device.apply(&bin.by_name("output").ok_or(())?)?;
-        }
-        Ok(())
-    }
-
-    fn playback(&self, echo: &Echo) -> Result<gst::Pipeline, ()> {
-        let description = format!(
-            "audiomixer name=mix force-live=true ignore-inactive-pads=true ! audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved ! webrtcechoprobe name={} ! audioconvert ! audioresample ! {} name=output",
-            echo.name,
-            self.sink()
-        );
-        let pipeline = gst::parse::launch(&description)
-            .map_err(|_| ())?
-            .downcast::<gst::Pipeline>()
-            .map_err(|_| ())?;
-        self.configure(pipeline.upcast_ref())?;
-        // Keep one running time even while the microphone source is stopped.
-        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
-        Ok(pipeline)
-    }
-}
 
 pub enum VoiceRxEvent {
     Connected,
@@ -99,6 +59,8 @@ pub enum VoiceRxEvent {
         track: String,
         at: Instant,
     },
+    /// These speakers failed or were unplugged. The call goes on without.
+    SpeakersLost(SpeakersId),
     Failed,
 }
 
@@ -189,13 +151,16 @@ fn owner(pad: &gst::Pad) -> String {
 pub struct VoiceReceiver {
     subscription: Option<tokio::sync::OwnedMutexGuard<()>>,
     force_relay: bool,
-    echo: Option<Echo>,
+    echo: Echo,
+    speakers: Speakers,
     pipeline: gst::Pipeline,
     peer: gst::Element,
     candidates: Mutex<CandidateQueue>,
     negotiation: tokio::sync::Mutex<()>,
     mix: Arc<Mutex<Mix>>,
     screens: Screens,
+    listed: Listed,
+    _on_time: OnTime,
 }
 
 impl VoiceReceiver {
@@ -233,13 +198,10 @@ impl VoiceReceiver {
         subscription: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(Self, UnboundedReceiver<VoiceRxEvent>), String> {
         ensure_gstreamer().map_err(|_| "Voice media is unavailable")?;
-        let echo = output.echo().then(Echo::new);
-        let pipeline = match &echo {
-            Some(reference) => output
-                .playback(reference)
-                .map_err(|_| "Echo cancellation unavailable")?,
-            None => gst::Pipeline::new(),
-        };
+        let echo = Echo::new();
+        let (pipeline, speakers) = output
+            .playback(&echo)
+            .map_err(|()| "Audio output unavailable")?;
         let peer = gst::ElementFactory::make("webrtcbin")
             .property_from_str("bundle-policy", "max-bundle")
             .build()
@@ -247,7 +209,7 @@ impl VoiceReceiver {
         if force_relay {
             peer.set_property_from_str("ice-transport-policy", "relay");
         }
-        if matches!(output, VoiceOutput::Test { .. }) {
+        if output == VoiceOutput::Test || crate::ice::local_only() {
             crate::ice::loopback_only(&peer)?;
         }
         pipeline
@@ -263,25 +225,32 @@ impl VoiceReceiver {
         let (events, rx) = mpsc::unbounded_channel();
         let mix = Arc::new(Mutex::new(Mix::default()));
         let screens = Screens::default();
+        let listed = Listed::new(&pipeline, &speakers, output.clone());
+
+        let sources = screens.clone();
+        crate::repair::ask_media_server(&peer, move |source| sources.sends(source));
         wire(
             &peer,
             &pipeline,
             output,
             events,
             mix.clone(),
-            echo.clone(),
+            (echo.clone(), speakers.clone()),
             screens.clone(),
         );
         let receiver = Self {
             subscription,
             force_relay,
             echo,
+            speakers,
             pipeline,
             mix,
             screens,
             peer,
             candidates: Mutex::default(),
             negotiation: tokio::sync::Mutex::new(()),
+            listed,
+            _on_time: OnTime::new(),
         };
         receiver
             .pipeline
@@ -294,9 +263,22 @@ impl VoiceReceiver {
     /// from a push-to-talk press released during setup. Bounded, because
     /// adding a publisher reports a capture that is still in use.
     pub async fn capture_released(&self) {
-        if let Some(echo) = &self.echo {
-            echo.released(Duration::from_secs(5)).await;
-        }
+        self.echo.released(Duration::from_secs(5)).await;
+    }
+
+    /// Play through these from now on. The call goes on meanwhile.
+    pub fn use_output(&self, output: &VoiceOutput) -> Result<SpeakersId, String> {
+        let speakers = self
+            .speakers
+            .replace(output)
+            .map_err(|()| "Audio output unavailable")?;
+        self.listed.moved(output);
+        Ok(speakers)
+    }
+
+    /// The speakers chosen last.
+    pub fn speakers(&self) -> SpeakersId {
+        self.speakers.current()
     }
 
     /// Only an explicit capture action adds a publisher. Echo cancellation
@@ -316,7 +298,7 @@ impl VoiceReceiver {
             ice,
             input,
             self.force_relay,
-            self.echo.as_ref().map(|e| (&self.pipeline, e)),
+            Some((&self.pipeline, &self.echo)),
             false,
         )
     }
@@ -338,7 +320,7 @@ impl VoiceReceiver {
             ice,
             input,
             self.force_relay,
-            self.echo.as_ref().map(|e| (&self.pipeline, e)),
+            Some((&self.pipeline, &self.echo)),
             true,
         )
     }
@@ -370,6 +352,12 @@ impl VoiceReceiver {
     pub fn screen_stats(&self) -> (bool, Vec<(String, ScreenStats)>) {
         let speech_loss = self.mix.lock().expect("voice mix").sample_speech_loss();
         (speech_loss, self.screens.stats())
+    }
+
+    /// What decodes the first selected screen, if anything does.
+    #[cfg(test)]
+    pub(crate) fn screen_decoder(&self) -> Option<gst::Pipeline> {
+        self.screens.decoder()
     }
 
     /// Switch to exact LiveKit publication routing. Pass the complete
@@ -494,7 +482,7 @@ impl Drop for VoiceReceiver {
         self.set_deafened(true);
         let pipeline = self.pipeline.clone();
         let peer = self.peer.clone();
-        let shared = self.echo.as_ref().map(|echo| echo.teardown.clone());
+        let shared = self.echo.teardown.clone();
         let subscription = self.subscription.take();
         spawn_teardown("voice-subscription", move || {
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -504,9 +492,7 @@ impl Drop for VoiceReceiver {
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _guard = shared
-                .as_ref()
-                .map(|lock| lock.lock().expect("echo teardown"));
+            let _guard = shared.lock().expect("echo teardown");
             let _ = pipeline.set_state(gst::State::Null);
             drop(peer);
             drop(pipeline);
@@ -521,7 +507,7 @@ fn wire(
     output: VoiceOutput,
     events: UnboundedSender<VoiceRxEvent>,
     mix: Arc<Mutex<Mix>>,
-    echo: Option<Echo>,
+    (echo, speakers): (Echo, Speakers),
     screens: Screens,
 ) {
     let tx = events.clone();
@@ -560,6 +546,19 @@ fn wire(
         transceiver.set_property("codec-preferences", caps);
         None
     });
+    let rtp = peer.downcast_ref::<gst::Bin>();
+    if let Some(rtp) = rtp.and_then(|peer| peer.by_name("rtpbin")) {
+        let mix = mix.clone();
+        rtp.connect("new-jitterbuffer", false, move |args| {
+            let queue = args[1].get::<gst::Element>().ok()?;
+            let source = args[3].get::<u32>().ok()?;
+            let mix = mix.lock().expect("voice mix");
+            if mix.sources.iter().any(|(_, sound)| *sound == source) {
+                follow::start_short(&queue);
+            }
+            None
+        });
+    }
     let tx = events.clone();
     let weak = pipeline.downgrade();
     let removed_mix = mix.clone();
@@ -593,20 +592,28 @@ fn wire(
         .bus()
         .expect("pipeline bus")
         .set_sync_handler(move |_, message| {
-            // Adding a decoder or the mic changes the latency of the
-            // shared graph. Recalculate outside the streaming callback.
-            if echo.is_some()
-                && matches!(message.view(), gst::MessageView::Latency(_))
-                && let Some(pipe) = weak.upgrade()
-            {
-                pipe.call_async(|pipeline| {
-                    let _ = pipeline.recalculate_latency();
-                });
-            }
-            if matches!(message.view(), gst::MessageView::Error(_))
-                && !echo.as_ref().is_some_and(|e| e.forward(message))
-            {
-                let _ = events.send(VoiceRxEvent::Failed);
+            match message.view() {
+                // Speakers say how long they need once they know. Everything
+                // else in this pipeline changes it, too. Recalculate outside
+                // the streaming callback.
+                gst::MessageView::Latency(_) => {
+                    if let Some(pipe) = weak.upgrade() {
+                        pipe.call_async(|pipeline| {
+                            let _ = pipeline.recalculate_latency();
+                        });
+                    }
+                }
+                gst::MessageView::Warning(warning)
+                    if warning.error().is::<gst::ResourceError>() =>
+                {
+                    if let Some(id) = speakers.sent(message) {
+                        let _ = events.send(VoiceRxEvent::SpeakersLost(id));
+                    }
+                }
+                gst::MessageView::Error(_) if !echo.forward(message) => {
+                    let _ = events.send(VoiceRxEvent::Failed);
+                }
+                _ => {}
             }
             gst::BusSyncReply::Drop
         });
@@ -621,9 +628,17 @@ fn link_mixer(pipe: &gst::Pipeline, branch: &gst::Bin) -> Result<(), ()> {
         .map_err(|_| mixer.release_request_pad(&pad))
 }
 
+/// Takes a branch out of a call that may be ending. The pipeline must not start
+/// it again on its way to a stop. Nor may the branch wait for room in the mixer,
+/// which gets none any more then, while the pipeline waits for the branch.
 fn detach(pipe: &gst::Pipeline, branch: &gst::Element) {
+    branch.set_locked_state(true);
+    let src = branch.static_pad("src");
+    if let Some(src) = &src {
+        src.push_event(gst::event::FlushStart::new());
+    }
     let _ = branch.set_state(gst::State::Null);
-    if let Some(src) = branch.static_pad("src")
+    if let Some(src) = src
         && let Some(pad) = src.peer()
         && let Some(mixer) = pad.parent_element()
     {
@@ -644,7 +659,7 @@ fn attach(
     events: UnboundedSender<VoiceRxEvent>,
     mix: &Arc<Mutex<Mix>>,
 ) -> Result<(), ()> {
-    let branch = decoder(output)?;
+    let branch = decoder()?;
     branch.set_property("name", branch_name(pad));
     let gain = branch.by_name("gain").ok_or(())?;
     let line = pad
@@ -672,8 +687,11 @@ fn attach(
             (speech || !speech_only).then(|| id.to_owned())
         }
     };
-    crate::voice_speech::monitor(&branch, owner(true), events.clone())?;
-    if matches!(output, VoiceOutput::Test { .. }) {
+    let heard = events.clone();
+    crate::voice_speech::monitor(&branch, owner(true), move |track, at| {
+        let _ = heard.send(VoiceRxEvent::Speech { track, at });
+    })?;
+    if *output == VoiceOutput::Test {
         monitor_audio(&gain, owner(false), events)?;
     }
     let packets = branch
@@ -682,18 +700,20 @@ fn attach(
         .ok_or(())?;
     let routes = mix.clone();
     let (output_gain, pad_name) = (gain.clone(), name.clone());
+    let voice = Follow::default();
+    let follow = voice.clone();
     metrics::probe(&packets, move |packet| {
         let mut mix = routes.lock().expect("voice mix");
         if let Some(level) = mix.packet(&pad_name, line, packet.ssrc, &participant) {
             output_gain.set_property("volume", level);
+            follow.start_over();
         }
     });
     publish(pipe, &branch, &gain, mix, &name)?;
+    voice.connect(pipe, pad, &branch)?;
     let sink = branch.static_pad("sink").ok_or(())?;
     pad.link(&sink).map_err(|_| ())?;
-    if output.echo() {
-        link_mixer(pipe, &branch)?;
-    }
+    link_mixer(pipe, &branch)?;
     branch.sync_state_with_parent().map_err(|_| ())
 }
 
@@ -712,37 +732,24 @@ fn publish(
     Ok(())
 }
 
-fn decoder(output: &VoiceOutput) -> Result<gst::Bin, ()> {
-    let tail = if output.echo() {
-        r#"audioresample ! capsfilter caps="audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved""#
-            .to_owned()
-    } else {
-        format!("audioresample ! {} name=output", output.sink())
-    };
-    // A clocked speaker can wait longer than 80 ms for its first buffer.
-    // Dropping PCM during that wait creates timestamp gaps that keep the
-    // sink waiting. Let the speaker pace decoding. The bounded RTP queue
-    // still isolates WebRTC and a stalled mixer input must not block peers.
-    let playback = if output.echo() {
-        "queue max-size-time=80000000 leaky=downstream"
-    } else {
-        "queue max-size-time=80000000"
-    };
-    let branch = gst::parse::bin_from_description(
+/// One voice on its way to the mixer. The first queue keeps a slow decoder
+/// from holding up the network, and takes everything that waited for a lost
+/// packet at once. The one before the mixer has room for the longest hold,
+/// which the mixer itself does not.
+fn decoder() -> Result<gst::Bin, ()> {
+    gst::parse::bin_from_description(
         &format!(
-            "queue max-size-time=200000000 leaky=downstream ! rtpopusdepay name=packets ! \
+            "queue max-size-time=500000000 leaky=downstream ! rtpopusdepay name=packets ! \
              opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! \
              volume name=gain ! tee name=tracks tracks. ! {} \
-             tracks. ! {playback} ! audioconvert ! {tail}",
-            crate::voice_speech::BRANCH
+             tracks. ! queue max-size-time=500000000 leaky=downstream ! audioconvert ! \
+             audioresample ! capsfilter name=mixed caps=\"{}\"",
+            crate::voice_speech::BRANCH,
+            output::PCM
         ),
         true,
     )
-    .map_err(|_| ())?;
-    if !output.echo() {
-        output.configure(&branch)?;
-    }
-    Ok(branch)
+    .map_err(|_| ())
 }
 
 fn monitor_audio(
@@ -806,7 +813,7 @@ mod tests {
         let mix = Mutex::new(Mix::default());
         for (index, deafened) in [true, false].into_iter().enumerate() {
             let name = format!("src_{index}");
-            let branch = decoder(&VoiceOutput::Test { echo_cancel: false }).unwrap();
+            let branch = decoder().unwrap();
             let gain = branch.by_name("gain").unwrap();
             {
                 let mut mix = mix.lock().unwrap();
@@ -824,23 +831,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_voice_decodes_opus_without_opening_audio_devices() {
-        loopback(false, false, false).await;
+    async fn voices_are_mixed_without_opening_audio_devices_and_respect_local_mute() {
+        loopback(false, false).await;
     }
 
     #[tokio::test]
     async fn screen_first_publisher_sends_voice_only_after_explicit_unmute() {
-        loopback(false, false, true).await;
+        loopback(false, true).await;
     }
 
     #[test]
-    fn echo_mix_combines_ten_tones_and_releases_every_input() {
-        if !crate::VoiceProcessing::echo_supported() {
-            return;
-        }
-        let pipe = VoiceOutput::Test { echo_cancel: true }
-            .playback(&Echo::new())
-            .unwrap();
+    fn the_mix_combines_ten_tones_and_releases_every_input() {
+        ensure_gstreamer().unwrap();
+        let (pipe, _speakers) = VoiceOutput::Test.playback(&Echo::new()).unwrap();
         let mut branches = Vec::new();
         for i in 4..14 {
             let branch = gst::parse::bin_from_description(&format!(
@@ -851,9 +854,9 @@ mod tests {
             branches.push(branch);
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
-        pipe.by_name("output")
+        pipe.by_name("played")
             .unwrap()
-            .static_pad("sink")
+            .static_pad("src")
             .unwrap()
             .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if let Some(buffer) = info.buffer()
@@ -874,14 +877,16 @@ mod tests {
             else {
                 break;
             };
-            if frame.len() < 960 {
+            // Two channels of 480 samples. One is enough to look at.
+            if frame.len() < 1920 {
                 continue;
             }
             heard_all = (4..14).all(|cycles| {
                 let mut a = 0.0;
                 let mut b = 0.0;
-                for (index, bytes) in frame[..960].as_chunks::<2>().0.iter().enumerate() {
-                    let value = f64::from(i16::from_le_bytes(*bytes));
+                let left = frame[..1920].as_chunks::<4>().0.iter();
+                for (index, bytes) in left.map(|both| [both[0], both[1]]).enumerate() {
+                    let value = f64::from(i16::from_le_bytes(bytes));
                     let phase = std::f64::consts::TAU * cycles as f64 * index as f64 / 480.0;
                     a += value * phase.sin();
                     b += value * phase.cos();
@@ -897,14 +902,69 @@ mod tests {
         }
         pipe.set_state(gst::State::Null).unwrap();
         assert!(heard_all, "ten frequencies present in one output frame");
-        assert!(pipe.by_name("mix").unwrap().sink_pads().is_empty());
+        // Only the silence that keeps the mixer going stays.
+        assert_eq!(pipe.by_name("mix").unwrap().sink_pads().len(), 1);
+    }
+
+    #[test]
+    fn the_sound_of_a_shared_app_reaches_the_speakers_in_stereo() {
+        ensure_gstreamer().unwrap();
+        let (pipe, _speakers) = VoiceOutput::Test.playback(&Echo::new()).unwrap();
+        let app = gst::parse::bin_from_description(
+            "audiotestsrc is-live=true samplesperbuffer=480 freq=880 volume=0.4 \
+             ! audio/x-raw,channels=1 ! audioconvert mix-matrix=\"<<(float)1.0>, <(float)0.0>>\" \
+             ! audio/x-raw,rate=48000,channels=2,channel-mask=(bitmask)0x3 \
+             ! opusenc bitrate=96000 ! rtpopuspay pt=111",
+            true,
+        )
+        .unwrap();
+        let branch = decoder().unwrap();
+        pipe.add_many([&app, &branch]).unwrap();
+        app.link(&branch).unwrap();
+        link_mixer(&pipe, &branch).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let played = pipe.by_name("played").unwrap().static_pad("src").unwrap();
+        played
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let peaks = info.buffer().and_then(|buffer| {
+                    let map = buffer.map_readable().ok()?;
+                    let mut peaks = [0u16; 2];
+                    for both in map.as_slice().as_chunks::<4>().0 {
+                        let both = [[both[0], both[1]], [both[2], both[3]]];
+                        for (peak, bytes) in peaks.iter_mut().zip(both) {
+                            *peak = i16::from_le_bytes(bytes).unsigned_abs().max(*peak);
+                        }
+                    }
+                    Some(peaks)
+                });
+                let _ = peaks.map(|peaks| tx.try_send(peaks));
+                gst::PadProbeReturn::Ok
+            })
+            .unwrap();
+        pipe.set_state(gst::State::Playing).unwrap();
+        let heard = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(4)).ok())
+            .take(400)
+            .find(|[left, right]| left.max(right) > &8_000);
+        for branch in [&app, &branch] {
+            detach(&pipe, branch.upcast_ref());
+        }
+        pipe.set_state(gst::State::Null).unwrap();
+        let [left, right] = heard.expect("the tone");
+        assert!(right < left / 20, "left {left}, right {right}");
+    }
+
+    #[test]
+    fn a_call_holds_no_request_for_a_picture_back() {
+        let ice = IceConfiguration {
+            ice_servers: vec![],
+            expires_at: String::new(),
+        };
+        let (receiver, _events) = VoiceReceiver::new(&ice, VoiceOutput::Test).unwrap();
+        assert!(crate::playback::expected_bandwidth(&receiver.peer) > 1e7);
     }
 
     #[tokio::test]
     async fn switching_waits_for_subscriber_teardown_after_the_worker_drops_its_receiver() {
-        if !crate::VoiceProcessing::echo_supported() {
-            return;
-        }
         let subscription = Arc::new(tokio::sync::Mutex::new(()));
         let ice = IceConfiguration {
             ice_servers: vec![],
@@ -912,13 +972,13 @@ mod tests {
         };
         let (receiver, _) = VoiceReceiver::with_subscription(
             &ice,
-            VoiceOutput::Test { echo_cancel: true },
+            VoiceOutput::Test,
             false,
             subscription.clone().lock_owned().await,
         )
         .unwrap();
         let pipeline = receiver.pipeline.clone();
-        let teardown = receiver.echo.as_ref().unwrap().teardown.clone();
+        let teardown = receiver.echo.teardown.clone();
         {
             let _blocked = teardown.lock().unwrap();
             drop(receiver);
@@ -928,13 +988,6 @@ mod tests {
             .await
             .expect("subscriber lease released");
         assert_eq!(pipeline.current_state(), gst::State::Null);
-    }
-
-    #[tokio::test]
-    async fn echo_playback_receives_mixed_opus_and_respects_local_mute() {
-        if crate::VoiceProcessing::echo_supported() {
-            loopback(true, false, false).await;
-        }
     }
 
     #[tokio::test]
@@ -948,17 +1001,13 @@ mod tests {
         };
         let mut retired = Vec::new();
         for round in 0..20 {
-            let (receiver, mut incoming) =
-                VoiceReceiver::new(&ice, VoiceOutput::Test { echo_cancel: true }).unwrap();
-            // Alternate echo alone with the synthetic browser lab's processing.
-            let input = if round % 2 == 0 {
-                VoiceInput::TEST
-            } else {
-                VoiceInput::Test(crate::VoiceProcessing {
-                    noise_suppression: true,
-                    automatic_gain: true,
-                })
-            };
+            let (receiver, mut incoming) = VoiceReceiver::new(&ice, VoiceOutput::Test).unwrap();
+            // Alternate echo alone with everything a call does by default.
+            let input = VoiceInput::Test(crate::VoiceProcessing {
+                echo_cancellation: true,
+                noise_suppression: round % 2 == 1,
+                automatic_gain: round % 2 == 1,
+            });
             let (publisher, mut outgoing) = receiver.publisher(&ice, input).unwrap();
             let offer = publisher.offer().await.unwrap();
             publisher
@@ -973,12 +1022,12 @@ mod tests {
                             VoiceRxEvent::Candidate { line, value } => publisher.candidate(line, &value),
                             VoiceRxEvent::Connected | VoiceRxEvent::Speech { .. } => {}
                             VoiceRxEvent::Audio { .. } => break,
-                            VoiceRxEvent::Failed | VoiceRxEvent::TransportLost => panic!("subscriber failed"),
+                            _ => panic!("subscriber failed"),
                         },
                         event = outgoing.recv() => match event.unwrap() {
                             VoiceTxEvent::Candidate { line, value } => receiver.candidate(line, &value),
                             VoiceTxEvent::Connected => {}
-                            VoiceTxEvent::Failed | VoiceTxEvent::TransportLost => panic!("publisher failed"),
+                            _ => panic!("publisher failed"),
                         },
                     }
                 }
@@ -1007,7 +1056,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_voice_adapts_to_packet_loss_and_recovers() {
-        loopback(false, true, false).await;
+        loopback(true, false).await;
     }
 
     #[tokio::test]
@@ -1017,8 +1066,7 @@ mod tests {
             ice_servers: vec![],
             expires_at: String::new(),
         };
-        let (subscriber, mut incoming) =
-            VoiceReceiver::new(&ice, VoiceOutput::Test { echo_cancel: false }).unwrap();
+        let (subscriber, mut incoming) = VoiceReceiver::new(&ice, VoiceOutput::Test).unwrap();
         let (publisher, mut outgoing) = VoicePublisher::new(&ice, VoiceInput::TEST).unwrap();
         let offer = publisher.offer().await.unwrap();
         // Name the track as the SFU would. Only the publication changes.
@@ -1053,7 +1101,7 @@ mod tests {
                         event = outgoing.recv() => match event.unwrap() {
                             VoiceTxEvent::Candidate { line, value } => subscriber.candidate(line, &value),
                             VoiceTxEvent::Connected => {}
-                            VoiceTxEvent::Failed | VoiceTxEvent::TransportLost => panic!("publisher failed"),
+                            _ => panic!("publisher failed"),
                         },
                     }
                 }
@@ -1070,33 +1118,30 @@ mod tests {
         assert!(crate::drain_teardowns(Duration::from_secs(10)));
     }
 
-    async fn loopback(echo_cancel: bool, loss: bool, dormant: bool) {
+    async fn loopback(loss: bool, dormant: bool) {
         use crate::{VoiceInput, VoicePublisher, VoiceTxEvent};
         let ice = IceConfiguration {
             ice_servers: vec![],
             expires_at: String::new(),
         };
-        let (subscriber, mut incoming) =
-            VoiceReceiver::new(&ice, VoiceOutput::Test { echo_cancel }).unwrap();
+        let (subscriber, mut incoming) = VoiceReceiver::new(&ice, VoiceOutput::Test).unwrap();
         let (heard, mut playback) = mpsc::channel(1);
-        if echo_cancel {
-            subscriber
-                .pipeline
-                .by_name("output")
-                .unwrap()
-                .static_pad("sink")
-                .unwrap()
-                .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                    if let Some(buffer) = info.buffer()
-                        && let Ok(map) = buffer.map_readable()
-                        && audible(map.as_slice())
-                    {
-                        let _ = heard.try_send(());
-                    }
-                    gst::PadProbeReturn::Ok
-                })
-                .unwrap();
-        }
+        subscriber
+            .pipeline
+            .by_name("played")
+            .unwrap()
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer()
+                    && let Ok(map) = buffer.map_readable()
+                    && audible(map.as_slice())
+                {
+                    let _ = heard.try_send(());
+                }
+                gst::PadProbeReturn::Ok
+            })
+            .unwrap();
         let (publisher, mut outgoing) = if dormant {
             subscriber.dormant_publisher(&ice, VoiceInput::TEST)
         } else {
@@ -1114,11 +1159,11 @@ mod tests {
                     event = incoming.recv() => match event.unwrap() {
                         VoiceRxEvent::Candidate { line, value } => publisher.candidate(line, &value),
                         VoiceRxEvent::Connected | VoiceRxEvent::Speech { .. } => {},
-                        VoiceRxEvent::Failed | VoiceRxEvent::TransportLost => panic!("subscriber failed"),
                         VoiceRxEvent::Audio { track, .. } => {
                             assert!(allowed);
                             break track;
                         },
+                        _ => panic!("subscriber failed"),
                     },
                     event = outgoing.recv() => match event.unwrap() {
                         VoiceTxEvent::Candidate {line,value}=>subscriber.candidate(line,&value),
@@ -1131,7 +1176,7 @@ mod tests {
                             assert!(publisher.open_gain());
                             allowed = true;
                         },
-                        VoiceTxEvent::Failed | VoiceTxEvent::TransportLost=>panic!("publisher failed"),
+                        _ => panic!("publisher failed"),
                     }
                 }
             }
@@ -1151,12 +1196,10 @@ mod tests {
                 }
             }
         }
-        if echo_cancel {
-            tokio::time::timeout(Duration::from_secs(3), playback.recv())
-                .await
-                .expect("mixed output")
-                .unwrap();
-        }
+        tokio::time::timeout(Duration::from_secs(3), playback.recv())
+            .await
+            .expect("mixed output")
+            .unwrap();
         subscriber.set_volume(&sid, 0.0);
         while let Ok(event) = incoming.try_recv() {
             assert!(!matches!(event, VoiceRxEvent::Failed));
@@ -1166,14 +1209,12 @@ mod tests {
                 .await
                 .is_err()
         );
-        if echo_cancel {
-            let _ = playback.try_recv();
-            assert!(
-                tokio::time::timeout(Duration::from_millis(300), playback.recv())
-                    .await
-                    .is_err()
-            );
-        }
+        let _ = playback.try_recv();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), playback.recv())
+                .await
+                .is_err()
+        );
         subscriber.set_deafened(true);
         subscriber.set_volume(&sid, 1.0);
         assert!(
@@ -1185,55 +1226,148 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), audio(&mut incoming))
             .await
             .expect("voice resumes");
-        if echo_cancel {
+        tokio::time::timeout(Duration::from_secs(3), playback.recv())
+            .await
+            .expect("mixed output resumes")
+            .unwrap();
+        // Other processing, then another microphone, while someone speaks.
+        let (before, _) = publisher.chain_for_test();
+        for (input, another) in [
+            (VoiceInput::Test(crate::VoiceProcessing::available()), false),
+            (VoiceInput::TEST, true),
+        ] {
+            if another {
+                publisher.pretend_another_microphone();
+            }
+            let cleans = !another && crate::VoiceProcessing::supported();
+            assert_eq!(publisher.use_input(input), crate::Resumed::Ready);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (source, element) = publisher.chain_for_test();
+            assert_eq!(source != before, another);
+            assert_eq!(element, if cleans { "webrtcdsp" } else { "identity" });
+            assert!(publisher.captures());
+            let _ = playback.try_recv();
             tokio::time::timeout(Duration::from_secs(3), playback.recv())
                 .await
-                .expect("mixed output resumes")
+                .expect("the voice goes on")
                 .unwrap();
-            let (local, mut messages) = subscriber.publisher(&ice, VoiceInput::TEST).unwrap();
-            assert!(local.offer().await.unwrap().contains("m=audio"));
-            assert!(subscriber.publisher(&ice, VoiceInput::TEST).is_err());
-            let dsp = subscriber.pipeline.by_name("processing").unwrap();
-            assert!(dsp.property::<bool>("echo-cancel"));
-            assert_eq!(
-                dsp.property::<String>("probe"),
-                subscriber.echo.as_ref().unwrap().name
-            );
-            let mic = subscriber.pipeline.by_name("input").unwrap();
-            assert!(local.open_gain());
-            gst::element_error!(mic, gst::ResourceError::Read, ("synthetic capture loss"));
-            assert!(!local.open_gain());
-            assert!(
-                subscriber
-                    .pipeline
-                    .by_name("gain")
-                    .unwrap()
-                    .property::<bool>("mute")
-            );
-            assert!(
-                std::iter::from_fn(|| messages.try_recv().ok())
-                    .any(|event| matches!(event, VoiceTxEvent::Failed))
-            );
-            assert!(
-                !std::iter::from_fn(|| incoming.try_recv().ok())
-                    .any(|event| matches!(event, VoiceRxEvent::Failed))
-            );
-            drop(local);
-            assert!(crate::drain_teardowns(Duration::from_secs(10)));
-            assert!(subscriber.pipeline.by_name("processing").is_none());
-            assert!(subscriber.pipeline.by_name("mix").is_some());
-            // A second press right after the first must not find the
-            // microphone still held by the first one's teardown.
-            for _ in 0..3 {
-                subscriber.capture_released().await;
-                let (retry, _) = subscriber.publisher(&ice, VoiceInput::TEST).unwrap();
-                assert!(retry.offer().await.unwrap().contains("m=audio"));
-                drop(retry);
+        }
+        change_speakers(&subscriber, &mut incoming).await;
+        drop(publisher);
+        share_the_pipeline(&subscriber, &ice, &mut incoming).await;
+        drop(subscriber);
+        assert!(crate::drain_teardowns(Duration::from_secs(10)));
+    }
+
+    /// Every change takes over while the voices go on, and only the newest
+    /// speakers are listened to.
+    async fn change_speakers(
+        subscriber: &VoiceReceiver,
+        incoming: &mut UnboundedReceiver<VoiceRxEvent>,
+    ) {
+        let feed = subscriber.pipeline.by_name("played").unwrap();
+        let feed = feed.static_pad("src").unwrap();
+        let playing = || feed.peer().unwrap().parent_element().unwrap();
+        let first = playing();
+        let before = subscriber.speakers();
+        // Two choices at once. The second counts.
+        subscriber.use_output(&VoiceOutput::Silent).unwrap();
+        let chosen = subscriber.use_output(&VoiceOutput::Test).unwrap();
+        assert_ne!(before, chosen);
+        assert_eq!(subscriber.speakers(), chosen);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let speakers = || {
+                let all = subscriber.pipeline.children().into_iter();
+                all.filter(|e| e.factory().is_some_and(|f| f.name() == "fakesink"))
+                    .filter(|e| e.name() != "reference")
+                    .count()
+            };
+            while playing() == first || speakers() > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the speakers before are gone");
+        assert_eq!(first.current_state(), gst::State::Null);
+        let next = playing();
+        let complaint = |sink: &gst::Element| {
+            let late = gst::message::Warning::builder(gst::ResourceError::Write, "gone");
+            subscriber.speakers.sent(&late.src(sink).build())
+        };
+        assert_eq!(complaint(&first), None, "that is about nobody now");
+        assert_eq!(complaint(&next), Some(chosen));
+        gst::element_warning!(next, gst::StreamError::Format, ("not about the device"));
+        gst::element_warning!(next, gst::ResourceError::Write, ("synthetic loss"));
+        let mut lost = Vec::new();
+        while let Ok(event) = incoming.try_recv() {
+            match event {
+                VoiceRxEvent::SpeakersLost(id) => lost.push(id),
+                VoiceRxEvent::Failed => panic!("losing speakers ends nothing"),
+                _ => {}
             }
         }
-        drop(subscriber);
-        drop(publisher);
+        assert_eq!(lost, [chosen]);
+        let (heard, mut played) = mpsc::channel(1);
+        next.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let _ = heard.try_send(());
+                gst::PadProbeReturn::Ok
+            });
+        tokio::time::timeout(Duration::from_secs(3), played.recv())
+            .await
+            .expect("the new speakers play")
+            .unwrap();
+    }
+
+    /// The microphone lives beside the voices, one at a time.
+    async fn share_the_pipeline(
+        subscriber: &VoiceReceiver,
+        ice: &IceConfiguration,
+        incoming: &mut UnboundedReceiver<VoiceRxEvent>,
+    ) {
+        use crate::{VoiceInput, VoiceProcessing, VoiceTxEvent};
+        subscriber.capture_released().await;
+        let input = VoiceInput::Test(VoiceProcessing::available());
+        let (local, mut messages) = subscriber.publisher(ice, input).unwrap();
+        assert!(local.offer().await.unwrap().contains("m=audio"));
+        assert!(subscriber.publisher(ice, VoiceInput::TEST).is_err());
+        if VoiceProcessing::echo_supported() {
+            let dsp = subscriber.pipeline.by_name("processing").unwrap();
+            assert!(dsp.property::<bool>("echo-cancel"));
+            assert_eq!(dsp.property::<String>("probe"), subscriber.echo.name);
+        }
+        let mic = subscriber.pipeline.by_name("input").unwrap();
+        assert!(local.open_gain());
+        gst::element_error!(mic, gst::ResourceError::Read, ("synthetic capture loss"));
+        assert!(!local.captures());
+        assert!(
+            subscriber
+                .pipeline
+                .by_name("gain")
+                .unwrap()
+                .property::<bool>("mute")
+        );
+        assert!(
+            std::iter::from_fn(|| messages.try_recv().ok())
+                .any(|event| matches!(event, VoiceTxEvent::InputLost))
+        );
+        assert!(
+            !std::iter::from_fn(|| incoming.try_recv().ok())
+                .any(|event| matches!(event, VoiceRxEvent::Failed))
+        );
+        drop(local);
         assert!(crate::drain_teardowns(Duration::from_secs(10)));
+        assert!(subscriber.pipeline.by_name("processing").is_none());
+        assert!(subscriber.pipeline.by_name("mix").is_some());
+        // A second press right after the first must not find the
+        // microphone still held by the first one's teardown.
+        for _ in 0..3 {
+            subscriber.capture_released().await;
+            let (retry, _) = subscriber.publisher(ice, VoiceInput::TEST).unwrap();
+            assert!(retry.offer().await.unwrap().contains("m=audio"));
+            drop(retry);
+        }
     }
     #[test]
     #[ignore = "requires CLARITY_TEST_SPEECH_WAV pointing to several seconds of synthesized speech"]
@@ -1250,15 +1384,28 @@ mod tests {
                 .by_name("file")
                 .unwrap()
                 .set_property("location", &path);
-            let branch = decoder(&VoiceOutput::Test { echo_cancel: false }).unwrap();
+            let branch = decoder().unwrap();
             branch
                 .by_name("gain")
                 .unwrap()
                 .set_property("volume", if muted { 0.0f64 } else { 1.0 });
+            let out = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .build()
+                .unwrap();
             let (events, mut reports) = mpsc::unbounded_channel();
-            crate::voice_speech::monitor(&branch, || Some("test".into()), events).unwrap();
-            pipe.add_many([&source, &branch]).unwrap();
+            crate::voice_speech::monitor(
+                &branch,
+                || Some("test".into()),
+                move |track, at| {
+                    let _ = events.send(VoiceRxEvent::Speech { track, at });
+                },
+            )
+            .unwrap();
+            pipe.add_many([source.upcast_ref(), branch.upcast_ref(), &out])
+                .unwrap();
             source.link(&branch).unwrap();
+            branch.link(&out).unwrap();
             pipe.set_state(gst::State::Playing).unwrap();
             let result = pipe.bus().unwrap().timed_pop_filtered(
                 gst::ClockTime::from_seconds(20),

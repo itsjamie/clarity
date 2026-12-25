@@ -49,9 +49,23 @@ try {
         New-Item -ItemType Directory "$stage\$dir" | Out-Null
     }
     Copy-Item "$target\release\clarity.exe","$target\release\clarity-gui.exe","$target\release\clarity-launcher.exe","$($crt.FullName)\*.dll" "$stage\bin"
+    # Windows looks for a packaged program's libraries only here and in System32, never on
+    # PATH. Anything else would keep the installed app from starting at all.
+    $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+    foreach ($program in Get-ChildItem "$stage\bin\*.exe") {
+        $imports = (& $dumpbin.FullName /nologo /dependents $program.FullName) -join "`n"
+        if ($LASTEXITCODE) { throw "Could not read the imports of $($program.Name)." }
+        foreach ($library in [regex]::Matches(($imports -split 'delay load dependencies')[0], '(?im)^\s+(\S+\.dll)$')) {
+            $file = $library.Groups[1].Value
+            if ($file -like 'api-ms-win-*') { continue }
+            if (!(Test-Path "$stage\bin\$file") -and !(Test-Path "$env:SystemRoot\System32\$file")) {
+                throw "$($program.Name) needs $file before it starts. Load it on first use: see crates\clarity-media\windows-delay-load.rs."
+            }
+        }
+    }
     Copy-Item "$repo\LICENSE" $stage
     Copy-Item "$gst\share\licenses\dump-versions\LGPL-2.1-or-later.txt","$repo\deploy\windows\GStreamer.txt" "$stage\share\licenses"
-    Copy-Item "$repo\crates\clarity-desktop\assets\fonts\NotoEmoji-OFL.txt" "$stage\share\licenses"
+    Copy-Item "$repo\crates\clarity-desktop\assets\fonts\NotoEmoji-OFL.txt","$repo\crates\clarity-protocol\data\gemoji-LICENSE.txt" "$stage\share\licenses"
     Copy-Item "$repo\crates\clarity-desktop\assets\clarity-logo.svg" "$stage\Assets\source.svg"
     Push-Location "$stage\Assets"
     try {

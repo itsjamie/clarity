@@ -174,7 +174,21 @@ jobs:
             $appId = $installed.PackageFamilyName + '!Clarity'
             if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Missing Start menu entry' }
           }
-          # Only the GUI is registered for activation. WindowsApps can deny
+          # From the installed package, the way Start runs it: its libraries and its
+          # folders work differently there than for the unpacked files.
+          $start = './deploy/windows/start-app.ps1'
+          if ((& $start '--check-runtime') -ne 1) { throw 'Expected a missing runtime on the clean VM' }
+          # The same download, verification and private installation as the setup window.
+          if (& $start '--install-runtime' -Seconds 480) { throw 'The installed app could not install GStreamer' }
+          if (& $start '--check-runtime') { throw 'The installed app failed to load its GStreamer' }
+          $root = Join-Path $env:LOCALAPPDATA "Packages\$($installed.PackageFamilyName)\LocalCache\Local\Clarity\gstreamer\1.28.9"
+          if (!(Test-Path "$root\bin\gstreamer-1.0-0.dll") -or (Test-Path "$env:LOCALAPPDATA\Clarity")) {
+            throw 'GStreamer is not in the folder that Windows removes with the package'
+          }
+          if ((Test-Path 'HKLM:\SOFTWARE\GStreamer1.0') -or (Test-Path 'HKCU:\SOFTWARE\GStreamer1.0')) {
+            throw 'The private installation changed the registry'
+          }
+          # Only the launcher is registered for activation. WindowsApps can deny
           # direct execution of the bundled CLI, so test the same signed payload.
           $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
               Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
@@ -185,21 +199,9 @@ jobs:
           if (Get-ChildItem $unpacked -Recurse -Include 'gst*.dll','gst*.exe','*264*.dll','*265*.dll','avcodec*.dll') {
             throw 'Unexpected media runtime in the MSIX'
           }
-          $launcher = Join-Path $unpacked 'bin\clarity-launcher.exe'
-          $check = Start-Process $launcher -ArgumentList '--check-runtime' -WindowStyle Hidden -Wait -PassThru
-          if ($check.ExitCode -ne 1) { throw 'Expected a missing runtime on the clean VM' }
-          $uri = 'https://gstreamer.freedesktop.org/pkg/windows/1.28.9/msvc/gstreamer-1.0-msvc-x86_64-1.28.9.exe'
-          $installer = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
-          Invoke-WebRequest $uri -OutFile $installer
-          if ((Get-FileHash $installer).Hash -ne 'ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076') {
-            throw 'GStreamer checksum mismatch'
-          }
-          $root = 'C:\clarity-gst'
-          $proc = Start-Process $installer -ArgumentList "/ALLUSERS /VERYSILENT /NORESTART /DIR=$root" -PassThru -Wait -WindowStyle Hidden
-          if ($proc.ExitCode) { throw "GStreamer installer exited $($proc.ExitCode)" }
           $env:GST_REGISTRY_1_0 = Join-Path $env:RUNNER_TEMP "voice-$([guid]::NewGuid()).bin"
-          $check = Start-Process $launcher -ArgumentList '--check-runtime' -WindowStyle Hidden -Wait -PassThru
-          if ($check.ExitCode) { throw 'Launcher failed to discover the new installation' }
+          $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = $root
+          # GStreamer's plugin scanner needs the folder on PATH.
           $env:PATH = "$root\bin;$env:SystemRoot\System32;$env:SystemRoot"
           & (Join-Path $unpacked 'bin\clarity.exe') --help
           if ($LASTEXITCODE) { throw 'Packaged CLI failed to launch' }

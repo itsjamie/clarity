@@ -5,6 +5,8 @@
 //! key, in RFC 4648 base32 (A–Z, 2–7). It identifies a peer for the trade-codes
 //! flow; it is not the key itself, so it cannot be reversed into one.
 
+use std::ops::Range;
+
 use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
 
@@ -41,6 +43,24 @@ pub fn is_valid(input: &str) -> bool {
     normalize(input).is_some()
 }
 
+/// Where `text` mentions somebody, and their friend code. A mention is an "@" and a full code that
+/// stand alone, so URLs, email addresses and prose are none. The server decides by this rule whom to
+/// tell, and clients show a name in the same places.
+pub fn mentions(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
+    let apart = |ch: char| !ch.is_alphanumeric() && !matches!(ch, '@' | '-' | '_' | '/' | '#');
+    let mut next = 0;
+    text.split_inclusive(apart).filter_map(move |piece| {
+        let start = next;
+        next += piece.len();
+        let word = piece.trim_end_matches(apart);
+        let raw = word.strip_prefix('@')?;
+        // This accepts more than a mention may be, such as a code without its dashes.
+        let code = normalize(raw)?;
+        raw.eq_ignore_ascii_case(&code)
+            .then_some((start..start + word.len(), code))
+    })
+}
+
 fn is_base32(c: char) -> bool {
     c.is_ascii_uppercase() || ('2'..='7').contains(&c)
 }
@@ -71,6 +91,44 @@ mod tests {
         let messy = format!("  {}  ", body.to_ascii_lowercase().replace('-', " "));
         assert_eq!(normalize(&messy).as_deref(), Some(canonical.as_str()));
         assert_eq!(normalize(&canonical).as_deref(), Some(canonical.as_str()));
+    }
+
+    #[test]
+    fn a_mention_is_a_full_code_that_stands_alone() {
+        let found = |text: &str| -> Vec<(String, String)> {
+            mentions(text)
+                .map(|(place, code)| (text[place].to_owned(), code))
+                .collect()
+        };
+        let who = "clr-ABCD-EFG7";
+        let seen = |typed: &str| (typed.to_owned(), who.to_owned());
+        assert_eq!(
+            found("Hé @clr-ABCD-EFG7, and (@CLR-abcd-efg7)!\n@clr-ABCD-EFG7"),
+            [
+                seen("@clr-ABCD-EFG7"),
+                seen("@CLR-abcd-efg7"),
+                seen("@clr-ABCD-EFG7")
+            ]
+        );
+        for typed in [
+            "",
+            "@",
+            "clr-ABCD-EFG7",
+            "me@clr-ABCD-EFG7",
+            "@@clr-ABCD-EFG7",
+            "@clr-ABCD-EFG7abc",
+            "@clr-ABCD-EFG7é",
+            "@clr-ABCD-EFG7_",
+            "/@clr-ABCD-EFG7",
+            "https://example.org/@clr-ABCD-EFG7",
+            "@ABCD-EFG7",
+            "@clrABCDEFG7",
+            "@clr-ABCD",
+            "@clr-ABCD-EFG1",
+            "@everyone",
+        ] {
+            assert_eq!(found(typed), [], "{typed}");
+        }
     }
 
     #[test]

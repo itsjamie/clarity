@@ -61,6 +61,94 @@
           ]
         },
         {
+          "description": "After Ready, the still comes first unless `poster` is zero, then the\nfile. Each is cut into chunks of its own.",
+          "type": "object",
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "height": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
+            "kind": {
+              "$ref": "#/$defs/MediaKind"
+            },
+            "milliseconds": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "name": {
+              "type": "string"
+            },
+            "nonce": {
+              "type": "string"
+            },
+            "poster": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "replyTo": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReplyTarget"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "size": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "uploadMedia"
+            },
+            "waveform": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "integer",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0
+              }
+            },
+            "width": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "nonce",
+            "body",
+            "kind",
+            "name",
+            "size",
+            "milliseconds",
+            "poster"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "messageId": {
@@ -81,6 +169,31 @@
             "preview"
           ]
         }
+      ]
+    },
+    "MediaKind": {
+      "type": "string",
+      "enum": [
+        "voice",
+        "video"
+      ]
+    },
+    "ReplyTarget": {
+      "description": "Reference to the exact version seen when composing a reply.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "revision"
       ]
     }
   }

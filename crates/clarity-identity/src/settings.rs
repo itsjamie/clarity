@@ -2,7 +2,8 @@
 //! written by an older build gains new fields at their defaults rather than
 //! failing to load.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureProfile {
@@ -18,14 +19,6 @@ impl CaptureProfile {
         match self {
             CaptureProfile::Text => "Text",
             CaptureProfile::Motion => "Motion",
-        }
-    }
-
-    /// The one-line label used in the picker, e.g. "Text · 30 fps".
-    pub fn label(self) -> &'static str {
-        match self {
-            CaptureProfile::Text => "Text · 30 fps",
-            CaptureProfile::Motion => "Motion · 60 fps",
         }
     }
 
@@ -48,6 +41,87 @@ pub enum GroupAlerts {
     Quiet,
 }
 
+/// The groups account this device uses when it is not its own: one that
+/// gave this device access, or one that was recovered here. It counts only
+/// for this server and this device. All three are public, and the server
+/// alone decides who may use an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedAccount {
+    pub server: String,
+    /// The public key of this device, as Base64.
+    pub device: String,
+    /// The public key of the account, as Base64.
+    pub account: String,
+    /// A recovery code moved it here, and only another one brings it back.
+    #[serde(default)]
+    pub recovered: bool,
+}
+
+/// Where the window of the app was, and how large, while it did not fill the display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    /// In pixels, from the corner of the main display.
+    pub left: i32,
+    pub top: i32,
+    /// Without the scale of the display.
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+/// An invitation that let this device into a group. People come back with its
+/// link, which is still in their messages, and this says where it led.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsedInvitation {
+    /// A digest of its code. It opens nothing.
+    pub digest: String,
+    /// The id of the group.
+    pub group: String,
+}
+
+/// What this version understands of saved values. One that it can't read, such
+/// as the choice of a newer version, counts as never chosen. So it costs only
+/// that choice, and nobody their friends and calls.
+pub(crate) fn readable<T: Default + DeserializeOwned>(saved: Map<String, Value>) -> T {
+    let fits = |(name, value): &(String, Value)| {
+        let alone = Map::from_iter([(name.clone(), value.clone())]);
+        serde_json::from_value::<T>(alone.into()).is_ok()
+    };
+    let saved: Map<_, _> = saved.into_iter().filter(fits).collect();
+    serde_json::from_value(saved.into()).unwrap_or_default()
+}
+
+fn audio<'de, D: Deserializer<'de>>(saved: D) -> Result<Audio, D::Error> {
+    Map::deserialize(saved).map(readable)
+}
+
+/// How many emoji can stand beside a message.
+pub const QUICK_REACTIONS: usize = 5;
+/// How many of the last ones are kept, which is two lines of the panel that offers them again.
+const RECENT_EMOJI: usize = 16;
+
+/// Older versions saved which of these stand beside a message.
+fn quick_reactions<'de, D: Deserializer<'de>>(saved: D) -> Result<Vec<String>, D::Error> {
+    const OFFERED: [&str; 5] = ["👍", "❤️", "😂", "🎉", "😮"];
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Before([bool; 5]),
+        Now(Vec<String>),
+    }
+    Ok(match Saved::deserialize(saved)? {
+        Saved::Before(chosen) => {
+            let offered = OFFERED.iter().zip(chosen);
+            let chosen = offered.filter(|(_, chosen)| *chosen);
+            chosen.map(|(emoji, _)| (*emoji).to_owned()).collect()
+        }
+        Saved::Now(mut chosen) => {
+            chosen.truncate(QUICK_REACTIONS);
+            chosen
+        }
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -55,6 +129,8 @@ pub struct Settings {
     pub capture_profile: CaptureProfile,
     pub max_capture: String,
     pub include_system_audio: bool,
+    #[serde(deserialize_with = "audio")]
+    pub audio: Audio,
     pub always_relay: bool,
     /// Windows Quick Share preferences.
     pub quick_share: bool,
@@ -66,10 +142,34 @@ pub struct Settings {
     pub favorites: Vec<String>,
     pub notify_favorites: bool,
     pub notify_viewers: bool,
-    /// Like, love, laugh, celebrate and surprised, in protocol display order.
-    pub quick_reactions: [bool; 5],
+    /// Somebody asks to come into the user's room while its window is not in front of them.
+    pub notify_requests: bool,
+    /// The emoji that stand beside a message, at most [`QUICK_REACTIONS`] of them.
+    #[serde(deserialize_with = "quick_reactions")]
+    pub quick_reactions: Vec<String>,
+    /// The emoji used last, to write or to react, the newest first.
+    pub recent_emoji: Vec<String>,
+    /// GIFs move without being asked.
+    pub play_gifs: bool,
+    /// How large everything is drawn, in percent.
+    pub zoom: u16,
+    pub window: Option<WindowPlace>,
     pub group_alerts: GroupAlerts,
+    /// The first run goes on. This device came with the code of another one,
+    /// which brings the name along, and nobody was asked for one yet.
+    pub first_run: bool,
+    /// None is the account of this device.
+    pub linked_account: Option<LinkedAccount>,
+    /// The latest first.
+    pub used_invitations: Vec<UsedInvitation>,
     pub close_when_empty: bool,
+    /// Windows: closing the window leaves Clarity running in the system tray.
+    pub keep_running: bool,
+    /// Whether the user was told so. That happens the first time only.
+    pub told_keeps_running: bool,
+    /// Whether the user knows that others see the display name. It used to stay on this device, so
+    /// the profile of an older version doesn't say.
+    pub told_name_shows: bool,
     pub room_access: RoomAccess,
     /// Video codec preference for sharing, best first, as stable lowercase
     /// ids (`av1`, `vp9`, `vp8`). Every ranked codec the
@@ -84,6 +184,22 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// The user wrote or reacted with this emoji.
+    pub fn used_emoji(&mut self, emoji: &str) {
+        self.recent_emoji.retain(|other| other != emoji);
+        self.recent_emoji.insert(0, emoji.to_owned());
+        self.recent_emoji.truncate(RECENT_EMOJI);
+    }
+
+    /// Notes where an invitation led. Only the last ones stay.
+    pub fn remember_invitation(&mut self, used: UsedInvitation) {
+        const KEPT: usize = 20;
+        let kept = &mut self.used_invitations;
+        kept.retain(|other| other.digest != used.digest);
+        kept.insert(0, used);
+        kept.truncate(KEPT);
+    }
+
     /// The "Max capture" choice as pixel dimensions (width, height). An
     /// unrecognized stored value falls back to the 2560 × 1440 default.
     #[must_use]
@@ -106,6 +222,7 @@ impl Default for Settings {
             capture_profile: CaptureProfile::Text,
             max_capture: "2560 × 1440".to_owned(),
             include_system_audio: true,
+            audio: Audio::default(),
             always_relay: false,
             quick_share: false,
             hdr_tone_mapping: false,
@@ -116,9 +233,20 @@ impl Default for Settings {
             favorites: Vec::new(),
             notify_favorites: false,
             notify_viewers: false,
-            quick_reactions: [true, true, true, false, false],
+            notify_requests: true,
+            quick_reactions: ["👍", "❤️", "😂"].map(str::to_owned).to_vec(),
+            recent_emoji: Vec::new(),
+            play_gifs: true,
+            zoom: 100,
+            window: None,
             group_alerts: GroupAlerts::Off,
+            first_run: false,
+            linked_account: None,
+            used_invitations: Vec::new(),
             close_when_empty: false,
+            keep_running: true,
+            told_keeps_running: false,
+            told_name_shows: false,
             room_access: RoomAccess::FriendsOnly,
             codec_ranking: Vec::new(),
             dismissed_requests: Vec::new(),
@@ -126,21 +254,173 @@ impl Default for Settings {
     }
 }
 
+/// How the microphone opens in a call. Every call starts muted all the same.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TalkKey {
+    /// With a click, until the next one.
+    #[default]
+    Off,
+    /// While a key is held and Clarity is in front.
+    InApp,
+    /// While a key is held, whatever is in front.
+    Anywhere,
+}
+
+/// The sound devices of calls, and how the microphone behaves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Audio {
+    /// None follows the system.
+    pub microphone: Option<SoundDevice>,
+    pub speakers: Option<SoundDevice>,
+    pub push_to_talk: TalkKey,
+    pub noise_suppression: bool,
+    pub automatic_volume: bool,
+    pub echo_cancellation: bool,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            microphone: None,
+            speakers: None,
+            push_to_talk: TalkKey::Off,
+            noise_suppression: true,
+            automatic_volume: true,
+            echo_cancellation: true,
+        }
+    }
+}
+
+/// A device somebody chose. It need not be connected now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoundDevice {
+    /// The system's own identifier. Only this computer ever sees it.
+    pub id: String,
+    /// What it was called when it was chosen.
+    pub name: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_choices_survive_a_restart_and_older_files_clean_up_the_microphone() {
+        let device = |id: &str| SoundDevice {
+            id: id.into(),
+            name: "Headset".into(),
+        };
+        let audio = Audio {
+            microphone: Some(device("in")),
+            speakers: Some(device("out")),
+            push_to_talk: TalkKey::Anywhere,
+            echo_cancellation: false,
+            ..Audio::default()
+        };
+        let prefs = Settings {
+            audio: audio.clone(),
+            ..Settings::default()
+        };
+        let loaded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(loaded.audio, audio);
+        let older: Settings = serde_json::from_str("{}").expect("parse");
+        assert_eq!(older.audio, Audio::default());
+        assert!(older.audio.noise_suppression && older.audio.echo_cancellation);
+        assert_eq!(older.audio.push_to_talk, TalkKey::Off);
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_costs_only_that_choice() {
+        let read = |saved: &str| -> Settings { readable(serde_json::from_str(saved).unwrap()) };
+        for unreadable in [
+            r#""audio":null"#,
+            r#""audio":"loud""#,
+            r#""audio":{"automatic_volume":"high"}"#,
+            r#""audio":{"noise_suppression":null}"#,
+            r#""audio":{"push_to_talk":"Whispering"}"#,
+            r#""audio":{"microphone":{"id":"x"}}"#,
+            r#""audio":{"microphone":"x"}"#,
+            r#""favorites":"everyone""#,
+            r#""room_access":"Nobody""#,
+            r#""signaling_server":7"#,
+        ] {
+            let settings = read(&format!(r#"{{"always_relay":true,{unreadable}}}"#));
+            assert!(settings.always_relay, "{unreadable}");
+            assert_eq!(settings.audio, Audio::default(), "{unreadable}");
+            let usual = Settings::default();
+            assert_eq!(settings.favorites, usual.favorites);
+            assert_eq!(settings.room_access, usual.room_access);
+            assert_eq!(settings.signaling_server, usual.signaling_server);
+        }
+        let headset = r#"{"id":"1","name":"Headset"}"#;
+        let settings = read(&format!(
+            r#"{{"audio":{{"speakers":{headset},"noise_suppression":false,"automatic_volume":2}}}}"#
+        ));
+        let audio = settings.audio;
+        assert_eq!(audio.speakers.map(|d| d.name).as_deref(), Some("Headset"));
+        assert!(!audio.noise_suppression && audio.automatic_volume);
+    }
 
     #[test]
     fn tolerates_missing_fields() {
         // A file from an older build with only one known field still loads.
         let settings: Settings = serde_json::from_str(r#"{"always_relay":true}"#).expect("parse");
         assert!(settings.always_relay);
+        assert!(settings.keep_running);
         assert_eq!(settings.group_alerts, GroupAlerts::Off);
+        assert!(settings.notify_requests && settings.play_gifs);
+        assert_eq!(settings.quick_reactions, ["👍", "❤️", "😂"]);
+        assert!(settings.recent_emoji.is_empty());
         assert_eq!(
             settings.signaling_server,
             Settings::default().signaling_server
         );
         assert_eq!(settings.capture_profile, CaptureProfile::Text);
+    }
+
+    #[test]
+    fn quick_reactions_of_an_older_version_become_the_same_emoji() {
+        let load = |saved: &str| -> Settings {
+            let saved = format!(r#"{{"quick_reactions": {saved}, "always_relay": true}}"#);
+            let settings: Settings = readable(serde_json::from_str(&saved).unwrap());
+            assert!(settings.always_relay, "the other settings stay");
+            settings
+        };
+        let before = load("[true, false, false, true, true]");
+        assert_eq!(before.quick_reactions, ["👍", "🎉", "😮"]);
+        assert!(
+            load("[false,false,false,false,false]")
+                .quick_reactions
+                .is_empty()
+        );
+        assert!(
+            load("[]").quick_reactions.is_empty(),
+            "nobody has to have any"
+        );
+        assert_eq!(load(r#"["🥾", "👍"]"#).quick_reactions, ["🥾", "👍"]);
+        let many = load(r#"["1", "2", "3", "4", "5", "6"]"#);
+        assert_eq!(many.quick_reactions, ["1", "2", "3", "4", "5"]);
+        let unreadable = load(r#"{"like": true}"#);
+        assert_eq!(
+            unreadable.quick_reactions,
+            Settings::default().quick_reactions
+        );
+        let again = serde_json::to_string(&before.quick_reactions).unwrap();
+        assert_eq!(load(&again).quick_reactions, before.quick_reactions);
+    }
+
+    #[test]
+    fn the_last_sixteen_emoji_are_kept_each_once() {
+        let mut settings = Settings::default();
+        for emoji in 0..20 {
+            settings.used_emoji(&emoji.to_string());
+        }
+        settings.used_emoji("10");
+        assert_eq!(settings.recent_emoji.len(), 16);
+        assert_eq!(settings.recent_emoji[..3], ["10", "19", "18"]);
+        assert_eq!(settings.recent_emoji.last().unwrap(), "4");
     }
 
     #[test]
@@ -154,6 +434,56 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
             assert_eq!(loaded.group_alerts, mode);
         }
+    }
+
+    #[test]
+    fn a_linked_account_survives_a_restart_and_older_files_have_none() {
+        let linked = LinkedAccount {
+            server: "https://clarity.example".into(),
+            device: "ZGV2aWNl".into(),
+            account: "YWNjb3VudA==".into(),
+            recovered: false,
+        };
+        let recovered = LinkedAccount {
+            recovered: true,
+            ..linked.clone()
+        };
+        for account in [None, Some(linked.clone()), Some(recovered)] {
+            let prefs = Settings {
+                linked_account: account.clone(),
+                ..Settings::default()
+            };
+            let loaded: Settings =
+                serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(loaded.linked_account, account);
+        }
+        let older: Settings = serde_json::from_str("{}").expect("parse");
+        assert_eq!(older.linked_account, None);
+        // One from before the app told the two apart.
+        let mut saved = serde_json::to_value(&linked).unwrap();
+        saved.as_object_mut().unwrap().remove("recovered");
+        let older: LinkedAccount = serde_json::from_value(saved).expect("parse");
+        assert_eq!(older, linked);
+    }
+
+    #[test]
+    fn the_last_twenty_used_invitations_survive_a_restart() {
+        let used = |digest: usize, group: &str| UsedInvitation {
+            digest: digest.to_string(),
+            group: group.into(),
+        };
+        let mut settings = Settings::default();
+        for digest in 0..25 {
+            settings.remember_invitation(used(digest, "crew"));
+        }
+        // One that was there moves to the front.
+        settings.remember_invitation(used(10, "studio"));
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let loaded: Settings = serde_json::from_slice(&saved).unwrap();
+        let kept = loaded.used_invitations;
+        assert_eq!(kept.len(), 20);
+        assert_eq!(kept[..2], [used(10, "studio"), used(24, "crew")]);
+        assert_eq!(kept.iter().filter(|used| used.digest == "10").count(), 1);
     }
 
     #[test]

@@ -36,11 +36,16 @@ export class ShareViewer {
     this.audio = new VoicePlayback(changed, new Map(), Track.Source.ScreenShareAudio);
   }
 
+  /** What you watch comes first, in the order you chose it. */
   get snapshot() {
-    return screens(this.#room).map(({ id, identity, video, audio }) => {
+    const ids = this.#state.kind === 'watching' ? this.#state.ids : [];
+    const place = ({ id }: { id: string }) => ids.includes(id) ? ids.indexOf(id) : ids.length;
+    return screens(this.#room).sort((a, b) => place(a) - place(b)).map(({ id, identity, video, audio }) => {
       const watching = this.#requested.has(video);
       return {
-        id, identity, watching, paused: video.isMuted, hasAudio: !!audio,
+        id, identity, watching, paused: video.isMuted,
+        // After a change to a source without sound, only the sound stays muted.
+        hasAudio: !!audio && (!audio.isMuted || video.isMuted),
         track: watching ? video.videoTrack?.mediaStreamTrack : undefined,
         volume: this.audio.settings(id).volume,
         quality: this.#monitors.get(video)?.quality ?? { kind: 'auto' as const },
@@ -101,8 +106,8 @@ export class ShareViewer {
         if (row.type === 'inbound-rtp' && row.trackIdentifier) rows.set(row.trackIdentifier, row);
       });
       const counters = (row: RTCInboundRtpStreamStats): Counters => {
-        const { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, framesDecoded } = row;
-        return { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, framesDecoded };
+        const { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, retransmittedPacketsReceived, framesDecoded } = row;
+        return { timestamp, ssrc, bytesReceived, packetsReceived, packetsLost, retransmittedPacketsReceived, framesDecoded };
       };
       const next = new Map<MediaStreamTrack, { period: symbol; counters: Counters }>();
       let speech = false;
@@ -141,9 +146,9 @@ export class ShareViewer {
     };
   }
 
-  watch(id: string, enable: boolean) {
+  watch(id: string, enable: boolean, instead?: string) {
     this.#state = viewing(this.#state, enable
-      ? { kind: 'watch', id, available: screens(this.#room).map(s => s.id) }
+      ? { kind: 'watch', id, instead, available: screens(this.#room).map(s => s.id) }
       : { kind: 'stop', id });
     this.sync();
   }

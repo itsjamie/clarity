@@ -1,15 +1,18 @@
 //! Desktop exports always get a fresh local name. A remote filename never
 //! participates in path resolution, including when Downloads is redirected.
+//! Nothing that was saved is ever opened but a video, see [`open`].
 use clarity_protocol::FileKind;
 use std::{
     fs::OpenOptions,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
 pub(crate) enum Export {
     Attachment(FileKind),
+    /// A voice message or a video that the server gave this name. Only its ending counts.
+    Media(String),
     Report,
 }
 
@@ -40,11 +43,92 @@ pub(crate) fn save(export: Export, bytes: &[u8]) -> io::Result<PathBuf> {
         Export::Attachment(FileKind::Png) => format!("clarity-{id}.png"),
         Export::Attachment(FileKind::Jpeg) => format!("clarity-{id}.jpg"),
         Export::Attachment(FileKind::Text) => format!("clarity-{id}.txt"),
+        Export::Media(name) => format!("clarity-{id}.{}", media_ending(&name)),
         Export::Report => format!("clarity-report-{id}.json"),
     };
     let path = dir.join(name);
     create(&path, bytes)?;
     Ok(path)
+}
+
+/// The endings of the videos that the server takes.
+pub(crate) const VIDEOS: [&str; 4] = ["webm", "mp4", "m4v", "mov"];
+
+/// One of those that the server takes, or one that opens nothing.
+fn media_ending(name: &str) -> &'static str {
+    let ending = name.rsplit_once('.').map_or("", |(_, ending)| ending);
+    let known = VIDEOS.iter().find(|it| it.eq_ignore_ascii_case(ending));
+    known.copied().unwrap_or("bin")
+}
+
+/// Whether a file with this ending that begins like this is a video. The ending decides which app
+/// opens it, so both have to say the same.
+fn is_video(path: &Path, start: &[u8]) -> bool {
+    match path.extension().and_then(|ending| ending.to_str()) {
+        Some("webm") => start.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        Some("mp4" | "m4v") => start.get(4..8) == Some(b"ftyp"),
+        // Old ones do not say what they are.
+        Some("mov") => matches!(
+            start.get(4..8),
+            Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free")
+        ),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotOpened {
+    /// It is something else, or can't be read.
+    NoVideo,
+    NoApp,
+}
+
+/// Shows a video that [`save`] saved in the app that this computer has for it. Anything else stays
+/// where it is: nothing that a friend sends may ever run.
+pub(crate) fn open(path: &Path) -> Result<(), NotOpened> {
+    let mut start = [0; 8];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut start));
+    if read.is_err() || !is_video(path, &start) {
+        return Err(NotOpened::NoVideo);
+    }
+    // Neither a test nor somebody who only tries the app out may start another one.
+    if cfg!(test) || crate::trial() {
+        return Ok(());
+    }
+    launch(path).map_err(|_| NotOpened::NoApp)
+}
+
+#[cfg(windows)]
+fn launch(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide = |text: &std::ffi::OsStr| text.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (verb, file) = (wide("open".as_ref()), wide(path.as_os_str()));
+    let none = std::ptr::null();
+    // SAFETY: both strings end in a NUL and live through the call. A video has no parameters.
+    let answer = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            none,
+            none,
+            SW_SHOWNORMAL,
+        )
+    };
+    match answer as isize {
+        ..=32 => Err(io::ErrorKind::NotFound.into()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(windows))]
+fn launch(path: &Path) -> io::Result<()> {
+    let status = std::process::Command::new("xdg-open").arg(path).status()?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(io::ErrorKind::NotFound.into()),
+    }
 }
 
 fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -81,6 +165,51 @@ mod tests {
     }
 
     #[test]
+    fn only_a_video_is_opened() {
+        let webm = &[0x1A, 0x45, 0xDF, 0xA3, 1, 2, 3, 4][..];
+        let boxes: [&[u8]; 5] = [
+            b"\0\0\0\x20ftyp",
+            b"\0\0\0\x20moov",
+            b"\0\0\0\x20mdat",
+            b"\0\0\0\x20wide",
+            b"\0\0\0\x20free",
+        ];
+        let is = |name: &str, start: &[u8]| is_video(Path::new(name), start);
+        assert!(is("a.webm", webm));
+        assert!(is("a.mp4", boxes[0]) && is("a.m4v", boxes[0]));
+        for (i, start) in boxes.into_iter().enumerate() {
+            assert!(is("a.mov", start));
+            assert_eq!(is("a.mp4", start), i == 0);
+            assert!(!is("a.webm", start));
+        }
+        // What runs is never one, whatever its name or its first bytes say.
+        for start in [webm, boxes[0], b"MZ\x90\0\x03\0\0\0", b"#!/bin/s", b""] {
+            for name in [
+                "a.exe",
+                "a.webm.exe",
+                "a.bat",
+                "a.lnk",
+                "a.bin",
+                "a",
+                "a.mp4 ",
+            ] {
+                assert!(!is(name, start), "{name}");
+            }
+        }
+        for name in ["a.webm", "a.mp4", "a.mov"] {
+            assert!(!is(name, b"MZ\x90\0\x03\0\0\0") && !is(name, b"ftyp"));
+        }
+        // The same through a file. A test starts no other app.
+        let path = std::env::temp_dir().join(format!("{}.webm", Uuid::new_v4()));
+        assert_eq!(open(&path), Err(NotOpened::NoVideo));
+        for (bytes, opened) in [(webm, Ok(())), (b"MZ", Err(NotOpened::NoVideo))] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(open(&path), opened);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn redirected_downloads_are_private_and_never_overwrite() {
         // Change the environment only for a child process. Other tests
         // may already have started native threads.
@@ -93,6 +222,9 @@ mod tests {
                 (Export::Attachment(FileKind::Text), "txt"),
                 (Export::Attachment(FileKind::Jpeg), "jpg"),
                 (Export::Attachment(FileKind::Png), "png"),
+                (Export::Media("Voice message.webm".into()), "webm"),
+                (Export::Media("Lake.MOV".into()), "mov"),
+                (Export::Media("Lake.mp4.exe".into()), "bin"),
                 (Export::Report, "json"),
                 (Export::Report, "json"),
             ] {

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GifSearch",
+  "description": "The body of a search. No words ask for what is popular now.",
+  "type": "object",
+  "properties": {
+    "page": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "pass": {
+      "type": "string"
+    },
+    "query": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "pass",
+    "query",
+    "page"
+  ]
+}

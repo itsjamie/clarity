@@ -133,18 +133,19 @@ impl<S> Monitor<S> {
         alert
     }
 
-    pub(super) fn status(&self) -> &'static str {
+    /// Why this device is quiet although alerts are on.
+    pub(super) fn trouble(&self) -> Option<&'static str> {
         match self {
-            Self::Dormant => "Group alerts waiting for a connection.",
-            Self::Opening(..) => "Connecting group alerts...",
-            Self::Standby(..) => {
-                "Another desktop is handling group alerts. This one is on standby."
-            }
-            Self::Following(..) => "Group alerts connected.",
-            Self::Backoff(_) => "Group alerts disconnected. Retrying in up to 30 seconds.",
-            Self::Denied => {
-                "Group alerts denied. Check account access, then turn alerts off and on."
-            }
+            Self::Dormant | Self::Opening(..) | Self::Following(..) => None,
+            Self::Standby(..) => Some(
+                "Your other computer notifies you now. This one takes over when Clarity Share \
+                 closes there.",
+            ),
+            Self::Backoff(_) => Some("The connection for notifications dropped. Trying again…"),
+            Self::Denied => Some(
+                "The server refused notifications for this device. Check that you still have \
+                 access, then turn New messages off and on again.",
+            ),
         }
     }
 

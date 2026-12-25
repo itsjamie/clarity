@@ -15,9 +15,13 @@ use tokio::sync::mpsc;
 
 use crate::capture::CaptureStream;
 use crate::ice::{IceEndpoints, RelayRotation, ice_endpoints};
-use crate::playback::{ConnectionState, FrameSink, TWCC_EXTENSION_URI, frame_appsink};
+use crate::playback::{
+    ChatLink, ConnectionState, FrameSink, TWCC_EXTENSION_URI, chat_opened, frame_appsink,
+};
 use crate::rate::{self, AdaptiveController, SendRateSampler};
+use crate::repair::{self, Again};
 use crate::stats::{self, SenderStats, StatsBaseline};
+use crate::timers::OnTime;
 
 const STATS_INTERVAL: Duration = Duration::from_secs(2);
 /// The idle placeholder's frame size and rate: small and slow, but still a
@@ -30,9 +34,9 @@ const IDLE_FRAME_RATE: i32 = 4;
 /// portal on Linux, Windows Graphics Capture through the d3d11 plugin on
 /// Windows.
 #[cfg(not(windows))]
-const SCREEN_SOURCE: &str = "pipewiresrc";
+pub(crate) const SCREEN_SOURCE: &str = "pipewiresrc";
 #[cfg(windows)]
-const SCREEN_SOURCE: &str = "d3d11screencapturesrc";
+pub(crate) const SCREEN_SOURCE: &str = "d3d11screencapturesrc";
 #[cfg(windows)]
 const HDR_SOURCE: &str = "d3d12screencapturesrc";
 /// The full Opus bitrate reserved for audio on each viewer's transport; the
@@ -214,6 +218,115 @@ pub fn video_codec_inventory() -> Vec<VideoCodecCapability> {
         .collect()
 }
 
+/// A part of GStreamer that sharing a screen needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharingPart {
+    /// Captures displays and windows.
+    Capture,
+    /// Encodes the video and sends it.
+    Encoder,
+}
+
+/// Why this computer can't share a screen, in a room or in a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharingGap {
+    /// GStreamer does not start, for this reason.
+    Runtime(String),
+    /// This element of a part is not installed, or damaged.
+    Missing(SharingPart, &'static str),
+    /// A policy such as Smart App Control keeps every app from using it.
+    Blocked(SharingPart, &'static str),
+}
+
+impl SharingGap {
+    /// The part with this element does not load.
+    fn at(element: &'static str) -> Self {
+        let (part, file) = match element {
+            #[cfg(windows)]
+            HDR_SOURCE => (SharingPart::Capture, "gstd3d12.dll"),
+            SCREEN_SOURCE => (SharingPart::Capture, "gstd3d11.dll"),
+            // The desktop does not start without the other files, see
+            // `check_desktop_runtime`.
+            _ => (SharingPart::Encoder, "gstvpx.dll"),
+        };
+        match crate::runtime::is_blocked(element, file) {
+            true => Self::Blocked(part, element),
+            false => Self::Missing(part, element),
+        }
+    }
+}
+
+/// What keeps this computer from sharing a screen in a room, if anything
+/// does. Loads everything that it takes, without capturing anything: not for
+/// the UI thread. Ask again after a repair.
+pub fn room_sharing_gap(video_codecs: &[VideoCodecId], tone_map: bool) -> Option<SharingGap> {
+    if let Err(error) = crate::playback::ensure_gstreamer() {
+        return Some(SharingGap::Runtime(error.to_string()));
+    }
+    let codec = VideoCodec::resolve_ranking(video_codecs)[0];
+    let mut elements = broadcast_elements(screen_source(tone_map), codec);
+    elements.find(|element| !loads(element)).map(SharingGap::at)
+}
+
+/// What keeps this computer from sharing a screen in a call, if anything does.
+/// A desktop that does not allow it says so later, see
+/// [`CaptureError::Unavailable`](crate::CaptureError::Unavailable).
+///
+/// Loading the parts can take a third of a second the first time: ask where
+/// nobody waits. Ask again after a repair.
+pub fn call_sharing_gap() -> Option<SharingGap> {
+    match crate::playback::ensure_gstreamer() {
+        Ok(()) => missing_in_call(loads).map(SharingGap::at),
+        Err(error) => Some(SharingGap::Runtime(error.to_string())),
+    }
+}
+
+/// Being listed is not enough, because GStreamer's list can be older than a
+/// policy or a damaged file. An element is only there once it has loaded.
+fn loads(element: &str) -> bool {
+    gst::ElementFactory::find(element).is_some_and(|factory| factory.load().is_ok())
+}
+
+/// The first element that is missing for a call. Only asks about an encoder
+/// when it needs that one.
+fn missing_in_call(has: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let lacks = |codec: VideoCodec| {
+        let mut parts = codec.required_elements().iter().copied();
+        parts.find(|part| !has(part))
+    };
+    if !has(SCREEN_SOURCE) {
+        return Some(SCREEN_SOURCE);
+    }
+    let software = lacks(VideoCodec::Vp8)?;
+    lacks(VideoCodec::Av1Nvenc).map(|_| software)
+}
+
+fn screen_source(tone_map: bool) -> &'static str {
+    #[cfg(windows)]
+    if tone_map {
+        return HDR_SOURCE;
+    }
+    let _ = tone_map;
+    SCREEN_SOURCE
+}
+
+/// The elements a broadcast is built from, whoever watches.
+fn broadcast_elements(
+    source: &'static str,
+    codec: VideoCodec,
+) -> impl Iterator<Item = &'static str> {
+    [
+        source,
+        "tee",
+        "webrtcbin",
+        "valve",
+        "videoconvert",
+        "videoscale",
+    ]
+    .into_iter()
+    .chain(codec.required_elements().iter().copied())
+}
+
 /// The codec a viewer branch encodes with. Hardware NVENC holds a steady
 /// bitrate without CPU cost, which the software encoders cannot at high
 /// resolutions; VP8 is the mandatory-to-implement safety net every WebRTC
@@ -374,6 +487,11 @@ impl VideoCodec {
                 .field("rtcp-fb-transport-cc", true)
                 .field("extmap-3", TWCC_EXTENSION_URI);
         }
+        // The others say themselves which colors they have. An older viewer could
+        // lose the first picture of AV1 over this.
+        if self == Self::Vp8 && gst::ElementFactory::find(crate::colors::NOTE).is_some() {
+            structure = structure.field("extmap-4", crate::colors::NOTE_URI);
+        }
         structure.build()
     }
 
@@ -430,6 +548,9 @@ impl VideoCodec {
             );
             encoder.set_property("cpu-used", 8i32);
             encoder.set_property("threads", 4i32);
+            // `vp9enc` looks 25 pictures ahead unless told otherwise: a
+            // share almost a second late, and key frames just as late.
+            encoder.set_property("lag-in-frames", 0i32);
         };
         let (encoder, middle): (gst::Element, Vec<gst::Element>) = match self {
             Self::Av1Nvenc => {
@@ -484,10 +605,17 @@ pub(super) fn group_av1_available() -> bool {
     *PROBED.get_or_init(|| codec.probe_av1())
 }
 
+/// Change what a group share's encoder aims for while it runs.
+pub(super) fn set_group_rate(codec: VideoCodecId, encoder: &gst::Element, kbps: u32) {
+    VideoCodec::from_id(codec).set_rate(encoder, kbps, kbps);
+}
+
+/// The encoder is named `encoder`, for [`set_group_rate`].
 pub(super) fn group_av1(kbps: u32) -> Option<Vec<gst::Element>> {
     let (chain, encoder) = VideoCodec::from_id(VideoCodecId::Av1)
         .build_encode(kbps, 102)
         .ok()?;
+    encoder.set_property("name", "encoder");
     if encoder
         .find_property("gop-size")
         .is_some_and(|p| p.value_type() == i32::static_type())
@@ -508,7 +636,7 @@ pub(super) fn group_av1(kbps: u32) -> Option<Vec<gst::Element>> {
 
 /// A locally generated test pattern with a burned-in timestamp; everything
 /// downstream of the source is identical to a real capture.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyntheticSource {
     pub width: u32,
     pub height: u32,
@@ -526,6 +654,22 @@ pub enum SourceConfig {
     /// exists while this source is active, so a broadcast can open before the
     /// presenter shares and stay alive between shares.
     Idle,
+    /// Any of them, with small pictures of it for the person who shares.
+    Previewed(Box<SourceConfig>, FrameSink),
+}
+
+impl SourceConfig {
+    /// The element that captures it.
+    pub(crate) fn element(&self) -> &'static str {
+        match self {
+            Self::Synthetic(_) | Self::Idle => "videotestsrc",
+            #[cfg(windows)]
+            Self::Screen(stream) => screen_source(stream.tone_map),
+            #[cfg(not(windows))]
+            Self::Screen(_) => screen_source(false),
+            Self::Previewed(source, _) => source.element(),
+        }
+    }
 }
 
 /// What sound accompanies the picture. Audio that cannot be captured
@@ -725,6 +869,8 @@ pub struct Broadcast {
     /// What the shared source is doing, which decides every valve; see
     /// [`Share`]. Lock order: taken before `Shared::viewers`.
     share: Mutex<Share>,
+    /// Only while something is shared. The idle placeholder can wait.
+    on_time: Mutex<Option<OnTime>>,
 }
 
 /// Which audio head accompanies the current video source. The idle
@@ -744,6 +890,7 @@ impl AudioHeadMode {
             SourceConfig::Screen(_) => Self::Capture,
             SourceConfig::Synthetic(_) => Self::Synthetic,
             SourceConfig::Idle => Self::Idle,
+            SourceConfig::Previewed(source, _) => Self::of(source),
         }
     }
 }
@@ -759,6 +906,8 @@ struct Shared {
     /// `96 + i`. The top entry is the branch built before negotiation and
     /// defines the shared normalize format.
     codecs: Vec<VideoCodec>,
+    /// What the presenter allows every viewer, now and later.
+    video_limit: SharedLimit,
     force_relay: bool,
     ended: AtomicBool,
     /// The replaceable audio head and the stream targets it mixes; see
@@ -1105,6 +1254,7 @@ impl Share {
         match source {
             SourceConfig::Idle => Self::Idle,
             SourceConfig::Synthetic(_) | SourceConfig::Screen(_) => Self::Live,
+            SourceConfig::Previewed(source, _) => Self::of(source),
         }
     }
 
@@ -1130,6 +1280,8 @@ impl Share {
 struct AudioState {
     /// Set only by source selection. Recovery must never turn idle into capture.
     mode: AudioHeadMode,
+    /// The presenter keeps the sound of every source back, see [`Broadcast::hold_audio`].
+    held: bool,
     /// The most recently requested stream targets, applied on every rebuild
     /// so a swap back from idle resumes the current mix, not the one from
     /// start.
@@ -1137,11 +1289,21 @@ struct AudioState {
     head: AudioHead,
 }
 
+impl AudioState {
+    /// What to build the head for. Held back, nothing is captured, as while idle.
+    fn wanted(&self) -> AudioHeadMode {
+        match self.held {
+            true => AudioHeadMode::Idle,
+            false => self.mode,
+        }
+    }
+}
+
 /// What feeds the fixed audio tail.
 ///
 /// ```text
 /// Absent                                          (no audio path; terminal)
-/// Plain | Mix | Degraded --source swap-->         Plain{kind} | Mix | Degraded
+/// Plain | Mix | Degraded --source swap, hold-->   Plain{kind} | Mix | Degraded
 /// Plain | Mix            --capture error-->       Degraded{reason, retry_at}
 /// Degraded with tail     --live retry due-->      Plain | Mix | Degraded
 /// Only the current head can request a retry. A swap cancels the deadline.
@@ -1292,8 +1454,8 @@ struct ViewerEntry {
     /// encoder, mirrored here for the GCC callback (which never takes the
     /// viewers lock) and written in the same lock scope as `video`.
     rate_target: RateTarget,
-    /// The reliable data channel carrying chat with this viewer.
-    chat: Option<gst_webrtc::WebRTCDataChannel>,
+    /// Chat with this viewer.
+    chat: Chat,
 }
 
 impl ViewerEntry {
@@ -1417,13 +1579,24 @@ enum Abandoned {
 type RateTarget = Arc<Mutex<VideoRate>>;
 
 /// One connection starts unrestricted. A viewer can request a video-only
-/// ceiling, or remove it. Neither transition changes the congestion estimate.
-/// Codec changes retain the limit. Retirement drops the entire budget.
+/// ceiling, or remove it, and so can the presenter for every viewer. The
+/// stricter of the two counts. Neither changes the congestion estimate.
+/// Codec changes retain the limits. Retirement drops the entire budget.
+/// Packets that are sent again are part of the rate that is left.
 struct VideoRate {
     encoder: Option<ActiveEncoder>,
     requested: (u32, u32),
+    /// What this viewer asked for.
     limit: VideoLimit,
+    /// What the presenter asked for.
+    shared: SharedLimit,
+    again: Arc<Again>,
 }
+
+type SharedLimit = Arc<Mutex<VideoLimit>>;
+
+/// The most video that a reduced connection carries, in kbps.
+pub const REDUCED_VIDEO_KBPS: u32 = 5000;
 
 struct ActiveEncoder {
     codec: VideoCodec,
@@ -1437,37 +1610,44 @@ enum VideoLimit {
     Reduced,
 }
 
+impl VideoLimit {
+    fn new(reduced: bool) -> Self {
+        if reduced { Self::Reduced } else { Self::Normal }
+    }
+}
+
 impl VideoRate {
     fn effective(&self) -> (u32, u32) {
         let (target, peak) = self.requested;
-        match self.limit {
-            VideoLimit::Normal => self.requested,
-            VideoLimit::Reduced => (target.min(5000), peak.min(5000)),
+        let shared = *self.shared.lock().expect("video limit lock");
+        match (self.limit, shared) {
+            (VideoLimit::Normal, VideoLimit::Normal) => self.requested,
+            _ => (target.min(REDUCED_VIDEO_KBPS), peak.min(REDUCED_VIDEO_KBPS)),
         }
     }
 
     fn apply(&mut self, published: &AtomicU32) {
         let (target, peak) = self.effective();
+        let again = self.again.part_of(target);
+        let rates = (target - again, peak - again);
         // A cap can change the VBR peak alone. The published target is
         // insufficient to tell whether the encoder needs updating.
         if let Some(encoder) = &mut self.encoder
-            && encoder.applied != (target, peak)
+            && encoder.applied != rates
         {
-            encoder.codec.set_rate(&encoder.element, target, peak);
-            encoder.applied = (target, peak);
+            encoder.codec.set_rate(&encoder.element, rates.0, rates.1);
+            encoder.applied = rates;
         }
         published.store(target, Ordering::Relaxed);
     }
 
     fn attach(&mut self, codec: VideoCodec, element: gst::Element, published: &AtomicU32) {
-        let (target, peak) = self.effective();
-        codec.set_rate(&element, target, peak);
         self.encoder = Some(ActiveEncoder {
             codec,
             element,
-            applied: (target, peak),
+            applied: (0, 0),
         });
-        published.store(target, Ordering::Relaxed);
+        self.apply(published);
     }
 }
 
@@ -1477,6 +1657,8 @@ fn a_viewer_limit_never_raises_video_and_restores_the_latest_estimate() {
         encoder: None,
         requested: (12000, 16000),
         limit: VideoLimit::Normal,
+        shared: Arc::new(Mutex::new(VideoLimit::Normal)),
+        again: Again::new(),
     };
     assert_eq!(rate.effective(), (12000, 16000));
     rate.limit = VideoLimit::Reduced;
@@ -1493,32 +1675,48 @@ fn a_viewer_limit_never_raises_video_and_restores_the_latest_estimate() {
     assert_eq!(rate.effective(), (7000, 9000));
 }
 
+#[test]
+fn the_stricter_of_the_presenters_and_the_viewers_limit_counts() {
+    let shared: SharedLimit = Arc::new(Mutex::new(VideoLimit::Normal));
+    let mut rate = VideoRate {
+        encoder: None,
+        requested: (12000, 16000),
+        limit: VideoLimit::Normal,
+        shared: shared.clone(),
+        again: Again::new(),
+    };
+    *shared.lock().unwrap() = VideoLimit::Reduced;
+    assert_eq!(rate.effective(), (5000, 5000));
+    rate.limit = VideoLimit::Reduced;
+    *shared.lock().unwrap() = VideoLimit::Normal;
+    assert_eq!(rate.effective(), (5000, 5000));
+    rate.limit = VideoLimit::Normal;
+    assert_eq!(rate.effective(), (12000, 16000));
+}
+
+#[test]
+fn a_computer_without_a_needed_element_is_told_which_one() {
+    crate::playback::ensure_gstreamer().unwrap();
+    let codec = VideoCodec::resolve_ranking(&[])[0];
+    let missing = |source| broadcast_elements(source, codec).find(|element| !loads(element));
+    assert_eq!(missing("videotestsrc"), None);
+    let source = "clarity-no-such-source";
+    assert_eq!(missing(source), Some(source));
+    let gap = SharingGap::at(source);
+    assert_eq!(gap, SharingGap::Missing(SharingPart::Encoder, source));
+}
+
 impl Broadcast {
     pub fn start(
         config: BroadcastConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<BroadcastEvent>), BroadcastError> {
         crate::playback::ensure_gstreamer()
             .map_err(|error| BroadcastError::Init(error.to_string()))?;
-        let source_element = match &config.source {
-            SourceConfig::Synthetic(_) | SourceConfig::Idle => "videotestsrc",
-            #[cfg(windows)]
-            SourceConfig::Screen(stream) if stream.tone_map => HDR_SOURCE,
-            SourceConfig::Screen(_) => SCREEN_SOURCE,
-        };
+        let source_element = config.source.element();
         let codecs = VideoCodec::resolve_ranking(&config.video_codecs);
         let video_codec = codecs[0];
         tracing::info!(offered = ?codecs, "encoding video");
-        for &element in [
-            source_element,
-            "tee",
-            "webrtcbin",
-            "valve",
-            "videoconvert",
-            "videoscale",
-        ]
-        .iter()
-        .chain(video_codec.required_elements())
-        {
+        for element in broadcast_elements(source_element, video_codec) {
             if gst::ElementFactory::find(element).is_none() {
                 return Err(BroadcastError::MissingComponent(element));
             }
@@ -1531,11 +1729,13 @@ impl Broadcast {
             display_names: Mutex::new(HashMap::new()),
             ice: Mutex::new(ice_endpoints(&config.ice)),
             codecs,
+            video_limit: Arc::new(Mutex::new(VideoLimit::Normal)),
             force_relay: config.force_relay,
             ended: AtomicBool::new(false),
             level: Arc::default(),
             audio: Mutex::new(AudioState {
                 mode: AudioHeadMode::of(&config.source),
+                held: false,
                 targets: match &config.audio {
                     AudioCapture::Streams { targets } => targets.clone(),
                     _ => Vec::new(),
@@ -1596,6 +1796,7 @@ impl Broadcast {
                 "caps",
                 gst::Caps::builder("video/x-raw")
                     .field("format", raw_format)
+                    .field("colorimetry", crate::colors::OURS)
                     .field("framerate", gst::Fraction::new(frame_rate, 1))
                     .build(),
             )
@@ -1707,6 +1908,7 @@ impl Broadcast {
                 audio_tail_input,
                 audio_config: config.audio,
                 share: Mutex::new(share),
+                on_time: Mutex::new((share != Share::Idle).then(OnTime::new)),
             },
             receiver,
         ))
@@ -1811,6 +2013,8 @@ impl Broadcast {
         // The old grant is revoked here, after the pipeline stopped reading
         // from it; while idle no capture exists at all.
         *self.capture.lock().expect("capture lock") = new_capture;
+        *self.on_time.lock().expect("timer lock") =
+            (audio_mode != AudioHeadMode::Idle).then(OnTime::new);
         // The audio head follows the video source: real capture audio only
         // while a capture is live, silence while idle. Without this the head
         // picked at start (silence for an idle-opened room) would keep
@@ -1835,6 +2039,18 @@ impl Broadcast {
         self.rebuild_audio(&mut audio, tail_input);
     }
 
+    /// While `held`, viewers hear silence whatever is shared. Letting go brings back at once what
+    /// the current source has.
+    pub fn hold_audio(&self, held: bool) {
+        let Some(tail_input) = &self.audio_tail_input else {
+            return;
+        };
+        let mut audio = self.shared.audio.lock().expect("audio lock");
+        if std::mem::replace(&mut audio.held, held) != held {
+            self.rebuild_audio(&mut audio, tail_input);
+        }
+    }
+
     /// Called on the presenter loop only while live. No timer can outlive a
     /// source change and no WebRTC sender or video element is replaced.
     pub fn recover_audio(&self, now: Instant) {
@@ -1842,13 +2058,13 @@ impl Broadcast {
             return;
         };
         let mut audio = self.shared.audio.lock().expect("audio lock");
-        if audio.mode != AudioHeadMode::Idle && audio.head.retry_due(now) {
+        if audio.wanted() != AudioHeadMode::Idle && audio.head.retry_due(now) {
             self.rebuild_audio(&mut audio, input);
         }
     }
 
     fn rebuild_audio(&self, audio: &mut AudioState, tail_input: &gst::Element) {
-        let mode = audio.mode;
+        let mode = audio.wanted();
         let old = std::mem::replace(&mut audio.head, AudioHead::Absent);
         let from = old.label();
         if let AudioHead::Degraded { reason, .. } = &old {
@@ -2043,22 +2259,25 @@ impl Broadcast {
         };
         let target_kbps = Arc::new(AtomicU32::new(initial_kbps));
         let video_bytes_sent = Arc::new(AtomicU64::new(0));
+        let again = Again::new();
         let rate_target: RateTarget = Arc::new(Mutex::new(VideoRate {
             encoder: None,
             requested: (initial_kbps, initial_kbps),
             limit: VideoLimit::Normal,
+            shared: self.shared.video_limit.clone(),
+            again: again.clone(),
         }));
         let incarnation = Incarnation::new(peer_id);
         let webrtc = gst::ElementFactory::make("webrtcbin")
             .property_from_str("bundle-policy", "max-bundle")
             .build()
             .map_err(|_| BroadcastError::Viewer("`webrtcbin` is unavailable".into()))?;
+        again.watch(&webrtc);
         if self.shared.force_relay {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
         let ice = self.shared.ice.lock().expect("ice lock").clone();
-        #[cfg(test)]
-        ice.bind_local_fixture(&webrtc);
+        ice.bind_local(&webrtc).map_err(BroadcastError::Viewer)?;
         if let Some(stun) = &ice.stun_server {
             webrtc.set_property("stun-server", stun);
         }
@@ -2072,10 +2291,7 @@ impl Broadcast {
         let mut branch = vec![webrtc.clone()];
         let mut audio_budget = None;
         let mut audio_tee_pad: Option<gst::Pad> = None;
-        let assembled = (|| -> Result<
-            (Option<gst::Element>, Option<gst_webrtc::WebRTCDataChannel>),
-            BroadcastError,
-        > {
+        let assembled = (|| -> Result<(Option<gst::Element>, Chat), BroadcastError> {
             self.pipeline
                 .add(&webrtc)
                 .map_err(|error| BroadcastError::Viewer(error.to_string()))?;
@@ -2114,7 +2330,7 @@ impl Broadcast {
                 audio_encoder.set_property("bitrate", AUDIO_BITRATE_BPS as i32);
                 audio_budget = Some(Arc::new(AudioBudget {
                     encoder: audio_encoder.clone(),
-                    state: Mutex::new((AudioRate::Full,u32::MAX)),
+                    state: Mutex::new((AudioRate::Full, u32::MAX)),
                 }));
                 // In-band FEC carries recovery data for the previous packet,
                 // but only sizes that redundancy when told how much loss to
@@ -2211,6 +2427,7 @@ impl Broadcast {
                     "direction",
                     gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly,
                 );
+                transceiver.set_property("do-nack", true);
             }
 
             for element in branch.iter().rev() {
@@ -2866,13 +3083,16 @@ impl Broadcast {
             && let Ok(text) = serde_json::to_string(signal)
         {
             for entry in self.shared.viewers.lock().expect("viewer lock").values() {
-                send_chat_string(entry.chat.as_ref(), &text);
+                // A pointer is gone by the time a channel opens, so it never waits for that.
+                if let ChatLink::Open(channel) = &*entry.chat.lock().expect("chat lock") {
+                    send_chat_string(Some(channel), &text);
+                }
             }
         }
     }
 
-    /// Sends a chat message to every viewer over their data channels. Messages
-    /// to a viewer whose channel is not yet open are dropped.
+    /// Sends a chat message to every viewer over their data channels. A viewer
+    /// who still connects gets it when the channel opens.
     pub fn send_chat(&self, text: &str) {
         if ChatMessage::from_json(text).is_none() {
             tracing::warn!("dropping an invalid outbound chat payload");
@@ -2880,7 +3100,7 @@ impl Broadcast {
         }
         let viewers = self.shared.viewers.lock().expect("viewer lock");
         for entry in viewers.values() {
-            send_chat_string(entry.chat.as_ref(), text);
+            say(&entry.chat, text);
         }
     }
 
@@ -3075,6 +3295,18 @@ impl Broadcast {
         }
     }
 
+    /// Caps the video of every viewer, now and later, at
+    /// [`REDUCED_VIDEO_KBPS`], or lifts that again. A viewer who asked for
+    /// less keeps their own cap.
+    pub fn limit_video(&self, reduced: bool) {
+        *self.shared.video_limit.lock().expect("video limit lock") = VideoLimit::new(reduced);
+        let viewers = self.shared.viewers.lock().expect("viewer lock");
+        for entry in viewers.values() {
+            let mut rate = entry.rate_target.lock().expect("rate target lock");
+            rate.apply(&entry.target_kbps);
+        }
+    }
+
     /// Stops media flow to every viewer while keeping their connections
     /// negotiated; [`resume`](Self::resume) restarts flow without any
     /// renegotiation. Viewers added while paused start paused. Only a live
@@ -3224,18 +3456,43 @@ impl Broadcast {
 /// peers interoperate in the same room.
 pub(crate) const CHAT_CHANNEL_LABEL: &str = "chat";
 
+/// The presenter's side of the chat with one viewer.
+type Chat = Arc<Mutex<ChatLink<gst_webrtc::WebRTCDataChannel>>>;
+
+/// Sends `text` to one viewer, now or once the channel is open.
+fn say(chat: &Chat, text: &str) {
+    let open = chat.lock().expect("chat lock").send(text);
+    send_chat_string(open.as_ref(), text);
+}
+
 /// Creates the presenter's side of the reliable chat channel for one viewer and
-/// wires incoming messages to relay-and-report. `None` if the platform stack
-/// refuses the channel; chat simply stays unavailable for that viewer.
+/// wires incoming messages to relay-and-report. If the platform stack refuses
+/// the channel, chat simply stays unavailable for that viewer.
 fn create_chat_channel(
     webrtc: &gst::Element,
     shared: &Arc<Shared>,
     incarnation: &Arc<Incarnation>,
-) -> Option<gst_webrtc::WebRTCDataChannel> {
-    let channel = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>(
+) -> Chat {
+    let Some(channel) = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>(
         "create-data-channel",
         &[&CHAT_CHANNEL_LABEL, &None::<gst::Structure>],
-    )?;
+    ) else {
+        return Arc::new(Mutex::new(ChatLink::Closed));
+    };
+    let chat = Chat::default();
+    // The link holds the open channel, so the channel must not hold the link.
+    let opens = Arc::downgrade(&chat);
+    channel.connect_on_open(move |channel| {
+        if let Some(chat) = opens.upgrade() {
+            chat_opened(&chat, channel);
+        }
+    });
+    let closes = Arc::downgrade(&chat);
+    channel.connect_on_close(move |channel| {
+        if let Some(chat) = closes.upgrade() {
+            chat.lock().expect("chat lock").closed(channel);
+        }
+    });
     let shared = Arc::clone(shared);
     let incarnation = Arc::clone(incarnation);
     channel.connect_on_message_string(move |_channel, message| {
@@ -3247,7 +3504,7 @@ fn create_chat_channel(
             relay_chat(&shared, &incarnation, text);
         }
     });
-    Some(channel)
+    chat
 }
 
 /// Fans a viewer's message out to every *other* viewer and reports it to the
@@ -3269,11 +3526,7 @@ fn relay_chat(shared: &Arc<Shared>, incarnation: &Arc<Incarnation>, text: &str) 
                 && Arc::ptr_eq(&entry.incarnation, incarnation)
             {
                 let mut rate = entry.rate_target.lock().expect("rate target lock");
-                rate.limit = if reduced {
-                    VideoLimit::Reduced
-                } else {
-                    VideoLimit::Normal
-                };
+                rate.limit = VideoLimit::new(reduced);
             }
             return;
         }
@@ -3309,7 +3562,7 @@ fn relay_chat(shared: &Arc<Shared>, incarnation: &Arc<Incarnation>, text: &str) 
         let viewers = shared.viewers.lock().expect("viewer lock");
         for (peer, entry) in viewers.iter() {
             if peer != from {
-                send_chat_string(entry.chat.as_ref(), &stamped);
+                say(&entry.chat, &stamped);
             }
         }
     }
@@ -3372,7 +3625,7 @@ fn negotiate(
             _ => None,
         };
         let Some((offer, sdp)) =
-            offer.and_then(|offer| offer.sdp().as_text().ok().map(|sdp| (offer, sdp)))
+            offer.and_then(|offer| repair::wire_offer(offer.sdp()).ok().map(|sdp| (offer, sdp)))
         else {
             tracing::warn!(peer = %incarnation.peer_id, "an offer could not be created for a viewer");
             // No offer is out, so nothing will be answered; let the next
@@ -3636,6 +3889,15 @@ pub(crate) fn build_source_head(
     let _ = (frame_rate, events);
     let start_error = |error: gst::glib::BoolError| BroadcastError::Start(error.to_string());
     match source {
+        SourceConfig::Previewed(source, frames) => {
+            let (mut head, grant) = build_source_head(*source, frame_rate, events)?;
+            match crate::preview::tap(frames) {
+                Ok(tap) => head.push(tap),
+                // The others can still watch.
+                Err(reason) => tracing::warn!(%reason, "sharing without a preview"),
+            }
+            Ok((head, grant))
+        }
         SourceConfig::Synthetic(synthetic) => {
             let source = gst::ElementFactory::make("videotestsrc")
                 .property("is-live", true)
@@ -3805,6 +4067,7 @@ pub(crate) fn wire_caps_notify(
             "caps",
             gst::Caps::builder("video/x-raw")
                 .field("format", raw_format)
+                .field("colorimetry", crate::colors::OURS)
                 .field("width", target_width)
                 .field("height", target_height)
                 .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
@@ -4074,7 +4337,11 @@ fn request_all_stats(shared: &Arc<Shared>) {
     for (incarnation, webrtc, target_kbps, rate, audio, codec) in peers {
         // Fixed-rate senders may have no GCC updates. Coalesce quality requests
         // here rather than reconfiguring an encoder on the data channel thread.
-        rate.lock().expect("rate target lock").apply(&target_kbps);
+        let again = {
+            let mut rate = rate.lock().expect("rate target lock");
+            rate.apply(&target_kbps);
+            rate.again.clone()
+        };
         // GCC may stop notifying once it reaches the floor.
         let audio_target_kbps = audio
             .map(|budget| budget.update(Instant::now(), target_kbps.load(Ordering::Relaxed), None));
@@ -4104,7 +4371,9 @@ fn request_all_stats(shared: &Arc<Shared>) {
                     peer_id: incarnation.peer_id.clone(),
                     stats: SenderStats {
                         bitrate_kbps: bitrate,
-                        packets_lost: parsed.packets_lost,
+                        packets_lost: parsed
+                            .packets_lost
+                            .map(|lost| (lost - again.packets()).max(0)),
                         packets_sent: parsed.packets_sent,
                         round_trip_ms: parsed.round_trip_ms,
                         audio_target_kbps,
@@ -4860,7 +5129,11 @@ const DEFAULT_CAPTURE_CEILING: (i64, i64) = (2_560, 1_440);
 /// Largest even-dimensioned size inside `ceiling` that preserves the source's
 /// aspect ratio; sources already inside the ceiling keep their native size.
 /// Even dimensions are required by the encoders' chroma subsampling.
-fn fit_within_capture_ceiling(width: i32, height: i32, ceiling: (i64, i64)) -> (i32, i32) {
+pub(crate) fn fit_within_capture_ceiling(
+    width: i32,
+    height: i32,
+    ceiling: (i64, i64),
+) -> (i32, i32) {
     let (max_width, max_height) = ceiling;
     let width = i64::from(width.max(2));
     let height = i64::from(height.max(2));
@@ -4883,6 +5156,79 @@ fn fit_within_capture_ceiling(width: i32, height: i32, ceiling: (i64, i64)) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_needs_a_capture_and_one_encoder_that_calls_use() {
+        let without = |missing: &[&str]| missing_in_call(|element| !missing.contains(&element));
+        assert_eq!(without(&[]), None);
+        assert_eq!(without(&["vp8enc"]), None, "hardware can do it");
+        assert_eq!(without(&["nvav1enc", "vp9enc"]), None);
+        assert_eq!(without(&["rtpvp8pay", "nvav1enc"]), Some("rtpvp8pay"));
+        assert_eq!(
+            without(&[SCREEN_SOURCE, "vp8enc", "nvav1enc"]),
+            Some(SCREEN_SOURCE)
+        );
+        // The driver of a graphics card is not started for nothing.
+        let part = missing_in_call(|element| {
+            assert_ne!(element, "nvav1enc");
+            true
+        });
+        assert_eq!(part, None);
+        let part = |element| match SharingGap::at(element) {
+            SharingGap::Missing(part, _) => part,
+            gap => panic!("{gap:?} on a computer that runs these tests"),
+        };
+        assert_eq!(part(SCREEN_SOURCE), SharingPart::Capture);
+        assert_eq!(part("rtpvp8pay"), SharingPart::Encoder);
+    }
+
+    /// `vp9enc` looks 25 pictures ahead by itself: a share almost a second late.
+    #[test]
+    fn a_software_encoder_holds_no_picture_back() {
+        crate::ensure_gstreamer().unwrap();
+        for codec in [VideoCodec::Vp8, VideoCodec::Vp9] {
+            if !codec.is_available() {
+                continue;
+            }
+            let (chain, encoder) = codec.build_encode(2_000, 96).unwrap();
+            let source = gst::ElementFactory::make("videotestsrc")
+                .property("num-buffers", 10i32)
+                .build()
+                .unwrap();
+            let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+            let elements: Vec<_> = std::iter::once(source).chain(chain).chain([sink]).collect();
+            let pipeline = gst::Pipeline::new();
+            pipeline.add_many(&elements).unwrap();
+            gst::Element::link_many(&elements).unwrap();
+            let encoded = Arc::new(AtomicU32::new(0));
+            let count = Arc::clone(&encoded);
+            encoder
+                .static_pad("src")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+            // The end makes it hand out whatever it kept, so count before.
+            let (ended, before_the_end) = std::sync::mpsc::channel();
+            encoder.static_pad("sink").unwrap().add_probe(
+                gst::PadProbeType::EVENT_DOWNSTREAM,
+                move |_, info| {
+                    if info
+                        .event()
+                        .is_some_and(|event| event.type_() == gst::EventType::Eos)
+                    {
+                        let _ = ended.send(encoded.load(Ordering::Relaxed));
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            );
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let encoded = before_the_end.recv_timeout(Duration::from_secs(10));
+            pipeline.set_state(gst::State::Null).unwrap();
+            assert_eq!(encoded, Ok(10), "{codec:?}");
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -4918,6 +5264,32 @@ mod tests {
         assert_eq!(fit(1921, 1081), (1920, 1080));
         // Degenerate sizes stay valid.
         assert_eq!(fit(1, 1), (2, 2));
+    }
+
+    /// So few lines suggest BT.601 to GStreamer. No browser expects that of a screen.
+    #[test]
+    fn a_small_share_goes_out_in_the_colors_that_browsers_expect() {
+        crate::ensure_gstreamer().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc name=screen num-buffers=5 ! video/x-raw,format=BGRA,width=320,height=240 \
+             ! videoconvert ! videoscale ! capsfilter name=normalize ! fakesink async=false",
+        );
+        let pipeline = pipeline.unwrap().downcast::<gst::Pipeline>().unwrap();
+        let [screen, normalize] =
+            ["screen", "normalize"].map(|name| pipeline.by_name(name).unwrap());
+        wire_caps_notify(&[screen], &normalize, "NV12", DEFAULT_CAPTURE_CEILING, 30).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let end = pipeline.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(10),
+            &[gst::MessageType::Error, gst::MessageType::Eos],
+        );
+        let caps = normalize.static_pad("src").unwrap().current_caps();
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert_eq!(end.unwrap().type_(), gst::MessageType::Eos);
+        let caps = caps.unwrap();
+        let format = caps.structure(0).unwrap();
+        assert_eq!(format.get::<i32>("height"), Ok(240));
+        assert_eq!(format.get::<&str>("colorimetry"), Ok("bt709"));
     }
 
     #[test]
@@ -5858,6 +6230,48 @@ mod tests {
             "a source change rebuilds it"
         );
         assert!(!in_pipeline(&broadcast, &source));
+        close_and_drain(broadcast);
+    }
+
+    #[tokio::test]
+    async fn sound_that_is_held_back_ends_at_once_and_only_letting_go_brings_it_back() {
+        let mut config = synthetic_config();
+        config.audio = AudioCapture::SystemMix;
+        let Ok((broadcast, _events)) = Broadcast::start(config) else {
+            return;
+        };
+        let level = || {
+            broadcast
+                .shared
+                .level
+                .lock()
+                .expect("meter lock")
+                .map(|at| at.1)
+        };
+        let loud = || level().is_some_and(|level| level > -60);
+        eventually("the tone playing", loud).await;
+
+        broadcast.hold_audio(true);
+        assert_eq!(audio_state(&broadcast), "silence");
+        assert_eq!(broadcast.outgoing_audio(), OutgoingAudio::Off);
+        eventually("silence for every viewer", || level() == Some(-96)).await;
+        let another = synthetic_config().source;
+        broadcast.replace_source(another).expect("the source swaps");
+        broadcast.recover_audio(Instant::now() + Duration::from_secs(11));
+        assert_eq!(
+            audio_state(&broadcast),
+            "silence",
+            "a new source is held too"
+        );
+
+        broadcast.hold_audio(false);
+        assert_eq!(audio_state(&broadcast), "tone");
+        eventually("the tone coming back", loud).await;
+
+        broadcast.idle().expect("the share stops");
+        broadcast.hold_audio(true);
+        broadcast.hold_audio(false);
+        assert_eq!(audio_state(&broadcast), "silence", "nothing is shared");
         close_and_drain(broadcast);
     }
 }

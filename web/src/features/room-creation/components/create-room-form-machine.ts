@@ -6,6 +6,10 @@
  *
  * Terminal: `created`. The form stays disabled while the app moves to the new
  * room, so one submission can only ever create one room.
+ *
+ * Each submission has an `AbortSignal`, which ends when the form goes away. An
+ * answer that comes after that belongs to nobody: it sends no event, keeps no
+ * credentials and opens no room.
  */
 export type CreateRoomFormState =
   | { kind: 'editing'; error?: string }

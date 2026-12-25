@@ -1,0 +1,67 @@
+/* GIFs */
+
+/* A picture fills its place, and does not shape it. It lies behind everything else there, also the
+ * line around a tile. */
+.gif-image { position: absolute; inset: 0; z-index: -1; width: 100%; height: 100%; object-fit: contain; }
+.gif-image:not([data-shown]) { visibility: hidden; }
+
+/* The place of one in a conversation. It has its size before the picture is there, and also when
+ * that never comes: its own, up to 400 by 300. */
+.gif {
+  position: relative;
+  width: min(100%, 400px, var(--width) * 1px, 300px * var(--width) / var(--height));
+  min-width: 44px;
+  min-height: 44px;
+  max-height: 300px;
+  margin: 4px 0;
+  aspect-ratio: var(--width) / var(--height);
+  container: gif / size;
+}
+
+/* In Safari a height of 100% alone knows nothing of the least and the most height above. */
+.gif__picture, .gif__gone { position: absolute; inset: 0; overflow: hidden; border-radius: var(--clarity-control-radius); background: var(--clarity-card); }
+.gif__picture { width: 100%; height: 100%; padding: 0; border: 0; isolation: isolate; cursor: pointer; }
+
+.gif__badge, .video__badge {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: oklch(0 0 0 / 0.72);
+  color: white;
+  font-size: var(--ui-text-caption);
+  font-weight: 700;
+  line-height: 1.25rem;
+}
+
+/* Only a slow one needs a sign. */
+.gif__badge--late { display: grid; padding: 3px; animation: gif-late 1ms 500ms both; }
+@keyframes gif-late { from { opacity: 0; } }
+
+.gif__gone { display: grid; place-content: center; place-items: center; gap: 8px; padding: 4px 12px; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); line-height: 1.125rem; text-align: center; }
+
+/* A message that was not sent has its own "Try again". */
+.message--outgoing .gif__gone > .ui-button { display: none; }
+
+/* The button stands beside the words, or alone with its icon. Larger text needs more room. */
+@container gif (max-height: 6.2rem) {
+  .gif__gone { grid-auto-flow: column; }
+}
+
+@container gif (max-width: 8.7rem) or ((max-height: 6.2rem) and (max-width: 14.9rem)) or ((max-height: 2.7rem) and (max-width: 21.5rem)) {
+  .gif__gone { padding: 0; }
+  .gif__gone > p { position: absolute; clip-path: inset(50%); }
+  .gif__gone .ui-button { padding: 0; aspect-ratio: 1; }
+  .gif__gone .ui-button__label { position: absolute; clip-path: inset(50%); }
+}
+
+/* The panel to pick one from */
+.gif-panel__head { display: flex; align-items: center; height: 32px; margin: 0; padding: 0 4px; color: var(--clarity-text-dim); font-size: var(--ui-text-caption); }
+.gif-panel__note { position: absolute; left: 0; right: 0; display: grid; place-content: center; place-items: center; gap: 8px; padding: 0 12px; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); overflow-wrap: anywhere; text-align: center; }
+
+.gif-tile { display: grid; place-items: center; padding: 0; overflow: hidden; isolation: isolate; border: 0; border-radius: var(--clarity-control-radius); background: var(--ui-press); color: var(--clarity-text-dim); }
+.gif-tile > .gif-image { object-fit: cover; }
+button.gif-tile { cursor: pointer; }
+@media (hover: hover) { button.gif-tile:hover { outline: 2px solid var(--clarity-accent); outline-offset: -2px; } }
+.gif-tile--blank { position: absolute; animation: ui-breathe 1.6s ease-in-out infinite alternate; }

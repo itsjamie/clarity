@@ -39,7 +39,7 @@ export function StagePointer({ pointer, videoRef, mode }: {
             stroke="#ff4d60" strokeWidth="3" strokeLinejoin="round" fill="none" vectorEffect="non-scaling-stroke" />
         </svg>
       )}
-      <span className="viewer-pointer" style={{
+      <span className="stage-pointer" style={{
         left: pointer.marker.x / 65535 * 100 + '%', top: pointer.marker.y / 65535 * 100 + '%',
       }}>{pointer.marker.name}</span>
     </div>

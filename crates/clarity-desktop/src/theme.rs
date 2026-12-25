@@ -22,6 +22,11 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+/// Emoji before letters, on the same line as in the other families.
+pub fn emoji() -> FontFamily {
+    FontFamily::Name("emoji".into())
+}
+
 /// The platform's command-modifier label. Space Grotesk has no ⌘ glyph, and on
 /// Linux/Windows Ctrl is the honest key anyway.
 pub fn mod_key() -> &'static str {
@@ -33,20 +38,22 @@ pub fn mod_key() -> &'static str {
 }
 
 /// Logical pixels shared with the web client via pnpm generate:theme.
+pub const SHEET_RADIUS: u8 = 14;
 pub const CARD_RADIUS: u8 = 11;
 pub const CONTROL_RADIUS: u8 = 8;
-pub const BUTTON_PADDING: f32 = 14.0;
-pub const BUTTON_TEXT: f32 = 13.0;
+pub const BUTTON_PADDING: f32 = 12.0;
+pub const BUTTON_TEXT: f32 = 13.5;
 pub const NEUTRAL_TEXT: f32 = 12.5;
 
 /// Every color the design uses, resolved from oklch to sRGB.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // some fields are used by screens landing in the next pass
 pub struct Palette {
     pub page: Color32,
     pub window: Color32,
     pub panel: Color32,
     pub card: Color32,
+    /// Only the web still uses this one.
+    #[allow(dead_code)]
     pub card_alt: Color32,
     pub input: Color32,
     pub stage: Color32,
@@ -138,27 +145,30 @@ pub fn install_fonts(ctx: &egui::Context) {
         include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
     );
 
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "sg".to_owned());
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .insert(0, "plex-mono".to_owned());
-    // Heavier weights fall back to regular for any missing glyph.
-    for (family, primary) in [
-        ("mono", "plex-mono"),
-        ("medium", "sg-medium"),
-        ("bold", "sg-bold"),
-    ] {
-        fonts.families.insert(
-            FontFamily::Name(family.into()),
-            vec![primary.to_owned(), "sg".to_owned()],
-        );
+    // What the first font of a family lacks comes from the others. A name can be Greek or hold an
+    // emoji, and "Hack" has the table of ┻━┻. For other scripts see `system_fonts`.
+    let regular = fonts.families.entry(FontFamily::Proportional).or_default();
+    regular.insert(0, "sg".to_owned());
+    regular.insert(regular.len() - 1, "Hack".to_owned());
+    let regular = regular.clone();
+    let monospace = fonts.families.entry(FontFamily::Monospace).or_default();
+    monospace.insert(0, "plex-mono".to_owned());
+    let monospace = monospace.clone();
+    fonts.families.insert(mono(), monospace);
+    for (family, first) in [(medium(), "sg-medium"), (bold(), "sg-bold")] {
+        let mut names = regular.clone();
+        names.insert(0, first.to_owned());
+        fonts.families.insert(family, names);
     }
+    // The first font of a family decides how its lines are. This one does nothing else: without the
+    // table of its chars every sign comes from the next one. So emoji stand as among letters.
+    let mut line = include_bytes!("../assets/fonts/SpaceGrotesk-400.ttf").to_vec();
+    let mut names = line.as_chunks_mut().0.iter_mut();
+    *names.find(|name| *name == b"cmap").expect("the chars") = *b"none";
+    let line = Arc::new(FontData::from_owned(line));
+    fonts.font_data.insert("line".to_owned(), line);
+    let family = ["line", "emoji", "sg"].map(str::to_owned);
+    fonts.families.insert(emoji(), family.to_vec());
 
     ctx.set_fonts(fonts);
 }
@@ -199,4 +209,46 @@ fn linear_to_srgb(x: f32) -> u8 {
 /// White at the given alpha — the design draws borders as `oklch(1 0 0 / a)`.
 fn white_alpha(alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 255.0).round() as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_or_a_message_shows_in_every_weight() {
+        const WORDS: [&str; 6] = [
+            "Łukasz Nguyễn",
+            "Юлия Ґанна",
+            "Αλέξης",
+            "Արամ გიორგი",
+            "(╯°□°)╯ ┻━┻ ┬─┬",
+            "★♡♪ ▲▼ ≈≠∞√ ∈∀∃ ₴ 😀",
+        ];
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        // They are there from the first pass on.
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        ctx.fonts_mut(|fonts| {
+            for family in [
+                FontFamily::Proportional,
+                FontFamily::Monospace,
+                mono(),
+                medium(),
+                bold(),
+            ] {
+                let mut font = fonts.fonts.font(&family);
+                let there = font.characters();
+                for words in WORDS {
+                    let missing: String = words
+                        .chars()
+                        .filter(|letter| !there.contains_key(letter))
+                        .collect();
+                    assert_eq!(missing, "", "{words} in {family:?}");
+                }
+            }
+        });
+    }
 }

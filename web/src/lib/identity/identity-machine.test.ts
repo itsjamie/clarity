@@ -1,11 +1,12 @@
 import {
   identityTransition,
   initialIdentityState,
+  isIntroduced,
   type IdentityEvent,
   type IdentityState,
 } from './identity-machine';
 
-const names = { displayName: 'Jamie', deviceLabel: 'Laptop' };
+const names = { displayName: 'Jamie', deviceLabel: 'Laptop', nameExplained: false };
 const adopted: IdentityEvent = {
   type: 'adopted',
   friendCode: 'clr-AAAA-BBBB',
@@ -69,5 +70,24 @@ describe('identity machine', () => {
       .toMatchObject({ status: 'ready', displayName: 'Mara', deviceLabel: 'Laptop' });
     const loading = initialIdentityState(names);
     expect(identityTransition(loading, { type: 'renamed', deviceLabel: 'Laptop' })).toBe(loading);
+  });
+
+  it('keeps in every state whether its owner knows who sees the name', () => {
+    const told = identityTransition(initialIdentityState(names), { type: 'renamed', nameExplained: true });
+    for (const event of [adopted, { type: 'missing', supported: true }, { type: 'key-generation-failed' }, { type: 'renamed', displayName: 'Mara' }] satisfies IdentityEvent[]) {
+      expect(identityTransition(told, event).nameExplained).toBe(true);
+      expect(identityTransition(initialIdentityState(names), event).nameExplained).toBe(false);
+    }
+    expect(identityTransition(told, { type: 'renamed', nameExplained: true })).toBe(told);
+  });
+
+  it('tells a name that somebody took back from one that nobody was asked for', () => {
+    const unasked = identityTransition(ready(), { type: 'renamed', displayName: null });
+    expect(unasked).toMatchObject({ status: 'ready', displayName: null, deviceLabel: 'Laptop' });
+    expect(identityTransition(unasked, { type: 'renamed', deviceLabel: 'Studio' })).toMatchObject({ displayName: null });
+    expect(isIntroduced(unasked)).toBe(false);
+    expect(isIntroduced(identityTransition(unasked, { type: 'renamed', displayName: '' }))).toBe(true);
+    expect(isIntroduced(ready())).toBe(true);
+    expect(isIntroduced(initialIdentityState(names))).toBe(false);
   });
 });

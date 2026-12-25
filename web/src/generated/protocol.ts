@@ -13,7 +13,7 @@ export type RoomAccessPolicy = "public" | "approvalRequired" | "friendsOnly";
 
 export type ViewerState = "pending" | "approved" | "disconnected" | "rejected" | "kicked";
 
-export type ErrorCode = "unsupported_protocol_version" | "invalid_message" | "authentication_required" | "authentication_failed" | "authorization_denied" | "room_not_found" | "room_full" | "room_expired" | "room_closed" | "viewer_not_found" | "viewer_not_approved" | "pending_viewer_limit_reached" | "invalid_destination" | "invalid_capacity" | "message_too_large" | "rate_limited" | "session_expired" | "origin_rejected" | "internal";
+export type ErrorCode = "unsupported_protocol_version" | "invalid_message" | "authentication_required" | "authentication_failed" | "authorization_denied" | "room_not_found" | "room_full" | "room_expired" | "room_closed" | "viewer_not_found" | "viewer_not_approved" | "invitation_not_found" | "pending_viewer_limit_reached" | "invalid_destination" | "invalid_capacity" | "message_too_large" | "rate_limited" | "session_expired" | "origin_rejected" | "internal";
 
 export type CreateRoomRequest = { maximumViewers: number | null, expiresInSeconds: number | null, accessPolicy: RoomAccessPolicy | null, 
 /**
@@ -55,7 +55,12 @@ export type FriendPresence = {
 /**
  * The friend's code (`clr-XXXX-XXXX`).
  */
-code: string, online: boolean, 
+code: string, 
+/**
+ * The name the friend chose, empty when there is none. Absent while the
+ * server has not heard one, which is the case for older clients.
+ */
+name?: string, online: boolean, 
 /**
  * Present when the friend is sharing a room.
  */
@@ -109,7 +114,12 @@ signature: string, } | { "type": "presence:subscribe", protocolVersion: number,
 /**
  * The full set of friend codes to watch; replaces any previous set.
  */
-codes: Array<string>, } | { "type": "presence:announce", protocolVersion: number, 
+codes: Array<string>, 
+/**
+ * The name this person chose, empty for none. Friends see it, and so
+ * do people who are asked to be one. Absent leaves it as it was.
+ */
+name?: string, } | { "type": "presence:announce", protocolVersion: number, 
 /**
  * The room being hosted now, or `None` when not sharing.
  */
@@ -134,9 +144,15 @@ friends: Array<FriendPresence>, } | { "type": "presence:update", protocolVersion
  * The full set of friend codes subscribed to this identity without
  * reciprocation — people who added this identity and are waiting for
  * it to add them back. Replaces any previous set. Presence itself
- * stays hidden until the pair is mutual; only the codes are shown.
+ * stays hidden until the pair is mutual; only the codes and the
+ * names below are shown.
  */
-codes: Array<string>, } | { "type": "error", protocolVersion: number, serverTimestamp: string, code: ErrorCode, message: string, };
+codes: Array<string>, 
+/**
+ * The names they chose. Two people can choose the same one, so show
+ * the code as well.
+ */
+names?: Array<SharedName>, } | { "type": "error", protocolVersion: number, serverTimestamp: string, code: ErrorCode, message: string, };
 
 export type GroupRole = "owner" | "moderator" | "member";
 
@@ -144,17 +160,29 @@ export type NotificationMode = "all" | "mentions" | "muted";
 
 export type ChannelKind = "text" | "voice";
 
-export type GroupChannel = { id: string, name: string, kind: ChannelKind, unread?: number, mentions?: number, notificationMode?: NotificationMode, alertRevision?: number, };
+export type GroupChannel = { id: string, name: string, kind: ChannelKind, unread?: number, mentions?: number, notificationMode?: NotificationMode, alertRevision?: number, activity?: number, };
 
-export type GroupMember = { code: string, role: GroupRole, blocked: boolean, online: boolean, voiceChannelId?: string, };
+export type GroupMember = { code: string, name?: string, role: GroupRole, blocked: boolean, online: boolean, voiceChannelId?: string, };
+
+export type SharedName = { code: string, name: string, };
 
 export type GroupInvite = { id: string, expiresAt: number, };
 
+export type InvitationRequest = { code: string, };
+
+export type InvitationPreview = { id: string, group: string, members: number, full: boolean, from?: string, };
+
 export type DirectState = "incoming" | "outgoing" | "active" | "archived";
 
-export type DirectConversation = { peer: string, state: DirectState, endedAt?: number, };
+export type DirectConversation = { peer: string, name?: string, state: DirectState, endedAt?: number, };
 
-export type GroupSnapshot = { direct?: DirectConversation, voiceEnabled?: boolean, showPresence: boolean, showVoice?: boolean, id: string, name: string, channels: Array<GroupChannel>, members: Array<GroupMember>, bans: Array<string>, invites: Array<GroupInvite>, };
+export type MediaKind = "voice" | "video";
+
+export type Media = { "type": "available", kind: MediaKind, name: string, size: number, milliseconds: number, width?: number, height?: number, waveform?: Array<number>, poster: boolean, expiresAt: number, } | { "type": "expired" };
+
+export type MediaLimits = { size: number, };
+
+export type GroupSnapshot = { direct?: DirectConversation, voiceEnabled?: boolean, media?: MediaLimits, showPresence: boolean, showVoice?: boolean, id: string, name: string, channels: Array<GroupChannel>, members: Array<GroupMember>, bans: Array<string>, banNames?: Array<SharedName>, invites: Array<GroupInvite>, gifs?: string, };
 
 export type ReplyTarget = { id: string, revision: number, };
 
@@ -164,26 +192,38 @@ export type Reaction = "like" | "love" | "laugh" | "celebrate" | "surprised";
 
 export type ReactionCount = { reaction: Reaction, count: number, mine: boolean, };
 
+export type EmojiReaction = { emoji: string, by: Array<string>, };
+
 export type FileKind = "png" | "jpeg" | "text";
 
 export type Attachment = { "type": "available", kind: FileKind, name: string, size: number, expiresAt: number, } | { "type": "expired" };
 
-export type FileAction = { "type": "upload", name: string, size: number, nonce: string, body: string, } | { "type": "fetch", messageId: string, preview: boolean, };
+export type FileAction = { "type": "upload", name: string, size: number, nonce: string, body: string, } | { "type": "uploadMedia", nonce: string, body: string, replyTo?: ReplyTarget, kind: MediaKind, name: string, size: number, milliseconds: number, width?: number, height?: number, waveform?: Array<number>, poster: number, } | { "type": "fetch", messageId: string, preview: boolean, };
 
 export type FileRequest = { actingFor?: string, groupId: string, channelId: string, action: FileAction, };
 
-export type FileResponse = { "type": "ready" } | { "type": "stored", nonce: string, } | { "type": "content", kind: FileKind, name: string, size: number, } | { "type": "error", error: GroupError, };
+export type FileResponse = { "type": "ready" } | { "type": "stored", nonce: string, } | { "type": "content", kind: FileKind, name: string, size: number, } | { "type": "media", kind: MediaKind, name: string, size: number, } | { "type": "error", error: GroupError, };
 
-export type ChannelMessage = { attachment?: Attachment, reactions?: Array<ReactionCount>, reply?: ReplyPreview, id: string, author: string, body: string, sentAt: number, unread?: boolean, mentioned?: boolean, revision?: number, };
+export type ChannelMessage = { attachment?: Attachment, media?: Media, reactions?: Array<ReactionCount>, emojiReactions?: Array<EmojiReaction>, reply?: ReplyPreview, id: string, author: string, body: string, sentAt: number, unread?: boolean, mentioned?: boolean, revision?: number, };
 
-export type GroupCommand = { "type": "setNotifications", groupId: string, channelId: string, mode: NotificationMode, } | { "type": "requestDirect", groupId: string, code: string, } | { "type": "acceptDirect", id: string, } | { "type": "endDirect", id: string, } | { "type": "eraseArchive", id: string, } | { "type": "dismissDirect", id: string, } | { "type": "editMessage", groupId: string, channelId: string, messageId: string, revision: number, body: string, } | { "type": "deleteMessage", groupId: string, channelId: string, messageId: string, revision: number, } | { "type": "markRead", groupId: string, channelId: string, through: string, } | { "type": "postMessage", replyTo?: ReplyTarget, groupId: string, channelId: string, nonce: string, body: string, } | { "type": "history", groupId: string, channelId: string, before?: string, } | { "type": "setReaction", groupId: string, channelId: string, messageId: string, revision: number, reaction: Reaction, active: boolean, before?: string, query?: string, } | { "type": "searchMessages", query: string, groupId: string, channelId: string, before?: string, } | { "type": "joinVoice", groupId: string, channelId: string, } | { "type": "refreshVoice" } | { "type": "leaveVoice" } | { "type": "setPresence", groupId: string, visible: boolean, includeVoice?: boolean, } | { "type": "listBlocks" } | { "type": "block", code: string, } | { "type": "unblock", code: string, } | { "type": "issueRecovery" } | { "type": "recover", token: string, } | { "type": "listDevices" } | { "type": "linkDevice", publicKey: string, } | { "type": "revokeDevice", publicKey: string, } | { "type": "list" } | { "type": "create", name: string, } | { "type": "rename", groupId: string, name: string, } | { "type": "delete", groupId: string, } | { "type": "createChannel", groupId: string, name: string, kind: ChannelKind, } | { "type": "renameChannel", groupId: string, channelId: string, name: string, } | { "type": "deleteChannel", groupId: string, channelId: string, } | { "type": "setRole", groupId: string, code: string, role: GroupRole, } | { "type": "transfer", groupId: string, code: string, } | { "type": "kick", groupId: string, code: string, } | { "type": "ban", groupId: string, code: string, } | { "type": "unban", groupId: string, code: string, } | { "type": "leave", groupId: string, } | { "type": "createInvite", groupId: string, ttlSeconds: number, } | { "type": "revokeInvite", groupId: string, inviteId: string, } | { "type": "redeem", token: string, };
+export type GroupCommand = { "type": "setProfile", name: string, } | { "type": "setNotifications", groupId: string, channelId: string, mode: NotificationMode, } | { "type": "requestDirect", groupId: string, code: string, } | { "type": "acceptDirect", id: string, } | { "type": "endDirect", id: string, } | { "type": "eraseArchive", id: string, } | { "type": "dismissDirect", id: string, } | { "type": "editMessage", groupId: string, channelId: string, messageId: string, revision: number, body: string, } | { "type": "deleteMessage", groupId: string, channelId: string, messageId: string, revision: number, } | { "type": "markRead", groupId: string, channelId: string, through: string, } | { "type": "postMessage", replyTo?: ReplyTarget, groupId: string, channelId: string, nonce: string, body: string, } | { "type": "history", groupId: string, channelId: string, before?: string, } | { "type": "react", groupId: string, channelId: string, messageId: string, emoji: string, active: boolean, before?: string, query?: string, } | { "type": "setReaction", groupId: string, channelId: string, messageId: string, revision: number, reaction: Reaction, active: boolean, before?: string, query?: string, } | { "type": "searchMessages", query: string, groupId: string, channelId: string, before?: string, } | { "type": "joinVoice", groupId: string, channelId: string, } | { "type": "refreshVoice" } | { "type": "leaveVoice" } | { "type": "setPresence", groupId: string, visible: boolean, includeVoice?: boolean, } | { "type": "listBlocks" } | { "type": "block", code: string, } | { "type": "unblock", code: string, } | { "type": "issueRecovery" } | { "type": "recover", token: string, } | { "type": "listDevices" } | { "type": "linkDevice", publicKey: string, } | { "type": "revokeDevice", publicKey: string, } | { "type": "issueDeviceLink" } | { "type": "redeemDeviceLink", code: string, name?: string, } | { "type": "list" } | { "type": "create", name: string, } | { "type": "rename", groupId: string, name: string, } | { "type": "delete", groupId: string, } | { "type": "createChannel", groupId: string, name: string, kind: ChannelKind, } | { "type": "renameChannel", groupId: string, channelId: string, name: string, } | { "type": "deleteChannel", groupId: string, channelId: string, } | { "type": "setRole", groupId: string, code: string, role: GroupRole, } | { "type": "transfer", groupId: string, code: string, } | { "type": "kick", groupId: string, code: string, } | { "type": "ban", groupId: string, code: string, } | { "type": "unban", groupId: string, code: string, } | { "type": "leave", groupId: string, } | { "type": "createInvite", groupId: string, ttlSeconds: number, } | { "type": "revokeInvite", groupId: string, inviteId: string, } | { "type": "redeem", token: string, };
 
 export type GroupRequest = { requestId: number, actingFor?: string, command: GroupCommand, };
 
-export type GroupError = "invalid" | "forbidden" | "notFound" | "conflict" | "limitReached" | "invalidInvite" | "unavailable" | "rateLimited";
+export type GroupError = "invalid" | "forbidden" | "notFound" | "conflict" | "limitReached" | "invalidInvite" | "unavailable" | "rateLimited" | "busy" | "accountFull" | "serverFull";
 
-export type GroupReply = { "type": "messages", groupId: string, channelId: string, messages: Array<ChannelMessage>, hasOlder: boolean, ack?: string, } | { "type": "voiceRefreshed", serverTimestamp: string, ice: IceConfiguration, } | { "type": "voiceJoined", serverTimestamp?: string, ice?: IceConfiguration, token: string, channelId: string, groupId: string, } | { "type": "blocks", codes: Array<string>, } | { "type": "recoveryIssued", token: string, } | { "type": "recovered", publicKey: string, } | { "type": "devices", publicKeys: Array<string>, } | { "type": "snapshot", groups: Array<GroupSnapshot>, } | { "type": "inviteCreated", groups: Array<GroupSnapshot>, inviteId: string, token: string, };
+export type DeviceName = { publicKey: string, name: string, };
+
+export type DeviceLink = { id: string, usedBy?: string, };
+
+export type GroupReply = { "type": "messages", groupId: string, channelId: string, messages: Array<ChannelMessage>, hasOlder: boolean, activity?: number, ack?: string, } | { "type": "voiceRefreshed", serverTimestamp: string, ice: IceConfiguration, } | { "type": "voiceJoined", serverTimestamp?: string, ice?: IceConfiguration, token: string, channelId: string, groupId: string, } | { "type": "blocks", codes: Array<string>, names?: Array<SharedName>, } | { "type": "recoveryIssued", token: string, } | { "type": "recovered", publicKey: string, } | { "type": "devices", publicKeys: Array<string>, names?: Array<DeviceName>, link?: DeviceLink, } | { "type": "deviceLinkIssued", id: string, code: string, seconds: number, } | { "type": "deviceLinked", publicKey: string, name?: string, } | { "type": "snapshot", groups: Array<GroupSnapshot>, } | { "type": "inviteCreated", groups: Array<GroupSnapshot>, inviteId: string, token: string, };
 
 export type GroupResult = { "type": "ok", reply: GroupReply, } | { "type": "error", error: GroupError, };
 
-export type GroupResponse = { requestId: number, result: GroupResult, };
+export type GroupResponse = { canCreateGroup?: boolean, links?: boolean, requestId: number, result: GroupResult, };
+
+export type GifSearch = { pass: string, query: string, page: number, };
+
+export type Gif = { name: string, title: string, width: number, height: number, still: boolean, };
+
+export type GifPage = { gifs: Array<Gif>, next?: number, };

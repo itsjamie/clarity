@@ -29,6 +29,11 @@ const ICE_RESTART_DEBOUNCE: Duration = Duration::from_secs(3);
 /// transport does not stack restarts. A manual request bypasses this.
 const ICE_RESTART_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long a viewer without a connection waits before asking for another one.
+/// A presenter who loads the page again offers one unasked, and when the room
+/// closed, the server says so in this time.
+const NEW_OFFER_GRACE: Duration = Duration::from_secs(1);
+
 /// Where the viewer stands. Derived from the viewer's admission and its media
 /// connection rather than stored, so it cannot disagree with either:
 ///
@@ -199,6 +204,9 @@ impl Admission {
 /// None   --offer-->                                Active { established: false }  playback created
 /// Active --Connected-->                            Active { established: true }
 /// Active --relay install refused-->                AwaitingResume (retire old transport)
+/// Active --Closed-->                               None   the presenter went away or gave this
+///                                                  connection up, or it broke inside
+/// None   --no offer came, see the scheduler-->     AwaitingResume
 /// AwaitingResume --old offer-->                    unchanged
 /// AwaitingResume --authenticated-->               None (ready for replacement offer)
 /// Active --ICE restart or same-session re-offer--> Active, renegotiated in place
@@ -249,19 +257,22 @@ fn renegotiates(ice_restart: bool, offered: Option<&str>, current: Option<&str>)
     ice_restart || (offered.is_some() && offered == current)
 }
 
-/// When this viewer next asks the presenter for an ICE restart: the web
-/// client's `IceRestartScheduler`, plus holding a request the presenter cannot
-/// receive.
+/// When this viewer next asks the presenter for an ICE restart, or for another
+/// connection once the one it had closed: the web client's
+/// `IceRestartScheduler`, plus holding a request the presenter cannot receive.
 ///
 /// ```text
 /// Idle      --Failed-->                   Scheduled { at: now + cooldown left }
 /// Idle      --Disconnected-->             Scheduled { at: now + max(debounce, cooldown left) }
 /// Scheduled --Failed-->                   Scheduled { at: the earlier of the two }
 /// Scheduled | Held --Disconnected-->      unchanged
-/// Scheduled | Held --Connected | Closed--> Idle
+/// Scheduled | Held --Connected-->         Idle
+/// Idle | Scheduled | Held --Closed-->     Scheduled { at: now + max(offer grace, cooldown left) }
+/// any       --an offer for a new connection--> Idle
 /// Scheduled --at, presenter reachable-->  Idle   request sent
 /// Scheduled --at, presenter unreachable--> Held
 /// Held      --presenter reachable-->      Idle   request sent
+/// Held      --presenter reachable, no connection--> Scheduled { at: now + offer grace }
 /// Idle      --failure after 3 requests--> Exhausted until manual retry or recovery
 /// any       --manual, reachable-->        Idle   request sent, cooldown bypassed
 /// any       --manual, unreachable-->      Held
@@ -323,7 +334,11 @@ impl IceRestartScheduler {
                 self.attempts = 0;
                 self.cancel();
             }
-            ConnectionState::Closed => self.cancel(),
+            // What was planned was for the connection that is gone.
+            ConnectionState::Closed => {
+                self.cancel();
+                self.schedule(now, NEW_OFFER_GRACE, false);
+            }
             ConnectionState::New | ConnectionState::Connecting => {}
         }
     }
@@ -367,6 +382,16 @@ impl IceRestartScheduler {
     /// be sent now.
     fn on_reachable(&mut self, now: Instant) -> bool {
         self.timer == RestartTimer::Held && self.fire(now, true)
+    }
+
+    /// The presenter became reachable, and there is no connection to restart. A
+    /// held request gives the presenter's own offer time to come first.
+    fn await_offer(&mut self, now: Instant) {
+        if self.timer == RestartTimer::Held {
+            self.set(RestartTimer::Scheduled {
+                at: now + NEW_OFFER_GRACE,
+            });
+        }
     }
 
     /// A request from the person watching: bypasses the cooldown and
@@ -542,7 +567,7 @@ impl ViewerSession {
                 }
                 () = restart_due => {
                     if self.restart.on_due(Instant::now(), self.presenter_reachable()) {
-                        self.send_ice_restart();
+                        self.request_connection();
                     }
                 }
                 event = playback_event => {
@@ -624,12 +649,17 @@ impl ViewerSession {
                 {
                     *established = false;
                 }
-                if matches!(self.media, Media::Active { .. })
+                let can_ask = match self.media {
+                    Media::Active { .. } => true,
+                    Media::None => matches!(self.admission, Admission::Approved { .. }),
+                    Media::AwaitingResume => false,
+                };
+                if can_ask
                     && self
                         .restart
                         .request_now(Instant::now(), self.presenter_reachable())
                 {
-                    self.send_ice_restart();
+                    self.request_connection();
                 }
                 self.update_phase();
             }
@@ -720,9 +750,7 @@ impl ViewerSession {
                     && !playback.prepare_restart(ice)
                 {
                     self.drop_media();
-                    self.media = Media::AwaitingResume;
-                    self.signaling.resume_for_offer();
-                    self.update_phase();
+                    self.request_connection();
                     return Ok(None);
                 }
                 self.ensure_media(source_peer_id, session_id)?
@@ -818,6 +846,11 @@ impl ViewerSession {
                 {
                     *established = true;
                 }
+                // Nobody closes this side while it is watched, so the presenter
+                // did, or it broke. That is not the end of the room.
+                if state == ConnectionState::Closed {
+                    self.drop_media();
+                }
                 // A failure this side sees asks the presenter to restart (the
                 // presenter may not observe the same failure, so the request
                 // covers an asymmetric break); a disconnect, which often heals
@@ -868,20 +901,36 @@ impl ViewerSession {
         self.signaling_connected && self.presenter_connected
     }
 
-    /// Sends a held restart request once the presenter can receive it.
+    /// Sends a held request once the presenter can receive it.
     fn release_restart(&mut self) {
-        if self.presenter_reachable() && self.restart.on_reachable(Instant::now()) {
-            self.send_ice_restart();
+        if !self.presenter_reachable() {
+            return;
+        }
+        let now = Instant::now();
+        if matches!(self.media, Media::None) {
+            self.restart.await_offer(now);
+        } else if self.restart.on_reachable(now) {
+            self.request_connection();
         }
     }
 
-    fn send_ice_restart(&self) {
-        if let Some(destination) = self.presenter() {
-            self.signaling.send(ClientMessage::SignalIceRestart {
-                protocol_version: PROTOCOL_VERSION,
-                request_id: new_request_id(),
-                destination_peer_id: destination,
-            });
+    /// Asks the presenter to restart the connection, or to offer another one if
+    /// there is none.
+    fn request_connection(&mut self) {
+        match &self.media {
+            Media::Active { presenter, .. } => {
+                self.signaling.send(ClientMessage::SignalIceRestart {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: new_request_id(),
+                    destination_peer_id: presenter.clone(),
+                });
+            }
+            Media::None => {
+                self.media = Media::AwaitingResume;
+                self.signaling.resume_for_offer();
+                self.update_phase();
+            }
+            Media::AwaitingResume => {}
         }
     }
 
@@ -1183,7 +1232,49 @@ mod tests {
             "a new episode gets the full debounce"
         );
         scheduler.on_connection(ConnectionState::Closed, t0 + seconds(3.0));
-        assert_eq!(scheduler.deadline(), None);
+        assert_eq!(
+            scheduler.deadline(),
+            Some(t0 + seconds(3.0) + NEW_OFFER_GRACE),
+            "the old connection needs nothing, but a new one may have to be asked for"
+        );
+        scheduler.cancel();
+        assert_eq!(scheduler.deadline(), None, "an offer came by itself");
+    }
+
+    /// Before, a presenter who loaded the page again ended the session of
+    /// everyone who watched with the desktop app.
+    #[test]
+    fn a_closed_connection_is_asked_for_again_when_no_offer_comes() {
+        let t0 = Instant::now();
+        let mut scheduler = IceRestartScheduler::new();
+        scheduler.on_connection(ConnectionState::Closed, t0);
+        assert!(!scheduler.on_due(t0 + seconds(0.9), true), "not due yet");
+        assert!(!scheduler.on_due(t0 + NEW_OFFER_GRACE, false));
+        assert_eq!(scheduler.timer, RestartTimer::Held, "the presenter is away");
+
+        // Back again, usually with an offer. The request is for when none comes.
+        let back = t0 + seconds(8.0);
+        scheduler.await_offer(back);
+        assert_eq!(scheduler.deadline(), Some(back + NEW_OFFER_GRACE));
+        scheduler.await_offer(back + seconds(0.5));
+        assert_eq!(
+            scheduler.deadline(),
+            Some(back + NEW_OFFER_GRACE),
+            "every sign of life is not a new wait"
+        );
+        assert!(scheduler.on_due(back + NEW_OFFER_GRACE, true));
+
+        // One that closes each time is not asked for without end.
+        let mut now = back + NEW_OFFER_GRACE;
+        for _ in 0..2 {
+            scheduler.on_connection(ConnectionState::Closed, now);
+            assert_eq!(scheduler.deadline(), Some(now + ICE_RESTART_MIN_INTERVAL));
+            now += ICE_RESTART_MIN_INTERVAL;
+            assert!(scheduler.on_due(now, true));
+        }
+        scheduler.on_connection(ConnectionState::Closed, now);
+        assert_eq!(scheduler.timer, RestartTimer::Exhausted);
+        assert!(scheduler.request_now(now, true), "by hand it still works");
     }
 
     /// A request due while the presenter cannot receive it waits for the

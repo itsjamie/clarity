@@ -45,6 +45,18 @@ describe('signaling reconnect backoff', () => {
   });
 });
 
+const TIMESTAMP = '2099-01-01T00:00:00Z';
+const AUTHENTICATED = JSON.stringify({
+  type: 'auth:succeeded', protocolVersion: 5, requestId: 'auth', serverTimestamp: TIMESTAMP,
+  roomId: 'room', peerId: 'host', role: 'presenter', resumeToken: 'token', resumeExpiresAt: TIMESTAMP,
+  snapshot: {
+    roomId: 'room', lifecycle: 'open', sharingState: 'idle', accessPolicy: 'public',
+    maximumViewers: 4, expiresAt: TIMESTAMP, expiresInSeconds: 3600, presenterConnected: true,
+    pendingViewers: [], approvedViewers: [],
+  },
+  iceConfiguration: { expiresAt: TIMESTAMP, iceServers: [] },
+});
+
 describe('signaling failure states', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -56,17 +68,7 @@ describe('signaling failure states', () => {
     client.connect();
     const socket = sockets[0]!;
     socket.open();
-    const timestamp = '2099-01-01T00:00:00Z';
-    socket.receive(JSON.stringify({
-      type: 'auth:succeeded', protocolVersion: 5, requestId: 'auth', serverTimestamp: timestamp,
-      roomId: 'room', peerId: 'host', role: 'presenter', resumeToken: 'token', resumeExpiresAt: timestamp,
-      snapshot: {
-        roomId: 'room', lifecycle: 'open', sharingState: 'idle', accessPolicy: 'public',
-        maximumViewers: 4, expiresAt: timestamp, expiresInSeconds: 3600, presenterConnected: true,
-        pendingViewers: [], approvedViewers: [],
-      },
-      iceConfiguration: { expiresAt: timestamp, iceServers: [] },
-    }));
+    socket.receive(AUTHENTICATED);
     expect(client.state).toBe('connected');
     vi.advanceTimersByTime(30_000);
     expect(socket.sent[1]).toContain('ice:refresh');
@@ -78,6 +80,30 @@ describe('signaling failure states', () => {
     socket.finishClose();
     expect(sockets[1]!.sent[0]).toContain('session:resume');
     expect(client.state).toBe('authenticating');
+    client.disconnect(false);
+  });
+
+  it('replaces a working socket at once to resume, and only a working one', () => {
+    vi.useFakeTimers();
+    const { client, sockets } = presenterClient();
+    client.connect();
+    client.resumeNow();
+    sockets[0]!.open();
+    client.resumeNow();
+    expect(sockets).toHaveLength(1);
+
+    sockets[0]!.receive(AUTHENTICATED);
+    client.resumeNow();
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0]!.closeCode).toBe(1000);
+    expect(client.state).toBe('reconnecting');
+
+    // The old socket's end says nothing about the new one.
+    sockets[0]!.finishClose();
+    sockets[1]!.open();
+    expect(sockets[1]!.sent[0]).toContain('session:resume');
+    vi.advanceTimersByTime(20_000);
+    expect(sockets).toHaveLength(2);
     client.disconnect(false);
   });
 

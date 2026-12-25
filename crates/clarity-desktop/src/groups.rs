@@ -1,34 +1,188 @@
-//! Private group management. Each request owns its own reply channel.
-use crate::{theme::Palette, ui::heading};
-use clarity_client::presence::{GroupSession, PresenceConfig, group_creator_key, group_public_key};
-use clarity_identity::Store;
-use clarity_protocol::{
-    ChannelKind, GroupCommand, GroupError, GroupMember, GroupReply, GroupRole, GroupSnapshot,
+//! Private groups: the signed-in connection, the last confirmed roster,
+//! where the user is, the conversations with their drafts, and the call.
+//!
+//! [`Groups::drive`] runs every frame from `App::logic`, whatever is on
+//! screen, so calls, unread counts and drafts survive navigation. Everything
+//! ends only when the server, the identity or the account changes. Drawing
+//! reads what `drive` left behind and queues what the user chose. It never
+//! talks to the server.
+//!
+//! # Read
+//!
+//! - [`Groups::roster`] is the last list the server confirmed, see [`Roster`].
+//!   A running command or a lost connection never empties it. But without a
+//!   connection nobody in it is online or in a call.
+//! - [`Groups::connection`] says how current that is, and [`Groups::loaded`]
+//!   whether there has been a list at all.
+//! - [`Roster::names`] is what to call somebody. Never show a code where a
+//!   name will do.
+//! - [`Groups::tiles`], [`Groups::directs`], [`Groups::conversations`] and
+//!   [`Groups::live_calls`] are the roster as the rail, the sidebars, Home
+//!   and the palette list it.
+//!
+//! # Change something on the server
+//!
+//! - [`Groups::issue`] sends a command. They go out one at a time in the
+//!   order they were chosen, and the same one is never queued twice.
+//! - `Groups::ask_first` does the same after a sheet has asked, for what can't
+//!   be undone. The words are in `group_question.rs`.
+//! - [`Groups::task`] says how a command is doing. Show that beside the
+//!   control that started it, or let [`Groups::show_task`] do it.
+//!   [`Groups::retry`] sends a failed one again.
+//! - The new roster is the only success signal. Nothing here is optimistic.
+//!
+//! # Go somewhere
+//!
+//! - [`Groups::place`] says what the groups screen shows, see [`Place`] and
+//!   [`Pane`]. Home and the other screens leave it alone.
+//! - [`Groups::open_group`], [`Groups::open_channel`],
+//!   [`Groups::open_direct`], [`Groups::open_call`], [`Groups::open_add`] and
+//!   [`Groups::open_group_settings`] move it. From another screen, follow
+//!   them with `state.go(Screen::Groups)`.
+//! - When the server takes a place away, one line explains it once.
+//!   [`Groups::banners`] shows it on Home and the group pages, until it is
+//!   dismissed or the user moves on.
+//! - What concerns more than groups, such as joining a call, is an
+//!   [`Intent`]. `App::logic` takes those and asks `state::decide`.
+//!
+//! # Draw
+//!
+//! - [`Groups::page`] draws the place and [`Groups::sidebar`] the column
+//!   beside it. [`Groups::account_section`] and [`Groups::audio_settings`]
+//!   are sections of the app's settings.
+//! - [`Groups::layers`] draws what lies over any screen: the windows of
+//!   screens you watch, the share picker and questions. Every screen calls it.
+//!
+//! # Conversations and drafts
+//!
+//! The open conversation follows the place. The ones left behind keep their
+//! draft, reply, open edit, chosen file and page, per group and channel,
+//! in memory only. See `channel_chat::Chats`. [`Groups::has_draft`] marks
+//! them in a list.
+//!
+//! # The call
+//!
+//! [`Groups::call`] is all that drawing needs to know, see [`CallModel`].
+//! [`Groups::call_act`] mutes, deafens, leaves and so on, and
+//! [`call_buttons`] draws the buttons for that. [`Groups::call_end`] says how
+//! a call ended that the user did not leave. Joining goes through
+//! `state.join_call`, which asks before a room or a shared screen ends, and
+//! then the app calls [`Groups::join_call`]. The model comes from a real call
+//! or from the demo, and looks the same.
+//!
+//! # Private things
+//!
+//! Typed codes, new invitation and recovery codes, and the lists of blocked
+//! people and devices belong to the page that asked for them, and are gone
+//! when it closes. See `group_private.rs`.
+//!
+//! # A new demo scene
+//!
+//! Debug builds draw every page without a server. Add the data to
+//! `group_demo.rs` and a token to [`Groups::demo_scene`], then list the
+//! token in the render script.
+use crate::{
+    gifs::Gifs,
+    live::Live,
+    names::Names,
+    notice::Notice,
+    pasted::Pasted,
+    share_picker::Recent,
+    state::{CallRole, UNREACHABLE},
+    theme::Palette,
+    ui::{Button, Size, Tone, banner, keep_focus, keyed, note, sheet_open, spinner},
 };
-use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use clarity_client::{
+    presence::{
+        FileClient, GroupSession, PresenceConfig, SessionEnd, group_creator_key, group_public_key,
+    },
+    voice::VoiceEnd,
+};
+use clarity_identity::{Audio, LinkedAccount, Settings, Store, UsedInvitation};
+use clarity_protocol::{
+    ChannelKind, GroupCommand, GroupError, GroupReply, GroupSnapshot, links::AppLink,
+};
+use std::{
+    collections::BTreeMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use tokio::{runtime::Handle, sync::oneshot};
 
+#[path = "group_account.rs"]
+mod account;
 #[cfg(all(test, windows))]
 #[path = "group_alert_fixture.rs"]
 pub(crate) mod alert_fixture;
 #[path = "group_alerts.rs"]
 mod alerts;
-
 #[path = "channel_chat.rs"]
 mod channel_chat;
 #[path = "channel_notifications.rs"]
 mod channel_notifications;
+#[cfg(any(test, debug_assertions))]
+#[path = "group_demo.rs"]
+pub mod demo;
+#[path = "group_devices.rs"]
+mod devices;
 #[path = "direct.rs"]
 mod direct;
 #[path = "group_voice.rs"]
 mod group_voice;
-#[cfg(windows)]
-pub use group_voice::{CallAction, CallStatus, Microphone};
+#[path = "group_invitation.rs"]
+mod invitation;
+#[path = "group_linking.rs"]
+mod linking;
+#[path = "group_lists.rs"]
+mod lists;
+#[path = "group_members.rs"]
+mod members;
+#[path = "group_new_channel.rs"]
+mod new_channel;
+#[path = "group_pages.rs"]
+mod pages;
+#[path = "group_place.rs"]
+mod place;
+#[path = "group_private.rs"]
+mod private;
+#[path = "group_profile.rs"]
+mod profile;
+#[path = "group_question.rs"]
+mod question;
+#[path = "group_requests.rs"]
+mod requests;
+#[path = "screen_recorder.rs"]
+mod screen_recorder;
+#[path = "group_settings.rs"]
+mod settings;
 #[path = "group_sidebar.rs"]
 mod sidebar;
-pub use sidebar::Jump;
+#[cfg(test)]
+#[path = "groups_test.rs"]
+mod tests;
 #[path = "voice_setup.rs"]
 mod voice_setup;
+
+#[cfg(test)]
+pub(crate) use channel_chat::demo::SCENES as CHAT_SCENES;
+#[cfg(test)]
+pub use group_voice::Share;
+pub use group_voice::{CallAct, CallModel, OnAir, call_buttons};
+#[cfg(windows)]
+pub use group_voice::{CallAction, CallStatus, Microphone};
+pub use lists::{BOTH_AGREE, Conversation, DirectRow, LiveCall, Messaging, Tile};
+pub use place::{Pane, Place, Section};
+pub use private::AccountSection;
+pub use requests::{Task, worth_retrying};
+
+use account::Account;
+use invitation::Invitation;
+use linking::Linking;
+use new_channel::NewChannel;
+use private::{Page, Private};
+use question::Question;
+use requests::{Ask, Link, Requests, Settled, Trouble};
+use screen_recorder::ScreenRecorder;
 
 fn group_config(store: &Store) -> Option<PresenceConfig> {
     let identity = store.identity.as_ref()?;
@@ -44,402 +198,1649 @@ fn group_config(store: &Store) -> Option<PresenceConfig> {
 
 type Reply = Result<GroupReply, GroupError>;
 
-enum RefreshMode {
-    /// The latest command chosen while this read runs.
-    Timed(Option<GroupCommand>),
-    CheckUnread,
-    ReloadLatest,
+/// The worker behind a [`Link`].
+enum Socket {
+    Live(GroupSession),
+    /// No server. Nothing is answered by itself, so the demo can show a
+    /// command in progress for as long as it takes, and tests answer by hand.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    Demo(Vec<(GroupCommand, oneshot::Sender<Reply>)>),
+    /// The worker has ended.
+    #[cfg(test)]
+    Closed(Trouble),
 }
 
-/// Initial opens with List. Start moves any idle view to Waiting, which
-/// accepts its own receiver's completion into Roster, Loaded or Failed.
-/// Waiting remembers its command. Success clears the form text it used, and
-/// a failure leaves that text to send again.
-/// Only Roster accepts socket updates, preserving its fallback deadline.
-/// Roster schedules a read after 30 seconds. Refreshing retains the
-/// last snapshot until the matching list settles or fails. It is read-only
-/// unless the read is Timed. That one starts by itself, so the page stays
-/// usable and a command chosen meanwhile waits in it (see `View::next`).
-/// Success or a busy server passes that command to Roster, which sends it
-/// on the next frame. Any other outcome drops it with the refresh.
-/// A busy or rate-limited timed read returns to Roster until the next one.
-/// Manual List from Roster or an invitation retires any token and
-/// requests latest chat history after the matching snapshot confirms access.
-/// Notification changes also enter Refreshing, preserving the channel
-/// and composer without optimistically changing the selected mode.
-/// Pushes update the retained list even during refresh. Losing the
-/// displayed invitation clears its secret and resumes ordinary polling.
-/// Other replies (including secrets) never schedule a refresh.
-/// There is no terminal state. Server or key changes drop the whole view,
-/// including the receiver, so an old response cannot enter the new view.
-/// A successful recovery selects the original account and starts a new List.
-/// RecoveryIssued stays in Loaded only until dismissed or the view closes.
-#[derive(Default)]
-enum View {
-    #[default]
-    Initial,
-    Waiting(GroupCommand, oneshot::Receiver<Reply>),
-    Roster {
-        groups: Vec<GroupSnapshot>,
-        due: Instant,
-        held: Option<GroupCommand>,
-    },
-    Refreshing {
-        groups: Vec<GroupSnapshot>,
-        mode: RefreshMode,
-        rx: oneshot::Receiver<Reply>,
-    },
-    Loaded(GroupReply),
-    Failed(GroupError),
+impl Socket {
+    fn connect(ctx: &egui::Context, with: &Wire) -> Option<Self> {
+        let (rt, config) = (with.runtime?, group_config(with.store)?);
+        let ctx = ctx.clone();
+        Some(Self::Live(GroupSession::start(
+            rt,
+            config,
+            with.primary,
+            move || ctx.request_repaint(),
+        )))
+    }
+
+    fn submit(
+        &mut self,
+        command: GroupCommand,
+        reply: oneshot::Sender<Reply>,
+    ) -> Result<(), GroupError> {
+        match self {
+            Self::Live(session) => session.submit(command, reply),
+            Self::Demo(log) => {
+                log.push((command, reply));
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Closed(_) => Err(GroupError::Unavailable),
+        }
+    }
+
+    /// Why the worker ended, once it has. All it sent has arrived by then.
+    fn ended(&self) -> Option<Trouble> {
+        match self {
+            Self::Live(session) => session.ended().map(|end| match end {
+                SessionEnd::NotEnabled => Trouble::NotEnabled,
+                SessionEnd::Closed(_) => Trouble::Unreachable,
+            }),
+            Self::Demo(_) => None,
+            #[cfg(test)]
+            Self::Closed(why) => Some(*why),
+        }
+    }
+
+    /// A push newer than the last reply. While a request runs it is only
+    /// previewed, so the reply still counts as the later one.
+    fn roster(&mut self, running: bool) -> Option<Vec<GroupSnapshot>> {
+        match self {
+            Self::Live(session) if running => session.pending_roster(),
+            Self::Live(session) => session.take_roster(),
+            _ => None,
+        }
+    }
+
+    fn may_create(&self) -> bool {
+        match self {
+            Self::Live(session) => session.show_create_group(),
+            _ => true,
+        }
+    }
+
+    /// Whether the server links devices with a code.
+    fn links(&self) -> bool {
+        match self {
+            Self::Live(session) => session.links(),
+            _ => true,
+        }
+    }
 }
 
-impl View {
-    /// A timed read leaves the page usable and holds a choice made meanwhile.
-    fn accepts_choices(&self) -> bool {
+/// What a connection needs. Without a runtime nothing connects.
+struct Wire<'a> {
+    store: &'a Store,
+    runtime: Option<&'a Handle>,
+    primary: Option<[u8; 32]>,
+}
+
+impl Wire<'_> {
+    /// Moves the files of this channel.
+    fn files(&self, group: &str, channel: &str) -> Option<FileClient> {
+        Some(FileClient {
+            config: group_config(self.store)?,
+            primary: self.primary,
+            group_id: group.to_owned(),
+            channel_id: channel.to_owned(),
+        })
+    }
+}
+
+/// Whether a request can be sent now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    Up,
+    /// Waiting for the next try, refused, or offline on purpose.
+    Down,
+    /// The server address in Settings can't be used.
+    Nowhere,
+}
+
+impl Link<Socket> {
+    /// Connects if it is time to.
+    fn reach(&mut self, ctx: &egui::Context, wire: &Wire, asked: bool, now: Instant) -> Reach {
+        if self.wanted(asked, now) {
+            match Socket::connect(ctx, wire) {
+                Some(socket) => self.connect(socket),
+                None if wire.runtime.is_some() => self.unusable(),
+                None => {}
+            }
+        }
+        match self {
+            Self::Up { .. } => Reach::Up,
+            Self::Unusable => Reach::Nowhere,
+            _ => Reach::Down,
+        }
+    }
+}
+
+/// The window is minimized or in the tray.
+fn out_of_view(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().visible()) == Some(false)
+}
+
+/// What was drawn in that frame is still on screen. A minimized window runs no
+/// frames, so the number alone cannot tell.
+fn still_drawn(ctx: &egui::Context, drawn: Option<u64>) -> bool {
+    !out_of_view(ctx) && drawn.is_some_and(|frame| frame + 1 >= ctx.cumulative_frame_nr())
+}
+
+/// How current the roster is. Derived from the connection, never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connection {
+    /// The first list is on its way.
+    Connecting,
+    /// The roster is what goes on right now. A connection that broke a moment
+    /// ago still counts, see [`Live`].
+    Ready,
+    /// Can't reach the server, or it is back and the list still on its way. It
+    /// keeps trying by itself.
+    Retrying,
+    /// The server has no groups. It keeps looking, so they appear by
+    /// themselves once whoever runs the server turns them on.
+    NotEnabled,
+    /// The server does not let this device in. Only the user tries again.
+    Refused,
+    /// The server address in Settings can't be used.
+    BadAddress,
+}
+
+/// The last confirmed list of groups and direct messages, and whose it is.
+/// Cheap to clone, so a page can hold it and still call everything else on
+/// [`Groups`] while it draws.
+#[derive(Clone, Default)]
+pub struct Roster {
+    groups: Rc<[GroupSnapshot]>,
+    me: Rc<str>,
+}
+
+impl std::ops::Deref for Roster {
+    type Target = [GroupSnapshot];
+
+    fn deref(&self) -> &[GroupSnapshot] {
+        &self.groups
+    }
+}
+
+impl Roster {
+    pub fn group(&self, id: &str) -> Option<&GroupSnapshot> {
+        self.iter().find(|group| group.id == id)
+    }
+
+    /// They show themselves as online in a group you share.
+    pub fn online(&self, code: &str) -> bool {
+        self.iter()
+            .flat_map(|group| &group.members)
+            .any(|member| member.code == code && members::visible_online(member))
+    }
+
+    /// What to call people, on every screen.
+    pub fn names<'a>(&'a self, store: &'a Store) -> Names<'a> {
+        let you = store.identity.as_ref().map_or("", |i| i.display_name());
+        Names::new(&store.contacts, self).with_you(&self.me, you)
+    }
+}
+
+/// What is on screen. A page that closes gives up what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    Groups,
+    /// An account section of the app's settings.
+    Account(AccountSection),
+    /// The microphone and speaker settings.
+    Audio,
+    Elsewhere,
+}
+
+/// How the last call ended, when it was not the user who left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallEnd {
+    pub reason: EndReason,
+    /// The group and channel, while the call can be joined again.
+    pub again: Option<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// The server or the network ended it, or it never started.
+    Call(VoiceEnd),
+    /// What plays and sends the sound of the call failed. A device that goes away
+    /// doesn't lead here, see [`Speakers`] and [`Phase::MicFailed`].
+    NoAudio,
+}
+
+impl EndReason {
+    /// What happened, and what to do about it.
+    pub fn explain(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Call(VoiceEnd::Full) => ("This call is full", "Try again when someone leaves."),
+            Self::Call(VoiceEnd::OtherDevice) => (
+                "You're in a call on another device",
+                "Leave it there first, then join here.",
+            ),
+            Self::Call(VoiceEnd::TooManyTries) => {
+                ("Too many tries", "Wait a moment, then try again.")
+            }
+            Self::Call(VoiceEnd::Unavailable) => (
+                "Calls aren't working right now",
+                "Try again in a moment. If this keeps happening, ask whoever runs the server to \
+                 check it.",
+            ),
+            Self::Call(VoiceEnd::Refused) => (
+                "You can't join this call",
+                "Check with the group's owner whether you still have access.",
+            ),
+            Self::Call(VoiceEnd::NotConnected) => (
+                "Couldn't connect to the call",
+                "Your network may be blocking calls. Check your connection, then try again.",
+            ),
+            Self::Call(VoiceEnd::Lost) => (
+                "The call was lost",
+                "Check your connection, then join again.",
+            ),
+            Self::Call(VoiceEnd::Removed) => (
+                "The call ended",
+                "The channel is gone, or you no longer have access to it.",
+            ),
+            Self::NoAudio => (
+                "The sound of the call stopped working",
+                "Join again. If this keeps happening, try another microphone or other speakers.",
+            ),
+        }
+    }
+
+    /// There was a call. The others say why there is none.
+    fn after_a_call(self) -> bool {
         matches!(
             self,
-            Self::Roster { .. }
-                | Self::Refreshing {
-                    mode: RefreshMode::Timed(_),
-                    ..
-                }
+            Self::Call(VoiceEnd::Lost | VoiceEnd::Removed) | Self::NoAudio
         )
     }
 
-    /// Pick the command to send now. The socket takes one at a time, so a
-    /// choice made during a timed read is held until Roster returns. A newer
-    /// choice replaces it.
-    fn next(&mut self, chosen: Option<GroupCommand>) -> Option<GroupCommand> {
-        match self {
-            Self::Refreshing {
-                mode: RefreshMode::Timed(held),
-                ..
+    /// The button that joins once more. Nobody rejoins a call that never was.
+    pub fn retry(self) -> &'static str {
+        match self.after_a_call() {
+            true => "Join again",
+            false => "Try again",
+        }
+    }
+
+    /// For a narrow place that leads to the explanation.
+    pub fn brief(self) -> &'static str {
+        match self.after_a_call() {
+            true => "The call ended",
+            false => "Couldn't join",
+        }
+    }
+}
+
+/// What the app tells the groups every frame.
+pub struct Drive<'a> {
+    pub store: &'a Store,
+    /// None keeps everything offline, as the demo does.
+    pub runtime: Option<&'a Handle>,
+    pub shown: Shown,
+    /// No dialog is open, so push to talk may act.
+    pub keys: bool,
+}
+
+/// Something a page asks of the app, because it concerns more than groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Intent {
+    /// Join this voice channel, or show it when already there.
+    JoinCall { group: String, channel: String },
+    /// The button of a link in a message, to a room or into a group.
+    GoTo(String),
+    /// Go where something leads that was pasted here and is no invitation.
+    Follow(Pasted),
+    /// Copy the link that was just made, as its button said.
+    Copy(AppLink),
+    /// Remember where an invitation led.
+    UsedInvitation(UsedInvitation),
+    /// Go by the name of the account that this device now uses, unless it has
+    /// a name.
+    TakeName(String),
+    /// Show Settings > Linked devices.
+    LinkedDevices,
+    /// Ask for a link or a code.
+    EnterCode,
+    /// Show the microphone and speaker settings.
+    AudioSettings,
+    /// Use and remember these devices and this way to talk.
+    UseAudio(Audio),
+    /// Add this friend code to the contacts.
+    AddFriend(String),
+    /// Remember this about emoji on this device.
+    Emoji(channel_chat::Keep),
+    /// Say this outside the window.
+    Tell(Notice),
+    /// Show the groups. The right place in them is open already.
+    Show,
+    /// The call no longer sees this screen, although nobody stopped it. Tell
+    /// whoever isn't looking.
+    ShareOver(Notice),
+}
+
+/// Names being typed. They hold nothing secret, so they survive navigation
+/// until the server accepts the command that used them.
+#[derive(Default)]
+struct Forms {
+    /// A group to create.
+    group: String,
+    /// Whoever joins or creates a group stays hidden from its members. The
+    /// page asks, and starts with no.
+    hidden: bool,
+    /// In each group's settings. A field that is not open has no entry.
+    names: BTreeMap<(String, Field), String>,
+    /// The open name that the keyboard was in when it was drawn last, in its
+    /// field or on a button beside it.
+    typing: Option<Field>,
+    focus: Focus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Field {
+    /// The link or code of an invitation. `Private` keeps what is typed there.
+    Invitation,
+    /// The recovery code. `Private` keeps it too, the new one as well.
+    Recovery,
+    Group,
+    NewChannel {
+        voice: bool,
+    },
+    Channel(String),
+}
+
+/// Where the keyboard goes next.
+///
+/// ```text
+/// any   --a field opens-->                             Into
+/// any   --the server refuses the recovery code-->      Into
+/// any   --a name the keyboard was in closes-->         Back
+/// any   --the keyboard puts a new recovery code away-->  Back
+/// any   --the user recovers an account-->              Back
+/// Into  --the field is drawn and takes the cursor-->   Stay
+/// Back  --the button is drawn and takes the focus-->   Stay
+/// any   --the user goes to another page-->             Stay
+/// ```
+///
+/// A name closes when the server took it, or when the user cancels. When
+/// nothing here says where the keyboard goes and its control is gone, the
+/// title of the page has it, see `starts_here`. No terminal state.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Focus {
+    #[default]
+    Stay,
+    Into(Field),
+    /// To the button that opens this field, or makes the code.
+    Back(Field),
+}
+
+impl Focus {
+    /// True once, when this is where it goes.
+    fn take(&mut self, to: Self) -> bool {
+        let here = *self == to;
+        if here {
+            *self = Self::Stay;
+        }
+        here
+    }
+}
+
+impl Forms {
+    /// The user is on another page now. Nothing there waits for the keyboard.
+    fn arrived(&mut self) {
+        self.typing = None;
+        self.focus = Focus::Stay;
+    }
+
+    /// True once, for the field that just opened.
+    fn opened(&mut self, field: &Field) -> bool {
+        self.focus.take(Focus::Into(field.clone()))
+    }
+
+    /// True once, for the button of the field that just closed.
+    fn returned(&mut self, field: &Field) -> bool {
+        self.focus.take(Focus::Back(field.clone()))
+    }
+
+    /// Notes whether the keyboard is in this open name.
+    fn drawn(&mut self, field: &Field, focused: bool) {
+        if focused {
+            self.typing = Some(field.clone());
+        } else {
+            self.typing.take_if(|typing| typing == field);
+        }
+    }
+
+    /// What was typed is gone, and the keyboard goes back if it was in there.
+    /// The field for a new channel is only emptied. It keeps the cursor.
+    fn close(&mut self, key: &(String, Field)) {
+        self.names.remove(key);
+        if let Some(field) = self.typing.take_if(|typing| *typing == key.1) {
+            self.focus = Focus::Back(field);
+        }
+    }
+
+    /// Closes one name that is being changed in this section, first the one
+    /// that the keyboard is in. False when none is.
+    fn escape(&mut self, group: &str, section: Section) -> bool {
+        let here = |(of, field): &&(String, Field)| {
+            of == group
+                && match field {
+                    Field::Group => section == Section::Overview,
+                    Field::Channel(_) => section == Section::Channels,
+                    Field::Invitation | Field::Recovery | Field::NewChannel { .. } => false,
+                }
+        };
+        let open = || self.names.keys().filter(here);
+        let first = open().find(|(_, field)| self.typing.as_ref() == Some(field));
+        let Some(key) = first.or_else(|| open().next()).cloned() else {
+            return false;
+        };
+        self.close(&key);
+        true
+    }
+
+    fn used(&mut self, command: &GroupCommand) {
+        let (group, field, name) = match command {
+            GroupCommand::Create { name } => {
+                if self.group.trim() == name {
+                    self.group.clear();
+                }
+                return;
+            }
+            GroupCommand::Rename { group_id, name } => (group_id, Field::Group, name),
+            GroupCommand::CreateChannel {
+                group_id,
+                name,
+                kind,
             } => {
-                *held = chosen.or(held.take());
-                None
+                let voice = *kind == ChannelKind::Voice;
+                (group_id, Field::NewChannel { voice }, name)
             }
-            Self::Roster { held, .. } => chosen.or(held.take()),
-            _ => chosen,
-        }
-    }
-
-    fn request(&mut self, command: &GroupCommand, rx: oneshot::Receiver<Reply>) -> bool {
-        if matches!(command, GroupCommand::List)
-            && let Self::Roster { groups, .. }
-            | Self::Loaded(GroupReply::InviteCreated { groups, .. }) = self
-        {
-            *self = Self::Refreshing {
-                groups: std::mem::take(groups),
-                mode: RefreshMode::ReloadLatest,
-                rx,
-            };
-            return true;
-        }
-        if matches!(command, GroupCommand::SetNotifications { .. }) {
-            return self.await_snapshot(rx);
-        }
-        self.start(command, rx)
-    }
-
-    fn start(&mut self, command: &GroupCommand, rx: oneshot::Receiver<Reply>) -> bool {
-        if matches!(self, Self::Waiting(..) | Self::Refreshing { .. }) {
-            return false;
-        }
-        *self = Self::Waiting(command.clone(), rx);
-        true
-    }
-
-    fn update_roster(&mut self, next: Vec<GroupSnapshot>) {
-        match self {
-            Self::Roster { groups, .. } | Self::Refreshing { groups, .. } => *groups = next,
-            Self::Loaded(GroupReply::InviteCreated {
-                groups, invite_id, ..
-            }) => {
-                if next
-                    .iter()
-                    .any(|g| g.invites.iter().any(|i| i.id == *invite_id))
-                {
-                    *groups = next;
-                } else {
-                    *self = Self::Roster {
-                        groups: next,
-                        due: Instant::now() + Duration::from_secs(30),
-                        held: None,
-                    };
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn refresh(&mut self, now: Instant, rx: oneshot::Receiver<Reply>) -> bool {
-        if !matches!(self, Self::Roster{due,..} if now >= *due) {
-            return false;
-        }
-        self.retain(RefreshMode::Timed(None), rx)
-    }
-
-    fn await_snapshot(&mut self, rx: oneshot::Receiver<Reply>) -> bool {
-        self.retain(RefreshMode::CheckUnread, rx)
-    }
-
-    fn retain(&mut self, mode: RefreshMode, rx: oneshot::Receiver<Reply>) -> bool {
-        let Self::Roster { groups, .. } = self else {
-            return false;
+            GroupCommand::RenameChannel {
+                group_id,
+                channel_id,
+                name,
+            } => (group_id, Field::Channel(channel_id.clone()), name),
+            _ => return,
         };
-        *self = Self::Refreshing {
-            groups: std::mem::take(groups),
-            mode,
-            rx,
-        };
-        true
-    }
-
-    fn finish(&mut self, result: Reply) {
-        self.finish_at(result, Instant::now());
-    }
-
-    fn finish_at(&mut self, result: Reply, now: Instant) {
-        let due = now + Duration::from_secs(30);
-        let (timed, held) = match self {
-            Self::Refreshing {
-                mode: RefreshMode::Timed(held),
-                ..
-            } => (true, held.take()),
-            _ => (false, None),
-        };
-        if timed
-            && let Self::Refreshing { groups, .. } = self
-            && matches!(
-                result,
-                Err(GroupError::Unavailable | GroupError::RateLimited)
-            )
-        {
-            *self = Self::Roster {
-                groups: std::mem::take(groups),
-                due,
-                held,
-            };
-        } else if matches!(self, Self::Waiting(..) | Self::Refreshing { .. }) {
-            *self = match result {
-                Ok(GroupReply::Snapshot { groups }) => Self::Roster { groups, due, held },
-                Ok(_) if matches!(self, Self::Refreshing { .. }) => {
-                    Self::Failed(GroupError::Invalid)
-                }
-                Ok(reply) => Self::Loaded(reply),
-                Err(error) => Self::Failed(error),
-            };
+        let key = (group.clone(), field);
+        // Text typed since is a new entry.
+        if self.names.get(&key).is_some_and(|text| text.trim() == name) {
+            self.close(&key);
         }
+    }
+
+    /// Drops the fields of what no longer exists.
+    fn reconcile(&mut self, groups: &[GroupSnapshot]) {
+        self.names.retain(|(group, field), _| {
+            groups.iter().any(|g| {
+                g.id == *group
+                    && match field {
+                        Field::Channel(id) => g.channels.iter().any(|c| c.id == *id),
+                        _ => true,
+                    }
+            })
+        });
     }
 }
 
-/// Detached opens a socket on the first command. Attached reuses it
-/// until EOF or eviction detaches and invalidates the visible snapshot. A
-/// reply that arrived before the socket closed is applied first, so a
-/// refusal keeps its reason and closes the chat.
-/// Hiding or changing account drops the entire binding. No automatic replay.
+/// Panels beside a page, shown or hidden by the user. None follows the width
+/// of the window. Remembered while the app runs.
 #[derive(Default)]
-enum Binding<T> {
-    #[default]
-    Detached,
-    Attached(T),
+struct Panels {
+    members: Option<bool>,
+    call: Option<CallSide>,
 }
 
-impl<T> Binding<T> {
-    fn attach(&mut self, session: T) {
-        *self = Self::Attached(session);
-    }
-
-    fn retire(&mut self, view: &mut View) {
-        *self = Self::Detached;
-        // The server's own reason for refusing says more than a lost socket.
-        if !matches!(view, View::Failed(_)) {
-            *view = View::Failed(GroupError::Unavailable);
-        }
-    }
+/// What stands beside the call. One at a time, because screens need the room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CallSide {
+    Nothing,
+    Chat,
+    Members,
 }
 
-/// Directory shows DMs and group management. Picking an icon enters Opening
-/// until a current roster resolves it to Selected and its first text channel.
-/// Removal, hiding and returning to the directory reset selection. No terminal state.
-#[derive(Default)]
-enum Workspace {
-    #[default]
-    Directory,
-    Opening(String),
-    Selected(String),
-}
-
-impl Workspace {
-    fn choose(&mut self, id: String) {
-        if !self.matches(&id) {
-            *self = Self::Opening(id);
-        }
-    }
-    fn matches(&self, id: &str) -> bool {
-        matches!(self, Self::Selected(g)|Self::Opening(g) if g==id)
-    }
-    fn resolve(&mut self, groups: &[GroupSnapshot], chat: &mut channel_chat::Chat) {
-        if matches!(self, Self::Directory) {
-            return;
-        }
-        let Some(g) = groups
-            .iter()
-            .find(|g| g.direct.is_none() && self.matches(&g.id))
-        else {
-            *self = Self::Directory;
-            return;
-        };
-        if matches!(self, Self::Opening(_)) {
-            if let Some(c) = g.channels.iter().find(|c| c.kind == ChannelKind::Text) {
-                chat.focus(&g.id, &c.id);
-            } else {
-                *chat = Default::default();
-            }
-            *self = Self::Selected(g.id.clone());
-        }
-    }
-}
-
-/// Empty starts one background List on Home. Loading owns its session and
-/// receiver. Completion or a foreground snapshot replaces it with Ready
-/// (names and IDs only). Errors yield no icons. Server/account changes reset it.
-/// No terminal state. Cached labels never authorize a channel or a call.
-#[derive(Default)]
-enum Directory {
-    #[default]
-    Empty,
-    Loading(GroupSession, oneshot::Receiver<Reply>),
-    Ready(Vec<(String, String)>),
-}
-impl Directory {
-    fn snapshot(groups: &[GroupSnapshot]) -> Self {
-        Self::Ready(
-            groups
-                .iter()
-                .filter(|g| g.direct.is_none())
-                .map(|g| (g.id.clone(), g.name.clone()))
-                .collect(),
-        )
-    }
-}
-
+/// See the top of this file.
 #[derive(Default)]
 pub struct Groups {
-    directory: Directory,
-    server: String,
-    workspace: Workspace,
-    alerts: alerts::Monitor,
-    chat: channel_chat::Chat,
-    /// The last snapshot the open chat was checked against. The view drops
-    /// its groups while a command runs, but the chat and its draft stay.
-    confirmed: Vec<GroupSnapshot>,
+    /// The server and device everything here belongs to.
+    owner: Option<(String, [u8; 32])>,
+    account: Account,
+    me: Rc<str>,
+    link: Link<Socket>,
+    requests: Requests,
+    /// None until the server has answered once.
+    roster: Option<Rc<[GroupSnapshot]>>,
+    live: Live,
+    /// What the server allows, as of its last answer.
+    may_create: bool,
+    links: bool,
+    places: place::Places,
+    /// Some while the place is an invitation.
+    invitation: Option<Invitation>,
+    linking: Linking,
+    private: Private,
+    question: Question,
+    new_channel: NewChannel,
+    forms: Forms,
+    chats: channel_chat::Chats,
+    gifs: Gifs,
+    playing: channel_chat::Playing,
+    recorder: ScreenRecorder,
+    pictures: channel_chat::Pictures,
+    /// The picture that somebody looks at.
+    viewer: Option<channel_chat::Viewer>,
     voice: group_voice::Panel,
     voice_line: clarity_client::voice::VoiceLine,
+    /// The group and channel of the last call, to offer it again.
+    called: Option<(String, String)>,
     setup: voice_setup::Setup,
-    binding: Binding<GroupSession>,
-    view: View,
-    primary: Option<[u8; 32]>,
-    device_key: String,
-    block_code: String,
-    name: String,
-    token: String,
-    recovery: String,
-    channels: std::collections::HashMap<String, String>,
+    profile: profile::Publisher,
+    alerts: alerts::Monitor,
+    panels: Panels,
+    /// The groups screen was showing in the last frame.
+    in_view: bool,
+    /// From the settings.
+    at_hand: channel_chat::AtHand,
+    intents: Vec<Intent>,
 }
 
+/// Everything the app calls every frame, and what happens in it.
 impl Groups {
-    pub fn load_icons(
-        &mut self,
-        ctx: &egui::Context,
-        store: &Store,
-        rt: &tokio::runtime::Handle,
-        home: bool,
-    ) {
-        if self.server != store.settings.signaling_server {
-            self.directory = Directory::Empty;
-            self.server = store.settings.signaling_server.clone();
+    /// Connects, applies what arrived, sends what waits, and keeps the
+    /// conversation and the call going.
+    pub fn drive(&mut self, ctx: &egui::Context, with: Drive) {
+        let now = Instant::now();
+        if !self.bind(with.store) {
+            return;
         }
-        match &mut self.directory {
-            Directory::Empty if home => {
-                let Some(config) = group_config(store) else {
-                    return;
-                };
-                let ctx = ctx.clone();
-                let session =
-                    GroupSession::start(rt, config, self.primary, move || ctx.request_repaint());
-                let (tx, rx) = oneshot::channel();
-                self.directory = if session.submit(GroupCommand::List, tx).is_ok() {
-                    Directory::Loading(session, rx)
-                } else {
-                    Directory::Ready(vec![])
-                };
-            }
-            Directory::Loading(session, rx) => {
-                self.directory = match rx.try_recv() {
-                    Ok(Ok(GroupReply::Snapshot { groups })) => Directory::snapshot(&groups),
-                    Err(oneshot::error::TryRecvError::Empty) if !session.is_closed() => return,
-                    _ => Directory::Ready(vec![]),
-                };
-            }
-            _ => {}
+        self.at_hand = channel_chat::AtHand::of(&with.store.settings);
+        self.drive_linking(ctx, &with);
+        self.private.show(self.private_page(with.shown));
+        if with.shown != Shown::Audio {
+            self.setup.stop_tests();
+        }
+        let in_view = with.shown == Shown::Groups;
+        if !std::mem::replace(&mut self.in_view, in_view) && in_view {
+            // Such as back from a room.
+            self.take_cursor();
+        } else if !in_view {
+            self.new_channel = NewChannel::Closed;
+        }
+        self.receive(now);
+        self.drive_invitation(ctx, &with);
+        self.ask_for_missing();
+        self.look_for_device(ctx, now);
+        let wire = Wire {
+            store: with.store,
+            runtime: with.runtime,
+            primary: self.account.primary(),
+        };
+        self.send(ctx, &wire, now);
+        if let Some(left) = self.follow_connection(now) {
+            ctx.request_repaint_after(left);
+        }
+        self.drive_recorder(ctx, &with);
+        self.chats.drive(ctx, &wire, &mut self.playing, now);
+        self.drive_pictures(ctx, &wire, now);
+        self.drive_gifs(ctx, with.runtime, with.store.settings.play_gifs);
+        self.setup.drive(ctx, with.runtime);
+        self.voice.use_audio(&with.store.settings.audio);
+        self.drive_call(ctx, with.keys);
+        if let Some(rt) = with.runtime {
+            self.profile.drive(ctx, with.store, rt, wire.primary);
+        }
+        // A request in flight wakes the app by itself, and a lost
+        // connection has nothing to do before its next try.
+        let wake = match self.link.is_up() {
+            true => self.requests.wake(),
+            false => self.link.wake(),
+        };
+        if let Some(wake) = wake {
+            ctx.request_repaint_after(wake.saturating_duration_since(now));
         }
     }
 
-    pub fn icons(&self) -> &[(String, String)] {
-        match &self.directory {
-            Directory::Ready(items) => items,
-            _ => &[],
+    /// Pictures end with their messages, and wait while their conversation is out of view.
+    fn drive_pictures(&mut self, ctx: &egui::Context, wire: &Wire, now: Instant) {
+        self.pictures.keep(|own| self.chats.vouches(own));
+        self.viewer
+            .take_if(|viewer| !self.chats.vouches(viewer.shared()));
+        if !self.chats.in_view(ctx) {
+            self.pictures.on_screen(&[]);
+            // Another page took the window. A hidden window still has its picture later.
+            if !out_of_view(ctx) {
+                self.viewer = None;
+            }
         }
-    }
-    pub fn selected_group(&self, id: &str) -> bool {
-        self.workspace.matches(id)
-    }
-    pub fn in_group(&self) -> bool {
-        !matches!(self.workspace, Workspace::Directory)
-    }
-    pub fn open_group(&mut self, id: String) {
-        self.workspace.choose(id);
-        if let View::Roster { groups, .. } | View::Refreshing { groups, .. } = &self.view {
-            self.workspace.resolve(groups, &mut self.chat);
-        }
-    }
-    pub fn directory(&mut self) {
-        self.workspace = Workspace::Directory;
-    }
-
-    pub fn check_alerts(
-        &mut self,
-        ctx: &egui::Context,
-        store: &Store,
-        rt: &tokio::runtime::Handle,
-    ) -> bool {
-        // Unless its newest message is in view, the user may miss a new post.
-        let focused = ctx.input(|i| {
-            i.raw.focused
-                && i.viewport().focused != Some(false)
-                && i.viewport().visible() != Some(false)
+        // One place of the two that an account has stays free for the files of people.
+        let free = self.link.is_up() && self.chats.moving() < 2;
+        self.pictures.drive(ctx, wire.runtime, (free, now), |at| {
+            wire.files(&at.group, &at.channel)
         });
-        let reading = focused
-            .then(|| self.chat.reading(ctx.cumulative_frame_nr()))
+        if let Some(viewer) = &mut self.viewer {
+            let at = viewer.shared().at.clone();
+            viewer.drive(ctx, wire.runtime, || wire.files(&at.group, &at.channel));
+        }
+    }
+
+    /// Looks for new activity. True when the user should be told. The
+    /// conversation they are reading never counts.
+    pub fn check_alerts(&mut self, ctx: &egui::Context, store: &Store, rt: &Handle) -> bool {
+        let reading = crate::notice::in_front(ctx)
+            .then(|| self.chats.reading(ctx.cumulative_frame_nr()))
             .flatten();
-        self.alerts.poll(ctx, store, rt, self.primary, reading)
+        let primary = self.account.primary();
+        self.alerts.poll(ctx, store, rt, primary, reading)
     }
 
-    pub fn logic(&mut self, ctx: &egui::Context, allowed: bool) {
-        self.poll_roster();
-        if !allowed {
-            self.setup.cancel();
+    /// The server answered on another connection, so waiting any longer to
+    /// try this one again makes no sense.
+    pub fn server_is_back(&mut self) {
+        self.link.hurry(Instant::now());
+    }
+
+    /// The window goes away, so a recorder must not hear any more, and nothing is left that could
+    /// pause a voice message.
+    pub fn out_of_sight(&mut self) {
+        self.chats.stop_voice();
+        self.playing.pause();
+    }
+
+    /// What the pages asked of the app since the last call.
+    pub fn take_intents(&mut self) -> Vec<Intent> {
+        std::mem::take(&mut self.intents)
+    }
+
+    /// Starts over for a new server or identity. False without an identity.
+    fn bind(&mut self, store: &Store) -> bool {
+        let server = &store.settings.signaling_server;
+        let key = store.identity.as_ref().map(|i| i.public_key());
+        let same = match (&self.owner, key) {
+            (Some((owner, device)), Some(key)) => owner == server && *device == key,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.owner = key.map(|key| (server.clone(), key));
+            self.retire(self.remembered(&store.settings).unwrap_or_default());
         }
-        let active = !self.voice.can_join();
-        self.voice.logic(ctx, allowed);
-        if active && matches!(self.voice, group_voice::Call::AudioUnavailable) {
-            self.setup.invalidate_devices();
+        key.is_some()
+    }
+
+    /// The account of another device that this one used here when the app last
+    /// ran.
+    fn remembered(&self, settings: &Settings) -> Option<Account> {
+        let (server, device) = self.owner.as_ref()?;
+        let saved = settings.linked_account.as_ref()?;
+        let ours = saved.server == *server && group_public_key(&saved.device) == Some(*device);
+        let key = group_public_key(&saved.account).filter(|account| ours && account != device);
+        Some(Account::Linked(key?).looked_after(saved.recovered))
+    }
+
+    fn code(&self) -> Rc<str> {
+        self.account
+            .primary()
+            .or(self.owner.as_ref().map(|(_, device)| *device))
+            .map_or_else(String::new, |key| clarity_protocol::code::encode(&key))
+            .into()
+    }
+
+    /// Ends the connection, the call, every conversation and its draft.
+    /// Audio devices belong to the computer, not the account.
+    fn retire(&mut self, account: Account) {
+        *self = Self {
+            owner: self.owner.take(),
+            account,
+            voice_line: std::mem::take(&mut self.voice_line),
+            setup: std::mem::take(&mut self.setup),
+            panels: std::mem::take(&mut self.panels),
+            ..Self::default()
+        };
+        self.me = self.code();
+    }
+
+    fn private_page(&self, shown: Shown) -> Page {
+        match (shown, self.places.get()) {
+            (Shown::Account(section), _) => Page::Account(section),
+            (Shown::Groups, Some(Place::Add)) => Page::Add,
+            (
+                Shown::Groups,
+                Some(Place::Group {
+                    group,
+                    pane:
+                        Pane::Settings {
+                            section: Section::Invitations,
+                            ..
+                        },
+                }),
+            ) => Page::Invitations(group.clone()),
+            _ => Page::Other,
         }
     }
 
+    /// Applies revocations and a lost connection before anything draws.
+    fn receive(&mut self, now: Instant) {
+        // Read this first. Everything an ended worker sent is already here.
+        let ended = self.link.socket().and_then(|s| s.ended());
+        if let Some(settled) = self.requests.poll(now) {
+            self.settle(settled, now);
+        }
+        let running = self.requests.running();
+        if let Some(groups) = self.link.socket().and_then(|s| s.roster(running)) {
+            let own = self.requests.sent().cloned();
+            self.confirm(groups, own.as_ref(), now);
+        }
+        if let Some(why) = ended {
+            self.disconnected(why, now);
+        }
+    }
+
+    fn disconnected(&mut self, why: Trouble, now: Instant) {
+        self.link.closed(why, now);
+        self.requests.lost(now);
+        self.private.dismiss();
+    }
+
+    /// Forgets who is here when nobody has told for a moment. After that only a
+    /// list tells, see [`Self::confirm`]. Returns how long it still takes.
+    fn follow_connection(&mut self, now: Instant) -> Option<Duration> {
+        let known = self.live.known();
+        let told = known && self.link.trouble().is_none();
+        let left = self.live.follow(told, now);
+        if known
+            && !self.live.known()
+            && let Some(roster) = &self.roster
+        {
+            let mut groups = roster.to_vec();
+            for member in groups.iter_mut().flat_map(|group| &mut group.members) {
+                (member.online, member.voice_channel_id) = (false, None);
+            }
+            self.roster = Some(groups.into());
+        }
+        left
+    }
+
+    fn ask_for_missing(&mut self) {
+        let error = self.task(|c| *c == GroupCommand::IssueDeviceLink).error();
+        if let (Some(error), Some(sheet)) = (error, self.private.link_sheet()) {
+            // It says so itself, until the user asks for another code.
+            sheet.refused(error);
+            self.requests.forget();
+        }
+        let member = direct::has_membership(&self.roster(), &self.me);
+        let linked = matches!(self.account, Account::Linked(_));
+        let missing = self.private.missing(member, linked);
+        if let Some(ask) = missing.map(|command| self.ask(command, false))
+            && self.requests.untried(&ask)
+        {
+            self.requests.ask(ask);
+        }
+    }
+
+    /// A command of the page that is open now.
+    fn ask(&self, command: GroupCommand, quiet: bool) -> Ask {
+        Ask {
+            command,
+            ticket: self.private.ticket(),
+            quiet,
+        }
+    }
+
+    /// While a device can come in with a code, the list tells whether one did.
+    fn look_for_device(&mut self, ctx: &egui::Context, now: Instant) {
+        if !self.link.is_up() || out_of_view(ctx) {
+            return;
+        }
+        let Some((due, next)) = self.private.link_sheet().and_then(|sheet| sheet.look(now)) else {
+            return;
+        };
+        if due {
+            self.requests.ask(self.ask(GroupCommand::ListDevices, true));
+        }
+        ctx.request_repaint_after(next);
+    }
+
+    fn send(&mut self, ctx: &egui::Context, wire: &Wire, now: Instant) {
+        if !self.requests.ready(now) {
+            return;
+        }
+        match self.link.reach(ctx, wire, self.requests.asked(), now) {
+            Reach::Up => self.submit(now),
+            Reach::Down => {}
+            Reach::Nowhere => self.requests.unreachable(),
+        }
+    }
+
+    fn submit(&mut self, now: Instant) {
+        let Some(socket) = self.link.socket() else {
+            return;
+        };
+        let (tx, rx) = oneshot::channel();
+        let Some(command) = self.requests.start(now, rx) else {
+            return;
+        };
+        if socket.submit(command, tx).is_err() {
+            let why = socket.ended().unwrap_or(Trouble::Unreachable);
+            self.disconnected(why, now);
+        }
+    }
+
+    fn settle(&mut self, settled: Settled, now: Instant) {
+        let (ask, reply) = match settled {
+            Settled::Timed(reply) => (None, reply),
+            Settled::Asked(ask, reply) => (Some(ask), reply),
+        };
+        // Any answer proves the connection, even a no.
+        if !matches!(reply, Err(GroupError::Unavailable)) {
+            if self.link.trouble().is_some() {
+                // Messages have a connection of their own to the same server.
+                self.chats.link.hurry(now);
+            }
+            self.link.answered();
+        }
+        if let (Some(ask), Err(error)) = (&ask, &reply) {
+            self.not_joined(&ask.command, *error, now);
+        }
+        match (ask, reply) {
+            (ask, Ok(reply)) => self.accept(ask, reply, now),
+            // Only a refused list means lost access. The server can refuse
+            // one command, and it closes the socket of a revoked device.
+            (ask, Err(GroupError::Forbidden))
+                if ask.as_ref().is_none_or(|a| a.command == GroupCommand::List) =>
+            {
+                self.refused();
+            }
+            // An answer, and nothing went wrong.
+            (Some(ask), Err(GroupError::Forbidden)) if ask.command == GroupCommand::ListDevices => {
+                self.account = self.account.looked_after(false);
+                self.requests.forget();
+                self.private.denied(ask.ticket);
+            }
+            // `requests` keeps it for the page that asked.
+            (_, Err(_)) => {}
+        }
+    }
+
+    fn accept(&mut self, ask: Option<Ask>, reply: GroupReply, now: Instant) {
+        let command = ask.as_ref().map(|ask| &ask.command);
+        if let Some(command) = command {
+            self.forms.used(command);
+            self.private.used(command);
+        }
+        if let Some(socket) = self.link.socket() {
+            self.may_create = self.account == Account::Own && socket.may_create();
+            self.links = socket.links();
+        }
+        match reply {
+            GroupReply::Snapshot { groups } => {
+                self.confirm(groups, command, now);
+                if command == Some(&GroupCommand::List) {
+                    self.private.dismiss();
+                    self.chats.refresh_latest(now);
+                }
+            }
+            GroupReply::InviteCreated { ref groups, .. } => {
+                self.confirm(groups.clone(), command, now);
+                self.keep(ask, reply);
+                // Not once its page closed. Nobody expects it any more then.
+                if let Some(link) = self.new_invitation() {
+                    self.intents.push(Intent::Copy(link));
+                }
+            }
+            GroupReply::Recovered { public_key } => match group_public_key(&public_key) {
+                Some(key) => {
+                    self.retire(Account::Recovered(key));
+                    // The code is used up, so the page offers the next one.
+                    self.forms.focus = Focus::Back(Field::Recovery);
+                }
+                None => self.requests.reject(ask, GroupError::Invalid),
+            },
+            GroupReply::Blocks { .. } => {
+                // This answer has no roster, and hiding someone changes it.
+                self.requests.read_soon(now);
+                if let Some(GroupCommand::Block { code }) = command {
+                    let roster = self.roster();
+                    self.places.forget_direct(&roster, code);
+                }
+                self.keep(ask, reply);
+            }
+            GroupReply::Devices { .. } => {
+                self.account = self.account.looked_after(true);
+                self.keep(ask, reply);
+            }
+            GroupReply::RecoveryIssued { .. } => self.keep(ask, reply),
+            GroupReply::DeviceLinkIssued { id, code, .. } => {
+                let ticket = ask.map(|ask| ask.ticket);
+                if let Some(origin) = self.origin()
+                    && ticket == Some(self.private.ticket())
+                    && let Some(sheet) = self.private.link_sheet()
+                {
+                    sheet.issued(id, code, origin, now);
+                }
+            }
+            // Conversations and calls ask for these on their own connection, and
+            // so does a device that uses the code of another one.
+            GroupReply::Messages { .. }
+            | GroupReply::VoiceJoined { .. }
+            | GroupReply::VoiceRefreshed { .. }
+            | GroupReply::DeviceLinked { .. } => {}
+        }
+    }
+
+    /// The address of the server, as it stands in links.
+    fn origin(&self) -> Option<String> {
+        let (server, _) = self.owner.as_ref()?;
+        crate::settings::server_address(server)
+    }
+
+    fn keep(&mut self, ask: Option<Ask>, reply: GroupReply) {
+        if let Some(ask) = ask {
+            self.private.accept(ask.ticket, reply);
+        }
+    }
+
+    /// A roster from the server. Whatever lost access ends here, whether or
+    /// not it is on screen. `own` is the user's command behind it, if any.
+    fn confirm(&mut self, groups: Vec<GroupSnapshot>, own: Option<&GroupCommand>, now: Instant) {
+        let created = matches!(own, Some(GroupCommand::Create { .. }));
+        let code = self.code_in_use(own);
+        let from = match created {
+            true => Place::Add,
+            false => Place::Invitation,
+        };
+        let asking = self.places.get() == Some(&from);
+        // A place chosen before the first list, such as from an alert.
+        let waiting = !self.loaded();
+        let old = self.roster();
+        let new: Rc<[GroupSnapshot]> = groups.into();
+        self.roster = Some(new.clone());
+        self.live.follow(true, now);
+        self.profile.observe(&new, now);
+        self.forms.reconcile(&new);
+        self.private.reconcile(&new);
+        let over = self.voice.reconcile(&new);
+        self.intents.extend(over.map(Intent::ShareOver));
+        self.places.reconcile(&old, &new, &self.me, own);
+        let made = self.new_channel.reconcile(&old, &new, &self.me, own);
+        self.chats.roster_changed(&old, &new, now);
+        self.playing.reconcile(&old, &new);
+        // Whoever waits at a message request comes to its conversation, too.
+        match waiting || self.at_request(&old) {
+            true => self.enter(&new),
+            false => self.follow(),
+        }
+        if let Some(channel) = made {
+            self.arrive(channel);
+        }
+        // An invitation says which group is behind it, unless the server is old.
+        let offer = self.invitation.as_ref().and_then(|i| i.offer());
+        let behind = offer.filter(|_| !created).map(|offer| offer.id.clone());
+        let fresh = |g: &&GroupSnapshot| {
+            g.direct.is_none()
+                && !old.iter().any(|o| o.id == g.id)
+                && behind.as_ref().is_none_or(|id| *id == g.id)
+        };
+        if (created || code.is_some())
+            && !waiting
+            && let Some(group) = new.iter().find(fresh)
+        {
+            if let Some(code) = code {
+                self.led_into(&code, group);
+            }
+            if asking {
+                self.open_group(&group.id);
+            }
+            if !self.forms.hidden {
+                self.show_me(group, true);
+            }
+        }
+    }
+
+    /// The server does not let this device in any more. Nothing it showed
+    /// may stay, and nothing that waits can succeed.
+    fn refused(&mut self) {
+        self.link.refuse();
+        self.requests.refused();
+        self.roster = None;
+        self.live = Live::Unknown;
+        self.private.dismiss();
+        self.private.close_sheet();
+        self.question = Question::None;
+        self.new_channel = NewChannel::Closed;
+        self.voice.leave();
+        self.called = None;
+        self.places = Default::default();
+        self.chats = Default::default();
+        self.playing = Default::default();
+    }
+
+    /// The conversation follows the place. Settings and the Add page have
+    /// none, and leave the last one alone.
+    fn follow(&mut self) {
+        let roster = self.roster();
+        let find = |id: &str| roster.iter().find(|g| g.id == id);
+        let (group, channel) = match self.places.get() {
+            Some(Place::Group {
+                group,
+                pane: Pane::Conversation(channel),
+            }) => (group.clone(), channel.clone()),
+            // Beside the call is the group's own conversation.
+            Some(Place::Group {
+                group,
+                pane: Pane::Call,
+            }) => match find(group).map(|g| self.places.landing(g)) {
+                Some(Pane::Conversation(channel)) => (group.clone(), channel),
+                _ => return,
+            },
+            Some(Place::Direct { group }) => match find(group).and_then(direct::channel) {
+                Some(channel) => (group.clone(), channel.id.clone()),
+                None => return,
+            },
+            _ => return,
+        };
+        self.chats
+            .open(&group, &channel, channel_chat::Access::Writable);
+    }
+}
+
+/// Reading.
+impl Groups {
+    /// The last confirmed list. Empty before the first one.
+    pub fn roster(&self) -> Roster {
+        Roster {
+            groups: self.roster.clone().unwrap_or_default(),
+            me: self.me.clone(),
+        }
+    }
+
+    /// The server has answered since the last start over.
+    pub fn loaded(&self) -> bool {
+        self.roster.is_some()
+    }
+
+    pub fn connection(&self) -> Connection {
+        match (&self.link, self.link.trouble()) {
+            (Link::Unusable, _) => Connection::BadAddress,
+            (_, Some(Trouble::Refused)) => Connection::Refused,
+            (_, Some(Trouble::NotEnabled)) => Connection::NotEnabled,
+            _ if self.live.known() => Connection::Ready,
+            (_, Some(Trouble::Unreachable)) => Connection::Retrying,
+            _ if self.loaded() => Connection::Retrying,
+            _ => Connection::Connecting,
+        }
+    }
+
+    /// The account to go on with after a restart. None is this device's own,
+    /// also once the server doesn't let it into the other one any more.
+    pub fn linked_account(&self) -> Option<LinkedAccount> {
+        let (server, device) = self.owner.as_ref()?;
+        let account = self.account.primary()?;
+        (self.connection() != Connection::Refused).then(|| LinkedAccount {
+            server: server.clone(),
+            device: group_creator_key(*device),
+            account: group_creator_key(account),
+            recovered: matches!(self.account, Account::Recovered(_)),
+        })
+    }
+
+    /// Why new messages may not raise a notification on this device although
+    /// notifications are on.
+    pub fn alert_trouble(&self) -> Option<&'static str> {
+        // Without groups there is nothing to notify about.
+        let groups = self.connection() != Connection::NotEnabled;
+        groups.then(|| self.alerts.trouble()).flatten()
+    }
+}
+
+/// Commands.
+impl Groups {
+    /// Sends a command, after the ones already chosen. One that gives up the
+    /// place of the call leaves the call first. Otherwise the server would end
+    /// it, and that looks like a failure.
+    pub fn issue(&mut self, command: GroupCommand) {
+        if self.ends_call(&command) {
+            self.voice.leave();
+        }
+        self.requests.ask(self.ask(command, false));
+    }
+
+    /// Reads everything again now, connecting at once if need be.
+    pub fn refresh(&mut self) {
+        self.issue(GroupCommand::List);
+    }
+
+    /// How the last command `same` recognizes is doing.
+    pub fn task(&self, same: impl Fn(&GroupCommand) -> bool) -> Task {
+        self.requests.task(same)
+    }
+
+    /// Sends the failed command again, for the page that is open now.
+    pub fn retry(&mut self) {
+        if let Some(command) = self.requests.retry() {
+            self.issue(command);
+        }
+    }
+
+    /// Clears a failure the user has read.
+    pub fn dismiss_failure(&mut self) {
+        self.requests.forget();
+    }
+
+    /// Shows how a command is doing beside the control that started it:
+    /// a spinner while it runs, and why it failed, with a retry when the
+    /// server never decided.
+    pub fn show_task(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        same: impl Fn(&GroupCommand) -> bool,
+    ) {
+        match self.task(same) {
+            Task::Idle => {}
+            Task::Running => spinner(ui, pal, 16.0),
+            Task::Failed(error) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        // Level with the buttons, which are taller.
+                        ui.add_space(6.0);
+                        note(ui, pal, Tone::Error, explanation(error));
+                    });
+                    let button = |label| Button::ghost(label).size(Size::Compact);
+                    if worth_retrying(error) && button("Try again").show(ui, pal).clicked() {
+                        self.retry();
+                    }
+                    if button("Dismiss").show(ui, pal).clicked() {
+                        self.dismiss_failure();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Switches to a linked account, or back to this device's own with None.
+    /// Ends the call and drops every draft.
+    pub fn use_account(&mut self, primary: Option<[u8; 32]>) {
+        self.retire(primary.map_or(Account::Own, Account::Linked));
+    }
+}
+
+/// Places.
+impl Groups {
+    /// What the groups screen shows. None means Home.
+    pub fn place(&self) -> Option<&Place> {
+        self.places.get()
+    }
+
+    /// The conversations opened last, the latest first. The current one is
+    /// among them.
+    pub fn recent(&self) -> &[Place] {
+        self.places.recent()
+    }
+
+    /// The group whose pages are open.
+    pub fn open_group_id(&self) -> Option<&str> {
+        match self.places.get() {
+            Some(Place::Group { group, .. }) => Some(group),
+            _ => None,
+        }
+    }
+
+    /// Join or create a group. An invitation can be pasted at once.
+    pub fn open_add(&mut self) {
+        self.arrive(Place::Add);
+        self.forms.focus = Focus::Into(Field::Invitation);
+    }
+
+    /// A group, on the text channel last open there or its first.
+    pub fn open_group(&mut self, id: &str) {
+        let roster = self.roster();
+        let pane = roster
+            .iter()
+            .find(|g| g.id == id)
+            .map_or(Pane::Empty, |g| self.places.landing(g));
+        self.arrive(Place::Group {
+            group: id.to_owned(),
+            pane,
+        });
+    }
+
+    /// A text channel, or the conversation of a direct message.
+    pub fn open_channel(&mut self, group: &str, channel: &str) {
+        self.arrive(Place::Group {
+            group: group.to_owned(),
+            pane: Pane::Conversation(channel.to_owned()),
+        });
+    }
+
+    /// A direct message: the request, the conversation, or its saved archive.
+    pub fn open_direct(&mut self, id: &str) {
+        self.arrive(Place::Direct {
+            group: id.to_owned(),
+        });
+    }
+
+    pub fn open_group_settings(&mut self, id: &str, section: Section) {
+        // What failed on another page was read there.
+        self.dismiss_failure();
+        self.forms.arrived();
+        let roster = self.roster();
+        if let Some(group) = roster.iter().find(|g| g.id == id) {
+            self.new_channel = NewChannel::Closed;
+            self.places.open_settings(group, section);
+            self.places.reconcile(&roster, &roster, &self.me, None);
+        }
+    }
+
+    /// The link of the invitation that was just made on the page that is open.
+    fn new_invitation(&self) -> Option<AppLink> {
+        let private::Content::Invitations { fresh, .. } = &self.private.content else {
+            return None;
+        };
+        Some(AppLink::Group {
+            origin: self.origin()?,
+            code: fresh.as_ref()?.code.clone(),
+        })
+    }
+
+    /// An invitation the way a friend gets it. A server from before the links has
+    /// an empty page for one, so there it is only the code.
+    pub fn passed_on(&self, invitation: &AppLink) -> String {
+        match invitation {
+            AppLink::Group { code, .. } if !self.links => code.clone(),
+            link => link.to_string(),
+        }
+    }
+
+    /// Makes an invitation, copies its link and shows it in the group's
+    /// settings.
+    pub fn invite(&mut self, id: &str) {
+        self.open_group_settings(id, Section::Invitations);
+        // The new code belongs to this page, which draws only next frame.
+        self.private.show(self.private_page(Shown::Groups));
+        self.issue(GroupCommand::CreateInvite {
+            group_id: id.to_owned(),
+            ttl_seconds: private::Life::default().seconds(),
+        });
+    }
+
+    /// From a group's settings or the call back to where they were opened.
+    pub fn back(&mut self) -> bool {
+        let moved = self.places.back();
+        if moved && let Some(place) = self.places.get().cloned() {
+            self.arrive(place);
+        }
+        moved
+    }
+
+    /// The conversation above or below in the sidebar. `in_group` when the
+    /// sidebar shows a group's channels. False when there is no other.
+    pub fn open_neighbor(&mut self, in_group: bool, down: bool) -> bool {
+        let next = self.places.neighbor(&self.roster(), in_group, down);
+        let found = next.is_some();
+        if let Some(place) = next {
+            self.arrive(place);
+        }
+        found
+    }
+
+    /// One press of Esc on the groups screen closes the top-most thing, below
+    /// menus and sheets, which close themselves. False when nothing was open.
+    pub fn escape(&mut self) -> bool {
+        if self.voice.leave_full_screen() {
+            return true;
+        }
+        match self.places.get() {
+            Some(Place::Group {
+                group,
+                pane: Pane::Settings { section, .. },
+            }) => self.forms.escape(group, *section) || self.back(),
+            Some(Place::Group { .. } | Place::Direct { .. }) => self.chats.escape(),
+            Some(Place::Add | Place::Invitation) | None => false,
+        }
+    }
+
+    /// The user chose this place. Before the first list, that opens it.
+    fn arrive(&mut self, place: Place) {
+        self.new_channel = NewChannel::Closed;
+        self.forms.arrived();
+        self.places.open(place);
+        if let Some(roster) = self.roster.clone() {
+            self.places.reconcile(&roster, &roster, &self.me, None);
+            self.enter(&roster);
+        }
+    }
+
+    /// Opens what is at the place the user came to. A saved archive opens
+    /// only this way.
+    fn enter(&mut self, roster: &[GroupSnapshot]) {
+        self.follow();
+        if let Some(Place::Direct { group }) = self.places.get()
+            && let Some(group) = roster.iter().find(|g| g.id == *group)
+            && let Some(channel) = direct::archive(group)
+        {
+            self.chats
+                .open(&group.id, &channel.id, channel_chat::Access::Archive);
+        }
+        self.take_cursor();
+    }
+
+    /// The user came to this place. In a conversation, typing goes there.
+    /// The one beside a call does not take the cursor.
+    fn take_cursor(&mut self) {
+        if let Some(
+            Place::Direct { group }
+            | Place::Group {
+                group,
+                pane: Pane::Conversation(_),
+            },
+        ) = self.places.get()
+        {
+            self.chats.arrive(group);
+        }
+    }
+
+    /// The user is at a message request, which has no conversation yet.
+    fn at_request(&self, roster: &[GroupSnapshot]) -> bool {
+        let Some(Place::Direct { group }) = self.places.get() else {
+            return false;
+        };
+        roster
+            .iter()
+            .any(|g| g.id == *group && direct::requested(g))
+    }
+
+    /// Text waits here that was never sent.
+    pub fn has_draft(&self, group: &str, channel: &str) -> bool {
+        self.chats.has_draft(group, channel)
+    }
+}
+
+/// The main pane.
+impl Groups {
+    /// Draws the current place.
+    pub fn page(&mut self, ui: &mut egui::Ui, pal: &Palette, store: &Store) {
+        let Some(place) = self.place().cloned() else {
+            return;
+        };
+        let id = match &place {
+            // These two say themselves what is wrong.
+            Place::Add => return self.add_page(ui, pal, store),
+            Place::Invitation => return self.invitation_page(ui, pal, store),
+            Place::Group { group, .. } | Place::Direct { group } => group,
+        };
+        // Nothing covers a picture that fills the window.
+        if !self.voice.full_screen() {
+            self.banners(ui, pal, egui::Margin::symmetric(16, 8));
+        }
+        let roster = self.roster();
+        let names = roster.names(store);
+        let Some(group) = roster.group(id) else {
+            // Opened before the first list arrived.
+            ui.add_space(16.0);
+            crate::ui::skeleton(ui, pal, 6);
+            return;
+        };
+        // A banner above the page leaves its controls alone.
+        keyed(ui, "page", |ui| match place {
+            Place::Group {
+                pane: Pane::Conversation(channel),
+                ..
+            } => {
+                if let Some(channel) = group.channels.iter().find(|c| c.id == channel) {
+                    self.conversation_page(ui, pal, names, group, channel);
+                }
+            }
+            Place::Group {
+                pane: Pane::Empty, ..
+            } => self.empty_page(ui, pal, group),
+            Place::Group {
+                pane: Pane::Call, ..
+            } => self.call_page(ui, pal, names, group),
+            Place::Group {
+                pane: Pane::Settings { section, .. },
+                ..
+            } => self.settings_page(ui, pal, names, group, section),
+            Place::Direct { .. } => self.direct_page(ui, pal, names, group),
+            Place::Add | Place::Invitation => {}
+        });
+        keep_focus(ui);
+    }
+
+    /// What is wrong with the connection.
+    fn trouble(&self) -> Option<&'static str> {
+        match self.connection() {
+            Connection::Ready | Connection::Connecting => None,
+            Connection::Retrying => Some(UNREACHABLE),
+            // The Add page explains it to somebody who never had any.
+            Connection::NotEnabled => self
+                .loaded()
+                .then_some("Groups are turned off on this server now."),
+            Connection::Refused if self.account != Account::Own => {
+                Some("The other device removed this one. See Linked devices in Settings.")
+            }
+            Connection::Refused => Some("This device can't open groups on this server any more."),
+            Connection::BadAddress => Some("Groups need a valid server address. Check Settings."),
+        }
+    }
+
+    /// How the connection is doing, and why the last place is gone. Home
+    /// shows these too.
+    pub fn banners(&mut self, ui: &mut egui::Ui, pal: &Palette, margin: egui::Margin) {
+        let strip = |ui: &mut egui::Ui, tone, text: &str, action| {
+            let strip = |ui: &mut egui::Ui| banner(ui, pal, tone, text, action);
+            let button = egui::Frame::NONE.inner_margin(margin).show(ui, strip).inner;
+            button.is_some_and(|button| button.clicked())
+        };
+        if let Some(text) = self.trouble() {
+            let waits = matches!(
+                self.connection(),
+                Connection::BadAddress | Connection::NotEnabled
+            );
+            let action = (!waits).then_some("Try now");
+            if strip(ui, Tone::Warning, text, action) {
+                self.refresh();
+            }
+        }
+        if let Some(text) = self.places.notice().map(str::to_owned)
+            && strip(ui, Tone::Info, &text, Some("Dismiss"))
+        {
+            self.places.dismiss();
+        }
+    }
+
+    /// What lies over any screen: the windows of screens you watch, the share
+    /// picker, a new channel's name and questions. Every main screen calls it
+    /// once a frame.
+    pub fn layers(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        store: &Store,
+        recent: &mut Recent,
+    ) {
+        let roster = self.roster();
+        let news = self.call().map(|call| group_voice::about_sound(&call));
+        let (names, news) = (roster.names(store), news.unwrap_or_default());
+        if let Some(act) = self.voice.windows(ctx, pal, names, &news) {
+            if matches!(act, CallAct::BringBack(_))
+                && let Some((group, channel)) = self.voice.place()
+            {
+                // It goes to the page of the call, so show that.
+                let (group, channel) = (group.to_owned(), channel.to_owned());
+                self.intents.push(Intent::JoinCall { group, channel });
+                crate::show_window(ctx);
+            }
+            if act == CallAct::AudioSettings {
+                crate::show_window(ctx);
+            }
+            group_voice::follow(ctx, &act);
+            self.call_act(act);
+        }
+        let usual = store.settings.capture_profile;
+        self.voice.sheet(ctx, pal, usual, recent);
+        self.recorder_sheet(ctx, pal, names, recent);
+        self.new_channel_sheet(ctx, pal);
+        self.question_sheet(ctx, pal, store);
+        self.linking_sheet(ctx, pal);
+    }
+
+    /// Whether a watched screen has the whole window now, which then fills the
+    /// display, and nothing else is drawn. That needs the page of the call:
+    /// `shown` says whether the groups are on screen. Call it every frame
+    /// before anything draws.
+    pub fn fills_window(&mut self, shown: bool) -> bool {
+        let page = matches!(
+            self.places.get(),
+            Some(Place::Group {
+                pane: Pane::Call,
+                ..
+            })
+        );
+        if !(shown && page) {
+            self.voice.leave_full_screen();
+        }
+        self.voice.full_screen()
+    }
+}
+
+/// The call.
+impl Groups {
+    /// The call the user is in.
+    pub fn call(&self) -> Option<CallModel> {
+        self.voice.model(&self.roster())
+    }
+
+    /// How the last call ended, until it is closed or joined again.
+    pub fn call_end(&self) -> Option<CallEnd> {
+        let reason = match self.voice {
+            group_voice::Call::Ended(end) => EndReason::Call(end),
+            group_voice::Call::AudioUnavailable => EndReason::NoAudio,
+            _ => return None,
+        };
+        let again = self
+            .called
+            .clone()
+            .filter(|(group, channel)| self.can_join_call(group, channel));
+        Some(CallEnd { reason, again })
+    }
+
+    /// Mutes, deafens, shares, leaves and everything else a page offers.
+    /// Leaving also closes the page of a call that ended.
+    pub fn call_act(&mut self, act: CallAct) {
+        match act {
+            CallAct::AudioSettings => self.intents.push(Intent::AudioSettings),
+            act => self.voice.act(act),
+        }
+    }
+
+    /// Whether the user is in a call that ends with this command.
+    fn ends_call(&self, command: &GroupCommand) -> bool {
+        use GroupCommand as C;
+        let Some((group, channel)) = self.voice.place() else {
+            return false;
+        };
+        match command {
+            C::Leave { group_id } | C::Delete { group_id } => group_id == group,
+            C::DeleteChannel {
+                group_id,
+                channel_id,
+            } => group_id == group && channel_id == channel,
+            _ => false,
+        }
+    }
+
+    /// Calls work there and the account may join.
+    pub fn can_join_call(&self, group: &str, channel: &str) -> bool {
+        group_voice::voice_available(&self.roster(), group, channel)
+    }
+
+    /// Joins a voice channel, muted, and shows it. Another call ends first.
+    /// Only for the app, once nothing else has to end before this: pages push
+    /// [`Intent::JoinCall`].
+    pub fn join_call(
+        &mut self,
+        ctx: &egui::Context,
+        store: &Store,
+        runtime: Option<&Handle>,
+        (group, channel): (&str, &str),
+    ) {
+        if !self.can_join_call(group, channel) {
+            return self.places.say("That call is no longer available.");
+        }
+        if self.voice.place() != Some((group, channel)) {
+            let (Some(runtime), Some(config)) = (runtime, group_config(store)) else {
+                return self.places.say("You can't join a call right now.");
+            };
+            // The call needs the microphone that a test may still hold.
+            self.setup.stop_tests();
+            let dial = group_voice::Dial {
+                ctx,
+                runtime,
+                line: &mut self.voice_line,
+                config,
+                primary: self.account.primary(),
+                audio: &store.settings.audio,
+            };
+            self.voice.join((group, channel), |previous| {
+                group_voice::connect(dial, (group, channel), previous)
+            });
+            self.called = Some((group.to_owned(), channel.to_owned()));
+        }
+        self.open_call();
+    }
+
+    /// Shows the call, or how the last one ended. False without either.
+    pub fn open_call(&mut self) -> bool {
+        let Some(group) = self.call_group() else {
+            return false;
+        };
+        self.arrive(Place::Group {
+            group,
+            pane: Pane::Call,
+        });
+        true
+    }
+
+    /// The group the call page belongs to.
+    fn call_group(&self) -> Option<String> {
+        match self.voice.place() {
+            Some((group, _)) => Some(group.to_owned()),
+            None => {
+                self.call_end()?;
+                self.called.as_ref().map(|(group, _)| group.clone())
+            }
+        }
+    }
+
+    /// What `state::decide` needs to know about the call.
+    pub fn call_role(&self) -> CallRole<'_> {
+        match self.voice.place() {
+            Some((group, channel)) => CallRole::In {
+                group,
+                channel,
+                sharing: self.voice.sharing(),
+            },
+            None => CallRole::None,
+        }
+    }
+
+    /// The call as the tray shows it.
     #[cfg(windows)]
-    pub fn call(&mut self) -> Option<CallStatus> {
+    pub fn call_status(&self) -> Option<CallStatus> {
         self.voice.status()
     }
 
@@ -448,1511 +1849,62 @@ impl Groups {
         self.voice.control(action);
     }
 
-    /// Preserve the selected account and its opt-in alert monitor within this binding.
-    pub fn hide(&mut self) {
-        *self = Self {
-            primary: self.primary,
-            directory: std::mem::take(&mut self.directory),
-            server: std::mem::take(&mut self.server),
-            voice_line: std::mem::take(&mut self.voice_line),
-            alerts: std::mem::take(&mut self.alerts),
-            ..Self::default()
-        };
+    fn drive_gifs(&mut self, ctx: &egui::Context, runtime: Option<&Handle>, play: bool) {
+        let server = self.owner.as_ref().map_or("", |(server, _)| server);
+        // It is the same one in every group of a server.
+        let mut groups = self.roster.iter().flat_map(|roster| roster.iter());
+        let pass = groups.find_map(|group| group.gifs.as_deref());
+        let plays = play && ctx.global_style().animation_time > 0.0;
+        let (pass, front) = (pass.unwrap_or_default(), crate::notice::in_front(ctx));
+        self.gifs.drive(ctx, runtime, server, pass, plays, front);
     }
 
-    fn select(&mut self, primary: Option<[u8; 32]>) {
-        self.alerts = alerts::Monitor::default();
-        self.directory = Directory::Empty;
-        self.primary = primary;
-        self.hide();
-    }
-
-    /// Every snapshot, whatever the view is doing, ends calls and chats that
-    /// lost access. An open chat survives commands and transient failures.
-    fn confirm(&mut self, groups: &[GroupSnapshot]) {
-        self.directory = Directory::snapshot(groups);
-        self.voice.reconcile(groups);
-        self.chat
-            .roster_changed(&self.confirmed, groups, Instant::now());
-        self.workspace.resolve(groups, &mut self.chat);
-        self.confirmed = groups.to_vec();
-    }
-
-    fn complete(&mut self, reply: Reply) {
-        if !matches!(self.view, View::Waiting(..) | View::Refreshing { .. }) {
-            return;
+    fn drive_call(&mut self, ctx: &egui::Context, keys: bool) {
+        // Nobody in the call shall hear what is said to a recorder.
+        let recording = self.chats.hear();
+        if recording {
+            self.voice.hush();
         }
-        if let View::Waiting(command, _) = &self.view
-            && reply.is_ok()
+        let keys = keys && !recording && !sheet_open(ctx);
+        let over = self.voice.drive(ctx, keys);
+        self.intents.extend(over.map(Intent::ShareOver));
+        // The page of a call closes with the call, whoever ended it.
+        if let Some(Place::Group {
+            group,
+            pane: Pane::Call,
+        }) = self.places.get()
+            && self.call_group().as_ref() != Some(group)
         {
-            let command = command.clone();
-            self.clear_used(&command);
-        }
-        match &reply {
-            Ok(GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. }) => {
-                self.confirm(groups);
-            }
-            // Only a refused list means lost access. The server can refuse
-            // one command, and it closes the socket of a revoked device.
-            Err(GroupError::Forbidden)
-                if matches!(
-                    self.view,
-                    View::Waiting(GroupCommand::List, _)
-                        | View::Refreshing {
-                            mode: RefreshMode::Timed(_) | RefreshMode::ReloadLatest,
-                            ..
-                        }
-                ) =>
-            {
-                self.directory = Directory::Ready(vec![]);
-                self.directory();
-                self.chat = channel_chat::Chat::default();
-            }
-            _ => {}
-        }
-        if let View::Refreshing { mode, .. } = &self.view {
-            if matches!(mode, RefreshMode::ReloadLatest)
-                && matches!(reply, Ok(GroupReply::Snapshot { .. }))
-            {
-                self.chat.refresh_latest(Instant::now());
-            }
-            self.view.finish(reply);
-            return;
-        }
-        if let Ok(GroupReply::Recovered { public_key }) = reply {
-            if let Some(key) = group_public_key(&public_key) {
-                self.select(Some(key));
-            } else {
-                self.view.finish(Err(GroupError::Invalid));
-            }
-        } else {
-            self.view.finish(reply);
-        }
-    }
-
-    // Apply revocations and socket retirement before either surface renders.
-    fn poll_roster(&mut self) {
-        // Read this first. Everything a closed worker sent is already here.
-        let closed = matches!(&self.binding, Binding::Attached(s) if s.is_closed());
-        self.take_reply();
-        if closed {
-            self.binding.retire(&mut self.view);
-        }
-        let Binding::Attached(session) = &mut self.binding else {
-            return;
-        };
-        let update = match self.view {
-            View::Waiting(..) | View::Refreshing { .. } => session.pending_roster(),
-            _ => session.take_roster(),
-        };
-        let Some(groups) = update else { return };
-        self.confirm(&groups);
-        self.view.update_roster(groups);
-    }
-
-    fn take_reply(&mut self) {
-        if let View::Waiting(_, rx) | View::Refreshing { rx, .. } = &mut self.view {
-            match rx.try_recv() {
-                Ok(reply) => self.complete(reply),
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.view.finish(Err(GroupError::Unavailable))
-                }
-            }
-        }
-    }
-
-    /// Offline screenshot fixture. Never routed to a live session.
-    pub(crate) fn seed_preview(&mut self, code: String, populated: bool) {
-        let mut groups = Vec::new();
-        if populated {
-            let channel = |name: &str, kind| clarity_protocol::GroupChannel {
-                id: name.into(),
-                name: name.into(),
-                kind,
-                unread: None,
-                mentions: None,
-                alert_revision: None,
-                notification_mode: None,
-            };
-            groups.push(GroupSnapshot {
-                id: "demo".into(),
-                name: "Weekend crew".into(),
-                direct: None,
-                voice_enabled: Some(true),
-                show_presence: false,
-                show_voice: None,
-                bans: vec![],
-                invites: vec![],
-                members: vec![
-                    GroupMember {
-                        code: "Mara".into(),
-                        role: GroupRole::Member,
-                        blocked: false,
-                        online: true,
-                        voice_channel_id: Some("Lounge".into()),
-                    },
-                    GroupMember {
-                        code,
-                        role: GroupRole::Owner,
-                        blocked: false,
-                        online: false,
-                        voice_channel_id: None,
-                    },
-                ],
-                channels: vec![
-                    channel("general", ChannelKind::Text),
-                    channel("game-night", ChannelKind::Text),
-                    channel("photos", ChannelKind::Text),
-                    channel("Lounge", ChannelKind::Voice),
-                    channel("Game room", ChannelKind::Voice),
-                ],
-            });
-        }
-        self.view.start(&GroupCommand::List, oneshot::channel().1);
-        self.complete(Ok(GroupReply::Snapshot { groups }));
-        if populated {
-            self.open_group("demo".into());
-            self.chat.seed_preview();
-        }
-    }
-
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        pal: &Palette,
-        store: &Store,
-        runtime: Option<&tokio::runtime::Handle>,
-        voice_allowed: bool,
-        jump: Option<&Jump>,
-    ) {
-        if !voice_allowed || runtime.is_none() || store.identity.is_none() {
-            self.setup.cancel();
-            self.voice.leave();
-        }
-        let Some(identity) = store.identity.as_ref() else {
-            return;
-        };
-        let code = self.primary.map_or_else(
-            || identity.friend_code(),
-            |key| clarity_protocol::code::encode(&key),
-        );
-        let mut action = matches!(self.view, View::Initial).then_some(GroupCommand::List);
-        if let View::Roster { groups, .. } | View::Refreshing { groups, .. } = &self.view
-            && self.view.accepts_choices()
-            && let Some(target) = jump
-        {
-            target.focus(groups, &mut self.chat);
-            if let Jump::JoinVoice(..) = target
-                && let Some((group, channel)) = groups.iter().find_map(|g| {
-                    g.channels
-                        .iter()
-                        .find(|c| target.joins(g, c))
-                        .map(|c| (g, c))
-                })
-                && self.voice.destination(group, channel) != group_voice::Destination::Current
-                && voice_allowed
-                && let (Some(rt), Some(config), Some(routes)) =
-                    (runtime, group_config(store), self.setup.routes())
-            {
-                self.voice.join(
-                    ui.ctx(),
-                    (rt, &mut self.voice_line),
-                    config,
-                    self.primary,
-                    (group, channel),
-                    routes,
-                );
-            }
-        }
-        self.voice.controls(ui, pal);
-        if voice_allowed
-            && self.voice.can_join()
-            && self.setup.busy()
-            && let Some(rt) = runtime
-        {
-            // Progress and Stop must stay visible across requests, even when the page is scrolled.
-            egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(40, 12))
-                .show(ui, |ui| self.setup.show(ui, rt));
-        }
-        crate::screens::scrolled_page(ui, pal, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-            let top = ui.cursor().min;
-            let mut details = false;
-            if let View::Roster { groups, .. } | View::Refreshing { groups, .. } = &self.view {
-                self.chat.reconcile(groups);
-                if let Some((group, channel)) = groups
-                    .iter()
-                    .filter(|g| self.workspace.matches(&g.id))
-                    .find_map(|g| {
-                        g.channels
-                            .iter()
-                            .find(|c| c.kind == ChannelKind::Text && self.chat.selected(&c.id))
-                            .map(|c| (g, c))
-                    })
-                {
-                    ui.push_id((&group.id, &channel.id, "conversation"), |ui| {
-                        if jump.is_some_and(|j| j.channel(&group.id, &channel.id)) {
-                            ui.scroll_to_cursor(Some(egui::Align::Min));
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(heading(
-                                format!("# {}", channel.name),
-                                24.0,
-                                pal.text_bright,
-                            ));
-                            ui.label(crate::ui::text(&group.name, 15.0, pal.text_muted));
-                            details =
-                                crate::ui::neutral_button(ui, pal, "Group details", 32.0).clicked();
-                            if crate::ui::outline_button(ui, pal, "Close chat", 32.0)
-                                .on_hover_text("Close this conversation and discard its draft")
-                                .clicked()
-                            {
-                                self.chat.toggle(&group.id, &channel.id);
-                            }
-                        });
-                        ui.separator();
-                        self.chat
-                            .show(ui, store, runtime, self.primary, &code, (group, channel));
-                    });
-                    ui.add_space(90.0);
-                    ui.separator();
-                }
-            }
-            if matches!(jump, Some(Jump::JoinVoice(..)))
-                && (!voice_allowed || self.setup.routes().is_none())
-            {
-                ui.scroll_to_cursor(Some(egui::Align::Min));
-                ui.colored_label(
-                    pal.amber,
-                    if voice_allowed {
-                        "Finish microphone and speaker setup before joining."
-                    } else {
-                        "Leave your current room before joining voice."
-                    },
-                );
-            }
-            ui.label(heading("Groups", 30.0, pal.text_bright));
-            match store.settings.group_alerts {
-                clarity_identity::GroupAlerts::Enabled => {
-                    ui.small(self.alerts.status());
-                }
-                clarity_identity::GroupAlerts::Quiet => {
-                    ui.small("Group alerts paused on this device.");
-                }
-                clarity_identity::GroupAlerts::Off => {}
-            }
-            ui.label(crate::ui::text(
-                "Select a text channel to chat. Join a voice channel to listen or share your screen. You start muted.",
-                14.0,
-                pal.text_muted,
-            ));
-            ui.add_space(14.0);
-            if matches!(self.view, View::Waiting(..)) {
-                ui.spinner();
-                return;
-            }
-            // Disabling a text field takes its focus for good, so never do
-            // that for a read the user did not ask for.
-            if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed(_)))
-            {
-                ui.disable();
-            }
-            if let View::Loaded(GroupReply::RecoveryIssued { token }) = &self.view {
-                let key = group_creator_key(self.primary.unwrap_or_else(|| identity.public_key()));
-                ui.label("Save this account public key with the single-use recovery code in a secure offline location. Anyone with the code can take control. Clear the clipboard after saving.");
-                ui.label("After restarting or losing a recovery reply, enter this public key in Privacy, devices and recovery → Linked devices on the replacement device.");
-                ui.monospace(&key);
-                if ui.button("Copy account public key").clicked() {
-                    ui.ctx().copy_text(key);
-                }
-                if ui.button("Copy recovery code").clicked() {
-                    ui.ctx().copy_text(token.clone());
-                }
-                if ui.button("Clear code and return").clicked() {
-                    action = Some(GroupCommand::List);
-                }
-                return;
-            }
-            if let Some(primary) = self.primary {
-                ui.label(format!("Using linked profile {code}"));
-                ui.collapsing("Save account details for your next sign-in", |ui| {
-                    ui.monospace(group_creator_key(primary));
-                });
-                if ui.button("Return to this device’s groups").clicked() {
-                    self.select(None);
-                    action = Some(GroupCommand::List);
-                    return;
-                }
-            }
-            let has_membership = direct::has_membership(&self.view, &code);
-            let mut join_form = |ui: &mut egui::Ui| {
-                crate::ui::card(ui, pal.card, pal.border, egui::Margin::same(22), |ui| {
-                    ui.set_min_width(ui.available_width());
-                    crate::ui::section_label(ui, pal, "Join a group", None);
-                    ui.label(crate::ui::text(
-                        "Ask a group owner or moderator for a one-time invite. Paste it below.",
-                        13.0,
-                        pal.text_muted,
-                    ));
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.token)
-                                .password(true)
-                                .desired_width((ui.available_width() - 145.0).min(500.0))
-                                .margin(egui::Margin::symmetric(12, 9))
-                                .hint_text("Paste group invite"),
-                        );
-                        ui.add_enabled_ui(!self.token.trim().is_empty(), |ui| {
-                            if crate::ui::accent_button(ui, pal, "Join group", 36.0).clicked() {
-                                action = Some(GroupCommand::Redeem {
-                                    token: self.token.trim().to_owned(),
-                                });
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.collapsing("Create a group", |ui| {
-                        ui.label("Only the person chosen by the server owner can create groups on their main device.");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.name).char_limit(48).hint_text("Group name"));
-                            let can_create = self.primary.is_none() && !self.name.trim().is_empty();
-                            if ui.add_enabled(can_create, egui::Button::new("Create group")).clicked() {
-                                action = Some(GroupCommand::Create { name: self.name.trim().to_owned() });
-                            }
-                        });
-                        ui.collapsing("Server setup", |ui| {
-                            ui.label("Set GROUPS_CREATOR_KEY on the server to this device’s public key.");
-                            if ui.button("Copy public key").clicked() {
-                                ui.ctx().copy_text(group_creator_key(identity.public_key()));
-                            }
-                        });
-                    });
-                });
-            };
-            if !has_membership {
-                join_form(ui);
-            } else {
-                ui.collapsing("Join or create a group", join_form);
-            }
-            let mut selected = None;
-            egui::CollapsingHeader::new("Group settings")
-                .default_open(!has_membership)
-                .show(ui, |ui| {
-                crate::ui::card(ui, pal.card, pal.border, egui::Margin::same(16), |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    crate::ui::section_label(ui, pal, "Devices and privacy", None);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Refresh groups").clicked() {
-                            action = Some(GroupCommand::List);
-                        }
-                    });
-                });
-                if voice_allowed
-                    && self.voice.can_join()
-                    && !self.setup.busy()
-                    && let Some(rt) = runtime
-                {
-                    ui.collapsing("Microphone and speakers", |ui| self.setup.show(ui, rt));
-                }
-
-
-                ui.collapsing("Privacy, devices and recovery", |ui| {
-                ui.label(format!("Group profile: {code}"));
-                ui.collapsing("Personal blocks", |ui| {
-                    ui.label("Hide direct messages, presence, friend requests and shared room updates in both directions. Membership and guest links are unaffected. Blocks remain after leaving your last group.");
-                    if ui.button("Review blocks").clicked() {
-                        action = Some(GroupCommand::ListBlocks);
-                    }
-                    if has_membership {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.block_code).hint_text("Friend code").char_limit(48));
-                            if let Some(target) = block_target(&code, &self.block_code) {
-                                if confirmed(ui, "Block by code", &format!("Block {target}")) {
-                                    action = Some(GroupCommand::Block { code: target });
-                                }
-                            } else if !self.block_code.trim().is_empty() {
-                                ui.label("Enter another person's friend code.");
-                            }
-                        });
-                    } else {
-                        ui.label("Refresh to check access. Adding a block requires a group or an accepted DM.");
-                    }
-                });
-                ui.collapsing("Account recovery", |ui| {
-                    ui.label("Only the primary or its recovered controller can replace the recovery code. The previous code stops working immediately.");
-                    if has_membership && confirmed(ui, "Issue recovery code", "Replace any existing code") {
-                        action = Some(GroupCommand::IssueRecovery);
-                    }
-                    if self.primary.is_none() {
-                        ui.label("On a new device, enter the saved code. This replaces the previous controller, revokes linked devices and cancels pending invitations issued by the account. Keep the original account public key for future sign-ins.");
-                        ui.add(egui::TextEdit::singleline(&mut self.recovery).password(true).char_limit(512).hint_text("Single-use recovery code"));
-                        if !self.recovery.trim().is_empty() && confirmed(ui, "Recover group account", "Replace controller and revoke devices") {
-                            action = Some(GroupCommand::Recover { token: self.recovery.trim().to_owned() });
-                        }
-                    }
-                });
-                ui.collapsing("Linked devices", |ui| {
-                    if self.primary.is_some() {
-                        ui.label("Only a recovered controller can manage this account’s devices. Ordinary linked devices cannot grant access.");
-                    }
-                    ui.label("Exchange codes only between your own devices. Compare every character before granting access. The other device will have all your group permissions, including access to direct messages.");
-                    let device_code = group_creator_key(identity.public_key());
-                    ui.monospace(&device_code);
-                    if ui.button("Copy device code").clicked() {
-                        ui.ctx().copy_text(device_code);
-                    }
-                    ui.add(egui::TextEdit::singleline(&mut self.device_key).char_limit(48).hint_text("Other device’s code"));
-                    let key = group_public_key(&self.device_key).filter(|k| *k != identity.public_key());
-                    if let Some(key) = key {
-                        ui.monospace(group_creator_key(key));
-                        if self.primary.is_none() && ui.button("Use groups from the other device").clicked() {
-                            selected = Some(key);
-                        }
-                        ui.push_id(key, |ui| {
-                            if has_membership && confirmed(ui, "Grant this device access", "Confirm access to groups and direct messages") {
-                                action = Some(GroupCommand::LinkDevice {public_key: group_creator_key(key)});
-                            }
-                        });
-                    } else if !self.device_key.is_empty() {
-                        ui.label("Enter the full code from your other device.");
-                    }
-                    if ui.button("Review linked devices").clicked() {
-                        action = Some(GroupCommand::ListDevices);
-                    }
-                });
-            });
-                });
-            });
-            let routes = self.setup.routes();
-            if let Some(key) = selected {
-                self.select(Some(key));
-                action = Some(GroupCommand::List);
-                return;
-            }
-            ui.add_space(12.0);
-            let groups = match &self.view {
-                View::Loaded(
-                    GroupReply::VoiceJoined { .. }
-                    | GroupReply::Messages { .. }
-                    | GroupReply::VoiceRefreshed { .. }
-                    | GroupReply::RecoveryIssued { .. }
-                    | GroupReply::Recovered { .. },
-                ) => {
-                    return;
-                }
-                View::Initial | View::Waiting(..) => return,
-                View::Failed(error) => {
-                    ui.colored_label(pal.amber, explanation(*error));
-                    return;
-                }
-                View::Roster { groups, .. }
-                | View::Refreshing { groups, .. }
-                | View::Loaded(GroupReply::Snapshot { groups }) => groups,
-                View::Loaded(GroupReply::Blocks { codes }) => {
-                    ui.label(format!(
-                        "{} of 64 blocked. Refresh to return to groups.",
-                        codes.len()
-                    ));
-                    for target in codes {
-                        ui.push_id(target, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(name) = store.contacts.name_of(target) {
-                                    ui.label(name);
-                                }
-                                ui.monospace(target);
-                                if confirmed(ui, "Unblock", &format!("Unblock {target}")) {
-                                    action = Some(GroupCommand::Unblock {
-                                        code: target.clone(),
-                                    });
-                                }
-                            });
-                        });
-                    }
-                    return;
-                }
-                View::Loaded(GroupReply::Devices { public_keys }) => {
-                    ui.label(format!(
-                        "{} linked devices. Refresh to return to groups.",
-                        public_keys.len()
-                    ));
-                    for key in public_keys {
-                        ui.push_id(key, |ui| {
-                            ui.monospace(key);
-                            if confirmed(ui, "Revoke device", "Confirm revocation") {
-                                action = Some(GroupCommand::RevokeDevice {
-                                    public_key: key.clone(),
-                                });
-                            }
-                        });
-                    }
-                    return;
-                }
-                View::Loaded(GroupReply::InviteCreated { groups, .. }) => groups,
-            };
-            self.chat.reconcile(groups);
-
-            if let Some(command) =
-                channel_notifications::show(ui, groups, store, self.view.accepts_choices())
-            {
-                action = Some(command);
-            }
-            if !self.in_group()
-                && groups.iter().any(|group| group.direct.is_some())
-                && let Some(command) = direct::show(
-                    ui,
-                    groups,
-                    store,
-                    &mut self.chat,
-                    runtime,
-                    (self.primary, &code),
-                    jump,
-                )
-            {
-                action = Some(command);
-            }
-            self.channels
-                .retain(|id, _| groups.iter().any(|g| g.direct.is_none() && &g.id == id));
-            for group in groups.iter().filter(|g| self.workspace.matches(&g.id)) {
-                ui.push_id(&group.id, |ui| {
-                    if jump.is_some_and(|target| target.group(&group.id)) || (details && group.channels.iter().any(|c|self.chat.selected(&c.id))) {
-                        ui.scroll_to_cursor(Some(egui::Align::Min));
-                    }
-                    crate::ui::card(ui,pal.card,pal.border,egui::Margin::same(22),|ui|{
-                    ui.set_min_width(ui.available_width());
-                    let role = group.members.iter().find(|m| m.code == code).map(|m| m.role);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(heading(&group.name, 22.0, pal.text_bright));
-                        if matches!(role, Some(GroupRole::Owner | GroupRole::Moderator))
-                            && crate::ui::accent_button(ui,pal,"Invite a friend",36.0)
-                                .on_hover_text("Create a one-time invite valid for one hour")
-                                .clicked()
-                        {
-                            action = Some(GroupCommand::CreateInvite {
-                                group_id: group.id.clone(),
-                                ttl_seconds: 3600,
-                            });
-                        }
-                    });
-                    if let View::Loaded(GroupReply::InviteCreated { token, invite_id, .. }) = &self.view
-                        && group.invites.iter().any(|invite| invite.id == *invite_id)
-                    {
-                        crate::ui::card(ui, pal.accent_wash, pal.accent_dim, egui::Margin::same(14), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if crate::ui::accent_button(ui, pal, "Copy invite", 34.0).clicked() {
-                                    ui.ctx().copy_text(token.clone());
-                                }
-                                ui.label("Send privately to one friend. Copy before refreshing. Expires in one hour.");
-                                ui.monospace(invite_id.chars().take(8).collect::<String>());
-                            });
-                        });
-                    }
-                    ui.collapsing("Online visibility", |ui| {
-                    // Only the server snapshot persists the choice. A failed
-                    // write never leaves an optimistic local visibility flag.
-                    let mut visible = group.show_presence;
-                    if ui.checkbox(&mut visible, "Show me online in this group on this device").changed() {
-                        action = Some(GroupCommand::SetPresence {
-                            group_id: group.id.clone(),
-                            visible,
-                            include_voice: None,
-                        });
-                    }
-                    if let Some(mut listed) = group.show_voice
-                        && (group.voice_enabled == Some(true) || listed)
-                        && ui.checkbox(&mut listed, "Also show my voice channel to group members").changed() {
-                            action = Some(GroupCommand::SetPresence {
-                                group_id: group.id.clone(), visible: true, include_voice: Some(listed),
-                            });
-                        }
-                    ui.small("Online visibility also applies outside Groups. People in your voice channel can always see you.");
-                    });
-                    ui.separator();
-                    crate::ui::section_label(ui,pal,"Channels",None);
-                    ui.spacing_mut().interact_size.y=32.0;
-                    for channel in &group.channels {
-
-                        if channel.kind == ChannelKind::Text {
-                            ui.push_id(&channel.id, |ui| {
-                                if ui.selectable_label(self.chat.selected(&channel.id), channel_chat::channel_label(&channel.name, channel.unread,channel.mentions)).clicked() {
-                                    self.chat.focus(&group.id, &channel.id);
-                                    ui.scroll_to_rect(egui::Rect::from_min_size(top,egui::Vec2::ZERO),Some(egui::Align::Min));
-                                    ui.ctx().request_repaint();
-                                }
-
-                            });
-                            continue;
-                        }
-                        if channel.kind != ChannelKind::Voice || group.voice_enabled != Some(true) {
-                            ui.label(format!("{:?}   {}", channel.kind, channel.name));
-                            continue;
-                        }
-                        ui.push_id(&channel.id, |ui| {
-                            let destination = self.voice.destination(group,channel);
-                            let join = ui.add_enabled(
-                                voice_allowed && runtime.is_some() && destination != group_voice::Destination::Current && routes.is_some(),
-                                egui::Button::new(format!("{} · {}", destination.label(),channel.name)),
-                            );
-                            if destination != group_voice::Destination::Current
-                                || !self.voice.joined_roster(ui, &store.contacts)
-                            {
-                                for member in group.members.iter().filter(|m| listed_in(m, &channel.id)) {
-                                    let label = if member.code == code { "You" } else { store.contacts.name_of(&member.code).unwrap_or(&member.code) };
-                                    ui.colored_label(pal.green, format!("In voice: {label}"));
-                                }
-                            }
-                            if join.clicked() {
-                                if let (Some(rt), Some(config), Some(routes)) = (runtime, group_config(store), routes.clone()) {
-                                    self.voice.join(ui.ctx(), (rt, &mut self.voice_line), config, self.primary, (group, channel), routes);
-                                }
-                            } else if !voice_allowed {
-                                join.on_disabled_hover_text("Leave your current room before joining voice.");
-                            } else if destination == group_voice::Destination::Current {
-                                join.on_disabled_hover_text("Use Leave voice to disconnect.");
-                            } else if routes.is_none() {
-                                join.on_disabled_hover_text("Finish audio setup before joining.");
-                            } else {
-                                join.on_hover_text(if destination == group_voice::Destination::Switch { "Leave the current channel and join muted. If joining fails, you stay disconnected." } else { "Join muted. Leaving Groups ends the call." });
-                            }
-                        });
-                    }
-                    ui.separator();
-                    members(ui, pal, store, group, groups, &code, &mut action);
-                    if matches!(role, Some(GroupRole::Owner | GroupRole::Moderator)) {
-                        manage(
-                            ui,
-                            group,
-                            role == Some(GroupRole::Owner),
-                            self.channels.entry(group.id.clone()).or_default(),
-                            &mut action,
-                        );
-                    }
-                    });
-                });
-            }
-        });
-        let now = Instant::now();
-        let action = self.view.next(action);
-        if action.is_none() {
-            let View::Roster { due, .. } = &self.view else {
-                return;
-            };
-            if *due > now {
-                ui.ctx().request_repaint_after(*due - now);
-                return;
-            }
-        }
-        let (tx, rx) = oneshot::channel();
-        let command = match action {
-            Some(command) => {
-                if !self.view.request(&command, rx) {
-                    return;
-                }
-                command
-            }
-            None => {
-                if !self.view.refresh(now, rx) {
-                    return;
-                }
-                GroupCommand::List
-            }
-        };
-        ui.ctx().request_repaint();
-        if matches!(self.binding, Binding::Detached) {
-            let (Some(rt), Some(config)) = (runtime, group_config(store)) else {
-                self.view.finish(Err(GroupError::Unavailable));
-                return;
-            };
-            let ctx = ui.ctx().clone();
-            let session =
-                GroupSession::start(rt, config, self.primary, move || ctx.request_repaint());
-            self.binding.attach(session);
-        }
-        if let Binding::Attached(session) = &self.binding
-            && session.submit(command, tx).is_err()
-        {
-            self.binding.retire(&mut self.view);
+            self.back();
         }
     }
 }
 
-impl Groups {
-    /// Typed text stays until the server accepts the command that uses it, so
-    /// a refusal never costs a pasted secret. Text typed since is a new entry.
-    fn clear_used(&mut self, command: &GroupCommand) {
-        let (field, used) = match command {
-            GroupCommand::Create { name } => {
-                let used = self.name.trim() == name;
-                (&mut self.name, used)
-            }
-            GroupCommand::Block { code } => {
-                let used =
-                    clarity_protocol::code::normalize(&self.block_code).as_ref() == Some(code);
-                (&mut self.block_code, used)
-            }
-            GroupCommand::Recover { token } => {
-                let used = self.recovery.trim() == token;
-                (&mut self.recovery, used)
-            }
-            GroupCommand::LinkDevice { public_key } => {
-                let used = group_public_key(&self.device_key)
-                    .map(group_creator_key)
-                    .as_ref()
-                    == Some(public_key);
-                (&mut self.device_key, used)
-            }
-            GroupCommand::Redeem { token } => {
-                let used = self.token.trim() == token;
-                (&mut self.token, used)
-            }
-            GroupCommand::CreateChannel { group_id, name, .. }
-            | GroupCommand::Rename { group_id, name }
-            | GroupCommand::RenameChannel { group_id, name, .. } => {
-                let Some(field) = self.channels.get_mut(group_id) else {
-                    return;
-                };
-                let used = field.trim() == name;
-                (field, used)
-            }
-            _ => return,
-        };
-        if used {
-            field.clear();
-        }
-    }
-}
+/// In a window from this width on, a panel beside a page opens by itself.
+const ROOMY: f32 = 1200.0;
 
 fn block_target(actor: &str, input: &str) -> Option<String> {
     clarity_protocol::code::normalize(input).filter(|target| target != actor)
 }
 
-fn confirmed(ui: &mut egui::Ui, label: &str, confirm: &str) -> bool {
-    ui.menu_button(label, |ui| {
-        let response = ui.button(confirm);
-        if response.clicked() {
-            ui.close();
-        }
-        response.clicked()
-    })
-    .inner
-    .unwrap_or(false)
-}
-
-fn listed_in(member: &GroupMember, channel: &str) -> bool {
-    visible_online(member) && member.voice_channel_id.as_deref() == Some(channel)
-}
-
-fn visible_online(member: &GroupMember) -> bool {
-    member.online && !member.blocked
-}
-
-fn roster_title(members: &[GroupMember]) -> String {
-    let count = members
-        .iter()
-        .filter(|member| visible_online(member))
-        .count();
-    format!("Members ({}) · {count} online", members.len())
-}
-
-fn members(
-    ui: &mut egui::Ui,
-    pal: &Palette,
-    store: &Store,
-    group: &GroupSnapshot,
-    groups: &[GroupSnapshot],
-    actor: &str,
-    action: &mut Option<GroupCommand>,
-) {
-    let role = group
-        .members
-        .iter()
-        .find(|member| member.code == actor)
-        .map(|member| member.role);
-    let owner = role == Some(GroupRole::Owner);
-    let group_id = &group.id;
-    let roster = egui::CollapsingHeader::new(roster_title(&group.members)).id_salt("members");
-    roster.show(ui, |ui| {
-        for member in &group.members {
-            let code = &member.code;
-            ui.push_id(code, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(name) = store.contacts.name_of(code) {
-                        ui.label(name);
-                    }
-                    ui.label(format!("{}   {:?}", code, member.role));
-                    if visible_online(member) {
-                        ui.colored_label(pal.green, "Online");
-                    }
-                    if code == actor {
-                        return;
-                    }
-                    if direct::can_request(groups, actor, member)
-                        && ui.button("Request DM").clicked()
-                    {
-                        *action = Some(GroupCommand::RequestDirect {
-                            group_id: group_id.clone(),
-                            code: code.clone(),
-                        });
-                    }
-                    if member.blocked {
-                        ui.label("Blocked");
-                    } else if confirmed(
-                        ui,
-                        "Block",
-                        &format!("Hide presence and requests both ways with {code}"),
-                    ) {
-                        *action = Some(GroupCommand::Block { code: code.clone() });
-                    }
-                    if owner {
-                        let (label, role) = if member.role == GroupRole::Moderator {
-                            ("Remove moderator", GroupRole::Member)
-                        } else {
-                            ("Make moderator", GroupRole::Moderator)
-                        };
-                        if confirmed(ui, label, &format!("{label} for {code}?")) {
-                            *action = Some(GroupCommand::SetRole {
-                                group_id: group_id.clone(),
-                                code: code.clone(),
-                                role,
-                            });
-                        }
-                        if confirmed(
-                            ui,
-                            "Transfer ownership",
-                            &format!("Give {code} ownership and lose owner access"),
-                        ) {
-                            *action = Some(GroupCommand::Transfer {
-                                group_id: group_id.clone(),
-                                code: code.clone(),
-                            });
-                        }
-                    }
-                    if owner
-                        || (role == Some(GroupRole::Moderator) && member.role == GroupRole::Member)
-                    {
-                        if confirmed(ui, "Kick", &format!("Remove {code}")) {
-                            *action = Some(GroupCommand::Kick {
-                                group_id: group_id.clone(),
-                                code: code.clone(),
-                            });
-                        }
-                        if confirmed(ui, "Ban", &format!("Ban {code} from rejoining")) {
-                            *action = Some(GroupCommand::Ban {
-                                group_id: group_id.clone(),
-                                code: code.clone(),
-                            });
-                        }
-                    }
-                });
-            });
-        }
-        for code in &group.bans {
-            if confirmed(
-                ui,
-                &format!("Unban {code}"),
-                "Allow rejoining by invitation",
-            ) {
-                *action = Some(GroupCommand::Unban {
-                    group_id: group_id.clone(),
-                    code: code.clone(),
-                });
-            }
-        }
-        if !owner && confirmed(ui, "Leave group", "Leave and require a new invitation") {
-            *action = Some(GroupCommand::Leave {
-                group_id: group_id.clone(),
-            });
-        }
-    });
-}
-
-fn manage(
-    ui: &mut egui::Ui,
-    group: &GroupSnapshot,
-    owner: bool,
-    channel: &mut String,
-    action: &mut Option<GroupCommand>,
-) {
-    ui.collapsing("Manage channels and invites", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(channel)
-                    .hint_text("New name")
-                    .char_limit(48),
-            );
-            for (label, kind) in [
-                ("Add text", ChannelKind::Text),
-                ("Add voice", ChannelKind::Voice),
-            ] {
-                if ui
-                    .add_enabled(!channel.trim().is_empty(), egui::Button::new(label))
-                    .clicked()
-                {
-                    *action = Some(GroupCommand::CreateChannel {
-                        group_id: group.id.clone(),
-                        name: channel.trim().to_owned(),
-                        kind,
-                    });
-                }
-            }
-        });
-        let name = channel.trim();
-        if owner {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(!name.is_empty(), egui::Button::new("Rename group"))
-                    .clicked()
-                {
-                    *action = Some(GroupCommand::Rename {
-                        group_id: group.id.clone(),
-                        name: name.into(),
-                    });
-                }
-                if confirmed(
-                    ui,
-                    "Delete group",
-                    &format!("Permanently delete {}", group.name),
-                ) {
-                    *action = Some(GroupCommand::Delete {
-                        group_id: group.id.clone(),
-                    });
-                }
-            });
-        }
-        for item in &group.channels {
-            ui.push_id(&item.id, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{:?}   {}", item.kind, item.name));
-                    if ui
-                        .add_enabled(!name.is_empty(), egui::Button::new("Rename"))
-                        .clicked()
-                    {
-                        *action = Some(GroupCommand::RenameChannel {
-                            group_id: group.id.clone(),
-                            channel_id: item.id.clone(),
-                            name: name.into(),
-                        });
-                    }
-                    if confirmed(ui, "Delete channel", &format!("Delete {}", item.name)) {
-                        *action = Some(GroupCommand::DeleteChannel {
-                            group_id: group.id.clone(),
-                            channel_id: item.id.clone(),
-                        });
-                    }
-                });
-            });
-        }
-        for invite in &group.invites {
-            ui.horizontal_wrapped(|ui| {
-                ui.monospace(invite.id.chars().take(8).collect::<String>());
-                if ui.button("Revoke").clicked() {
-                    *action = Some(GroupCommand::RevokeInvite {
-                        group_id: group.id.clone(),
-                        invite_id: invite.id.clone(),
-                    });
-                }
-            });
-        }
-    });
-}
-
-fn explanation(error: GroupError) -> &'static str {
+/// What went wrong and what to do next, in one sentence each.
+pub fn explanation(error: GroupError) -> &'static str {
     match error {
-        GroupError::Invalid => "Check the name or invitation and try again.",
-        GroupError::Forbidden => {
-            "You don’t have permission to do that. Ask the group owner or server owner for help."
+        GroupError::Invalid => "That doesn't look right. Check it and try again.",
+        GroupError::Forbidden => "You don't have permission to do that.",
+        GroupError::NotFound => "That is no longer there.",
+        GroupError::Conflict => "That changed in the meantime. Check it and try again.",
+        GroupError::LimitReached => "That's the limit. Remove something first.",
+        GroupError::InvalidInvite => "That invitation doesn't work. Ask for a new one.",
+        GroupError::Unavailable => "Can't reach the server. Try again.",
+        GroupError::RateLimited => "Too many tries. Wait a minute, then try again.",
+        GroupError::Busy => "The server is busy with other files. Try again in a moment.",
+        GroupError::AccountFull => {
+            "Your space for voice messages and videos is full. Delete one first, or wait until \
+             one expires."
         }
-        GroupError::NotFound => "No longer available. Refresh to see your current memberships.",
-        GroupError::Conflict => {
-            "That change conflicts with the current group. Refresh and check again."
+        GroupError::ServerFull => {
+            "The server has no space for voice messages and videos right now. Try again later."
         }
-        GroupError::LimitReached => {
-            "Limit reached. Check your blocks, memberships or group capacity."
-        }
-        GroupError::InvalidInvite => "Invitation unavailable. Ask for a fresh invitation.",
-        GroupError::Unavailable => {
-            "Groups couldn’t connect. Check the server address in Settings, then refresh before trying again."
-        }
-        GroupError::RateLimited => "Too many requests. Wait a minute and refresh.",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socket_loss_clears_visible_data_and_discards_pending_results() {
-        let mut binding = Binding::default();
-        assert!(matches!(binding, Binding::Detached));
-        let mut view = View::Loaded(GroupReply::RecoveryIssued {
-            token: "sensitive".into(),
-        });
-        binding.attach(1u32);
-        assert!(matches!(binding, Binding::Attached(1)));
-        binding.retire(&mut view);
-        assert!(matches!(binding, Binding::Detached));
-        assert!(matches!(view, View::Failed(GroupError::Unavailable)));
-        binding.attach(2);
-        let (tx, rx) = oneshot::channel();
-        assert!(view.start(&GroupCommand::List, rx));
-        binding.retire(&mut view);
-        assert!(tx.is_closed());
-        assert!(matches!(view, View::Failed(GroupError::Unavailable)));
-    }
-
-    #[test]
-    fn only_a_read_nobody_asked_for_keeps_the_pickers_usable() {
-        let refreshing = |mode| View::Refreshing {
-            groups: vec![],
-            mode,
-            rx: oneshot::channel().1,
-        };
-        assert!(refreshing(RefreshMode::Timed(None)).accepts_choices());
-        assert!(!refreshing(RefreshMode::CheckUnread).accepts_choices());
-        assert!(!refreshing(RefreshMode::ReloadLatest).accepts_choices());
-        assert!(!View::Initial.accepts_choices());
-    }
-
-    #[test]
-    fn a_refusal_delivered_before_the_socket_closed_keeps_its_reason() {
-        let (tx, rx) = oneshot::channel();
-        let mut groups = Groups {
-            view: View::Refreshing {
-                groups: vec![channel_notifications::tests::group()],
-                mode: RefreshMode::Timed(None),
-                rx,
-            },
-            chat: channel_chat::Chat::Open(channel_chat::tests::open()),
-            ..Default::default()
-        };
-        tx.send(Err(GroupError::Forbidden)).unwrap();
-        groups.take_reply();
-        groups.binding.retire(&mut groups.view);
-        assert!(matches!(groups.view, View::Failed(GroupError::Forbidden)));
-        assert!(matches!(groups.chat, channel_chat::Chat::Closed));
-    }
-
-    #[test]
-    fn roster_counts_only_visible_online_members() {
-        let entry = |online, blocked| GroupMember {
-            code: "clr-ABCD-EFGH".into(),
-            role: GroupRole::Member,
-            online,
-            voice_channel_id: Some("lounge".into()),
-            blocked,
-        };
-        assert_eq!(roster_title(&[]), "Members (0) · 0 online");
-        let members = [entry(true, false), entry(false, false), entry(true, true)];
-        assert_eq!(roster_title(&members), "Members (3) · 1 online");
-        assert!(listed_in(&members[0], "lounge"));
-        assert!(!listed_in(&members[0], "study"));
-        assert!(!listed_in(&members[1], "lounge"));
-        assert!(!listed_in(&members[2], "lounge"));
-        assert!(!visible_online(&members[1]));
-        assert!(!visible_online(&members[2]));
-    }
-
-    #[test]
-    fn personal_blocks_use_canonical_codes_and_reject_self() {
-        let actor = "clr-ABCD-EFGH";
-        assert_eq!(block_target(actor, "abcd efgh"), None);
-        assert_eq!(block_target(actor, "bad"), None);
-        assert_eq!(
-            block_target(actor, "ijkl mnop").as_deref(),
-            Some("clr-IJKL-MNOP")
-        );
-    }
-
-    #[test]
-    fn changing_accounts_discards_block_targets_and_results() {
-        let mut groups = Groups {
-            block_code: "clr-ABCD-EFGH".into(),
-            ..Default::default()
-        };
-        groups.view.start(&GroupCommand::List, oneshot::channel().1);
-        groups.complete(Ok(GroupReply::Blocks {
-            codes: vec![groups.block_code.clone()],
-        }));
-        assert!(matches!(
-            groups.view,
-            View::Loaded(GroupReply::Blocks { .. })
-        ));
-        groups.select(Some([1; 32]));
-        assert!(groups.block_code.is_empty());
-        assert!(matches!(groups.view, View::Initial));
-    }
-
-    #[test]
-    fn recovery_selects_original_account_and_clears_forms_only_for_the_live_request() {
-        let mut groups = Groups::default();
-        let recovered = || {
-            Ok(GroupReply::Recovered {
-                public_key: group_creator_key([2; 32]),
-            })
-        };
-        groups.complete(recovered());
-        assert!(groups.primary.is_none());
-        groups.recovery = "temporary".into();
-        groups.view.start(&GroupCommand::List, oneshot::channel().1);
-        groups.complete(recovered());
-        assert_eq!(groups.primary, Some([2; 32]));
-        assert!(groups.recovery.is_empty());
-        assert!(matches!(groups.view, View::Initial));
-        groups.view.start(&GroupCommand::List, oneshot::channel().1);
-        groups.complete(Ok(GroupReply::Recovered {
-            public_key: "invalid".into(),
-        }));
-        assert!(matches!(groups.view, View::Failed(GroupError::Invalid)));
-        assert_eq!(groups.primary, Some([2; 32]));
-    }
-
-    #[test]
-    fn closing_recovery_drops_the_single_use_code() {
-        let mut groups = Groups::default();
-        groups.view.start(&GroupCommand::List, oneshot::channel().1);
-        groups.complete(Ok(GroupReply::RecoveryIssued {
-            token: "temporary".into(),
-        }));
-        assert!(matches!(
-            groups.view,
-            View::Loaded(GroupReply::RecoveryIssued { .. })
-        ));
-        groups.hide();
-        assert!(matches!(groups.view, View::Initial));
-    }
-
-    #[test]
-    fn switching_account_retires_requests_and_navigation_preserves_only_the_selection() {
-        let mut groups = Groups::default();
-        let (tx, rx) = oneshot::channel();
-        groups.view.start(&GroupCommand::List, rx);
-        groups.select(Some([1; 32]));
-        assert!(tx.is_closed());
-        groups.token = "sensitive".into();
-        groups.hide();
-        assert_eq!(groups.primary, Some([1; 32]));
-        assert!(groups.token.is_empty());
-        groups.select(None);
-        assert!(groups.primary.is_none());
-        assert!(matches!(groups.view, View::Initial));
-    }
-
-    #[test]
-    fn only_one_request_at_a_time_and_retiring_the_view_discards_its_reply() {
-        let mut view = View::default();
-        let (sender, rx) = oneshot::channel();
-        assert!(view.start(&GroupCommand::List, rx));
-        assert!(!view.start(&GroupCommand::List, oneshot::channel().1));
-        drop(view);
-        assert!(sender.send(Err(GroupError::Unavailable)).is_err());
-    }
-
-    #[test]
-    fn only_rosters_refresh_and_retired_requests_cannot_replace_a_new_account() {
-        let mut view = View::default();
-        let now = Instant::now();
-        let later = now + Duration::from_secs(30);
-        let snapshot = || Ok(GroupReply::Snapshot { groups: vec![] });
-        assert!(!view.refresh(later, oneshot::channel().1));
-        view.start(&GroupCommand::List, oneshot::channel().1);
-        view.update_roster(vec![]);
-        assert!(matches!(view, View::Waiting(..)));
-        view.finish_at(snapshot(), now);
-        view.update_roster(vec![]);
-        assert!(matches!(view,View::Roster{due,..} if due==later));
-        assert!(!view.refresh(now, oneshot::channel().1));
-        assert!(view.refresh(later, oneshot::channel().1));
-        assert!(!view.start(&GroupCommand::List, oneshot::channel().1));
-        assert!(!view.refresh(later, oneshot::channel().1));
-        view.finish_at(snapshot(), later);
-        assert!(!view.refresh(later, oneshot::channel().1));
-        let (tx, rx) = oneshot::channel();
-        assert!(view.refresh(later + Duration::from_secs(30), rx));
-        let mut groups = Groups {
-            view,
-            ..Default::default()
-        };
-        groups.select(Some([2; 32]));
-        assert!(tx.send(snapshot()).is_err());
-        assert!(matches!(groups.view, View::Initial));
-        let mut view = View::Loaded(GroupReply::RecoveryIssued {
-            token: "secret".into(),
-        });
-        assert!(!view.refresh(later, oneshot::channel().1));
-        view.start(&GroupCommand::List, oneshot::channel().1);
-        view.finish_at(snapshot(), now);
-        assert!(view.refresh(later, oneshot::channel().1));
-        view.finish_at(Ok(GroupReply::Blocks { codes: vec![] }), later);
-        assert!(matches!(view, View::Failed(GroupError::Invalid)));
-        view.start(&GroupCommand::List, oneshot::channel().1);
-        view.finish_at(snapshot(), now);
-        assert!(view.refresh(later, oneshot::channel().1));
-        view.finish_at(Err(GroupError::Forbidden), later);
-        assert!(matches!(view, View::Failed(GroupError::Forbidden)));
-    }
-
-    #[test]
-    fn a_busy_timed_refresh_keeps_the_roster_but_a_user_request_reports_it() {
-        let now = Instant::now();
-        let roster = || View::Roster {
-            groups: vec![channel_notifications::tests::group()],
-            due: now,
-            held: None,
-        };
-        for error in [GroupError::Unavailable, GroupError::RateLimited] {
-            let mut view = roster();
-            assert!(view.refresh(now, oneshot::channel().1));
-            view.finish_at(Err(error), now);
-            assert!(
-                matches!(&view, View::Roster { groups, due, .. } if groups.len() == 1 && *due > now)
-            );
-            let mut view = roster();
-            assert!(view.request(&GroupCommand::List, oneshot::channel().1));
-            view.finish_at(Err(error), now);
-            assert!(matches!(view, View::Failed(e) if e == error));
-        }
-    }
-
-    #[test]
-    fn a_command_chosen_during_a_timed_refresh_waits_for_the_roster() {
-        let now = Instant::now();
-        let roster = || View::Roster {
-            groups: vec![],
-            due: now,
-            held: None,
-        };
-        let leave = |id: &str| {
-            Some(GroupCommand::Leave {
-                group_id: id.into(),
-            })
-        };
-        for reply in [
-            Ok(GroupReply::Snapshot { groups: vec![] }),
-            Err(GroupError::Unavailable),
-        ] {
-            let mut view = roster();
-            assert_eq!(view.next(leave("a")), leave("a"));
-            view.refresh(now, oneshot::channel().1);
-            assert_eq!(view.next(leave("a")), None);
-            assert_eq!(view.next(leave("b")), None);
-            assert_eq!(view.next(None), None);
-            view.update_roster(vec![]);
-            view.finish_at(reply, now);
-            assert_eq!(view.next(None), leave("b"));
-            assert_eq!(view.next(None), None);
-        }
-        let mut view = roster();
-        view.refresh(now, oneshot::channel().1);
-        view.next(leave("a"));
-        view.finish_at(Err(GroupError::Forbidden), now);
-        assert_eq!(view.next(None), None);
-        view.finish_at(Ok(GroupReply::Snapshot { groups: vec![] }), now);
-        assert_eq!(view.next(None), None);
-    }
-
-    #[test]
-    fn typed_text_clears_only_for_the_command_that_used_it() {
-        let key = group_creator_key([7; 32]);
-        let mut groups = Groups {
-            name: " Friends ".into(),
-            token: " invite ".into(),
-            recovery: "secret".into(),
-            block_code: "clr-abcd-efgh".into(),
-            device_key: key.clone(),
-            ..Default::default()
-        };
-        groups.channels.insert("g".into(), "general".into());
-        groups.clear_used(&GroupCommand::List);
-        let redeem = |token: &str| GroupCommand::Redeem {
-            token: token.into(),
-        };
-        groups.clear_used(&redeem("older"));
-        assert_eq!(groups.token, " invite ");
-        groups.clear_used(&redeem("invite"));
-        assert_eq!(groups.token, "");
-        assert_eq!(groups.recovery, "secret");
-        assert_eq!(groups.name, " Friends ");
-        groups.clear_used(&GroupCommand::Create {
-            name: "Friends".into(),
-        });
-        groups.clear_used(&GroupCommand::Recover {
-            token: "secret".into(),
-        });
-        let code = clarity_protocol::code::normalize(&groups.block_code).unwrap();
-        groups.clear_used(&GroupCommand::Block { code });
-        groups.clear_used(&GroupCommand::LinkDevice { public_key: key });
-        groups.clear_used(&GroupCommand::CreateChannel {
-            group_id: "g".into(),
-            name: "general".into(),
-            kind: ChannelKind::Text,
-        });
-        for field in [
-            &groups.name,
-            &groups.recovery,
-            &groups.block_code,
-            &groups.device_key,
-            &groups.channels["g"],
-        ] {
-            assert_eq!(field, "");
-        }
-        let (group_id, name) = ("g".to_owned(), "study".to_owned());
-        for command in [
-            GroupCommand::Rename {
-                group_id: group_id.clone(),
-                name: name.clone(),
-            },
-            GroupCommand::RenameChannel {
-                group_id: group_id.clone(),
-                channel_id: "c".into(),
-                name: name.clone(),
-            },
-        ] {
-            groups.channels.insert(group_id.clone(), name.clone());
-            groups.clear_used(&command);
-            assert_eq!(groups.channels["g"], "");
-        }
-    }
-
-    #[test]
-    fn a_refused_form_keeps_its_text_and_an_accepted_one_clears_it() {
-        let mut groups = Groups {
-            token: "invite".into(),
-            ..Default::default()
-        };
-        let redeem = GroupCommand::Redeem {
-            token: "invite".into(),
-        };
-        for error in [GroupError::RateLimited, GroupError::NotFound] {
-            assert!(groups.view.request(&redeem, oneshot::channel().1));
-            groups.complete(Err(error));
-            assert_eq!(groups.token, "invite");
-        }
-        assert!(groups.view.request(&redeem, oneshot::channel().1));
-        groups.complete(Ok(GroupReply::Snapshot { groups: vec![] }));
-        assert_eq!(groups.token, "");
-    }
-
-    #[test]
-    fn an_open_chat_survives_commands_until_a_snapshot_or_denial_retires_it() {
-        let groups = vec![channel_notifications::tests::group()];
-        let snapshot = |groups: &[GroupSnapshot]| {
-            Ok(GroupReply::Snapshot {
-                groups: groups.to_vec(),
-            })
-        };
-        let open = || {
-            let mut desktop = Groups::default();
-            desktop
-                .view
-                .start(&GroupCommand::List, oneshot::channel().1);
-            desktop.complete(snapshot(&groups));
-            desktop.chat.toggle("g", "c");
-            desktop
-        };
-        for reply in [
-            snapshot(&groups),
-            Ok(GroupReply::InviteCreated {
-                groups: groups.clone(),
-                token: "secret".into(),
-                invite_id: "invite".into(),
-            }),
-            Ok(GroupReply::Blocks { codes: vec![] }),
-            Err(GroupError::Conflict),
-            Err(GroupError::Forbidden),
-            Err(GroupError::RateLimited),
-        ] {
-            let mut desktop = open();
-            assert!(
-                desktop
-                    .view
-                    .start(&GroupCommand::ListBlocks, oneshot::channel().1)
-            );
-            desktop.complete(reply);
-            assert!(desktop.chat.selected("c"));
-            assert!(
-                desktop
-                    .view
-                    .start(&GroupCommand::List, oneshot::channel().1)
-            );
-            desktop.complete(snapshot(&[]));
-            assert!(!desktop.chat.selected("c"));
-        }
-        let mut desktop = open();
-        desktop
-            .view
-            .request(&GroupCommand::List, oneshot::channel().1);
-        desktop.complete(Err(GroupError::Forbidden));
-        assert!(!desktop.chat.selected("c"));
-        // After a lost socket, the list the user asks for finds the denial.
-        let mut desktop = open();
-        desktop.binding.retire(&mut desktop.view);
-        assert!(desktop.chat.selected("c"));
-        desktop
-            .view
-            .request(&GroupCommand::List, oneshot::channel().1);
-        desktop.complete(Err(GroupError::Forbidden));
-        assert!(!desktop.chat.selected("c"));
-        // A block made in between is still new to the chat afterwards.
-        let mut desktop = open();
-        desktop
-            .view
-            .start(&GroupCommand::List, oneshot::channel().1);
-        desktop.complete(Ok(GroupReply::Blocks { codes: vec![] }));
-        let mut blocked = groups.clone();
-        blocked[0].members.push(GroupMember {
-            code: "clr-ABCD-EFGH".into(),
-            role: GroupRole::Member,
-            online: false,
-            voice_channel_id: None,
-            blocked: true,
-        });
-        desktop
-            .view
-            .start(&GroupCommand::List, oneshot::channel().1);
-        desktop.complete(snapshot(&blocked));
-        assert!(!desktop.chat.selected("c"));
-    }
-
-    #[test]
-    fn roster_loss_clears_invite_and_updates_a_pending_refresh() {
-        let mut group = channel_notifications::tests::group();
-        group.invites.push(clarity_protocol::GroupInvite {
-            id: "invite".into(),
-            expires_at: 123,
-        });
-        let mut view = View::Loaded(GroupReply::InviteCreated {
-            groups: vec![group.clone()],
-            token: "secret".into(),
-            invite_id: "invite".into(),
-        });
-        group.name = "updated".into();
-        view.update_roster(vec![group.clone()]);
-        assert!(
-            matches!(&view, View::Loaded(GroupReply::InviteCreated { groups, .. }) if groups[0].name == "updated")
-        );
-        group.invites.clear();
-        view.update_roster(vec![group]);
-        assert!(matches!(&view, View::Roster { groups, .. } if groups.len() == 1));
-        assert!(view.await_snapshot(oneshot::channel().1));
-        view.update_roster(vec![]);
-        assert!(matches!(view, View::Refreshing { groups, .. } if groups.is_empty()));
-    }
-
-    #[test]
-    fn failed_requests_can_refresh_and_loaded_views_accept_new_commands() {
-        let mut view = View::default();
-        view.finish(Err(GroupError::Unavailable));
-        assert!(matches!(view, View::Initial));
-        assert!(view.start(&GroupCommand::List, oneshot::channel().1));
-        view.finish(Err(GroupError::Forbidden));
-        assert!(matches!(view, View::Failed(GroupError::Forbidden)));
-        assert!(view.start(&GroupCommand::List, oneshot::channel().1));
-        view.finish(Ok(GroupReply::Snapshot { groups: vec![] }));
-        assert!(matches!(view, View::Roster { .. }));
-        assert!(view.start(&GroupCommand::List, oneshot::channel().1));
     }
 }

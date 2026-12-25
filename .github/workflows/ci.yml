@@ -291,6 +291,11 @@ jobs:
           docker compose --env-file .env.example -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/alerting.yaml config --quiet
           docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
           docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts.test.yml
+      - name: Check the proxy configuration
+        run: >-
+          docker run --rm --network none -e APP_DOMAIN=clarity.example.com -e CADDY_EMAIL=admin@example.com
+          -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.10-alpine
+          caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
 
   alerting:
     runs-on: ubuntu-latest

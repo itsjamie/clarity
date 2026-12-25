@@ -1,0 +1,61 @@
+/* Videos */
+
+/* The place of one in a conversation. It has its size before anything is there: up to 400 by 300
+ * in its own shape, and never too small for the controls. */
+.video {
+  position: relative;
+  width: min(100%, 400px, 300px * var(--width) / var(--height));
+  min-width: min(100%, 15rem);
+  min-height: 8.5rem;
+  max-height: 300px;
+  margin: 4px 0;
+  overflow: hidden;
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-stage);
+  color: white;
+  aspect-ratio: var(--width) / var(--height);
+}
+
+.video > canvas, .video__start, .video__words { position: absolute; inset: 0; width: 100%; height: 100%; }
+.video > canvas { object-fit: contain; }
+
+.video__start { display: grid; place-items: center; padding: 0; border: 0; border-radius: inherit; background: none; color: inherit; cursor: pointer; }
+.video__start:focus-visible { outline-offset: -2px; }
+
+.video__sign { position: relative; display: grid; place-items: center; width: 48px; height: 48px; border-radius: 50%; background: oklch(0 0 0 / 0.72); transition: background 100ms; }
+@media (hover: hover) { .video__start:hover > .video__sign { background: oklch(0 0 0 / 0.9); } }
+.video__sign[data-busy]::after { content: ""; position: absolute; inset: 0; border: 2px solid oklch(1 0 0 / 0.24); border-top-color: white; border-radius: 50%; animation: ui-spin 900ms linear infinite; }
+
+/* Without a still, the name tells which one it is. */
+.video__name { position: absolute; inset: 8px 12px auto; overflow: hidden; font-size: var(--ui-text-secondary); text-overflow: ellipsis; white-space: nowrap; }
+.video__name, .video__badge { pointer-events: none; }
+
+.video__words { display: grid; grid-template-columns: minmax(0, 100%); place-content: center; place-items: center; gap: 8px; padding: 12px; background: oklch(0 0 0 / 0.72); font-size: var(--ui-text-secondary); text-align: center; }
+.video__words > strong { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Plays one, here and in the look at a recording */
+
+.video-player { position: relative; width: 100%; height: 100%; overflow: hidden; outline: none; }
+.video-player > video { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+.video-player__controls {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 32px 8px 4px;
+  background: linear-gradient(transparent, oklch(0 0 0 / 0.55) 45%, oklch(0 0 0 / 0.85));
+  transition: opacity 140ms;
+}
+
+.video-player[data-quiet] > .video-player__controls { opacity: 0; pointer-events: none; }
+/* The tools of the message lie over a corner of it, and go too. */
+.message:has(.video-player[data-quiet]) .message__side:not(:hover, :focus-within) { display: none; }
+.video-player:fullscreen { background: black; }
+.video-player:fullscreen[data-quiet] { cursor: none; }
+.video-player:fullscreen > .video-player__controls { padding: 64px 24px max(16px, env(safe-area-inset-bottom)); }
+
+.video-player__buttons { display: flex; align-items: center; gap: 4px; }
+.video-player__buttons > .ui-icon-button.ui-button--ghost { color: white; }
+/* Without room for both, the length goes into the line below, which nobody sees. */
+.video-player__time { display: flex; flex: 1; flex-wrap: wrap; column-gap: 0.5ch; min-width: 0; height: 1lh; overflow: hidden; font-size: var(--ui-text-caption); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+@media (forced-colors: active) { .video-player__controls { background: Canvas; } }

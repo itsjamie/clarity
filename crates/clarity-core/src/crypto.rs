@@ -1,8 +1,9 @@
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use clarity_protocol::links::{DEVICE_CODE_ALPHABET, DEVICE_CODE_LEN};
 use hmac::{Hmac, Mac};
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, RngCore, rngs::OsRng};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -12,6 +13,7 @@ type HmacSha256 = Hmac<Sha256>;
 const ROOM_ID_BYTES: usize = 12;
 const SECRET_BYTES: usize = 32;
 const PEER_ID_BYTES: usize = 12;
+const PASS_BYTES: usize = 16;
 
 #[derive(Clone)]
 pub struct SecretDigestService {
@@ -125,10 +127,43 @@ pub fn secret_as_str(secret: &SecretString) -> &str {
     secret.expose_secret()
 }
 
+/// A random pass that many people share. It fits into a URL and says nothing
+/// about who shows it.
+#[derive(Clone)]
+pub struct SharedPass(String);
+
+impl SharedPass {
+    #[must_use]
+    pub fn random() -> Self {
+        Self(random_token(PASS_BYTES))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Compares in constant time.
+    #[must_use]
+    pub fn admits(&self, shown: &str) -> bool {
+        self.0.as_bytes().ct_eq(shown.as_bytes()).into()
+    }
+}
+
 fn random_token(bytes: usize) -> String {
     let mut value = vec![0_u8; bytes];
     OsRng.fill_bytes(&mut value);
     URL_SAFE_NO_PAD.encode(value)
+}
+
+/// A new code that links a device, such as `K7QM4RTX9P`. Every character is
+/// as likely as any other.
+#[must_use]
+pub fn new_device_code() -> String {
+    let characters = DEVICE_CODE_ALPHABET.as_bytes();
+    (0..DEVICE_CODE_LEN)
+        .map(|_| char::from(characters[OsRng.gen_range(0..characters.len())]))
+        .collect()
 }
 
 #[cfg(test)]
@@ -162,6 +197,29 @@ mod tests {
     }
 
     #[test]
+    fn device_codes_use_every_character_equally_often() {
+        const CODES: usize = 60_000;
+        let mut counts = std::collections::HashMap::new();
+        for _ in 0..CODES {
+            let code = new_device_code();
+            assert_eq!(
+                clarity_protocol::links::device_code(&code).as_ref(),
+                Some(&code)
+            );
+            for character in code.chars() {
+                *counts.entry(character).or_insert(0_usize) += 1;
+            }
+        }
+        assert_eq!(counts.len(), DEVICE_CODE_ALPHABET.len());
+        // Chance alone stays far below 4%, but a byte modulo 30 is off by 6%.
+        let expected = CODES * DEVICE_CODE_LEN / DEVICE_CODE_ALPHABET.len();
+        for (character, count) in counts {
+            let off = count.abs_diff(expected);
+            assert!(off < expected / 25, "{character}: {count} of {expected}");
+        }
+    }
+
+    #[test]
     fn digest_domains_are_separated_and_compare_in_constant_time() {
         let service = service();
         let secret = SecretString::from("same-secret".to_owned());
@@ -172,6 +230,19 @@ mod tests {
         assert_ne!(viewer, resume);
         assert!(service.verify(&presenter, &service.presenter_digest(&secret)));
         assert!(!service.verify(&presenter, &viewer));
+    }
+
+    #[test]
+    fn a_shared_pass_admits_only_itself() {
+        let pass = SharedPass::random();
+        let shown = pass.as_str();
+        assert_eq!(URL_SAFE_NO_PAD.decode(shown).unwrap().len(), 16);
+        assert!(pass.clone().admits(shown));
+        let reversed: String = shown.chars().rev().collect();
+        for wrong in ["", &shown[1..], &format!("{shown}A"), &reversed] {
+            assert!(!pass.admits(wrong));
+        }
+        assert!(!SharedPass::random().admits(shown));
     }
 
     proptest! {

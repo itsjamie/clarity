@@ -1,0 +1,48 @@
+/* A recording of the screen */
+
+/* Every page moves down for the bar. */
+html:has(.recording-bar) {
+  --recording-bar: 2.5rem;
+  --visible-top: var(--recording-bar);
+  --visible-height: calc(100dvh - var(--recording-bar));
+}
+
+html:has(.recording-bar) body { padding-top: var(--recording-bar); }
+
+.recording-bar {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: var(--recording-bar);
+  padding: 0 12px;
+  border-bottom: 1px solid var(--clarity-border);
+  background: var(--clarity-raised);
+  font-size: var(--ui-text-secondary);
+  line-height: 1.25;
+}
+
+.recording-bar > .ui-button { flex: none; }
+.recording-bar__words { display: flex; flex-wrap: wrap; column-gap: 16px; margin-right: 8px; }
+.recording-bar__time { font-variant-numeric: tabular-nums; }
+
+/* Its words take up to three lines. */
+@media (max-width: 25rem) { html:has(.recording-bar) { --recording-bar: 3.5rem; } }
+
+/* It has the shape of the screen, with room for the controls. */
+.recording-look {
+  position: relative;
+  min-width: min(100%, 15rem);
+  max-width: 100%;
+  min-height: 8.5rem;
+  max-height: 60vh;
+  margin: 0 auto;
+  overflow: hidden;
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-stage);
+  color: white;
+  aspect-ratio: var(--width) / var(--height);
+}

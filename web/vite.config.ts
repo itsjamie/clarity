@@ -22,7 +22,9 @@ export default defineConfig({
   },
   server: {
     host: '127.0.0.1',
-    fs: { allow: ['.', fileURLToPath(new URL('../crates/clarity-desktop/assets/fonts', import.meta.url))] },
+    // What both clients show is read from the desktop app's own files.
+    fs: { allow: ['.', ...['fonts', 'icons', 'coast.svg'].map((path) =>
+      fileURLToPath(new URL(`../crates/clarity-desktop/assets/${path}`, import.meta.url)))] },
     port: developmentWebPort,
     proxy: {
       '/api': { target: developmentServer, ws: true },

@@ -3,13 +3,43 @@ use super::*;
 mod attachments;
 #[path = "changes.rs"]
 mod changes;
+#[path = "devices.rs"]
+mod devices;
 #[path = "direct.rs"]
 mod direct;
+#[path = "media.rs"]
+mod media;
 #[path = "mentions.rs"]
 mod mentions;
+#[path = "profiles.rs"]
+mod profiles;
+#[path = "reactions.rs"]
+mod reactions;
 #[path = "read_positions.rs"]
 mod read_positions;
 use clarity_protocol::ChannelMessage;
+
+/// Undoes migration 18, for tests that rewind a fixture to an older schema.
+const UNDO_PROFILES: &str = "DROP TRIGGER forget_profile;
+    DROP TABLE profiles;
+    ALTER TABLE bans DROP COLUMN name;
+    ALTER TABLE blocks DROP COLUMN name;
+    ALTER TABLE direct_archives DROP COLUMN name;";
+
+/// Undoes migration 19 for the same tests. The old reaction table starts empty.
+fn undo_emoji_reactions(db: &Connection) {
+    db.execute_batch("DROP TRIGGER clear_reactions; DROP TABLE reactions;")
+        .unwrap();
+    db.execute_batch(MIGRATIONS[13]).unwrap();
+}
+
+/// Undoes migration 20 for the same tests.
+const UNDO_DEVICE_NAMES: &str = "ALTER TABLE device_grants DROP COLUMN name;";
+/// Undoes `media.sql` for the same tests.
+const UNDO_MEDIA: &str = "DROP TRIGGER clear_media;
+    DROP TRIGGER release_media;
+    DROP TABLE media_parts;
+    DROP TABLE media;";
 
 struct Channel {
     group: String,
@@ -389,6 +419,10 @@ fn upgrading_v12_and_pruning_a_reply_target_do_not_retain_its_text() {
     let original = page(db.act(1, chat.post(&"\u{1f3ae}".repeat(121))).unwrap())
         .0
         .remove(0);
+    db.0.execute_batch(UNDO_MEDIA).unwrap();
+    db.0.execute_batch(UNDO_DEVICE_NAMES).unwrap();
+    undo_emoji_reactions(&db.0);
+    db.0.execute_batch(UNDO_PROFILES).unwrap();
     db.0.execute_batch(
         "DROP TRIGGER clear_attachment;
         DROP TABLE attachments;
@@ -495,7 +529,7 @@ fn reactions_are_account_scoped_and_filter_both_sides_of_device_blocks() {
 }
 
 #[test]
-fn reactions_preserve_search_and_reject_stale_targets_and_invalid_cursors_atomically() {
+fn reactions_preserve_search_and_reject_deleted_targets_and_invalid_cursors_atomically() {
     use clarity_protocol::Reaction::*;
     let mut db = Store::memory();
     let chat = Channel::create(&mut db);
@@ -525,15 +559,13 @@ fn reactions_preserve_search_and_reject_stale_targets_and_invalid_cursors_atomic
         assert_eq!(messages[0].reactions.as_ref().unwrap().len(), len);
     }
     db.act(1, command.clone()).unwrap();
-    db.act(1, chat.edit(&id, 0, "changed")).unwrap();
-    assert_eq!(db.act(1, command), Err(GroupError::NotFound));
-    assert!(
-        page(db.act(1, chat.history(None)).unwrap()).0[0]
-            .reactions
-            .as_ref()
-            .unwrap()
-            .is_empty()
-    );
+    db.act(1, chat.edit(&id, 0, "Friday it is")).unwrap();
+    // The command still names the revision from before the edit.
+    for messages in [chat.history(None), command].map(|c| page(db.act(1, c).unwrap()).0) {
+        assert_eq!(messages[0].revision, Some(1));
+        assert_eq!(messages[0].reactions.as_ref().unwrap()[0].reaction, Love);
+    }
+    db.act(1, chat.react(&id, Love, false)).unwrap();
     let second = page(db.act(1, chat.history(None)).unwrap()).0.remove(1).id;
     db.act(1, chat.react(&second, Like, true)).unwrap();
     db.act(1, chat.delete(&second, 0)).unwrap();
@@ -581,6 +613,10 @@ fn reaction_migration_rolls_back_on_conflict_and_preserves_history_across_restar
     let mut db = Store::open(&path).unwrap();
     let chat = Channel::create(&mut db);
     let original = page(db.act(1, chat.post("old post")).unwrap()).0.remove(0);
+    db.0.execute_batch(UNDO_MEDIA).unwrap();
+    db.0.execute_batch(UNDO_DEVICE_NAMES).unwrap();
+    undo_emoji_reactions(&db.0);
+    db.0.execute_batch(UNDO_PROFILES).unwrap();
     // Fail after CREATE TABLE. No partial table or version advance may survive.
     db.0.execute_batch(
         "DROP TRIGGER clear_attachment;
@@ -639,9 +675,10 @@ fn snapshot_upgrade_failure_and_rollback_keep_v14_history_and_access() {
     let retry = dir.join("retry.db");
     let rollback = dir.join("rollback.db");
     // Seed through v15 so posting works with the original body constraint.
+    // It also needs what came with v18 and later, removed again below.
     let conn = Connection::open(&live).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    for migration in &MIGRATIONS[..15] {
+    for migration in MIGRATIONS[..15].iter().chain(&MIGRATIONS[17..]) {
         conn.execute_batch(migration).unwrap();
     }
     let mut db = Store(conn, 1000);
@@ -649,6 +686,10 @@ fn snapshot_upgrade_failure_and_rollback_keep_v14_history_and_access() {
     db.add(2, &chat.group);
     db.act(1, chat.post("prior version")).unwrap();
     let history = db.act(2, chat.history(None)).unwrap();
+    db.0.execute_batch(UNDO_MEDIA).unwrap();
+    db.0.execute_batch(UNDO_DEVICE_NAMES).unwrap();
+    undo_emoji_reactions(&db.0);
+    db.0.execute_batch(UNDO_PROFILES).unwrap();
     db.0.execute_batch(
         "DROP TRIGGER clear_attachment; DROP TABLE attachments;
 PRAGMA user_version=14;",

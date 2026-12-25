@@ -8,8 +8,8 @@
 //! PipeWire, `pw-dump`, `gst-launch-1.0`, and `pipewiresink` exist. On
 //! Windows they are separate processes playing through WASAPI, captured with
 //! process loopback; it runs where `gst-launch-1.0` and `wasapi2sink` are on
-//! `PATH`. It skips silently otherwise. The fakes play quiet tones on the
-//! default output for the duration of the test.
+//! `PATH`. It skips silently otherwise. The fakes play on the default output
+//! for the duration of the test, far too quietly for anyone to hear.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +31,12 @@ const VIEWER: &str = "viewer-1";
 const VOICE_HZ: f32 = 440.0;
 const MUSIC_HZ: f32 = 1320.0;
 const SAMPLE_RATE: f32 = 48_000.0;
+/// How loud the fakes play: 66 dB below full scale. Somebody may sit at this
+/// computer, and the capture is digital, so it measures even this exactly.
+const LEVEL: f32 = 0.0005;
+/// The power from which a tone counts as heard: 38 dB below what a tone of
+/// that level arrives with.
+const HEARD: f32 = 1e-11;
 
 /// A fake application playing a quiet tone; killed on drop.
 struct FakeApp {
@@ -47,7 +53,7 @@ fn tone_arguments(freq: f32, sink: &[String]) -> Vec<String> {
         "audiotestsrc",
         "is-live=true",
         &format!("freq={freq}"),
-        "volume=0.05",
+        &format!("volume={LEVEL}"),
         "!",
         "audioconvert",
         "!",
@@ -183,7 +189,14 @@ async fn excluded_application_audio_never_reaches_the_viewer() {
             && applications.iter().any(|app| app.label == "MusicFixture")
         {
             kept = Some(applications);
-            break;
+            // Both start at the same time, and either may be heard first.
+            if clarity_client::audio_apps::playing_applications()
+                .expect("live graph")
+                .iter()
+                .any(|app| app.label == "ClarityFakeVoice")
+            {
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -322,7 +335,7 @@ async fn excluded_application_audio_never_reaches_the_viewer() {
     let music = tone_power(&window, MUSIC_HZ);
     let voice = tone_power(&window, VOICE_HZ);
     assert!(
-        music > 1e-7,
+        music > HEARD,
         "the shared music tone is audible to the viewer (power {music:e})"
     );
     assert!(
@@ -363,7 +376,7 @@ async fn excluded_application_audio_never_reaches_the_viewer() {
         if window.len() < (SAMPLE_RATE * 0.5) as usize {
             continue;
         }
-        late_heard = tone_power(&window, LATE_HZ) > 1e-7;
+        late_heard = tone_power(&window, LATE_HZ) > HEARD;
         if late_heard {
             let voice = tone_power(&window, VOICE_HZ);
             let late = tone_power(&window, LATE_HZ);

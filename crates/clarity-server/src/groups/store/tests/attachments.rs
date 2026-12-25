@@ -135,6 +135,29 @@ fn accepts_a_full_size_camera_photo_but_not_a_larger_image() {
 }
 
 #[test]
+fn a_preview_keeps_thin_lines_even() {
+    // One black line in every seven columns.
+    let lines = image::GrayImage::from_fn(640, 8, |x, _| {
+        image::Luma([if x % 7 == 3 { 0 } else { 255 }])
+    });
+    let mut sent = std::io::Cursor::new(Vec::new());
+    lines.write_to(&mut sent, image::ImageFormat::Png).unwrap();
+    let small =
+        super::super::files::shrink(sent.get_ref(), image::ImageFormat::Png, 1_000_000, 384);
+    let small = small.unwrap().to_luma8();
+    assert_eq!(small.width(), 384);
+    let ink = (1..90).map(|line| {
+        let middle = (f64::from(line * 7 + 3) + 0.5) * 0.6;
+        let near = (0..384).filter(|x| (f64::from(*x) + 0.5 - middle).abs() < 2.1);
+        near.map(|x| 255 - u32::from(small.get_pixel(x, 2).0[0]))
+            .sum::<u32>()
+    });
+    let ink: Vec<_> = ink.collect();
+    let (least, most) = (ink.iter().min().unwrap(), ink.iter().max().unwrap());
+    assert!(most - least < 25, "{least} to {most} of 153");
+}
+
+#[test]
 fn files_follow_visibility_and_preview_only_discloses_a_fresh_thumbnail() {
     let mut db = Store::memory();
     let chat = Channel::create(&mut db);
@@ -153,7 +176,7 @@ fn files_follow_visibility_and_preview_only_discloses_a_fresh_thumbnail() {
         job.request.acting_for = Some(key(2));
         job
     };
-    let (reply, thumb) = db.transfer(linked(), 101).unwrap();
+    let (reply, thumb, _) = db.transfer(linked(), 101).unwrap();
     assert!(matches!(
         reply,
         FileResponse::Content {
@@ -182,8 +205,10 @@ fn replay_requires_identical_file_and_expiry_fails_closed_before_sweep() {
     let chat = Channel::create(&mut db);
     let data = b"hello";
     let request = upload(&chat, "notes.txt", data);
-    for _ in 0..2 {
-        db.transfer(publish(&request, data), 100).unwrap();
+    for fresh in [true, false] {
+        // Readers hear of the message once.
+        let update = db.transfer(publish(&request, data), 100).unwrap().2;
+        assert_eq!(update.is_some(), fresh);
     }
     assert!(matches!(
         db.transfer(publish(&request, b"other"), 101),
@@ -220,6 +245,81 @@ fn replay_requires_identical_file_and_expiry_fails_closed_before_sweep() {
     db.configure_history(1).unwrap();
     db.act(1, chat.post("new")).unwrap();
     assert!(!exists(&db.0, "SELECT 1 FROM attachments", []).unwrap());
+}
+
+/// Installed apps send the photo as the camera wrote it, and send the same
+/// again after a lost answer. Only the server cleans it.
+#[test]
+fn a_photo_loses_its_place_and_can_still_be_sent_again() {
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    let plain = image(ImageFormat::Jpeg);
+    let place = b"\xff\xfe\0\x0c52N 5E 16m";
+    let sent = [&plain[..2], place, &plain[2..]].concat();
+    let request = upload(&chat, "photo.jpg", &sent);
+    for _ in 0..2 {
+        db.transfer(publish(&request, &sent), 100).unwrap();
+    }
+    let message = page(db.act(1, chat.history(None)).unwrap()).0.remove(0);
+    assert!(matches!(
+        message.attachment,
+        Some(Attachment::Available { size, .. }) if size as usize == plain.len()
+    ));
+    let stored = |db: &mut Store| {
+        db.transfer(fetch(&chat, &message.id, 1, false), 100)
+            .unwrap()
+            .1
+    };
+    assert_eq!(stored(&mut db), plain);
+    // An older server kept every byte, and the answer got lost in the upgrade.
+    db.0.execute("UPDATE attachments SET payload=?1", [&sent])
+        .unwrap();
+    db.transfer(publish(&request, &sent), 100).unwrap();
+    assert_eq!(stored(&mut db), sent);
+    let mut other = sent.clone();
+    let last = other.len() - 3;
+    other[last] ^= 1;
+    assert!(matches!(
+        db.transfer(publish(&request, &other), 100),
+        Err(GroupError::Conflict)
+    ));
+    // The announced size is that of the photo as it was sent.
+    let short = upload(&chat, "photo.jpg", &plain);
+    assert!(matches!(
+        db.transfer(publish(&short, &sent), 100),
+        Err(GroupError::Invalid)
+    ));
+}
+
+/// An Exif that lacks its last four bytes gets them. That may not carry a photo
+/// over the limit.
+#[test]
+fn a_photo_at_the_limit_may_not_grow_while_it_is_cleaned() {
+    let mut db = Store::memory();
+    let chat = Channel::create(&mut db);
+    let plain = image(ImageFormat::Jpeg);
+    let turn = b"\xff\xe1\0\x1eExif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0";
+    for spare in [4, 3] {
+        let mut sent = [&plain[..2], turn].concat();
+        // Color profiles stay, whatever is in them.
+        while sent.len() + plain.len() + spare < MAX_FILE + 2 {
+            let left = MAX_FILE + 2 - spare - plain.len() - sent.len();
+            let size = if left > 60_000 { 40_000 } else { left };
+            sent.extend([0xff, 0xe2]);
+            sent.extend((size as u16 - 2).to_be_bytes());
+            sent.extend(b"ICC_PROFILE\0");
+            sent.resize(sent.len() + size - 16, 7);
+        }
+        sent.extend(&plain[2..]);
+        assert_eq!(sent.len(), MAX_FILE - spare);
+        let request = upload(&chat, "photo.jpg", &sent);
+        let result = db.transfer(publish(&request, &sent), 100);
+        if spare == 4 {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(GroupError::Invalid)));
+        }
+    }
 }
 
 #[test]
@@ -436,7 +536,9 @@ fn full_sqlite_file_rolls_back_attachment_and_accepts_retry_after_space_returns(
 fn longer_messages_preserve_v16_files_mentions_reactions_and_sequence() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    for migration in &MIGRATIONS[..16] {
+    // Reading a page needs what came with v18 and later. None of it changes a
+    // message.
+    for migration in MIGRATIONS[..16].iter().chain(&MIGRATIONS[17..]) {
         conn.execute_batch(migration).unwrap();
     }
     let mut db = Store(conn, 1000);
@@ -452,10 +554,17 @@ fn longer_messages_preserve_v16_files_mentions_reactions_and_sequence() {
     db.act(2, chat.react(&id, clarity_protocol::Reaction::Love, true))
         .unwrap();
     let before = db.act(2, chat.history(None)).unwrap();
+    undo_emoji_reactions(&db.0);
+    db.0.execute(
+        "INSERT INTO reactions SELECT sequence,?1,?2,?2,'love' FROM channel_messages",
+        [&chat.group, &identity(2)],
+    )
+    .unwrap();
     db.0.execute_batch("UPDATE sqlite_sequence SET seq=42 WHERE name='channel_messages'")
         .unwrap();
     let tx = db.0.transaction().unwrap();
     tx.execute_batch(MIGRATIONS[16]).unwrap();
+    tx.execute_batch(MIGRATIONS[18]).unwrap();
     tx.commit().unwrap();
     assert_eq!(before, db.act(2, chat.history(None)).unwrap());
     assert!(exists(&db.0, "SELECT 1 FROM mentions", []).unwrap());

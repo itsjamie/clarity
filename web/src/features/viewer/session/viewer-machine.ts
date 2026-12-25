@@ -1,4 +1,4 @@
-import type { SharingState } from '@/generated/protocol';
+import type { ErrorCode, SharingState } from '@/generated/protocol';
 import type { SignalingState } from '@/lib/signaling/signaling-client';
 
 /**
@@ -8,13 +8,20 @@ import type { SignalingState } from '@/lib/signaling/signaling-client';
  */
 export type ViewerMedia = 'awaiting-offer' | 'negotiating' | 'connected' | 'recovering';
 
+/** The presenter or the room ended this viewer's stay. */
 export type ViewerEndReason =
   | 'rejected'
   | 'request-expired'
   | 'kicked'
   | 'room-ended'
-  | 'room-expired'
-  | 'failed';
+  | 'room-expired';
+
+/** Why this viewer could not get in, or could not stay: the server's code, or
+ *  `lost`           the server stayed out of reach for too long
+ *  `unsupported`    this browser cannot play the stream
+ *  `friends-only`   the room asks who you are and this browser has no identity
+ *  `not-on-list`    the room asked, and does not know this identity */
+export type ViewerFailure = ErrorCode | 'lost' | 'unsupported' | 'friends-only' | 'not-on-list';
 
 /**
  * Where this viewer is in the room. `ViewerSession` feeds it events from
@@ -26,16 +33,19 @@ export type ViewerEndReason =
  *   joining | pending ──authenticated (approved)──▶ admitted
  *   pending ──approved──▶ admitted
  *   pending | admitted ──authenticated──▶ re-derived from the snapshot (a resume keeps media)
- *   joining | pending | admitted ──auth-failed | rejected | kicked | room-closed | room-expired──▶ ended
+ *   joining | pending | admitted ──failed | rejected | kicked | room-closed | room-expired──▶ ended
+ *   joining | pending | admitted ──identity-asked, and this browser has none──▶ ended (friends-only)
  *   idle | joining | pending | admitted ──leave──▶ idle
  *
  * Inside the live states:
  *   joining.retrying       signaling is in its reconnect backoff before the first authentication
+ *   joining.friendsOnly    the room asked for this viewer's identity, which only a friends-only room
+ *                          does; a refusal after that is about its list, not about the link
  *   *.reconnecting         this viewer's signaling dropped; cleared by re-authentication, media untouched
  *   admitted.presenter     seeded from `snapshot.presenterConnected` on every authentication, then
  *                          `presenter:disconnected` → offline; `presenter:resumed` or any presenter offer → online
  *   admitted.media         awaiting-offer ──offer──▶ negotiating ──connected──▶ connected
- *                          connected | recovering ──new | connecting | disconnected | failed──▶ recovering
+ *                          connected | recovering ──new | connecting | disconnected | failed | closed──▶ recovering
  *                          negotiating ──disconnected | failed──▶ recovering ──connected──▶ connected
  *                          an offer on an existing connection leaves media unchanged
  *
@@ -44,7 +54,7 @@ export type ViewerEndReason =
  */
 export type ViewerPhase =
   | { kind: 'idle' }
-  | { kind: 'joining'; retrying: boolean }
+  | { kind: 'joining'; retrying: boolean; friendsOnly: boolean }
   | { kind: 'pending'; sharing: SharingState; reconnecting: boolean }
   | {
       kind: 'admitted';
@@ -53,7 +63,8 @@ export type ViewerPhase =
       sharing: SharingState;
       reconnecting: boolean;
     }
-  | { kind: 'ended'; reason: ViewerEndReason; error?: string };
+  | { kind: 'ended'; reason: ViewerEndReason }
+  | { kind: 'ended'; reason: 'failed'; failure: ViewerFailure };
 
 export type ViewerEvent =
   /** The viewer asked to join (or the invitation auto-joins). */
@@ -72,7 +83,9 @@ export type ViewerEvent =
       sharing: SharingState;
       newPeer: boolean;
     }
-  | { type: 'auth-failed'; error: string }
+  /** The room asked who this viewer is; `known` when this browser can answer. */
+  | { type: 'identity-asked'; known: boolean }
+  | { type: 'failed'; failure: ViewerFailure }
   | { type: 'approved' }
   /** `expired`: the server timed the request out rather than the presenter rejecting it. */
   | { type: 'rejected'; expired: boolean }
@@ -92,15 +105,18 @@ export function viewerTransition(phase: ViewerPhase, event: ViewerEvent): Viewer
   if (phase.kind === 'ended') return phase;
   switch (event.type) {
     case 'join':
-      return phase.kind === 'idle' ? { kind: 'joining', retrying: false } : phase;
+      return phase.kind === 'idle' ? { kind: 'joining', retrying: false, friendsOnly: false } : phase;
     case 'leave':
       return phase.kind === 'idle' ? phase : INITIAL_VIEWER_PHASE;
     case 'signaling':
       return onSignaling(phase, event.state);
     case 'authenticated':
       return onAuthenticated(phase, event);
-    case 'auth-failed':
-      return phase.kind === 'idle' ? phase : { kind: 'ended', reason: 'failed', error: event.error };
+    case 'identity-asked':
+      if (!event.known) return fail(phase, 'friends-only');
+      return phase.kind === 'joining' ? { ...phase, friendsOnly: true } : phase;
+    case 'failed':
+      return fail(phase, event.failure);
     case 'approved':
       return phase.kind === 'pending'
         ? {
@@ -196,12 +212,11 @@ function mediaAfter(media: ViewerMedia, state: RTCPeerConnectionState): ViewerMe
       return 'recovering';
     case 'new':
     case 'connecting':
-      // Once media has flowed, any connection that is not connected (an ICE
-      // restart in progress, or a rebuilt connection) is a recovery.
-      return media === 'connected' || media === 'recovering' ? 'recovering' : 'negotiating';
     case 'closed':
-      // Only this viewer closes its connection, and it says why separately.
-      return media;
+      // Once media has flowed, any connection that is not connected (an ICE
+      // restart in progress, a rebuilt connection, or one the browser closed
+      // because the computer went to sleep) is a recovery.
+      return media === 'connected' || media === 'recovering' ? 'recovering' : 'negotiating';
   }
 }
 
@@ -209,7 +224,16 @@ function end(phase: ViewerPhase, reason: ViewerEndReason): ViewerPhase {
   return phase.kind === 'idle' ? phase : { kind: 'ended', reason };
 }
 
-/** A short, stable description for diagnostics and the live region. */
+function fail(phase: ViewerPhase, failure: ViewerFailure): ViewerPhase {
+  if (phase.kind === 'idle') return phase;
+  // Refusals that only repeat what a room event says end the same way.
+  if (failure === 'room_closed') return end(phase, 'room-ended');
+  if (failure === 'room_expired') return end(phase, 'room-expired');
+  const unlisted = failure === 'authentication_failed' && phase.kind === 'joining' && phase.friendsOnly;
+  return { kind: 'ended', reason: 'failed', failure: unlisted ? 'not-on-list' : failure };
+}
+
+/** A short, stable description for diagnostics. */
 export function describeViewerPhase(phase: ViewerPhase): string {
   switch (phase.kind) {
     case 'idle':
@@ -226,6 +250,6 @@ export function describeViewerPhase(phase: ViewerPhase): string {
         ...(phase.reconnecting ? ['reconnecting'] : []),
       ].join(', ');
     case 'ended':
-      return `ended, ${phase.reason}`;
+      return phase.reason === 'failed' ? `ended, failed: ${phase.failure}` : `ended, ${phase.reason}`;
   }
 }

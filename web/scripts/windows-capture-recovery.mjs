@@ -70,7 +70,7 @@ try {
   await expectColor('red');
   await page.evaluate(() => { window.originalPeer = window.testPeers.find(p => p.connectionState === 'connected'); });
   first.kill();
-  await page.getByText('Nobody is sharing right now. Chat stays open.').waitFor({ timeout: 20000 });
+  await page.getByRole('heading', { name: 'Waiting for the presenter to share' }).waitFor({ timeout: 20000 });
   await openWindow('Blue');
   await expectColor('blue');
   if (!await page.evaluate(() => window.testPeers.length === 1 && window.originalPeer?.connectionState === 'connected')) {

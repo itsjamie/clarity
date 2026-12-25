@@ -21,7 +21,10 @@ mod store;
 
 pub use contacts::{Contact, ContactError, Contacts, INVITE_TTL_SECONDS};
 pub use identity::{Identity, IdentityError};
-pub use settings::{CaptureProfile, GroupAlerts, RoomAccess, Settings};
+pub use settings::{
+    Audio, CaptureProfile, GroupAlerts, LinkedAccount, QUICK_REACTIONS, RoomAccess, Settings,
+    SoundDevice, TalkKey, UsedInvitation, WindowPlace,
+};
 pub use store::{Store, StoreError};
 
 /// Seconds since the Unix epoch, saturating at 0 before it. Used for the

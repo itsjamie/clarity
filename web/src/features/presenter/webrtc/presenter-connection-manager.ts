@@ -4,11 +4,13 @@ import type { StageSignal, ChatMessage, ClientMessage, IceConfiguration } from '
 import { PROTOCOL_VERSION } from '@/config/environment';
 import {
   CHAT_CHANNEL_LABEL,
+  CHAT_MAX_QUEUED_MESSAGES,
   decodeChatMessage,
   encodeChatMessage,
   relayChatPayload,
   trySendChatPayload,
 } from '@/lib/chat/chat-channel';
+import { GUEST_NAME } from '@/lib/chat/chat-log';
 import type { DiagnosticsCollector } from '@/lib/diagnostics/diagnostics-collector';
 import { forceRelayEnabled } from '@/lib/settings/app-settings';
 import { MAX_PENDING_CANDIDATES, toRtcIceServers, updateIceServers } from '@/lib/webrtc/ice-servers';
@@ -32,6 +34,13 @@ import {
   type WebRtcMetrics,
 } from '@/lib/webrtc/stats-collector';
 import {
+  GOOD_CONNECTION,
+  atBestLevel,
+  isWeak,
+  strengthTransition,
+  type ConnectionStrength,
+} from './connection-strength-machine';
+import {
   RECOVERY_GRACE_MS,
   recoveryTransition,
   type PeerRecovery,
@@ -46,7 +55,10 @@ export interface PresenterPeerStatus {
   signalingState: RTCSignalingState;
   profile: EncodingProfile;
   metrics?: WebRtcMetrics;
-  lastAdaptationReason: string;
+  /** Why they do not get the best quality, or `null` while they do. */
+  qualityNote: string | null;
+  /** The connection to them holds the picture back. */
+  weak: boolean;
   iceRestartCount: number;
   recovery: PeerRecovery;
 }
@@ -54,7 +66,7 @@ export interface PresenterPeerStatus {
 interface PresenterConnectionManagerOptions {
   sendSignal: (message: ClientMessage) => void;
   onStatus: (status: PresenterPeerStatus) => void;
-  onStage?: (name: string, signal: StageSignal) => void;
+  onStage?: (viewer: { peerId: string; name: string }, signal: StageSignal) => void;
   onChat: (peerId: string, message: ChatMessage) => void;
   diagnostics: DiagnosticsCollector;
 }
@@ -66,13 +78,15 @@ interface PeerEntry {
   videoSender: RTCRtpSender;
   audioSender: RTCRtpSender | null;
   chat: RTCDataChannel | null;
+  /** Chat for a viewer whose channel is still opening. */
+  queuedChat: string[];
   negotiatedWithTrack: boolean;
   mode: CaptureMode;
   queuedCandidates: RTCIceCandidateInit[];
   stats: WebRtcStatsCollector;
   adaptation: QualityAdaptationController;
+  strength: ConnectionStrength;
   profile: EncodingProfile;
-  lastAdaptationReason: string;
   iceRestartCount: number;
   recovery: PeerRecovery;
   /** The grace-window timer, armed and cleared only by recovery effects. */
@@ -88,8 +102,8 @@ interface SourceReplacementSnapshot {
   negotiatedWithTrack: boolean;
   mode: CaptureMode;
   adaptation: QualityAdaptationController;
+  strength: ConnectionStrength;
   profile: EncodingProfile;
-  lastAdaptationReason: string;
   videoParameters: RTCRtpSendParameters;
 }
 
@@ -181,27 +195,38 @@ export class PresenterConnectionManager {
     entry.stats.stop();
     if (entry.chat) {
       entry.chat.onmessage = null;
+      entry.chat.onopen = null;
       entry.chat = null;
     }
     entry.connection.onicecandidate = null;
     entry.connection.oniceconnectionstatechange = null;
     entry.connection.onconnectionstatechange = null;
+    entry.connection.onsignalingstatechange = null;
     entry.connection.close();
     entry.queuedCandidates.length = 0;
     if (this.#entries.get(entry.peerId) === entry) this.#entries.delete(entry.peerId);
     this.#options.diagnostics.record('peer.removed', { peerId: entry.peerId });
   }
 
-  /** Sends a chat envelope to every viewer whose channel is open. */
   public sendChat(message: ChatMessage): void {
-    this.#broadcast(encodeChatMessage(message));
+    this.#deliverChat(encodeChatMessage(message));
   }
 
+  /**
+   * Sends a chat envelope to every viewer but its sender. The room counts a
+   * viewer in before their channel is open, so they get it once it is.
+   */
+  #deliverChat(payload: string, fromPeerId = ''): void {
+    const entries = [...this.#entries.values()];
+    relayChatPayload(entries.map((entry) => [entry.peerId, entry.chat] as const), fromPeerId, payload);
+    for (const { chat, queuedChat } of entries) {
+      if (chat?.readyState === 'connecting' && queuedChat.length < CHAT_MAX_QUEUED_MESSAGES) queuedChat.push(payload);
+    }
+  }
+
+  /** A marker is only of use at once, so nobody gets an old one. */
   public sendMarker(marker: Extract<StageSignal, {kind: 'marker'}>): void {
-    this.#broadcast(JSON.stringify(marker));
-  }
-
-  #broadcast(payload: string): void {
+    const payload = JSON.stringify(marker);
     for (const entry of this.#entries.values()) {
       trySendChatPayload(entry.chat, payload);
     }
@@ -239,8 +264,7 @@ export class PresenterConnectionManager {
    */
   public async restartIce(peerId: string, source: RestartSource = 'manual'): Promise<void> {
     const entry = this.#entries.get(peerId);
-    if (!entry || entry.connection.signalingState === 'closed') return;
-    await this.#recover(entry, { type: 'RESTART', source });
+    if (entry) await this.#recover(entry, { type: 'RESTART', source });
   }
 
   /**
@@ -299,18 +323,14 @@ export class PresenterConnectionManager {
           );
           entry.adaptation.videoLimit = limit;
           entry.profile = entry.adaptation.profile;
-          entry.lastAdaptationReason = `Capture mode changed. Reset to ${entry.profile.label}.`;
-          const result = await this.#senderParameters.apply(
-            entry.videoSender,
-            entry.profile,
-            entry.mode,
-          );
+          const result = await this.#senderParameters.apply(entry.videoSender, entry.profile);
           this.#options.diagnostics.record('quality.mode-changed', {
             peerId: entry.peerId,
             profile: entry.profile.id,
             unsupportedParameters: result.unsupported,
           });
         }
+        this.#judgeConnection(entry);
         this.#emit(entry);
       } catch {
         failures.add(entry.peerId);
@@ -361,8 +381,8 @@ export class PresenterConnectionManager {
       negotiatedWithTrack: entry.negotiatedWithTrack,
       mode: entry.mode,
       adaptation: entry.adaptation.clone(),
+      strength: entry.strength,
       profile: entry.profile,
-      lastAdaptationReason: entry.lastAdaptationReason,
       videoParameters: entry.videoSender.getParameters(),
     };
   }
@@ -384,8 +404,8 @@ export class PresenterConnectionManager {
     entry.negotiatedWithTrack = snapshot.negotiatedWithTrack;
     entry.mode = snapshot.mode;
     entry.adaptation = snapshot.adaptation;
+    entry.strength = snapshot.strength;
     entry.profile = snapshot.profile;
-    entry.lastAdaptationReason = snapshot.lastAdaptationReason;
     await entry.videoSender.setParameters(snapshot.videoParameters);
     signal?.throwIfAborted();
     if (negotiationChanged) await this.#negotiate(entry, false);
@@ -427,11 +447,15 @@ export class PresenterConnectionManager {
     // Without a source (idle room) a track-less sendonly transceiver keeps
     // the media section ready, so starting a share never renegotiates.
     let chat: RTCDataChannel;
+    const queuedChat: string[] = [];
     let transceiver: RTCRtpTransceiver;
     try {
       chat = connection.createDataChannel(CHAT_CHANNEL_LABEL);
       chat.onmessage = (event: MessageEvent<unknown>) => {
         if (this.#entries.get(peerId)?.chat === chat) this.#onChatPayload(peerId, event.data);
+      };
+      chat.onopen = () => {
+        for (const payload of queuedChat.splice(0)) trySendChatPayload(chat, payload);
       };
       transceiver = videoTrack && this.#source
         ? connection.addTransceiver(videoTrack, { direction: 'sendonly', streams: [this.#source] })
@@ -468,6 +492,7 @@ export class PresenterConnectionManager {
       videoSender: transceiver.sender,
       audioSender,
       chat,
+      queuedChat,
       negotiatedWithTrack: videoTrack !== null,
       mode: this.#mode,
       queuedCandidates: [],
@@ -475,8 +500,8 @@ export class PresenterConnectionManager {
         void this.#onMetrics(entry, metrics),
       ),
       adaptation,
+      strength: GOOD_CONNECTION,
       profile: adaptation.profile,
-      lastAdaptationReason: 'Initial profile selected.',
       iceRestartCount: 0,
       recovery,
       graceTimer: null,
@@ -485,15 +510,19 @@ export class PresenterConnectionManager {
     connection.onicecandidate = ({ candidate }) => {
       if (!candidate || !this.#entryIsActive(entry)) return;
       const value = candidate.toJSON();
-      this.#options.sendSignal({
-        type: 'signal:ice-candidate',
-        protocolVersion: PROTOCOL_VERSION,
-        requestId: crypto.randomUUID(),
-        destinationPeerId: peerId,
-        candidate: value.candidate ?? '',
-        sdpMid: value.sdpMid ?? null,
-        sdpMLineIndex: value.sdpMLineIndex ?? null,
-      });
+      try {
+        this.#options.sendSignal({
+          type: 'signal:ice-candidate',
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: crypto.randomUUID(),
+          destinationPeerId: peerId,
+          candidate: value.candidate ?? '',
+          sdpMid: value.sdpMid ?? null,
+          sdpMLineIndex: value.sdpMLineIndex ?? null,
+        });
+      } catch {
+        // The server is out of reach. If the connection needed this candidate it fails, and is restarted.
+      }
     };
     connection.onconnectionstatechange = () => {
       this.#emit(entry);
@@ -504,8 +533,12 @@ export class PresenterConnectionManager {
       }
     };
     connection.oniceconnectionstatechange = () => this.#emit(entry);
+    // The only event of a connection that the browser closes itself.
+    connection.onsignalingstatechange = () => {
+      if (connection.signalingState === 'closed') void this.#recover(entry, { type: 'CLOSED' });
+    };
     try {
-      await this.#senderParameters.apply(entry.videoSender, entry.profile, entry.mode);
+      await this.#senderParameters.apply(entry.videoSender, entry.profile);
       if (!this.#entryIsActive(entry)) return;
       await this.#negotiate(entry, false);
       if (!this.#entryIsActive(entry)) return;
@@ -599,22 +632,17 @@ export class PresenterConnectionManager {
       }
     }
     const decision: AdaptationDecision = entry.adaptation.evaluate(metrics, performance.now());
+    this.#judgeConnection(entry, decision);
     entry.metrics = metrics;
     const changed = entry.profile !== decision.profile;
     entry.profile = decision.profile;
-    entry.lastAdaptationReason = entry.adaptation.videoLimit === 'reduced'
-      ? 'Viewer requested data saver.' : decision.reason;
     if (changed) {
-      const result = await this.#senderParameters.apply(
-        entry.videoSender,
-        decision.profile,
-        entry.mode,
-      );
+      const result = await this.#senderParameters.apply(entry.videoSender, decision.profile);
       if (!this.#entryIsActive(entry) || entry.profile !== decision.profile) return;
       this.#options.diagnostics.record('quality.changed', {
         peerId,
         profile: decision.profile.id,
-        reason: decision.reason,
+        limitation: decision.limitation,
         unsupportedParameters: result.unsupported,
       });
     }
@@ -631,14 +659,8 @@ export class PresenterConnectionManager {
     entry.profile = strategy === 'fixed'
       ? entry.adaptation.setFixedProfile(0)
       : entry.adaptation.profile;
-    entry.lastAdaptationReason = strategy === 'fixed'
-      ? `Quality locked to ${entry.profile.label}.`
-      : 'Adaptive quality enabled.';
-    const result = await this.#senderParameters.apply(
-      entry.videoSender,
-      entry.profile,
-      entry.mode,
-    );
+    this.#judgeConnection(entry);
+    const result = await this.#senderParameters.apply(entry.videoSender, entry.profile);
     if (!this.#entryIsActive(entry) || this.#qualityStrategy !== strategy) return;
     this.#options.diagnostics.record('quality.strategy-changed', {
       peerId: entry.peerId,
@@ -649,10 +671,22 @@ export class PresenterConnectionManager {
     this.#emit(entry);
   }
 
-  /** Applies one recovery event to a peer and performs its effects. */
-  async #recover(entry: PeerEntry, event: PeerRecoveryEvent): Promise<void> {
+  /** After a measurement, or without one when the measurements start over. */
+  #judgeConnection(entry: PeerEntry, decision?: AdaptationDecision): void {
+    const best = atBestLevel(entry.adaptation);
+    entry.strength = strengthTransition(entry.strength, decision
+      ? { type: 'MEASURED', changed: decision.changed, limitation: decision.limitation, best }
+      : { type: 'RESTARTED', best });
+  }
+
+  /**
+   * Applies one recovery event to a peer and performs its effects. Whatever
+   * happens to a closed connection, that it is closed is what counts.
+   */
+  async #recover(entry: PeerEntry, happened: PeerRecoveryEvent): Promise<void> {
     if (!this.#entryIsActive(entry)) return;
     const from = entry.recovery;
+    const event = entry.connection.signalingState === 'closed' ? { type: 'CLOSED' } as const : happened;
     const { state, effects } = recoveryTransition(from, event);
     entry.recovery = state;
     if (state === from) return;
@@ -736,7 +770,7 @@ export class PresenterConnectionManager {
           }
           if (signal?.kind === 'firstFrame' || (signal?.kind === 'point' &&
             [signal.x, signal.y].every(value => Number.isInteger(value) && value >= 0 && value <= 65535))) {
-            this.#options.onStage?.(this.#displayNames.get(fromPeerId) ?? 'Viewer', signal);
+            this.#options.onStage?.({ peerId: fromPeerId, name: this.#displayNames.get(fromPeerId) ?? GUEST_NAME }, signal);
             return;
           }
         } catch { /* Unknown payload. */ }
@@ -748,14 +782,10 @@ export class PresenterConnectionManager {
     // it with the server-known display name of the peer the payload arrived
     // from; a viewer cannot speak as the presenter or another viewer.
     const stamped: ChatMessage = {
-      sender: this.#displayNames.get(fromPeerId) ?? 'Viewer',
+      sender: this.#displayNames.get(fromPeerId) ?? GUEST_NAME,
       text: message.text,
     };
-    relayChatPayload(
-      [...this.#entries.values()].map((entry) => [entry.peerId, entry.chat] as const),
-      fromPeerId,
-      encodeChatMessage(stamped),
-    );
+    this.#deliverChat(encodeChatMessage(stamped), fromPeerId);
     this.#options.onChat(fromPeerId, stamped);
   }
 
@@ -771,7 +801,8 @@ export class PresenterConnectionManager {
       iceState: entry.connection.iceConnectionState,
       signalingState: entry.connection.signalingState,
       profile: entry.profile,
-      lastAdaptationReason: entry.lastAdaptationReason,
+      qualityNote: entry.adaptation.note,
+      weak: isWeak(entry.strength),
       iceRestartCount: entry.iceRestartCount,
       recovery: entry.recovery,
       metrics: entry.metrics,

@@ -4,6 +4,36 @@ Clarity keeps a local identity in `identity.json`. The friend code is derived fr
 
 The store uses `CLARITY_CONFIG_DIR` when defined, then `$XDG_CONFIG_HOME/clarity`, then `%LOCALAPPDATA%\Clarity` on Windows, otherwise `$HOME/.config/clarity`. Choose a private local directory with access limited to the device user. Keep it out of shared folders and support bundles.
 
+## Display name
+
+The display name in this file leaves the device. A room receives it while you
+are in it. Friends see it, and so does anyone you send a friend request to.
+The server passes it on and keeps it in memory only. Their devices save it
+with your contact, so that you have a name while you are away. If you use
+groups, the server also stores it in its database and shows it to the people
+in your groups and direct messages, and to whoever has an invitation from you.
+They have to see who is talking or inviting them. The server operator can read
+it there and in backups.
+
+To clear it, empty **Display name** in Settings while you are in a group.
+Backups can keep an old name until they expire. See
+[names in groups](GROUPS.md#names) for linked devices, limits and what other
+people see.
+
+The names you give your contacts stay here. The name of this device, which is
+"Windows computer" or "Linux computer" until you choose one, leaves it
+only when you [link it with a code](GROUPS.md#link-or-revoke-a-device). The
+server keeps it as long as the device has access, and shows it only to the
+device that manages your account. The operator can read it. A browser that you
+gave no name says what it is instead, such as "Pixel 9, Chrome".
+
+The browser keeps the same two names in its local storage and shares the
+display name in the same way, with one exception: a room that you open with a
+link learns it only when you enter it there, unless a friend hosts that room.
+Your friends and the requests that you ignored are there too. All tabs of a
+browser share them, so a change in one tab shows in the others. A browser that
+blocks site data keeps nothing. It has no identity, so only rooms work there.
+
 ## Multiple processes
 
 Several processes can open the same desktop profile. Each store remembers

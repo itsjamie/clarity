@@ -9,14 +9,35 @@ share a single IP with all other profiles and can otherwise exhaust
 the connection allowance in under a minute.
 
 ```sh
-pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts --grep-invert "direct chat needs consent"
+pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts links.spec.ts --grep-invert "direct chat needs consent"
 pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts --grep "direct chat needs consent"
 ```
 
 Each batch uses a fresh SQLite file in `target/`,
-a disposable owner and a second Chromium profile. It creates a channel,
-redeems a code, reloads and verifies removal on refresh. No real user keys
-or invitations are needed.
+a disposable owner and a second Chromium profile. No real user keys or
+invitations are needed. The first batch creates a channel, redeems a code,
+reloads and verifies that a removed member loses the group. It also covers
+the search, the addresses of the settings, notification choices, drafts, files,
+reading back, a throttled server, a linked device, a recovered account and
+writing on a touch screen above its keyboard. `links.spec.ts` follows a new friend
+from an invitation into the group, and a phone from the code on a computer to its
+groups. The second batch asks for a direct
+message, which needs an answer before anyone can write. It checks in a narrow
+window with large text that Home shows the whole request.
+
+`voice-messages.spec.ts` runs the same way, with a microphone that beeps. It
+proves that every way out of a recording closes the microphone, and that a
+friend can hear any place of a voice message. `videos.spec.ts` does the same for
+videos and recordings of the screen, with a colored picture in place of a screen.
+
+Keep tests away from GifSnap. Start their server with `GROUPS_GIFS=off` or
+with the address of a stand-in, such as `http://127.0.0.1:5240`. The
+stand-in serves `/api/v1/gifs/search`, `/api/v1/gifs/trending`,
+`/media/gifs/<name>` and `/media/thumbnails/<name>`. The one in
+`crates/clarity-server/tests/presence/gifs.rs` shows the shape of its answers.
+The one in `web/tests/gif-service.ts` also draws GIFs and animated WebP images
+in usual and odd sizes. The browser tests start it two ports above their
+server, or where `CLARITY_TEST_GIFS` says.
 
 To check offline delivery and linked read positions, run the following from
 the repository root with Chromium installed and loopback port 3196 free.
@@ -30,7 +51,7 @@ pnpm --dir web exec cross-env CLARITY_TEST_GROUPS=1 CLARITY_GROUPS_RESTART=1 CLA
 The test launches a disposable server with a temporary SQLite database.
 It first loads the welcome page with external requests blocked, checks
 the font faces and rejects off-origin links in the document head.
-It compares the HTML on all eight direct routes and every file under
+It compares the HTML at every direct address and every file under
 `dist/assets` byte for byte against the release server. Build the web
 assets before the server and leave them unchanged until this test ends.
 One Chromium profile sends messages while two linked profiles are offline.
@@ -48,7 +69,21 @@ bin directory on PATH and its lib/pkgconfig directory on PKG_CONFIG_PATH.
 
 ### Repeated Windows Firewall prompts
 
-On Windows x64 MSVC, use the following optional command from the repo
+`CLARITY_LOCAL_MEDIA=1` keeps every media connection of a debug build on
+127.0.0.1. Nothing listens on the network, so Windows has nothing to ask.
+It also lets a debug desktop app join calls on a local call server. With
+`CLARITY_TEST_DEVICES=1` that app sends a quiet tone instead of a
+microphone, plays nothing and captures nothing of the computer. In a call it
+offers a moving test pattern to share, and a temporary room shares one without
+sound, whatever you pick. Release builds ignore both.
+
+```powershell
+$env:CLARITY_LOCAL_MEDIA = '1'
+cargo test --locked -p clarity-media -p clarity-client
+```
+
+Without it the tests use the real network interfaces, as CI does. On
+Windows x64 MSVC, use the following optional command for that from the repo
 root with Node on PATH. It accepts the arguments after `cargo test --locked`.
 
 ```powershell
@@ -132,6 +167,21 @@ timeout --kill-after=20s 5m "$media" --test-threads=4
 G_DEBUG=fatal-criticals bash scripts/test-linux-media.sh --check-heap "$media" --test-threads=4
 ```
 
+### Screens on a network that loses packets
+
+The tests in `crates/clarity-media/tests/loss.rs` put a network between two
+peers that delays packets and loses some. They compare every picture that
+arrives with the one that was sent. To see what a viewer gets on a worse
+network, run a measurement on a quiet computer.
+
+```sh
+LOSS_PERCENT=5 LOSS_CODEC=vp9 cargo test --locked -p clarity-media --test loss \
+  measure_a_room -- --ignored --exact --nocapture
+```
+
+`measure_a_call` does the same with a shared screen in a call, without a
+media server in between.
+
 ## Browser and transport checks
 
 ```sh
@@ -146,7 +196,8 @@ These examples use POSIX environment assignments. In PowerShell set the
 corresponding process environment variables before the command. Stop other
 development servers on the test ports. The Chromium tests cover contact
 confirmation, friends-only entry, public and approved viewers, removal,
-source changes, chat and native interoperability. Firefox and WebKit run
+source changes, chat, a small screen, a blocked clipboard, Esc closing one layer
+at a time and native interoperability. Firefox and WebKit run
 admission tests. If WebRTC is unavailable, the WebKit test checks the
 unsupported message. Record that result separately from media delivery.
 
@@ -158,6 +209,25 @@ builds and decoders compete for resources. Run the full eight-hour
 [native endurance test](NATIVE.md) without a duration override. Record
 memory, handles or file descriptors, CPU and decoding progress once a minute.
 Inspect growth after warm-up and require clean expiry at both endpoints.
+
+## Look at the web app
+
+Tests find a control that is missing, not one that is cut off. After a change to a
+screen or to `web/src/styles`, look at it in a window of 1280 by 800 and in one of
+390 by 844 with touch. Use disposable profiles and a local server.
+
+1. The first run, `/welcome`, and Home with a request that waits for you.
+   A link into a group and one for a device, each also after it was used.
+2. A channel with unread messages, a picture, the member list and a search.
+   Give one person and one channel a long name.
+3. A call without a screen, with your own share and with two watched screens.
+4. The settings of the app and of a group, down to their last row.
+5. A room as its host and as a guest, with the chat open, paused and closed.
+
+Repeat with the keyboard alone, with the browser's text size at 24 pixels, and with
+the server stopped. Every word has to be readable and every control within reach.
+One fact has one sign, so a label must never contradict another one. Nobody else
+is shown as online or offline while the server does not answer.
 
 ## Desktop acceptance
 
@@ -220,7 +290,14 @@ cargo build --locked -p clarity-server
 cargo test --locked -p clarity-desktop --bin clarity-gui linked_desktops_sync -- --ignored
 ```
 
-Both readers must see the post, read marker, edit and deletion. The
+In the same way, follow an invitation and the code of a device from the button that
+copies them to the group and to the list of devices:
+
+```sh
+cargo test --locked -p clarity-desktop --bin clarity-gui a_link_brings_in_a_friend -- --ignored
+```
+
+In the first test, both readers must see the post, read marker, edit and deletion. The
 linked reader keeps its draft until revocation. Alert requests must
 move from the primary to the linked reader and back to the primary
 without replaying old activity. The test withholds linked desktop frames
@@ -230,8 +307,9 @@ suppression and lock-screen visibility separately on installed clients.
 
 Use an unlocked Windows desktop with Explorer running and notifications
 allowed for the tray checks. The menu test invokes the real popup via
-Windows accessibility and verifies Pause and Resume in a temporary
-profile. With alerts off, neither action should be present. The delivery
+Windows accessibility and verifies that **Notify me of new messages** pauses
+and resumes in a temporary profile. With alerts off, the choice should not be
+there. The delivery
 test starts the sibling debug server on loopback with a temporary database
 and minimizes a small eframe window. A third identity posts to two linked
 readers. The primary must request the first notice. After it goes quiet,

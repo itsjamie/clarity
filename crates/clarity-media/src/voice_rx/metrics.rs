@@ -10,6 +10,8 @@ pub struct ScreenStats {
     /// Use the actual count for recovery. A slow screen can advance
     /// even when its displayed frame rate rounds to zero.
     pub decoded_frames: u32,
+    /// Nobody looks, so frames are left undecoded.
+    pub unseen: bool,
     pub fps: u32,
     pub kbps: u32,
     pub loss: Option<PacketLoss>,
@@ -187,6 +189,7 @@ impl Interval {
             width: self.width,
             height: self.height,
             decoded_frames: self.frames,
+            unseen: false,
             fps: (self.frames as f64 / seconds).round() as u32,
             kbps: (self.bytes as f64 * 0.008 / seconds).round() as u32,
             loss: PacketLoss::new(self.lost, self.expected),
@@ -249,6 +252,7 @@ mod tests {
                 width: 640,
                 height: 360,
                 decoded_frames: 48,
+                unseen: false,
                 fps: 24,
                 kbps: 40,
                 loss: PacketLoss::new(0, 10),

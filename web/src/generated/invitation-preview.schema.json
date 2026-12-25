@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "InvitationPreview",
+  "description": "What everybody with a code that works may know about the group. Any other\ncode gets a 404 with `ErrorCode::InvitationNotFound`. Servers from before\nthis request answer 404 with another error, and the code may still work.",
+  "type": "object",
+  "properties": {
+    "from": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "full": {
+      "type": "boolean"
+    },
+    "group": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "members": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "id",
+    "group",
+    "members",
+    "full"
+  ]
+}

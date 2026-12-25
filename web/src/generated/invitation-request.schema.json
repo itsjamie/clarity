@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "InvitationRequest",
+  "description": "Asks where an invitation leads, before there is an identity. It is the\nbody of `POST /api/v1/groups/invitation`, so no address holds the code.",
+  "type": "object",
+  "properties": {
+    "code": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "code"
+  ]
+}
