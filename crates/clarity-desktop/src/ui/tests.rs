@@ -44,8 +44,9 @@ const CLICKABLE: [(&str, Role, Clickable); 9] = [
         })
     }),
     ("Mentions", Role::RadioButton, |ui| {
-        let options = [(0, "All"), (1, "Mentions")];
-        segmented(ui, &PAL, "Notify me about", &options, 0).is_some()
+        // With no choice yet, Tab goes to the first segment.
+        let options = [(0, "Mentions"), (1, "All")];
+        segmented(ui, &PAL, "Notify me about", &options, -1).is_some()
     }),
     ("Copy link", Role::Button, |ui| {
         CopyButton::new("Copy link", "https://clarity.example")
@@ -78,9 +79,9 @@ fn a_click_enter_and_space_each_use_a_control_once() {
         let mut bench = Bench::new(0, counting(control));
         bench.click(name);
         assert_eq!(bench.state, 1, "a click on {name}");
-        while bench.focused() != name {
-            bench.key(Key::Tab);
-        }
+        bench.wait(2.1); // Copy buttons have their usual names again.
+        bench.key(Key::Tab);
+        assert_eq!(bench.focused(), name);
         for key in [Key::Enter, Key::Space] {
             bench.state = 0;
             bench.key(key);
@@ -696,6 +697,87 @@ fn tab_stays_in_a_popover_and_arrows_move_a_slider() {
     assert_eq!(bench.focused(), "Microphone");
 }
 
+const PANELS: [(u8, &str); 3] = [(0, "Chat"), (1, "People"), (2, "Stats")];
+
+fn panel_picker(ui: &mut Ui, panel: &mut u8) {
+    Button::neutral("Before").show(ui, &PAL);
+    if let Some(next) = segmented(ui, &PAL, "Panel", &PANELS, *panel) {
+        *panel = next;
+    }
+    Button::neutral("After").show(ui, &PAL);
+}
+
+#[test]
+fn tab_stops_once_on_the_current_segment_and_arrows_choose_within_it() {
+    let mut bench = Bench::new(1, panel_picker);
+    for name in ["Before", "People", "After"] {
+        bench.key(Key::Tab);
+        assert_eq!(bench.focused(), name);
+    }
+    bench.keys(Modifiers::SHIFT, Key::Tab);
+    assert_eq!(bench.focused(), "People");
+    for (key, choice) in [
+        (Key::ArrowRight, 2),
+        (Key::ArrowDown, 0),
+        (Key::ArrowLeft, 2),
+        (Key::ArrowUp, 1),
+        (Key::Home, 0),
+        (Key::End, 2),
+    ] {
+        bench.key(key);
+        bench.step(vec![]);
+        let name = PANELS[choice].1;
+        assert_eq!(bench.focused(), name, "{key:?}");
+        assert_eq!(bench.get(name).on, Some(true));
+        assert_eq!(bench.ring(), Some(bench.get(name).rect.expand(2.0)));
+    }
+    bench.key(Key::Tab);
+    assert_eq!(bench.focused(), "After");
+    bench.assert_no_id_clash();
+}
+
+#[test]
+fn a_screen_reader_can_reach_each_member_of_a_named_segmented_control() {
+    let mut bench = Bench::new(1, panel_picker);
+    let group = bench.get_as(Role::RadioGroup, "Panel").id;
+    let members = PANELS.map(|(_, name)| bench.get_as(Role::RadioButton, name).id);
+    let mut output = bench
+        .ctx
+        .run_ui(Default::default(), |ui| panel_picker(ui, &mut 1));
+    output.textures_delta.clear();
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let (_, node) = tree.nodes.iter().find(|(id, _)| *id == group).unwrap();
+    assert_eq!(node.children(), members);
+
+    bench.focus("Stats");
+    bench.step(vec![]);
+    assert_eq!(bench.focused(), "Stats");
+    assert_eq!(bench.state, 1, "focus alone leaves the choice in place");
+    bench.key(Key::Space);
+    assert_eq!(bench.state, 2);
+    bench.invoke("People");
+    assert_eq!(bench.state, 1);
+    bench.click("Chat");
+    assert_eq!(bench.state, 0);
+}
+
+#[test]
+fn a_segmented_control_keeps_the_arrow_keys_inside_a_popover() {
+    let mut bench = Bench::new(0, |ui, panel| {
+        let open = Button::neutral("View").show(ui, &PAL);
+        popover(ui, &PAL, &open, 310.0, |ui| panel_picker(ui, panel));
+    });
+    bench.key(Key::Tab);
+    bench.key(Key::Enter);
+    bench.key(Key::Tab);
+    assert_eq!(bench.focused(), "Chat");
+    bench.key(Key::ArrowDown);
+    assert_eq!(bench.focused(), "People");
+    assert_eq!(bench.state, 1);
+    bench.key(Key::Tab);
+    assert_eq!(bench.focused(), "After");
+}
+
 #[test]
 fn a_select_takes_a_new_choice_from_the_keyboard() {
     let mut bench = Bench::new(1, |ui, choice: &mut i32| {
@@ -758,6 +840,66 @@ fn a_slider_leaves_a_value_between_two_steps_alone_until_it_is_moved() {
     bench.key(Key::Tab);
     bench.key(Key::ArrowRight);
     assert_eq!(bench.state, (55.0, 1));
+}
+
+#[test]
+fn home_and_end_seek_to_the_exact_edges_of_a_clip_and_keep_the_cursor_there() {
+    let mut bench = Bench::new(1.0, |ui, seconds| {
+        ui.set_max_width(180.0);
+        seek_bars(ui, &PAL, ("Position", ""), &[], seconds, 6.25);
+        Button::neutral("Play").show(ui, &PAL);
+        for key in [Key::Home, Key::End, Key::ArrowDown, Key::ArrowUp] {
+            assert!(
+                !ui.input(|input| input.key_pressed(key)),
+                "{key:?} reached chat"
+            );
+        }
+    });
+    bench.key(Key::Tab);
+    for (key, at) in [
+        (Key::ArrowDown, 0.0),
+        (Key::End, 6.25),
+        (Key::ArrowUp, 6.25),
+        (Key::Home, 0.0),
+        (Key::ArrowDown, 0.0),
+        (Key::ArrowUp, 1.0),
+    ] {
+        bench.key(key);
+        assert_eq!(bench.state, at);
+        assert_eq!(bench.focused(), "Position");
+    }
+    bench.key(Key::Tab);
+    assert_eq!(bench.focused(), "Play");
+}
+
+#[test]
+fn disabled_sliders_ignore_even_an_accessibility_request_already_on_its_way() {
+    use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+    let mut bench = Bench::new((50.0, true), |ui, (level, enabled)| {
+        ui.add_enabled_ui(*enabled, |ui| {
+            slider(ui, &PAL, "Level", level, 0.0..=100.0, 5.0, "");
+        });
+    });
+    let request = |action| {
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node: bench.get("Level").id,
+            data: (action == Action::SetValue).then_some(ActionData::NumericValue(40.0)),
+        })
+    };
+    let events = [Action::Increment, Action::Decrement, Action::SetValue].map(request);
+    bench.state.1 = false;
+    for event in &events {
+        bench.step(vec![event.clone()]);
+        assert_eq!(bench.state.0, 50.0);
+        assert!(!bench.get("Level").enabled);
+    }
+    bench.state.1 = true;
+    for (event, expected) in events.into_iter().zip([55.0, 50.0, 40.0]) {
+        bench.step(vec![event]);
+        assert_eq!(bench.state.0, expected);
+    }
 }
 
 #[test]
@@ -1653,6 +1795,35 @@ fn rows_bench() -> Bench<Vec<&'static str>> {
 }
 
 #[test]
+fn keyboard_focus_reveals_clipped_room_details_even_when_the_name_fits() {
+    const ABOUT: &str = "At the Saturday movie night";
+    for below in [true, false] {
+        let mut bench = Bench::new((), move |ui, ()| {
+            ui.set_max_width(116.0);
+            let row = NavRow::new("Dan");
+            let row = if below {
+                row.subtitle(ABOUT)
+            } else {
+                row.caption(ABOUT)
+            };
+            row.show(ui, &PAL);
+        });
+        assert_eq!(bench.shortened(), [ABOUT]);
+        let revealed = |bench: &Bench<_>| {
+            let row = bench.get("Dan").rect;
+            bench
+                .texts()
+                .iter()
+                .any(|(text, rect, _)| text == ABOUT && !row.intersects(*rect))
+        };
+        assert!(!revealed(&bench));
+        bench.key(Key::Tab);
+        bench.step(vec![]);
+        assert!(revealed(&bench), "room details below the name: {below}");
+    }
+}
+
+#[test]
 fn row_controls_show_on_hover_without_moving_anything() {
     let mut bench = rows_bench();
     assert!(!bench.has("Call general"));
@@ -1752,6 +1923,34 @@ fn rows_stand_equally_far_apart_whatever_they_show() {
         }
     });
     bench.assert_no_id_clash();
+}
+
+#[test]
+fn the_current_row_has_its_own_mark_even_with_the_focus_on_another_row() {
+    let mut bench = Bench::new("Home", |ui, active| {
+        for name in ["Home", "Friends"] {
+            NavRow::new(name).selected(name == *active).show(ui, &PAL);
+        }
+    });
+    bench.key(Key::Tab);
+    bench.key(Key::Tab);
+    let friends = bench.get("Friends").rect;
+    for current in ["Home", "Friends"] {
+        bench.state = current;
+        bench.step(vec![]);
+        let marks: Vec<_> = bench
+            .boxes()
+            .into_iter()
+            .filter(|shape| shape.fill == PAL.accent)
+            .collect();
+        assert_eq!(marks.len(), 1);
+        let mark = marks[0].rect;
+        assert!(bench.get(current).rect.contains_rect(mark));
+        assert!(mark.right() < bench.text(current).left());
+        assert!(contrast(marks[0].fill, PAL.raised) >= 3.0);
+        assert_eq!(friends, bench.get("Friends").rect);
+        assert_eq!(bench.ring(), Some(friends.shrink(2.0)));
+    }
 }
 
 #[test]
@@ -2163,6 +2362,39 @@ fn search_empties_with_its_button_and_keeps_focus() {
 }
 
 #[test]
+fn a_pasted_secret_can_be_cleared_from_the_finder_without_opening_a_result() {
+    let mut bench = Bench::new(("abc123".to_owned(), 0), |ui, (query, changes)| {
+        let names = ("Search", "Find a place or person");
+        let field = finder_field(ui, &PAL, query, names, true);
+        *changes += u32::from(field.changed());
+    });
+    let field = bench.get("Search").rect;
+    let clear = bench.get("Clear search");
+    assert_eq!(clear.rect.size(), Vec2::splat(32.0));
+    assert!(field.contains_rect(clear.rect));
+    assert!(
+        bench
+            .texts()
+            .iter()
+            .all(|(text, ..)| !text.contains("abc123"))
+    );
+    bench.key(Key::Tab);
+    bench.key(Key::Tab);
+    assert_eq!(bench.focused(), "Clear search");
+    bench.key(Key::Enter);
+    bench.step(vec![]);
+    assert_eq!(bench.state, (String::new(), 1));
+    assert!(!bench.has("Clear search"));
+    assert_eq!(bench.get("Search").rect, field);
+    assert_eq!(bench.focused(), "Search");
+    bench.write("mara");
+    bench.step(vec![]);
+    bench.click("Clear search");
+    assert_eq!(bench.state, (String::new(), 3));
+    assert_eq!(bench.focused(), "Search");
+}
+
+#[test]
 fn a_field_keeps_focus_when_something_appears_above_it() {
     let mut bench = Bench::new((false, String::new()), |ui, (more, text)| {
         if *more {
@@ -2195,11 +2427,74 @@ fn the_line_around_a_field_can_be_seen_on_every_surface() {
     boxes.retain(|shape| shape.fill == PAL.input);
     assert_eq!(boxes.len(), 3);
     // The fill of a box ends where its own line begins.
+    let editable = boxes.remove(0).stroke;
+    assert_eq!(editable.width, 1.0);
     let line = egui::Stroke::new(1.0, PAL.border);
     assert!(boxes.iter().all(|shape| shape.stroke == line), "{boxes:?}");
     for surface in [PAL.panel, PAL.window, PAL.card, PAL.raised] {
+        let outline = contrast(surface.blend(editable.color), surface);
+        assert!(outline >= 3.0, "{outline} on {surface:?}");
         let seen = contrast(surface.blend(PAL.border), surface);
         assert!(seen > 1.2, "{seen} on {surface:?}");
+    }
+}
+
+#[test]
+fn the_message_box_shows_focus_even_while_the_message_is_too_long() {
+    for wrong in [false, true] {
+        let mut bench = Bench::new(false, move |ui, writes| {
+            let below = ui.painter().add(egui::Shape::Noop);
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(260.0, COMPOSER));
+            message_box(ui, &PAL, below, rect, wrong, *writes);
+        });
+        let idle = bench.boxes()[0].clone();
+        bench.state = true;
+        bench.step(vec![]);
+        let active = bench.boxes()[0].clone();
+        assert_eq!(idle.rect, active.rect);
+        assert!(active.stroke.width > idle.stroke.width);
+        assert_eq!(
+            active.stroke.color,
+            if wrong { PAL.red } else { PAL.accent }
+        );
+        for line in [idle.stroke, active.stroke] {
+            assert!(contrast(PAL.window.blend(line.color), PAL.window) >= 3.0);
+        }
+    }
+}
+
+#[test]
+fn switches_sliders_and_selections_have_visible_edges_at_rest() {
+    let bench = Bench::new((), |ui, ()| {
+        switch_row(ui, &PAL, false, "Mute", "");
+        slider(ui, &PAL, "Volume", &mut 0.0, 0.0..=100.0, 5.0, "0%");
+        segmented(ui, &PAL, "Panel", &PANELS, 0);
+        IconButton::new(Icon::Mic, "Mic")
+            .pressed(true)
+            .show(ui, &PAL);
+    });
+    let boxes = bench.boxes();
+    let track = |height| {
+        boxes
+            .iter()
+            .find(|shape| shape.rect.height() == height)
+            .unwrap()
+            .fill
+    };
+    for color in [track(20.0), track(4.0)] {
+        for surface in [PAL.window, PAL.panel, PAL.card, PAL.raised] {
+            assert!(
+                contrast(surface.blend(color), surface) >= 3.0,
+                "{color:?} on {surface:?}"
+            );
+        }
+    }
+    assert!(contrast(track(20.0), PAL.text_bright) >= 3.0);
+    for (name, background) in [("Chat", PAL.input), ("Mic", PAL.raised)] {
+        let rect = bench.get(name).rect;
+        let selected = boxes.iter().find(|shape| shape.rect == rect).unwrap();
+        let edge = background.blend(selected.stroke.color);
+        assert!(contrast(edge, background) >= 3.0, "{name}");
     }
 }
 
@@ -2300,6 +2595,26 @@ fn a_code_is_shown_whole_where_there_is_no_room_for_its_icon() {
     let (whole, text) = shown(400.0);
     assert!(whole > text + 12.0, "there is room for the icon");
     assert_eq!(shown(whole - 4.0), (whole - 4.0, text));
+}
+
+#[test]
+fn the_copy_target_includes_the_space_around_a_friend_code() {
+    let mut bench = Bench::new((), |ui, ()| {
+        ui.add_space(8.0);
+        copy_text(ui, &PAL, "Copy friend code", "clr-9QF2-NKD7");
+    });
+    let target = bench.get("Copy friend code").visible;
+    assert!(target.height() >= 24.0);
+    let icon = bench
+        .boxes()
+        .into_iter()
+        .find(|shape| shape.brush.is_some())
+        .expect("copy icon at rest")
+        .rect;
+    assert!(target.expand(0.5).contains_rect(icon));
+    assert!(icon.left() > bench.text("clr-9QF2-NKD7").right());
+    bench.click_at(target.center_bottom() - vec2(0.0, 1.0));
+    assert_eq!(bench.copied(), Some("clr-9QF2-NKD7"));
 }
 
 #[test]

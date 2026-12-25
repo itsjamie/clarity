@@ -15,6 +15,25 @@ on the previous display if it is still connected.
 The tests `the_zoom_says_when_the_window_has_no_room_for_it` and
 `a_window_comes_back_where_it_was` cover these settings.
 
+## Keyboard and touch
+
+On the desktop, Tab enters a group of choices once. Arrow keys change the
+choice and Home and End go to the first and last available options. In a
+browser, **Skip to content** moves past the sidebar. Search stays available
+above the desktop browser's list of channels or settings.
+
+On a phone, the welcome page waits for a tap before opening the keyboard.
+The friend code and its Copy button can use separate lines. When larger text
+would crowd the bottom tabs, they use two rows. In a conversation, Return
+adds a line on touch screens. On a computer, Shift+Return adds a line and
+Return sends. If a message being answered changes, the composer explains how
+to keep the draft and cancel the reply.
+
+When a browser shows a shared screen, focus the picture and press Enter to
+zoom, use the arrow keys to move around, and press Enter again to return.
+Shift+Enter points at the center of the view. The **Move panel** menu puts
+floating chat in any corner without dragging it over the room controls.
+
 ## Fix first
 
 | The review asked for | What the apps do now | Tests |
@@ -29,8 +48,8 @@ The tests `the_zoom_says_when_the_window_has_no_room_for_it` and
 | --- | --- | --- |
 | Windows setup | One window says what Clarity needs, who makes it and how large it is, and asks before it downloads anything. An existing copy can be chosen instead. A download goes on where it stopped, and only the expected file is run. Every problem has a way on. | `a_failure_in_any_step_asks_what_to_do`, `a_dropped_download_continues_where_it_stopped`, `only_the_expected_file_may_run`, `every_problem_offers_a_way_on_and_never_downloads_what_is_here` |
 | First run | "What should we call you?" and Continue in both apps. The desktop also asks for the link that a friend sent, and goes where it leads. It asks for no server that it knows, and tells guests that a room link opens in the browser. | `the_first_run_goes_on_without_a_link_where_the_server_is_known`, `the_first_run_points_at_what_is_missing_until_it_changes`, "says who sees the name before asking for it" |
-| Home and navigation | Home shows who waits for an answer, what goes on right now, what is unread, and ways to start something, in this order. The explanations leave when there is something to show. | `home_starts_with_who_waits_for_an_answer_and_takes_it_there`, `home_puts_what_is_meant_for_you_first_and_counts_what_does_not_fit`, "search opens a channel, and Home and a room return to it" |
-| Command palette | It finds groups, channels, people, rooms, settings and commands, and names the group of each channel. A pasted link or code shows what it is and joins nothing by itself. | `it_finds_places_people_settings_and_commands_by_name`, `a_pasted_group_code_is_shown_for_review_and_joins_nothing_by_itself`, "misplaced room links stay out of group commands and searched codes wait for review" |
+| Home and navigation | Requests come first, followed by current activity, unread conversations and ways to start something. **Show more** reveals conversations after the first eight. Mentions and direct messages come first. | `home_starts_with_who_waits_for_an_answer_and_takes_it_there`, `home_puts_mentions_and_direct_messages_first_and_can_open_the_rest`, "a keyboard can skip the sidebar and return from search without losing its place" |
+| Command palette | Search finds places, people and commands. Clear returns focus to the field. Cancel closes the search. A pasted link or code waits for review. On phones, searching for **Create a room** explains that sharing requires a computer. | `it_finds_places_people_settings_and_commands_by_name`, `a_pasted_group_code_is_shown_for_review_and_joins_nothing_by_itself`, "touch search opens the right general and keeps Send above a visual keyboard" |
 | Friends and requests | Friends counts the requests and has the field for a code, the requests and the friends on one page. Replacing an identity is in Settings, says what is lost and starts at Cancel. | `a_friend_is_added_by_code_with_a_name_and_the_cursor_waits_for_the_next`, "admits a selected friend after mutual contact confirmation", "identity replacement is isolated in Settings and defaults to Cancel" |
 | Group discovery | "Add a group" starts with the field for an invitation. A page of its own says who invited you and to which group before you join. Creating a group stands beside the field for people who may. Whoever may not reads that a link from a friend gets them in, and nothing about keys. | `an_invitation_is_pasted_reviewed_and_used_without_the_mouse`, `whoever_may_not_create_a_group_reads_how_they_get_into_one`, "create a group, join from another profile and revoke live access" |
 | Group chat and direct messages | Messages of one person within five minutes stand together, days are divided, and times are local. A request for a conversation says who asks and from where, and can be accepted, declined or blocked before anything opens. | "groups messages of one person within five minutes", `messages_restart_sender_at_local_midnight_unread_or_five_minutes`, `direct_request_offers_block_before_consent_and_chat_opens_only_after_accepting`, "direct chat needs consent, survives offline delivery and closes on either block" |
@@ -38,7 +57,7 @@ The tests `the_zoom_says_when_the_window_has_no_room_for_it` and
 | Create, join and busy | Whatever would end a call or a room asks first, and a no leads back to where somebody was. | `every_way_into_a_room_asks_before_the_call_ends`, `every_way_into_a_call_asks_before_a_watched_room_is_left`, "guest setup puts access, profile and Create room above the fold" |
 | Source picker and Quick Share | Screens and windows are apart, sound is chosen in the same place, and the sentence under the title says who will see it. Nothing starts without a press on Start sharing. Quick Share says in its settings and in its notice that anybody with the link can watch, and the tray icon stops it. | `failed_replacement_preserves_the_active_name_until_an_applied_swap_or_stop`, `windows_tray_stops_sharing_without_copying_the_link_or_closing_the_room` (by hand) |
 | Empty, ready and picking | A page without a room offers to open or to join one. An open room starts with Share screen and says who could watch. Cancelling the choice of a source leaves the room as it was. | `without_a_room_the_keyboard_can_open_or_join_one`, `the_keyboard_opens_it_and_leaves_without_a_capture`, "waits for the picker of the browser" |
-| Guest join, approval and idle | "Waiting to be let in" with Cancel, then "Waiting for Mara to share". Requests stand in a row above the picture and never cover it; more than three become one line. On the desktop they also show on every other page and in a notice of the system. | `every_state_of_a_watched_room_says_one_thing_and_offers_what_applies`, `whoever_asks_to_come_in_is_seen_from_every_page_and_answered_on_home`, "a guest can cancel a pending request without creating an identity", "puts more than three into one line, with a list on request" |
+| Guest join, approval and idle | Guests can cancel while waiting. Requests appear above the picture. More than three collapse into one line. Requests without a proven friend code say **Unverified**. Both answers describe who is asking, even when names match. Hosts can also answer from desktop Home. | `a_screen_reader_hears_who_is_at_the_door_before_the_answers`, `whoever_asks_to_come_in_is_seen_from_every_page_and_answered_on_home`, "a guest can cancel a pending request without creating an identity", "distinguishes people with the same name on both admission controls" |
 | Live presenter and theatre | The header names what is shared and how many people are here. Quality has a button of its own. A source without sound says what helps. | "names what is shared without the internal id of the browser", "shows once per source, and only while sound is wanted", "tells who was the first to see the screen, for as long as it gets through" |
 | Viewer and chat | Chat has one button with a count of what was not seen. Fit, Fill and actual size stay, and a click on the picture goes to actual size and back. | "counts what was said while the chat was out of sight, until it is shown", "goes to actual size with a press, and back to where it was with the next", `a_click_on_the_picture_zooms_and_with_the_pointer_shows_the_place` |
 | Diagnostics and Room | People says in words how each connection is. Stats holds the measurements and the report, which leaves out names and secrets. | `technical_facts_are_in_stats_and_access_is_in_the_details`, `reports_keep_metrics_without_viewer_names_peer_ids_or_room_codes`, "is everything that is measured together", "keeps diagnostic codes while removing free-form errors and nested identities" |

@@ -3,9 +3,9 @@
  * its id, because results move while the palette is open. When the selected
  * one is gone, the first one takes its place. Join enters link entry, which is
  * also where the palette starts when something asks for a link.
- * Rejection preserves the input until the next edit. Back resets search.
- * Closing the overlay discards the entire state. Link entry never retains a
- * search selection. */
+ * Rejection preserves the input until the next edit. Clear edits the current
+ * field to empty. Back resets search from nested link entry. Cancel closes
+ * the overlay and discards its state. Link entry never retains a selection. */
 export type Palette =
   | { kind: 'search'; query: string; selected?: string }
   | { kind: 'link' | 'invalid'; query: string };

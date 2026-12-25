@@ -93,6 +93,15 @@ impl<'a> Caller<'a> {
             friend: code.is_some_and(|code| names.is_contact(code)),
         }
     }
+
+    /// What distinguishes callers with the same name when answering a request.
+    pub fn detail(&self) -> &'a str {
+        match self.code {
+            _ if self.friend => "Friend",
+            Some(code) => code,
+            None => Self::UNKNOWN,
+        }
+    }
 }
 
 /// Anyone can type any name, so whoever this app knows goes by the name they have here.

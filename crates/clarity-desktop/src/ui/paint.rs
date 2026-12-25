@@ -158,6 +158,12 @@ pub(crate) fn text_at(ui: &Ui, left_top: Pos2, text: Arc<Galley>) {
     ui.painter().galley(left_top, text, color);
 }
 
+/// The outline of something editable. It must still be visible against the lightest menu,
+/// unlike a divider or the line around a read-only code.
+pub(super) fn input_edge(pal: &Palette) -> Color32 {
+    pal.text_faint.gamma_multiply(0.9)
+}
+
 /// The box of a text field, a segmented control or a code to copy, darker than what is around it.
 /// Fill and line are one shape, because then the line lies on what is around the box. On the dark
 /// fill it would come out in the color of a card, where nobody could see it.
@@ -251,6 +257,16 @@ pub(crate) fn finish(ui: &Ui, response: Response) -> Response {
 /// for everyone who uses a screen reader.
 pub(crate) fn describe(response: &Response, write: impl FnOnce(&mut accesskit::Node)) {
     response.ctx.accesskit_node_builder(response.id, write);
+}
+
+/// egui marks every choice as toggled. Assistive technology recognizes a list option by its
+/// selection state, including the options that aren't selected.
+pub(super) fn list_option(response: &Response, selected: bool) {
+    describe(response, |node| {
+        node.set_role(accesskit::Role::ListBoxOption);
+        node.clear_toggled();
+        node.set_selected(selected);
+    });
 }
 
 /// The same for everything in `ui` together: a dialog, a menu. Call it when `ui` has its content.

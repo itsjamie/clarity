@@ -200,6 +200,11 @@ The MSIX starts the launcher, which finds GStreamer and starts the desktop with 
 `SettingsPlace` remembers the section while the app runs, and the screen that
 Settings was opened from. Back and Esc return there once.
 
+**Unread on Home, both clients** (`home.rs`, `features/shell/lib/unread-list-machine.ts`)
+
+- `UnreadList` starts in `Summary` on each visit. It shows up to eight conversations, with mentions and direct messages first. **Show more** switches to `Expanded` and **Show fewer** returns to `Summary`. Neither state is terminal.
+- The button stays after the eighth row so Tab reaches the first additional conversation. The roster supplies the rows and counts in both states. Reading a message elsewhere updates the list immediately. Leaving Home discards the choice.
+
 **What may start: `decide`, `Starting`, `Leaving`** (`state.rs`)
 - `decide(role, call, start)` is the only policy, and it is pure. It answers Proceed, Show, Refuse or Ask.
   - A hosted room that is still running refuses another room, because that would strand its viewers. A call may follow it once the user agrees to close it. Going back into a room that you left counts as opening one.
@@ -323,7 +328,7 @@ Settings was opened from. Back and Esc return there once.
 
 **Overlays: `Overlay`** (`state.rs`)
 - `Overlay`: one at a time, `None | Palette | Create | Join | Elsewhere | Busy | Leave | SourcePicker | ReplaceIdentity | RenameFriend | RemoveFriend`.
-  - Editing a palette query resets the highlighted row. Arrows move within the filtered list. The highlight belongs to what the row stands for, so it moves along when the list is sorted anew, and goes to the first row when its own is gone. It follows the pointer only while that moves. Enter activates only an existing result.
+  - Editing a palette query resets the highlighted row. Arrows move within the filtered list. The highlight belongs to what the row stands for, so it moves along when the list is sorted anew, and goes to the first row when its own is gone. It follows the pointer only while that moves. With focus in the field, Enter activates only an existing result. **Clear search** empties the field and returns focus there. **Cancel** and Esc close the palette.
   - The palette reads a pasted link, the code of an invitation or of another device, or a friend code as its first result and does nothing before that is picked. Even then it only opens the page or sheet that asks, because joining tells the group about you, and a linked device can do everything there.
   - `Join { draft, wrong }` takes the same. The link of a room is joined from here, and the rest leads to where it is asked about. `wrong` says that the draft can't be read, until it changes. `pasted.rs` reads links and codes for every field, and hides the ones that let somebody in like a password.
   - `Elsewhere(link)` explains a link of another server. An invitation can open in the browser. **Use** its server goes to the address in Settings, where nothing changes before **Connect**.
@@ -536,14 +541,15 @@ A screen looks and works the same in a room and in a call. `screen_tools.rs` has
 **The viewer's picture: `Picture`, `ViewerSound`, `Framing`** (`features/viewer/components/*-machine.ts`)
 - `Picture`: `waiting → showing { width, height }`, with `held` while the browser wants a press before it plays. Only a frame of the stream it holds makes a picture. Events of another stream change nothing.
 - `ViewerSound`: `on | muted | blocked`, each with its volume. `blocked` is the browser's doing. It is offered as "Turn on sound" and never saved as a choice.
-- `Framing`: `fit | fill | actual { zoom, from }`. A press on the picture goes to `actual` and the next one goes back to where it came from.
+- `Framing`: `fit | fill | actual { zoom, from }`. A press on the picture goes to `actual` and the next one goes back to where it came from. With the picture focused, Enter or Space presses the center of the visible picture. Arrow keys pan in actual size. Shift+Enter places a marker at the center.
 
 **The room page: `StageView`, `StageBar`, `RoomPanelState`, `ChatFollow`** (`components/room/*-machine.ts`)
 - Presenter and viewer share these. The page keeps one of each and drops them on leaving.
 - `StageView`: `page | theatre | fullscreen { back }`. The browser decides about full screen, and `entered` and `left` report what it did.
 - One Esc closes one layer: a menu or dialog, then a panel over the picture, then theatre.
 - `StageBar`: `shown { since } | hidden`, for the controls over the picture in theatre and full screen. Only the timer of the current `since` hides them, and not while the pointer, the keyboard or an open menu uses them. A tap on the picture shows or hides them. Each screen that you watch in a call has one of its own. It counts only what happens on that picture, and the tools leave with the pointer. While that screen has no picture, because it is paused or on its way, they stay.
-- `RoomPanelState`: `resting | called | dismissed`, with the tab. Beside or below the stage it shows by itself. As a drawer or a card over the picture it waits to be called. A change of layout ends `called`.
+- While Pointer is active, taps place markers and the viewer controls stay visible so Pointer can be turned off.
+- `RoomPanelState`: `resting | called | dismissed`, with the tab. Beside or below the stage it shows by itself. As a drawer or a card over the picture it waits to be called. A change of layout ends `called`. The toggle stays available after a resize, including on phones. Where the floating card has room to move, dragging and the **Move panel** menu both keep it above the controls.
 - Its `read` is the last chat entry that was on screen. Only a visible chat moves it, and never back. Later messages from others count toward the badge.
 - `ChatFollow`: `following | reading { seen }`. While someone reads further up, new messages do not move the list and count on "Jump to latest".
 - The session's `ChatLog` owns the unsent draft, so it survives a closed panel. A new session starts without it.
@@ -590,9 +596,11 @@ A screen looks and works the same in a room and in a call. `screen_tools.rs` has
 
 **Shell overlay, search and room creation: `ShellOverlay`, `Palette`, `CreateRoomFormState`** (`features/shell/lib/overlay-machine.ts`, `features/shell/lib/palette-machine.ts`, `features/room-creation/components/create-room-form-machine.ts`)
 - One overlay at a time: `none | palette { entry } | create-room | add-friend { code }`. `entry` says whether the search opens for words, or for a link or a code. `code` is a friend code that was pasted into the search. Only an identity can ask somebody, so without one every way to add a friend leads to the first run instead, and a room doesn't offer it. While one of the two dialogs is open, the shortcuts for the search, the other dialog and other pages do nothing.
-- Inside the search, `Palette` moves from `search` to `link`. An `invalid` link stays editable. Back and Esc clear the link and return to `search`, or close a search that was opened for a link. The selection is the ID of a result, because results move while the search is open. When that one is gone, the first one takes its place. Closing discards the query.
+- Inside the search, `Palette` moves from `search` to `link`. An `invalid` link stays editable. Clear edits the current field to empty and focuses it. Back and Esc clear the link and return to `search`, or close a search that was opened for a link. **Cancel** closes either view. The selection is the ID of a result, because results move while the search is open. When that one is gone, the first one takes its place. Closing discards the query.
+- Phones and tablets omit **Create a room** from the suggested actions. Searching for it explains that sharing requires a computer.
 - What the search lists is worked out each time (`palette-items.ts`) and kept nowhere. Before anything is typed, that is where you were last, what is new, people, the rooms and calls that go on, and actions. Each stands there once, and the place on screen not at all. After a reload nothing knows where you were, and your groups take that part. A pasted link, the code of an invitation or a friend code is the only result. So is the short code of another device as that one shows it, and in any other form where a link is asked for. A link for another server opens there, in a new tab. Nobody is taken out of a room: the search says to leave it first.
 - The form runs `editing → submitting → created`, and `created` is final, so it closes its dialog. Closing the dialog before that gives up the request. The server may still make the room, but nothing opens it or keeps its secret, and it expires unused.
+- A friends-only room requires at least one selected, confirmed friend. If a selected friend is no longer confirmed when someone accepts **Leave call**, `selectionChanged` keeps the form in `editing` and asks them to review the list. The call stays connected and creating the room requires a new submission.
 
 **First run: `Onboarding`** (`features/shell/lib/onboarding-machine.ts`)
 - States: `naming { failure } → creating → done`. A failure returns to `naming` with the reason. `done` shows the friend code before Home. Someone with an identity never enters it, unless nobody asked them for a name yet (`isIntroduced`). Someone who is on another device already goes to `/link` from here.
@@ -944,6 +952,7 @@ turned down.
 - A recording and a file on its way go with the page. `GroupsSession` has the browser ask before that.
 - The editor is `reading | editing { original, typed, body, failure } | saving { original, typed, body } | retired { typed }`. `typed` is what the text field shows, with the names of people, and `body` is the same for the server, with their friend codes. It moves to another message only while nothing was typed.
 - A page with another revision of the message, or without it where the history would show it, ends the edit. `retired` keeps the text to copy until dismissed, unless the message already reads as intended. The results of a search, and a history that begins after the message, tell nothing about it, so the edit stays open and the conversation offers the way back to it. A reply follows the same rule (`unchanged` in `channel-machine.ts`).
+- If the original changed or disappeared, the composer keeps the draft and blocks sending until **Cancel reply**, even for a file alone. The voice recorder warns that sending will post the recording on its own, so the microphone can finish its usual cleanup.
 
 **Reactions to a message: `ReactionState`** (`features/groups/session/reaction-machine.ts`)
 

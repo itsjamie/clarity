@@ -97,7 +97,7 @@ fn directs(
         match groups.connection() {
             Connection::Connecting => skeleton(ui, pal, 3),
             _ if groups.loaded() => {
-                sidebar_note(ui, pal, "Start one from a friend or group member.")
+                sidebar_note(ui, pal, "Choose a friend or group member to message.")
             }
             _ => sidebar_note(ui, pal, "Not available right now."),
         }

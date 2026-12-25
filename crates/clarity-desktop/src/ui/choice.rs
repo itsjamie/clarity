@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use egui::{
-    Color32, CornerRadius, FontFamily, FontId, Galley, Key, Pos2, Rect, Response, Sense, Stroke,
+    CornerRadius, FontFamily, FontId, Galley, Key, Modifiers, Pos2, Rect, Response, Sense, Stroke,
     StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, accesskit, pos2, text::LayoutJob, vec2,
 };
 
@@ -11,6 +11,7 @@ use super::{
     layer,
     menu::{self, MenuItem, Shape, tooltip},
     paint::{self, Look},
+    place,
 };
 use crate::{
     color_emoji,
@@ -38,9 +39,8 @@ pub(super) fn paint_switch_at_end(ui: &Ui, pal: &Palette, row: Rect, on: bool, u
 fn paint_switch(ui: &Ui, pal: &Palette, rect: Rect, on: bool, response: &Response) {
     let look = Look::of(ui, response);
     let slide = paint::ease(ui, response.id.with("on"), on);
-    let off = pal.text_dim.gamma_multiply(0.42);
-    let track = off.lerp_to_gamma(pal.accent, slide);
-    let track = paint::lighten(track, 0.12 * look.hover);
+    let track = pal.text_faint.lerp_to_gamma(pal.accent, slide);
+    let track = paint::lighten(track, 0.06 * look.hover);
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(10), track);
     let knob = 7.0 + if look.pressed { 0.6 } else { 0.0 };
@@ -129,10 +129,27 @@ impl Words {
 
 /// Two to four exclusive options where seeing all of them helps. Returns a new choice. `name` says
 /// what is being chosen, for assistive technology. In a justified layout it fills the width.
+/// Tab visits the group once, on the current choice or the first one if none is selected. Arrows
+/// cycle through the choices. Home and End select the first and last options.
 pub fn segmented<T: PartialEq + Copy>(
     ui: &mut Ui,
     pal: &Palette,
     name: &str,
+    options: &[(T, &str)],
+    current: T,
+) -> Option<T> {
+    // A real parent in the accessibility tree, so the choices belong to their named group.
+    let group = ui.scope(|ui| segments(ui, pal, options, current));
+    let enabled = ui.is_enabled();
+    group
+        .response
+        .widget_info(|| WidgetInfo::labeled(WidgetType::RadioGroup, enabled, name));
+    group.inner
+}
+
+fn segments<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    pal: &Palette,
     options: &[(T, &str)],
     current: T,
 ) -> Option<T> {
@@ -153,15 +170,16 @@ pub fn segmented<T: PartialEq + Copy>(
         (widest + 2.0 * BUTTON_PADDING).min(most)
     };
     let size = vec2(part * count + 2.0 * INSET, HEIGHT);
-    let (rect, group) = ui.allocate_exact_size(size, Sense::hover());
+    let (_, outer) = ui.allocate_space(size);
+    let rect = ui.layout().align_size_within_rect(size, outer);
+    let group = ui.unique_id();
     let enabled = ui.is_enabled();
-    group.widget_info(|| WidgetInfo::labeled(WidgetType::RadioGroup, enabled, name));
     ui.painter().add(paint::well(pal, rect, pal.border));
 
     let selected = options.iter().position(|(option, _)| *option == current);
     if let Some(index) = selected {
         let slide = ui.ctx().animate_value_with_time(
-            group.id.with("thumb"),
+            group.with("thumb"),
             index as f32,
             ui.style().animation_time,
         );
@@ -170,16 +188,27 @@ pub fn segmented<T: PartialEq + Copy>(
             thumb,
             CornerRadius::same(CONTROL_RADIUS - 2),
             paint::lighten(pal.raised, 0.06),
-            Stroke::new(1.0, pal.border),
+            Stroke::new(1.0, pal.text_faint),
             StrokeKind::Inside,
         );
     }
-    let mut picked = None;
+    let (stop, moved) = segment_keys(ui, options.len(), selected);
+    let mut picked = moved
+        .filter(|index| Some(*index) != selected)
+        .map(|index| options[index].0);
     for (index, (option, label)) in options.iter().enumerate() {
         let on = selected == Some(index);
         let place = segment(rect.shrink(INSET), part, index as f32);
-        let response = ui.interact(place, group.id.with(index), Sense::click());
+        let sense = if index == stop {
+            Sense::click()
+        } else {
+            Sense::CLICK
+        };
+        let response = ui.interact(place, group.with(index), sense);
         response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, on, *label));
+        if enabled {
+            paint::describe(&response, |node| node.add_action(accesskit::Action::Focus));
+        }
         let look = Look::of(ui, &response);
         let color = if on {
             pal.text_bright
@@ -200,6 +229,43 @@ pub fn segmented<T: PartialEq + Copy>(
         }
     }
     picked
+}
+
+/// One Tab stop, but a screen reader can still point to any segment without selecting it.
+/// Choose the stop before laying out the buttons so that the new one gets the ring in this pass.
+fn segment_keys(ui: &Ui, count: usize, selected: Option<usize>) -> (usize, Option<usize>) {
+    let id = |index: usize| ui.unique_id().with(index);
+    let here = ui.memory(|memory| (0..count).find(|index| memory.has_focus(id(*index))));
+    let requested = ui.input(|input| {
+        (0..count)
+            .find(|index| input.has_accesskit_action_request(id(*index), accesskit::Action::Focus))
+    });
+    let stop = requested.or(here).or(selected).unwrap_or(0);
+    if here.is_none()
+        || !ui.is_enabled()
+        || !ui.input(|input| input.focused)
+        || !ui.memory(|memory| memory.allows_interaction(ui.layer_id()))
+    {
+        return (stop, None);
+    }
+    let previous = stop.checked_sub(1).unwrap_or(count - 1);
+    let next = (stop + 1) % count;
+    let moved = place::moves_to(
+        ui,
+        &[
+            (Key::ArrowRight, next),
+            (Key::ArrowDown, next),
+            (Key::ArrowLeft, previous),
+            (Key::ArrowUp, previous),
+            (Key::Home, 0),
+            (Key::End, count - 1),
+        ],
+    );
+    if let Some(index) = moved {
+        ui.memory_mut(|memory| memory.request_focus(id(index)));
+        ui.ctx().request_repaint();
+    }
+    (moved.unwrap_or(stop), moved)
 }
 
 fn segment(track: Rect, part: f32, index: f32) -> Rect {
@@ -350,10 +416,8 @@ fn choose<T: PartialEq, L: AsRef<str>>(
     menu::show(ui, pal, trigger, &shape, |ui| {
         for (option, label) in options() {
             let on = option == *current;
-            let item = MenuItem::new(label.as_ref())
-                .checked(on)
-                .role(accesskit::Role::ListBoxOption)
-                .show(ui, pal);
+            let item = MenuItem::new(label.as_ref()).checked(on).show(ui, pal);
+            paint::list_option(&item, on);
             if on {
                 layer::with(ui.ctx(), |stack, _| {
                     stack.offer_focus(item.layer_id, item.id);
@@ -407,7 +471,7 @@ pub(crate) fn select_trigger(
     }
 }
 
-/// An amount, such as a volume. Left and Right change it by one step while it has focus. `text` is
+/// An amount, such as a volume. Arrows move one step, Home and End go to the limits. `text` is
 /// the value in words for assistive technology, for example "80%". Fills the width it is given.
 pub fn slider(
     ui: &mut Ui,
@@ -431,7 +495,7 @@ pub fn slider(
     let knob = pos2(track.left() + track.width() * share, track.center().y);
     let painter = ui.painter();
     let whole = track.expand2(vec2(KNOB, 0.0));
-    painter.rect_filled(whole, 2, pal.text_dim.gamma_multiply(0.42));
+    painter.rect_filled(whole, 2, pal.text_faint);
     if share > 0.0 {
         let filled = Rect::from_min_max(whole.min, pos2(knob.x, whole.bottom()));
         painter.rect_filled(filled, 2, pal.accent);
@@ -440,7 +504,7 @@ pub fn slider(
         knob,
         KNOB + look.hover * 0.8,
         pal.text_bright,
-        Stroke::new(1.0, Color32::from_black_alpha(60)),
+        Stroke::new(1.0, pal.page),
     );
     let ring = Rect::from_center_size(knob, egui::Vec2::splat(2.0 * KNOB));
     paint::focus_ring(ui, ring, KNOB, &response);
@@ -460,30 +524,62 @@ pub(super) fn slides(
 ) {
     let (least, most) = (*range.start(), *range.end());
     let before = *value;
+    let enabled = response.enabled();
+    if enabled {
+        *value = slide_to(ui, response, track, before, range, step);
+        if *value != before {
+            response.mark_changed();
+            // The spoken value comes from the owner, which sees the change on the next pass.
+            ui.ctx().request_repaint();
+        }
+    }
+
+    response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*value), name));
+    paint::describe(response, |node| {
+        node.set_min_numeric_value(f64::from(least));
+        node.set_max_numeric_value(f64::from(most));
+        node.set_numeric_value_step(f64::from(step));
+        node.set_value(text);
+        if enabled {
+            node.add_action(accesskit::Action::Increment);
+            node.add_action(accesskit::Action::Decrement);
+            node.add_action(accesskit::Action::SetValue);
+        }
+    });
+}
+
+fn slide_to(
+    ui: &Ui,
+    response: &Response,
+    track: Rect,
+    before: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+) -> f32 {
+    let (least, most) = (*range.start(), *range.end());
+    let mut value = before;
     if let Some(at) = response.interact_pointer_pos() {
         let share = (at.x - track.left()) / track.width().max(1.0);
-        *value = least + share.clamp(0.0, 1.0) * (most - least);
+        value = least + share.clamp(0.0, 1.0) * (most - least);
     }
     if response.has_focus() {
-        // Keeps the arrows for this control instead of moving focus with them.
-        ui.memory_mut(|memory| {
-            memory.set_focus_lock_filter(
-                response.id,
-                egui::EventFilter {
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    ..Default::default()
-                },
-            );
+        // A timeline can sit inside chat. Each key should seek or move to another message, never both.
+        let arrows = ui.input_mut(|input| {
+            let mut count = |key| input.count_and_consume_key(Modifiers::NONE, key) as f32;
+            let up = count(Key::ArrowRight) + count(Key::ArrowUp);
+            let down = count(Key::ArrowLeft) + count(Key::ArrowDown);
+            value += (up - down) * step;
+            if input.consume_key(Modifiers::NONE, Key::Home) {
+                value = least;
+            }
+            if input.consume_key(Modifiers::NONE, Key::End) {
+                value = most;
+            }
+            up + down > 0.0
         });
-        layer::with(ui.ctx(), |stack, _| stack.keep_arrows());
-        let steps = ui.input(|input| {
-            let count = |key| input.num_presses(key) as f32;
-            count(Key::ArrowRight) + count(Key::ArrowUp)
-                - count(Key::ArrowLeft)
-                - count(Key::ArrowDown)
-        });
-        *value += steps * step;
+        if arrows {
+            place::keep_arrows(ui);
+        }
     }
     use accesskit::Action::{Decrement, Increment, SetValue};
     let id = response.id;
@@ -491,7 +587,9 @@ pub(super) fn slides(
         let set = input
             .accesskit_action_requests(id, SetValue)
             .filter_map(|request| match request.data {
-                Some(accesskit::ActionData::NumericValue(value)) => Some(value as f32),
+                Some(accesskit::ActionData::NumericValue(value)) if value.is_finite() => {
+                    Some(value as f32)
+                }
                 _ => None,
             })
             .last();
@@ -501,24 +599,12 @@ pub(super) fn slides(
             set,
         )
     });
-    *value = set.unwrap_or(*value) + (up - down) * step;
-    // A value between two steps stays as it is until someone moves it.
-    if *value != before {
-        *value = ((*value / step).round() * step).clamp(least, most);
+    value = set.unwrap_or(value) + (up - down) * step;
+    // Keep the exact endpoint even if a clip ends between two steps. A value in between
+    // stays as it is until someone moves it.
+    if value == before || value <= least || value >= most {
+        value.clamp(least, most)
+    } else {
+        (least + ((value - least) / step).round() * step).clamp(least, most)
     }
-    if *value != before {
-        response.mark_changed();
-    }
-
-    let enabled = ui.is_enabled();
-    response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*value), name));
-    paint::describe(response, |node| {
-        node.set_min_numeric_value(f64::from(least));
-        node.set_max_numeric_value(f64::from(most));
-        node.set_numeric_value_step(f64::from(step));
-        node.set_value(text);
-        node.add_action(Increment);
-        node.add_action(Decrement);
-        node.add_action(SetValue);
-    });
 }

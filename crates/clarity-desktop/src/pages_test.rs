@@ -601,7 +601,7 @@ const NOTHING_ELSE: &str =
 #[test]
 fn home_says_that_nothing_is_going_on_only_when_it_knows() {
     const QUIET: &str = "It's quiet right now. Open rooms, calls and new messages show up here.";
-    const NEW: &str = "What your friends are up to shows up here. Start with one of these.";
+    const NEW: &str = "Your friends' rooms, calls and messages will appear here.";
     let mut bench = window(NORMAL);
     // Alone in a call. Nobody would call that quiet.
     bench.scene("quiet.groups.read.call-alone.home");
@@ -806,7 +806,7 @@ fn the_time_that_a_left_room_has_counts_down_by_itself() {
 }
 
 #[test]
-fn home_puts_what_is_meant_for_you_first_and_counts_what_does_not_fit() {
+fn home_puts_mentions_and_direct_messages_first_and_can_open_the_rest() {
     let mut bench = window(NORMAL);
     bench.scene("groups.flood.home");
     let conversations = bench.groups().conversations();
@@ -824,14 +824,39 @@ fn home_puts_what_is_meant_for_you_first_and_counts_what_does_not_fit() {
         .filter(|seen| (top..end).contains(&seen.rect.top()))
         .collect();
     rows.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
-    assert_eq!(rows.len(), 8);
+    let more = format!("Show {} more conversations", all - 8);
+    let fewer = "Show fewer conversations";
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[8].name, more);
     // Mentions and direct messages lead. Those have no name of their own here.
     for (yours, row) in yours.iter().zip(&rows) {
         let name = yours.name.as_deref();
         assert!(name.is_none_or(|name| row.name == name), "{}", row.name);
     }
-    let more = format!("{} more in your groups and direct messages.", all - 8);
-    assert!(bench.has(&more), "{:?}", bench.names());
+    bench.focus(&more);
+    bench.key(Key::Enter);
+    bench.settle();
+    assert_eq!(bench.focused(), fewer);
+    let top = bench.get(fewer).rect.bottom();
+    let end = bench.get("Start something").rect.top();
+    let rest: Vec<_> = bench
+        .seen()
+        .filter(|seen| seen.control && Part::Page.holds(seen))
+        .filter(|seen| (top..end).contains(&seen.rect.top()))
+        .map(|seen| seen.name.clone())
+        .collect();
+    assert_eq!(rest.len(), all - 8);
+    bench.invoke(fewer);
+    bench.settle();
+    assert!(bench.has(&more));
+    bench.invoke(&more);
+    bench.settle();
+    bench.key(Key::Tab);
+    bench.settle();
+    assert!(rest.iter().any(|name| name == bench.focused()));
+    bench.key(Key::Enter);
+    bench.settle();
+    assert_eq!(bench.state().home_unread, crate::home::UnreadList::Summary);
 }
 
 #[test]
@@ -1288,12 +1313,31 @@ fn whoever_has_only_a_link_lands_in_front_of_the_group() {
 }
 
 #[test]
+fn the_smallest_window_shows_the_first_run_action_without_scrolling() {
+    let size = vec2(940.0, 480.0);
+    let window_rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+    for scene in ["onboarding", "onboarding-known"] {
+        let mut bench = window(size);
+        bench.scene(scene);
+        for control in ["Your name", FIRST_LINK, "Continue"] {
+            let rect = bench.get(control).rect;
+            assert!(
+                window_rect.contains_rect(rect),
+                "{scene} {control}: {rect:?}"
+            );
+        }
+        bench.enter();
+        bench.assert_wrong("Enter a name to continue.");
+        assert!(window_rect.contains_rect(bench.get("Continue").rect));
+    }
+}
+
+#[test]
 fn the_first_run_goes_on_without_a_link_where_the_server_is_known() {
     let mut bench = window(SMALL);
     bench.scene("onboarding-known");
     bench.write("Robin");
-    bench
-        .text("From a friend or another device of yours. Without it you start on clarity.example.");
+    bench.text("Optional. Leave blank to connect to clarity.example.");
     bench.click(FIRST_LINK);
     bench.write("https://rooms.example");
     assert_eq!(bench.draft(FIRST_LINK), "https://rooms.example");

@@ -76,6 +76,8 @@ export interface PaletteSources {
   controls?: { deafened: boolean; microphone?: 'on' | 'off'; share?: 'on' | 'off' };
   /** A room uses the page for itself, so its search has no places to go to. */
   room?: { id: string };
+  /** A phone can open the explanation of sharing, but can only watch. */
+  watchOnly?: boolean;
 }
 
 /** Everything to find and do, with the last visited places first, then those
@@ -202,7 +204,9 @@ function actions(sources: PaletteSources): PaletteItem[] {
     { id: 'settings', icon: 'settings', label: 'Settings', keys: shortcutKeys('settings'), action: { kind: 'page', path: '/settings' } },
   ];
   return [
-    ...items.map((item): PaletteItem => ({ ...item, part: 'action' })),
+    ...items.map((item): PaletteItem => sources.watchOnly && item.action.kind === 'create-room'
+      ? { ...item, context: 'Requires a computer', keys: undefined }
+      : { ...item, part: 'action' }),
     ...(alone ? [] : [
       { id: 'home', icon: 'home', label: 'Home', action: { kind: 'page', path: '/' } },
       { id: 'friends', icon: 'people', label: 'Friends', action: { kind: 'page', path: '/friends' },

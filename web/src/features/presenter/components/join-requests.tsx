@@ -51,17 +51,20 @@ export function JoinRequests({
           {people.map((person) => {
             const name = viewerName(person);
             const busy = answered.has(person.peerId);
+            // Two people can choose the same name. Identify each at the point of decision.
+            const identity = person.friendCode ? `Friend code ${person.friendCode}` : 'Unverified. Anyone with the link can ask, under any name.';
             return (
               <li key={person.peerId}>
                 <Avatar name={name} size={32} />
                 <p>
                   <strong title={name}>{name}</strong>
-                  <span>{person.friendCode ? `wants to join · ${person.friendCode}` : 'wants to join'}</span>
+                  <span>{person.friendCode ? `wants to join · ${person.friendCode}` : 'wants to join · Unverified'}</span>
                 </p>
                 <Button
                   variant="ghost"
                   disabled={!connected || busy}
                   aria-label={`Decline ${name}`}
+                  aria-description={identity}
                   onClick={() => onDecline(person.peerId)}
                 >
                   Decline
@@ -72,6 +75,7 @@ export function JoinRequests({
                   busy={busy}
                   disabled={!connected || full}
                   aria-label={`Let in ${name}`}
+                  aria-description={identity}
                   onClick={() => onLetIn(person.peerId)}
                 >
                   Let in

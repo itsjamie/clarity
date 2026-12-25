@@ -184,6 +184,30 @@ describe.each([['wide', WIDE], ['phone', PHONE]])('A server without groups (%s)'
   });
 });
 
+describe('Unread on Home', () => {
+  it.each([WIDE, PHONE])('keeps mentions first and lets you read past the summary at %s', async size => {
+    setMedia(size);
+    const channels = Array.from({ length: 9 }, (_, index) => text('c' + index, 'chat-' + index, { unread: 1 }));
+    channels.push(text('mentioned', 'plans', { mentions: 1, unread: 1 }));
+    await open('/', [{ ...crew, channels }], { c8: [] });
+    const list = () => within(screen.getByRole('region', { name: 'Unread' }));
+    const more = () => list().getByRole('button', { name: 'Show 2 more conversations', expanded: false });
+    expect(list().getAllByRole('button')[0]).toHaveAccessibleName('plans');
+    expect(list().queryByRole('button', { name: 'chat-8' })).toBeNull();
+    press(more());
+    const fewer = list().getByRole('button', { name: 'Show fewer conversations', expanded: true });
+    expect(fewer).toHaveFocus();
+    expect(list().getByRole('button', { name: 'chat-8' })).toBeVisible();
+    press(fewer);
+    expect(more()).toHaveFocus();
+    expect(list().queryByRole('button', { name: 'chat-8' })).toBeNull();
+    press(more());
+    press(list().getByRole('button', { name: 'chat-8' }));
+    await calm();
+    expect(writer('#chat-8')).toBeVisible();
+  });
+});
+
 describe('A muted conversation', () => {
   const muted = { notificationMode: 'muted', unread: 12, mentions: 1 } as const;
   const said = 'Muted, 12 unread, 1 mention';
@@ -508,6 +532,45 @@ describe('A connection that is lost', () => {
 });
 
 describe('Search', () => {
+  it.each(['/', '/friends', '/groups', '/settings/privacy'])('can skip the sidebar or search without leaving %s', async path => {
+    await open(path, [crew], { t: [] });
+    press(button('Skip to content'));
+    expect(screen.getByRole('main')).toHaveFocus();
+    const trigger = button('Search');
+    expect(trigger).toHaveAttribute('aria-keyshortcuts', 'Control+K');
+    trigger.focus();
+    press(trigger);
+    expect(screen.getByRole('combobox', { name: 'Search' })).toHaveFocus();
+    press(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    expect(trigger).toHaveFocus();
+    expect(window.location.pathname).toBe(path);
+  });
+
+  it('clears a query or a rejected link and returns to search without a keyboard', async () => {
+    setMedia(PHONE, TOUCH);
+    await open('/', [crew]);
+    press(button('Search'));
+    const field = screen.getByRole('combobox', { name: 'Search' });
+    fireEvent.change(field, { target: { value: 'not a match' } });
+    expect(field).toHaveAccessibleDescription(/Nothing matches/);
+    press(button('Clear search'));
+    expect(field).toHaveValue('');
+    expect(field).toHaveFocus();
+    press(screen.getByRole('option', { name: 'Join with a link or code' }));
+    const link = screen.getByRole('combobox', { name: 'Link or code' });
+    fireEvent.change(link, { target: { value: 'bad link' } });
+    fireEvent.keyDown(link, { key: 'Enter' });
+    expect(link).toBeInvalid();
+    press(button('Clear link or code'));
+    expect(link).toBeValid();
+    expect(link).toHaveValue('');
+    expect(link).toHaveFocus();
+    press(button('Back to search'));
+    expect(screen.getByRole('combobox', { name: 'Search' })).toHaveFocus();
+    press(button('Cancel'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
   it.each(['/', '/friends', '/groups', '/settings/about', '/settings/privacy'])('opens a conversation picked on %s', async path => {
     await open(path, [crew, books], { t: [], n: [message('1', { body: 'Fresh' })], u: [] });
     fireEvent.keyDown(search('new'), { key: 'Enter' });

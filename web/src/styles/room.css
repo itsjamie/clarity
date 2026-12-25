@@ -100,7 +100,9 @@
   grid-area: notices;
   display: grid;
   gap: 8px;
+  max-height: 44cqh;
   padding: 8px 12px;
+  overflow: auto;
 }
 
 .room-notices:empty { display: none; }
@@ -130,23 +132,33 @@
 
 .room-bar {
   grid-area: bar;
-  padding: 11px 12px 12px;
+  padding: 11px 12px max(12px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--clarity-border);
 }
 
+/* Keep related controls together. A zoomed or touch-sized bar can need a second row,
+   particularly when theatre adds Chat and Theatre beside Stop. */
 .room-bar__controls {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  column-gap: 8px;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .room-bar__controls > div {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
   min-width: 0;
 }
+
+.room-bar__controls > div:empty { display: none; }
+.room-bar__controls .ui-icon-button { width: min(44px, var(--ui-md)); height: min(44px, var(--ui-md)); }
+.room[data-stage="page"] .room-bar__controls > div:last-child { margin-left: auto; }
+.room[data-panel="below"] .room-bar { padding-bottom: 12px; }
 
 /* As wide as the controls, which never get wider for it. */
 .room-bar__note { display: flex; align-items: center; gap: 8px; width: 0; min-width: 100%; }
@@ -165,6 +177,8 @@
   background: var(--clarity-panel);
 }
 
+.room-panel__actions { display: flex; gap: 4px; }
+
 /* Over the stage only. What needs an answer above it and the controls below it stay in reach. */
 .room[data-panel="drawer"] .room-panel {
   z-index: 2;
@@ -178,16 +192,23 @@
   from { opacity: 0; translate: 16px 0; }
 }
 
-/* Upright on a phone everything stands in one column, and the picture is as wide as the screen.
- * When many ask to join, the stage gives way before the chat does. */
+/* Leave space for both the picture and the composer. At very large text sizes the whole column
+   can scroll, with the live controls pinned above the lower edge. */
 .room[data-panel="below"] {
   grid-template:
     "header" auto
-    "notices" auto
-    "stage" minmax(0, auto)
+    "notices" max-content
+    "stage" minmax(min(72px, 18%), auto)
     "bar" auto
-    "panel" minmax(min(208px, 40%), 1fr)
+    "panel" minmax(max(7.5rem, min(208px, 40%)), 1fr)
     / minmax(0, 1fr);
+  overflow-y: auto;
+}
+
+.room[data-panel="below"][data-picture] .room-bar {
+  position: sticky;
+  bottom: 0;
+  background: var(--clarity-window);
 }
 
 .room[data-panel="below"] .room-panel {
@@ -196,7 +217,11 @@
   border-left: 0;
 }
 
-.room[data-panel="below"][data-picture] .room-stage {
+/* The picture suggests a height but lets the row shrink. A fixed aspect ratio on the stage
+   itself would put the video over the controls when a notice takes some of the space. */
+.room[data-panel="below"][data-picture] .room-stage::before {
+  content: "";
+  grid-area: 1 / 1;
   width: 100%;
   aspect-ratio: var(--room-picture);
   max-height: 42cqh;
@@ -211,16 +236,20 @@
   grid-template:
     "notices" auto
     "stage" minmax(0, 1fr)
+    "bar" auto
     / minmax(0, 1fr);
   background: var(--clarity-stage);
 }
 
+/* The picture runs behind the controls. A floating panel can only move in the area above them. */
+.room:not([data-stage="page"])[data-picture] .room-stage { grid-row: 2 / -1; }
+
 .room:not([data-stage="page"]) .room-bar {
   z-index: 2;
-  grid-area: stage;
   place-self: end center;
+  min-width: 0;
   max-width: calc(100% - 16px);
-  margin-bottom: 16px;
+  margin-bottom: max(16px, env(safe-area-inset-bottom));
   padding: 8px;
   border: 1px solid var(--clarity-border-strong);
   border-radius: var(--clarity-sheet-radius);
@@ -229,31 +258,44 @@
   transition: opacity 160ms ease-out;
 }
 
-.room:not([data-stage="page"]) .room-bar__controls { column-gap: 16px; }
+.room:not([data-stage="page"]) .room-bar__controls { column-gap: 16px; justify-content: center; }
+.room:not([data-stage="page"]) .room-bar__controls > div { justify-content: center; }
 
 /* It stays reachable for the keyboard, and shows itself again when focus arrives. */
 .room[data-bar-hidden] { cursor: none; }
 .room[data-bar-hidden] .room-bar:not(:has(:focus-visible)) { opacity: 0; pointer-events: none; }
 
-.room[data-panel="card"] .room-panel {
-  position: absolute;
-  right: clamp(8px, var(--card-right, 16px), calc(100% - 308px));
-  bottom: clamp(8px, var(--card-bottom, 88px), calc(100% - 208px));
+.room-card-area {
+  position: relative;
   z-index: 3;
-  grid-template-rows: auto minmax(0, 1fr);
-  height: min(420px, calc(100% - 104px));
+  grid-area: stage;
+  pointer-events: none;
+}
+
+.room-card-area .room-panel {
+  --width: min(max(300px, 19rem), 100% - 16px);
+  --height: min(420px, 100% - 16px);
+  position: absolute;
+  right: clamp(8px, var(--card-right, 16px), 100% - var(--width) - 8px);
+  bottom: clamp(8px, var(--card-bottom, 8px), 100% - var(--height) - 8px);
+  width: var(--width);
+  height: var(--height);
   overflow: hidden;
   border: 1px solid var(--clarity-border-strong);
   border-radius: var(--clarity-sheet-radius);
   box-shadow: var(--ui-shadow);
   animation: ui-appear 160ms ease-out;
+  pointer-events: auto;
 }
+
+.room-panel:has(.room-grip) { grid-template-rows: auto minmax(0, 1fr); }
+.room-panel .ui-tabs__list { min-width: 0; overflow-x: auto; }
+.room-panel .ui-tabs__tab { padding-inline: 8px; }
 
 .room-grip {
   display: grid;
   place-items: center;
-  height: 14px;
-  margin-bottom: -6px;
+  height: 24px;
   cursor: grab;
   touch-action: none;
 }
@@ -334,6 +376,7 @@
 }
 
 .room-composer { padding: 8px 12px; }
+.room[data-panel="below"] .room-composer { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
 
 .room-composer__caption {
   margin: 4px 4px 0;
@@ -530,6 +573,11 @@
   height: var(--height);
 }
 
+@media (hover: hover) {
+  .room:not([data-bar-hidden]) .viewer-picture[data-shown]:not([data-covered], [data-pointing]) > video { cursor: zoom-in; }
+  .room:not([data-bar-hidden]) .viewer-picture[data-mode="actual"]:not([data-covered], [data-pointing]) > video { cursor: zoom-out; }
+}
+
 .viewer-picture[data-pointing] > video { cursor: crosshair; touch-action: none; }
 
 .viewer-volume { width: 112px; margin: 0 8px 0 4px; }
@@ -537,18 +585,47 @@
 
 .room-note { color: var(--clarity-text-dim); font-size: var(--ui-text-secondary); }
 
+/* A short window or an on-screen keyboard must not clip the name, privacy note or Join button. */
+.room-stage:has(.join-form) {
+  grid-template-rows: auto;
+  align-content: safe center;
+  overflow-y: auto;
+}
+
 .join-form {
   display: grid;
   gap: 16px;
   place-self: center;
   width: min(360px, 100% - 32px);
   padding-block: 24px;
+  overflow-wrap: anywhere;
 }
 
 .join-form > svg { justify-self: center; color: var(--clarity-text-dim); }
 .join-form > h2 { font-size: var(--ui-text-page); text-align: center; }
 .join-form > h2 + p { margin-top: -12px; color: var(--clarity-text-muted); text-align: center; text-wrap: balance; }
 .join-form > .room-note { text-align: center; text-wrap: balance; }
+
+@container room (min-width: 500px) and (max-height: 480px) {
+  .join-form {
+    grid-template:
+      "title field" auto
+      "about field" 1fr
+      "note join" auto
+      / minmax(0, 1fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 8px 24px;
+    width: min(620px, 100% - 32px);
+    padding-block: 12px;
+  }
+
+  .join-form > svg { display: none; }
+  .join-form > h2 { grid-area: title; text-align: start; }
+  .join-form > h2 + p { grid-area: about; align-self: start; margin: 0; text-align: start; }
+  .join-form > .room-note { grid-area: note; text-align: start; }
+  .join-form > .ui-field { grid-area: field; }
+  .join-form > .ui-button { grid-area: join; }
+}
 
 .name-form {
   display: grid;
@@ -601,31 +678,39 @@
 /* Small windows */
 
 @container room (max-width: 480px) {
-  .room[data-panel] .room-mark { display: none; }
+  .room:has(.room-bar) .room-mark { display: none; }
   /* A phone has its own keys for that. */
   .viewer-volume { display: none; }
-  .room > header .room-theatre { display: none; }
   .room-bar { padding-inline: 8px; }
 
-  .room[data-panel="card"] .room-panel {
+  .room-card-area .room-panel {
     right: 8px;
-    bottom: 80px;
-    left: 8px;
-    width: auto;
-    height: min(320px, calc(100% - 96px));
+    width: calc(100% - 16px);
+    height: min(320px, 100% - 16px);
   }
-
-  .room-grip { display: none; }
 }
 
-@container room (max-width: 360px) {
+/* Before admitting a guest, the presenter needs to see their full name. */
+@container room (max-width: 26rem) {
+  .join-requests li { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .join-requests li > :first-child { display: none; }
-  .join-requests li > p { margin-left: 0; }
+  .join-requests li > p { grid-column: 1 / -1; margin-left: 0; overflow-wrap: anywhere; }
+  .join-requests li > p > * { display: inline; white-space: normal; }
+  .join-requests li > p > span { margin-left: 4px; }
+}
+
+/* When the type is large, keep the action name and give up its icon first. */
+@container room (max-width: 19.5rem) {
+  .room-bar__controls .ui-button--danger:not(.ui-icon-button) { padding-inline: 6px; }
+  .room-bar__controls .ui-button--danger:not(.ui-icon-button) > .ui-icon { display: none; }
 }
 
 /* With an on-screen keyboard open the messages need the space most. */
 @container room (max-height: 520px) {
-  .room[data-panel="below"][data-picture] .room-stage { max-height: 30cqh; }
+  .room[data-panel="below"][data-picture] .room-stage::before { max-height: 30cqh; }
+  .room[data-panel="below"] .ui-tabs__bar { height: max(44px, 2rem); }
+  .room[data-panel="below"] .room-bar { padding-block: 5px 6px; }
+  .room-bar__note:has(button) { margin-bottom: 4px; }
   .room-chat:has(textarea:focus) > .room-chat__guest,
   .room-composer__caption:not([role="alert"]) { display: none; }
 }

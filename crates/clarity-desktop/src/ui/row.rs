@@ -10,7 +10,7 @@ use egui::{
 use super::{
     avatar::{Presence, paint_person},
     button::Size,
-    menu::tooltip,
+    menu::{explained, tooltip},
     paint::{self, Look, line},
     place::{self, Add},
 };
@@ -470,7 +470,8 @@ impl<'a> NavRow<'a> {
         let below = self.paint_fill(ui, pal, rect, look);
         let mut words = rect;
         words.min.x = self.paint_lead(ui, pal, rect, below, look);
-        words.max.x = self.show_end(ui, pal, words, &response, look);
+        let (right, caption_cut) = self.show_end(ui, pal, words, &response, look);
+        words.max.x = right;
         let elided = self.paint_words(ui, pal, words, look);
         let radius = f32::from(CONTROL_RADIUS);
         if marked {
@@ -479,8 +480,12 @@ impl<'a> NavRow<'a> {
             paint::inner_ring(ui, rect, radius, &response);
         }
         let response = paint::finish(ui, response);
-        if elided {
-            tooltip(response, pal, &name, None)
+        if elided || caption_cut {
+            let about = match (self.subtitle, self.caption) {
+                (Some(subtitle), Some(caption)) => Cow::Owned(format!("{subtitle}\n{caption}")),
+                (subtitle, caption) => Cow::Borrowed(subtitle.or(caption).unwrap_or_default()),
+            };
+            explained(response, pal, &name, None, &about)
         } else {
             response
         }
@@ -519,6 +524,12 @@ impl<'a> NavRow<'a> {
         };
         ui.painter()
             .rect_filled(rect, CornerRadius::same(CONTROL_RADIUS), fill);
+        // The current page stays distinct from a hovered or focused neighbor. Leave the
+        // outer two points for the focus ring, and keep the text and icons in their columns.
+        if self.selected == Some(true) && !self.result {
+            let mark = Rect::from_center_size(rect.left_center() + vec2(4.5, 0.0), vec2(3.0, 16.0));
+            ui.painter().rect_filled(mark, 2, pal.accent);
+        }
         below.blend(fill)
     }
 
@@ -567,7 +578,7 @@ impl<'a> NavRow<'a> {
     }
 
     /// Everything after the label: status, caption, badge and trailing controls. `rect` is the row
-    /// without its lead. Returns where the words end.
+    /// without its lead. Returns where the words end and whether the caption was cut.
     fn show_end(
         &mut self,
         ui: &mut Ui,
@@ -575,7 +586,7 @@ impl<'a> NavRow<'a> {
         rect: Rect,
         response: &Response,
         look: Look,
-    ) -> f32 {
+    ) -> (f32, bool) {
         let hovered = ui.rect_contains_pointer(response.rect) || look.hover >= 1.0;
         let reveal = self.trailing.is_some()
             && (self.keep_trailing
@@ -606,6 +617,7 @@ impl<'a> NavRow<'a> {
         } else {
             rect.right() - EDGE
         };
+        let mut caption_cut = false;
         if !reveal || self.keep_trailing {
             let size = badge_size(ui, self.badge, IN_ROW);
             if size.x > 0.0 {
@@ -623,6 +635,7 @@ impl<'a> NavRow<'a> {
                 let font = FontId::new(12.0, FontFamily::Proportional);
                 let room = (right - rect.left()) * 0.5;
                 let caption = line(ui, caption, font, self.quiet(pal), room);
+                caption_cut = caption.elided;
                 let start = right - caption.size().x;
                 paint::put(ui, pos2(start, middle), caption);
                 right = start - EDGE;
@@ -638,10 +651,10 @@ impl<'a> NavRow<'a> {
                 right = used.left() - EDGE;
             }
         }
-        right
+        (right, caption_cut)
     }
 
-    /// The label and the line below it. Returns whether the label is cut.
+    /// The label and the line below it. Returns whether either is cut.
     fn paint_words(&self, ui: &Ui, pal: &Palette, rect: Rect, look: Look) -> bool {
         let (rest, over) = match (self.bright(), self.subtitle, self.faint()) {
             _ if let Some(tone) = self.tone => (tone, tone),
@@ -660,7 +673,7 @@ impl<'a> NavRow<'a> {
         let font = FontId::new(BUTTON_TEXT, family);
         let color = rest.lerp_to_gamma(over, look.hover);
         let you = self.you.then(|| self.quiet(pal));
-        let (label, elided) = person_name(ui, self.label, you, (font, color), room);
+        let (label, mut elided) = person_name(ui, self.label, you, (font, color), room);
         let apart = if self.subtitle.is_some() { 9.0 } else { 0.0 };
         let mut at = rect.left_center() - vec2(0.0, apart);
         for part in label {
@@ -676,6 +689,7 @@ impl<'a> NavRow<'a> {
                 pal.text_muted
             };
             let subtitle = line(ui, subtitle, font, color, room);
+            elided |= subtitle.elided;
             paint::put(ui, rect.left_center() + vec2(0.0, apart), subtitle);
         }
         elided

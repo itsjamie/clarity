@@ -203,7 +203,7 @@ describe('An empty list', () => {
   it('offers the first friend, and says where conversations come from', async () => {
     know([]);
     await openAt('/', crew);
-    expect(sidebar().getByText('Start one from a friend or group member.')).toBeVisible();
+    expect(sidebar().getByText('Choose a friend or group member to message.')).toBeVisible();
     press(sidebar().getByRole('button', { name: 'Add a friend' }));
     expect(screen.getByRole('dialog', { name: 'Add a friend' })).toBeVisible();
   });

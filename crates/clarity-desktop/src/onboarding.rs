@@ -21,14 +21,16 @@ pub fn onboarding(ui: &mut Ui, pal: &Palette, state: &mut AppState) {
     let Mode::FirstRun(step) = state.mode.clone() else {
         return;
     };
+    // Reserve the space for the fields and Continue before sizing the illustration.
+    let compact = ui.available_height() < 540.0;
     centered_column(ui, WIDTH, |ui| {
         ui.spacing_mut().item_spacing.y = 16.0;
         card(ui, pal.card, pal.border_soft, Margin::ZERO, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            welcome(ui, pal);
-            let inside = egui::Frame::NONE.inner_margin(24);
+            welcome(ui, pal, compact);
+            let inside = egui::Frame::NONE.inner_margin(if compact { 16 } else { 24 });
             inside.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 16.0;
+                ui.spacing_mut().item_spacing.y = if compact { 10.0 } else { 16.0 };
                 match step {
                     FirstRun::Name { wrong } => your_name(ui, pal, state, wrong.as_ref()),
                     FirstRun::Code => your_code(ui, pal, state),
@@ -39,29 +41,33 @@ pub fn onboarding(ui: &mut Ui, pal: &Palette, state: &mut AppState) {
 }
 
 /// What this app is, above both steps.
-fn welcome(ui: &mut Ui, pal: &Palette) {
-    const HEIGHT: f32 = 132.0;
-    const EDGE: f32 = 24.0;
+fn welcome(ui: &mut Ui, pal: &Palette, compact: bool) {
+    let (height, edge, top, size) = if compact {
+        (80.0, 16.0, 8.0, 22.0)
+    } else {
+        (132.0, 24.0, 22.0, 28.0)
+    };
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let sentence = "A private place to talk, call and share your screen with friends.";
     response.widget_info(|| {
         let words = format!("{APP}. {sentence}");
         egui::WidgetInfo::labeled(egui::WidgetType::Label, true, words)
     });
-    let art = vec2(360.0, 172.0) * (HEIGHT / 172.0);
+    let art = vec2(360.0, 172.0) * (height / 172.0);
     egui::Image::new(egui::include_image!("../assets/coast.svg"))
         .paint_at(ui, Rect::from_min_size(rect.right_bottom() - art, art));
     let painter = ui.painter();
-    let left = rect.left() + EDGE;
+    let left = rect.left() + edge;
     let name = painter.text(
-        egui::pos2(left, rect.top() + 22.0),
+        egui::pos2(left, rect.top() + top),
         Align2::LEFT_TOP,
         APP,
-        FontId::new(28.0, crate::theme::bold()),
+        FontId::new(size, crate::theme::bold()),
         pal.text_bright,
     );
-    let words = painter.layout(sentence.into(), FontId::proportional(13.5), pal.text, 164.0);
+    let width = rect.width() - art.x - 2.0 * edge;
+    let words = painter.layout(sentence.into(), FontId::proportional(13.5), pal.text, width);
     painter.galley(egui::pos2(left, name.bottom() + 4.0), words, pal.text);
 }
 
@@ -148,10 +154,10 @@ fn about_link(typed: &str, known: Option<&str>) -> String {
         Some(room @ Pasted::Room { .. }) => room.about(""),
         _ => match known {
             Some(known) => format!(
-                "From a friend or another device of yours. Without it you start on {}.",
+                "Optional. Leave blank to connect to {}.",
                 told_apart(known, "")
             ),
-            None => "From a friend, another device of yours, or whoever runs the server.".into(),
+            None => "Paste a group or device link, or enter your server’s address.".into(),
         },
     }
 }
@@ -161,11 +167,11 @@ fn your_code(ui: &mut Ui, pal: &Palette, state: &mut AppState) {
         return;
     };
     title(ui, pal, &format!("Welcome, {}", identity.display_name()));
-    let sentence = "This is your friend code. Friends need it to add you.";
+    let sentence = "Send this code to a friend so they can add you.";
     wrapped(ui, text(sentence, 13.5, pal.text));
     let code = identity.friend_code();
     copy_field(ui, pal, "Copy friend code", &code, Kind::Neutral);
-    let sentence = "You always find it next to your name, at the lower left.";
+    let sentence = "You can copy it again next to your name in the sidebar.";
     note(ui, pal, Tone::Info, sentence);
     let home = Button::primary("Go to Home").size(Size::Large).full_width();
     let home = home.show(ui, pal);

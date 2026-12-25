@@ -683,11 +683,12 @@ fn requests(
                 };
                 let show = if *all { "Hide" } else { "Show" };
                 let ((), button) = place::split(ui, bounds, GAP, everyone, |ui| {
-                    Button::new(show).show(ui, pal)
+                    Button::new(show).about("who wants to join").show(ui, pal)
                 });
                 if button.clicked() {
                     *all = !*all;
                 }
+                describe(&button, |node| node.set_expanded(*all));
                 if !*all {
                     return;
                 }
@@ -768,13 +769,15 @@ fn request_row(
     (can_admit, can_decline): (bool, bool),
     focus: Option<bool>,
 ) -> Option<Answer> {
-    let Caller { name, code, friend } = Caller::new(request, names);
+    let caller = Caller::new(request, names);
+    let detail = caller.detail();
+    let Caller { name, code, friend } = caller;
     let words = |ui: &mut Ui, left: Rect| {
         let mut ui = words_in(ui, left);
         ui::avatar_with(&mut ui, pal, 32.0, name, Presence::None);
         // The name gives way before the rest, which says who this is.
         let rest = match code {
-            None => 90.0,
+            None => 180.0,
             Some(_) if friend => 150.0,
             Some(_) => 210.0,
         };
@@ -787,19 +790,25 @@ fn request_row(
         let asks = ui.add(plain(text("wants to join", 13.5, pal.text_muted)));
         match code {
             _ if friend => {
-                tag(&mut ui, pal, "Friend");
+                tag(&mut ui, pal, detail);
             }
             Some(code) => {
                 ui.add(plain(mono_text(code, 11.5, pal.text_dim)).truncate());
             }
             None => {
-                ui::tooltip(asks, pal, Caller::UNKNOWN, None);
+                let unknown = tag(&mut ui, pal, "Unverified");
+                ui::tooltip(unknown, pal, detail, None);
+                ui::tooltip(asks, pal, detail, None);
             }
         }
     };
     let answers = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let answer = |button: Response, admit| {
+            // Someone with the link can type a friend's name. Make the distinction at each
+            // answer, even when names are clipped or the screen reader skips the row.
+            describe(&button, |node| node.set_description(detail));
+            let button = ui::explained(button, pal, name, None, detail);
             if focus == Some(admit) {
                 button.request_focus();
             }

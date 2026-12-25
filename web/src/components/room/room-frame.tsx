@@ -29,9 +29,10 @@ interface RoomFrameProps {
   picture: { width: number; height: number } | null;
   /**
    * The controls under the stage. `end` holds what stops or leaves. `note` is a sentence about them
-   * until someone dismisses it, and `null` when there is none now.
+   * until someone dismisses it, and `null` when there is none now. Pin the bar while taps
+   * on the picture have another job and can't bring the controls back.
    */
-  bar?: { label: string; note?: BarNote | null; start?: ReactNode; end?: ReactNode } | null;
+  bar?: { label: string; note?: BarNote | null; start?: ReactNode; end?: ReactNode; pinned?: boolean } | null;
   /** The pages of the side panel. Without them there is no panel. */
   panel?: Record<RoomTab, ReactNode> | null;
   /** The stage: the picture, a `StageMessage`, or one over the other. */
@@ -50,7 +51,7 @@ export function RoomFrame({
   const barBox = useRef<HTMLDivElement>(null);
   const finger = useRef(false);
   const [spot, setSpot] = useState<CardSpot | null>(null);
-  const stageBar = useStageBar(!paged && picture !== null, barBox);
+  const stageBar = useStageBar(!paged && picture !== null && !bar?.pinned, barBox);
 
   useKeptFocus(view.root, () => heading.current ?? view.theatreToggle.current);
   // Coming from another page, focus starts at the top of this one.
@@ -63,7 +64,8 @@ export function RoomFrame({
   };
   const toggles = (
     <>
-      {panel && place !== 'below' && <ChatToggle view={view} />}
+      {/* A dismissal survives a resize. Always leave a way to bring the panel back. */}
+      {panel && <ChatToggle view={view} />}
       {view.canTheatre && (
         <IconButton
           ref={view.theatreToggle}
@@ -71,7 +73,6 @@ export function RoomFrame({
           label="Theatre"
           shortcut="T"
           pressed={stage === 'theatre'}
-          className="room-theatre"
           onClick={view.toggleTheatre}
         />
       )}

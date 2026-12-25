@@ -7,6 +7,7 @@ import { Icon } from '@/components/ui/icon';
 import { Said, type Say } from '@/components/ui/said';
 import { Spinner } from '@/components/ui/spinner';
 import type { ChannelMessage, GroupChannel, GroupSnapshot } from '@/generated/protocol';
+import { isComposing } from '@/utils/composition';
 import { onLatest, type ChannelState, type Conversation } from '../../session/channel-machine';
 import { canEdit, type Editor, type Outgoing } from '../../session/drafts-machine';
 import { explain } from '../../session/errors';
@@ -190,7 +191,12 @@ export const History = memo(function History({ group, channel, at, chat, outbox,
       })}>Mark as read</Button>}>
         There are unread messages further up.
       </Banner>}
-      {!latest && query.type === 'searchMessages' && <p className="history__results">Results for “<bdi>{query.query}</bdi>”</p>}
+      <p className={latest ? 'sr-only' : 'history__results'} aria-live="polite" aria-atomic="true">
+        {query.type === 'searchMessages' && <>
+          <span>Results for “<bdi>{query.query}</bdi>”</span>
+          <span>{page.hasOlder && 'At least '}{messages.length} {messages.length === 1 ? 'match' : 'matches'}</span>
+        </>}
+      </p>
       <div className="history__scroll" ref={scroller} onScroll={note}>
         <div className="history__content" data-results={!latest || undefined}>
           {page.hasOlder ? <div className="history__older">
@@ -203,6 +209,7 @@ export const History = memo(function History({ group, channel, at, chat, outbox,
           {!latest && messages.length === 0 && <EmptyState icon="search" title="No messages match">
             Try fewer or other words.</EmptyState>}
           <ol ref={list} className="history__list" aria-label="Messages" data-pointed={pointed || undefined} onKeyDown={event => {
+            if (isComposing(event.nativeEvent)) return;
             point(false);
             if (event.key !== 'Escape') return moveBetween(event);
             event.stopPropagation();

@@ -135,6 +135,8 @@ function ViewerVisit({ roomId, viewerSecret, host, onMessageHost, you, destinati
       picture={watching ? size : null}
       bar={inside ? {
         label: 'Viewing controls',
+        // Taps place markers instead of bringing the controls back. Keep the way to turn it off.
+        pinned: pointing,
         start: watching && (
           <PictureControls
             sound={shared.sound}

@@ -99,13 +99,25 @@ export function ViewerPicture({
     if (!press.current.touch) onFraming({ kind: 'pressed' });
     onFullscreen();
   };
-  const pan = (event: KeyboardEvent<HTMLDivElement>) => {
+  const key = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!usable || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'Enter' || (event.key === ' ' && !event.shiftKey)) {
+      event.preventDefault();
+      if (event.repeat || !video.current) return;
+      const box = event.currentTarget.getBoundingClientRect();
+      const center = framePoint(video.current, mode, box.left + box.width / 2, box.top + box.height / 2);
+      if (!center) return;
+      if (pointing || event.shiftKey) return onPoint(center.x, center.y);
+      if (mode !== 'actual') middle.current = center;
+      return onFraming({ kind: 'pressed' });
+    }
     const direction = ARROWS[event.key];
     if (mode !== 'actual' || !direction) return;
     event.preventDefault();
     const distance = event.shiftKey ? 160 : 48;
     event.currentTarget.scrollBy({
-      left: direction[0] * distance, top: direction[1] * distance, behavior: 'smooth',
+      left: direction[0] * distance, top: direction[1] * distance,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
     });
   };
 
@@ -114,13 +126,18 @@ export function ViewerPicture({
       ref={viewport}
       role="group"
       aria-label="Shared screen"
+      aria-keyshortcuts={usable ? 'Enter Space Shift+Enter' : undefined}
+      aria-description={usable ? [
+        pointing ? 'Press Enter to point at the center of your view.' : 'Press Enter to zoom or go back. Shift+Enter points at the center.',
+        mode === 'actual' && 'Use the arrow keys to move around.',
+      ].filter(Boolean).join(' ') : undefined}
       tabIndex={usable ? 0 : -1}
       className="viewer-picture"
       data-mode={mode}
       data-shown={size ? '' : undefined}
       data-covered={covered || undefined}
       data-pointing={pointing || undefined}
-      onKeyDown={pan}
+      onKeyDown={key}
       onScroll={scrolled}
     >
       <video

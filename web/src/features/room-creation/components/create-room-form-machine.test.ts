@@ -10,6 +10,16 @@ function run(state: CreateRoomFormState, ...events: CreateRoomFormEvent[]): Crea
 }
 
 describe('create-room form machine', () => {
+  it('asks to review a changed selection only before the request goes out', () => {
+    const review = run(EDITING_CREATE_ROOM_FORM, { type: 'selectionChanged' });
+    expect(review).toEqual({ kind: 'editing', error: 'Your friends list changed. Review who can join and try again.' });
+    const submitting = run(review, { type: 'submit' });
+    expect(submitting).toEqual({ kind: 'submitting' });
+    expect(run(submitting, { type: 'selectionChanged' })).toBe(submitting);
+    const created = run(submitting, { type: 'created' });
+    expect(run(created, { type: 'selectionChanged' })).toBe(created);
+  });
+
   it('submits from editing and is created once the room exists', () => {
     expect(run(EDITING_CREATE_ROOM_FORM, { type: 'submit' })).toEqual({ kind: 'submitting' });
     expect(run(EDITING_CREATE_ROOM_FORM, { type: 'submit' }, { type: 'created' })).toEqual({ kind: 'created' });

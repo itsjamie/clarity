@@ -256,14 +256,14 @@ fn plain_enter(event: &Event) -> bool {
 }
 
 /// Draws the box around a field and its buttons where `below` keeps the place for it. Its edge is
-/// red while the text is `wrong` and brighter while somebody writes.
+/// red while the text is `wrong` and thicker while somebody writes, even on an error.
 pub fn message_box(ui: &Ui, pal: &Palette, below: ShapeIdx, rect: Rect, wrong: bool, writes: bool) {
     let edge = match (wrong, writes) {
         (true, _) => pal.red,
-        (false, true) => pal.border_strong,
-        (false, false) => pal.border,
+        (false, true) => pal.accent,
+        (false, false) => super::paint::input_edge(pal),
     };
-    let edge = Stroke::new(1.0, edge);
+    let edge = Stroke::new(if writes { 2.0 } else { 1.0 }, edge);
     let shape = RectShape::new(rect, CARD_RADIUS, pal.input, edge, StrokeKind::Inside);
     ui.painter().set(below, Shape::Rect(shape));
 }

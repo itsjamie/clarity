@@ -23,7 +23,7 @@ export function DirectList() {
   // Why there are none is said where the groups would be.
   if (!known && connection.kind === 'failed') return null;
   return (
-    <NavSection title="Direct messages" note={known && rows.length === 0 && !first && 'Start one from a friend or group member.'}>
+    <NavSection title="Direct messages" note={known && rows.length === 0 && !first && 'Choose a friend or group member to message.'}>
       {!known && <div aria-hidden="true"><Skeleton rows={3} avatar={24} /></div>}
       {first && <NavRow dimmed icon="chat" label="Message a friend" to="/friends" />}
       <DirectRows groups={rows} size={24} />

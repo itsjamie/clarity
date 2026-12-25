@@ -8,7 +8,7 @@
 use std::cmp::Reverse;
 
 use clarity_protocol::{DirectState, links::AppLink};
-use egui::{Event, Frame, Key, Margin, Ui};
+use egui::{Event, Frame, Key, Margin, Ui, vec2};
 
 use crate::chrome::room_state;
 use crate::friends::request_words;
@@ -20,8 +20,8 @@ use crate::pasted::{Pasted, is_secret, origin, told_apart};
 use crate::state::{AppState, Overlay, Screen, Session, SettingsSection};
 use crate::theme::Palette;
 use crate::ui::{
-    Badge, NavRow, Presence, Sheet, finder_field, finder_results, hairline, plain, section, strong,
-    text, wrapped,
+    Badge, Button, NavRow, Presence, Sheet, finder_field, finder_results, hairline, place, plain,
+    section, strong, submitted, text, wrapped,
 };
 
 /// How many places the search offers before anything is typed.
@@ -32,6 +32,7 @@ const UNREAD: usize = 6;
 /// `Debug`.
 #[derive(Clone)]
 enum Pick {
+    Cancel,
     Go(Screen),
     Settings(SettingsSection),
     Create,
@@ -540,18 +541,25 @@ pub fn command_palette(
         ui.spacing_mut().item_spacing.y = 0.0;
         let hint = "Find a place or person, or paste a link or code";
         let hidden = is_secret(query, false);
-        let field = finder_field(ui, pal, query, ("Search", hint), hidden);
-        // Read this first. Asking for the focus back hides that it went.
-        let enter = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-        if enter {
-            field.request_focus();
+        let (_, bar) = ui.allocate_space(vec2(ui.available_width() - 8.0, 52.0));
+        let (field, cancel) = place::ends(
+            ui,
+            bar,
+            |ui| finder_field(ui, pal, query, ("Search", hint), hidden),
+            |ui| Button::ghost("Cancel").shortcut("Esc").show(ui, pal),
+        );
+        if cancel.clicked() {
+            return Some(Pick::Cancel);
         }
+        let enter = submitted(ui, &field);
         hairline(ui, pal);
         let pasted = pasted(query, server);
         let sections = all.sections(query, pasted.as_ref());
         let rows: Vec<&Entry> = sections.iter().flat_map(|(_, rows)| rows.clone()).collect();
+        let focused = field.has_focus();
         let movement = ui.input(|input| match () {
             () if field.changed() => Move::First,
+            () if !focused => Move::Stay,
             () if input.key_pressed(Key::ArrowDown) => Move::Next,
             () if input.key_pressed(Key::ArrowUp) => Move::Previous,
             () => Move::Stay,
@@ -564,7 +572,7 @@ pub fn command_palette(
             at,
             movement,
         };
-        let (clicked, over) = list.show(ui, pal, query, field.id);
+        let (clicked, over) = list.show(ui, pal, query, focused.then_some(field.id));
         // The mark follows the pointer, but only while it moves. A list that
         // changes under a resting one keeps its mark.
         let moves = |event: &Event| matches!(event, Event::PointerMoved(_));
@@ -594,7 +602,7 @@ impl ResultList<'_> {
         ui: &mut Ui,
         pal: &Palette,
         query: &str,
-        field: egui::Id,
+        focused_field: Option<egui::Id>,
     ) -> (Option<Pick>, Option<RowId>) {
         let moved = self.movement != Move::Stay;
         let (mut clicked, mut over) = (None, None);
@@ -609,9 +617,11 @@ impl ResultList<'_> {
                     section(ui, pal, title, |_| {});
                 }
                 for entry in rows {
-                    let here = index == self.at;
-                    let row = result(ui, pal, entry, here);
-                    if here {
+                    // Tab can take the keyboard to Clear or Cancel. Only the control
+                    // that would act on Enter gets the ring and active descendant.
+                    let field = focused_field.filter(|_| index == self.at);
+                    let row = result(ui, pal, entry, field.is_some());
+                    if let Some(field) = field {
                         if moved && index > 0 {
                             row.scroll_to_me(None);
                         }
@@ -684,6 +694,7 @@ fn nothing(ui: &mut Ui, pal: &Palette, query: &str) {
 fn go(state: &mut AppState, groups: &mut Groups, pick: Pick) {
     state.close_overlay();
     match pick {
+        Pick::Cancel => return,
         Pick::Go(screen) => return state.go(screen),
         Pick::Settings(section) => return state.open_settings(section),
         Pick::Create => return state.open_create(),

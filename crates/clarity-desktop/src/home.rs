@@ -19,7 +19,7 @@ use crate::state::{AppState, JoinRequest, Role, Screen, Tone as LinkTone};
 use crate::theme::Palette;
 use crate::ui::{
     Badge, Button, NavRow, Presence, SettingsRow, Size, Tone, answered, banner, banner_actions,
-    keyed, live_pill, note, paused_pill, settings_block, settings_group, settings_link,
+    describe, keyed, live_pill, paused_pill, settings_block, settings_group, settings_link,
     settings_skeleton,
 };
 
@@ -100,6 +100,25 @@ impl Entry {
     }
 }
 
+/// Home starts with a Summary of up to eight unread conversations. Show
+/// more and Show fewer toggle between Summary and Expanded (all). Neither
+/// is terminal. Leaving Home resets the list. The roster owns the rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UnreadList {
+    #[default]
+    Summary,
+    Expanded,
+}
+
+impl UnreadList {
+    fn toggle(&mut self) {
+        *self = match self {
+            Self::Summary => Self::Expanded,
+            Self::Expanded => Self::Summary,
+        };
+    }
+}
+
 /// What a click asks for. It happens after the page is drawn, because the
 /// names on it are borrowed.
 enum Act {
@@ -121,6 +140,7 @@ enum Act {
         channel: String,
     },
     Open(Conversation),
+    ToggleUnread,
     OwnRoom,
     CreateRoom,
     UseCode,
@@ -180,6 +200,7 @@ pub fn home(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &mut Group
         Some(Act::CloseLeft(room)) => state.left_rooms.close(room),
         Some(Act::JoinRoom(url)) => state.join_room(url),
         Some(Act::JoinCall { group, channel }) => state.join_call(group, channel),
+        Some(Act::ToggleUnread) => state.home_unread.toggle(),
         Some(Act::Open(item)) => {
             match item.name {
                 Some(_) => groups.open_channel(&item.group, &item.channel),
@@ -211,7 +232,7 @@ fn quiet_line(glance: &Glance, state: &AppState, groups: &Groups) -> &'static st
     } else if !state.session.is_none() || groups.call().is_some() {
         "Nothing else is going on. Open rooms, other calls and new messages show up here."
     } else if state.store.contacts.is_empty() && groups.tiles().is_empty() {
-        "What your friends are up to shows up here. Start with one of these."
+        "Your friends' rooms, calls and messages will appear here."
     } else {
         "It's quiet right now. Open rooms, calls and new messages show up here."
     }
@@ -325,7 +346,9 @@ fn join_request(
     request: &JoinRequest,
     entry: Entry,
 ) -> Option<bool> {
-    let Caller { name, code, friend } = Caller::new(request, names);
+    let caller = Caller::new(request, names);
+    let detail = caller.detail();
+    let Caller { name, code, friend } = caller;
     let title = format!("{name} wants to join your room");
     let sub = match code {
         _ if entry == Entry::Full => FULL.to_owned(),
@@ -339,10 +362,10 @@ fn join_request(
         let words = words.code(code.unwrap_or_default());
         let words = words.avatar(name, Presence::None);
         words.show(ui, pal, |ui| {
-            let button = Button::neutral("Decline").about(name);
+            let button = Button::neutral("Decline").about(name).hint(detail);
             let button = button.enabled(entry != Entry::Unreachable);
             let no = answered(&button.show(ui, pal));
-            let button = Button::primary("Let in").about(name);
+            let button = Button::primary("Let in").about(name).hint(detail);
             let yes = answered(&button.enabled(entry == Entry::Free).show(ui, pal));
             (yes || no).then_some(yes)
         })
@@ -510,7 +533,7 @@ fn unread(
     (state, groups): (&AppState, &Groups),
     names: Names,
 ) -> Option<Act> {
-    const MOST: usize = 8;
+    const SUMMARY_SIZE: usize = 8;
     let known = groups.loaded();
     // On its way. When it failed, the banner says so.
     let coming = !known && groups.connection() == Connection::Connecting;
@@ -522,7 +545,33 @@ fn unread(
         if coming {
             return settings_skeleton(ui, pal, 3);
         }
-        for item in glance.unread.iter().take(MOST) {
+        for (index, item) in glance.unread.iter().enumerate() {
+            // Keep the button in place so Tab leads to the first new row.
+            if index == SUMMARY_SIZE {
+                let expanded = state.home_unread == UnreadList::Expanded;
+                let more = glance.unread.len() - SUMMARY_SIZE;
+                let label = match (expanded, more) {
+                    (true, _) => "Show fewer conversations".to_owned(),
+                    (false, 1) => "Show 1 more conversation".to_owned(),
+                    (false, _) => format!("Show {more} more conversations"),
+                };
+                let icon = if expanded {
+                    Icon::ArrowUp
+                } else {
+                    Icon::ArrowDown
+                };
+                let clicked = settings_block(ui, pal, |ui| {
+                    let button = Button::ghost(&label).icon(icon).full_width().show(ui, pal);
+                    describe(&button, |node| node.set_expanded(expanded));
+                    button.clicked()
+                });
+                if clicked {
+                    act = Some(Act::ToggleUnread);
+                }
+                if !expanded {
+                    break;
+                }
+            }
             let row = |name| {
                 NavRow::new(name)
                     .size(Size::Large)
@@ -541,13 +590,6 @@ fn unread(
             if settings_link(ui, pal, row).clicked() {
                 act = Some(Act::Open(item.clone()));
             }
-        }
-        let more = glance.unread.len().saturating_sub(MOST);
-        if more > 0 {
-            settings_block(ui, pal, |ui| {
-                let sentence = format!("{more} more in your groups and direct messages.");
-                note(ui, pal, Tone::Info, &sentence);
-            });
         }
     });
     act
@@ -583,7 +625,7 @@ fn start(
         _ => (
             Icon::ShareScreen,
             "Share your screen",
-            "Open a room and send its link to whoever should see it.",
+            "Choose who can watch, then pick a screen or window.",
             create.shortcut(&keys),
             Act::CreateRoom,
         ),
@@ -593,7 +635,7 @@ fn start(
         (
             Icon::Link,
             "Got an invitation?",
-            "Paste the link that a friend sent you.",
+            "Paste an invitation to a room or group.",
             neutral("Join with a link or code"),
             Act::UseCode,
         ),
@@ -602,7 +644,7 @@ fn start(
         rows.push((
             Icon::PersonAdd,
             "Bring your friends",
-            "See who is online, and join each other's rooms.",
+            "Use their friend code to see when they're online.",
             neutral("Add a friend"),
             Act::AddFriend,
         ));
@@ -611,7 +653,7 @@ fn start(
         rows.push((
             Icon::People,
             "Talk as a group",
-            "Groups have channels to chat in and calls you can drop into.",
+            "Create or join a group for chats and calls.",
             neutral("Add a group"),
             Act::AddGroup,
         ));
@@ -634,6 +676,16 @@ fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unread_summary_expands_and_collapses() {
+        let mut list = UnreadList::default();
+        assert_eq!(list, UnreadList::Summary);
+        list.toggle();
+        assert_eq!(list, UnreadList::Expanded);
+        list.toggle();
+        assert_eq!(list, UnreadList::Summary);
+    }
 
     #[test]
     fn a_call_names_everyone_or_counts_the_rest() {

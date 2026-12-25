@@ -4,7 +4,7 @@ import { FirstRun } from '@/features/shell/components/first-run';
 import { identityStore } from '@/lib/presence/presence-service';
 import { settled } from '@/testing/app';
 import { identity } from '@/testing/groups-server';
-import { PHONE, setMedia } from '@/testing/media';
+import { PHONE, setMedia, TOUCH } from '@/testing/media';
 import { press } from '@/testing/press';
 import { OnboardingRoute } from './onboarding-route';
 
@@ -39,12 +39,14 @@ describe('First run', () => {
   });
 
   it('is not needed to use rooms', () => {
+    expect(screen.getByRole('link', { name: 'Continue as guest' })).toHaveAccessibleDescription('Use rooms without a profile.');
     press(screen.getByRole('link', { name: 'Continue as guest' }));
     expect(screen.getByRole('heading', { name: 'For guests' })).toBeVisible();
     expect(create).not.toHaveBeenCalled();
   });
 
   it('lets someone go on who is already on another device', () => {
+    expect(screen.getByRole('link', { name: 'Link this browser' })).toHaveAccessibleDescription('Use your groups from another device.');
     press(screen.getByRole('link', { name: 'Link this browser' }));
     expect(screen.getByRole('heading', { name: 'Link this browser' })).toBeVisible();
     expect(create).not.toHaveBeenCalled();
@@ -69,13 +71,13 @@ describe('First run', () => {
     press(button('Continue'));
     await settled();
     expect(screen.getByRole('heading', { name: 'Welcome, Me' })).toHaveFocus();
-    expect(screen.getByText('This is your friend code. Friends need it to add you.')).toBeVisible();
+    expect(screen.getByText('Send this code to a friend so they can add you.')).toBeVisible();
     expect(screen.getByText(identity.friendCode)).toBeVisible();
     expect(button('Copy friend code')).toBeEnabled();
     // Where it is from now on. A phone has no place for it beside your name.
-    expect(screen.getByText('You always find it next to your name, at the lower left.')).toBeVisible();
+    expect(screen.getByText('You can copy it again next to your name in the sidebar.')).toBeVisible();
     act(() => setMedia(PHONE));
-    expect(screen.getByText('You always find it in Friends.')).toBeVisible();
+    expect(screen.getByText('You can copy it again in Friends.')).toBeVisible();
     press(button('Go to Home'));
     expect(screen.getByRole('heading', { name: 'Home' })).toBeVisible();
   });
@@ -107,6 +109,13 @@ describe('First run', () => {
     press(screen.getByRole('link', { name: 'Continue as guest' }));
     expect(screen.getByRole('heading', { name: 'For guests' })).toBeVisible();
   });
+});
+
+it('leaves the touch keyboard closed so guests and returning users can see their choices', () => {
+  setMedia(PHONE, TOUCH);
+  render(<MemoryRouter><FirstRun onDone={vi.fn()} /></MemoryRouter>);
+  expect(field()).not.toHaveFocus();
+  expect(screen.getByRole('navigation', { name: 'Other ways to continue' })).toBeVisible();
 });
 
 /** Linking a browser makes a profile without a name. If that fails, someone may

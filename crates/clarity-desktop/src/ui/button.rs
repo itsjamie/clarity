@@ -88,7 +88,8 @@ impl Ink {
             pal.accent.gamma_multiply(0.26),
             if look.pressed { 1.0 } else { look.hover },
         );
-        self.edge = Color32::TRANSPARENT;
+        // A visible outline distinguishes a latched button from a transient hover wash.
+        self.edge = pal.accent;
         self.text = pal.accent_text;
     }
 }
