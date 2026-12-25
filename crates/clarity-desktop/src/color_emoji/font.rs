@@ -73,7 +73,8 @@ impl Font {
 
     /// The glyphs of an emoji, if this font has all of it in color, and as one.
     pub fn shape(&self, emoji: &str) -> Option<Shaped> {
-        if emoji.len() > LONGEST {
+        // Some color fonts include plain digits as well as their keycaps.
+        if emoji.len() > LONGEST || !super::text::is_emoji(emoji) {
             return None;
         }
         let font = self.face();

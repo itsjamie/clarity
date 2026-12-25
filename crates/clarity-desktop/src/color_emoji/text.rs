@@ -49,7 +49,7 @@ const EMOJI: [(u32, u32); 81] = [
 
 /// Whether what a reader takes for one sign is an emoji. What follows its first char can ask for one,
 /// or for plain text.
-fn is_emoji(sign: &str) -> bool {
+pub(super) fn is_emoji(sign: &str) -> bool {
     let mut chars = sign.chars();
     let Some(first) = chars.next() else {
         return false;

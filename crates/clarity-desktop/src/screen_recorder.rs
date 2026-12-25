@@ -1196,7 +1196,7 @@ impl Groups {
         phase.apply(Event::List(List::made_up(demo_pictures::sources())));
         if scene == "record" {
             if let Phase::Choosing(_, Picker::Listed(list), _) = phase {
-                list.choose("Evening walk");
+                list.choose(share_picker::DEMO_WINDOW);
             }
             return true;
         }

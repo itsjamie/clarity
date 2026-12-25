@@ -1063,7 +1063,10 @@ mod tests {
         call.says(&ctx, vec![E::Connected]);
         call.pose_share(Posed::Picking(vec![]));
         let picture = crate::demo_pictures::frame((2, 2), crate::demo_pictures::picture);
-        call.pose_share(Posed::Opening("Evening walk", Some(picture)));
+        call.pose_share(Posed::Opening(
+            crate::share_picker::DEMO_WINDOW,
+            Some(picture),
+        ));
         call.says(&ctx, vec![]);
         assert!(matches!(call.sent()[..], [VoiceCommand::Share { .. }]));
         let model = call.model(&[]).unwrap();

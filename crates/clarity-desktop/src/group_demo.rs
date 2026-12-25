@@ -8,6 +8,7 @@ use super::{
     *,
 };
 use crate::demo_pictures::{document, frame, picture, sources};
+use crate::share_picker::{DEMO_DISPLAY, DEMO_WINDOW};
 use clarity_client::{
     FrameSink, SharingGap, SharingPart, VideoCodecId,
     presence::{Previewed, Redeemed},
@@ -1337,7 +1338,7 @@ impl Groups {
                     let next = frame((1280, 800), document);
                     self.voice.pose_share(Posed::Picking(vec![]));
                     self.voice
-                        .pose_share(Posed::Opening("Evening walk", Some(next)));
+                        .pose_share(Posed::Opening(DEMO_WINDOW, Some(next)));
                     // What has opened goes to the worker, which then answers.
                     self.voice.says(ctx, vec![]);
                 }
@@ -1362,10 +1363,10 @@ impl Groups {
                 match scene {
                     "picker" | "picker-empty" | "picker-missing" | "picker-blocked" => {}
                     "picker-chosen" | "picker-change" => {
-                        self.voice.pose_share(Posed::Chosen("Evening walk"));
+                        self.voice.pose_share(Posed::Chosen(DEMO_WINDOW));
                     }
                     "picker-opening" => {
-                        self.voice.pose_share(Posed::Opening("Display 2", None));
+                        self.voice.pose_share(Posed::Opening(DEMO_DISPLAY, None));
                     }
                     _ => return false,
                 }

@@ -63,6 +63,19 @@ pub enum What {
     Pattern(&'static str, SyntheticSource),
 }
 
+#[cfg(any(not(windows), test, debug_assertions))]
+const DESKTOP: &str = "Screen or window";
+
+// The system picker on Linux offers a single entry for both kinds of source.
+#[cfg(any(test, debug_assertions))]
+pub const DEMO_WINDOW: &str = if cfg!(windows) {
+    "Evening walk"
+} else {
+    DESKTOP
+};
+#[cfg(any(test, debug_assertions))]
+pub const DEMO_DISPLAY: &str = if cfg!(windows) { "Display 2" } else { DESKTOP };
+
 impl What {
     /// Everything on this computer now.
     fn all() -> Vec<Self> {
@@ -107,7 +120,7 @@ impl What {
             ),
             (
                 CaptureTarget::Display(2),
-                "Display 2",
+                DEMO_DISPLAY,
                 "1920 × 1080 · 60 Hz",
             ),
             (
@@ -125,7 +138,7 @@ impl What {
                 "Cabin weekend in September: who sleeps where.ods",
                 "Sheets",
             ),
-            (CaptureTarget::Window(6), "Evening walk", "Music"),
+            (CaptureTarget::Window(6), DEMO_WINDOW, "Music"),
         ]
         .map(|(target, name, detail)| {
             Self::Captured(CaptureSource {
@@ -161,7 +174,7 @@ impl What {
             #[cfg(windows)]
             Self::Captured(source) => &source.name,
             #[cfg(not(windows))]
-            Self::Desktop => "Screen or window",
+            Self::Desktop => DESKTOP,
             Self::Pattern(name, _) => name,
         }
     }
@@ -923,6 +936,15 @@ mod tests {
         bench.key(Key::Escape);
         bench.step(vec![]);
         assert_eq!(bench.state.asked, [Ask::Close, Ask::Close]);
+    }
+
+    #[test]
+    fn demo_window_and_display_are_available_in_the_platform_picker() {
+        let mut list = List::made_up(vec![]);
+        for name in [DEMO_WINDOW, DEMO_DISPLAY] {
+            list.choose(name);
+            assert_eq!(list.chosen().map(What::name), Some(name));
+        }
     }
 
     #[test]
