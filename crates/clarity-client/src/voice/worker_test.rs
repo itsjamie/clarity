@@ -43,7 +43,7 @@ struct Call {
     /// Lets the server answer the offer of a microphone.
     answer: Arc<Notify>,
     heard: Arc<Notify>,
-    _tasks: JoinSet<()>,
+    tasks: JoinSet<()>,
 }
 
 /// A microphone that cannot open.
@@ -155,7 +155,7 @@ impl Call {
             gate,
             answer,
             heard,
-            _tasks: tasks,
+            tasks,
         }
     }
 
@@ -222,7 +222,12 @@ impl Call {
         self.person.send_replace((input, VoiceOutput::Test));
     }
 
-    async fn end(self) {
+    async fn end(mut self) {
+        // Dropping a JoinSet only requests cancellation. Wait for the call and
+        // server to drop their pipelines and register teardown workers before
+        // the drain can observe an empty registry.
+        self.tasks.shutdown().await;
+        assert!(self.told.is_closed() && self.server.is_closed());
         drop(self);
         // Media that is still going down must not outlive the program.
         let drained = || clarity_media::drain_teardowns(Duration::from_secs(20));
