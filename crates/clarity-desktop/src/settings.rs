@@ -1,6 +1,8 @@
 //! App settings: one section at a time. `state.settings` remembers which, and
 //! the sidebar lists them.
 
+#[cfg(test)]
+use std::sync::mpsc::Sender;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Duration;
 
@@ -795,11 +797,26 @@ impl CodecScan {
         }
     }
 
+    /// Let a test window answer each scan when it has seen the busy button.
+    #[cfg(test)]
+    pub(crate) fn test_scans(ctx: &egui::Context) -> Receiver<Sender<Codecs>> {
+        let (requests, scans) = channel();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, requests));
+        scans
+    }
+
     /// Asks `look` on a thread of its own. None means that it failed.
     fn scan(&mut self, ctx: &egui::Context, look: fn() -> Option<Codecs>) {
         let (sender, answer) = channel();
         let ctx = ctx.clone();
         self.look(answer);
+        #[cfg(test)]
+        if let Some(requests) =
+            ctx.data(|data| data.get_temp::<Sender<Sender<Codecs>>>(egui::Id::NULL))
+        {
+            requests.send(sender).unwrap();
+            return;
+        }
         std::thread::spawn(move || {
             if let Some(codecs) = look() {
                 let _ = sender.send(codecs);
