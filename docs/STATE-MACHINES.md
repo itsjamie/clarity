@@ -1883,11 +1883,13 @@ it. Transition tests are beside both machines.
   On older servers the publisher's
   [Audience](../crates/clarity-client/src/voice/audience.rs) starts Unwatched.
   An enabled quality for this video SID enters Watching, including during
-  negotiation. A sender goes out only while both Live and Watching. The
+  negotiation. If it precedes the first viewer's batched roster update,
+  it stays Waiting until a peer appears. Updates about the publisher
+  alone leave it Waiting. A sender goes out only while both Live and Watching. The
   negotiation barrier precedes the output gate so an idle start discards
   even the first held packets. Pause closes picture and sound together and
-  keeps the Watch. All qualities off, an empty call, withdrawal or a new
-  SID clear it. A cancelled offer unlinks capture before releasing the barrier.
+  keeps the Watch. All qualities off, the last departure, withdrawal or a new
+  SID clear either state. A cancelled offer unlinks capture before releasing the barrier.
   The local preview stays available without a viewer.
 - [Native screen catalog](../crates/clarity-client/src/voice/screen_channel.rs)
   uses Tracks for plain LiveKit IDs or logical IDs from the peer plan.
@@ -2237,8 +2239,12 @@ it. Transition tests are beside both machines.
   takes priority over earlier permission. The capture feeds the preview.
   Only a matching Sending decision puts picture and sound on LiveKit.
   Stopping an upload stops its copies even during a pending publication.
-  Without either ticket the browser's Audience follows enabled LiveKit video
-  qualities for the current SID, just as the native sender does.
+  Without either ticket the browser's [Audience](../web/src/features/voice/share-publisher-machine.ts)
+  starts Unwatched. LiveKit can send an enabled quality for a video SID
+  before its batched roster. That Watch stays Waiting with picture and
+  sound detached until someone appears. Only Watching for the current SID
+  can start an upload. All layers off, the last departure or withdrawal
+  clears pending and active watches.
 - [Browser share](../web/src/features/voice/share-publisher-machine.ts)
   starts idle. A press opens the browser's picker, which has no time limit.
   Cancelling it goes back to what was there before, without a word. A chosen
