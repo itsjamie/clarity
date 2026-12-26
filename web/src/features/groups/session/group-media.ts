@@ -58,10 +58,10 @@ export class GroupMedia {
     return this.getSnapshot()?.engine.refreshIce(ice) ?? false;
   }
 
-  /** Forgets the volume of each person too, for another account. */
-  forget() {
+  /** Retire the previous engine before changing whose voice levels apply. */
+  forget(account?: string) {
     this.stop();
-    this.preferences.forget();
+    this.preferences.forget(account);
   }
 
   stop() {

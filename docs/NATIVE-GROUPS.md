@@ -425,7 +425,7 @@ removal and transfer.
 Choose a voice channel to join its call. You start muted. The call keeps
 running on every screen, with its controls at the foot of the sidebar. Choose
 another voice channel to move there. Deafen stays on if you enabled it.
-Volumes start over. Clarity asks first if moving stops a screen you share, and
+Clarity asks first if moving stops a screen you share, and
 before a room ends your call or a call ends your room.
 If access is denied or the channel is full, you stay disconnected. The voice
 server can access call audio and video. Avoid capturing system audio from
@@ -448,8 +448,10 @@ call. In a wide window the chat is there until you watch a screen.
 
 Choose a person in the call, or right-click them, to adjust their volume
 between 0% and 200% or to select **Mute for me**. Release the slider to apply
-the level. **Unmute for me** restores the previous level. These controls affect only your
-playback and reset when you or the participant leave. Names come from your
+the level. Clarity remembers it on this device for your account by the person's
+friend code, including in other calls and after restarting. Choose 100% to
+restore the default. **Unmute for me** restores the previous level. Muting
+someone ends when either of you leaves. Names come from your
 contacts when available. A muted microphone includes listen-only participants.
 A highlighted person is speaking. You are highlighted too, as soon as the others
 can hear you speak. Speech is detected locally after your volume
@@ -639,8 +641,9 @@ the call ends.
 If an established call loses its connection, Clarity tries to rejoin
 for up to one minute. **Leave call** cancels retries. Each attempt
 requests fresh access. Successful recovery keeps the microphone muted,
-restores deafen and preserves local volume for the same participants
-who stayed connected. If you were speaking, the call and the sidebar say that you are
+restores deafen and preserves local mutes for participants who stayed
+connected. Returning participants use their saved volume. If you were
+speaking, the call and the sidebar say that you are
 back and muted. Choose **Unmute** to speak again.
 Push to talk goes on too, also in other apps. If you held the key when the
 connection was lost, release it and press it again.

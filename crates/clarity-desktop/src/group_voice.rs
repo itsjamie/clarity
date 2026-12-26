@@ -7,7 +7,7 @@ use clarity_client::{
     presence::PresenceConfig,
     voice::{
         RemoteMic, RemoteScreen, ShareNotice, VoiceCall, VoiceCommand, VoiceEnd, VoiceEvent,
-        VoiceLine, VoicePeer, VoicePress, WATCH_LIMIT,
+        VoiceLine, VoicePeer, VoicePress, VoiceVolumes, WATCH_LIMIT,
     },
 };
 #[cfg(test)]
@@ -143,16 +143,23 @@ pub(super) enum Port {
         events: VecDeque<VoiceEvent>,
         sent: Vec<VoiceCommand>,
         audio: Audio,
+        volumes: VoiceVolumes,
     },
 }
 
 impl Port {
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(test)]
     pub(super) fn demo() -> Self {
+        Self::demo_with(VoiceVolumes::default())
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn demo_with(volumes: VoiceVolumes) -> Self {
         Self::Demo {
             events: VecDeque::new(),
             sent: Vec::new(),
             audio: Audio::default(),
+            volumes,
         }
     }
 
@@ -195,7 +202,7 @@ impl Port {
     fn level(&self, peer: &VoicePeer) -> f64 {
         match self {
             Self::Live { call, .. } => call.level(peer),
-            Self::Demo { .. } => 1.0,
+            Self::Demo { volumes, .. } => f64::from(volumes.percent(&peer.code)) / 100.0,
         }
     }
 
@@ -268,9 +275,18 @@ impl Activity {
     }
 }
 
-// A new participant incarnation gets fresh local controls, even if it
-// represents the same account as a participant who just left.
+#[cfg(test)]
 fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
+    mix_roster(previous, incoming, |_| 1.0)
+}
+
+// A new participant gets the saved slider for their friend code. Only the
+// same participant can keep a local mute, an unfinished drag or activity.
+fn mix_roster(
+    previous: &[Peer],
+    incoming: Vec<VoicePeer>,
+    level: impl Fn(&VoicePeer) -> f64,
+) -> Vec<Peer> {
     incoming
         .into_iter()
         .map(|member| {
@@ -285,10 +301,18 @@ fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
                 }
                 _ => Activity::Quiet,
             };
+            let volume = prior.map_or_else(
+                || {
+                    let mut volume = Volume::default();
+                    volume.restore(level(&member));
+                    volume
+                },
+                |p| p.volume,
+            );
             Peer {
                 display: screens::Display::restore(prior, &member.screen),
                 member,
-                volume: prior.map_or(Volume::Playing(100), |p| p.volume),
+                volume,
                 activity,
             }
         })
@@ -777,7 +801,9 @@ impl Panel {
                 }
                 session.speakers = Speakers::Fine;
             }
-            VoiceEvent::Roster(peers) => session.peers = roster(&session.peers, peers),
+            VoiceEvent::Roster(peers) => {
+                session.peers = mix_roster(&session.peers, peers, |peer| session.port.level(peer));
+            }
             VoiceEvent::Speech { peer, at } => {
                 let listening = session.listening(*phase);
                 if let Some(row) = session.peers.iter_mut().find(|row| {
@@ -827,10 +853,14 @@ impl Panel {
         }
     }
 
-    /// What the user chose on a page.
-    pub(super) fn act(&mut self, act: CallAct) {
+    /// Only an accepted microphone slider change updates the saved mix.
+    pub(super) fn act(&mut self, act: CallAct) -> Option<(String, u16)> {
+        let slider = matches!(act, CallAct::Volume { .. });
         let command = match act {
-            CallAct::Leave => return self.leave(),
+            CallAct::Leave => {
+                self.leave();
+                return None;
+            }
             CallAct::Unmute => self.transition(Action::Unmute),
             CallAct::Mute => self.transition(Action::Mute),
             CallAct::Deafen => self.transition(Action::Deafen),
@@ -840,7 +870,14 @@ impl Panel {
                 _ => None,
             },
         };
+        let saved = match &command {
+            Some(VoiceCommand::Volume { peer, level }) if slider => {
+                Some((peer.code.clone(), (level * 100.0).round() as u16))
+            }
+            _ => None,
+        };
         self.send(command);
+        saved
     }
 
     /// Mutes a microphone that is open or about to be, for as long as this is called.

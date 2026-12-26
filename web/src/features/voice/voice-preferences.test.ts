@@ -20,7 +20,7 @@ describe('choices for calls', () => {
     expect(later).toMatchObject({ input: 'usb', output: 'headset', processing: { autoGainControl: false }, initial: { kind: 'muted', mode: 'ptt' } });
   });
 
-  it('starts a call the way the last one ended, but keeps neither deafening nor people', () => {
+  it('keeps deafen and temporary listener controls out of shared app settings', () => {
     const preferences = new VoicePreferences();
     preferences.initial = { kind: 'deafened', mode: 'ptt' };
     preferences.listeners.set('clr-AAAA-BBBB', { volume: 20, locallyMuted: true });
@@ -32,6 +32,41 @@ describe('choices for calls', () => {
     expect(preferences.initial).toEqual({ kind: 'muted', mode: 'ptt' });
     expect(preferences.listeners.size).toBe(0);
     expect(preferences.sharing).toEqual({ kind: 'idle' });
+  });
+
+  it('saves only volume by friend code for this listener, including zero, and resets to 100', () => {
+    const code = 'clr-AAAA-BBBB';
+    const preferences = new VoicePreferences();
+    preferences.forget('listener');
+    preferences.rememberVolume(code, 0);
+    preferences.rememberVolume('temporary-grant', 15);
+    preferences.rememberVolume('clr-CCCC-DDDD', Number.NaN);
+    expect(localStorage.length).toBe(1);
+    const later = new VoicePreferences();
+    later.forget('someone-else');
+    expect(later.volumeFor(code)).toBe(100);
+    later.forget('listener');
+    expect(later.volumeFor(code)).toBe(0);
+    expect(later.volumeFor('clr-CCCC-DDDD')).toBe(100);
+    later.rememberVolume(code, 100);
+    expect(later.volumeFor(code)).toBe(100);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('ignores invalid saved volumes and keeps the slider working with storage blocked', () => {
+    const preferences = new VoicePreferences();
+    const code = 'clr-AAAA-BBBB';
+    for (const invalid of ['-1', '101', 'null', '"0"', 'not JSON']) {
+      localStorage.setItem('clarity:voice:volume:listener:' + code, invalid);
+      preferences.forget('listener');
+      expect(preferences.volumeFor(code)).toBe(100);
+    }
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('No storage'); });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('No storage'); });
+    preferences.forget('listener');
+    expect(preferences.volumeFor(code)).toBe(100);
+    preferences.rememberVolume(code, 30);
+    expect(preferences.volumeFor(code)).toBe(30);
   });
 
   it('remembers a microphone that a lost connection closed, unless push to talk was chosen meanwhile', () => {

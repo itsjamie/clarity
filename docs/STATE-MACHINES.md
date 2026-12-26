@@ -379,9 +379,9 @@ A screen looks and works the same in a room and in a call. `screen_tools.rs` has
 - A pause keeps the place and the shape of the last picture. The end of the screen and a replacement drop it, so a late close can't move the next one. So does a lost connection in a call, where every screen is announced again. A room only waits for its presenter.
 
 **How loud it is: `Volume`** (`volume.rs`)
-- `Playing(percent) | Dragging(percent) | Muted(percent)`, for each person in a call and for each watched screen. It starts at 100. A person can be twice as loud, a screen can't.
-- Dragging the slider only previews. Its release commits the level. Muting keeps the percentage for later.
-- It goes with whom it belongs to, so the next room or subscription starts over. A new sound of the same screen keeps the level but drops an unfinished drag.
+- `Playing(percent) | Dragging(percent) | Muted(percent)`, for each person in a call and for each watched screen. A microphone starts at the level saved for that friend code, or 100. It can go up to 200. Screens start at 100 and go no higher.
+- Dragging the slider only previews. Releasing it commits the level. Only committed microphone levels follow a person into other calls on this device, scoped to the listener's account. A saved zero is silent. Returning to 100 removes the override.
+- Muting keeps the percentage for later. The local mute ends with this participant. A new sound of the same screen keeps the screen level but drops an unfinished drag.
 
 **Controls over a moving picture: `Attention`** (`ui/tools.rs`)
 - `Awake { until } | Asleep`. A movement of the pointer, a key or a control in use wakes them for 2.5 seconds. Without a sign they fall asleep, and at once when pointer and keyboard are somewhere else.
@@ -1715,9 +1715,10 @@ it. Transition tests are beside both machines.
   marker can restore Current. Detaching retires the route.
 - [RemoteMic](../crates/clarity-client/src/voice.rs) derives Silent or Open
   from each full SFU participant update. Only an unmuted microphone audio
-  track counts as Open. Silent clears recent speech. Local volume follows
-  the participant SID and account through mute changes. Leaving retires
-  the row. Both clients display media activity only inside the connected
+  track counts as Open. Silent clears recent speech. The local mute follows
+  the participant SID and account through microphone changes. Leaving retires
+  the row. Saved microphone levels follow the friend code across calls.
+  Both clients display media activity only inside the connected
   group and channel. Other channels keep the consent-filtered group view.
 - Desktop participant activity starts Quiet. A confirmed report enters
   Speaking for 200 ms from the sample, extended only by newer reports.
@@ -1895,8 +1896,10 @@ it. Transition tests are beside both machines.
   device, too many tries, calls unavailable, refused, never connected,
   lost or removed. Dropping the call cancels the worker.
   Successful subscriber ICE returns to Online with a fresh command
-  channel. The receiver starts deafened and restores per-person volume
-  only for matching session IDs and friend codes before enabling sound.
+  channel. The receiver starts deafened and restores the mix before enabling
+  sound. A matching session ID and friend code keep the effective level including
+  mute. Other participants start at their saved level, or 100%. The same rule
+  applies when a participant joins later.
   A prior deafen stays in effect. Capture requires a new user action.
 - [Devices of a call](../crates/clarity-client/src/voice/audio.rs) can change
   while it goes on, and outlive a reconnection. A device chosen by name is never
@@ -1986,7 +1989,8 @@ it. Transition tests are beside both machines.
   routing therefore require a fresh loss baseline on resumption.
   Positive gain changes preserve the interval for audible microphones.
   On departure, remove both microphone and screen audio routes in the
-  same mix update that forgets the participant's local volume. Pads still
+  same mix update that forgets the gain for that session ID. The saved
+  friend-code level remains available in later calls. Pads still
   waiting for teardown stay silent.
   Screen audio uses its own gain and never feeds the speech indicator.
   A leaky queue before each decoder and before the mixer sheds sound
@@ -2327,7 +2331,9 @@ it. Transition tests are beside both machines.
   test. The settings and the audio settings of a call show one component, and
   [`VoicePreferences`](../web/src/features/voice/voice-preferences.ts) holds
   the choices for both. The browser keeps the devices, push to talk and the
-  processing. Volumes of people and being deafened stay in memory.
+  processing. Each listener account saves microphone volume by friend code on
+  this origin. A fresh grant uses that level before playback starts. A grant
+  ID alone cannot save a level. Local mute and deafen stay in the tab.
 
 ### Desktop window restoration and zoom
 

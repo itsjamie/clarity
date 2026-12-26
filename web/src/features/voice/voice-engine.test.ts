@@ -718,6 +718,42 @@ describe('voice engine', () => {
     expect(setSubscribed).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  it('uses the signed friend code before the first audio in a different room after reload', async () => {
+    const code = 'clr-AAAA-BBBB';
+    const preferences = new VoicePreferences();
+    preferences.forget('listener');
+    const first = { ...sdk.peers.get('peer')!, name: code };
+    sdk.peers.set('peer', first);
+    engine = new VoiceEngine(() => {}, preferences);
+    await engine.join('wss://voice', 'first');
+    engine.volume('peer', 35);
+    engine.localMute('peer', true);
+    await engine.leave();
+
+    sdk.peers.clear();
+    const plays: number[] = [];
+    vi.stubGlobal('MediaStream', class {});
+    vi.stubGlobal('Audio', class {
+      volume = 1;
+      muted = false;
+      play() { plays.push(this.muted ? 0 : this.volume); return Promise.resolve(); }
+      pause() {}
+    });
+    const later = new VoicePreferences();
+    later.forget('listener');
+    engine = new VoiceEngine(() => {}, later);
+    await engine.join('wss://voice', 'second');
+    const returning = { ...first, identity: 'different-grant' };
+    sdk.peers.set(returning.identity, returning);
+    const mic = { kind: Track.Kind.Audio, source: Track.Source.Microphone };
+    const subscribed = sdk.events.get(RoomEvent.TrackSubscribed)!;
+    subscribed(mic, { ...mic, isEnabled: true, setEnabled: vi.fn() }, returning);
+    expect(plays).toEqual([0.35]);
+    expect(engine.snapshot.participants[1]).toMatchObject({ volume: 35, locallyMuted: false });
+    sdk.peers.set('peer', { ...first, name: 'clr-CCCC-DDDD' });
+    expect(engine.snapshot.participants[2]).toMatchObject({ volume: 100, locallyMuted: false });
+  });
+
   it('retains mute and volume across remote rejoin with a fresh grant UUID', async () => {
     const peer = sdk.peers.get('peer')!;
     peer.name = 'account-code';

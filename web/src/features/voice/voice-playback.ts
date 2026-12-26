@@ -19,20 +19,23 @@ function playing(sink: Sink, track: MediaStreamTrack) {
 export class VoicePlayback {
   readonly #source: Track.Source;
   readonly #settings: Map<string, Settings>;
+  readonly #volumeFor: (identity: string) => number;
   readonly #sinks = new Map<RemoteTrack, Sink>();
   readonly #changed: () => void;
   #route = outputRoute('');
 
   get output() { return this.#route.id; }
 
-  constructor(changed: () => void, settings = new Map<string, Settings>(), source = Track.Source.Microphone) {
+  constructor(changed: () => void, settings = new Map<string, Settings>(), source = Track.Source.Microphone,
+    volumeFor: (identity: string) => number = () => 100) {
     this.#source = source;
     this.#changed = changed;
     this.#settings = settings;
+    this.#volumeFor = volumeFor;
   }
 
   settings(identity: string): Settings {
-    return this.#settings.get(identity) ?? { volume: 100, locallyMuted: false };
+    return this.#settings.get(identity) ?? { volume: this.#volumeFor(identity), locallyMuted: false };
   }
 
   get blocked() {

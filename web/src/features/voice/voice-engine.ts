@@ -68,7 +68,7 @@ export class VoiceEngine {
   constructor(onChange: (snapshot: VoiceSnapshot) => void, preferences = new VoicePreferences()) {
     this.#changed = onChange;
     this.#preferences = preferences;
-    this.#playback = new VoicePlayback(() => this.#emit(), preferences.listeners);
+    this.#playback = new VoicePlayback(() => this.#emit(), preferences.listeners, Track.Source.Microphone, preferences.volumeFor);
     this.#playback.selectOutput(preferences.output);
   }
 
@@ -557,6 +557,7 @@ export class VoiceEngine {
     const id = account(participant);
     this.#playback.update(id, change, this.snapshot.deafened);
     const settings = this.#playback.settings(id);
+    if (change.volume !== undefined && participant.name) this.#preferences.rememberVolume(participant.name, settings.volume);
     participant.trackPublications.forEach(publication => {
       if (publication.track) routeMicrophone(publication, settings);
     });

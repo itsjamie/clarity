@@ -627,6 +627,30 @@ fn the_card_of_a_person_leaves_the_controls_of_the_call_in_sight() {
 }
 
 #[test]
+fn the_voice_slider_and_channel_reach_the_profile_even_when_the_person_is_muted() {
+    let mut bench = call(NORMAL, "call");
+    bench.press_enter_on("Mara Kovács, Speaking");
+    bench.focus("Volume for Mara Kovács");
+    bench.key(Key::ArrowLeft);
+    bench.settle();
+    assert_eq!(
+        bench.get("Volume for Mara Kovács").value.as_deref(),
+        Some("95%")
+    );
+    bench.click("Mute for me");
+    bench.settle();
+    let store = &bench.state().store;
+    let listener = store.identity.as_ref().unwrap().friend_code();
+    let saved = Store::open_in(store.dir()).unwrap().settings;
+    let prefs = &saved.group_preferences[&listener];
+    assert_eq!(prefs.volumes[&Person::Mara.code()], 95);
+    assert_eq!(
+        prefs.channels[&saved.signaling_server]["crew"],
+        clarity_identity::ChannelChoice::Voice("lounge".into())
+    );
+}
+
+#[test]
 fn the_card_of_a_person_mutes_them_for_you_alone() {
     let mut bench = call(NORMAL, "call");
     bench.press_enter_on("Mara Kovács, Speaking");
