@@ -7,7 +7,7 @@ COPY crates ./crates
 COPY web/src/generated ./web/src/generated
 RUN cargo run --locked -p clarity-xtask -- export-protocol
 
-FROM node:24-bookworm-slim AS web-builder
+FROM node:26-bookworm-slim AS web-builder
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 WORKDIR /workspace/web
