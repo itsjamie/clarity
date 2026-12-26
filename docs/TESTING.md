@@ -240,6 +240,9 @@ is shown as online or offline while the server does not answer.
 
 ## Desktop acceptance
 
+For release timings of the desktop UI, the placement helpers and equivalent
+egui and GPUI workloads, see [Desktop UI benchmarks](UI-BENCHMARK.md).
+
 On Linux, install the native and test dependencies from the CI workflow.
 Run the following from the repository root. The first test opens four
 picture-in-picture windows on a private Xvfb display and sends
