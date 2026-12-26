@@ -7,6 +7,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 pub enum Step {
     /// The check every start runs, shown only when it takes longer than a moment.
     Starting,
+    /// Total bytes written across the parts of one file. A full restart resets it.
     Downloading(u64),
     /// The connection is gone. The download goes on when it is back.
     Reconnecting(u64),

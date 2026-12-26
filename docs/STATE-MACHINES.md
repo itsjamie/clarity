@@ -160,7 +160,8 @@ The same concept appears in several layers. A change to one machine usually mean
 The MSIX starts the launcher, which finds GStreamer and starts the desktop with it.
 - States: `Choose(reason) | Working(step, attempt) | Launched`. Every start begins in `Working(Starting)` without a window. The window opens only when that check fails or takes longer than 0.7 seconds, and a background start never opens it.
 - Steps of an attempt: `Starting`, or `Downloading(bytes)`, `Installing(bytes)` and `Checking`, then `Opening`. The attempt itself starts the app and watches its first moments, so an app that dies while loading returns to `Choose`.
-- `Reconnecting(bytes)` follows `Downloading` when the connection is lost, for up to about half an hour, and returns to it when more arrives. A server that was never reached fails after one retry instead.
+- `Downloading(bytes)` counts the bytes written across all parts of the installer, even when they finish out of order. If the server does not honor byte ranges, setup switches to a single download from the beginning.
+- `Reconnecting(bytes)` follows `Downloading` when the connection is lost, for up to about half an hour, and returns to it when more arrives. Each unfinished part resumes at its next missing byte. A server that was never reached fails after one retry instead.
 - An attempt owns the only channel it can answer on. Cancel, or closing the window, drops it. The attempt's thread then ends its programs with all their child processes and deletes the download and any part of a copy. A copy that was complete when its check was stopped stays, so trying again needs no second download. A stopped attempt can never answer for a later one.
 - The state follows its attempt while the window is minimized. A failure then asks for attention in the taskbar.
 - `Choose` offers the action that can help: a blocked runtime, a failed app start and a copy that Clarity has just installed are tried again without another download.
