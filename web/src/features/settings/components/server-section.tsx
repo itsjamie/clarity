@@ -21,7 +21,7 @@ export function ServerSection() {
         <span role="status"><StatusPill tone={tone}>{label}</StatusPill></span>
       </SettingsRow>
       <Switch label="Always relay through my server" checked={settings.forceRelay} onChange={forceRelay => update({ forceRelay })}
-        description="Hides your IP address from the people in a room, from the next room on. Adds delay and uses your server’s bandwidth." />
+        description="Use the server for media from the next room or group call on. This can add delay and uses server bandwidth." />
     </SettingsGroup>
     {identity.status === 'ready' && <SettingsGroup title="For whoever runs the server"
       description="They set GROUPS_CREATOR_KEY to your public key to let you create groups.">

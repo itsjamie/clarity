@@ -44,14 +44,14 @@ struct Video {
 }
 
 #[derive(Default)]
-pub(super) struct Screens(BTreeMap<String, Video>);
+pub(in crate::groups) struct Screens(BTreeMap<String, Video>);
 
 impl Screens {
-    pub(super) fn retire(&mut self, publisher: &str) {
+    pub(in crate::groups) fn retire(&mut self, publisher: &str) {
         self.0.remove(publisher);
     }
 
-    pub(super) fn watching(&self, publisher: &str, id: &str) -> bool {
+    pub(in crate::groups) fn watching(&self, publisher: &str, id: &str) -> bool {
         self.0
             .get(publisher)
             .is_some_and(|video| video.screen == id && video.selection == Selection::Watching)
@@ -59,7 +59,7 @@ impl Screens {
 
     /// Return true only when a watch changes, so ordinary roster or audio
     /// updates don't cause another layout for everyone in the call.
-    pub(super) fn apply(&mut self, event: LegacyEvent) -> bool {
+    pub(in crate::groups) fn apply(&mut self, event: &LegacyEvent) -> bool {
         let mut changed = false;
         match event {
             LegacyEvent::Roster(people) => {
@@ -79,6 +79,7 @@ impl Screens {
                             let id = track
                                 .name
                                 .strip_prefix("clarity-screen-")
+                                .or_else(|| track.name.strip_prefix("clarity-peer-"))
                                 .unwrap_or(&track.sid);
                             Video {
                                 sid: track.sid.clone(),
@@ -97,7 +98,7 @@ impl Screens {
                         .remove(&person.identity)
                         .is_some_and(|v| v.selection == Selection::Watching);
                     if let Some(video) = video {
-                        self.0.insert(person.identity, video);
+                        self.0.insert(person.identity.clone(), video);
                     }
                 }
             }

@@ -6,7 +6,7 @@ type TestWindow = Window & {
   captures: MediaStreamTrack[];
   relayState: Map<RTCPeerConnection, () => { expiry: number; renewed: boolean; fresh: boolean }>;
 };
-type SignalingWindow = TestWindow & { groupSockets: WebSocket[]; dropVoice?: () => void };
+type SignalingWindow = TestWindow & { groupSockets: WebSocket[]; dropVoice?: () => void; dropPeers?: () => void };
 
 // Scope the interruption to this document's group control connection.
 // Keep the real browser sockets and never collect voice URLs or payloads.
@@ -20,17 +20,21 @@ export async function observeSignaling(page: Page) {
         const path = new URL(this.url).pathname;
         if (path === '/api/v1/groups') w.groupSockets.push(this);
         if (path.startsWith('/api/v1/voice/rtc')) w.dropVoice = () => this.close(4100);
+        if (path === '/api/v1/voice/peers') w.dropPeers = () => this.close(4100);
       }
     };
   });
 }
 
-export function dropSignaling(page: Page, mediaOnly = false) {
+export function dropSignaling(page: Page, mediaOnly: boolean | 'peers' = false) {
   return page.evaluate(onlyMedia => {
     const w = window as unknown as SignalingWindow;
     const socket = w.groupSockets.at(-1);
     if (socket?.readyState !== WebSocket.OPEN) throw new Error('No open group socket');
-    if (onlyMedia) {
+    if (onlyMedia === 'peers') {
+      if (!w.dropPeers) throw new Error('Missing peer signaling connection');
+      w.dropPeers();
+    } else if (onlyMedia) {
       if (!w.dropVoice) throw new Error('Missing media connection');
       w.dropVoice();
     } else socket.close(4100, 'Test interruption');
@@ -50,6 +54,9 @@ export async function observeVoice(page: Page, relay?: 'udp' | 'tcp' | 'tls', po
     const w = window as unknown as TestWindow;
     w.peers = [];
     w.routes = ports;
+    // The constrained-link fixture redirects the SFU port into its local
+    // network emulator. Opt in for this participant before joining.
+    if (ports) sessionStorage.setItem('clarity:test:force-relay', 'enabled');
     w.captures = [];
     w.relayState = new Map();
     let latestExpiry = 0;
@@ -115,6 +122,91 @@ export function replaceRoutes(page: Page, ports: number[]) {
   return page.evaluate(routes => { (window as unknown as TestWindow).routes = routes; }, ports);
 }
 
+// Exercise the installed-client path with a real LiveKit connection. An
+// older viewer never claims the separate peer ticket on the group grant.
+export async function withoutPeerTicket(page: Page, acceptServer = true, screenControl = false) {
+  if (acceptServer) await page.addInitScript(() => sessionStorage.setItem('clarity:test:force-relay', 'enabled'));
+  await page.routeWebSocket('**/api/v1/groups*', socket => {
+    const server = socket.connectToServer();
+    server.onMessage(data => {
+      if (typeof data !== 'string' || !data.includes('"peerTicket"')) return socket.send(data);
+      const frame = JSON.parse(data) as { result?: { reply?: { type: string; peerTicket?: string; screenTicket?: string } } };
+      if (frame.result?.reply?.type === 'voiceJoined') {
+        delete frame.result.reply.peerTicket;
+        if (!screenControl) delete frame.result.reply.screenTicket;
+      }
+      socket.send(JSON.stringify(frame));
+    });
+  });
+}
+
+/** Count fresh RTP bytes on the selected path. In the constrained lab
+ * the viewer reaches the SFU through the shaper's own loopback ports.
+ * Historical reports and idle transceivers carry no weight. */
+export async function mediaPaths(page: Page, direction: 'outbound' | 'inbound' = 'outbound', serverPorts = [17882]) {
+  return page.evaluate(async ({ direction, serverPorts }) => {
+    type Row = {
+      type: string; id: string; kind?: string; port?: number; selectedCandidatePairId?: string;
+      remoteCandidateId?: string; bytesSent?: number; bytesReceived?: number;
+    };
+    const active = { direct: [] as string[], server: [] as string[] };
+    const bytes = direction === 'inbound' ? 'bytesReceived' : 'bytesSent';
+    await Promise.all((window as unknown as TestWindow).peers.map(async pc => {
+      if (pc.connectionState !== 'connected') return;
+      const previous: ReadonlyMap<string, Row> = await pc.getStats();
+      await new Promise(resolve => setTimeout(resolve, 350));
+      if (pc.connectionState !== 'connected') return;
+      const stats: ReadonlyMap<string, Row> = await pc.getStats();
+      const rows = [...stats.values()];
+      const transport = rows.find(s => s.type === 'transport' && s.selectedCandidatePairId);
+      const pair = transport?.selectedCandidatePairId && stats.get(transport.selectedCandidatePairId);
+      const remote = pair && pair.remoteCandidateId && stats.get(pair.remoteCandidateId);
+      if (!remote || !remote.port) return;
+      for (const row of rows) {
+        if (row.type !== direction + '-rtp' || !row.kind ||
+            (row[bytes] ?? 0) <= (previous.get(row.id)?.[bytes] ?? 0)) continue;
+        const list = serverPorts.includes(remote.port) ? active.server : active.direct;
+        if (direction === 'inbound' || !list.includes(row.kind)) list.push(row.kind);
+      }
+    }));
+    return { direct: active.direct.sort(), server: active.server.sort() };
+  }, { direction, serverPorts });
+}
+
+export async function packetShaper(page: Page) {
+  const control = await page.context().newCDPSession(page);
+  await control.send('Network.enable');
+  // Chromium needs a nonzero delay to activate the shaper. Configure the
+  // packet loss before the peer transports are created, leaving stats intact.
+  const loss = (packetLoss: number) => control.send('Network.emulateNetworkConditionsByRule', {
+    matchedNetworkConditions: packetLoss
+      ? [{ urlPattern: '', latency: 5, downloadThroughput: -1, uploadThroughput: -1, packetLoss }] : [],
+  });
+  return { loss, detach: () => control.detach() };
+}
+
+export function receivedLoss(page: Page, kind: 'audio' | 'video') {
+  return page.evaluate(async kind => {
+    let count = 0;
+    for (const pc of (window as unknown as TestWindow).peers) {
+      if (pc.connectionState !== 'connected') continue;
+      (await pc.getStats()).forEach((row: RTCInboundRtpStreamStats) => {
+        if (row.type === 'inbound-rtp' && row.kind === kind) count += row.packetsLost ?? 0;
+      });
+    }
+    return count;
+  }, kind);
+}
+
+// Count simultaneous uploads independently of the path check. The layers
+// of one simulcast publication belong to a single sender.
+export function sendingCopies(page: Page, kind: 'audio' | 'video') {
+  return page.evaluate(kind => (window as unknown as TestWindow).peers
+    .filter(pc => pc.connectionState === 'connected')
+    .flatMap(pc => pc.getSenders())
+    .filter(s => s.track?.kind === kind && s.track.readyState === 'live').length, kind);
+}
+
 /** Use only on a muted publisher. Count RTP payload, including any display
  * audio or black frames. ICE, DTLS and an idle SDP sender don't count. */
 export function screenUpload(page: Page) {
@@ -140,6 +232,7 @@ export function voicePath(page: Page, transport: 'udp' | 'tcp' | 'tls') {
   return page.evaluate(async protocol => {
     const w = window as unknown as TestWindow;
     const ids: number[] = [];
+    const media: number[] = [];
     let verified = true;
     let renewed = true;
     let sent = 0;
@@ -151,6 +244,7 @@ export function voicePath(page: Page, transport: 'udp' | 'tcp' | 'tls') {
       if (!credentials?.fresh || !(credentials.expiry * 1000 > Date.now())) verified = false;
       if (!credentials?.renewed) renewed = false;
       let selected = 0;
+      const previous = { sent, energy };
       const stats = await peer.getStats();
       stats.forEach((row: { type: string; kind?: string; selectedCandidatePairId?: string;
         totalAudioEnergy?: number; bytesSent?: number }) => {
@@ -165,8 +259,9 @@ export function voicePath(page: Page, transport: 'udp' | 'tcp' | 'tls') {
             candidate.relayProtocol !== protocol) verified = false;
       });
       if (!selected) verified = false;
+      if (sent > previous.sent || energy > previous.energy) media.push(index);
     }
-    return { ids, verified: ids.length > 0 && verified, renewed, sent, energy };
+    return { ids, media, verified: ids.length > 0 && verified, renewed, sent, energy };
   }, transport);
 }
 
@@ -184,19 +279,5 @@ export function receivedEnergy(page: Page) {
       });
     }
     return energy;
-  });
-}
-
-// Exercise the installed-client path with a real LiveKit connection. An
-// older viewer never claims the separate screen ticket on the group grant.
-export async function withoutScreenTicket(page: Page) {
-  await page.routeWebSocket('**/api/v1/groups*', socket => {
-    const server = socket.connectToServer();
-    server.onMessage(data => {
-      if (typeof data !== 'string' || !data.includes('"screenTicket"')) return socket.send(data);
-      const frame = JSON.parse(data) as { result?: { reply?: { type: string; screenTicket?: string } } };
-      if (frame.result?.reply?.type === 'voiceJoined') delete frame.result.reply.screenTicket;
-      socket.send(JSON.stringify(frame));
-    });
   });
 }

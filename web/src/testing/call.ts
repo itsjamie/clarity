@@ -14,7 +14,7 @@ type Watched = VoiceSnapshot['screens'][number];
 export const lounge = { groupId: 'g', channelId: 'c' };
 export const crewMembers = [member(you, { role: 'owner' }), member(mara, { name: 'Mara' })];
 export const crew = group({ voiceEnabled: true, members: crewMembers, channels: [text('t', 'general'), voice('c', 'Lounge'), voice('d', 'Games')] });
-export const grant = (channelId = 'c') => ({ type: 'voiceJoined', token: 'secret-token', groupId: 'g', channelId }) as const;
+export const grant = (channelId = 'c') => ({ type: 'voiceJoined', token: 'secret-token', peerTicket: 'peer-ticket', groupId: 'g', channelId }) as const;
 
 export const person = (name: string, more: Partial<Person> = {}): Person =>
   ({ identity: 'id-' + name, name, local: name === you, muted: true, speaking: false, volume: 100, locallyMuted: false, ...more });

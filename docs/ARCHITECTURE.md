@@ -15,15 +15,39 @@ Caddy terminates application HTTPS and proxies HTTP and WebSocket traffic. `clar
 
 ## Group calls
 
-The guest topology above stays independent of group calls. With
-[voice enabled](VOICE-LAB.md#opt-in-clarity-integration), group clients
-exchange WebRTC media with a self-hosted LiveKit SFU. Axum proxies the
-signaling upgrade after checking a single-use ticket for the current
-membership and channel. The SFU terminates transport encryption and can
-access media content. No group credentials are issued by a guest room.
+With [voice enabled](VOICE-LAB.md#opt-in-clarity-integration), Clarity
+admits each member to one channel. A one-use ticket opens
+`/api/v1/voice/peers` before the separately authorized LiveKit connection.
+Both belong to the same grant and retire together. LiveKit remains
+connected for presence and for forwarding when needed. A connected
+LiveKit participant is not evidence of a media upload.
 
-Both clients request microphone audio explicitly. Both can publish a
-screen on the same connection. Browsers can include display audio. Desktop can
+Each open microphone goes to the other participants over WebRTC.
+Each watched screen gets a separate connection to each viewer, including
+its optional sound. Peer connections can use TURN when ICE cannot find
+a direct path. TURN forwards encrypted packets and does not combine
+uploads. The [room routing policy](../crates/clarity-server/src/groups/peer_routes.rs)
+assigns each link a source, endpoints and negotiation ID. Only those
+endpoints can exchange descriptions and candidates for that ID.
+
+A server choice at either end routes the pair through LiveKit. Otherwise
+the sender checks outgoing connections about every two seconds. An
+encoder limited by bandwidth or a fresh receiver report with at least
+5% packet loss counts as a poor sample. Three consecutive poor samples
+on each of at least two links for one source move those recipients to
+one shared upload. Other recipients and sources keep their paths. One
+recipient experiencing loss alone cannot trigger forwarding. A shared
+route ends when fewer than two recipients need it. The remaining
+recipient returns to peer delivery unless either end chose the server.
+
+The browser publishes a clone only for a forwarded source or to announce
+an idle screen to an older viewer after the sender opts in. The idle
+announcement sends no media. Desktop encodes once and distributes RTP before its LiveKit
+transport, which can negotiate a track without sending media. Clients
+subscribe only to the selected forwarded tracks. The SFU operator can
+access forwarded media. No group credentials are issued by a guest room.
+
+Both clients request microphone audio explicitly. Browsers can include display audio. Desktop can
 send one selected application on a separate Opus track. The publisher
 rechecks the selection after ICE and avoids a system mix during calls.
 Desktop sends one layer using hardware AV1 when available or
@@ -38,10 +62,11 @@ viewers request VP8 or AV1 video and optional Opus sound only for watched
 screens. The native mixer checks each audio publication against the
 subscriber offer and the current roster. Each decoded frame
 must match the selected participant and publication in the current
-subscriber SDP before replacing the latest frame in the GUI slot. The
-two-screen limit is a client resource policy. The SFU grant permits
-subscription to all media in that channel. Publishing a screen makes it
-available to every participant, including people who join later.
+subscriber SDP or authenticated peer link before replacing the latest frame
+in the GUI slot. Both clients and the routing service limit each viewer to
+four screens. The SFU grant permits subscription to forwarded media in
+the channel. A screen announcement is visible to later arrivals without
+starting a media upload.
 
 ## Group storage
 

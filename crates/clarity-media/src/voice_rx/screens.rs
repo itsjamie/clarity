@@ -31,6 +31,8 @@ const WAITING: &str =
     "queue name=input leaky=downstream max-size-time=1000000000 max-size-buffers=0";
 
 /// Video bindings are the intersection of explicit selections and SDP.
+/// Select keeps the first [`clarity_protocol::SCREEN_WATCH_LIMIT`] routes
+/// and preserves a retained route only for the same publication and sink.
 /// A new offer replaces all media-line identities. Stop, source changes
 /// and leaving revoke delivery immediately, including queued decoder output.
 #[derive(Clone, Default)]
@@ -85,8 +87,22 @@ pub(super) fn sources(message: &SDPMessage, kind: &str) -> std::collections::Has
 }
 
 impl Screens {
+    /// A direct transport belongs to exactly one sender and selection.
+    /// Its media-line owner comes from the grant, never the remote SDP.
+    pub(super) fn direct(&self, peer: &str, track: &str) {
+        self.0
+            .lock()
+            .expect("screen routes")
+            .video
+            .insert(0, Some((peer.into(), track.into())));
+    }
+
+    pub(super) fn direct_sources(&self, message: &SDPMessage) {
+        self.0.lock().expect("screen routes").sources = sources(message, "video");
+    }
+
     pub(super) fn select(&self, mut selected: Vec<Selection>) {
-        selected.truncate(2);
+        selected.truncate(clarity_protocol::SCREEN_WATCH_LIMIT);
         let mut routes = self.0.lock().expect("screen routes");
         let mut old = std::mem::take(&mut routes.selected);
         routes.selected = selected
@@ -443,6 +459,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn four_watches_keep_their_routes_and_a_fifth_can_replace_one() {
+        let screens = Screens::default();
+        let choices: Vec<_> = (0..5)
+            .map(|n| {
+                (
+                    format!("peer{n}"),
+                    format!("track{n}"),
+                    FrameSink::default(),
+                )
+            })
+            .collect();
+        let tracks = || {
+            screens
+                .stats()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        screens.select(choices.clone());
+        assert_eq!(tracks(), ["track0", "track1", "track2", "track3"]);
+        screens.select(choices[1..].to_vec());
+        assert_eq!(tracks(), ["track1", "track2", "track3", "track4"]);
+    }
+
+    #[test]
     fn selection_refresh_keeps_measurements_but_rewatch_starts_fresh() {
         let screens = Screens::default();
         let first = ("peer".into(), "track".into(), FrameSink::default());
@@ -494,10 +535,17 @@ mod tests {
         let screens = Screens::default();
         let one = FrameSink::default();
         let two = FrameSink::default();
+        let three = FrameSink::default();
+        let four = FrameSink::default();
         let extra = FrameSink::default();
         let offer = |track| {
             let sdp = format!(
-                "v=0\r\nm=audio 9 RTP/AVP 111\r\nm=video 9 RTP/AVP 96\r\na=msid:PA_a|screen {track}\r\nm=video 9 RTP/AVP 96\r\na=ssrc:55 msid:PA_b|TR_b ignored\r\nm=video 9 RTP/AVP 96\r\na=msid:PA_c|TR_c\r\n"
+                "v=0\r\nm=audio 9 RTP/AVP 111\r\n\
+                 m=video 9 RTP/AVP 96\r\na=msid:PA_a|screen {track}\r\n\
+                 m=video 9 RTP/AVP 96\r\na=ssrc:55 msid:PA_b|TR_b ignored\r\n\
+                 m=video 9 RTP/AVP 96\r\na=msid:PA_c|TR_c\r\n\
+                 m=video 9 RTP/AVP 96\r\na=msid:PA_d|TR_d\r\n\
+                 m=video 9 RTP/AVP 96\r\na=msid:PA_e|TR_e\r\n"
             );
             screens.offer(&SDPMessage::parse_buffer(sdp.as_bytes()).unwrap());
         };
@@ -527,12 +575,16 @@ mod tests {
         screens.select(vec![
             ("PA_a".into(), "TR_a".into(), one.clone()),
             ("PA_b".into(), "TR_b".into(), two.clone()),
+            ("PA_d".into(), "TR_d".into(), three.clone()),
+            ("PA_e".into(), "TR_e".into(), four.clone()),
             ("PA_c".into(), "TR_c".into(), extra.clone()),
         ]);
         send(1, "a", 1);
         send(1, "a", 2);
         send(2, "b", 3);
         send(3, "c", 4);
+        send(4, "d", 9);
+        send(5, "e", 10);
         send(0, "a", 5);
         send(2, "a", 6);
         offer("TR_new");
@@ -541,6 +593,8 @@ mod tests {
         send(2, "b", 8);
         assert_eq!(*one.take().unwrap().data, [2; 4]);
         assert_eq!(*two.take().unwrap().data, [3; 4]);
+        assert_eq!(*three.take().unwrap().data, [9; 4]);
+        assert_eq!(*four.take().unwrap().data, [10; 4]);
         assert!(!extra.is_unread());
     }
 

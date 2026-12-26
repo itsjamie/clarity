@@ -1617,6 +1617,87 @@ it. Transition tests are beside both machines.
 
 ## Group voice
 
+- [Peer admission, `Access`](../crates/clarity-server/src/groups/peer_socket.rs)
+  starts Offered with the hash of a one-use ticket. The peer and screen
+  fields carry the same ticket. The first valid Hello selects Attached
+  for peers or Screens for the previous screen protocol. RTC admission
+  consumes either choice, or an unclaimed offer, and enters terminal
+  Entered. A client without a control socket uses LiveKit subscriptions.
+  Removal, disconnection or a full signaling queue retires the session.
+  A replacement receives its own identity and ticket.
+- [Native grant and signaling](../crates/clarity-client/src/voice.rs)
+  and the [browser grant](../web/src/features/voice/voice-machine.ts)
+  prefer Peers when both tickets are offered. Screens and Legacy require
+  permission to use server forwarding before opening RTC. The native
+  Peers state activates a pending socket only for a matching RTC identity.
+  Forwarded uses LiveKit audience reports and an optional screen catalog.
+  Reconnection starts with a new grant and the current preference.
+- [Media routes](../crates/clarity-server/src/groups/peer_routes.rs)
+  are rebuilt on entry, departure, Publish, Watch, Stop, preference changes,
+  retry and sustained sender pressure. A microphone goes to the other
+  participants while open. A screen and its optional audio go only to its
+  watchers while live. Pause keeps the selection and withdraws the links.
+  Stop, replacement and departure forget the selection. Each listener can
+  choose up to four screens.
+  - Each direction of a source starts Peer with its own negotiation ID.
+    Either endpoint choosing server forwarding enters Requested for that
+    pair. A participant using an older client needs the updated participant
+    to opt in before the two exchange media.
+  - For an [older viewer](../crates/clarity-server/src/groups/screen_demand/legacy.rs)
+    the authenticated voice socket sees each screen video as Available
+    until that viewer subscribes to its LiveKit track ID. Watching ends on
+    unsubscribe, unpublish, replacement or departure. A muted video retains
+    its selection. A microphone or display-audio subscription cannot start
+    the screen. The last viewer to stop removes the server route.
+  - Only the publisher reports pressure for a current direct link. Three
+    poor samples at least one second apart take Clear through Once and
+    Twice to Limited. A healthy reading clears it. Count a browser's
+    bandwidth limitation on fresh outgoing video or at least 5% packet
+    loss on a fresh RTCP report. Reading the same report twice adds no
+    evidence. A gap over 12 seconds expires it, allowing for sparse audio
+    reports. Two or more such links for the same publication
+    move together to Capacity and share a single server upload. Unaffected
+    links stay direct. Fewer than two server recipients release Capacity.
+    A failed negotiation retries with a new ID. Signals and feedback for a
+    retired ID have no effect. The server accepts only the media lines
+    assigned to the link, in order, and ICE candidates for those lines.
+    A microphone has one audio line. A screen has a video line and, when
+    announced, an audio line.
+- [Browser routing and negotiation](../web/src/features/voice/peer-machine.ts)
+  accepts one Welcome in Opening. Joined accepts only full layouts naming
+  this participant and its own links. Invalid transitions and close enter
+  terminal Closed. Each direct sender waits for an answer and each receiver
+  for an offer. The matching description drains queued ICE once and enters
+  Ready. Closing discards the queue. An outgoing screen is Off, Announced
+  without packets for discovery by an older client, or Sending to the
+  server while an authorized viewer needs it. The last Stop, pause or
+  withdrawal closes the media path. A watch survives changes of path.
+  The viewer detaches the old sound track before attaching the replacement
+  to that selection. A late track after Stop never enters the mixer.
+- [Native route plan](../crates/clarity-client/src/voice/peers/plan.rs)
+  combines the latest authorized layout with current captures and watches.
+  Each change selects the direct links, the server subscriptions and the
+  [publisher outputs](../crates/clarity-media/src/voice_link.rs) that
+  may send RTP. A delayed layout cannot reopen a muted microphone or a
+  stopped screen. Each [direct link](../crates/clarity-client/src/voice/peers/link.rs)
+  goes from Starting to Active on connection. Disconnected can return to
+  Active during a grace period. Failure drops the transport. A timeout in
+  Starting, Disconnected or Failed requests one replacement and enters
+  terminal Replacing. Callbacks belong to the link that produced them.
+  The call reports Idle, Peer, Server or Mixed from the plan, including the
+  reason for automatic forwarding. OlderParticipant explains an incompatible
+  participant and Legacy identifies an explicitly accepted older server.
+- [Native peer credentials](../crates/clarity-client/src/voice/peers/renewal.rs)
+  wait in Scheduled until the server-relative refresh time. Waiting owns
+  one reply while existing calls continue. A fresh grant updates the
+  credentials for later links and schedules the next check. A timeout or
+  transient refusal schedules a retry. A first capture grant replaces any
+  pending reply. Losing membership ends the call.
+- [Direct picture requests](../crates/clarity-media/src/voice_link/picture.rs)
+  start Ready. Connection or decoder feedback asks the shared encoder for
+  one whole picture and enters Sent. The next request at least 300 ms later
+  can ask again. Dropping the link or replacing the encoder invalidates
+  its outstanding callbacks.
 - [Desktop audio setup](../crates/clarity-desktop/src/voice_setup.rs) shows
   the saved choices, which a running call takes over in every frame. A chosen
   device that isn't connected stays the choice and says so.
@@ -1714,8 +1795,8 @@ it. Transition tests are beside both machines.
   from Current to Waiting for a marker behind the old audio. Only the latest
   marker can restore Current. Detaching retires the route.
 - [RemoteMic](../crates/clarity-client/src/voice.rs) derives Silent or Open
-  from each full SFU participant update. Only an unmuted microphone audio
-  track counts as Open. Silent clears recent speech. Local volume follows
+  from the current media announcement or an older participant's server
+  publication. Only an unmuted microphone audio track counts as Open. Silent clears recent speech. Local volume follows
   the participant SID and account through mute changes. Leaving retires
   the row. Both clients display media activity only inside the connected
   group and channel. Other channels keep the consent-filtered group view.
@@ -1798,6 +1879,8 @@ it. Transition tests are beside both machines.
   Announcing sends Pending Video and waits for a matching acknowledgement. With sound,
   Pending Sound retains the video ID while registering a second track. Both use the same
   deadline. The final acknowledgement sends a single offer and enters Offered.
+  For peer signaling, the route plan gates the picture and sound together.
+  On older servers the publisher's
   [Audience](../crates/clarity-client/src/voice/audience.rs) starts Unwatched.
   An enabled quality for this video SID enters Watching, including during
   negotiation. A sender goes out only while both Live and Watching. The
@@ -1807,8 +1890,10 @@ it. Transition tests are beside both machines.
   SID clear it. A cancelled offer unlinks capture before releasing the barrier.
   The local preview stays available without a viewer.
 - [Native screen catalog](../crates/clarity-client/src/voice/screen_channel.rs)
-  starts in Legacy with earlier servers. With a screen grant it joins the
-  latest browser offers and LiveKit publications in either arrival order.
+  uses Tracks for plain LiveKit IDs or logical IDs from the peer plan.
+  Peer playback stats keep the logical watch ID across a handoff. A
+  screen-only grant selects Offers, which joins browser announcements
+  and LiveKit publications in either arrival order.
   Watch reserves a slot against publisher and share ID. A matching track
   supplies the actual SID used for subscriptions, stats and quality. A
   withdrawal or departure discards the choice. Ending the call discards
@@ -2003,12 +2088,9 @@ it. Transition tests are beside both machines.
   RefreshVoice leaves Connected unchanged and issues fresh ICE settings
   only after checking the socket, grant, signing key and membership again.
   An unused ticket or retired session cannot renew.
-- [Screen access](../crates/clarity-server/src/groups/screen_socket.rs)
-  starts Offered. A separate one-use ticket attaches a control socket before
-  RTC admission. Entering consumes either state. A lost attached socket
-  revokes the seat, including when its output queue cannot accept a Stop.
-  A seat that entered without the socket uses LiveKit subscriptions.
-- [Screen demand](../crates/clarity-server/src/groups/screen_demand.rs)
+- [Screen-only control](../crates/clarity-server/src/groups/screen_socket.rs)
+  uses the same admission state as peer signaling. The previous protocol
+  treats peer clients as LiveKit subscribers. [Screen demand](../crates/clarity-server/src/groups/screen_demand.rs)
   belongs to a single call. Each current member can offer one screen and
   select up to four others by publisher and share ID. A fifth choice
   cannot change the current selection. A live offer with any
@@ -2078,8 +2160,9 @@ it. Transition tests are beside both machines.
   replacement. Pause silences playback without changing the stored level.
   The desktop slider previews while dragging and sends on release.
   Mute preserves the previous level. Audio replacement cancels a drag.
-  [Media routing](../crates/clarity-media/src/voice_rx/screens.rs) checks
-  both the latest subscriber offer and the selected participant and
+  [Media routing](../crates/clarity-media/src/voice_rx/screens.rs) keeps
+  up to four routes using the same `SCREEN_WATCH_LIMIT` as Watch.
+  It checks both the latest subscriber offer and the selected participant and
   publication before delivering a decoded frame. On a retained pad,
   a replacement publication must match an SSRC in the latest offer.
   The decoder is isolated from the voice bus. It belongs to the delivery
@@ -2147,13 +2230,14 @@ it. Transition tests are beside both machines.
   call can use a two-by-two layout. Each distinct viewport is keyed to the
   subscription, so late close events cannot return a replacement screen.
 - [Browser screen control](../web/src/features/voice/screen-channel-machine.ts)
-  starts Opening. One Welcome binds the voice identity and enters Ready.
+  applies to a screen-only grant. It starts Opening. One Welcome binds
+  the voice identity and enters Ready.
   Updates replace the catalog and permission for this share. Close or an
   invalid sequence is terminal. A local pause, withdrawal or replacement
   takes priority over earlier permission. The capture feeds the preview.
   Only a matching Sending decision puts picture and sound on LiveKit.
   Stopping an upload stops its copies even during a pending publication.
-  On older servers the browser's Audience follows enabled LiveKit video
+  Without either ticket the browser's Audience follows enabled LiveKit video
   qualities for the current SID, just as the native sender does.
 - [Browser share](../web/src/features/voice/share-publisher-machine.ts)
   starts idle. A press opens the browser's picker, which has no time limit.
@@ -2272,10 +2356,10 @@ it. Transition tests are beside both machines.
   the call hears it. The end of the test puts back what was there: deafened,
   muted, or a manual microphone that was open. Mute, deafen and another mode
   meanwhile change what comes back. The talk key and news about devices wait.
-  The first successful publication stays with the session. Each mute stops
-  capture synchronously. A later open attaches a fresh user-provided input
-  to that publication. The open state must still own the request after
-  replacement before unmuting. Rejoining discards the publication.
+  Each mute stops capture synchronously. A later open attaches a fresh
+  input to the selected paths. On older servers the first successful
+  publication stays with the session. The open state must still own the
+  request after replacement before unmuting. Rejoining discards the paths.
   While joined, [voice path diagnostics](../web/src/features/voice/voice-path.ts)
   report an interruption if either transport is disconnected or failed.
   This supersedes stale selected pairs until the next healthy sample.

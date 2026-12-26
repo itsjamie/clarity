@@ -2,7 +2,7 @@ import { GroupMedia } from './group-media';
 
 const engine = '@/features/voice/voice-engine';
 const grant = (media: GroupMedia, update = vi.fn()) => {
-  media.start('ws://server/voice', 'token', update, undefined, false);
+  media.start('ws://server/voice', 'token', update, undefined, false, { kind: 'peers', ticket: 'peer' });
   return update;
 };
 

@@ -242,6 +242,9 @@ async fn private_metrics_count_unavailable_voice_without_exposing_the_request() 
     assert!(receipt.parse::<u64>().is_ok());
     for expected in [
         "clarity_group_voice_enabled 0",
+        "clarity_group_voice_peer_microphone_links 0",
+        "clarity_group_voice_sfu_screen_sources 0",
+        "clarity_group_voice_capacity_links 0",
         "clarity_group_worker_up 1",
         "clarity_group_unavailable_total 1",
     ] {

@@ -1,3 +1,4 @@
+import { voiceGrant, type VoiceGrant } from '@/features/voice/voice-machine';
 import { groupsUrl, PROTOCOL_VERSION } from '@/config/environment';
 import validate from '@/generated/group-response-validator.js';
 import type { GroupError, GroupRequest, GroupResponse, IceConfiguration, PresenceServerMessage } from '@/generated/protocol';
@@ -19,7 +20,7 @@ const clock = () => ({ wall: Date.now(), monotonic: performance.now() });
 
 interface VoiceMedia {
   /** `back` tells a call that goes on after a lost connection from a new one. */
-  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean, screenTicket?: string): void;
+  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean, grant: VoiceGrant): void;
   refreshIce(ice: IceConfiguration): boolean;
   stop(): void;
 }
@@ -569,11 +570,11 @@ export class GroupsClient {
     } else if (result.reply.type === 'voiceJoined') {
       this.#voiceEvent({ kind: 'grant', id });
       if (this.#voice.kind !== 'connecting' || this.#voice.id !== id) return;
-      const update = (report: MediaReport) => this.#voiceEvent(report === 'outdated' ? { kind: 'failure', id, reason: report } : { kind: report, id });
+      const update = (report: MediaReport) => this.#voiceEvent(report === 'outdated' || report === 'forwardingRequired' ? { kind: 'failure', id, reason: report } : { kind: report, id });
       const { ice, serverTimestamp, token } = result.reply;
       if (ice) this.#ice.schedule(ice.expiresAt, serverTimestamp ?? '');
       const back = this.#recovery.kind !== 'inactive';
-      if (this.options.media) this.options.media.start(new URL('/api/v1/voice', url).href, token, update, ice, back, result.reply.screenTicket);
+      if (this.options.media) this.options.media.start(new URL('/api/v1/voice', url).href, token, update, ice, back, voiceGrant(result.reply));
       else update('failure');
     }
   }

@@ -131,6 +131,7 @@ pub struct Watched {
 /// longer applies does nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallAct {
+    Server(bool),
     Unmute,
     Mute,
     Deafen,

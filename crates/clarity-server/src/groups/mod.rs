@@ -6,6 +6,8 @@ mod file_socket;
 pub(crate) mod invitation;
 mod media_socket;
 mod metadata;
+mod peer_routes;
+pub(crate) mod peer_socket;
 mod roster;
 mod screen_demand;
 pub(crate) mod screen_socket;
@@ -261,8 +263,13 @@ enum Job {
 
 impl Groups {
     // Never enqueue a database read to diagnose a blocked worker.
-    pub(crate) fn metrics(&self) -> [(&'static str, u64); 17] {
+    pub(crate) fn metrics(&self) -> [(&'static str, u64); 24] {
         let limit = self.queue.max_capacity();
+        let routes = self
+            .voice
+            .as_ref()
+            .map(Voice::route_counts)
+            .unwrap_or_default();
         let [gif_requests, gif_errors, gif_bytes] =
             self.gifs.as_ref().map_or([0; 3], Gifs::metrics);
         [
@@ -304,6 +311,13 @@ impl Groups {
                 "group_voice_tasks",
                 self.voice.as_ref().map_or(0, Voice::tasks),
             ),
+            ("group_voice_peer_microphone_links", routes.peer_microphones),
+            ("group_voice_peer_screen_links", routes.peer_screens),
+            ("group_voice_requested_links", routes.requested),
+            ("group_voice_capacity_links", routes.capacity),
+            ("group_voice_sfu_microphone_sources", routes.sfu_microphones),
+            ("group_voice_sfu_screen_sources", routes.sfu_screens),
+            ("group_voice_legacy_seats", routes.legacy_seats),
             ("group_gif_requests_total", gif_requests),
             ("group_gif_errors_total", gif_errors),
             ("group_gif_cache_bytes", gif_bytes),

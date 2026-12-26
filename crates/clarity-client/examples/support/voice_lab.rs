@@ -95,15 +95,24 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
     // Keep the original Origin. Playwright also authorizes the forwarder's
     // loopback authority for the native Groups challenge. Never inspect or
     // log the forwarded bytes, which include admission credentials.
-    let forward_port = port.checked_add(1).expect("lab port");
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, forward_port))
-        .await
-        .expect("bind lab forwarder");
     let mut connections = JoinSet::new();
     let mut voice_config = config();
-    voice_config.url = format!("ws://127.0.0.1:{forward_port}/api/v1/groups");
+    // The two-desktop case needs neither a forced disconnect nor a shared
+    // listening port. Connect both clients straight to the loopback server.
+    let listener = if std::env::var_os("CLARITY_TEST_NATIVE_PAIR").is_some() {
+        None
+    } else {
+        let forward_port = port.checked_add(1).expect("lab port");
+        voice_config.url = format!("ws://127.0.0.1:{forward_port}/api/v1/groups");
+        Some(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, forward_port))
+                .await
+                .expect("bind lab forwarder"),
+        )
+    };
     let processing = VoiceProcessing::available();
     let mut line = VoiceLine::default();
+    line.prefer_server(std::env::var_os("CLARITY_VOICE_RELAY").is_some());
     let mut connect = |channel: &str, previous| {
         VoiceCall::join_on(
             (&tokio::runtime::Handle::current(), &mut line),
@@ -133,7 +142,7 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
                     }
                 }
             }
-            accepted=listener.accept()=>{
+            accepted=async { listener.as_ref().unwrap().accept().await }, if listener.is_some()=>{
                 let (mut peer, _) = accepted.expect("accept local socket");
                 connections.spawn(async move {
                     if let Ok(mut server) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
@@ -240,8 +249,12 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
                     let target=peers.iter().find(|peer|matches!(peer.screen,RemoteScreen::Watching{audio:Some(_),..})).expect("display audio");
                     assert!(call.send(VoiceCommand::ScreenVolume{peer:target.clone(),percent:if action=="silent-screen" {0} else {100}}));
                 }
-                Some("quiet")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:0.0})),
-                Some("restore")=>assert!(call.send(VoiceCommand::Volume{peer:peers[0].clone(),level:1.0})),
+                Some(action @ ("quiet"|"restore"))=>{
+                    let peer=peers.iter().find(|peer|peer.microphone==RemoteMic::Open).expect("open microphone");
+                    assert!(call.send(VoiceCommand::Volume{peer:peer.clone(),level:if action=="quiet"{0.0}else{1.0}}));
+                }
+                Some("server")=>assert!(call.send(VoiceCommand::Server(true))),
+                Some("peer-first")=>assert!(call.send(VoiceCommand::Server(false))),
                 Some("deafen")=>assert!(call.send(VoiceCommand::Deafen(true))),
                 Some("listen")=>assert!(call.send(VoiceCommand::Deafen(false))),
                 Some("mute")=>assert!(call.send(VoiceCommand::Mute)),
@@ -250,6 +263,7 @@ pub async fn run(pick: impl AsyncFn() -> VoiceCommand) {
             event=call.recv()=>{
                 let event=event.expect("event");
                 if let VoiceEvent::Roster(list) = event {
+                    println!("Routing {:?}", call.routing().1);
                     for remote in &list {
                         println!("RemoteMic {:?}", remote.microphone);
                         if let RemoteScreen::Watching{stats:Some(sample),audio:Some(_),..}=&remote.screen {

@@ -985,9 +985,18 @@ system decides where audio goes when you unplug a headset.
   A server policy eviction ends automatic retries. Other members can
   continue talking. If a group change was interrupted, check the refreshed
   snapshot before retrying it. Clarity never replays that change.
-- **Audio settings** says how the browser reaches the SFU: directly, through
-  the server's relay, or both, as sending and receiving can take different
-  paths. This can take a few seconds to update.
+- Microphones and watched screens start peer to peer. Sharing a screen
+  announces it to the group. The first viewer starts the upload, and the
+  last viewer leaving stops it. A TURN relay can carry an encrypted peer
+  connection if the devices cannot reach each other directly.
+- **Audio settings** shows which media uses the server. **Use the server for
+  this call** switches your incoming and outgoing media. **Always relay
+  through my server** sets the default for future calls. An older app
+  that only speaks to the server needs your explicit forwarding choice.
+- When several sends of the same microphone or screen have sustained
+  trouble, the server can forward one upload to those recipients. Other
+  sends can stay direct. A change of route keeps the selected screen
+  and its sound controls.
 
 ### Using a phone or tablet
 
@@ -1067,5 +1076,5 @@ The [desktop client](NATIVE-GROUPS.md#share-a-screen) can share video
 with one selected application audio source and receive screens with sound. **Change source**
 there keeps the current share live while you choose as well. Upgrade older clients
 before enabling shares to avoid automatic screen downloads.
-- The SFU operator can access the audio. Avoid sharing system audio in
+- The SFU operator can access media forwarded by the SFU. Avoid sharing system audio in
   another tab or application during calls. It may capture other speakers.

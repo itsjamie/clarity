@@ -216,7 +216,7 @@ export type DeviceName = { publicKey: string, name: string, };
 
 export type DeviceLink = { id: string, usedBy?: string, };
 
-export type GroupReply = { "type": "messages", groupId: string, channelId: string, messages: Array<ChannelMessage>, hasOlder: boolean, activity?: number, ack?: string, } | { "type": "voiceRefreshed", serverTimestamp: string, ice: IceConfiguration, } | { "type": "voiceJoined", screenTicket?: string, serverTimestamp?: string, ice?: IceConfiguration, token: string, channelId: string, groupId: string, } | { "type": "blocks", codes: Array<string>, names?: Array<SharedName>, } | { "type": "recoveryIssued", token: string, } | { "type": "recovered", publicKey: string, } | { "type": "devices", publicKeys: Array<string>, names?: Array<DeviceName>, link?: DeviceLink, } | { "type": "deviceLinkIssued", id: string, code: string, seconds: number, } | { "type": "deviceLinked", publicKey: string, name?: string, } | { "type": "snapshot", groups: Array<GroupSnapshot>, } | { "type": "inviteCreated", groups: Array<GroupSnapshot>, inviteId: string, token: string, };
+export type GroupReply = { "type": "messages", groupId: string, channelId: string, messages: Array<ChannelMessage>, hasOlder: boolean, activity?: number, ack?: string, } | { "type": "voiceRefreshed", serverTimestamp: string, ice: IceConfiguration, } | { "type": "voiceJoined", peerTicket?: string, screenTicket?: string, serverTimestamp?: string, ice?: IceConfiguration, token: string, channelId: string, groupId: string, } | { "type": "blocks", codes: Array<string>, names?: Array<SharedName>, } | { "type": "recoveryIssued", token: string, } | { "type": "recovered", publicKey: string, } | { "type": "devices", publicKeys: Array<string>, names?: Array<DeviceName>, link?: DeviceLink, } | { "type": "deviceLinkIssued", id: string, code: string, seconds: number, } | { "type": "deviceLinked", publicKey: string, name?: string, } | { "type": "snapshot", groups: Array<GroupSnapshot>, } | { "type": "inviteCreated", groups: Array<GroupSnapshot>, inviteId: string, token: string, };
 
 export type GroupResult = { "type": "ok", reply: GroupReply, } | { "type": "error", error: GroupError, };
 
@@ -233,6 +233,24 @@ export const SCREEN_WATCH_LIMIT = 4;
 export type ScreenRequest = { "kind": "hello", ticket: string, } | { "kind": "publish", screen: CallScreen, } | { "kind": "select", ids: Array<string>, };
 
 export type ScreenEvent = { "kind": "welcome", identity: string, } | { "kind": "update", screens: Array<ScreenOffer>, upload: ScreenUpload, };
+
+export type MediaPreference = "automatic" | "server";
+
+export type PeerMedia = { microphone: boolean, screen: CallScreen, };
+
+export type PeerMember = { identity: string, media: PeerMedia, };
+
+export type PeerSource = { "kind": "microphone" } | { "kind": "screen", id: string, sound: boolean, };
+
+export type MediaRoute = { "kind": "peer", id: string, } | { "kind": "requested" } | { "kind": "capacity" } | { "kind": "legacy" };
+
+export type PeerLink = { publisher: string, subscriber: string, source: PeerSource, route: MediaRoute, saving: boolean, };
+
+export type PeerSignal = { "kind": "offer", sdp: string, } | { "kind": "answer", sdp: string, } | { "kind": "candidate", line: number, value: string, };
+
+export type PeerRequest = { "kind": "hello", ticket: string, preference: MediaPreference, } | { "kind": "prefer", preference: MediaPreference, } | { "kind": "publish", media: PeerMedia, } | { "kind": "watch", id: string, saving: boolean, } | { "kind": "stop", id: string, } | { "kind": "signal", link: string, signal: PeerSignal, } | { "kind": "feedback", link: string, limited: boolean, } | { "kind": "retry", link: string, };
+
+export type PeerEvent = { "kind": "welcome", identity: string, } | { "kind": "layout", preference: MediaPreference, members: Array<PeerMember>, legacy: Array<string>, links: Array<PeerLink>, } | { "kind": "signal", link: string, signal: PeerSignal, };
 
 export type GifSearch = { pass: string, query: string, page: number, };
 

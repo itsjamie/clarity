@@ -427,10 +427,20 @@ running on every screen, with its controls at the foot of the sidebar. Choose
 another voice channel to move there. Deafen stays on if you enabled it.
 Volumes start over. Clarity asks first if moving stops a screen you share, and
 before a room ends your call or a call ends your room.
-If access is denied or the channel is full, you stay disconnected. The voice
-server can access call audio and video. Avoid capturing system audio from
-another app during a call because it can include the call. Your server has to
-[enable voice](VOICE-LAB.md#opt-in-clarity-integration).
+If access is denied or the channel is full, you stay disconnected. Your server
+has to [enable voice](VOICE-LAB.md#opt-in-clarity-integration).
+
+Microphones and watched screens start peer to peer. The first viewer starts
+the screen upload, including its sound. The last viewer leaving stops it.
+When several copies strain your upload, Clarity can send one copy through
+the server to those listeners or viewers. Other connections can stay direct.
+
+Open the call's audio settings to see how media travels. **Use the server
+for this call** selects forwarding in both directions, including for people
+with older apps. **Always relay through my server** in Settings sets the
+default for future calls. The server operator can access forwarded media.
+Avoid capturing system audio from another app during a call because it can
+include the call.
 
 **Leave call**, changing the server or switching accounts ends the call. So does
 leaving or deleting its group, and the question before that says so. If a

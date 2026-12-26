@@ -1,3 +1,4 @@
+import type { MediaPreference } from '@/generated/protocol';
 import { loadAppSettings, saveAppSettings, type VoiceChoices } from '@/lib/settings/app-settings';
 import type { NotSharing } from './share-publisher-machine';
 import type { RestingMic } from './voice-machine';
@@ -8,6 +9,7 @@ import type { Settings } from './voice-playback';
  * of one person, and being deafened, goes with the tab or the groups account.
  * Never holds live tracks or permission requests. */
 export class VoicePreferences {
+  routing: MediaPreference = 'automatic';
   #choices = loadAppSettings().voice;
   #resting: RestingMic['kind'] = 'muted';
   readonly #watchers = new Set<() => void>();
@@ -53,6 +55,7 @@ export class VoicePreferences {
 
   /** For another groups account, which knows other people. */
   forget() {
+    this.routing = 'automatic';
     this.#resting = 'muted';
     this.sharing = { kind: 'idle' };
     this.listeners.clear();
