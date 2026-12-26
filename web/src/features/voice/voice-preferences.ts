@@ -1,3 +1,4 @@
+import type { MediaPreference } from '@/generated/protocol';
 import { normalizeFriendCode } from '@/lib/identity/friend-code';
 import { loadAppSettings, saveAppSettings, type VoiceChoices } from '@/lib/settings/app-settings';
 import { browserStorage } from '@/lib/storage/browser-storage';
@@ -10,6 +11,7 @@ import type { Settings } from './voice-playback';
  * deafen stay in the tab until the groups account changes.
  * Never holds live tracks or permission requests. */
 export class VoicePreferences {
+  routing: MediaPreference = 'automatic';
   #choices = loadAppSettings().voice;
   #resting: RestingMic['kind'] = 'muted';
   readonly #watchers = new Set<() => void>();
@@ -88,6 +90,7 @@ export class VoicePreferences {
 
   /** Switching groups accounts clears this tab's mix and selects new defaults. */
   forget(account?: string) {
+    this.routing = 'automatic';
     this.#resting = 'muted';
     this.sharing = { kind: 'idle' };
     this.listeners.clear();

@@ -41,8 +41,10 @@ assigned public IPv4, set `VOICE_MEDIA_IP` to that address and store a new
 `openssl rand -hex 32` value as `VOICE_API_SECRET` in the private .env.
 Allow UDP 17882 through the host and provider firewalls. Keep TCP 17880
 on loopback. Clarity authorizes signaling through the existing HTTPS
-origin. The LiveKit operator can access media. Explain that to members.
-Keep coturn configured for clients that cannot use direct UDP.
+origin. Proxy both the LiveKit signaling socket and `/api/v1/voice/peers`
+through Clarity. Direct audio and watched screens travel between clients.
+The LiveKit operator can access media forwarded on request or when upload
+is limited. Keep coturn configured for clients that cannot use direct UDP.
 
 The optional voice overlay and the local call lab enable LiveKit's
 [send-side bandwidth estimation](https://github.com/livekit/livekit/blob/v1.14.1/config-sample.yaml#L125-L141).

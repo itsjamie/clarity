@@ -843,6 +843,7 @@ impl VoicePublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn a_missing_application_never_falls_back_to_the_default_device() {
@@ -1342,29 +1343,70 @@ mod tests {
         (publisher, viewer)
     }
 
-    /// Count RTP at the input to the server
-    /// transport. A negotiated track and a running capture alone say
-    /// nothing about how many packets leave the publisher.
+    /// Count packets entering the server transport after the routing probe.
+    /// Negotiation and capture can both continue while this count is idle.
+    fn packets(track: &Track) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let sent = count.clone();
+        track
+            .pad
+            .add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                move |_, _| {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                },
+            )
+            .unwrap();
+        count
+    }
+
+    #[tokio::test]
+    async fn peer_routing_withholds_screen_and_sound_from_livekit_until_forwarded() {
+        use clarity_protocol::PeerSource;
+        let (publisher, viewer) = connected_pair().await;
+        let outputs = publisher.peer_outputs().unwrap();
+        let mic = PeerSource::Microphone;
+        outputs.forward(std::slice::from_ref(&mic));
+        let encoder = ScreenEncoding::Vp8.prepare(false).await.unwrap();
+        let (mut screen, offer) = publisher
+            .start_screen(pattern(320, 180), Some("test-tone".into()), encoder)
+            .await
+            .unwrap();
+        let video = packets(&screen.video);
+        let sound = packets(screen.sound.as_ref().unwrap());
+        let sent = || (video.load(Ordering::Relaxed), sound.load(Ordering::Relaxed));
+        exchange(&publisher, &viewer, &offer).await;
+        screen.begin();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(sent(), (0, 0));
+        for _ in 0..2 {
+            let before = sent();
+            outputs.forward(&[
+                mic.clone(),
+                PeerSource::Screen {
+                    id: "TR_screen".into(),
+                    sound: true,
+                },
+            ]);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while sent().0 == before.0 || sent().1 == before.1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            outputs.forward(std::slice::from_ref(&mic));
+            // Let a packet already inside a streaming callback finish.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let stopped = sent();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(sent(), stopped);
+        }
+    }
+
     #[tokio::test]
     async fn unwatched_screen_and_its_sound_send_no_rtp_to_the_server() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        fn packets(track: &Track) -> Arc<AtomicUsize> {
-            let count = Arc::new(AtomicUsize::new(0));
-            let sent = count.clone();
-            track
-                .pad
-                .add_probe(
-                    gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
-                    move |_, _| {
-                        sent.fetch_add(1, Ordering::Relaxed);
-                        gst::PadProbeReturn::Ok
-                    },
-                )
-                .unwrap();
-            count
-        }
-
         let (publisher, viewer) = connected_pair().await;
         let encoder = ScreenEncoding::Vp8.prepare(false).await.unwrap();
         let (mut screen, offer) = publisher

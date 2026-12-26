@@ -9,14 +9,14 @@ const FLOOR: i32 = 16_000;
 const STEP: i32 = 8_000;
 
 #[derive(Clone, Copy)]
-struct Report {
+pub(crate) struct Report {
     ssrc: u32,
-    highest: u32,
-    loss: u8,
+    pub(crate) highest: u32,
+    pub(crate) loss: u8,
 }
 
 impl Report {
-    fn parse(stats: &gst::StructureRef, voice: u32) -> Option<Self> {
+    pub(crate) fn parse(stats: &gst::StructureRef, voice: u32) -> Option<Self> {
         stats.iter().find_map(|(name, value)| {
             // GStreamer can attach the same report block to either entry.
             if !name.starts_with("rtp-remote-inbound-stream-stats")

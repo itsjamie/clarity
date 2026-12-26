@@ -38,13 +38,16 @@ describe('choices for calls', () => {
     const code = 'clr-AAAA-BBBB';
     const preferences = new VoicePreferences();
     preferences.forget('listener');
+    preferences.routing = 'server';
     preferences.rememberVolume(code, 0);
     preferences.rememberVolume('temporary-grant', 15);
     preferences.rememberVolume('clr-CCCC-DDDD', Number.NaN);
     expect(localStorage.length).toBe(1);
+    expect(preferences.routing).toBe('server');
+    preferences.forget('someone-else');
+    expect(preferences.routing).toBe('automatic');
+    expect(preferences.volumeFor(code)).toBe(100);
     const later = new VoicePreferences();
-    later.forget('someone-else');
-    expect(later.volumeFor(code)).toBe(100);
     later.forget('listener');
     expect(later.volumeFor(code)).toBe(0);
     expect(later.volumeFor('clr-CCCC-DDDD')).toBe(100);

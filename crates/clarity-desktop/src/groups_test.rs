@@ -1386,6 +1386,7 @@ fn a_call_that_never_started_says_why_and_offers_to_try_again() {
         OtherDevice,
         TooManyTries,
         Unavailable,
+        ForwardingRequired,
         Refused,
         NotConnected,
     ] {

@@ -29,6 +29,7 @@ mod hold;
 mod listen_test;
 mod metrics;
 mod output;
+pub(crate) mod peer;
 mod screens;
 use crate::voice_sdp::{self, Endpoint};
 use audio::{Binding, Routing};
@@ -379,18 +380,7 @@ impl VoiceReceiver {
 
     fn update_mix(&self, change: impl FnOnce(&mut Mix)) {
         self.mix.lock().expect("voice mix").update(change);
-        for pad in self.peer.src_pads() {
-            if let Some(gain) = self
-                .pipeline
-                .by_name(&branch_name(&pad))
-                .and_then(|e| e.downcast::<gst::Bin>().ok())
-                .and_then(|bin| bin.by_name("gain"))
-            {
-                let name = pad.name();
-                let mix = self.mix.lock().expect("voice mix");
-                gain.set_property("volume", mix.branch_gain(name.as_str()));
-            }
-        }
+        update_gains(&self.peer, &self.pipeline, &self.mix);
     }
 
     /// Apply the subscriber's initial offer or a subsequent track change.
@@ -511,6 +501,11 @@ fn wire(
     (echo, speakers): (Echo, Speakers),
     screens: Screens,
 ) {
+    receive_tracks(peer, pipeline, output, events.clone(), mix, screens);
+    wire_bus(pipeline, echo, speakers, events);
+}
+
+pub(crate) fn transport_events(peer: &gst::Element, events: &UnboundedSender<VoiceRxEvent>) {
     let tx = events.clone();
     peer.connect("on-ice-candidate", false, move |args| {
         let line = args[1].get::<u32>().ok()?;
@@ -536,6 +531,17 @@ fn wire(
             let _ = tx.send(VoiceRxEvent::TransportLost);
         }
     });
+}
+
+fn receive_tracks(
+    peer: &gst::Element,
+    pipeline: &gst::Pipeline,
+    output: VoiceOutput,
+    events: UnboundedSender<VoiceRxEvent>,
+    mix: Arc<Mutex<Mix>>,
+    screens: Screens,
+) {
+    transport_events(peer, &events);
     peer.connect("on-new-transceiver", false, move |args| {
         let transceiver = args[1].get::<WebRTCRTPTransceiver>().ok()?;
         let mut caps = gst::Caps::builder("application/x-rtp")
@@ -575,7 +581,7 @@ fn wire(
         }
     });
     let weak = pipeline.downgrade();
-    peer.connect_pad_removed(move |_, pad| {
+    peer.connect_pad_removed(move |peer, pad| {
         let name = pad.name();
         {
             let mut mix = removed_mix.lock().expect("voice mix");
@@ -583,11 +589,19 @@ fn wire(
             mix.microphones.remove(name.as_str());
         }
         if let Some(pipe) = weak.upgrade()
-            && let Some(branch) = pipe.by_name(&branch_name(pad))
+            && let Some(branch) = pipe.by_name(&format!("receive-{}-{}", peer.name(), pad.name()))
         {
             branch.call_async(move |branch| detach(&pipe, branch));
         }
     });
+}
+
+fn wire_bus(
+    pipeline: &gst::Pipeline,
+    echo: Echo,
+    speakers: Speakers,
+    events: UnboundedSender<VoiceRxEvent>,
+) {
     let weak = pipeline.downgrade();
     pipeline
         .bus()
@@ -650,7 +664,21 @@ fn detach(pipe: &gst::Pipeline, branch: &gst::Element) {
 }
 
 fn branch_name(pad: &gst::Pad) -> String {
-    format!("receive-{}", pad.name())
+    let parent = pad.parent_element().map(|p| p.name()).unwrap_or_default();
+    format!("receive-{parent}-{}", pad.name())
+}
+
+fn update_gains(peer: &gst::Element, pipeline: &gst::Pipeline, mix: &Mutex<Mix>) {
+    for pad in peer.src_pads() {
+        if let Some(gain) = pipeline
+            .by_name(&branch_name(&pad))
+            .and_then(|e| e.downcast::<gst::Bin>().ok())
+            .and_then(|bin| bin.by_name("gain"))
+        {
+            let mix = mix.lock().expect("voice mix");
+            gain.set_property("volume", mix.branch_gain(pad.name().as_str()));
+        }
+    }
 }
 
 fn attach(

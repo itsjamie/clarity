@@ -436,6 +436,10 @@ impl EndReason {
                 "Try again in a moment. If this keeps happening, ask whoever runs the server to \
                  check it.",
             ),
+            Self::Call(VoiceEnd::ForwardingRequired) => (
+                "This server needs forwarding",
+                "Update the server for peer-to-peer calls or turn on Always relay through my server in Settings.",
+            ),
             Self::Call(VoiceEnd::Refused) => (
                 "You can't join this call",
                 "Check with the group's owner whether you still have access.",
@@ -1844,6 +1848,7 @@ impl Groups {
             };
             // The call needs the microphone that a test may still hold.
             self.setup.stop_tests();
+            self.voice_line.prefer_server(store.settings.always_relay);
             let dial = group_voice::Dial {
                 ctx,
                 runtime,

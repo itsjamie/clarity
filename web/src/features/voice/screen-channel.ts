@@ -15,6 +15,7 @@ type LocalScreen = {
 /** A Watch can be sent before there is a LiveKit publication. Only the
  * admitted seat can announce a screen or request an upload. */
 export class ScreenChannel {
+  readonly kind = 'screens' as const;
   readonly ready: Promise<void>;
   readonly #socket: WebSocket;
   readonly #video: ServerFeed;

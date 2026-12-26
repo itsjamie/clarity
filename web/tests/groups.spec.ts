@@ -8,7 +8,10 @@ import { tmpdir } from 'node:os';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { resolve } from 'node:path';
-import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, replaceRoutes, screenUpload, voicePath, withoutScreenTicket } from './voice-helper';
+import {
+  dropSignaling, liveMics, mediaPaths, observeSignaling, observeVoice, packetShaper, receivedEnergy, receivedLoss,
+  recoveryCounts, replaceRoutes, screenUpload, sendingCopies, voicePath, withoutPeerTicket,
+} from './voice-helper';
 import {
   addChannel, arriving, askToBan, audioSettings, ban, callPanel, callView, changeShare, channelRow, chooseQuality, closeDialog, closePopups, codeOf, comeBack, composer, confirm, conversationMenu,
   createGroup, deafen, directRows,
@@ -1515,20 +1518,71 @@ test('link a second signing key, reconnect and revoke it', async ({ page, browse
   }
 });
 
-for (const mode of ['current clients', 'older viewer', 'older server'] as const) {
+/** Only the isolated --routing fixture enables the private scrape listener.
+ * Compare routing intent with the separate WebRTC byte assertions. */
+async function expectVoiceRoutes(expected: Record<string, number>) {
+  if (process.env.METRICS_BIND_ADDRESS !== '127.0.0.1:3189') return;
+  await expect.poll(async () => {
+    const response = await fetch('http://127.0.0.1:3189/metrics', { signal: AbortSignal.timeout(2000) });
+    expect(response.ok).toBe(true);
+    const counts: Record<string, number> = {};
+    for (const line of (await response.text()).split('\n')) {
+      const match = /^clarity_group_voice_([a-z_]+) (\d+)$/u.exec(line);
+      if (match?.[1]) counts[match[1]] = Number(match[2]);
+    }
+    return counts;
+  }).toMatchObject(expected);
+}
+
+async function chooseServerForCall(page: Page) {
+  const panel = await audioSettings(page);
+  const choice = panel.getByRole('switch', { name: 'Use the server for this call' });
+  if (!await choice.isChecked()) await choice.click();
+  await expect(choice).toBeChecked();
+  await closeDialog(panel);
+}
+
+test('private voice routes nothing to an older server until the caller opts in', async ({ page }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  await observeVoice(page);
+  await withoutPeerTicket(page, false);
+  await openCreator(page);
+  const name = randomUUID();
+  await createGroup(page, name);
+  await channelRow(page, name, 'Lounge').click();
+  const alert = page.getByRole('alert').filter({ hasText: 'This server needs forwarding' });
+  await expect(alert).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { peers: RTCPeerConnection[] }).peers.length)).toBe(0);
+  expect(await liveMics(page)).toBe(0);
+  await page.evaluate(() => sessionStorage.setItem('clarity:test:force-relay', 'enabled'));
+  await page.getByRole('button', { name: 'Try again', exact: true }).click();
+  await expect(inCall(page)).toBeVisible({ timeout: 15_000 });
+  await muted(page);
+  await leaveCall(page);
+});
+
+for (const mode of [
+  'current clients', 'older viewer', 'older server',
+  'screen-only viewer', 'screen-only publisher', 'screen-only server',
+] as const) {
   test('private voice routes a screen only while watched (' + mode + ')', async ({ page, browser, baseURL }) => {
     test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
     test.setTimeout(90_000);
     const friend = await browser.newPage({ baseURL });
     try {
       await observeVoice(page);
-      if (mode === 'older server') await withoutScreenTicket(page);
-      if (mode !== 'current clients') await withoutScreenTicket(friend);
+      // The previous grant provided screen signaling but no peer routing.
+      const oldPublisher = mode === 'older server' || mode === 'screen-only server' || mode === 'screen-only publisher';
+      if (oldPublisher) await withoutPeerTicket(page, true, mode.startsWith('screen-only'));
+      if (mode !== 'current clients' && mode !== 'screen-only publisher') {
+        await withoutPeerTicket(friend, true, mode.startsWith('screen-only'));
+      }
       await openCreator(page);
       const name = randomUUID();
       await createGroup(page, name);
       const inviteLink = await invite(page, name);
       await joinCall(page, name);
+      if (!oldPublisher) await chooseServerForCall(page);
       await installDisplay(page, 'red');
       await share(page, { sound: true });
       await expect.poll(() => liveDisplayTracks(page)).toBe(2);
@@ -1537,6 +1591,7 @@ for (const mode of ['current clients', 'older viewer', 'older server'] as const)
       await start(friend, 'Mara');
       await joinGroup(friend, inviteLink);
       await joinCall(friend, name);
+      if (mode === 'screen-only publisher') await chooseServerForCall(friend);
       await expect(watchButtons(friend)).toHaveCount(1, { timeout: 12_000 });
       // Wait across several synthetic frames and audio packets.
       await page.waitForTimeout(800);
@@ -1550,9 +1605,9 @@ for (const mode of ['current clients', 'older viewer', 'older server'] as const)
       expect(await screenUpload(page)).toEqual(silent);
       for (const end of ['stop', 'leave']) {
         const account = await watchNewShare(friend);
-        await expect.poll(async () => (await screenUpload(page)).senders, {
+        await expect.poll(() => mediaPaths(page), {
           timeout: 12_000, message: 'Expected new picture and sound bytes on the ' + (end === 'stop' ? 'first watch' : 'rewatch'),
-        }).toBe(2);
+        }).toEqual({ direct: [], server: ['audio', 'video'] });
         await decodedScreen(friend, account, 2);
         await expect.poll(async () => (await screenUpload(page)).audio).toBeGreaterThan(0);
         expect((await screenUpload(page)).video).toBeGreaterThan(0);
@@ -1575,30 +1630,31 @@ for (const mode of ['current clients', 'older viewer', 'older server'] as const)
   });
 }
 
-test('private voice shares one upload until the last viewer stops', async ({ page, browser, baseURL }) => {
+test('private voice shares one upload until the last current or older viewer stops', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
   test.setTimeout(90_000);
-  const first = await browser.newPage({ baseURL });
-  const second = await browser.newPage({ baseURL });
+  const current = await browser.newPage({ baseURL });
+  const older = await browser.newPage({ baseURL });
   try {
     await observeVoice(page);
+    await withoutPeerTicket(older);
     await openCreator(page);
     const name = randomUUID();
     await createGroup(page, name);
-    await withoutScreenTicket(first);
-    for (const [viewer, alias] of [[first, 'Leo'], [second, 'Mara']] as const) {
+    for (const [viewer, alias] of [[current, 'Leo'], [older, 'Mara']] as const) {
       const invitation = await invite(page, name);
       await start(viewer, alias);
       await joinGroup(viewer, invitation);
       await joinCall(viewer, name);
     }
     await joinCall(page, name);
+    await chooseServerForCall(page);
     await installDisplay(page, 'red');
     await share(page, { sound: true });
-    const a = await watchNewShare(second);
-    const b = await watchNewShare(first);
+    const a = await watchNewShare(older);
+    const b = await watchNewShare(current);
     const watching = async (color: 0 | 2) => {
-      await Promise.all([decodedScreen(second, a, color), decodedScreen(first, b, color)]);
+      await Promise.all([decodedScreen(older, a, color), decodedScreen(current, b, color)]);
       await expect.poll(async () => (await screenUpload(page)).senders).toBe(2);
     };
     await watching(0);
@@ -1608,15 +1664,247 @@ test('private voice shares one upload until the last viewer stops', async ({ pag
     await watching(0);
     await changeShare(page, { sound: true });
     await watching(2);
-    await (await screenTool(second, a, 'Stop watching')).click();
-    await decodedScreen(first, b, 2);
+    await (await screenTool(older, a, 'Stop watching')).click();
+    await decodedScreen(current, b, 2);
     expect((await screenUpload(page)).senders).toBe(2);
-    await leaveCall(first);
+    await leaveCall(current);
     await expect.poll(async () => (await screenUpload(page)).senders).toBe(0);
     expect(await liveDisplayTracks(page)).toBe(2);
     await stopShare(page);
   } finally {
-    await Promise.all([first.close(), second.close()]);
+    await Promise.all([current.close(), older.close()]);
+  }
+});
+
+test('private voice routes only requested media through LiveKit and returns to peers', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(90_000);
+  const friend = await browser.newPage({ baseURL });
+  try {
+    await Promise.all([observeVoice(page), observeVoice(friend)]);
+    await openCreator(page);
+    const name = randomUUID();
+    await createGroup(page, name);
+    const invitation = await invite(page, name);
+    await start(friend, 'Mara');
+    await joinGroup(friend, invitation);
+    await joinCall(page, name);
+    await joinCall(friend, name);
+    for (const user of [page, friend]) {
+      await expect(inCall(user)).toBeVisible({ timeout: 12_000 });
+      await unmute(user);
+    }
+    for (const user of [page, friend]) {
+      await expect.poll(() => receivedEnergy(user), { timeout: 12_000 }).toBeGreaterThan(0);
+      await expect.poll(() => mediaPaths(user)).toEqual({ direct: ['audio'], server: [] });
+    }
+    await installDisplay(page, 'red');
+    await share(page, { sound: true });
+    await expect(watchButtons(friend)).toHaveCount(1);
+    expect(await mediaPaths(page)).toEqual({ direct: ['audio'], server: [] });
+    await expectVoiceRoutes({ peer_microphone_links: 2, peer_screen_links: 0,
+      sfu_microphone_sources: 0, sfu_screen_sources: 0, requested_links: 0, capacity_links: 0 });
+    const account = await watchNewShare(friend);
+    await decodedScreen(friend, account, 0);
+    await expect.poll(() => mediaPaths(page)).toEqual({ direct: ['audio', 'video'], server: [] });
+    for (const enabled of [true, false]) {
+      const panel = await audioSettings(friend);
+      const choice = panel.getByRole('switch', { name: 'Use the server for this call' });
+      await expect(choice).toBeChecked({ checked: !enabled });
+      await choice.click();
+      await expect(choice).toBeChecked({ checked: enabled });
+      await closeDialog(panel);
+      const paths = enabled ? { direct: [], server: ['audio', 'video'] } : { direct: ['audio', 'video'], server: [] };
+      await expect.poll(() => mediaPaths(page), { timeout: 15_000 }).toEqual(paths);
+      await expectVoiceRoutes(enabled
+        ? { requested_links: 3, capacity_links: 0, sfu_microphone_sources: 2, sfu_screen_sources: 1 }
+        : { requested_links: 0, capacity_links: 0, peer_microphone_links: 2, peer_screen_links: 1 });
+      await decodedScreen(friend, account, 0);
+      for (const user of [page, friend]) {
+        const energy = await receivedEnergy(user);
+        await expect.poll(() => receivedEnergy(user), { timeout: 12_000 }).toBeGreaterThan(energy);
+      }
+    }
+    await pauseShare(page);
+    await expect.poll(() => mediaPaths(page)).toEqual({ direct: ['audio'], server: [] });
+    await resumeShare(page);
+    await decodedScreen(friend, account, 0);
+    await stopShare(page);
+    await expect.poll(() => mediaPaths(page)).toEqual({ direct: ['audio'], server: [] });
+    await expect.poll(() => liveDisplayTracks(page)).toBe(0);
+  } finally {
+    await friend.close();
+  }
+});
+
+test('private voice reacts to packet loss on two outgoing microphone connections', async ({ page, browser, baseURL, browserName }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1' || browserName !== 'chromium', 'Requires the isolated Chromium voice lab');
+  test.setTimeout(75_000);
+  const one = await browser.newPage({ baseURL });
+  const two = await browser.newPage({ baseURL });
+  const control = await packetShaper(page);
+  try {
+    await Promise.all([observeVoice(page), observeVoice(one), observeVoice(two)]);
+    await openCreator(page);
+    const name = randomUUID();
+    await createGroup(page, name);
+    for (const [user, alias] of [[one, 'Mara'], [two, 'Leo']] as const) {
+      const invitation = await invite(page, name);
+      await start(user, alias);
+      await joinGroup(user, invitation);
+      await joinCall(user, name);
+    }
+    await control.loss(12);
+    await joinCall(page, name);
+    await unmute(page);
+    const listeners = async () => Promise.all([mediaPaths(one, 'inbound'), mediaPaths(two, 'inbound')]);
+    const direct = { direct: ['audio'], server: [] };
+    const forwarded = { direct: [], server: ['audio'] };
+    await expect.poll(listeners, { timeout: 12_000 }).toEqual([direct, direct]);
+    await expect.poll(() => sendingCopies(page, 'audio')).toBe(2);
+    // Check real loss at both listeners. Leave the sender reports intact.
+    await expect.poll(async () => Math.min(await receivedLoss(one, 'audio'), await receivedLoss(two, 'audio')),
+      { timeout: 8000 }).toBeGreaterThan(0);
+    await expect.poll(() => mediaPaths(page), { timeout: 42_000 }).toEqual(forwarded);
+    await control.loss(0);
+    await expect.poll(listeners, { timeout: 12_000 }).toEqual([forwarded, forwarded]);
+    await expect.poll(() => sendingCopies(page, 'audio')).toBe(1);
+    await expectVoiceRoutes({ capacity_links: 2, requested_links: 0, peer_microphone_links: 0, sfu_microphone_sources: 1 });
+    await leaveCall(two);
+    await expect.poll(() => mediaPaths(one, 'inbound'), { timeout: 12_000 }).toEqual(direct);
+  } finally {
+    await control.detach();
+    await Promise.all([one.close(), two.close()]);
+  }
+});
+
+test('private voice shares one screen upload after sustained pressure on two direct sends', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(90_000);
+  const one = await browser.newPage({ baseURL });
+  const two = await browser.newPage({ baseURL });
+  try {
+    await Promise.all([observeVoice(page), observeVoice(one), observeVoice(two)]);
+    await openCreator(page);
+    const name = randomUUID();
+    await createGroup(page, name);
+    for (const [viewer, alias] of [[one, 'Mara'], [two, 'Leo']] as const) {
+      const invitation = await invite(page, name);
+      await start(viewer, alias);
+      await joinGroup(viewer, invitation);
+      await joinCall(viewer, name);
+    }
+    await joinCall(page, name);
+    await unmute(page);
+    await installDisplay(page, 'red');
+    await share(page, { sound: false });
+    const first = await watchNewShare(one);
+    const second = await watchNewShare(two);
+    await Promise.all([decodedScreen(one, first, 0), decodedScreen(two, second, 0)]);
+    // Stay on real, healthy browser reports for longer than the initial
+    // baseline and the three pressure intervals. A crowd alone is no opt-in.
+    await page.waitForTimeout(10_000);
+    expect(await mediaPaths(page)).toEqual({ direct: ['audio', 'video'], server: [] });
+    // Vary only the bandwidth evidence. Actual capture, ICE, the two direct
+    // senders, signaling, LiveKit, the handoff and subsequent playback are real.
+    const senders = await page.evaluate(() => {
+      const direct = (window as unknown as { peers: RTCPeerConnection[] }).peers.filter(pc =>
+        pc.connectionState === 'connected' && pc.getSenders().some(s => s.track?.kind === 'video'));
+      for (const pc of direct) {
+        const read = pc.getStats.bind(pc);
+        pc.getStats = async () => {
+          const stats = new Map<string, { type: string; kind?: string; qualityLimitationReason?: string }>(await read());
+          for (const [id, row] of stats) {
+            if (row.type === 'outbound-rtp' && row.kind === 'video') {
+              stats.set(id, { ...row, qualityLimitationReason: 'bandwidth' });
+            }
+          }
+          return stats;
+        };
+      }
+      return direct.length;
+    });
+    expect(senders).toBe(2);
+    await expect.poll(() => mediaPaths(page), { timeout: 25_000 }).toEqual({ direct: ['audio'], server: ['video'] });
+    await expect.poll(() => sendingCopies(page, 'video')).toBe(1);
+    await expectVoiceRoutes({ capacity_links: 2, requested_links: 0, peer_microphone_links: 2, sfu_screen_sources: 1 });
+    await Promise.all([decodedScreen(one, first, 0), decodedScreen(two, second, 0)]);
+    const panel = await audioSettings(page);
+    await expect(panel.getByText(/helping with limited upload/)).toBeVisible();
+    await closeDialog(panel);
+    await leaveCall(two);
+    await expect.poll(() => mediaPaths(page), { timeout: 12_000 }).toEqual({ direct: ['audio', 'video'], server: [] });
+    await decodedScreen(one, first, 0);
+    await stopShare(page);
+  } finally {
+    await one.close();
+    await two.close();
+  }
+});
+
+test('private voice shares a microphone only for constrained listeners and keeps a healthy peer direct', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(90_000);
+  const listeners = await Promise.all(['Mara', 'Leo', 'Ada'].map(async alias => ({ alias, user: await browser.newPage({ baseURL }) })));
+  try {
+    await Promise.all([page, ...listeners.map(l => l.user)].map(user => observeVoice(user)));
+    await openCreator(page);
+    const name = randomUUID();
+    await createGroup(page, name);
+    for (const { alias, user } of listeners) {
+      const invitation = await invite(page, name);
+      await start(user, alias);
+      await joinGroup(user, invitation);
+      await joinCall(user, name);
+    }
+    await joinCall(page, name);
+    await unmute(page);
+    const paths = async () => Promise.all(listeners.map(({ user }) => mediaPaths(user, 'inbound')));
+    const direct = { direct: ['audio'], server: [] };
+    const forwarded = { direct: [], server: ['audio'] };
+    await expect.poll(paths, { timeout: 15_000 }).toEqual([direct, direct, direct]);
+    // Change only the loss in the sender's RTCP observations for two links.
+    // Every path assertion measures live RTP on a real receiver.
+    const count = await page.evaluate(() => {
+      const senders = (window as unknown as { peers: RTCPeerConnection[] }).peers.filter(pc =>
+        pc.connectionState === 'connected' && pc.getSenders().some(s => s.track?.kind === 'audio'));
+      for (const pc of senders.slice(0, 2)) {
+        const read = pc.getStats.bind(pc);
+        pc.getStats = async () => {
+          type Row = {
+            type: string; kind?: string; localId?: string; packetsSent?: number; reportsReceived?: number; packetsLost?: number; fractionLost?: number;
+          };
+          const stats = new Map<string, Row>(await read());
+          for (const [id, row] of stats) {
+            if (row.type !== 'outbound-rtp' || row.kind !== 'audio' || !row.packetsSent) continue;
+            const prior = [...stats].find(([, r]) => r.type === 'remote-inbound-rtp' && r.localId === id);
+            stats.set(prior?.[0] ?? 'feedback', { ...prior?.[1], type: 'remote-inbound-rtp', localId: id,
+              reportsReceived: row.packetsSent, packetsLost: Math.floor(row.packetsSent / 10), fractionLost: 0.1 });
+          }
+          return stats;
+        };
+      }
+      return senders.length;
+    });
+    expect(count).toBe(3);
+    await expect.poll(() => mediaPaths(page), { timeout: 25_000 }).toEqual({ direct: ['audio'], server: ['audio'] });
+    await expect.poll(() => sendingCopies(page, 'audio')).toBe(2);
+    await expect.poll(paths, { timeout: 15_000 }).toEqual(expect.arrayContaining([direct, forwarded]));
+    await expectVoiceRoutes({ capacity_links: 2, requested_links: 0, peer_microphone_links: 1, sfu_microphone_sources: 1 });
+    const received = await paths();
+    expect(received.filter(p => p.server.length)).toEqual([forwarded, forwarded]);
+    expect(received.filter(p => p.direct.length)).toEqual([direct]);
+    await Promise.all(listeners.map(async ({ user }) => {
+      const baseline = await receivedEnergy(user);
+      await expect.poll(() => receivedEnergy(user)).toBeGreaterThan(baseline);
+    }));
+    await mic(page).click();
+    await expect.poll(() => liveMics(page)).toBe(0);
+    await expect.poll(() => mediaPaths(page)).toEqual({ direct: [], server: [] });
+    await unmute(page);
+    await expect.poll(paths, { timeout: 15_000 }).toEqual([direct, direct, direct]);
+  } finally {
+    await Promise.all(listeners.map(({ user }) => user.close()));
   }
 });
 
@@ -1667,12 +1955,21 @@ test('private voice remembers a friend’s volume across groups and a reload wit
     const later = await soundOf(page, 'Mara');
     await expect(later.volume).toHaveValue('35');
     await expect(later.mute).not.toBeChecked();
+    await closePopups(page);
+    const playingVolume = () => sinks.evaluate(elements => {
+      const playing = elements.filter(element => element.srcObject && !element.paused && !element.muted);
+      return playing.length === 1 ? playing[0]?.volume : undefined;
+    });
     await expect.poll(() => receivedEnergy(page), { timeout: 12_000 }).toBeGreaterThan(0);
-    await expect.poll(() => sinks.evaluate(elements =>
-      elements.find(element => element.srcObject && !element.paused && !element.muted)?.volume)).toBeCloseTo(0.35);
+    await expect.poll(() => mediaPaths(page, 'inbound')).toEqual({ direct: ['audio'], server: [] });
+    await expect.poll(playingVolume).toBeCloseTo(0.35);
+
+    // Switching routes replaces the microphone track in the same call.
+    await chooseServerForCall(page);
+    await expect.poll(() => mediaPaths(page, 'inbound'), { timeout: 15_000 }).toEqual({ direct: [], server: ['audio'] });
+    await expect.poll(playingVolume).toBeCloseTo(0.35);
 
     // Looking at the other group's saved voice channel must not switch calls.
-    await closePopups(page);
     await groupTile(page, second).click();
     await expect(page.getByRole('heading', { name: 'Studio', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Join call', exact: true })).toBeVisible();
@@ -1914,12 +2211,13 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
   }
 });
 
-function startVoicePeer(tag: string, chat: boolean) {
+function startVoicePeer(tag: string, chat: boolean, nativePair = false) {
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const executable = tag ? 'voice_picker_peer' : 'voice_peer';
   const profile = process.env.CLARITY_VOICE_RELEASE === '1' ? 'release' : 'debug';
-  const peer = spawn(resolve('../target', profile, 'examples', executable + suffix), [], {
-    windowsHide: true, env: { ...process.env, CLARITY_TEST_CHANNEL: chat ? '1' : undefined, CLARITY_PICKER_TAG: tag },
+  const peer = spawn(resolve(process.env.CARGO_TARGET_DIR ?? '../target', profile, 'examples', executable + suffix), [], {
+    windowsHide: true, env: { ...process.env, CLARITY_TEST_CHANNEL: chat ? '1' : undefined, CLARITY_PICKER_TAG: tag,
+      CLARITY_TEST_NATIVE_PAIR: nativePair ? '1' : undefined },
   });
   let output = '';
   let failure: Error | undefined;
@@ -2075,7 +2373,7 @@ test('voice reauthorizes after signaling loss, stays muted and lets the caller c
   const link = await invite(page, name);
   const listener = await browser.newPage({ baseURL });
   const retry = callPanel(page).getByText('Reconnecting…', { exact: true });
-  async function recover(mediaOnly = false) {
+  async function recover(mediaOnly: boolean | 'peers' = false) {
     const before = await dropSignaling(page, mediaOnly);
     await expect(retry).toBeVisible();
     await expect.poll(() => liveMics(page)).toBe(0);
@@ -2101,6 +2399,9 @@ test('voice reauthorizes after signaling loss, stays muted and lets the caller c
     await unmute(page);
     await expect.poll(() => receivedEnergy(listener), { timeout: 10_000 }).toBeGreaterThan(baseline);
     await recover(true);
+    await unmute(page);
+    await expect.poll(() => receivedEnergy(listener), { timeout: 10_000 }).toBeGreaterThan(0);
+    await recover('peers');
     await pushToTalk(page, true);
     await deafen(page).click();
     await recover();
@@ -2133,63 +2434,80 @@ test('voice reauthorizes after signaling loss, stays muted and lets the caller c
   }
 });
 
-test('private voice forced relay rotates credentials in place and reauthorizes after redial', async ({ page, browser, baseURL }) => {
-  const transport = process.env.CLARITY_VOICE_RELAY;
-  test.skip(!transport, 'Requires the isolated voice TURN lab');
-  if (process.env.CLARITY_TEST_VOICE !== '1' || (transport !== 'udp' && transport !== 'tcp' && transport !== 'tls')) {
-    throw new Error('Expected an isolated voice lab and UDP, TCP or TLS relay');
-  }
-  test.setTimeout(110_000);
-  await observeVoice(page, transport);
-  await observeSignaling(page);
-  await openCreator(page);
-  const name = randomUUID();
-  await createGroup(page, name);
-  const link = await invite(page, name);
-  const friend = await browser.newPage({ baseURL });
-  const users = [page, friend];
-  const sample = () => Promise.all([voicePath(page, transport), voicePath(friend, transport)]);
-  const checkAudio = async () => {
-    await expect.poll(async () => (await sample()).every(s => s.verified && s.sent > 0 && s.energy > 0),
-      { timeout: 15_000, message: 'Each browser must send and decode audio over the requested relay' }).toBe(true);
-    const before = await sample();
-    await expect.poll(async () => (await sample()).every((s, i) => {
-      const previous = before[i];
-      return previous !== undefined && s.verified && s.sent > previous.sent && s.energy > previous.energy;
-    }),
-    { timeout: 10_000, message: 'Audio must continue in both directions' }).toBe(true);
-    return [before[0].ids, before[1].ids] as const;
-  };
-  try {
-    await observeVoice(friend, transport);
-    await start(friend, 'Mara');
-    await joinGroup(friend, link);
-    for (const user of users) {
-      await joinCall(user, name);
-      await unmute(user);
+for (const route of ['peer', 'server'] as const) {
+  test('private voice forced relay rotates credentials in place and reauthorizes after redial (' + route + ')', async ({ page, browser, baseURL }) => {
+    const transport = process.env.CLARITY_VOICE_RELAY;
+    test.skip(!transport, 'Requires the isolated voice TURN lab');
+    if (process.env.CLARITY_TEST_VOICE !== '1' || (transport !== 'udp' && transport !== 'tcp' && transport !== 'tls')) {
+      throw new Error('Expected an isolated voice lab and UDP, TCP or TLS relay');
     }
-    const initial = await checkAudio();
-    for (const user of users) {
-      const audio = await audioSettings(user);
-      await expect(audio.getByText('Connected through your server’s relay.')).toBeVisible({ timeout: 10_000 });
-      await closeDialog(audio);
+    test.setTimeout(110_000);
+    await observeVoice(page, transport);
+    await observeSignaling(page);
+    await openCreator(page);
+    const name = randomUUID();
+    await createGroup(page, name);
+    const link = await invite(page, name);
+    const friend = await browser.newPage({ baseURL });
+    const users = [page, friend];
+    const sample = () => Promise.all([voicePath(page, transport), voicePath(friend, transport)]);
+    const checkAudio = async () => {
+      await expect.poll(async () => (await sample()).every(s => s.verified && s.sent > 0 && s.energy > 0),
+        { timeout: 15_000, message: 'Each browser must send and decode audio over the requested relay' }).toBe(true);
+      const before = await sample();
+      await expect.poll(async () => (await sample()).every((s, i) => {
+        const previous = before[i];
+        return previous !== undefined && s.verified && s.sent > previous.sent && s.energy > previous.energy;
+      }),
+      { timeout: 10_000, message: 'Audio must continue in both directions' }).toBe(true);
+      const expected = route === 'peer' ? { direct: ['audio'], server: [] } : { direct: [], server: ['audio'] };
+      await Promise.all(users.map(user => expect.poll(() => mediaPaths(user)).toEqual(expected)));
+      const paths = ({ ids, media }: typeof before[0]) => ({ ids, media });
+      return [paths(before[0]), paths(before[1])] as const;
+    };
+    try {
+      await observeVoice(friend, transport);
+      await start(friend, 'Mara');
+      await joinGroup(friend, link);
+      for (const user of users) {
+        await joinCall(user, name);
+        if (user === page && route === 'server') await chooseServerForCall(user);
+        await unmute(user);
+      }
+      const initial = await checkAudio();
+      for (const user of users) {
+        const audio = await audioSettings(user);
+        await expect(audio.getByText('Connected through your server’s relay.')).toBeVisible({ timeout: 10_000 });
+        await closeDialog(audio);
+      }
+      await expect.poll(async () => (await sample()).every(s => s.verified && s.renewed),
+        { timeout: 35_000, message: 'All peer configurations must rotate past original TURN expiry' }).toBe(true);
+      expect(await checkAudio()).toEqual(initial);
+      const before = await dropSignaling(page);
+      await expect(callPanel(page).getByText('Reconnecting…', { exact: true })).toBeVisible();
+      await expect(inCall(page)).toBeVisible({ timeout: 20_000 });
+      expect((await recoveryCounts(page)).sockets).toBeGreaterThan(before.sockets);
+      expect(await liveMics(page)).toBe(0);
+      await unmute(page);
+      const [redial, listener] = await checkAudio();
+      expect(redial.ids.every(index => index >= before.peers)).toBe(true);
+      if (route === 'server') {
+        expect(listener).toEqual(initial[1]);
+      } else {
+        // A new grant must replace both microphone connections. The listener
+        // keeps its independent LiveKit presence connection throughout.
+        const idle = (sample: typeof listener) => sample.ids.filter(id => !sample.media.includes(id));
+        expect(idle(initial[1]).length).toBeGreaterThan(0);
+        expect(idle(listener)).toEqual(idle(initial[1]));
+        expect(initial[1].media).toHaveLength(2);
+        expect(listener.media).toHaveLength(2);
+        expect(listener.media.every(id => id > Math.max(...initial[1].ids))).toBe(true);
+      }
+    } finally {
+      await friend.close();
     }
-    await expect.poll(async () => (await sample()).every(s => s.verified && s.renewed),
-      { timeout: 35_000, message: 'All peer configurations must rotate past original TURN expiry' }).toBe(true);
-    expect(await checkAudio()).toEqual(initial);
-    const before = await dropSignaling(page);
-    await expect(callPanel(page).getByText('Reconnecting…', { exact: true })).toBeVisible();
-    await expect(inCall(page)).toBeVisible({ timeout: 20_000 });
-    expect((await recoveryCounts(page)).sockets).toBeGreaterThan(before.sockets);
-    expect(await liveMics(page)).toBe(0);
-    await unmute(page);
-    const [redial, listener] = await checkAudio();
-    expect(redial.every(index => index >= before.peers)).toBe(true);
-    expect(listener).toEqual(initial[1]);
-  } finally {
-    await friend.close();
-  }
-});
+  });
+}
 
 const qualityLab = process.env.CLARITY_VOICE_QUALITY === '1';
 
@@ -2387,6 +2705,11 @@ test('private voice plays four independent screen windows and returns one at a t
       await decodedScreen(viewer, names[i]!, channels[i]!);
     }
     expect(new Set(names).size).toBe(4);
+    const peerScreens = async (count: number) => {
+      await expect.poll(() => mediaPaths(viewer, 'inbound')).toEqual({ direct: Array<string>(count).fill('video'), server: [] });
+      await expectVoiceRoutes({ peer_screen_links: count, sfu_screen_sources: 0, requested_links: 0, capacity_links: 0 });
+    };
+    await peerScreens(4);
     const windows: Page[] = [];
     for (const name of names) {
       await viewer.bringToFront();
@@ -2405,6 +2728,7 @@ test('private voice plays four independent screen windows and returns one at a t
     await windows[1]!.close();
     await decodedScreen(viewer, names[1]!, 1);
     await expect(callView(viewer).getByRole('figure')).toHaveCount(1);
+    await peerScreens(4);
     await windows[0]!.getByRole('button', { name: 'Bring back to the call' }).click();
     await decodedScreen(viewer, names[0]!, 0);
     await windows[2]!.getByRole('button', { name: 'Stop watching' }).click();
@@ -2414,6 +2738,7 @@ test('private voice plays four independent screen windows and returns one at a t
     await stopShare(clients[3]!);
     await expect.poll(() => windows[3]!.isClosed()).toBe(true);
     await expect(callView(viewer).getByRole('figure')).toHaveCount(2);
+    await peerScreens(2);
   } finally {
     await Promise.all(clients.slice(1).map(client => client.context().close()));
   }
@@ -2449,15 +2774,24 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
       await unmute(user);
       await open(user);
     }
-    await Promise.all(peers.map(async user => {
-      await expect(others(user)).toHaveCount(9);
+    await Promise.all(peers.map(async (user, index) => {
+      await expect(others(user), 'Remote members at seat ' + (index + 1)).toHaveCount(9);
       await expect.poll(() => receivedEnergy(user), { timeout: 10_000 }).toBeGreaterThan(0);
     }));
     console.log('Ten profiles joined voice after nine invitation redemptions and received audio');
     const second = peers[1]!;
     const viewer = peers[2]!;
     const listener = peers[3]!;
-    if (link) await identifyMics(viewer);
+    if (link) {
+      await identifyMics(viewer);
+      // This viewer opted into forwarding. The other nine people must
+      // still use direct routes between themselves.
+      await expect.poll(() => mediaPaths(viewer, 'inbound', link.ports), { timeout: 12_000 })
+        .toEqual({ direct: [], server: Array<string>(9).fill('audio') });
+      await expect.poll(() => mediaPaths(listener, 'inbound'), { timeout: 12_000 })
+        .toEqual({ direct: Array<string>(8).fill('audio'), server: ['audio'] });
+      await expect.poll(() => sendingCopies(viewer, 'audio')).toBe(1);
+    }
     const { sinks, tone } = await observeSinks(viewer);
     await installDisplay(page, 'red');
     await installDisplay(second, 'lime');
@@ -2942,6 +3276,200 @@ test('isolated native channel switches with live audio', async ({ page }) => {
       });
     }
     await switchAndRemove(page, name, native, 'Lounge', 9);
+  } finally {
+    native.close();
+  }
+});
+
+test('native voice peer routes a screen to an older viewer only after Watch', async ({ page }) => {
+  test.skip(process.env.CLARITY_VOICE_NATIVE !== '1' || !!process.env.CLARITY_VOICE_RELAY || !!process.env.CLARITY_TEST_PICKER,
+    'Requires the synthetic GStreamer peer');
+  test.setTimeout(90_000);
+  await withoutPeerTicket(page);
+  const { invitation } = await enterSwitchLab(page);
+  const native = startVoicePeer('', false);
+  const { peer, read, wait } = native;
+  try {
+    peer.stdin.write(codeOf(invitation) + '\n');
+    await wait('Connected');
+    peer.stdin.write('server\nsound\n');
+    await wait('Sharing(Live(');
+    await expect(watchButtons(page)).toHaveCount(1, { timeout: 12_000 });
+    expect(await mediaPaths(page, 'inbound')).toEqual({ direct: [], server: [] });
+    for (const end of ['stop', 'leave']) {
+      const mark = read().length;
+      const account = await watchNewShare(page);
+      await wait('Routing Server', mark);
+      const video = screenFrom(page, account);
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) =>
+        v.getVideoPlaybackQuality().totalVideoFrames), { timeout: 12_000 }).toBeGreaterThan(2);
+      await expect.poll(() => mediaPaths(page, 'inbound')).toEqual({ direct: [], server: ['audio', 'video'] });
+      const stop = read().length;
+      if (end === 'stop') await (await screenTool(page, account, 'Stop watching')).click();
+      else await leaveCall(page);
+      await wait('Routing Idle', stop);
+    }
+    peer.stdin.write('stop-screen\n');
+    await wait('Sharing(Idle)');
+  } finally {
+    native.close();
+  }
+});
+
+test('native voice peer reacts to packet loss on two watched screens', async ({ page, browser, baseURL, browserName }) => {
+  test.skip(process.env.CLARITY_VOICE_NATIVE !== '1' || !!process.env.CLARITY_VOICE_RELAY || !!process.env.CLARITY_TEST_PICKER ||
+    browserName !== 'chromium', 'Requires the local native publisher and two Chromium receivers');
+  test.setTimeout(100_000);
+  const friend = await browser.newPage({ baseURL });
+  const viewers = [page, friend];
+  const shapers = await Promise.all(viewers.map(packetShaper));
+  const native = startVoicePeer('', false);
+  try {
+    await Promise.all(viewers.map(p => observeVoice(p)));
+    await openCreator(page);
+    const name = randomUUID();
+    await createGroup(page, name);
+    await start(friend, 'Mara');
+    await joinGroup(friend, await invite(page, name));
+    native.peer.stdin.write(codeOf(await invite(page, name)) + '\n');
+    await native.wait('Connected');
+    await Promise.all(viewers.map(p => joinCall(p, name)));
+    native.peer.stdin.write('sound\n');
+    await native.wait('Sharing(Live(');
+    // One native upload fan-out, two independently impaired video paths.
+    // The desktop has to decide from the unmodified RTCP reports.
+    await Promise.all(shapers.map(s => s.loss(12)));
+    const accounts = await Promise.all(viewers.map(watchNewShare));
+    const direct = { direct: ['audio', 'video'], server: [] };
+    const forwarded = { direct: [], server: ['audio', 'video'] };
+    const paths = () => Promise.all(viewers.map(p => mediaPaths(p, 'inbound')));
+    await expect.poll(paths, { timeout: 12_000 }).toEqual([direct, direct]);
+    await expect.poll(async () => Math.min(...await Promise.all(viewers.map(p => receivedLoss(p, 'video')))),
+      { timeout: 8000 }).toBeGreaterThan(0);
+    await expect.poll(() => native.read().includes('Routing Server { capacity: true }'), { timeout: 42_000 }).toBe(true);
+    await Promise.all(shapers.map(s => s.loss(0)));
+    await expect.poll(paths, { timeout: 15_000 }).toEqual([forwarded, forwarded]);
+    for (const [i, viewer] of viewers.entries()) {
+      const frames = () => screenFrom(viewer, accounts[i]!).evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);
+      await expect.poll(frames, { timeout: 10_000 }).toBeGreaterThan(await frames());
+    }
+    await (await screenTool(friend, accounts[1]!, 'Stop watching')).click();
+    await expect.poll(paths, { timeout: 15_000 }).toEqual([direct, { direct: [], server: [] }]);
+    expect(native.read()).not.toContain('Recovering');
+  } finally {
+    native.close();
+    await Promise.all(shapers.map(s => s.detach()));
+    await friend.close();
+  }
+});
+
+test('native voice peer routes two simultaneous desktop shares and microphones directly', async ({ page }) => {
+  test.skip(process.env.CLARITY_VOICE_NATIVE !== '1' || !!process.env.CLARITY_VOICE_RELAY || !!process.env.CLARITY_TEST_PICKER,
+    'Requires two synthetic GStreamer peers');
+  test.setTimeout(110_000);
+  // The browser creates the group but never joins the call.
+  await openCreator(page);
+  const name = randomUUID();
+  await createGroup(page, name);
+  const first = startVoicePeer('', false, true);
+  const second = startVoicePeer('', false, true);
+  const clients = [first, second];
+  try {
+    for (const client of clients) {
+      client.peer.stdin.write(codeOf(await invite(page, name)) + '\n');
+      await client.wait('Connected');
+    }
+    for (const client of clients) client.peer.stdin.write('speak\n');
+    await Promise.all(clients.map(client => client.wait('\nAudio\n')));
+    for (const client of clients) client.peer.stdin.write('sound\n');
+    await Promise.all(clients.map(async client => {
+      await client.wait('Sharing(Live(');
+      await client.wait('Screen available');
+      expect(client.read()).not.toContain('Routing Server');
+      expect(client.read()).not.toContain('ScreenSound');
+    }));
+    console.log('Desktop screen codecs', clients.map(c => c.read().includes('Sharing(Live(Av1))') ? 'AV1' : 'VP8'));
+    for (const client of clients) client.peer.stdin.write('watch\n');
+    for (const route of ['initial', 'server', 'peer-first']) {
+      const start = clients.map(client => client.read().length);
+      if (route !== 'initial') {
+        first.peer.stdin.write(route + '\n');
+        const expected = route === 'server' ? 'Routing Server' : 'Routing Peer';
+        await Promise.all(clients.map((client, i) => client.wait(expected, start[i])));
+      }
+      await Promise.all(clients.map(async client => {
+        const since = client.read().length;
+        await client.wait('Measured 640x360', since);
+        const next = client.read().length;
+        await Promise.all([client.wait('\nAudio\n', next), client.wait('ScreenSound', next), client.wait('Measured 640x360', next)]);
+        expect(client.read()).not.toContain('Recovering');
+      }));
+    }
+    const watching = clients.map(client => client.read().length);
+    for (const client of clients) client.peer.stdin.write('unwatch\n');
+    await Promise.all(clients.map(async (client, i) => {
+      await client.wait('Screen available', watching[i]);
+      const since = client.read().length;
+      await client.wait('\nAudio\n', since);
+      expect(client.read().slice(since)).not.toContain('ScreenSound');
+    }));
+  } finally {
+    for (const client of clients) client.close();
+  }
+});
+
+test('native voice peer routes both microphones and watched screens across a live server handoff', async ({ page }) => {
+  test.skip(process.env.CLARITY_VOICE_NATIVE !== '1' || !!process.env.CLARITY_VOICE_RELAY || !!process.env.CLARITY_TEST_PICKER,
+    'Requires the direct-capable synthetic GStreamer peer');
+  test.setTimeout(130_000);
+  const { invitation } = await enterSwitchLab(page);
+  const native = startVoicePeer('', false);
+  const { peer, read, wait } = native;
+  try {
+    peer.stdin.write(codeOf(invitation) + '\n');
+    await wait('Connected');
+    await unmute(page);
+    await wait('Audio');
+    peer.stdin.write('speak\n');
+    await wait('Publishing');
+    await expect.poll(() => receivedEnergy(page), { timeout: 12_000 }).toBeGreaterThan(0);
+    peer.stdin.write('sound\n');
+    await wait('Sharing(Live(');
+    await expect(watchButtons(page)).toHaveCount(1);
+    await expect.poll(() => mediaPaths(page, 'inbound')).toEqual({ direct: ['audio'], server: [] });
+    const account = await watchNewShare(page);
+    await installDisplay(page, 'red');
+    await share(page, { sound: true });
+    await wait('Screen available');
+    peer.stdin.write('watch\n');
+    for (const route of ['initial', 'server', 'peer-first']) {
+      const mark = read().length;
+      if (route !== 'initial') {
+        peer.stdin.write(route + '\n');
+        await wait(route === 'server' ? 'Routing Server' : 'Routing Peer', mark);
+      }
+      const server = route === 'server';
+      const uploads = ['audio', 'video'];
+      const streams = ['audio', 'audio', 'video'];
+      await expect.poll(() => mediaPaths(page), { timeout: 15_000 }).toEqual({
+        direct: server ? [] : uploads, server: server ? uploads : [],
+      });
+      await expect.poll(() => mediaPaths(page, 'inbound'), { timeout: 15_000 }).toEqual({
+        direct: server ? [] : streams, server: server ? streams : [],
+      });
+      const since = read().length;
+      await test.step('Native playback on ' + route, async () => {
+        await Promise.all([wait('Red frame', since), wait('ScreenSound', since), wait('Audio', since)]);
+      });
+      const played = () => screenFrom(page, account).evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);
+      await expect.poll(played, { timeout: 10_000 }).toBeGreaterThan(await played());
+      expect(read().slice(mark)).not.toContain('Recovering');
+    }
+    await (await screenTool(page, account, 'Stop watching')).click();
+    await expect.poll(() => mediaPaths(page, 'inbound')).toEqual({ direct: ['audio'], server: [] });
+    peer.stdin.write('stop-screen\n');
+    await stopShare(page);
+    await leaveCall(page);
   } finally {
     native.close();
   }

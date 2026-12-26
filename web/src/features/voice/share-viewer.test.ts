@@ -86,6 +86,34 @@ it('silences a paused screen before its separate display audio mute arrives', ()
   expect(audio.setSubscribed.mock.calls).toEqual([[true]]);
 });
 
+it('retires the previous audio path on handoff and ignores late tracks after Stop', () => {
+  const video = screen('a');
+  const peer = { mediaStreamTrack: { id: 'peer' } };
+  const forwarded = { mediaStreamTrack: { id: 'server' } };
+  const audio = {
+    source: Track.Source.ScreenShareAudio, kind: Track.Kind.Audio, isEnabled: true,
+    track: peer, setSubscribed: vi.fn(), setEnabled: vi.fn(),
+  };
+  const tracks = new Map<string, unknown>([['video', video], ['audio', audio]]);
+  const room = { remoteParticipants: new Map([['alice', { trackPublications: tracks }]]) } as unknown as Room;
+  const viewer = new ShareViewer(room, vi.fn());
+  const attach = vi.spyOn(viewer.audio, 'attach').mockImplementation(() => {});
+  const detach = vi.spyOn(viewer.audio, 'detach');
+  viewer.watch('a', true);
+  expect(attach).toHaveBeenLastCalledWith(peer, 'a');
+  audio.track = forwarded;
+  viewer.sync();
+  expect(detach).toHaveBeenLastCalledWith(peer);
+  expect(attach).toHaveBeenLastCalledWith(forwarded, 'a');
+  viewer.watch('a', false);
+  expect(detach).toHaveBeenLastCalledWith(forwarded);
+  attach.mockClear();
+  audio.track = peer;
+  viewer.sync();
+  expect(attach).not.toHaveBeenCalled();
+  expect(audio.setSubscribed.mock.calls).toEqual([[true], [false]]);
+});
+
 it('takes a screen whose sound alone is muted for one without sound', () => {
   const video = screen('a');
   const audio = { source: Track.Source.ScreenShareAudio, kind: Track.Kind.Audio, isMuted: false };

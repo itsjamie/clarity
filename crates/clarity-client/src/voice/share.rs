@@ -405,8 +405,42 @@ impl<T, S> Share<T, S> {
         }
     }
 
+    /// Keep the same watch while changing sources or adding sound. Pending
+    /// first publications and retiring captures never authorize a sender.
+    pub(super) fn peer_screen(&self) -> clarity_protocol::CallScreen {
+        use clarity_protocol::CallScreen;
+        let (tracks, paused) = match self {
+            Self::Live(tracks, _) => (tracks, false),
+            Self::Paused(tracks, _) => (tracks, true),
+            Self::Changing { sid, track, .. } => (sid, matches!(track, Before::Paused(_))),
+            Self::Announcing {
+                pending: Pending::Sound { video, .. },
+                track: Intent::AddSound(_),
+                ..
+            } => {
+                return CallScreen::Live {
+                    id: video.clone(),
+                    sound: false,
+                };
+            }
+            Self::Offered {
+                sid,
+                track: Intent::AddSound(_),
+                ..
+            } => (sid, false),
+            _ => return CallScreen::Off,
+        };
+        let id = tracks.video.clone();
+        let sound = matches!(tracks.sound, Sound::Heard(_));
+        if paused {
+            CallScreen::Paused { id, sound }
+        } else {
+            CallScreen::Live { id, sound }
+        }
+    }
+
     /// Subscription feedback can race the first SDP answer. Remember it
-    /// for this video, but only live_sender() can release a live source.
+    /// for this video. Only live_sender() can release a legacy upload.
     pub(super) fn video_sid(&self) -> Option<&str> {
         match self {
             Self::Live(sid, _)
@@ -1097,14 +1131,29 @@ mod tests {
         assert_eq!(share.status(), ShareStatus::Starting);
         assert_eq!(share.video_sid(), Some("sid"));
         assert_eq!(share.live_sender(), None);
+        assert_eq!(share.peer_screen(), clarity_protocol::CallScreen::Off);
         assert_eq!(share.answered().unwrap(), None);
         assert_eq!(share.status(), ShareStatus::Live(VideoCodecId::Vp8));
         assert!(share.owns("sid"));
         assert!(!share.owns("old"));
         assert!(!share.expired(until));
         assert_eq!(share.live_sender(), Some(&7));
+        assert_eq!(
+            share.peer_screen(),
+            clarity_protocol::CallScreen::Live {
+                id: "sid".into(),
+                sound: false
+            }
+        );
         assert_eq!(share.pause(true), Some((&tracks(Sound::None), &7)));
         assert_eq!(share.live_sender(), None);
+        assert_eq!(
+            share.peer_screen(),
+            clarity_protocol::CallScreen::Paused {
+                id: "sid".into(),
+                sound: false
+            }
+        );
         assert_eq!(share.video_sid(), Some("sid"));
         assert_eq!(share.status(), ShareStatus::Paused(VideoCodecId::Vp8));
         assert_eq!(share.pause(true), None);

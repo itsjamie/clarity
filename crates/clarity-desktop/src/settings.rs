@@ -677,12 +677,12 @@ fn server(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     }
     let mut relay = false;
     SettingsGroup::new()
-        .title("Rooms")
-        .note("From the next room on. Calls in groups always go through your server.")
+        .title("Rooms and group calls")
+        .note("Applies when you next join a room or group call.")
         .show(ui, pal, |ui| {
             let title = "Always relay through my server";
-            let sub = "Hides your IP address from the people in a room. Adds delay, and uses \
-                       your server's bandwidth.";
+            let sub = "Send room and call media through your server. Otherwise calls start peer to peer \
+                       and can shift listeners or viewers to the server when upload is limited.";
             let on = &mut state.store.settings.always_relay;
             relay = toggle(ui, pal, title, sub, on);
         });

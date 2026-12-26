@@ -35,7 +35,7 @@ interface Capture {
 }
 
 export class SharePublisher {
-  screens?: ScreenChannel;
+  screens?: Pick<ScreenChannel, 'share'>;
   #screenId?: string;
   readonly #room: Room;
   readonly #changed: () => void;

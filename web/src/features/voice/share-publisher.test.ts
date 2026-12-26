@@ -76,7 +76,7 @@ describe('sharing a screen', () => {
   it('announces only metadata, preserves quality options and retires the ID on Stop', async () => {
     const { publisher, pick, video, sound, publishTrack } = setup();
     const share = vi.fn<ScreenChannel['share']>();
-    publisher.screens = { share } as unknown as ScreenChannel;
+    publisher.screens = { share };
     const first = pick(true);
     first.choose(source(video, sound));
     await first.done;

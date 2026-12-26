@@ -725,7 +725,15 @@ pub enum GroupReply {
         ice: crate::IceConfiguration,
     },
     VoiceJoined {
-        // Separate one-use credential for the screen control socket. Missing on older servers.
+        // Separate one-use credential for the media routing socket. Missing on older servers.
+        #[serde(
+            rename = "peerTicket",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[ts(optional)]
+        peer_ticket: Option<String>,
+        // Previous clients claim the same grant on the screen control socket instead.
         #[serde(
             rename = "screenTicket",
             default,

@@ -1,6 +1,6 @@
 //! The screen catalog is scoped to one admitted voice room. Nothing is
 //! persisted, and a new seat always has a new publisher/viewer identity.
-mod legacy;
+pub(super) mod legacy;
 #[cfg(test)]
 mod tests;
 
@@ -61,7 +61,7 @@ impl Demand {
         }
     }
 
-    pub(super) fn legacy(&mut self, id: &str, event: LegacyEvent) -> bool {
+    pub(super) fn legacy(&mut self, id: &str, event: &LegacyEvent) -> bool {
         if let Some(Member::Legacy(screens)) = self.0.get_mut(id) {
             screens.apply(event)
         } else {

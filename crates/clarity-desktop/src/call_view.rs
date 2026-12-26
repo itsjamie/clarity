@@ -215,12 +215,39 @@ impl Groups {
             act = Some(CallAct::AudioSettings);
             close_layer(ui);
         }
-        note(
-            ui,
-            pal,
-            Tone::Info,
-            "Whoever runs the voice server can access audio and video.",
-        );
+        if let Some((server, route)) = self.voice.routing() {
+            use clarity_client::voice::VoiceRouting;
+            if route != VoiceRouting::Legacy
+                && switch_row(
+                    ui,
+                    pal,
+                    server,
+                    "Use the server for this call",
+                    "Forward microphones and watched screens through your server.",
+                )
+            {
+                act = Some(CallAct::Server(!server));
+            }
+            let description = match route {
+                VoiceRouting::Idle => "No media is being sent yet.",
+                VoiceRouting::Peer => "Media is peer to peer.",
+                VoiceRouting::Server { capacity: true } => {
+                    "The server is forwarding media to reduce upload."
+                }
+                VoiceRouting::Server { capacity: false } => "Media goes through the server.",
+                VoiceRouting::Mixed { capacity: true } => {
+                    "Some media goes through the server to reduce upload."
+                }
+                VoiceRouting::Mixed { capacity: false } => {
+                    "Some media goes peer to peer and some through the server."
+                }
+                VoiceRouting::OlderParticipant => {
+                    "An older app needs forwarding. Turn it on to include that person."
+                }
+                VoiceRouting::Legacy => "This server only supports forwarded calls.",
+            };
+            note(ui, pal, Tone::Info, description);
+        }
         act
     }
 

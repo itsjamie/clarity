@@ -192,6 +192,13 @@ impl eframe::App for Gallery {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        // eframe shows the main window after its first paint. On bare X11
+        // that raises it above any pop-outs opened during that paint, and
+        // covered windows intentionally stop consuming frames.
+        if ui.ctx().cumulative_frame_nr() == 0 {
+            ui.ctx().request_repaint();
+            return;
+        }
         let on_stage = self.rows[0].display.placement == Placement::Stage;
         for (i, row) in self.rows.iter().enumerate() {
             let RemoteScreen::Watching { frames, .. } = &row.member.screen else {
@@ -219,7 +226,11 @@ impl eframe::App for Gallery {
             let RemoteScreen::Watching { frames, .. } = &row.member.screen else {
                 unreachable!()
             };
-            assert!(!frames.is_unread(), "new frame was not consumed");
+            assert!(
+                !frames.is_unread(),
+                "{} did not consume its frame",
+                NAMES[index]
+            );
             row.display.picture.texture().unwrap().id()
         });
         assert_eq!(std::collections::HashSet::from(textures).len(), 4);

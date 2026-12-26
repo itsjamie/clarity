@@ -5,13 +5,16 @@ import {
 } from 'livekit-client';
 import type { IceConfiguration } from '@/generated/protocol';
 import { toRtcIceServers } from '@/lib/webrtc/ice-servers';
+import { forceRelayEnabled } from '@/lib/settings/app-settings';
+import { PeerCall } from './peer-call';
+import { ScreenChannel } from './screen-channel';
+import type { RouteSummary } from './peer-machine';
 import { choosesOutput, devicesOf, type Device } from './devices';
-import { heard, resting, transition, type Mic, type VoiceEvent, type VoiceState } from './voice-machine';
+import { heard, resting, transition, type Mic, type VoiceEvent, type VoiceGrant, type VoiceState } from './voice-machine';
 import { voicePath, type VoicePath } from './voice-path';
 import { VoicePlayback, type Settings } from './voice-playback';
 import { VoicePreferences } from './voice-preferences';
 
-import { ScreenChannel } from './screen-channel';
 import { SharePublisher, type ShareSnapshot } from './share-publisher';
 import { ShareViewer } from './share-viewer';
 
@@ -26,6 +29,7 @@ export type VoiceSnapshot = {
   notice?: MicNotice;
   playbackBlocked: boolean;
   path: VoicePath;
+  routing?: RouteSummary;
   sharing: ShareSnapshot;
   screens: ShareViewer['snapshot'];
   processing: { echoCancellation: boolean; noiseSuppression: boolean; autoGainControl: boolean };
@@ -41,7 +45,9 @@ export type VoiceSnapshot = {
 };
 
 type Session = {
-  publisher: SharePublisher; viewer: ShareViewer; screens?: ScreenChannel;
+  control?: PeerCall | ScreenChannel;
+  readonly peers?: PeerCall;
+  publisher: SharePublisher; viewer: ShareViewer;
   id: symbol; path: VoicePath; room: Room; cancel: AbortController;
   // A single SFU publication belongs to this grant. Capture tracks are
   // disposable and always stop synchronously when permission is withdrawn.
@@ -80,6 +86,7 @@ export class VoiceEngine {
   get snapshot(): VoiceSnapshot {
     const mic = this.#state.kind === 'connected' ? this.#state.mic : undefined;
     const room = mic && this.#session?.room;
+    const peers = this.#session?.peers;
     const participants = room ? [room.localParticipant, ...room.remoteParticipants.values()] : [];
     return {
       kind: this.#state.kind,
@@ -92,11 +99,14 @@ export class VoiceEngine {
       screens: this.#session?.viewer.snapshot ?? [],
       playbackBlocked: this.#playback.blocked || !!this.#session?.viewer.audio.blocked,
       path: this.#session?.path ?? 'unknown',
+      routing: peers?.routes,
       processing: { ...this.#preferences.processing },
       participants: participants.map((participant: Participant) => {
         const local = participant === room?.localParticipant;
-        const muted = local ? !mic || !heard(mic) : !participant.isMicrophoneEnabled;
-        const reported = participant.isSpeaking;
+        const member = peers?.member(participant.identity);
+        const legacy = !peers || peers.allowsLegacy(participant.identity);
+        const muted = local ? !mic || !heard(mic) : !(member?.media.microphone ?? (legacy && participant.isMicrophoneEnabled));
+        const reported = participant.isSpeaking || !!peers?.speaking(participant.identity);
         return {
           identity: participant.identity,
           name: account(participant),
@@ -144,20 +154,26 @@ export class VoiceEngine {
         applied = false;
       }
     }
-    return applied;
+    return (this.#session.peers?.refresh(ice) ?? true) && applied;
   }
 
   /** `back` says that this continues a call after a lost connection. */
-  async join(url: string, token: string, ice?: IceConfiguration, back = false, screenTicket?: string): Promise<void> {
+  async join(url: string, token: string, ice?: IceConfiguration, back = false, grant: VoiceGrant = { kind: 'legacy' }): Promise<void> {
     if (this.#session) void this.leave();
     setLogLevel(LogLevel.silent);
     const room = new Room({ reconnectPolicy: { nextRetryDelayInMs: () => null } });
     const changed = () => { if (this.#session?.room === room) this.#emit(); };
     const viewer = new ShareViewer(room, changed);
     viewer.audio.selectOutput(this.#preferences.output);
-    if (!back) this.#preferences.sharing = { kind: 'idle' };
+    if (!back) {
+      this.#preferences.sharing = { kind: 'idle' };
+      this.#preferences.routing = forceRelayEnabled() ? 'server' : 'automatic';
+    }
     const publisher = new SharePublisher(room, changed, this.#preferences.sharing);
-    const session: Session = { viewer, publisher, room, id: Symbol(), path: 'unknown', cancel: new AbortController() };
+    const session: Session = {
+      viewer, publisher, room, id: Symbol(), path: 'unknown', cancel: new AbortController(),
+      get peers() { return this.control?.kind === 'peers' ? this.control : undefined; },
+    };
     this.#session = session;
     this.#state = transition(this.#state, { kind: 'join', session: session.id });
     this.#listen(session);
@@ -168,14 +184,19 @@ export class VoiceEngine {
       const cancelled = new Promise<void>((resolve) => {
         session.cancel.signal.addEventListener('abort', () => resolve(), { once: true });
       });
-      if (screenTicket) {
-        const screens = new ScreenChannel(url, screenTicket, room, () => {
+      if (grant.kind !== 'legacy') {
+        const sync = () => {
           if (this.#session !== session) return;
+          session.peers?.sync();
           viewer.sync();
-          changed();
-        }, () => this.#fail(session));
-        session.screens = publisher.screens = viewer.screens = screens;
-        await Promise.race([screens.ready, cancelled]);
+          this.#emit();
+        };
+        const fail = () => this.#fail(session);
+        const control = grant.kind === 'peers'
+          ? new PeerCall(url, grant.ticket, this.#preferences.routing, ice, room, this.#playback, sync, fail)
+          : new ScreenChannel(url, grant.ticket, room, sync, fail);
+        session.control = publisher.screens = viewer.screens = control;
+        await Promise.race([control.ready, cancelled]);
         if (this.#session !== session) return;
       }
       const connect = room.connect(url, token, {
@@ -187,14 +208,20 @@ export class VoiceEngine {
         });
       await Promise.race([connect, cancelled]);
       if (this.#session !== session) return;
-      if (session.screens && room.localParticipant.identity !== session.screens.identity) return this.#fail(session);
-      if (!session.screens) room.engine.on(EngineEvent.SubscribedQualityUpdate, update => {
-        if (this.#session === session && room.remoteParticipants.size) publisher.subscription(update);
-      });
+      if (session.control && session.control.identity !== room.localParticipant.identity) return this.#fail(session);
+      if (!session.control) {
+        room.engine.on(EngineEvent.SubscribedQualityUpdate, update => {
+          if (this.#session === session && room.remoteParticipants.size) publisher.subscription(update);
+        });
+      }
       const { initial } = this.#preferences;
       this.#state = transition(this.#state, { kind: 'connected', session: session.id,
         initial: initial.kind === 'reconnected' && !back ? { kind: 'muted', mode: initial.mode } : initial });
-      room.remoteParticipants.forEach((participant) => participant.trackPublications.forEach(subscribe));
+      room.remoteParticipants.forEach((participant) => {
+        if (!session.peers) participant.trackPublications.forEach(subscribe);
+      });
+      session.peers?.sync();
+      viewer.sync();
       this.#emit();
       void this.#devicesChanged();
       void this.#measurePath(session);
@@ -209,6 +236,7 @@ export class VoiceEngine {
     const manager = session.room.engine.pcManager;
     if (!manager) return;
     const sample = session.viewer.sampler(track => this.#playback.audiblePeriod(track));
+    const direct = session.peers?.transportStats();
     let reports: RTCStatsReport[] = [];
     try {
       const results = await Promise.all([manager.publisher.getStats(), manager.subscriber?.getStats()]);
@@ -216,6 +244,7 @@ export class VoiceEngine {
     } catch {
       // A retiring transport may no longer expose statistics.
     }
+    const peerStats = await direct;
     if (this.#session !== session) return;
     const states = [manager.publisher.getConnectionState()];
     if (manager.subscriber) states.push(manager.subscriber.getConnectionState());
@@ -225,8 +254,10 @@ export class VoiceEngine {
       this.#fail(session);
       return;
     }
-    const path = voicePath(reports, states);
-    sample?.(reports);
+    const server = !session.peers || !!session.peers.routes?.server;
+    const media = [...(server ? reports : []), ...(peerStats?.reports ?? [])];
+    const path = voicePath(media, [...(server ? states : []), ...(peerStats?.states ?? [])]);
+    sample?.(media);
     const timer = setTimeout(() => void this.#measurePath(session), sample ? 2000 : 5000);
     session.cancel.signal.onabort = () => clearTimeout(timer);
     if (sample || path !== session.path) {
@@ -255,6 +286,7 @@ export class VoiceEngine {
     navigator.mediaDevices?.addEventListener('devicechange', () => { void this.#devicesChanged(); }, options);
     const changed = () => {
       if (this.#session !== session) return;
+      session.peers?.sync();
       session.viewer.sync();
       this.#emit();
     };
@@ -264,15 +296,15 @@ export class VoiceEngine {
       .on(RoomEvent.Reconnecting, fail)
       .on(RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
         if (this.#session !== session) return;
-        participant.trackPublications.forEach(subscribe);
+        if (!session.peers) participant.trackPublications.forEach(subscribe);
         changed();
       })
       .on(RoomEvent.ParticipantDisconnected, () => {
         if (this.#session === session && !room.remoteParticipants.size) session.publisher.subscription();
         changed();
       })
-      .on(RoomEvent.TrackPublished, (publication) => {
-        if (this.#session === session) subscribe(publication);
+      .on(RoomEvent.TrackPublished, publication => {
+        if (this.#session === session && !session.peers) subscribe(publication);
         changed();
       })
       .on(RoomEvent.TrackUnpublished, changed)
@@ -286,7 +318,7 @@ export class VoiceEngine {
       .on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
         if (this.#session !== session) return;
         const id = account(participant);
-        this.#playback.attach(track, id);
+        if (!session.peers) this.#playback.attach(track, id);
         routeMicrophone(publication, this.#playback.settings(id));
         changed();
       })
@@ -325,8 +357,9 @@ export class VoiceEngine {
     session?.cancel.abort();
     session?.publisher.dispose();
     session?.viewer.dispose();
-    session?.screens?.close();
     this.#stop(session);
+    if (session?.control?.kind === 'screens') session.control.close();
+    else session?.peers?.dispose();
     this.#playback.clear();
     this.#emit();
     if (!session) return;
@@ -349,6 +382,7 @@ export class VoiceEngine {
       track.enabled = false;
       track.stop();
     }
+    session?.peers?.microphone();
     void session?.publication?.then(publication => {
       // One microphone replaces another without looking muted to the others.
       if (this.#session === session && !this.#heard()) return publication.mute();
@@ -401,6 +435,12 @@ export class VoiceEngine {
       this.#control({ kind: 'granted', mic: request.mic });
       if (this.#track !== track || this.#state.kind !== 'connected') return;
       owner = this.#state;
+      if (session.peers) {
+        session.peers.microphone(track);
+        clearTimeout(this.#requestTimer);
+        void this.#devicesChanged();
+        return;
+      }
       // Re-publishing on every press can strand native subscribers on
       // the old RTP stream. Swap only the user-provided input instead.
       if (!session.publication) {
@@ -460,6 +500,10 @@ export class VoiceEngine {
   };
 
   mute(muted: boolean) { this.#control({ kind: muted ? 'mute' : 'unmute' }); }
+  useServer(enabled: boolean) {
+    this.#preferences.routing = enabled ? 'server' : 'automatic';
+    this.#session?.peers?.prefer(this.#preferences.routing);
+  }
   deafen(deaf: boolean) {
     this.#control({ kind: deaf ? 'deafen' : 'undeafen' });
     // The selected input may have disappeared while deafened.

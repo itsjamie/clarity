@@ -119,9 +119,15 @@ impl Call {
                 no_ice(),
                 media,
                 &events,
-                (roster, None),
+                roster,
                 &groups,
-                false,
+                (
+                    false,
+                    Signaling::Forwarded {
+                        control: None,
+                        audience: audience::Audience::default(),
+                    },
+                ),
             );
             panic!("the call ended: {:?}", end.await);
         });

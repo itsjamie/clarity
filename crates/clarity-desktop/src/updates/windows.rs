@@ -105,10 +105,14 @@ fn system_directory() -> Option<PathBuf> {
 
 fn powershell() -> Option<Command> {
     let system = system_directory()?;
-    let mut command = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+    let shell = system.join(r"WindowsPowerShell\v1.0");
+    let mut command = Command::new(shell.join("powershell.exe"));
     command
         .creation_flags(CREATE_NO_WINDOW)
         .current_dir(system)
+        // A parent running pwsh can put incompatible modules ahead of
+        // Windows PowerShell's own Get-FileHash and Start-Process.
+        .env("PSModulePath", shell.join("Modules"))
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
     Some(command)
 }
@@ -169,6 +173,20 @@ mod tests {
     use super::*;
     use crate::updates::Package;
     use std::fs;
+
+    #[test]
+    fn helper_uses_the_modules_shipped_with_windows_powershell() {
+        let helper = powershell().unwrap();
+        let modules = Path::new(helper.get_program())
+            .parent()
+            .unwrap()
+            .join("Modules");
+        assert!(
+            helper.get_envs().any(|(key, value)| {
+                key == "PSModulePath" && value == Some(modules.as_os_str())
+            })
+        );
+    }
 
     #[test]
     fn helper_waits_and_only_reopens_the_expected_installation() {
