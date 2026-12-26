@@ -108,6 +108,12 @@ fn powershell() -> Option<Command> {
     let mut command = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
     command
         .creation_flags(CREATE_NO_WINDOW)
+        // An inherited PowerShell 7 module path can hide Windows PowerShell's
+        // Get-FileHash. Use the system modules that ship with this executable.
+        .env(
+            "PSModulePath",
+            system.join(r"WindowsPowerShell\v1.0\Modules"),
+        )
         .current_dir(system)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
     Some(command)
@@ -169,6 +175,19 @@ mod tests {
     use super::*;
     use crate::updates::Package;
     use std::fs;
+
+    #[test]
+    fn helper_overrides_inherited_module_paths_with_windows_powershell_modules() {
+        let helper = powershell().unwrap();
+        let expected = system_directory()
+            .unwrap()
+            .join(r"WindowsPowerShell\v1.0\Modules");
+        let modules = helper
+            .get_envs()
+            .find(|(name, _)| *name == "PSModulePath")
+            .and_then(|(_, value)| value);
+        assert_eq!(modules, Some(expected.as_os_str()));
+    }
 
     #[test]
     fn helper_waits_and_only_reopens_the_expected_installation() {
