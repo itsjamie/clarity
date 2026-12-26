@@ -2,7 +2,7 @@
 # Use a new display with no window manager or other desktop clients.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-test_name=groups::group_voice::screens::popout::native_window_close_restores_inline_playback_with_two_screens
+test_name=groups::group_voice::screens::popout::native_window_close_restores_only_one_of_four_picture_in_picture_streams
 runtime=$(mktemp -d)
 trap 'rm -rf -- "$runtime"' EXIT
 export XDG_RUNTIME_DIR="$runtime"

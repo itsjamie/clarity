@@ -1024,10 +1024,11 @@ On an unlocked desktop with the GStreamer environment configured, run
 cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
 ```
 
-The test opens two synthetic screens in the gallery, one in a separate
-window. It finds the visible shared screen on the test thread, sends
-a Windows close request and verifies that both textures still receive
-frames inline. It needs no account, network, microphone or capture grant.
+The test opens four synthetic screens in separate picture-in-picture
+windows. It checks that each window is resizable, stays on top and starts
+at a distinct position. Closing one returns that screen to the gallery
+while the other three remain open. All four textures keep receiving
+frames. It needs no account, network, microphone or capture grant.
 
 The separate `audio_exclusion` integration test checks the Windows
 process list and measures the guest broadcast path. To exercise the
