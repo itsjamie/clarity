@@ -157,7 +157,7 @@ impl Cue {
 /// The tray may have a menu open. A sound that late would be misleading.
 const FRESH: Duration = Duration::from_secs(1);
 const BETWEEN: Duration = Duration::from_secs(2);
-// Longer than the longest cue, with time for the audio sink to start.
+// Even a player that fails early should not trigger a burst of attempts.
 const SEPARATION: Duration = Duration::from_millis(650);
 
 /// A ticket is private to the notice that asked for it. Losing the receiver
@@ -270,9 +270,11 @@ pub(crate) fn quiet(state: &AppState, groups: &Groups) -> Option<&'static str> {
 /// * Ready accepts one alert, entering Waiting with its own reply channel.
 /// * Waiting accepts only that reply within FRESH. A clip starts Playing,
 ///   a refusal, timeout or cancellation returns to Ready.
-/// * Playing keeps the player through the quiet interval, then returns to Ready.
-///   An important alert can replace a lower priority request before it
-///   plays or after SEPARATION. All other bursts are dropped, never queued.
+/// * Playing protects the whole sound, including its release. When an automatic
+///   player ends or fails, Cooling keeps the rest of the two-second interval.
+///   Both return to Ready at the deadline, even if the player stalls.
+/// * An important alert can replace a lower priority request while Waiting,
+///   or during Cooling after SEPARATION. Other bursts are dropped, never queued.
 /// * A preview returns to Ready as soon as it ends. A timeout, missing clip
 ///   or failed preview leads to PreviewFailed, which accepts a retry or any
 ///   other alert just like Ready. Automatic alerts never show errors.
@@ -296,11 +298,25 @@ pub(crate) enum Sounds<P = Player> {
         speakers: Option<SoundDevice>,
         player: P,
     },
+    Cooling {
+        alert: Alert,
+        until: Instant,
+        speakers: Option<SoundDevice>,
+    },
 }
 
 impl<P> Sounds<P> {
+    fn active(&self) -> Option<(Alert, Instant)> {
+        match self {
+            Self::Waiting { alert, until, .. }
+            | Self::Playing { alert, until, .. }
+            | Self::Cooling { alert, until, .. } => Some((*alert, *until)),
+            Self::Silent | Self::Ready | Self::PreviewFailed => None,
+        }
+    }
+
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Waiting { .. } | Self::Playing { .. })
+        self.active().is_some()
     }
 
     fn failed(alert: Alert) -> Self {
@@ -311,10 +327,10 @@ impl<P> Sounds<P> {
     }
 
     fn expire(&mut self, now: Instant) {
-        if let Self::Waiting { until, alert, .. } | Self::Playing { until, alert, .. } = self
-            && now >= *until
+        if let Some((alert, until)) = self.active()
+            && now >= until
         {
-            *self = Self::failed(*alert);
+            *self = Self::failed(alert);
         }
     }
 
@@ -333,7 +349,7 @@ impl<P> Sounds<P> {
     }
 
     pub fn room_changed(&mut self) {
-        if let Self::Waiting { alert, .. } | Self::Playing { alert, .. } = self
+        if let Some((alert, _)) = self.active()
             && matches!(
                 alert,
                 Alert::RoomViewer(_)
@@ -359,11 +375,14 @@ impl<P> Sounds<P> {
         match self {
             _ if quiet => *self = Self::Silent,
             Self::Silent => *self = Self::Ready,
-            Self::Playing { speakers, .. } if *speakers != settings.audio.speakers => {
+            Self::Playing { speakers, .. } | Self::Cooling { speakers, .. }
+                if *speakers != settings.audio.speakers =>
+            {
                 *self = Self::Ready;
             }
-            Self::Waiting { alert, .. } | Self::Playing { alert, .. }
-                if !alert.wanted(settings) =>
+            _ if self
+                .active()
+                .is_some_and(|(alert, _)| !alert.wanted(settings)) =>
             {
                 *self = Self::Ready;
             }
@@ -376,7 +395,7 @@ impl<P> Sounds<P> {
         match self {
             Self::Ready | Self::PreviewFailed => {}
             Self::Waiting { alert: earlier, .. } if alert.takes_priority_over(*earlier) => {}
-            Self::Playing {
+            Self::Cooling {
                 alert: earlier,
                 until,
                 ..
@@ -406,18 +425,26 @@ impl<P> Sounds<P> {
         }
     }
 
-    fn preview_result(&mut self, result: PlayerState) {
-        if let Self::Playing {
-            alert: Alert::Preview(_),
+    fn playback_result(&mut self, result: PlayerState) {
+        let Self::Playing {
+            alert,
+            until,
+            speakers,
             ..
         } = self
-        {
-            match result {
-                PlayerState::Ended => *self = Self::Ready,
-                PlayerState::Failed(_) => *self = Self::PreviewFailed,
-                _ => {}
-            }
-        }
+        else {
+            return;
+        };
+        *self = match result {
+            PlayerState::Ended if alert.preview() => Self::Ready,
+            PlayerState::Failed(_) if alert.preview() => Self::PreviewFailed,
+            PlayerState::Ended | PlayerState::Failed(_) => Self::Cooling {
+                alert: *alert,
+                until: *until,
+                speakers: speakers.take(),
+            },
+            _ => return,
+        };
     }
 }
 
@@ -427,26 +454,14 @@ pub(crate) fn sync(state: &mut AppState, groups: &Groups) {
     let now = Instant::now();
     let silent = quiet(state, groups).is_some();
     let sounds = &mut state.tray.sounds;
-    if let Sounds::Playing {
-        alert: Alert::Preview(_),
-        player,
-        ..
-    } = sounds
-    {
+    if let Sounds::Playing { player, .. } = sounds {
         let result = player.state();
-        sounds.preview_result(result);
+        sounds.playback_result(result);
     }
     let settings = &state.store.settings;
     sounds.follow(silent, settings, now);
-    if let Sounds::Playing {
-        alert: Alert::Call(id, event),
-        ..
-    }
-    | Sounds::Waiting {
-        alert: Alert::Call(id, event),
-        ..
-    } = sounds
-        && !groups.call_alerts(*id, *event, settings)
+    if let Some((Alert::Call(id, event), _)) = sounds.active()
+        && !groups.call_alerts(id, event, settings)
     {
         *sounds = Sounds::Ready;
     }
@@ -509,7 +524,7 @@ pub(crate) fn drive(state: &mut AppState, groups: &Groups, ctx: &egui::Context) 
         };
         sounds.answered(result, settings, now);
     }
-    if let Sounds::Playing { until, .. } = sounds {
+    if let Some((_, until)) = sounds.active() {
         ctx.request_repaint_after(until.saturating_duration_since(now));
     }
 }

@@ -17,12 +17,14 @@ fn a_burst_plays_once_and_has_no_delayed_tail() {
     sounds.follow(false, &settings, now);
     assert!(sounds.busy());
     sounds.answered(Some(()), &settings, now);
+    sounds.playback_result(PlayerState::Ended);
+    assert!(matches!(sounds, Sounds::Cooling { .. }));
     for alert in [
         Alert::Copied,
         Alert::Preview(Cue::Message),
         Alert::FirstFrame,
     ] {
-        assert!(sounds.request(alert, now).is_none());
+        assert!(sounds.request(alert, now + SEPARATION).is_none());
     }
     sounds.follow(false, &settings, now + BETWEEN - Duration::from_millis(1));
     assert!(sounds.busy());
@@ -48,19 +50,79 @@ fn a_confirmation_or_call_join_cannot_hide_the_first_viewer() {
         let _viewer = sounds.request(watch, now).unwrap();
         assert!(original.reply.is_closed());
         sounds.answered(Some(()), &settings, now);
+        sounds.playback_result(PlayerState::Ended);
         assert!(sounds.request(watch, now + SEPARATION).is_none());
         let _confirmation = sounds.request(before, now + BETWEEN).unwrap();
         sounds.answered(Some(()), &settings, now + BETWEEN);
-        let earliest = now + BETWEEN + SEPARATION;
-        assert!(
-            sounds
-                .request(watch, earliest - Duration::from_millis(1))
-                .is_none()
-        );
-        assert!(sounds.request(watch, earliest).is_some());
+        let finished = now + BETWEEN + Duration::from_millis(1200);
+        sounds.playback_result(PlayerState::Ended);
+        assert!(sounds.request(watch, finished).is_some());
         assert!(!watch.takes_priority_over(Alert::Preview(Cue::Message)));
         assert!(!Alert::Preview(Cue::Watch).takes_priority_over(before));
     }
+}
+
+#[test]
+fn a_priority_alert_cannot_cut_off_a_longer_melody() {
+    let now = Instant::now();
+    let mut sounds = Sounds::<()>::Ready;
+    let _live = sounds.request(Alert::FriendLive, now).unwrap();
+    sounds.answered(Some(()), &Settings::default(), now);
+    for state in [PlayerState::Waiting { plays: true }, PlayerState::Playing] {
+        sounds.playback_result(state);
+        assert!(sounds.request(Alert::Failed, now + SEPARATION).is_none());
+        assert!(matches!(sounds, Sounds::Playing { .. }));
+    }
+    let end = now + Duration::from_millis(1300);
+    sounds.playback_result(PlayerState::Ended);
+    assert!(sounds.request(Alert::Copied, end).is_none());
+    assert!(sounds.request(Alert::Failed, end).is_some());
+}
+
+#[test]
+fn a_failed_automatic_player_keeps_the_minimum_spacing_and_expires() {
+    let now = Instant::now();
+    let mut sounds = Sounds::<()>::Ready;
+    let _copy = sounds.request(Alert::Copied, now).unwrap();
+    sounds.answered(Some(()), &Settings::default(), now);
+    sounds.playback_result(PlayerState::Failed(PlayerProblem::NoSpeakers));
+    let earliest = now + SEPARATION;
+    assert!(matches!(sounds, Sounds::Cooling { .. }));
+    assert!(
+        sounds
+            .request(Alert::Failed, earliest - Duration::from_millis(1))
+            .is_none()
+    );
+    assert!(sounds.request(Alert::Failed, earliest).is_some());
+    sounds.answered(Some(()), &Settings::default(), earliest);
+    sounds.follow(false, &Settings::default(), earliest + BETWEEN);
+    assert!(matches!(sounds, Sounds::Ready));
+}
+
+#[test]
+fn cooling_down_still_respects_room_changes_speakers_and_mute() {
+    let now = Instant::now();
+    let cooling = || {
+        let mut sounds = Sounds::<()>::Ready;
+        let _copy = sounds.request(Alert::Copied, now).unwrap();
+        sounds.answered(Some(()), &Settings::default(), now);
+        sounds.playback_result(PlayerState::Ended);
+        sounds
+    };
+    let mut sounds = cooling();
+    sounds.room_changed();
+    assert!(matches!(sounds, Sounds::Ready));
+    let mut sounds = cooling();
+    sounds.follow(true, &Settings::default(), now);
+    assert!(matches!(sounds, Sounds::Silent));
+    let mut sounds = cooling();
+    let mut settings = Settings::default();
+    settings.audio.speakers = Some(SoundDevice {
+        id: "2".into(),
+        name: "Headphones".into(),
+    });
+    sounds.follow(false, &settings, now);
+    assert!(matches!(sounds, Sounds::Ready));
 }
 
 #[test]
@@ -244,9 +306,9 @@ fn only_an_explicit_preview_reports_a_problem_and_always_allows_retry() {
     assert!(matches!(sounds, Sounds::PreviewFailed));
     let _unplugged = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
     sounds.answered(Some(()), &settings, now);
-    sounds.preview_result(PlayerState::Playing);
+    sounds.playback_result(PlayerState::Playing);
     assert!(sounds.busy());
-    sounds.preview_result(PlayerState::Failed(PlayerProblem::NoSpeakers));
+    sounds.playback_result(PlayerState::Failed(PlayerProblem::NoSpeakers));
     assert!(matches!(sounds, Sounds::PreviewFailed));
     let _retry = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
     sounds.answered(Some(()), &settings, now);
@@ -368,7 +430,13 @@ fn every_embedded_sound_plays_to_the_end_on_the_silent_test_output() {
     for (cue, _) in Cue::CHOICES {
         let clip = cue.read().expect("a playable WebM");
         assert!(clip.has_sound() && clip.size().is_none());
-        assert!((200..500).contains(&clip.length().as_millis()));
+        // Allow the melody to resolve and leave time for output startup
+        // before the two-second playback deadline.
+        assert!(
+            (700..=1400).contains(&clip.length().as_millis()),
+            "{cue:?} lasts {:?}",
+            clip.length()
+        );
         let player = Player::new(clip, output.clone(), FrameSink::default(), || {});
         player.play();
         let start = Instant::now();
