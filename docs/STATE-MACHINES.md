@@ -913,6 +913,7 @@ turned down.
 
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data. Socket identity guards retired signatures, responses and timers.
 - `pending` keeps the view while one request is in flight. Its ID guards the response. Commands given meanwhile wait in `held`, in the order they were given, so no control has to be disabled. The next `ready` checks each one again. Voice commands go first, then held commands, reads and the [shared name](#shared-names).
+- Listeners see the next request together with the commands still waiting. A queued join keeps the call view open while earlier commands finish. Leaving or losing the channel can still cancel it.
 - A roster comes every 30 seconds, when the network or the tab returns, and by itself as snapshot zero. That one updates groups and retires private replies they no longer allow. It never completes a command or extends its deadline.
 - Creating or joining a group carries the choice whether its members may see this device. The server gets that choice as a request of its own, once the answer has brought the group. The session sends it wherever the user is by then, and the shell says so if it fails.
 - A matching authenticated reply can supply `canCreateGroup`. `ready` and `pending` keep it through roster pushes and commands. Omission means that the own account may try. Replacing the socket discards it.

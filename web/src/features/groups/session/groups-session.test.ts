@@ -72,6 +72,25 @@ it('remembers only the selected channels after a reload, without joining or open
   expect(later.getSnapshot().places.place).toEqual({ kind: 'conversation', ...at });
 });
 
+it('stays on the selected voice channel while commands ahead of the join finish', async () => {
+  const mixed = { ...crew, voiceEnabled: true, channels: [...crew.channels, voice('a', 'Lounge')] };
+  const session = await enter(mixed);
+  session.go({ kind: 'conversation', ...at });
+  void session.send({ type: 'setProfile', name: 'Mara' });
+  void session.send({ type: 'setPresence', groupId: 'g', visible: true, includeVoice: true });
+  const target = { groupId: 'g', channelId: 'a' };
+  session.join(target);
+  session.go({ kind: 'call' });
+  const joining = { atCall: true, call: { kind: 'joining', ...target }, places: { place: { kind: 'voice', ...target } } };
+  expect(session.getSnapshot()).toMatchObject(joining);
+  GroupsSocket.last.roster(mixed);
+  expect(GroupsSocket.last.request.command.type).toBe('setPresence');
+  expect(session.getSnapshot()).toMatchObject(joining);
+  GroupsSocket.last.roster(mixed);
+  expect(GroupsSocket.last.request.command).toEqual({ type: 'joinVoice', ...target });
+  expect(session.getSnapshot()).toMatchObject(joining);
+});
+
 it('isolates channel selections by groups account and keeps working when storage is blocked', async () => {
   const session = await enter(crew);
   session.go({ kind: 'conversation', groupId: 'g', channelId: 'n' });
