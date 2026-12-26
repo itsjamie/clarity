@@ -40,6 +40,8 @@ use super::demo::never;
 
 #[path = "channel_file_io.rs"]
 pub(super) mod io;
+#[path = "channel_paste.rs"]
+mod paste;
 #[path = "transfer.rs"]
 mod transfer;
 #[path = "channel_video.rs"]
@@ -149,6 +151,10 @@ pub(super) struct Offers {
 /// Idle | Refused  --a file is dropped-->      Reading
 /// Reading         --it can go-->              Chosen
 /// Reading         --it can't-->               Refused, which says why
+/// Idle | Refused  --paste in the message box--> Pasting
+/// Pasting         --a picture-->              Chosen
+/// Pasting         --nothing to attach-->      Idle
+/// Pasting         --unreadable or too large--> Refused
 /// Idle | Refused  --a recording begins-->     Recording, which keeps the place for it
 /// Recording       --it is there-->            Chosen
 /// Recording       --there will be none-->     Refused, which says why
@@ -162,7 +168,7 @@ pub(super) struct Offers {
 /// Sending         --the server has it-->      Idle
 /// Sending         --anything else-->          Failed. It answers nothing if that message is gone
 /// Failed          --"Try again"-->            Sending
-/// Reading | Chosen | Sending | Failed  --removed-->  Idle, and its text goes back to the message box
+/// Reading | Pasting | Chosen | Sending | Failed  --removed-->  Idle, and its text goes back to the message box
 /// Sending | Failed  --removed, and it is nowhere else-->  Chosen, and its text goes back as well
 /// any             --no access-->              Idle
 /// ```
@@ -183,6 +189,8 @@ enum Upload {
     Picking(Videos, Work<Option<PathBuf>>),
     /// A video takes a moment. Clarity finds out how long it is and makes its still.
     Reading(PathBuf, Videos, Work<Result<Draft, String>>),
+    /// The clipboard is read once. Only this receiver can put the picture in this draft.
+    Pasting(Work<Option<Draft>>),
     /// Something else records, and brings the file here.
     Recording(String),
     /// Records a voice message in this conversation.
@@ -240,6 +248,22 @@ impl Upload {
             *self = match result {
                 Ok(file) => Self::Chosen(file),
                 Err(why) => Self::Refused(why),
+            };
+        }
+    }
+
+    fn paste(&mut self) {
+        if matches!(self, Self::Idle | Self::Refused(_)) {
+            *self = Self::Pasting(Work::Due);
+        }
+    }
+
+    fn pasted(&mut self, result: Outcome<Option<Draft>>) {
+        if matches!(self, Self::Pasting(_)) {
+            *self = match result {
+                Ok(Some(file)) => Self::Chosen(file),
+                Ok(None) => Self::Idle,
+                Err(why) => Self::Refused(why.into()),
             };
         }
     }
@@ -559,6 +583,7 @@ pub(super) struct Start {
 #[derive(Default)]
 pub(super) struct Files {
     upload: Upload,
+    paste_keys: paste::Keys,
     reads: Vec<Read>,
     /// To be played from the next frame on.
     start: Option<Start>,
@@ -582,6 +607,11 @@ impl Files {
     /// A file waits for the user, or is on its way.
     pub(super) fn busy(&self) -> bool {
         !matches!(self.upload, Upload::Idle | Upload::Refused(_))
+    }
+
+    /// Keep the caption in the box until the picture is ready to go with it.
+    pub(super) fn pasting(&self) -> bool {
+        matches!(self.upload, Upload::Pasting(_))
     }
 
     /// This goes out with the next message.
@@ -700,6 +730,12 @@ impl Files {
                 }
                 false
             }
+            Upload::Pasting(work) => {
+                if let Some(result) = work.poll() {
+                    self.upload.pasted(result);
+                }
+                false
+            }
             Upload::Sending(.., work) => match work.poll() {
                 Some(result) => self
                     .upload
@@ -727,6 +763,9 @@ impl Files {
             Upload::Reading(path, videos, work) => {
                 let file = read(ctx.clone(), path.clone(), *videos);
                 work.start(ctx, runtime, || Some(async { Ok(file.await) }));
+            }
+            Upload::Pasting(work) => {
+                work.start(ctx, runtime, || Some(paste::read(ctx.clone())));
             }
             Upload::Sending(parcel, progress, work) => {
                 let moved = progress.teller(ctx, parcel.file.size());
@@ -801,6 +840,7 @@ impl Files {
     /// Another conversation is on screen. What only loads would start to play there, and nobody
     /// sees a video any more.
     pub(super) fn leave(&mut self) {
+        self.paste_keys = paste::Keys::Ready;
         self.leave_voice();
         self.reads
             .retain(|read| read.want() != Want::Play || !read.file.is_video());
@@ -915,6 +955,11 @@ impl Files {
             Upload::Reading(path, ..) => (
                 composer::Lead::Busy,
                 format!("Getting {} ready…", io::name(path)),
+                Some("Remove file"),
+            ),
+            Upload::Pasting(_) => (
+                composer::Lead::Busy,
+                "Getting your picture ready…".to_owned(),
                 Some("Remove file"),
             ),
             Upload::Chosen(file) => (

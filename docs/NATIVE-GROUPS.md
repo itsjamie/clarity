@@ -247,9 +247,16 @@ copies the address of the GIF.
 Choose **+**, then **Attach a file**, for a PNG, JPEG or text file of up to 4 MB
 or a [video](#videos). On a server that takes no recordings, **+** opens the file
 window at once. You can also drop one file on the window, for the conversation that is
-open. Linux desktops with Wayland do not support that yet, so choose the file
-there. It waits in the message box
-with its size and who can open it. **Enter** sends it, with or without text.
+open. Linux desktops with Wayland do not support dropping files yet.
+
+To share a screenshot or copied picture, put the cursor in the message box
+of a direct message or group channel and press **Ctrl+V**. Clarity shows a
+preview. Screenshots become PNGs. If your file manager supplies a PNG or JPEG
+file, Clarity keeps its format.
+
+The message box shows the file size and who can open it. A message takes
+one attachment. **Remove file** discards it and keeps your text. When the
+file is ready, press **Enter** or choose **Send**, with or without text.
 When you answer somebody, the text and the file go as two messages. Linux
 requires a desktop file chooser portal. The app keeps a copy in memory until the
 file is sent or removed, also while you look at another conversation. **Try
