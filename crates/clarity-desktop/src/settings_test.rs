@@ -1736,16 +1736,29 @@ fn another_look_for_formats_says_what_it_found_once() {
 #[test]
 fn checking_again_keeps_the_keyboard_and_forgets_what_a_room_lacked() {
     let mut bench = window(NORMAL);
-    for (scene, button) in [
-        ("video-checked", "Check again"),
-        ("video-failed", "Try again"),
+    let scans = crate::settings::CodecScan::test_scans(&bench.ctx);
+    for (scene, button, result) in [
+        (
+            "video-checked",
+            "Check again",
+            "The list above has changed.",
+        ),
+        ("video-failed", "Try again", "Nothing new was found."),
     ] {
         bench.scene(scene);
         let gap = Gap::Part(SharingGap::Runtime(String::new()));
         bench.state().room.check = ShareCheck::Unavailable(gap);
         bench.focus_and_enter(button);
+        let reply = scans.try_recv().expect("Enter asked for a scan");
         assert_eq!(bench.state().room.check.gap(), None);
         assert!(bench.spoken().contains(&"Checking…"), "{button}");
+        assert!(bench.get("Check again").busy, "{button}");
+        assert_eq!(bench.focused(), "Check again", "{button}");
+
+        reply.send(vec![]).unwrap();
+        bench.settle();
+        assert!(bench.spoken().contains(&result), "{button}");
+        assert!(!bench.get("Check again").busy, "{button}");
         assert_eq!(bench.focused(), "Check again", "{button}");
     }
 }
