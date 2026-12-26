@@ -28,7 +28,9 @@ export default tseslint.config(
       'import/resolver': { typescript: { project: './tsconfig.app.json' } },
     },
     rules: {
-      ...reactHooks.configs.recommended.rules,
+      // Keep the core Hooks checks. The v7 preset also opts into React Compiler diagnostics.
+      'react-hooks/rules-of-hooks': 'error',
+      'react-hooks/exhaustive-deps': 'warn',
       'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
       'import/no-cycle': 'error',
       'import/no-restricted-paths': ['error', {
