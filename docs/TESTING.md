@@ -229,7 +229,7 @@ screen or to `web/src/styles`, look at it in a window of 1280 by 800 and in one 
    A link into a group and one for a device, each also after it was used.
 2. A channel with unread messages, a picture, the member list and a search.
    Give one person and one channel a long name.
-3. A call without a screen, with your own share and with two watched screens.
+3. A call without a screen, with your own share, and with two and four watched screens.
 4. The settings of the app and of a group, down to their last row.
 5. A room as its host and as a guest, with the chat open, paused and closed.
 
@@ -241,10 +241,10 @@ is shown as online or offline while the server does not answer.
 ## Desktop acceptance
 
 On Linux, install the native and test dependencies from the CI workflow.
-Run the following from the repository root. The first test opens the
-two-share gallery on a private Xvfb display and sends WM_DELETE_WINDOW
-to its own visible child viewport. It requires both textures to keep
-consuming new frames after returning inline.
+Run the following from the repository root. The first test opens four
+picture-in-picture windows on a private Xvfb display and sends
+`WM_DELETE_WINDOW` to one of them. Only that screen returns to the
+gallery. All four textures must keep consuming new frames.
 
 ```bash
 bash scripts/test-linux-popout.sh

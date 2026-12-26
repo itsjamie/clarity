@@ -1,4 +1,4 @@
-// Usage: node scripts/windows-package-smoke.mjs <unpacked MSIX directory> <clarity-server.exe> [--audio]
+// Usage: node scripts/windows-package-smoke.mjs <installed Clarity directory> <clarity-server.exe> [--audio]
 import { spawn } from 'node:child_process';
 import { resolve, join } from 'node:path';
 import { createServer } from 'node:net';
@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 
 const [directory, serverPath] = process.argv.slice(2);
-if (!directory || !serverPath) throw new Error('Supply the unpacked MSIX directory and server executable.');
+if (!directory || !serverPath) throw new Error('Supply the installed Clarity directory and server executable.');
 const portProbe = createServer();
 portProbe.listen(0, '127.0.0.1');
 await once(portProbe, 'listening');

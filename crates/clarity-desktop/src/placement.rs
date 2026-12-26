@@ -4,7 +4,7 @@ use std::{fmt::Debug, hash::Hash};
 
 #[cfg(any(windows, test))]
 use egui::ViewportCommand;
-use egui::{Context, Key, Ui, Vec2, ViewportBuilder, ViewportId, WindowLevel, vec2};
+use egui::{Align2, Context, Key, Ui, Vec2, ViewportBuilder, ViewportId, WindowLevel, vec2};
 
 /// Where a shared screen is shown.
 ///
@@ -14,6 +14,7 @@ use egui::{Context, Key, Ui, Vec2, ViewportBuilder, ViewportId, WindowLevel, vec
 /// Theatre | Full   --theatre | back-->         Stage
 /// Full             --full screen again-->      Stage
 /// any but Window   --pop out-->                Window, in the shape of the picture
+/// any but Window   --picture in picture-->     Window, compact and initially on top
 /// Window           --full screen | on top-->   Window, changed
 /// Window           --back | its window closed--> Stage
 /// ```
@@ -45,6 +46,10 @@ pub enum Move {
         /// Of the picture, width by height.
         ratio: f32,
     },
+    PictureInPicture {
+        ratio: f32,
+        corner: Align2,
+    },
     Back,
     KeepOnTop,
 }
@@ -60,6 +65,10 @@ impl Placement {
             (Self::Stage | Self::Theatre | Self::Full, Move::PopOut { ratio }) => {
                 Self::Window(Window::new(ratio))
             }
+            (
+                Self::Stage | Self::Theatre | Self::Full,
+                Move::PictureInPicture { ratio, corner },
+            ) => Self::Window(Window::compact(ratio, corner)),
             (Self::Window(window), Move::FullScreen) => Self::Window(Window {
                 full: !window.full,
                 ..window
@@ -68,7 +77,14 @@ impl Placement {
                 on_top: !window.on_top,
                 ..window
             }),
-            (place, Move::Theatre | Move::PopOut { .. } | Move::Back | Move::KeepOnTop) => place,
+            (
+                place,
+                Move::Theatre
+                | Move::PopOut { .. }
+                | Move::PictureInPicture { .. }
+                | Move::Back
+                | Move::KeepOnTop,
+            ) => place,
         }
     }
 
@@ -98,6 +114,8 @@ impl Placement {
 pub struct Window {
     /// How large it opened. Later the user decides.
     size: Vec2,
+    /// A compact window starts in this corner, then follows the user.
+    pub corner: Option<Align2>,
     /// It fills the display.
     pub full: bool,
     /// It stays above all other windows.
@@ -115,8 +133,19 @@ impl Window {
         let height = height.min(800.0).min(1200.0 / ratio);
         Self {
             size: vec2(height * ratio, height).round().max(Self::LEAST),
+            corner: None,
             full: false,
             on_top: false,
+        }
+    }
+
+    fn compact(ratio: f32, corner: Align2) -> Self {
+        let height = (Self::LEAST.x / ratio).clamp(Self::LEAST.y, 260.0);
+        Self {
+            size: vec2(Self::LEAST.x, height.round()),
+            corner: Some(corner),
+            full: false,
+            on_top: true,
         }
     }
 
@@ -129,16 +158,34 @@ impl Window {
         title: String,
         mut add: impl FnMut(&mut Ui) -> R,
     ) -> (R, bool) {
-        let builder = ViewportBuilder::default()
+        let mut builder = ViewportBuilder::default()
             .with_title(title)
+            .with_resizable(true)
             .with_inner_size(self.size)
-            .with_min_inner_size(Self::LEAST)
+            .with_min_inner_size(if self.corner.is_some() {
+                vec2(300.0, 169.0)
+            } else {
+                Self::LEAST
+            })
             .with_fullscreen(self.full)
             .with_window_level(match self.on_top {
                 true => WindowLevel::AlwaysOnTop,
                 false => WindowLevel::Normal,
             });
         let id = ViewportId::from_hash_of(id);
+        if let Some(corner) = self.corner
+            && let Some(parent) = ctx.input(|input| {
+                (!input.raw.viewports.contains_key(&id))
+                    .then_some(input.viewport().inner_rect)
+                    .flatten()
+            })
+        {
+            // Only set the opening position. Moving the call or closing a
+            // sibling must never pull a window back from another monitor.
+            let outer = self.size + vec2(16.0, 40.0);
+            let start = corner.align_size_within_rect(outer, parent.shrink(8.0));
+            builder = builder.with_position(start.min);
+        }
         ctx.show_viewport_immediate(id, builder, |ui, _| {
             let shown = add(ui);
             let closed = ui.input(|input| input.viewport().close_requested());
@@ -258,6 +305,9 @@ mod tests {
             })
         };
         let both = changed(true, true);
+        let corner = Align2::RIGHT_BOTTOM;
+        let pip = Move::PictureInPicture { ratio, corner };
+        let small = Placement::Window(Window::compact(ratio, corner));
         for (from, step, to) in [
             (Stage, Move::Theatre, Theatre),
             (Theatre, Move::Theatre, Stage),
@@ -272,6 +322,11 @@ mod tests {
             (Theatre, Move::PopOut { ratio }, own),
             (Full, Move::PopOut { ratio }, own),
             (both, Move::PopOut { ratio }, both),
+            (Stage, pip, small),
+            (Theatre, pip, small),
+            (Full, pip, small),
+            (both, pip, both),
+            (small, Move::Back, Stage),
             (Stage, Move::Back, Stage),
             (Theatre, Move::Back, Stage),
             (Full, Move::Back, Stage),

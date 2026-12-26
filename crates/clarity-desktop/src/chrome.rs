@@ -49,9 +49,9 @@ pub fn title_bar(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &mut 
             // it, so Tab goes past.
             let sense = Sense::CLICK | Sense::DRAG;
             let drag = ui.interact(bar, ui.id().with("drag"), sense);
-            if drag.drag_started() {
+            if drag.drag_started_by(egui::PointerButton::Primary) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            } else if drag.double_clicked() {
+            } else if drag.double_clicked_by(egui::PointerButton::Primary) {
                 toggle_maximized(ui);
             }
 
@@ -94,6 +94,71 @@ pub fn title_bar(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &mut 
                 window_controls(ui, pal);
             });
         });
+}
+
+/// The main window has no system frame. Give its edges to the window manager
+/// on the initial press so dragging stays native even outside the app.
+pub fn resize_frame(ui: &mut Ui, pal: &Palette, rect: Rect) {
+    use egui::{CursorIcon as Cursor, viewport::ResizeDirection as Dir};
+    if ui.input(|i| i.viewport().maximized == Some(true) || i.viewport().fullscreen == Some(true)) {
+        return;
+    }
+    let edge = 5.0;
+    let corner = 16.0;
+    let (left, right, top, bottom) = (rect.left(), rect.right(), rect.top(), rect.bottom());
+    let across = left + corner..=right - corner;
+    let down = top + edge..=bottom - corner;
+    let north = top..=top + edge;
+    let south = bottom - edge..=bottom;
+    let west = left..=left + edge;
+    let east = right - edge..=right;
+    let nw = left..=left + corner;
+    let ne = right - corner..=right;
+    let low = bottom - corner..=bottom;
+    // The upper corners stop above the caption buttons. The lower ones
+    // offer a larger target, including the visible grip at bottom right.
+    let handles = [
+        (
+            across.clone(),
+            north.clone(),
+            Dir::North,
+            Cursor::ResizeVertical,
+        ),
+        (across, south, Dir::South, Cursor::ResizeVertical),
+        (west, down.clone(), Dir::West, Cursor::ResizeHorizontal),
+        (east, down, Dir::East, Cursor::ResizeHorizontal),
+        (
+            nw.clone(),
+            north.clone(),
+            Dir::NorthWest,
+            Cursor::ResizeNwSe,
+        ),
+        (ne.clone(), north, Dir::NorthEast, Cursor::ResizeNeSw),
+        (nw, low.clone(), Dir::SouthWest, Cursor::ResizeNeSw),
+        (ne, low, Dir::SouthEast, Cursor::ResizeNwSe),
+    ];
+    for (i, (x, y, direction, cursor)) in handles.into_iter().enumerate() {
+        let area = Rect::from_x_y_ranges(x, y);
+        let id = ui.id().with(("resize frame", i));
+        let handle = ui.interact(area, id, Sense::DRAG).on_hover_cursor(cursor);
+        if handle.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+        if direction == Dir::SouthEast {
+            let color = if handle.hovered() {
+                pal.text_bright
+            } else {
+                pal.text_dim
+            };
+            for length in [5.0, 9.0, 13.0] {
+                let start = pos2(right - length, bottom - 3.0);
+                let end = pos2(right - 3.0, bottom - length);
+                ui.painter()
+                    .line_segment([start, end], Stroke::new(1.2, color));
+            }
+        }
+    }
 }
 
 fn within(ui: &mut Ui, rect: Rect, layout: Layout, add: impl FnOnce(&mut Ui)) {

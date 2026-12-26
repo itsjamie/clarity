@@ -105,6 +105,10 @@ fn export_protocol() -> Result<()> {
         clarity_protocol::CallScreen::decl(),
         clarity_protocol::ScreenOffer::decl(),
         clarity_protocol::ScreenUpload::decl(),
+        format!(
+            "const SCREEN_WATCH_LIMIT = {};",
+            clarity_protocol::SCREEN_WATCH_LIMIT
+        ),
         clarity_protocol::ScreenRequest::decl(),
         clarity_protocol::ScreenEvent::decl(),
         clarity_protocol::GifSearch::decl(),

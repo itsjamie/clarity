@@ -162,7 +162,7 @@
 
 /* A screen that you watch, with the tools over it */
 
-.watched-screen { position: absolute; margin: 0; overflow: hidden; background: var(--clarity-stage); }
+.watched-screen { position: absolute; margin: 0; overflow: hidden; background: var(--clarity-stage); container-type: inline-size; }
 .watched-screen[hidden] { display: none; }
 .watched-screen:focus-visible { outline: 2px solid var(--clarity-accent); outline-offset: -2px; }
 .watched-screen > video { display: block; width: 100%; height: 100%; object-fit: contain; }
@@ -204,6 +204,53 @@
 /* Over a picture no tool has a ground of its own. Red is for what is off. */
 .watched-screen__tools .ui-icon-button:not(.ui-button--danger) { color: var(--clarity-text-bright); }
 .watched-screen__mic > .ui-icon-button:not(:hover, :active) { border-color: transparent; background: transparent; }
+.watched-screen__blocked {
+  position: absolute;
+  inset: 6px 6px auto;
+  padding: 6px 10px;
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-panel);
+  color: var(--clarity-text-bright);
+}
+@container (width < 360px) {
+  .watched-screen__tools { gap: 4px; padding: 24px 4px 4px; }
+  .watched-screen__who > :not(strong) { display: none; }
+  .watched-screen__buttons { flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; gap: 0; }
+  .watched-screen__buttons .ui-icon-button { width: 30px; height: 30px; min-width: 30px; min-height: 30px; }
+}
+@container (width < 220px) {
+  .watched-screen__who { display: none; }
+  .watched-screen__buttons { flex: 1; justify-content: center; }
+}
+
+/* Each separate browser window owns one muted picture. The call plays its audio. */
+.screen-window {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  background: var(--clarity-stage);
+  color: var(--clarity-text-bright);
+}
+.screen-window__picture { position: relative; min-width: 0; }
+.screen-window__picture video { display: block; width: 100%; height: 100%; object-fit: contain; }
+.screen-window__picture p { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; }
+.screen-window__controls { display: flex; align-items: center; gap: 4px; padding: 4px 8px 4px 12px; background: var(--clarity-panel); }
+.screen-window__controls strong { flex: 1; overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.screen-window__controls input { width: min(24vw, 120px); margin-inline: 8px; accent-color: var(--clarity-accent); }
+.screen-window__controls button {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: var(--clarity-control-radius);
+  cursor: pointer;
+}
+.screen-window__controls button:hover { background: var(--clarity-raised); }
+.screen-window__controls button:focus-visible { outline: 2px solid var(--clarity-accent); }
 
 /* What you can always do */
 

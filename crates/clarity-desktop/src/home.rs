@@ -135,6 +135,8 @@ pub fn home(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &mut Group
     page_column(ui, pal, "Home", line, |ui| {
         came_back(ui, pal, state);
         unsaved(ui, pal, state);
+        #[cfg(any(windows, test))]
+        crate::updates::notice(ui, pal, state);
         groups.banners(ui, pal, Margin::ZERO);
         // The groups may already say the same about the server.
         let told = matches!(

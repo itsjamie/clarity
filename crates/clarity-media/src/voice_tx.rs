@@ -553,7 +553,7 @@ impl VoicePublisher {
              ! rtpopuspay name=voice_pay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,payload=111 \
              ! peer.sink_0 \
              spoken. ! {}",
-            crate::voice_speech::BRANCH
+            crate::voice_speech::capture()
         );
         let pipeline = if shared.is_some() {
             gst::parse::bin_from_description(&description, false).map_err(|_| START_ERROR)?

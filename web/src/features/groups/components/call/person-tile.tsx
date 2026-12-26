@@ -97,7 +97,10 @@ function WatchButtons({ engine, offer, name, paused, size = 'sm' }: { engine: Vo
     {offer.kind === 'watch' ? <WatchButton offer={offer} align="center" size={size} variant={paused ? 'neutral' : 'primary'} aria-label={'Watch ' + name}
       onWatch={instead => engine.watch(id, true, instead)}>Watch</WatchButton>
       : <>
-        <Button size={size} onClick={() => void document.exitPictureInPicture().catch(() => undefined)}>Bring back</Button>
+        <Button size={size} onClick={() => {
+          if (offer.place.kind === 'popup') offer.place.host.close();
+          else void document.exitPictureInPicture().catch(() => undefined);
+        }}>Bring back</Button>
         <IconButton size={size} icon="close" label={'Stop watching ' + name} onClick={() => engine.watch(id, false)} />
       </>}
   </span>;

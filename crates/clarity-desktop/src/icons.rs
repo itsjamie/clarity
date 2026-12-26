@@ -99,6 +99,7 @@ icons! {
     PersonAdd "person-add"
     PersonRemove "person-remove"
     Phone "phone"
+    PictureInPicture "picture-in-picture"
     Pin "pin"
     Play "play"
     Plus "plus"

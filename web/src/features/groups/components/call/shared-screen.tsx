@@ -3,7 +3,7 @@ import { wordsPicture } from '@/components/room/words-picture';
 
 function resumeVideo(video: HTMLVideoElement) {
   const stream = video.srcObject;
-  if (!document.hidden && stream && video.paused) void video.play().catch(() => {
+  if (!video.ownerDocument.hidden && stream && video.paused) void video.play().catch(() => {
     // Some browsers require a gesture even for a muted stream.
     if (video.srcObject === stream && video.paused) video.controls = true;
   });
@@ -27,7 +27,9 @@ export function SharedScreen({ track, words = '', video, label, onPicture }: {
   }, [video]);
   useEffect(() => {
     const element = video.current!;
-    const controller = new AbortController();
+    const doc = element.ownerDocument;
+    const Controller = doc.defaultView?.AbortController ?? AbortController;
+    const controller = new Controller();
     const { signal } = controller;
     const resume = () => resumeVideo(element);
     const made = standIn === undefined ? undefined : wordsPicture(standIn, shape.current);
@@ -39,7 +41,7 @@ export function SharedScreen({ track, words = '', video, label, onPicture }: {
     };
     element.addEventListener('loadeddata', look, { signal });
     element.addEventListener('resize', look, { signal });
-    document.addEventListener('visibilitychange', resume, { signal });
+    doc.addEventListener('visibilitychange', resume, { signal });
     element.srcObject = made?.stream ?? new MediaStream([track!]);
     resume();
     return () => {

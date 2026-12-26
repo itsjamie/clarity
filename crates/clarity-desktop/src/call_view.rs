@@ -802,7 +802,9 @@ pub(in crate::groups) fn follow(ctx: &Context, act: &CallAct) {
         CallAct::Watch(who) | CallAct::BringBack(who) | CallAct::FullScreen(who) => {
             (who, Spot::Screen)
         }
-        CallAct::PopOut(who) | CallAct::StopWatching(who) => (who, Spot::Person),
+        CallAct::PopOut(who) | CallAct::PictureInPicture(who) | CallAct::StopWatching(who) => {
+            (who, Spot::Person)
+        }
         _ => return,
     };
     let next = NextFocus {

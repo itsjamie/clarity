@@ -1,4 +1,5 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useReducer, useRef, useState } from 'react';
+import { screenWindows } from './screen-window-machine';
 import { Button, IconButton } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PaneHeader } from '@/components/ui/pane-header';
@@ -11,7 +12,7 @@ import { callTarget } from '../../session/call-state';
 import { conversationKey } from '../../session/channel-machine';
 import { callEnds } from '../../session/errors';
 import { useCallMedia, useCallStatus, useGroups } from '../../session/groups-context';
-import { entrance } from '../../session/place-machine';
+import type { Destination } from '../../session/place-machine';
 import { ConversationPane } from '../conversation/conversation-pane';
 import { MembersPanel, membersPanel } from '../conversation/members-panel';
 import { CallAgain } from './call-again';
@@ -35,11 +36,10 @@ export function CallView({ shown, onBack }: { shown: boolean; onBack?: () => voi
   const main = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const size = useSize(stage);
-  /** The shapes of pictures that arrived, and which screen has its own window. */
+  /** The shapes of pictures that arrived and their individual windows. */
   const [ratios, setRatios] = useState<Record<string, number>>({});
-  const [popped, setPopped] = useState<string>();
+  const [popped, onPopped] = useReducer(screenWindows, new Map());
   const onShape = useCallback((id: string, ratio: number) => setRatios(old => old[id] === ratio ? old : { ...old, [id]: ratio }), []);
-  const onPopped = useCallback((id: string, on: boolean) => setPopped(now => on ? id : now === id ? undefined : now), []);
 
   const live = call.kind === 'connected' && media?.snapshot.kind === 'connected' ? media : undefined;
   const target = callTarget(call) ?? again;
@@ -69,7 +69,7 @@ export function CallView({ shown, onBack }: { shown: boolean; onBack?: () => voi
             {live && scene && !scene.plan.people && <PeopleInBar engine={live.engine} group={group} {...scene.bar} />}
           </CallBar>}
         </div>
-        {shown && !phone && group && side === 'chat' && <Chat group={group} last={places.channels[group.id]} />}
+        {shown && !phone && group && side === 'chat' && <Chat group={group} recent={places.recent} />}
         {shown && !phone && group && side === 'members' && <MembersPanel group={group} onClose={wide ? undefined : () => setSide(undefined)} />}
       </div>
     </section>
@@ -77,9 +77,10 @@ export function CallView({ shown, onBack }: { shown: boolean; onBack?: () => voi
 }
 
 /** The last open text channel of the group, next to its call. */
-function Chat({ group, last }: { group: GroupSnapshot; last?: string }) {
-  const place = entrance(group, last);
-  const channel = place.kind === 'conversation' && group.channels.find(item => item.id === place.channelId);
+function Chat({ group, recent }: { group: GroupSnapshot; recent: readonly Destination[] }) {
+  const last = recent.find(place => place.groupId === group.id);
+  const texts = group.channels.filter(item => item.kind === 'text');
+  const channel = (last?.kind === 'conversation' ? texts.find(item => item.id === last.channelId) : undefined) ?? texts[0];
   return <div className="call__side">
     {channel ? <ConversationPane key={conversationKey({ groupId: group.id, channelId: channel.id })} group={group} channel={channel} beside />
       : <EmptyState icon="hash" title="No text channels yet">Messages go in channels.</EmptyState>}
