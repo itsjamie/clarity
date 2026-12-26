@@ -2075,8 +2075,9 @@ it. Transition tests are beside both machines.
   replacement. Pause silences playback without changing the stored level.
   The desktop slider previews while dragging and sends on release.
   Mute preserves the previous level. Audio replacement cancels a drag.
-  [Media routing](../crates/clarity-media/src/voice_rx/screens.rs) checks
-  both the latest subscriber offer and the selected participant and
+  [Media routing](../crates/clarity-media/src/voice_rx/screens.rs) keeps
+  up to four routes using the same `SCREEN_WATCH_LIMIT` as Watch.
+  It checks both the latest subscriber offer and the selected participant and
   publication before delivering a decoded frame. On a retained pad,
   a replacement publication must match an SSRC in the latest offer.
   The decoder is isolated from the voice bus. It belongs to the delivery
