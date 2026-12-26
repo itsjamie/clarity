@@ -5,21 +5,24 @@ import {
 } from 'livekit-client';
 import type { IceConfiguration } from '@/generated/protocol';
 import { toRtcIceServers } from '@/lib/webrtc/ice-servers';
-import { transition, type RestingMic, type VoiceEvent, type VoiceState } from './voice-machine';
+import { choosesOutput, devicesOf, type Device } from './devices';
+import { heard, resting, transition, type Mic, type VoiceEvent, type VoiceState } from './voice-machine';
 import { voicePath, type VoicePath } from './voice-path';
 import { VoicePlayback, type Settings } from './voice-playback';
+import { VoicePreferences } from './voice-preferences';
 
 import { SharePublisher, type ShareSnapshot } from './share-publisher';
 import { ShareViewer } from './share-viewer';
 
-type Device = { id: string; label: string };
+export type MicNotice = 'reconnected' | Extract<Mic, { kind: 'unavailable' }>['reason'];
 export type VoiceSnapshot = {
   kind: VoiceState['kind'];
-  error?: string;
   muted: boolean;
   deafened: boolean;
   pushToTalk: boolean;
   requesting: boolean;
+  /** Why the microphone is closed although nobody closed it. */
+  notice?: MicNotice;
   playbackBlocked: boolean;
   path: VoicePath;
   sharing: ShareSnapshot;
@@ -43,15 +46,6 @@ type Session = {
   // disposable and always stop synchronously when permission is withdrawn.
   publication?: Promise<LocalTrackPublication>;
 };
-
-/** Owned by one signed-in Groups view. Never includes live tracks or permission requests. */
-export class VoicePreferences {
-  input = '';
-  output = '';
-  processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-  initial: RestingMic = { kind: 'muted', mode: 'manual' };
-  readonly listeners = new Map<string, Settings>();
-}
 
 // The server signs the account code as name and denies metadata changes.
 // LiveKit identity is a fresh UUID for each grant, including rejoins.
@@ -81,24 +75,21 @@ export class VoiceEngine {
     const mic = this.#state.kind === 'connected' ? this.#state.mic : undefined;
     const room = mic && this.#session?.room;
     const participants = room ? [room.localParticipant, ...room.remoteParticipants.values()] : [];
-    const devices = (kind: MediaDeviceKind) => this.#devices
-      .filter((device) => device.kind === kind && device.deviceId)
-      .map(({ deviceId: id, label }) => ({ id, label }));
     return {
       kind: this.#state.kind,
-      muted: mic?.kind !== 'open',
-      deafened: mic?.kind === 'deafened',
+      muted: !mic || !heard(mic),
+      deafened: mic?.kind === 'deafened' || (mic?.kind === 'testing' && mic.then === 'deafened'),
       pushToTalk: mic?.mode === 'ptt',
       requesting: mic?.kind === 'requesting',
+      notice: mic?.kind === 'unavailable' ? mic.reason : mic?.kind === 'reconnected' ? mic.kind : undefined,
       sharing: this.#session?.publisher.snapshot ?? { kind: 'idle' },
       screens: this.#session?.viewer.snapshot ?? [],
       playbackBlocked: this.#playback.blocked || !!this.#session?.viewer.audio.blocked,
       path: this.#session?.path ?? 'unknown',
       processing: { ...this.#preferences.processing },
-      error: message(this.#state),
       participants: participants.map((participant: Participant) => {
         const local = participant === room?.localParticipant;
-        const muted = local ? mic?.kind !== 'open' : !participant.isMicrophoneEnabled;
+        const muted = local ? !mic || !heard(mic) : !participant.isMicrophoneEnabled;
         return {
           identity: participant.identity,
           name: account(participant),
@@ -108,9 +99,9 @@ export class VoiceEngine {
       }),
       input: this.#preferences.input,
       output: this.#playback.output,
-      inputs: devices('audioinput'),
-      outputs: devices('audiooutput'),
-      supportsOutput: typeof HTMLAudioElement !== 'undefined' && typeof HTMLAudioElement.prototype.setSinkId === 'function',
+      inputs: devicesOf('audioinput', this.#devices),
+      outputs: devicesOf('audiooutput', this.#devices),
+      supportsOutput: choosesOutput(),
     };
   }
 
@@ -149,14 +140,17 @@ export class VoiceEngine {
     return applied;
   }
 
-  async join(url: string, token: string, ice?: IceConfiguration): Promise<void> {
+  /** `back` says that this continues a call after a lost connection. */
+  async join(url: string, token: string, ice?: IceConfiguration, back = false): Promise<void> {
     if (this.#session) void this.leave();
     setLogLevel(LogLevel.silent);
     const room = new Room({ reconnectPolicy: { nextRetryDelayInMs: () => null } });
     const changed = () => { if (this.#session?.room === room) this.#emit(); };
     const viewer = new ShareViewer(room, changed);
     viewer.audio.selectOutput(this.#preferences.output);
-    const session: Session = { viewer, publisher: new SharePublisher(room, changed), room, id: Symbol(), path: 'unknown', cancel: new AbortController() };
+    if (!back) this.#preferences.sharing = { kind: 'idle' };
+    const publisher = new SharePublisher(room, changed, this.#preferences.sharing);
+    const session: Session = { viewer, publisher, room, id: Symbol(), path: 'unknown', cancel: new AbortController() };
     this.#session = session;
     this.#state = transition(this.#state, { kind: 'join', session: session.id });
     this.#listen(session);
@@ -176,7 +170,9 @@ export class VoiceEngine {
         });
       await Promise.race([connect, cancelled]);
       if (this.#session !== session) return;
-      this.#state = transition(this.#state, { kind: 'connected', session: session.id, initial: this.#preferences.initial });
+      const { initial } = this.#preferences;
+      this.#state = transition(this.#state, { kind: 'connected', session: session.id,
+        initial: initial.kind === 'reconnected' && !back ? { kind: 'muted', mode: initial.mode } : initial });
       room.remoteParticipants.forEach((participant) => participant.trackPublications.forEach(subscribe));
       this.#emit();
       void this.#devicesChanged();
@@ -202,6 +198,12 @@ export class VoiceEngine {
     if (this.#session !== session) return;
     const states = [manager.publisher.getConnectionState()];
     if (manager.subscriber) states.push(manager.subscriber.getConnectionState());
+    if (states.includes('closed')) {
+      // Chrome closes every connection when the computer goes to sleep. LiveKit
+      // takes twelve seconds more to notice, and until then nobody hears anybody.
+      this.#fail(session);
+      return;
+    }
     const path = voicePath(reports, states);
     sample?.(reports);
     const timer = setTimeout(() => void this.#measurePath(session), sample ? 2000 : 5000);
@@ -274,21 +276,22 @@ export class VoiceEngine {
 
   #fail(session: Session) {
     if (this.#session !== session) return;
-    this.#rememberMic();
+    this.#remember();
     this.#state = transition(this.#state, { kind: 'failed', session: session.id });
     void this.#dispose();
   }
 
   leave(): Promise<void> {
-    this.#rememberMic();
+    this.#remember();
     this.#state = transition(this.#state, { kind: 'leave' });
     return this.#dispose();
   }
 
-  #rememberMic() {
-    if (this.#state.kind !== 'connected') return;
-    const { mic } = this.#state;
-    this.#preferences.initial = { kind: mic.kind === 'deafened' ? 'deafened' : 'muted', mode: mic.mode };
+  /** For the next session, should this call go on after a lost connection. */
+  #remember() {
+    if (this.#state.kind !== 'connected' || !this.#session) return;
+    this.#preferences.initial = resting(this.#state.mic);
+    this.#preferences.sharing = this.#session.publisher.afterLoss;
   }
 
   async #dispose() {
@@ -317,15 +320,17 @@ export class VoiceEngine {
     clearTimeout(this.#requestTimer);
     const track = this.#track;
     this.#track = undefined;
-    if (!track) return;
-    track.enabled = false;
-    track.stop();
-    if (session?.publication) {
-      void session.publication.then(publication => {
-        if (this.#session === session && !this.#track) return publication.mute();
-      }).catch(() => {});
+    if (track) {
+      track.enabled = false;
+      track.stop();
     }
+    void session?.publication?.then(publication => {
+      // One microphone replaces another without looking muted to the others.
+      if (this.#session === session && !this.#heard()) return publication.mute();
+    }).catch(() => {});
   }
+
+  #heard() { return this.#state.kind === 'connected' && heard(this.#state.mic); }
 
   #control(event: VoiceEvent) {
     const session = this.#session;
@@ -333,16 +338,17 @@ export class VoiceEngine {
     if (!session || next === this.#state || next.kind !== 'connected') return;
     this.#state = next;
     if (next.mic.kind !== 'open') this.#stop(session);
-    if (next.mic.kind === 'requesting') void this.#capture(session, next);
+    if (next.mic.kind === 'requesting' || next.mic.kind === 'replacing') void this.#capture(session, next);
     this.#emit();
   }
 
   async #capture(session: Session, request: Extract<VoiceState, { kind: 'connected' }>) {
     let owner = request;
-    const lost = () => {
-      if (this.#state === owner) this.#control({ kind: 'lost', mic: owner.mic, reason: 'denied' });
+    const lost = (reason: 'blocked' | 'failed') => {
+      if (this.#state === owner) this.#control({ kind: 'lost', mic: owner.mic, reason });
     };
-    this.#requestTimer = setTimeout(lost, 20_000);
+    // Without a grant by then, nobody answered the browser's question.
+    this.#requestTimer = setTimeout(() => lost(owner === request ? 'blocked' : 'failed'), 20_000);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -352,9 +358,11 @@ export class VoiceEngine {
         video: false,
       });
       const [track] = stream.getAudioTracks();
-      if (document.hidden || this.#state !== request || !track || track.readyState === 'ended') {
+      // Nobody looks at a hidden page, so nothing new opens there. A replacement goes on.
+      const unseen = document.hidden && request.mic.kind === 'requesting';
+      if (unseen || this.#state !== request || !track || track.readyState === 'ended') {
         stream.getTracks().forEach((item) => item.stop());
-        lost();
+        lost('failed');
         return;
       }
       this.#track = track;
@@ -392,8 +400,8 @@ export class VoiceEngine {
       if (this.#state !== owner) return;
       clearTimeout(this.#requestTimer);
       void this.#devicesChanged();
-    } catch {
-      lost();
+    } catch (error) {
+      lost(error instanceof DOMException && error.name === 'NotAllowedError' ? 'blocked' : 'failed');
     }
   }
 
@@ -415,7 +423,9 @@ export class VoiceEngine {
       this.#devices = devices;
       this.#playback.selectOutput(this.#preferences.output, devices);
       this.#session?.viewer.audio.selectOutput(this.#preferences.output, devices);
-      if (input && !present.includes(input)) this.#control({ kind: 'missing' });
+      // A choice from an earlier visit is not gone while the browser still hides them.
+      const concealed = devices.some((d) => d.kind === 'audioinput' && !d.deviceId);
+      if (input && !concealed && !present.includes(input)) this.#control({ kind: 'missing' });
       // Whatever failed without it no longer applies. It stays muted.
       else this.#control({ kind: returned ? 'returned' : 'present' });
       this.#emit();
@@ -430,7 +440,16 @@ export class VoiceEngine {
     // The selected input may have disappeared while deafened.
     if (!deaf && this.#state.kind === 'connected') void this.#devicesChanged();
   }
-  pushToTalk(enabled: boolean) { this.#control({ kind: 'mode', mode: enabled ? 'ptt' : 'manual' }); }
+  pushToTalk(enabled: boolean) {
+    this.#preferences.choose({ pushToTalk: enabled });
+    this.#control({ kind: 'mode', mode: enabled ? 'ptt' : 'manual' });
+  }
+  /** Lends the microphone to a test that nobody else hears. Its end puts everything back. */
+  test(on: boolean) {
+    this.#control({ kind: on ? 'test' : 'tested' });
+    // The test may have shown the names of the devices, or that the selected one is gone.
+    if (!on && this.#state.kind === 'connected') void this.#devicesChanged();
+  }
   keyDown() { this.#control({ kind: 'down' }); }
   keyUp() { this.#control({ kind: 'up' }); }
 
@@ -441,7 +460,7 @@ export class VoiceEngine {
         noiseSuppression === prior.noiseSuppression &&
         autoGainControl === prior.autoGainControl) return;
     this.#preferences.processing = { echoCancellation, noiseSuppression, autoGainControl };
-    this.mute(true);
+    this.#control({ kind: 'processing' });
     this.#emit();
   }
 
@@ -473,12 +492,17 @@ export class VoiceEngine {
     if (this.#state.kind === 'connected') void this.#session?.publisher.start(profile, audio);
   }
 
-  pauseShare(paused: boolean) { void this.#session?.publisher.pause(paused); }
+  pauseShare(paused: boolean) { this.#session?.publisher.pause(paused); }
   stopShare() { this.#session?.publisher.stop(); }
+  /** Whether the others hear what you share, from now on. */
+  shareSound(audible: boolean) { this.#session?.publisher.shareSound(audible); }
+  /** Puts away what was said about a share that ended, failed, could not change or has no sound. */
+  dismissShare() { this.#session?.publisher.dismiss(); }
 
-  watch(id: string, enable: boolean) {
+  /** Two at a time is the most, so a third needs one that it is watched instead of. */
+  watch(id: string, enable: boolean, instead?: string) {
     if (this.#state.kind !== 'connected') return;
-    this.#session?.viewer.watch(id, enable);
+    this.#session?.viewer.watch(id, enable, instead);
     this.#emit();
   }
 
@@ -512,16 +536,6 @@ export class VoiceEngine {
       if (publication.track) routeMicrophone(publication, settings);
     });
     this.#emit();
-  }
-}
-
-function message(state: VoiceState): string | undefined {
-  if (state.kind === 'failed') return 'Voice disconnected. Join again to retry.';
-  if (state.kind !== 'connected' || state.mic.kind !== 'unavailable') return undefined;
-  switch (state.mic.reason) {
-    case 'missing': return 'Selected microphone unavailable. Choose a new input.';
-    case 'denied': return 'Microphone unavailable. Check permissions and input, then try again.';
-    case 'ended': return 'Microphone disconnected. Select an input and try again.';
   }
 }
 

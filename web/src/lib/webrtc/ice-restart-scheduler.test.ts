@@ -59,6 +59,16 @@ describe('ice restart scheduler', () => {
     expect(requestRestart).toHaveBeenCalledTimes(1);
   });
 
+  it('requests immediately when the browser closed the connection', () => {
+    const clock = new FakeClock();
+    const { scheduler, requestRestart } = createScheduler(clock);
+
+    scheduler.update('closed');
+    clock.advance(0);
+
+    expect(requestRestart).toHaveBeenCalledTimes(1);
+  });
+
   it('debounces disconnected and cancels when the connection recovers', () => {
     const clock = new FakeClock();
     const { scheduler, requestRestart } = createScheduler(clock);

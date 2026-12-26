@@ -8,8 +8,9 @@ use std::sync::Arc;
 /// automatic cap. A still picture sends too few packets for a loss rate,
 /// so an interval that lost none of them counts too, and one that sent
 /// nothing leaves the streak alone. Missing samples or intervals without a
-/// decoded frame break it. Pause preserves the selected layer, which is
-/// reapplied when forwarding resumes. Unwatch discards it.
+/// decoded frame break it, unless nobody looks and so none was wanted. Pause
+/// preserves the selected layer, which is reapplied when forwarding resumes.
+/// Unwatch discards it.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum ScreenQuality {
     #[default]
@@ -38,7 +39,7 @@ impl ScreenQuality {
             Self::Limited { speech, healthy } => {
                 let clean = loss.is_some_and(|n| n <= 0.01)
                     || reading.is_some_and(|s| s.quiet == Quiet::Clean);
-                if !clean || reading.is_none_or(|s| s.decoded_frames == 0) {
+                if !clean || reading.is_none_or(|s| s.decoded_frames == 0 && !s.unseen) {
                     Self::Limited { speech, healthy: 0 }
                 } else if healthy >= 2 {
                     Self::Auto
@@ -180,6 +181,21 @@ mod tests {
         assert_eq!(once.sample(false, still(Quiet::Clean, 0)), limited);
         let twice = once.sample(false, still(Quiet::Clean, 1));
         assert_eq!(twice.sample(false, still(Quiet::Clean, 1)), Auto);
+    }
+
+    #[test]
+    fn a_screen_that_nobody_looks_at_recovers_by_its_packets_alone() {
+        let unseen = |lost| {
+            reading(lost, 100).map(|sample| ScreenStats {
+                decoded_frames: 0,
+                unseen: true,
+                ..sample
+            })
+        };
+        let limited = Auto.sample(false, unseen(5));
+        let twice = limited.sample(false, unseen(0)).sample(false, unseen(0));
+        assert_eq!(twice.sample(false, unseen(5)), limited);
+        assert_eq!(twice.sample(false, unseen(0)), Auto);
     }
 
     #[test]

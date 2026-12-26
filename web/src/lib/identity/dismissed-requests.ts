@@ -4,6 +4,8 @@
 // told.
 
 import type { ExternalStateStore } from '@/hooks/use-session-state';
+import { browserStorage } from '@/lib/storage/browser-storage';
+import { onOtherTab } from '@/lib/storage/other-tabs';
 
 export interface DismissedRequestsState {
   codes: readonly string[];
@@ -16,9 +18,10 @@ export class DismissedRequestsStore implements ExternalStateStore<DismissedReque
   readonly #storage: Pick<Storage, 'getItem' | 'setItem'>;
   #state: DismissedRequestsState;
 
-  public constructor(storage: Pick<Storage, 'getItem' | 'setItem'> = window.localStorage) {
+  public constructor(storage: Pick<Storage, 'getItem' | 'setItem'> = browserStorage('localStorage')) {
     this.#storage = storage;
     this.#state = { codes: loadDismissed(storage) };
+    onOtherTab(storage, DISMISSED_KEY, () => this.#adopt(loadDismissed(storage)));
   }
 
   public getSnapshot = (): DismissedRequestsState => this.#state;
@@ -34,8 +37,13 @@ export class DismissedRequestsStore implements ExternalStateStore<DismissedReque
 
   public dismiss(code: string): void {
     if (this.has(code)) return;
-    this.#state = { codes: [...this.#state.codes, code] };
-    this.#storage.setItem(DISMISSED_KEY, JSON.stringify(this.#state.codes));
+    const codes = [...this.#state.codes, code];
+    this.#storage.setItem(DISMISSED_KEY, JSON.stringify(codes));
+    this.#adopt(codes);
+  }
+
+  #adopt(codes: string[]): void {
+    this.#state = { codes };
     this.#listeners.forEach((listener) => listener());
   }
 }

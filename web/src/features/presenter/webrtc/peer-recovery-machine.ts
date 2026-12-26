@@ -16,9 +16,14 @@ export type RestartSource = 'failure' | 'viewer' | 'manual';
  *   rebuilding --CONNECTED-->                healthy          cancel-grace
  *   rebuilding --RESTART(failure)-->         restarting(1)    arm-grace, offer-ice-restart
  *   rebuilding --GRACE_ELAPSED-->            healthy          (stops claiming recovery)
+ *   any        --CLOSED-->                   rebuilding       cancel-grace, rebuild
  *
  * `rebuilding` is the state a rebuilt connection starts in: the `rebuild`
  * effect discards the failed connection and creates a fresh one.
+ *
+ * `CLOSED` means that the browser itself closed the connection, which Chrome
+ * does to every one of them when the computer goes to sleep. Nothing revives a
+ * closed connection, so no restart is tried.
  *
  * Invariants: at most one ICE-restart offer is outstanding per peer, so an
  * answer always belongs to the latest offer; `stalled` never has a timer and
@@ -36,7 +41,8 @@ export type PeerRecoveryEvent =
   | { type: 'ANSWERED'; connected: boolean }
   | { type: 'CONNECTED' }
   | { type: 'GRACE_ELAPSED'; failed: boolean }
-  | { type: 'SIGNALING_RESTORED'; failed: boolean };
+  | { type: 'SIGNALING_RESTORED'; failed: boolean }
+  | { type: 'CLOSED' };
 
 export type PeerRecoveryEffect = 'offer-ice-restart' | 'arm-grace' | 'cancel-grace' | 'rebuild';
 
@@ -80,6 +86,8 @@ export function recoveryTransition(
     case 'SIGNALING_RESTORED':
       if (state.kind === 'stalled') return restart(state.attempt + 1);
       return state.kind === 'healthy' && event.failed ? restart(1) : unchanged(state);
+    case 'CLOSED':
+      return { state: { kind: 'rebuilding' }, effects: ['cancel-grace', 'rebuild'] };
   }
 }
 

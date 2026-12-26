@@ -85,16 +85,26 @@ impl VoicePress {
 /// Held observes one physical key or one unmute, which a mute releases. So
 /// a mute wins even while the worker is still opening the device.
 /// Cancelled keeps a pending negotiation silent until its answer arrives.
+/// Failed does the same because the microphone was lost meanwhile. Each of the
+/// two is told to the person once, when the negotiation is done.
 /// Dormant reserves a silent sender for screen-only negotiation.
-/// Queued remembers a microphone request made while either of those is still
+/// Queued remembers a microphone request made while one of those is still
 /// negotiating. The sender settles silent, then applies it if still allowed.
 pub(super) enum Transmission {
     Held(VoicePress),
     Cancelled,
+    Failed,
     Dormant,
     Queued(Box<Transmission>),
 }
 impl Transmission {
+    /// The microphone was lost before the negotiation was done. A request that
+    /// was cancelled stays so, and one that waits opens the microphone itself.
+    pub(super) fn fail(&mut self) {
+        if matches!(self, Self::Held(_)) {
+            *self = Self::Failed;
+        }
+    }
     /// Remember a request the pending negotiation cannot carry out yet. A
     /// negotiation that already opens the microphone needs no second one, but
     /// one whose own key is up will not open it.
@@ -108,7 +118,14 @@ impl Transmission {
     pub(super) fn allowed(&self) -> bool {
         match self {
             Self::Held(press) => press.is_held(),
-            Self::Cancelled | Self::Dormant | Self::Queued(_) => false,
+            Self::Cancelled | Self::Failed | Self::Dormant | Self::Queued(_) => false,
+        }
+    }
+    /// Somebody waits to be heard, at once or when the negotiation is done.
+    pub(super) fn waits(&self) -> bool {
+        match self {
+            Self::Queued(next) => next.allowed(),
+            mode => mode.allowed(),
         }
     }
     pub(super) async fn released(&mut self) {
@@ -133,7 +150,7 @@ impl Transmission {
                 }
                 media.open_gain()
             }
-            Self::Cancelled | Self::Dormant | Self::Queued(_) => false,
+            Self::Cancelled | Self::Failed | Self::Dormant | Self::Queued(_) => false,
         }
     }
 }
@@ -165,9 +182,31 @@ mod tests {
         assert!(!Transmission::Cancelled.allowed());
     }
 
+    #[test]
+    fn a_lost_microphone_fails_only_the_request_that_opened_it() {
+        let held = || Transmission::Held(voice_press().1);
+        let mut open = held();
+        open.fail();
+        assert!(matches!(open, Transmission::Failed));
+        let mut waiting = Transmission::Cancelled;
+        assert!(waiting.queue(held()));
+        waiting.fail();
+        assert!(matches!(waiting, Transmission::Queued(_)));
+        let mut cancelled = Transmission::Cancelled;
+        cancelled.fail();
+        assert!(matches!(cancelled, Transmission::Cancelled));
+        let mut dormant = Transmission::Dormant;
+        dormant.fail();
+        assert!(matches!(dormant, Transmission::Dormant));
+    }
+
     #[tokio::test]
     async fn a_microphone_request_waits_for_a_silent_sender_to_settle() {
-        for mut mode in [Transmission::Dormant, Transmission::Cancelled] {
+        for mut mode in [
+            Transmission::Dormant,
+            Transmission::Cancelled,
+            Transmission::Failed,
+        ] {
             let (_first, press) = voice_press();
             assert!(mode.queue(Transmission::Held(press)));
             assert!(!mode.allowed());

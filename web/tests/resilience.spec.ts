@@ -1,15 +1,18 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 
+import { openRoom, openTab, roomState, shareScreen, stageMessage, statValue, viewerInvite } from './rooms';
+
 const relay = process.env.CLARITY_FORCE_RELAY === '1';
 const duration = Number(process.env.CLARITY_MESH_SECONDS ?? 20);
 
 declare global {
   interface Window {
     captureTrack: MediaStreamTrack;
+    connections: RTCPeerConnection[];
   }
 }
 
-async function present(page: Page, baseURL: string): Promise<string> {
+async function present(page: Page, baseURL: string | undefined): Promise<string> {
   await page.addInitScript((forceRelay) => {
     if (forceRelay) sessionStorage.setItem('clarity:test:force-relay', 'enabled');
     sessionStorage.setItem('clarity:test:synthetic-capture', 'enabled');
@@ -20,18 +23,9 @@ async function present(page: Page, baseURL: string): Promise<string> {
       return stream;
     };
   }, relay);
-  await page.goto('/welcome');
-  await page.getByRole('button', { name: 'Open room' }).click();
-  await page.getByRole('button', { name: 'Share my screen' }).click();
-  await expect(page.getByText("You're sharing your screen", { exact: true })).toBeVisible();
-  const url = await page.evaluate(() => {
-    const id = location.pathname.split('/').at(-1);
-    return sessionStorage.getItem(`clarity:room:${id}:viewer-url`);
-  });
-  if (!url) throw new Error('Viewer invitation missing');
-  const invite = new URL(url);
-  invite.host = new URL(baseURL).host;
-  return invite.href;
+  await openRoom(page);
+  await shareScreen(page);
+  return viewerInvite(page, baseURL);
 }
 
 async function watch(viewer: Page, invite: string): Promise<void> {
@@ -76,15 +70,74 @@ test('expires live capture and playback while both signaling sockets are down', 
     }));
     const stopPresenter = await interceptSignaling(page);
     const stopViewer = await interceptSignaling(viewer);
-    const invite = await present(page, baseURL!);
+    const invite = await present(page, baseURL);
     await watch(viewer, invite);
+    await expect(roomState(viewer)).toHaveText('LIVE');
     await Promise.all([stopPresenter(), stopViewer()]);
-    await expect(page.getByText(/Reconnecting to the room/u)).toBeVisible();
+    await expect(page.getByText('Can’t reach the server. Trying again… Whoever is watching still sees your screen.'))
+      .toBeVisible();
     await progresses(viewer);
-    await expect(page.getByRole('heading', { name: 'This room has ended' })).toBeVisible({ timeout: 22_000 });
-    await expect(viewer.getByText('This room expired', { exact: true })).toBeVisible();
+    await expect(viewer.getByText('Can’t reach the server. Trying again… You can keep watching.')).toBeVisible();
+    // It comes back by itself, so there is nothing to press, and nothing calls itself live.
+    await expect(viewer.getByRole('button', { name: 'Try again' })).toHaveCount(0);
+    await expect(roomState(viewer)).toHaveText('');
+    await expect(roomState(page)).toHaveText('Sharing your screen');
+    await expect(stageMessage(page, 'This room’s time is up')).toBeVisible({ timeout: 22_000 });
+    await expect(stageMessage(viewer, 'This room’s time is up')).toBeVisible();
     expect(await page.evaluate(() => window.captureTrack.readyState)).toBe('ended');
     await expect(viewer.locator('video')).toHaveCount(0);
+  } finally {
+    await viewer.close();
+  }
+});
+
+/** Remembers every connection of the page, to end them the way Chrome does. */
+async function rememberConnections(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    window.connections = [];
+    window.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(configuration?: RTCConfiguration) {
+        super(configuration);
+        window.connections.push(this);
+      }
+    };
+  });
+}
+
+/**
+ * Chrome closes every connection when the computer goes to sleep, and says so
+ * with this one event only. After a short sleep the socket still works.
+ */
+async function sleepBriefly(page: Page): Promise<void> {
+  const closed = await page.evaluate(() => window.connections
+    .filter((connection) => connection.signalingState !== 'closed')
+    .map((connection) => {
+      connection.close();
+      return connection.dispatchEvent(new Event('signalingstatechange'));
+    }).length);
+  expect(closed).toBe(1);
+}
+
+function connections(page: Page): Promise<number> {
+  return page.evaluate(() => window.connections.length);
+}
+
+test('the picture comes back after the computer of the presenter or a viewer slept', async ({ page, browser, baseURL }) => {
+  const viewer = await browser.newPage();
+  try {
+    await rememberConnections(page);
+    await rememberConnections(viewer);
+    await watch(viewer, await present(page, baseURL));
+    await expect(roomState(viewer)).toHaveText('LIVE');
+
+    for (const sleeper of [page, viewer]) {
+      const before = await connections(viewer);
+      await sleepBriefly(sleeper);
+      await expect.poll(() => connections(viewer), { timeout: 15_000 }).toBe(before + 1);
+      await expect(roomState(viewer)).toHaveText('LIVE', { timeout: 15_000 });
+      await progresses(viewer);
+    }
+    await expect(roomState(page)).toContainText('Guest is watching');
   } finally {
     await viewer.close();
   }
@@ -99,15 +152,15 @@ test('ten viewers keep decoding while one degrades and leaves', async ({ page, b
     await page.route('**/api/v1/rooms', (route) => route.continue({
       postData: { maximumViewers: 10, accessPolicy: 'public', expiresInSeconds: duration + 300 },
     }));
-    const invite = await present(page, baseURL!);
+    const invite = await present(page, baseURL);
     for (let i = 0; i < 10; i++) {
       const viewer = await browser.newPage();
       viewers.push(viewer);
       await watch(viewer, invite);
     }
-    await page.getByRole('tab', { name: 'Room', exact: true }).click();
-    await expect(page.locator('.peer-card')).toHaveCount(10);
-    const paths = page.locator('.peer-card').getByText(relay ? 'TURN relay' : 'Direct', { exact: true });
+    await expect((await openTab(page, 'People')).locator('.viewer-connection')).toHaveCount(10);
+    const paths = statValue(await openTab(page, 'Stats'), 'Connection')
+      .getByText(relay ? 'Through the server' : 'Direct', { exact: true });
     await expect(paths).toHaveCount(10, { timeout: 20_000 });
     const until = Date.now() + duration * 1000;
     do {

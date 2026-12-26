@@ -89,7 +89,7 @@ impl Viewer {
                 _ = tokio::time::sleep_until(deadline) => panic!(
                     "relay timeout peer={} restart={restart} host_relay={host_relay} viewer_relay={viewer_relay} offered={offered} answered={answered} frames={frames}", self.id),
                 _ = tick.tick(), if answered => {
-                    if let Some(frame) = self.sink.lock().unwrap().take() {
+                    if let Some(frame) = self.sink.take() {
                         assert_eq!((frame.width, frame.height), (320, 240));
                         frames += 1;
                     }
@@ -116,7 +116,7 @@ impl Viewer {
                         host.accept_answer(self.id, &sdp).expect("apply answer");
                         if offered {
                             answered = true;
-                            self.sink.lock().unwrap().take();
+                            self.sink.clear();
                         }
                     }
                     PlaybackEvent::IceCandidate { candidate, sdp_m_line_index } if candidate.contains(" typ relay") => {

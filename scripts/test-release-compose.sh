@@ -32,6 +32,7 @@ services:
     environment:
       GROUPS_DB_PATH: /data/groups.sqlite3
       GROUPS_HISTORY_LIMIT: "${GROUPS_HISTORY_LIMIT:-3000}"
+      GROUPS_MEDIA_MB: "${GROUPS_MEDIA_MB:-1024}"
     volumes:
       - groups_data:/data
 EOF
@@ -113,6 +114,13 @@ if app["environment"]["APP_BIND_ADDRESS"] != "0.0.0.0:8080":
   for limit in 1000 0 10001 invalid; do
     if GROUPS_HISTORY_LIMIT="$limit" bash scripts/check-release-volume.sh "${stack[@]}"; then
       echo "Unsafe history limit accepted" >&2
+      exit 1
+    fi
+  done
+  GROUPS_MEDIA_MB=0 bash scripts/check-release-volume.sh "${stack[@]}"
+  for megabytes in 16385 -1 invalid; do
+    if GROUPS_MEDIA_MB="$megabytes" bash scripts/check-release-volume.sh "${stack[@]}"; then
+      echo "Invalid space for media accepted" >&2
       exit 1
     fi
   done

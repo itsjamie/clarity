@@ -1,10 +1,12 @@
 //! Exercise the actual desktop frame loop without a window or OS notifications.
 use super::*;
 use crate::groups::{
-    Groups, View,
-    alert_fixture::{Fixture, run_in_disposable_profile},
+    Connection, Drive, Groups, Shown,
+    alert_fixture::{Desktop, Fixture, desktop, run_in_disposable_profile, until, wait},
     alerts::Monitor,
+    group_config,
 };
+use crate::ui::testing::Bench;
 use clarity_client::presence::{group_command, group_creator_key};
 use clarity_identity::GroupAlerts;
 
@@ -15,14 +17,15 @@ struct Pair {
 }
 
 fn page(groups: &Groups) -> Option<&Page> {
-    let Chat::Open(chat) = &groups.chat else {
-        return None;
-    };
-    match &chat.state {
+    match &groups.chats.open.as_ref()?.state {
         State::Ready { page, .. } => Some(page),
         State::Retry { error, .. } | State::Denied(error) => panic!("chat failed: {error:?}"),
         _ => None,
     }
+}
+
+fn no_conversation(groups: &Groups) -> bool {
+    groups.chats.open.is_none() && groups.chats.kept.is_empty()
 }
 
 fn only_message(groups: &Groups) -> Option<&ChannelMessage> {
@@ -77,18 +80,17 @@ impl Pair {
                     ..Default::default()
                 };
                 let mut output = ctx.run_ui(input, |ui| {
-                    groups.logic(ctx, false);
+                    let with = Drive {
+                        store,
+                        runtime: Some(rt),
+                        shown: Shown::Groups,
+                        keys: false,
+                    };
+                    groups.drive(ctx, with);
                     if groups.check_alerts(ctx, store, rt) {
                         self.alerts.push(i);
                     }
-                    groups.show(
-                        ui,
-                        &crate::theme::Palette::clarity(),
-                        store,
-                        Some(rt),
-                        false,
-                        None,
-                    );
+                    groups.page(ui, &crate::theme::Palette::clarity(), store);
                 });
                 output.textures_delta.clear();
             }
@@ -141,13 +143,11 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
     let channel_id = pair.fixture.channel_id.clone();
     pair.fixture.readers[1].1.settings.group_alerts = GroupAlerts::Quiet;
     pair.wait("rosters", false, |a, b, _| {
-        matches!(a.alerts, Monitor::Following(..))
-            && matches!(a.view, View::Roster { .. })
-            && matches!(b.view, View::Roster { .. })
+        matches!(a.alerts, Monitor::Following(..)) && a.loaded() && b.loaded()
     });
     pair.fixture.readers[1].1.settings.group_alerts = GroupAlerts::Enabled;
     for (groups, _) in &mut pair.fixture.readers {
-        groups.chat.focus(&group_id, &channel_id);
+        groups.open_channel(&group_id, &channel_id);
     }
     pair.wait("standby", false, |a, b, _| {
         matches!(b.alerts, Monitor::Standby(_))
@@ -155,10 +155,8 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
                 .iter()
                 .all(|g| page(g).is_some_and(|p| p.messages.is_empty()))
     });
-    let Chat::Open(linked) = &mut pair.fixture.readers[1].0.chat else {
-        unreachable!()
-    };
-    linked.draft = "unsent".into();
+    let linked = &mut pair.fixture.readers[1].0.chats;
+    linked.open.as_mut().unwrap().draft = "unsent".into();
     pair.post("first");
     pair.wait("unread and first alert", false, |a, b, alerts| {
         alerts == [0]
@@ -215,7 +213,7 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
                 .all(|g| only_message(g).is_some_and(|m| m.body == "second"))
     });
     let [(_, owner), (linked, store)] = &pair.fixture.readers;
-    assert!(matches!(&linked.chat, Chat::Open(chat) if chat.draft == "unsent"));
+    assert_eq!(linked.chats.open.as_ref().unwrap().draft, "unsent");
     pair.fixture
         .runtime
         .block_on(group_command(
@@ -226,19 +224,15 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
         ))
         .unwrap();
     // The server only closes the socket, which looks like any lost connection.
-    // The page is replaced at once, but the hidden chat keeps its draft.
+    // Connecting again by itself learns that access is gone, and then nothing
+    // of the account may stay on this device.
     pair.wait("revocation", false, |a, b, _| {
-        matches!(b.view, View::Failed(_))
+        b.connection() == Connection::Refused
             && !matches!(b.alerts, Monitor::Following(..))
             && page(a).is_some()
     });
-    // Loading groups again learns that access is gone.
-    pair.fixture.readers[1].0.view = View::Initial;
-    pair.wait("refused reload", false, |a, b, _| {
-        matches!(b.view, View::Failed(GroupError::Forbidden))
-            && matches!(b.chat, Chat::Closed)
-            && page(a).is_some()
-    });
+    let (linked, _) = &pair.fixture.readers[1];
+    assert!(no_conversation(linked) && !linked.loaded() && linked.place().is_none());
     pair.fixture.readers[0].1.settings.group_alerts = GroupAlerts::Enabled;
     pair.wait("primary resumes without replay", false, |a, _, _| {
         matches!(&a.alerts, Monitor::Following(_, counts) if counts.values().any(|activity| activity.count == 1))
@@ -246,7 +240,7 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
     assert_eq!(pair.alerts, [0, 1]);
     pair.post("after revocation");
     pair.wait("primary only", false, |a, b, alerts| {
-        assert!(matches!(b.chat, Chat::Closed));
+        assert!(no_conversation(b));
         assert!(!matches!(b.alerts, Monitor::Following(..)));
         alerts == [0, 1, 0] && page(a).is_some_and(|p| {
             matches!(p.messages.as_slice(), [first, last] if first.body == "second" && last.body == "after revocation")
@@ -271,7 +265,7 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
         .unwrap();
     pair.post("while reading");
     pair.wait("same unread count", false, |a, b, alerts| {
-        assert!(matches!(b.chat, Chat::Closed));
+        assert!(no_conversation(b));
         alerts == [0, 1, 0, 0]
             && page(a).is_some_and(|p| {
                 p.messages.len() == 3
@@ -279,4 +273,158 @@ fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
                     && p.messages[2].body == "while reading"
             })
     });
+}
+
+/// Files to send, in the profile of this test: a picture, and one that only has the name of one.
+fn files_to_send() -> [std::path::PathBuf; 2] {
+    let dir = std::path::PathBuf::from(std::env::var_os("CLARITY_CONFIG_DIR").unwrap());
+    let [picture, broken] = ["lake.png", "broken.png"].map(|name| dir.join(name));
+    let (width, height) = (640, 400);
+    let file = std::fs::File::create(&picture).unwrap();
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    let pixels = crate::demo_pictures::picture(width, height);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    std::fs::write(&broken, "no picture").unwrap();
+    [picture, broken]
+}
+
+#[test]
+#[ignore = "requires a built clarity-server beside the test dependencies"]
+fn a_picture_goes_out_with_its_text_and_a_refused_file_gives_its_text_back() {
+    const MESSAGE_BOX: &str = "Message #general";
+    if run_in_disposable_profile() {
+        return;
+    }
+    let [picture, broken] = files_to_send();
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime.handle();
+    let readers = fixture.readers;
+    let [mut there, mut here] = readers.map(|reader| desktop(reader, runtime, Shown::Groups));
+    for bench in [&mut here, &mut there] {
+        until(bench, "a group", |bench| bench.state.groups.loaded());
+        let groups = &mut bench.state.groups;
+        groups.open_channel(&fixture.group_id, &fixture.channel_id);
+        wait(bench, MESSAGE_BOX);
+    }
+    let send = |bench: &mut Bench<Desktop>, file: &std::path::Path, text: &str| {
+        let chat = bench.state.groups.chats.open.as_mut().unwrap();
+        chat.files.choose(file);
+        wait(bench, "Remove file");
+        bench.write(text);
+        bench.step(vec![]);
+        assert_eq!(bench.get(MESSAGE_BOX).value.as_deref(), Some(text));
+        bench.key(egui::Key::Enter);
+    };
+    send(&mut here, &picture, "The lake this morning.");
+    for bench in [&mut here, &mut there] {
+        let shows = |bench: &Bench<Desktop>, size: [f32; 2]| {
+            let mut boxes = bench.boxes().into_iter();
+            boxes.any(|shape| shape.brush.is_some() && shape.rect.size() == size.into())
+        };
+        // The small one comes by itself, and the original when somebody opens it.
+        wait(bench, "Open lake.png");
+        assert!(bench.has("The lake this morning."));
+        until(bench, "the picture", |bench| shows(bench, [384.0, 240.0]));
+        bench.click("Open lake.png");
+        until(bench, "the original", |bench| shows(bench, [640.0, 400.0]));
+        bench.click("Close");
+        until(bench, "the conversation", |bench| !bench.has("Close"));
+    }
+    assert!(!here.has("Remove file"));
+    send(&mut here, &broken, "And the list.");
+    wait(
+        &mut here,
+        "The server can't read this file. Try another one.",
+    );
+    here.click("Remove file");
+    here.step(vec![]);
+    let text = here.get(MESSAGE_BOX).value.as_deref();
+    assert_eq!(text, Some("And the list."));
+}
+
+#[test]
+#[ignore = "requires a built clarity-server beside the test dependencies"]
+fn a_voice_message_is_recorded_on_one_desktop_and_heard_on_another() {
+    use clarity_client::clip::PlayerState;
+    if run_in_disposable_profile() {
+        return;
+    }
+    let mut pair = Pair {
+        fixture: Fixture::new(),
+        contexts: Default::default(),
+        alerts: vec![],
+    };
+    for ctx in &pair.contexts {
+        crate::theme::install_fonts(ctx);
+    }
+    let group_id = pair.fixture.group_id.clone();
+    let channel_id = pair.fixture.channel_id.clone();
+    pair.wait("rosters", false, |a, b, _| a.loaded() && b.loaded());
+    for (groups, _) in &mut pair.fixture.readers {
+        groups.open_channel(&group_id, &channel_id);
+    }
+    pair.wait("an empty page", false, |a, b, _| {
+        [a, b]
+            .iter()
+            .all(|g| page(g).is_some_and(|p| p.messages.is_empty()))
+    });
+    pair.post("What do you think?");
+    pair.wait("the question", false, |a, b, _| {
+        [a, b].iter().all(|g| only_message(g).is_some())
+    });
+    let ctx = pair.contexts[0].clone();
+    let chat = |pair: &mut Pair, i: usize, act: &dyn Fn(&mut Conversation, &ChannelMessage)| {
+        let chat = pair.fixture.readers[i].0.chats.open.as_mut().unwrap();
+        let last = chat.state.page().unwrap().messages.last().unwrap().clone();
+        act(chat, &last);
+    };
+    chat(&mut pair, 0, &|chat, question| {
+        chat.reply.select(question);
+        chat.draft = "later".into();
+        chat.files.voice(&ctx);
+    });
+    // It goes out as soon as there is enough of it.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pair.fixture.readers[0].0.chats.hear() {
+        chat(&mut pair, 0, &|chat, _| chat.files.send_voice());
+        pair.wait("the recorder", false, |_, _, _| true);
+        assert!(Instant::now() < deadline);
+    }
+    pair.wait("the voice message", false, |a, b, _| {
+        [a, b].iter().all(|g| {
+            page(g).is_some_and(|p| {
+                p.messages.len() == 2
+                    && files::wordless(&p.messages[1])
+                    && p.messages[1].reply.is_some()
+                    && matches!(&p.messages[1].media, Some(clarity_protocol::Media::Available {
+                        milliseconds: 500.., waveform: Some(bars), .. }) if !bars.is_empty())
+            })
+        })
+    });
+    chat(&mut pair, 0, &|chat, _| {
+        assert_eq!(chat.draft, "later");
+        assert!(!chat.files.busy() && chat.reply.answered().is_none());
+    });
+    let id = page(&pair.fixture.readers[0].0).unwrap().messages[1]
+        .id
+        .clone();
+    chat(&mut pair, 1, &|chat, voice| {
+        chat.files.ask(voice, files::Want::Play);
+    });
+    pair.wait("its sound", false, |_, b, _| {
+        let player = b.playing.player(&id);
+        player.is_some_and(|player| player.state() == PlayerState::Ended)
+    });
+    let own = group_config(&pair.fixture.readers[0].1).unwrap();
+    let delete = GroupCommand::DeleteMessage {
+        group_id,
+        channel_id,
+        message_id: id.clone(),
+        revision: 0,
+    };
+    let deleted = pair.fixture.runtime.block_on(group_command(own, delete));
+    deleted.unwrap();
+    pair.wait("deletion", false, |_, b, _| b.playing.player(&id).is_none());
 }

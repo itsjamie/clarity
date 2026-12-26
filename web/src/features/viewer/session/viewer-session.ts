@@ -6,7 +6,8 @@ import type {
 } from '@/generated/protocol';
 import { PROTOCOL_VERSION, signalingUrl } from '@/config/environment';
 import type { ExternalStateStore } from '@/hooks/use-session-state';
-import { ChatLog, sharingStateSystemLine } from '@/lib/chat/chat-log';
+import { fitsChat } from '@/lib/chat/chat-channel';
+import { ChatLog, GUEST_NAME, sharingStateSystemLine } from '@/lib/chat/chat-log';
 import { DiagnosticsCollector, mediaSummary } from '@/lib/diagnostics/diagnostics-collector';
 import { bytesToBase64 } from '@/lib/identity/identity-store';
 import { identityStore } from '@/lib/presence/presence-service';
@@ -19,6 +20,7 @@ import { observePlayback, type Observation, type Playback } from './playback-mac
 import {
   CLOSED_NAME_EDITOR,
   draftDisplayName,
+  NAME_NOT_SAVED,
   nameEditorTransition,
   type NameEditor,
   type NameEditorEvent,
@@ -31,10 +33,11 @@ import {
   type ViewerPhase,
 } from './viewer-machine';
 
-/** The room facts a viewer displays. */
+/** The room as it was when this viewer joined; the server sends viewers no later one. */
 export interface ViewerRoom {
   expiresAt: string;
-  approvedViewerCount: number;
+  /** Viewers who were already there, this one not counted. */
+  othersWatching: number;
 }
 
 export interface ViewerSessionState {
@@ -51,6 +54,8 @@ export interface ViewerSessionState {
   displayName: string | null;
   stream: MediaStream | null;
   metrics: WebRtcMetrics | null;
+  /** This viewer asked for a smaller picture. */
+  dataSaver: boolean;
 }
 
 /** A client message whose error reply names it; every one but the heartbeat. */
@@ -62,7 +67,7 @@ type ClientRequest = Extract<ClientMessage, { requestId: string }>;
  */
 const TRACKED_REQUEST_LIMIT = 256;
 
-const NAME_SEND_FAILED = 'Not connected to the room. Try again once it reconnects.';
+const NAME_SEND_FAILED = 'Can’t reach the server. Try again in a moment.';
 
 /**
  * The imperative shell around `viewerTransition` and `nameEditorTransition`:
@@ -90,7 +95,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
   readonly #roomId: string;
   readonly #viewerSecret: string;
   readonly #recovery = new IceRestartScheduler({
-    requestRestart: () => this.#requestIceRestart(),
+    requestRestart: () => this.#requestRecovery(),
   });
   readonly #credentialRefresh = new IceRefreshScheduler({
     requestRefresh: () => this.#requestIceRefresh(),
@@ -109,6 +114,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
     displayName: null,
     stream: null,
     metrics: null,
+    dataSaver: false,
   };
 
   public constructor(roomId: string, viewerSecret: string) {
@@ -128,10 +134,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
     this.#playback = { kind: 'idle' };
     this.#dispatch({ type: 'join' });
     if (typeof MediaStream === 'undefined' || typeof RTCPeerConnection === 'undefined') {
-      this.#dispatch({
-        type: 'auth-failed',
-        error: 'This browser cannot play WebRTC video. Open the invitation in a browser with WebRTC support.',
-      });
+      this.#dispatch({ type: 'failed', failure: 'unsupported' });
       return;
     }
     this.#signaling = new SignalingClient({
@@ -151,7 +154,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
       onMessage: (message) => void this.#handleMessage(message),
       onDeadline: (reason) => this.#dispatch(reason === 'expired'
         ? { type: 'room-expired' }
-        : { type: 'auth-failed', error: 'Connection lost. Reopen the invitation to try again.' }),
+        : { type: 'failed', failure: 'lost' }),
       onStateChange: (signaling) => {
         this.#diagnostics.record('signaling.state', { state: signaling });
         this.#dispatch({ type: 'signaling', state: signaling });
@@ -195,20 +198,29 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
     if (this.#state.stream === stream) this.#peer?.signal({ kind: 'firstFrame' });
   }
 
-  public requestVideoLimit(reduced: boolean): void {
-    this.#peer?.signal({ kind: 'videoLimit', reduced });
+  public setDataSaver(dataSaver: boolean): void {
+    this.#patch({ dataSaver });
+    this.#peer?.limitVideo(dataSaver);
   }
 
   public point(x: number, y: number): void {
     this.#peer?.signal({ kind: 'point', x: Math.round(x * 65535), y: Math.round(y * 65535) });
   }
 
-  public sendChat(text: string): void {
+  /**
+   * Sends a chat line. Returns `false` when it cannot go out, so whoever typed
+   * it keeps the text. Chat travels with the picture: while that connection is
+   * down a line would only seem to be sent.
+   */
+  public sendChat(text: string): boolean {
     const trimmed = text.trim();
-    if (!trimmed || !this.#peer) return;
-    const sender = this.#state.displayName?.trim() || 'Viewer';
+    const { phase } = this.#state;
+    if (!trimmed || !fitsChat(trimmed)) return false;
+    if (phase.kind !== 'admitted' || phase.media === 'recovering') return false;
+    const sender = this.#state.displayName ?? GUEST_NAME;
+    if (!this.#peer?.sendChat({ sender, text: trimmed })) return false;
     this.chat.addMessage(sender, trimmed, true);
-    this.#peer.sendChat({ sender, text: trimmed });
+    return true;
   }
 
   /** A user-initiated recovery attempt; bypasses the automatic rate limit. */
@@ -216,8 +228,9 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
     this.#recovery.requestNow();
   }
 
-  public openNameEditor(): void {
-    this.#editName({ type: 'open', current: this.#state.displayName });
+  /** `suggestion` is offered to a viewer who has no name here yet. */
+  public openNameEditor(suggestion = ''): void {
+    this.#editName({ type: 'open', current: this.#state.displayName ?? suggestion });
   }
 
   public changeNameDraft(draft: string): void {
@@ -279,7 +292,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
         this.#peer?.configure(message.iceConfiguration);
         const self = findSelf(message.snapshot, message.peerId);
         const displayName = self?.displayName ?? null;
-        this.#patch({ room: roomOf(message.snapshot), displayName });
+        this.#patch({ room: roomOf(message.snapshot, message.peerId), displayName });
         this.#dispatch({
           type: 'authenticated',
           approved: self?.viewerState === 'approved',
@@ -296,7 +309,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
       case 'room:snapshot': {
         const self = this.#selfPeerId ? findSelf(message.snapshot, this.#selfPeerId) : undefined;
         this.#patch({
-          room: roomOf(message.snapshot),
+          room: roomOf(message.snapshot, this.#selfPeerId),
           ...(self ? { displayName: self.displayName ?? null } : {}),
         });
         this.#dispatch({ type: 'sharing', sharing: message.snapshot.sharingState });
@@ -373,12 +386,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
         this.#handleError(message);
         break;
       case 'auth:failed':
-        this.#dispatch({
-          type: 'auth-failed',
-          error: message.code === 'authentication_failed' && !identityReady()
-            ? 'This room is friends-only. Set up your identity from the home screen, then ask the presenter to add your friend code.'
-            : message.message,
-        });
+        this.#dispatch({ type: 'failed', failure: message.code });
         break;
       case 'viewer:pending':
       case 'viewer:left':
@@ -401,7 +409,7 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
     }
     const editor = this.#state.nameEditor;
     if (editor.kind === 'saving' && message.requestId === editor.requestId) {
-      this.#editName({ type: 'failed', requestId: editor.requestId, error: message.message });
+      this.#editName({ type: 'failed', requestId: editor.requestId, error: NAME_NOT_SAVED });
       return;
     }
     // Every other error answers one message this session sent, most often a
@@ -417,16 +425,27 @@ export class ViewerSession implements ExternalStateStore<ViewerSessionState> {
   }
 
   async #proveIdentity(nonce: Uint8Array): Promise<{ publicKey: string; signature: string } | null> {
+    const asked = this.#signaling;
     await identityStore.load();
+    // The session this question belongs to may have been left meanwhile.
+    if (this.#signaling !== asked) return null;
     const identity = identityStore.getSnapshot();
+    this.#dispatch({ type: 'identity-asked', known: identity.status === 'ready' });
     if (identity.status !== 'ready') return null;
     const signature = await identityStore.sign(nonce);
     return { publicKey: identity.publicKeyBase64, signature: bytesToBase64(signature) };
   }
 
-  #requestIceRestart(): void {
+  #requestRecovery(): void {
     const phase = this.#state.phase;
     if (!this.#presenterPeerId || phase.kind !== 'admitted') return;
+    if (this.#peer?.connectionState === 'closed') {
+      // Nothing is left to restart. The server passes the wish for a new
+      // offer on as soon as the presenter is there.
+      this.#diagnostics.record('offer.requested');
+      this.#signaling?.resumeNow();
+      return;
+    }
     if (phase.presenter === 'offline') {
       // The presenter cannot receive the signal; its resume re-offer recovers
       // media instead.
@@ -525,13 +544,9 @@ function findSelf(snapshot: RoomSnapshot, peerId: string) {
   );
 }
 
-function roomOf(snapshot: RoomSnapshot): ViewerRoom {
+function roomOf(snapshot: RoomSnapshot, selfPeerId: string | null): ViewerRoom {
   return {
     expiresAt: snapshot.expiresAt,
-    approvedViewerCount: snapshot.approvedViewers.length,
+    othersWatching: snapshot.approvedViewers.filter((viewer) => viewer.peerId !== selfPeerId).length,
   };
-}
-
-function identityReady(): boolean {
-  return identityStore.getSnapshot().status === 'ready';
 }

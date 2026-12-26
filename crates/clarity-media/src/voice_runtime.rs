@@ -10,6 +10,8 @@ pub fn check_voice_runtime() -> Result<(), String> {
         crate::voice_devices::SOURCE,
         crate::voice_devices::SINK,
         "autoaudiosink",
+        "audiomixer",
+        "audiotestsrc",
         "webrtcbin",
         "rtpbin",
         "nicesrc",

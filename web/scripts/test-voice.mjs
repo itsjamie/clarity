@@ -158,11 +158,17 @@ try {
     if (i >= 60 || server.exitCode !== null) throw new Error('Voice lab did not start');
     await wait(200);
   }
-  // Repeated DM reloads can exhaust the shared loopback connection
-  // allowance after the other chat tests. Keep the server limits intact.
   const direct = 'direct chat needs consent';
   const calls = 'private voice|voice reauthorizes|switching channel|touch viewer|native voice peer';
   const ten = 'ten profiles exchange audio';
+  // Each Playwright invocation gets a fresh database. The shared creator
+  // can join 16 groups, including those left by retries. Shard within the
+  // spec, keeping one worker on the lab ports and DM reloads on a fresh server.
+  const shards = 8;
+  const groups = Array.from({ length: shards }, (_, index) => [
+    '--fully-parallel', '--workers=1', `--shard=${index + 1}/${shards}`,
+    '--grep-invert', [ten, calls, direct].join('|'),
+  ]);
   const runs = switchOnly ? [['--grep', 'isolated native channel switches', '--retries=0']] :
     resumeOnly ? [['--grep', 'isolated native screen resume', '--retries=0']] :
     eviction ? [['--grep', 'voice eviction outage']] :
@@ -170,7 +176,7 @@ try {
     process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
     process.env.CLARITY_VOICE_MOBILE === '1' ? [['--grep', 'touch viewer']] :
     relay ? [['--grep', 'private voice forced relay']] : process.env.CLARITY_VOICE_TEN === '1' ? [['--grep', ten]] :
-      [['--grep-invert', [ten, calls, direct].join('|')], ['--grep', direct], ['--grep', calls], ['--grep', ten]];
+      [...groups, ['--grep', direct], ['--grep', calls], ['--grep', ten]];
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,

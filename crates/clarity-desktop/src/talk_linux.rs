@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 /// AwaitRelease transitions as focused F8. Only a new activation may enqueue
 /// a press. Duplicate activation, focus loss, a Clarity dialog or a minute
 /// without key-up cancels it until deactivation. Closed is terminal, including late grants.
+/// It remembers whether the key was down.
 #[derive(Default)]
 enum Binding {
     #[default]
@@ -15,7 +16,9 @@ enum Binding {
         key: Key<Hold>,
         focused: bool,
     },
-    Closed,
+    Closed {
+        down: bool,
+    },
 }
 
 struct Hold {
@@ -74,7 +77,7 @@ impl Binding {
     fn poll(&mut self, focus: bool, lost: bool, now: Instant) -> Result<Option<VoicePress>, ()> {
         self.expire(now);
         match self {
-            Self::Closed => Err(()),
+            Self::Closed { .. } => Err(()),
             Self::Waiting => Ok(None),
             Self::Bound { key, focused, .. } => {
                 if *focused && (!focus || lost) {
@@ -89,8 +92,17 @@ impl Binding {
         }
     }
 
+    fn is_down(&self) -> bool {
+        match self {
+            Self::Waiting => false,
+            Self::Bound { key, .. } => !matches!(key, Key::Idle),
+            Self::Closed { down } => *down,
+        }
+    }
+
     fn close(&mut self) {
-        *self = Self::Closed;
+        let down = self.is_down();
+        *self = Self::Closed { down };
     }
 }
 
@@ -128,7 +140,10 @@ mod driver {
     }
 
     impl GlobalTalk {
-        pub const LABEL: &str = "Use a global shortcut";
+        pub const LABEL: &str = "Use a shortcut in every app";
+        pub const ABOUT: &str = "Such as in a game. It lets go after 60 seconds.";
+        pub const REFUSED: &str =
+            "Your system gave none, so F8 works only while Clarity Share is in front.";
 
         pub fn start(ctx: egui::Context, rt: &tokio::runtime::Handle) -> Result<Self, String> {
             let state = Shared::default();
@@ -158,17 +173,19 @@ mod driver {
 
         pub fn hint(&self) -> String {
             match &*self.state.lock().unwrap() {
-                Binding::Waiting => "Choose a shortcut in the system dialog.".into(),
+                Binding::Waiting => "Choose a shortcut in the system dialog".into(),
                 Binding::Bound {
                     trigger,
                     key: Key::AwaitRelease,
                     ..
-                } => format!("Release {trigger} before talking again."),
-                Binding::Bound { trigger, .. } => {
-                    format!("Hold {trigger} to talk across apps for up to 60 seconds.")
-                }
-                Binding::Closed => "Global shortcut ended.".into(),
+                } => format!("Let go of {trigger} first"),
+                Binding::Bound { trigger, .. } => format!("Hold {trigger} to talk"),
+                Binding::Closed { .. } => "The shortcut stopped working".into(),
             }
+        }
+
+        pub fn is_down(&self) -> bool {
+            self.state.lock().unwrap().is_down()
         }
     }
 
@@ -212,7 +229,8 @@ mod driver {
             if let Some(name) = trigger(existing.shortcuts()) {
                 return Ok::<_, Error>(name);
             }
-            let requested = NewShortcut::new(ID, "Hold to talk in Clarity").preferred_trigger("F8");
+            let requested =
+                NewShortcut::new(ID, "Hold to talk in Clarity Share").preferred_trigger("F8");
             let granted = portal
                 .bind_shortcuts(&session, &[requested], None, Default::default())
                 .await?

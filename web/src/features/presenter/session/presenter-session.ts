@@ -1,23 +1,27 @@
 import type {
   ClientMessage,
+  ErrorCode,
   IceConfiguration,
   RoomSnapshot,
   ServerMessage,
   SharingState,
 } from '@/generated/protocol';
 import { PROTOCOL_VERSION, signalingUrl } from '@/config/environment';
+import { CHAT_MAX_SENDER_CHARACTERS, fitsChat } from '@/lib/chat/chat-channel';
 import { ChatLog, sharingStateSystemLine } from '@/lib/chat/chat-log';
 import { DiagnosticsCollector, mediaSummary } from '@/lib/diagnostics/diagnostics-collector';
 import {
   SignalingClient,
   type SignalingState,
 } from '@/lib/signaling/signaling-client';
+import { leftRooms } from '@/lib/rooms/left-rooms';
 import { loadAppSettings } from '@/lib/settings/app-settings';
 import { clearPresenterCredentials } from '@/lib/storage/session-storage';
 import { IceRefreshScheduler } from '@/lib/webrtc/ice-refresh-scheduler';
 import { CodecCapabilityService, type CodecMode } from '@/lib/webrtc/codec-capability-service';
 import type { CaptureMode, QualityStrategy } from '@/lib/webrtc/profiles';
 import type { ExternalStateStore } from '@/hooks/use-session-state';
+import { captureProblem } from '@/lib/media/capture-problem';
 import { ScreenCaptureManager } from '../media/screen-capture-manager';
 import type { CaptureResolution } from '@/lib/media/capture-resolution';
 import {
@@ -25,22 +29,19 @@ import {
   type PresenterPeerStatus,
 } from '../webrtc/presenter-connection-manager';
 import {
-  capacityDraftTransition,
-  type CapacityDraft,
-  type CapacityDraftEvent,
-} from './capacity-draft-machine';
-import {
   captureOperation,
   initialCaptureState,
   transition,
   type Capture,
   type CaptureEvent,
+  type EndReason,
   type SharingSync,
 } from './capture-machine';
 import {
   connectionTransition,
   type PresenterConnection,
   type PresenterConnectionEvent,
+  type RejectionReason,
 } from './connection-machine';
 import {
   hasPendingAction,
@@ -51,12 +52,22 @@ import {
   type ViewerAction,
 } from './notice-machine';
 import { withPendingViewer, withResumedViewer } from './presenter-snapshot';
+import {
+  LIMIT_SETTLED,
+  viewerLimitTransition,
+  type ViewerLimitChange,
+  type ViewerLimitEvent,
+} from './viewer-limit-machine';
 
 import { transitionPointer, type PointerState } from '@/lib/webrtc/pointer-machine';
 
+/** Who you are to the others while you have given no name. */
+export const PRESENTER_NAME = 'Presenter';
+
 export interface PresenterSessionState {
   pointer: PointerState;
-  receipt: {kind: 'waiting'} | {kind: 'received'; name: string} | {kind: 'dismissed'};
+  /** The first viewer to see the picture, for a moment after that. */
+  receipt: { kind: 'waiting' } | { kind: 'received'; peerId: string; name: string } | { kind: 'dismissed' };
   signaling: SignalingState;
   /** The room connection as the controls see it; see `connection-machine`. */
   connection: PresenterConnection;
@@ -73,10 +84,10 @@ export interface PresenterSessionState {
   viewerUrl: string;
   peerStatuses: Readonly<Record<string, PresenterPeerStatus>>;
   displayName: string;
-  warning: string | null;
-  /** Viewer actions awaiting the server, and the stage notice; see `notice-machine`. */
+  /** Viewer actions awaiting the server, and the notice above the stage; see `notice-machine`. */
   notices: NoticeState;
-  capacityDraft: CapacityDraft;
+  /** A change to the viewer limit on its way; see `viewer-limit-machine`. */
+  viewerLimit: ViewerLimitChange;
 }
 
 export class PresenterSession implements ExternalStateStore<PresenterSessionState> {
@@ -91,6 +102,9 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     requestRefresh: () => this.#requestIceRefresh(),
   });
   #iceConfiguration: IceConfiguration | null = null;
+  /** How long the server waits for a presenter who went away, and when the room ends anyway. */
+  #stay = { grace: 0, end: 0 };
+  #unwatch: (() => void) | undefined;
   /** Source of capture operation ids; see `Capture`. */
   #operation = 0;
   #state: PresenterSessionState;
@@ -99,7 +113,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     roomId: string,
     presenterSecret: string,
     viewerUrl: string,
-    displayName = 'Presenter',
+    displayName = PRESENTER_NAME,
     initialPreferences: {
       captureMode?: CaptureMode;
       captureResolution?: CaptureResolution;
@@ -125,9 +139,8 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
       viewerUrl,
       peerStatuses: {},
       displayName,
-      warning: null,
       notices: initialNoticeState,
-      capacityDraft: { kind: 'pristine' },
+      viewerLimit: LIMIT_SETTLED,
     };
     this.#signaling = new SignalingClient({
       url: signalingUrl(),
@@ -142,12 +155,12 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
       },
       onMessage: (message) => void this.#handleMessage(message),
       onDeadline: (reason) => {
-        if (reason === 'expired') this.#endLocally();
-        else this.#rejectSession('Connection lost. Sharing stopped. Reopen the room to try again.');
+        if (reason === 'expired') this.#endLocally('expired');
+        else this.#rejectSession('lost');
       },
       onStateChange: (signaling) => {
         this.#patch({ signaling });
-        this.#dispatchConnection({ type: 'SIGNALING', state: signaling });
+        this.#dispatchConnection({ type: 'SIGNALING', state: signaling, now: Date.now() });
         this.#diagnostics.record('signaling.state', { state: signaling });
       },
     });
@@ -158,13 +171,13 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
           peerStatuses: { ...this.#state.peerStatuses, [status.peerId]: status },
         });
       },
-      onStage: (name, signal) => {
+      onStage: ({ peerId, name }, signal) => {
         if (this.#state.capture.kind !== 'live') return;
         if (signal.kind === 'firstFrame' && this.#state.receipt.kind === 'waiting') {
-          const receipt = { kind: 'received', name } as const;
+          const receipt = { kind: 'received', peerId, name } as const;
           this.#patch({ receipt });
           setTimeout(() => {
-            if (this.#state.receipt === receipt) this.#patch({ receipt: {kind: 'dismissed'} });
+            if (this.#state.receipt === receipt) this.#patch({ receipt: { kind: 'dismissed' } });
           }, 4000);
         }
         if (signal.kind !== 'point') return;
@@ -182,7 +195,10 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
       onChat: (_peerId, message) => this.chat.addMessage(message.sender, message.text),
       diagnostics: this.#diagnostics,
     });
-    this.#capture = new ScreenCaptureManager(() => this.#onCaptureEnded());
+    this.#capture = new ScreenCaptureManager(
+      () => this.#onCaptureEnded(),
+      (stream) => this.#dispatchCapture({ type: 'SOUND_ENDED', stream }),
+    );
   }
 
   public getSnapshot = (): PresenterSessionState => this.#state;
@@ -193,6 +209,12 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
   };
 
   public connect(): void {
+    this.#unwatch ??= leftRooms.subscribe(() => {
+      // The server lets go of this page without a word when it lets in another one.
+      const { kind } = this.#state.connection;
+      const inside = kind === 'connected' || kind === 'reconnecting';
+      if (inside && leftRooms.runsElsewhere(this.#roomId)) this.#rejectSession('replaced');
+    });
     this.#signaling.connect();
   }
 
@@ -203,13 +225,8 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     codecMode?: CodecMode;
     audioRequested?: boolean;
   }): Promise<void> {
-    if (
-      this.#state.capture.kind === 'live' &&
-      (preferences.captureMode || preferences.captureResolution)
-    ) {
-      this.#patch({ warning: 'Capture mode and resolution changes apply when you change the source.' });
-    }
     this.#patch(preferences);
+    if (preferences.audioRequested !== undefined) this.#capture.shareSound(preferences.audioRequested);
     if (this.#iceConfiguration) {
       await this.#connections.configure(
         this.#iceConfiguration,
@@ -224,9 +241,8 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
   public async startSharing(): Promise<void> {
     const op = this.#nextOperation();
     if (!this.#dispatchCapture({ type: 'START', op })) return;
-    const resuming = this.#state.capture.kind === 'acquiring' && this.#state.capture.from === 'paused';
+    const resuming = this.#state.capture.kind === 'acquiring' && this.#state.capture.from.kind === 'paused';
     this.#dispatchNotice({ type: 'CAPTURE_SETTLED' });
-    this.#patch({ warning: null });
     try {
       const result = await this.#capture.start(
         this.#state.captureMode,
@@ -269,7 +285,6 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         stream: result.stream,
         settings: result.settings,
       });
-      this.#patch({ warning: result.audioWarning ?? null });
       this.#diagnostics.record(resuming ? 'capture.resumed' : 'capture.started', result.settings);
     } catch (error) {
       this.#capture.stop();
@@ -277,8 +292,16 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
       // No sender may keep the source that was just released.
       await this.#connections.pauseSource();
       if (!this.#dispatchCapture({ type: 'FAILED', op })) return;
-      this.#dispatchNotice({ type: 'CAPTURE_FAILED', message: errorMessage(error) });
+      this.#reportCapture(error, false);
     }
+  }
+
+  /** Leaves a notice about a capture that failed, unless the presenter only closed the picker. */
+  #reportCapture(error: unknown, changing: boolean): void {
+    const problem = captureProblem(error);
+    if (!problem) return;
+    this.#diagnostics.record('capture.failed', { problem });
+    this.#dispatchNotice({ type: 'CAPTURE_FAILED', problem, changing });
   }
 
   /** Pauses sharing: the capture is released and viewers see the paused slate. */
@@ -318,17 +341,12 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
   async #releaseCapture(op: number): Promise<void> {
     const capture = this.#state.capture;
     if (capture.kind !== 'suspending' || capture.op !== op) return;
-    const paused = capture.target === 'paused';
+    const paused = capture.target.kind === 'paused';
     this.#capture.stop();
     const failures = await this.#connections.pauseSource();
     if (!this.#isCurrentOperation(op)) return;
     this.#dispatchCapture({ type: 'SUSPENDED', op });
     this.#dispatchNotice({ type: 'CAPTURE_SETTLED' });
-    this.#patch({
-      warning: failures.length > 0
-        ? `Sharing ${paused ? 'paused' : 'stopped'}, but ${failures.length} viewer connection(s) could not release cleanly.`
-        : null,
-    });
     this.#diagnostics.record(paused ? 'capture.paused' : 'capture.stopped', {
       replacementFailures: failures.length,
     });
@@ -337,6 +355,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
   public async changeSource(): Promise<void> {
     const op = this.#nextOperation();
     if (!this.#dispatchCapture({ type: 'CHANGE_SOURCE', op })) return;
+    this.#dispatchNotice({ type: 'CAPTURE_SETTLED' });
     try {
       const result = await this.#capture.changeSource(
         this.#state.captureMode,
@@ -358,12 +377,11 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         stream: result.stream,
         settings: result.settings,
       });
-      this.#patch({ warning: result.audioWarning ?? null });
       this.#diagnostics.record('capture.changed', result.settings);
     } catch (error) {
       if (!this.#isCurrentOperation(op)) return;
       this.#dispatchCapture({ type: 'SOURCE_CHANGE_FAILED', op });
-      this.#dispatchNotice({ type: 'CAPTURE_FAILED', message: errorMessage(error) });
+      this.#reportCapture(error, true);
     }
   }
 
@@ -371,16 +389,19 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     this.#patch({ pointer: transitionPointer(this.#state.pointer, { kind: 'toggle' }) });
   }
 
-  public sendChat(text: string): void {
+  /** Sends a chat line. Returns `false` when it cannot go out, so whoever typed it keeps the text. */
+  public sendChat(text: string): boolean {
     const trimmed = text.trim();
-    if (!trimmed || this.#state.capture.kind === 'ended') return;
+    if (!trimmed || !fitsChat(trimmed) || this.#state.capture.kind === 'ended') return false;
     this.chat.addMessage(this.#state.displayName, trimmed, true);
     this.#connections.sendChat({ sender: this.#state.displayName, text: trimmed });
+    return true;
   }
 
   public setDisplayName(displayName: string): void {
-    const trimmed = displayName.trim();
-    if (trimmed) this.#patch({ displayName: trimmed });
+    // Chat refuses a longer sender. An identity may have one from before names were limited.
+    const name = [...displayName.trim()].slice(0, CHAT_MAX_SENDER_CHARACTERS).join('');
+    if (name) this.#patch({ displayName: name });
   }
 
   public approveViewer(peerId: string): void {
@@ -395,15 +416,9 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     if (this.#sendViewerAction({ kind: 'kick', peerId })) this.#connections.removeViewer(peerId);
   }
 
-  /** Records what the presenter typed in the viewer limit field. */
-  public editCapacity(value: string): void {
-    this.#dispatchCapacity({ type: 'EDITED', value });
-  }
-
-  public updateCapacity(maximumViewers: number): void {
-    if (this.#state.capacityDraft.kind === 'submitting') return;
+  /** Changes how many people may watch at once. People already in the room stay. */
+  public setViewerLimit(maximumViewers: number): void {
     const requestId = crypto.randomUUID();
-    const value = String(maximumViewers);
     try {
       this.#send({
         type: 'room:update-capacity',
@@ -412,10 +427,10 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         maximumViewers,
       });
     } catch {
-      this.#dispatchCapacity({ type: 'UNSENT', value });
+      this.#dispatchViewerLimit({ type: 'UNSENT' });
       return;
     }
-    this.#dispatchCapacity({ type: 'SUBMITTED', requestId, value });
+    this.#dispatchViewerLimit({ type: 'SENT', requestId, limit: maximumViewers });
   }
 
   public dismissNotice(): void {
@@ -428,7 +443,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
 
   public endRoom(): void {
     if (this.#state.capture.kind === 'ended') return;
-    this.#endLocally();
+    this.#endLocally('closed');
     try {
       this.#send({
         type: 'room:close',
@@ -447,10 +462,22 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
    * viewers keep their server state and see the presenter as disconnected,
    * the stored presenter credentials rejoin from any tab, and the resume
    * token resumes from this one. The server closes the room if nobody
-   * returns within the window.
+   * returns within the window. Until then Home leads back; see `leftRooms`.
    */
   public leave(): void {
     this.disconnect();
+  }
+
+  /** How many milliseconds the server keeps the room without this page. */
+  public staysWithoutYou(): number {
+    const { connection } = this.#state;
+    const since = connection.kind === 'reconnecting' ? connection.since : Date.now();
+    return Math.min(since + this.#stay.grace, this.#stay.end) - Date.now();
+  }
+
+  /** Leaves a way back into the room for that long. */
+  public rememberWayBack(): void {
+    leftRooms.leave(this.#roomId, Date.now() + this.staysWithoutYou());
   }
 
   /**
@@ -461,6 +488,13 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
    * workspace therefore leaves the room open just like Leave.
    */
   public disconnect(): void {
+    this.rememberWayBack();
+    this.#release();
+  }
+
+  #release(): void {
+    this.#unwatch?.();
+    this.#unwatch = undefined;
     this.#credentialRefresh.stop();
     this.#dispatchCapture({ type: 'RELEASED' });
     this.#capture.stop();
@@ -493,6 +527,11 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
   async #handleMessage(message: ServerMessage): Promise<void> {
     switch (message.type) {
       case 'auth:succeeded': {
+        this.#stay = {
+          grace: Date.parse(message.resumeExpiresAt) - Date.parse(message.serverTimestamp),
+          end: Date.now() + message.snapshot.expiresInSeconds * 1_000,
+        };
+        leftRooms.enter(this.#roomId, this.#stay.end);
         // Every authentication re-announces this capture's state. A reload, a
         // Leave and rejoin, or a fresh authentication (which resets the room
         // to idle) can leave the server at odds with it; the sync corrects
@@ -502,7 +541,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
           sharingState: message.snapshot.sharingState,
         });
         this.#dispatchNotice({ type: 'AUTH_SUCCEEDED' });
-        this.#dispatchCapacity({ type: 'AUTH_SUCCEEDED' });
+        this.#dispatchViewerLimit({ type: 'AUTH_SUCCEEDED' });
         this.#iceConfiguration = message.iceConfiguration;
         this.#credentialRefresh.schedule(message.iceConfiguration.expiresAt, message.serverTimestamp);
         await this.#connections.configure(
@@ -525,7 +564,7 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
             snapshot: { ...this.#state.snapshot, maximumViewers: message.maximumViewers },
           });
         }
-        this.#dispatchCapacity({ type: 'ACKNOWLEDGED', requestId: message.requestId });
+        this.#dispatchViewerLimit({ type: 'ACKNOWLEDGED', requestId: message.requestId });
         break;
       case 'room:sharing-state-updated':
         if (this.#state.sharing.confirmed !== message.sharingState) {
@@ -581,16 +620,20 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
         );
         break;
       case 'room:closed':
+        this.#endRemotely('closed');
+        break;
       case 'room:expired':
-        this.#endLocally();
-        this.#signaling.disconnect(false);
+        this.#endRemotely('expired');
         break;
       case 'error':
         this.#handleError(message);
         break;
-      case 'auth:failed':
-        this.#rejectSession(message.message);
+      case 'auth:failed': {
+        const over = endReason(message.code);
+        if (over) this.#endRemotely(over);
+        else this.#rejectSession(message.code);
         break;
+      }
       case 'viewer:approved':
       case 'viewer:rejected':
       case 'presenter:disconnected':
@@ -607,18 +650,18 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
    */
   #handleError(message: Extract<ServerMessage, { type: 'error' }>): void {
     const { requestId, code } = message;
-    if (code === 'room_closed' || code === 'room_expired') {
-      this.#endLocally();
-      this.#signaling.disconnect(false);
+    const over = endReason(code);
+    if (over) {
+      this.#endRemotely(over);
       return;
     }
     if (requestId && this.#state.notices.pending[requestId]) {
       this.#dispatchNotice({ type: 'FAILED', requestId, code, snapshot: this.#state.snapshot });
       return;
     }
-    const draft = this.#state.capacityDraft;
-    if (requestId && draft.kind === 'submitting' && draft.requestId === requestId) {
-      this.#dispatchCapacity({ type: 'FAILED', requestId, reason: code });
+    const limit = this.#state.viewerLimit;
+    if (requestId && limit.kind === 'sending' && limit.requestId === requestId) {
+      this.#dispatchViewerLimit({ type: 'FAILED', requestId, reason: code });
       return;
     }
     this.#diagnostics.record('signal.rejected', { code });
@@ -642,18 +685,26 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     }
   }
 
-  #rejectSession(message: string): void {
-    this.disconnect();
-    this.#dispatchConnection({ type: 'AUTH_FAILED', message });
+  #rejectSession(reason: RejectionReason): void {
+    this.#release();
+    this.#dispatchConnection({ type: 'REJECTED', reason });
+    if (reason !== 'replaced') leftRooms.forget(this.#roomId);
+  }
+
+  /** The server says the room is over. */
+  #endRemotely(reason: EndReason): void {
+    this.#endLocally(reason);
+    this.#signaling.disconnect(false);
   }
 
   /** Room closed or expired: everything local stops for good. */
-  #endLocally(): void {
-    this.#dispatchCapture({ type: 'ROOM_ENDED' });
+  #endLocally(reason: EndReason): void {
+    this.#dispatchCapture({ type: 'ROOM_ENDED', reason });
     this.#credentialRefresh.stop();
     this.#capture.stop();
     this.#connections.stopAll();
     clearPresenterCredentials(this.#roomId);
+    leftRooms.forget(this.#roomId);
   }
 
   /** Sends one viewer action; `false` when it is a duplicate or could not be sent. */
@@ -737,9 +788,9 @@ export class PresenterSession implements ExternalStateStore<PresenterSessionStat
     if (notices !== this.#state.notices) this.#patch({ notices });
   }
 
-  #dispatchCapacity(event: CapacityDraftEvent): void {
-    const capacityDraft = capacityDraftTransition(this.#state.capacityDraft, event);
-    if (capacityDraft !== this.#state.capacityDraft) this.#patch({ capacityDraft });
+  #dispatchViewerLimit(event: ViewerLimitEvent): void {
+    const viewerLimit = viewerLimitTransition(this.#state.viewerLimit, event);
+    if (viewerLimit !== this.#state.viewerLimit) this.#patch({ viewerLimit });
   }
 
   #dispatchConnection(event: PresenterConnectionEvent): void {
@@ -760,6 +811,12 @@ class CaptureSupersededError extends Error {
   }
 }
 
+/** What the server's code says about the end of the room, or `null` while it is open. */
+function endReason(code: ErrorCode): EndReason | null {
+  if (code === 'room_expired') return 'expired';
+  return code === 'room_closed' ? 'closed' : null;
+}
+
 function viewerActionMessage(action: ViewerAction, requestId: string): ClientMessage {
   const base = { protocolVersion: PROTOCOL_VERSION, requestId, peerId: action.peerId };
   switch (action.kind) {
@@ -770,8 +827,4 @@ function viewerActionMessage(action: ViewerAction, requestId: string): ClientMes
     case 'kick':
       return { type: 'viewer:kick', ...base };
   }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : 'The operation could not be completed.';
 }

@@ -120,7 +120,7 @@ pub(crate) struct TestRig {
     next_frame: Duration,
     seqnum: u64,
     in_flight: VecDeque<InFlight>,
-    report_lost: bool,
+    lost: fn(u64) -> bool,
 
     trajectory: Vec<(Duration, Bitrate)>,
 
@@ -176,7 +176,7 @@ impl TestRig {
             next_frame: epoch,
             seqnum: 0,
             in_flight: VecDeque::new(),
-            report_lost: false,
+            lost: |_| false,
             trajectory: Vec::new(),
             _lock: lock,
         }
@@ -217,12 +217,11 @@ impl TestRig {
         self.bwe.imp().state.lock().unwrap().detector.usage == super::NetworkUsage::Over
     }
 
-    /// From now on the feedback reports every packet as lost, the way a path
-    /// that drops everything it is handed would. Lost packets carry no
-    /// arrival timestamp, so they never enter the detector's received packet
-    /// window.
-    pub(crate) fn report_all_lost(&mut self, lost: bool) {
-        self.report_lost = lost;
+    /// From now on the feedback reports the packets as lost that `lost` picks
+    /// by their number. They carry no arrival timestamp, so they never enter
+    /// the detector's received packet window.
+    pub(crate) fn report_lost(&mut self, lost: fn(u64) -> bool) {
+        self.lost = lost;
     }
 
     /// Records every `notify::application-limited` from now on, as (elapsed,
@@ -360,12 +359,13 @@ impl TestRig {
             .is_some_and(|p| p.arrival <= self.now)
         {
             let p = self.in_flight.pop_front().unwrap();
+            let lost = (self.lost)(p.seqnum);
             let s = gst::Structure::builder("RTPTWCCPacket")
-                .field("lost", self.report_lost)
+                .field("lost", lost)
                 .field("seqnum", (p.seqnum & 0xffff) as u32)
                 .field("size", p.size as u32)
                 .field("local-ts", dur2ts(p.departure));
-            let s = if self.report_lost {
+            let s = if lost {
                 s
             } else {
                 s.field("remote-ts", dur2ts(p.arrival))
@@ -588,7 +588,7 @@ mod scenarios {
         // batch that takes the element out of the application-limited region.
         // That is the batch the collapse happened on: it clears the received
         // packet window on the way out and the lost packets put nothing back.
-        rig.report_all_lost(true);
+        rig.report_lost(|_| true);
         let mut burst = Duration::ZERO;
         while burst < Duration::seconds(2) && rig.bwe.property::<bool>("application-limited") {
             rig.run_for(FEEDBACK_INTERVAL, |_, estimate| u64::from(estimate));
@@ -620,7 +620,7 @@ mod scenarios {
         // And once packets arrive again it climbs back, which a delay based
         // target sitting on the floor could not do: from there only the
         // 1.08^t increase applies, some 30 seconds of it.
-        rig.report_all_lost(false);
+        rig.report_lost(|_| false);
         rig.run_for(Duration::seconds(2), |_, estimate| u64::from(estimate));
         let recovered = rig.estimate();
         assert!(
@@ -776,6 +776,45 @@ mod scenarios {
                 "the estimate left the 2Mbps link at {elapsed}: {estimate}"
             );
         }
+    }
+
+    /// One packet in twenty gets lost here and there, and is sent again in
+    /// time. The link carries all there is, so the picture keeps its rate.
+    #[test]
+    fn losses_at_random_leave_the_target_alone() {
+        let mut rig = TestRig::new(stepping_scenario(20_000_000));
+        rig.report_lost(|number| {
+            let mixed = (number ^ number << 13).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            (mixed ^ mixed >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 32 & 0xfff < 0x1000 / 20
+        });
+        rig.run_for(Duration::seconds(60), |_, estimate| {
+            u64::from(estimate).min(2_000_000)
+        });
+        let lowest = rig.trajectory().iter().map(|(_, estimate)| *estimate).min();
+        assert!(lowest >= Some(3_000_000), "it fell to {lowest:?}");
+    }
+
+    /// A link without a queue drops what is too much for it. No delay tells
+    /// about that, only the loss.
+    #[test]
+    fn a_link_that_drops_a_third_gets_less() {
+        let mut rig = TestRig::new(stepping_scenario(20_000_000));
+        rig.report_lost(|number| number % 3 == 0);
+        rig.run_for(Duration::seconds(3), busy);
+        assert!(rig.estimate() < 1_000_000, "got {}", rig.estimate());
+    }
+
+    /// Losses had taken the target down. Then a burst shows that the link
+    /// carries more than the maximum, and the estimate goes back up to that.
+    #[test]
+    fn a_burst_above_the_maximum_ends_a_limit_by_loss() {
+        let mut rig = TestRig::new(stepping_scenario(20_000_000));
+        rig.report_lost(|number| number % 3 == 0);
+        rig.run_for(Duration::seconds(8), busy);
+        assert!(rig.estimate() < 1_000_000, "got {}", rig.estimate());
+        rig.report_lost(|_| false);
+        rig.run_for(Duration::seconds(4), |_, _| 8_000_000);
+        assert_eq!(rig.estimate(), 5_000_000);
     }
 
     /// The link gets its capacity back. Two demonstrations rediscover it:

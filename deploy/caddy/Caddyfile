@@ -1,6 +1,13 @@
 {
 	email {$CADDY_EMAIL}
 	admin off
+	# A line about a failed or canceled request names its address. Leave out what
+	# follows a question mark, and which GIF somebody looked at.
+	log {
+		format filter {
+			request>uri regexp `^(/api/v1/gifs/).*|[?].*` `$1`
+		}
+	}
 }
 
 {$APP_DOMAIN} {

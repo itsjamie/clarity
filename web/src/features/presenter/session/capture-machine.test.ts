@@ -10,14 +10,16 @@ import {
   type PresenterCaptureState,
 } from './capture-machine';
 
-const settings: CaptureSettings = { contentHint: 'text', hasAudio: false, width: 2560, height: 1440 };
+const settings: CaptureSettings = {
+  contentHint: 'text', hasAudio: false, width: 2560, height: 1440, requested: { mode: 'text', resolution: '1440p' },
+};
 const stream = { id: 'first' } as unknown as MediaStream;
 const replacement = { id: 'second' } as unknown as MediaStream;
 
 describe('capture machine', () => {
   it('starts from idle and goes live when the source is picked', () => {
     const acquiring = step(initialCaptureState, { type: 'START', op: 1 });
-    expect(acquiring.state.capture).toEqual({ kind: 'acquiring', op: 1, from: 'idle' });
+    expect(acquiring.state.capture).toEqual({ kind: 'acquiring', op: 1, from: { kind: 'idle' } });
     expect(acquiring.send).toBeNull();
 
     const live = step(acquiring.state, { type: 'PICKED', op: 1, stream, settings });
@@ -31,12 +33,23 @@ describe('capture machine', () => {
     expect(fromIdle.capture).toEqual({ kind: 'idle' });
 
     const fromPaused = run(
-      { capture: { kind: 'paused' }, sharing: { confirmed: 'paused', desired: null } },
+      { capture: { kind: 'paused', by: 'source' }, sharing: { confirmed: 'paused', desired: null } },
       { type: 'START', op: 2 },
       { type: 'FAILED', op: 2 },
     );
-    expect(fromPaused.capture).toEqual({ kind: 'paused' });
+    expect(fromPaused.capture).toEqual({ kind: 'paused', by: 'source' });
     expect(fromPaused.sharing).toEqual({ confirmed: 'paused', desired: null });
+  });
+
+  it('goes on without sound when that of its source ends, and ignores an earlier source', () => {
+    const live = run(initialCaptureState,
+      { type: 'START', op: 1 }, { type: 'PICKED', op: 1, stream, settings: { ...settings, hasAudio: true } });
+    const silent = step(live, { type: 'SOUND_ENDED', stream });
+    expect(silent.state.capture).toEqual({ kind: 'live', stream, settings, sourceChange: null });
+    expect(silent.send).toBeNull();
+    expect(step(silent.state, { type: 'SOUND_ENDED', stream }).state).toBe(silent.state);
+    expect(step(live, { type: 'SOUND_ENDED', stream: replacement }).state).toBe(live);
+    expect(step(initialCaptureState, { type: 'SOUND_ENDED', stream }).state).toBe(initialCaptureState);
   });
 
   it('ignores the continuation of a superseded operation', () => {
@@ -63,30 +76,31 @@ describe('capture machine', () => {
 
   it('pauses through suspending and tells the server first', () => {
     const suspending = step(liveState(), { type: 'PAUSE', op: 2 });
-    expect(suspending.state.capture).toEqual({ kind: 'suspending', op: 2, target: 'paused' });
+    expect(suspending.state.capture).toEqual({ kind: 'suspending', op: 2, target: { kind: 'paused', by: 'you' } });
     expect(suspending.send).toBe('paused');
 
     const paused = step(suspending.state, { type: 'SUSPENDED', op: 2 });
-    expect(paused.state.capture).toEqual({ kind: 'paused' });
+    expect(paused.state.capture).toEqual({ kind: 'paused', by: 'you' });
     expect(paused.send).toBeNull();
   });
 
   it('stops a live share through suspending', () => {
     const suspending = step(liveState(), { type: 'STOP', op: 2 });
-    expect(suspending.state.capture).toEqual({ kind: 'suspending', op: 2, target: 'idle' });
+    expect(suspending.state.capture).toEqual({ kind: 'suspending', op: 2, target: { kind: 'idle' } });
     expect(suspending.send).toBe('idle');
     expect(run(suspending.state, { type: 'SUSPENDED', op: 2 }).capture).toEqual({ kind: 'idle' });
   });
 
-  it('treats the browser ending the capture as a pause', () => {
+  it('treats the browser ending the capture as a pause, and remembers it was not yours', () => {
     const ended = step(liveState(), { type: 'TRACK_ENDED', op: 2 });
-    expect(ended.state.capture).toEqual({ kind: 'suspending', op: 2, target: 'paused' });
+    expect(ended.state.capture).toEqual({ kind: 'suspending', op: 2, target: { kind: 'paused', by: 'source' } });
     expect(ended.send).toBe('paused');
+    expect(run(ended.state, { type: 'SUSPENDED', op: 2 }).capture).toEqual({ kind: 'paused', by: 'source' });
   });
 
   it('stops a paused share without a capture to release', () => {
     const paused: PresenterCaptureState = {
-      capture: { kind: 'paused' },
+      capture: { kind: 'paused', by: 'you' },
       sharing: { confirmed: 'paused', desired: null },
     };
     const stopped = step(paused, { type: 'STOP', op: 4 });
@@ -123,8 +137,8 @@ describe('capture machine', () => {
     expect(released.state.capture).toEqual({ kind: 'idle' });
     expect(released.send).toBe('idle');
 
-    const ended = step(liveState(), { type: 'ROOM_ENDED' });
-    expect(ended.state.capture).toEqual({ kind: 'ended' });
+    const ended = step(liveState(), { type: 'ROOM_ENDED', reason: 'closed' });
+    expect(ended.state.capture).toEqual({ kind: 'ended', reason: 'closed' });
     expect(ended.state.sharing.desired).toBeNull();
     expect(ended.send).toBeNull();
     for (const event of [
@@ -132,9 +146,11 @@ describe('capture machine', () => {
       { type: 'RELEASED' },
       { type: 'AUTH_SUCCEEDED', sharingState: 'live' },
       { type: 'SERVER_STATE', sharingState: 'paused' },
+      // The server may still say that its time ran out.
+      { type: 'ROOM_ENDED', reason: 'expired' },
     ] satisfies CaptureEvent[]) {
       const next = step(ended.state, event);
-      expect(next.state.capture).toEqual({ kind: 'ended' });
+      expect(next.state.capture).toEqual({ kind: 'ended', reason: 'closed' });
       expect(next.send).toBeNull();
     }
   });
@@ -142,13 +158,13 @@ describe('capture machine', () => {
   it('implies the sharing state each capture should have on the server', () => {
     const cases: [Capture, SharingState][] = [
       [{ kind: 'idle' }, 'idle'],
-      [{ kind: 'acquiring', op: 1, from: 'idle' }, 'idle'],
-      [{ kind: 'acquiring', op: 1, from: 'paused' }, 'paused'],
+      [{ kind: 'acquiring', op: 1, from: { kind: 'idle' } }, 'idle'],
+      [{ kind: 'acquiring', op: 1, from: { kind: 'paused', by: 'you' } }, 'paused'],
       [{ kind: 'live', stream, settings, sourceChange: null }, 'live'],
-      [{ kind: 'suspending', op: 1, target: 'paused' }, 'paused'],
-      [{ kind: 'suspending', op: 1, target: 'idle' }, 'idle'],
-      [{ kind: 'paused' }, 'paused'],
-      [{ kind: 'ended' }, 'idle'],
+      [{ kind: 'suspending', op: 1, target: { kind: 'paused', by: 'you' } }, 'paused'],
+      [{ kind: 'suspending', op: 1, target: { kind: 'idle' } }, 'idle'],
+      [{ kind: 'paused', by: 'source' }, 'paused'],
+      [{ kind: 'ended', reason: 'expired' }, 'idle'],
     ];
     for (const [capture, sharingState] of cases) {
       expect(impliedSharingState(capture)).toBe(sharingState);
@@ -244,7 +260,7 @@ describe('sharing sync', () => {
     const suspending = run(confirmedLive(), { type: 'PAUSE', op: 2 });
     const echoed = step(suspending, { type: 'SERVER_STATE', sharingState: 'paused' });
 
-    expect(echoed.state.capture).toEqual({ kind: 'suspending', op: 2, target: 'paused' });
+    expect(echoed.state.capture).toEqual({ kind: 'suspending', op: 2, target: { kind: 'paused', by: 'you' } });
     expect(echoed.state.sharing).toEqual({ confirmed: 'paused', desired: null });
     expect(echoed.send).toBeNull();
   });

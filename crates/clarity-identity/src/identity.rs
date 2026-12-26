@@ -14,9 +14,9 @@ use crate::now_unix;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
-    #[error("a new identity key could not be generated")]
+    #[error("A new identity key couldn't be generated")]
     Generate,
-    #[error("the stored identity is corrupt or unreadable")]
+    #[error("The stored identity is corrupt or unreadable")]
     Corrupt,
 }
 

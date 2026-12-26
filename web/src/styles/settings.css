@@ -1,0 +1,119 @@
+/* App settings, group settings and adding a group. */
+
+.settings-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.settings-block > h2 { font-size: var(--ui-text-control); font-weight: 500; }
+.settings-block > h2 + .quiet { margin-top: -6px; }
+
+/* On a phone the list of sections is a page of its own. */
+.shell__list > .page { height: 100%; background: var(--clarity-window); }
+.settings-list { display: grid; gap: 24px; }
+
+/* A row of small bars. The microphone lights them from the left. */
+.level-meter {
+  height: 10px;
+  border-radius: 2px;
+  background:
+    linear-gradient(var(--clarity-green), var(--clarity-green)) 0 / var(--level) 100% no-repeat,
+    var(--ui-fill);
+  mask: repeating-linear-gradient(90deg, #000 0 4px, transparent 4px 8px);
+  transition: background-size 90ms linear;
+  /* High contrast would take the bars away. */
+  forced-color-adjust: none;
+}
+
+.add-group { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 16px; }
+.add-group > .card { padding: 16px; }
+
+.request__card { justify-items: center; gap: 16px; width: min(400px, 100%); padding: 24px; }
+.request__card > .quiet { max-width: 36ch; text-wrap: balance; }
+/* As high as an invitation, so the card stays where it is when that is there. */
+.request__card > .ui-skeleton { align-content: center; width: 100%; height: 268px; }
+.request__card .ui-skeleton__row { justify-content: center; }
+.request__who { display: grid; justify-items: center; gap: 4px; min-width: 0; overflow-wrap: anywhere; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+.request__who > h2 { font-size: var(--ui-text-title); font-weight: 500; }
+.request__who > :is(h2, p) { text-wrap: balance; }
+.request__who > .ui-copy { margin-top: 4px; }
+/* What there is to decide before the button. */
+.request__card > .ui-switch { width: 100%; text-align: start; }
+/* One button takes the width of two. */
+.request__actions { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 8px; width: 100%; margin-block: 4px; }
+
+.invite { display: grid; gap: 12px; }
+/* A dialog has no room for all of it in one line. */
+.ui-dialog .invite .ui-settings__control { flex: 1 1 100%; justify-content: space-between; }
+.invite > [role="status"] { text-wrap: pretty; }
+.invite > [role="status"]:empty { display: none; }
+
+/* The field makes room for its button on the right, so it stays under the pointer. */
+.edit-name { display: flex; flex: 1 1 auto; gap: 8px; width: 320px; min-width: 0; max-width: 100%; }
+.edit-name > .ui-control { flex: 1; min-width: 0; }
+
+/* Rows with one control at the end, where a page lists people, channels or invitations. */
+.row-list .ui-nav-row { min-height: 44px; }
+/* Here is the room to read a long name to its end. */
+.row-list .ui-nav-row__main { max-height: none; }
+.row-list .ui-nav-row__label { padding-block: 2px; color: var(--clarity-text-bright); white-space: normal; overflow-wrap: anywhere; text-wrap: pretty; }
+.row-list .ui-nav-row__note { padding-block: 2px; }
+/* The menu ends the row, so all of them stand below each other. */
+.row-list .ui-nav-row__actions { order: 1; }
+.row-list__none { padding: 13px 12px; }
+.row-list .ui-banner { scroll-margin-block: 16px; }
+/* A column of boxes would hide what they say. The box comes with the pointer or the keyboard. */
+.row-list .ui-control--select:not(:hover, :focus-within) { border-color: transparent; background: none; }
+.row-list .ui-control--select > select { text-align-last: end; }
+
+.person__code { color: var(--clarity-text-dim); font-size: var(--ui-text-caption); }
+.person__code > :first-child { color: var(--clarity-text-muted); }
+.person__role { min-width: 68px; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); text-align: end; }
+.person__end { display: flex; align-items: center; gap: 16px; }
+/* As wide as the menu that the others have. */
+.person__gap { width: var(--ui-sm); margin-left: -8px; }
+
+.name-row { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 4px 4px 4px 12px; }
+.name-row > .ui-icon { flex: none; min-width: 24px; color: var(--clarity-text-dim); }
+.name-row > .ui-control { flex: 1; min-width: 0; }
+
+.one-field--row { grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px; }
+/* In the middle of the field, also when words follow below it. */
+.one-field--row > .ui-icon { width: 24px; margin-top: calc((var(--ui-button-height, var(--ui-md)) - 18px) / 2); color: var(--clarity-text-dim); }
+.row-list > .one-field--row { padding: 6px 4px 6px 12px; }
+
+@media (pointer: coarse) {
+  /* A button is as tall as the field beside it. */
+  .one-field, .name-row { --ui-button-height: 44px; }
+}
+
+@media (max-width: 480px) {
+  .invite .ui-settings__control { flex-wrap: wrap; }
+  .invite .ui-settings__control > * { flex: 1 1 auto; }
+  .name-row:has(> .ui-button + .ui-button) { flex-wrap: wrap; justify-content: flex-end; padding-bottom: 8px; }
+  .name-row:has(> .ui-button + .ui-button) > .ui-control { flex-basis: 70%; }
+}
+
+/* The sheet that links a device. What stands in the place of the picture is as large as any picture gets, so nothing moves. */
+.link-device { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 16px; }
+.link-device > :is(.ui-button, .link-device__code, ul, .quiet) { justify-self: stretch; }
+.link-device__card {
+  display: grid;
+  grid-template-columns: minmax(0, auto);
+  place-content: center;
+  justify-items: center;
+  gap: 16px;
+  width: min(288px, 100%);
+  aspect-ratio: 1;
+  padding: 24px;
+  border: 1px solid var(--clarity-border);
+  border-radius: var(--clarity-card-radius);
+  text-align: center;
+  text-wrap: balance;
+}
+.link-device__card:has(.ui-qr) { padding: 0; border: 0; background: #fff; forced-color-adjust: none; }
+.link-device__card:has(> .ui-icon) { border: 0; }
+.link-device__card > .ui-icon { color: var(--clarity-green); }
+.link-device__card > p { color: var(--clarity-text-bright); font-size: 1rem; overflow-wrap: anywhere; }
+.link-device__code { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 20px; }
+/* As wide as a code before there is one. */
+.link-device__code > code { min-width: min(11ch, 100%); color: var(--clarity-text-bright); font: 500 1.75rem / 1.25 var(--ui-mono); text-align: center; user-select: all; }
+.link-device > ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.link-device li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 8px; }
+.link-device li > .ui-icon { justify-self: center; margin-top: 1px; color: var(--clarity-text-dim); }

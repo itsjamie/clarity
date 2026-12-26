@@ -14,6 +14,9 @@
 //! drop the source.
 #![allow(unsafe_code)]
 
+#[path = "still_windows.rs"]
+mod still;
+
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
@@ -49,9 +52,40 @@ pub struct CaptureSource {
     /// The primary label: "Display 1", or the window's title.
     pub name: String,
     /// The secondary label: a display's mode ("2560 × 1440 · 144 Hz ·
-    /// primary"), or the application that owns a window.
+    /// main"), or the application that owns a window.
     pub detail: String,
 }
+
+impl CaptureSource {
+    /// Whether `now` is the display or window that this entry named.
+    ///
+    /// A window may have a new title or be minimized since. Windows can give
+    /// the handle of a closed window to another application, so that must be
+    /// the same. A display must match in full: after a change of layout,
+    /// "Display 2" can be another screen.
+    pub fn is_still(&self, now: &Self) -> bool {
+        match self.target {
+            CaptureTarget::Display(_) => self == now,
+            CaptureTarget::Window(_) => {
+                self.target == now.target && self.application() == now.application()
+            }
+        }
+    }
+
+    /// The application that owns a window, if Windows would say.
+    fn application(&self) -> Option<&str> {
+        let owner = self
+            .detail
+            .strip_suffix(MINIMIZED_SUFFIX)
+            .unwrap_or(&self.detail);
+        (![MINIMIZED, UNKNOWN_OWNER].contains(&owner)).then_some(owner)
+    }
+}
+
+/// What a window's detail says when its application is not known.
+const UNKNOWN_OWNER: &str = "window";
+const MINIMIZED: &str = "minimized";
+const MINIMIZED_SUFFIX: &str = " · minimized";
 
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRequest {
@@ -114,6 +148,11 @@ impl CaptureStream {
     /// Always `None`: Windows capture has no restorable grant.
     pub fn restore_token(&self) -> Option<&str> {
         None
+    }
+
+    /// Whether its display or window still exists.
+    pub(crate) fn is_live(&self) -> bool {
+        self.target.is_live()
     }
 }
 
@@ -202,7 +241,7 @@ fn displays() -> Vec<CaptureSource> {
                 }
             };
             if primary {
-                detail.push_str(" · primary");
+                detail.push_str(" · main");
             }
             Some((primary, CaptureTarget::Display(to_bits(monitor)), detail))
         })
@@ -287,10 +326,10 @@ fn shareable_window(window: HWND, own_process: u32) -> Option<CaptureSource> {
         // window, so say so up front.
         let minimized = IsIconic(window) != 0;
         let detail = match (application, minimized) {
-            (Some(application), true) => format!("{application} · minimized"),
+            (Some(application), true) => format!("{application}{MINIMIZED_SUFFIX}"),
             (Some(application), false) => application,
-            (None, true) => "minimized".to_owned(),
-            (None, false) => "window".to_owned(),
+            (None, true) => MINIMIZED.to_owned(),
+            (None, false) => UNKNOWN_OWNER.to_owned(),
         };
         Some(CaptureSource {
             target: CaptureTarget::Window(to_bits(window)),
@@ -390,8 +429,33 @@ mod tests {
         let sources = capture_sources();
         let first = sources.first().expect("at least one display");
         assert_eq!(first.name, "Display 1");
-        assert!(first.detail.ends_with("primary"), "{}", first.detail);
+        assert!(first.detail.ends_with("main"), "{}", first.detail);
         assert_eq!(first.target, primary_display());
+    }
+
+    #[test]
+    fn a_window_stays_itself_under_a_new_title_and_a_display_must_match() {
+        let source = |target, name: &str, detail: &str| CaptureSource {
+            target,
+            name: name.into(),
+            detail: detail.into(),
+        };
+        let window = CaptureTarget::Window(7);
+        let player = source(window, "Track 1", "Player");
+        assert!(player.is_still(&player));
+        assert!(player.is_still(&source(window, "Track 2", "Player")));
+        assert!(player.is_still(&source(window, "Track 2", "Player · minimized")));
+        assert!(!player.is_still(&source(window, "Track 1", "Mail")));
+        assert!(!player.is_still(&source(window, "Track 1", "window")));
+        assert!(!player.is_still(&source(CaptureTarget::Window(8), "Track 1", "Player")));
+        let unnamed = source(window, "Console", "window");
+        assert!(unnamed.is_still(&source(window, "Console 2", "minimized")));
+        assert!(!unnamed.is_still(&player));
+
+        let display = source(CaptureTarget::Display(1), "Display 1", "primary");
+        assert!(display.is_still(&display));
+        assert!(!display.is_still(&source(CaptureTarget::Display(1), "Display 2", "primary")));
+        assert!(!display.is_still(&source(CaptureTarget::Display(2), "Display 1", "primary")));
     }
 
     #[test]

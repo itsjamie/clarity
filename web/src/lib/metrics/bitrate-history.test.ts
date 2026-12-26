@@ -1,9 +1,4 @@
-import {
-  appendBitrateSample,
-  bitrateChartCeiling,
-  bitratePeak,
-  sanitizeBitrate,
-} from './bitrate-history';
+import { appendBitrateSample, bitrateChartCeiling, bitratePeak } from './bitrate-history';
 
 describe('bitrate history', () => {
   it('keeps only samples from the trailing window', () => {
@@ -13,7 +8,7 @@ describe('bitrate history', () => {
       { bitrate: 3_000_000, sampledAt: 85_000 },
     ];
 
-    expect(appendBitrateSample(history, { bitrate: 4_000_000, sampledAt: 100_000 })).toEqual([
+    expect(appendBitrateSample(history, 4_000_000, 100_000)).toEqual([
       { bitrate: 2_000_000, sampledAt: 70_000 },
       { bitrate: 3_000_000, sampledAt: 85_000 },
       { bitrate: 4_000_000, sampledAt: 100_000 },
@@ -33,7 +28,16 @@ describe('bitrate history', () => {
   });
 
   it('normalizes unusable readings to zero', () => {
-    expect(sanitizeBitrate(-100)).toBe(0);
-    expect(sanitizeBitrate(Number.NaN)).toBe(0);
+    expect(appendBitrateSample([], -100, 1)).toEqual([{ bitrate: 0, sampledAt: 1 }]);
+    expect(appendBitrateSample([], Number.NaN, 1)).toEqual([{ bitrate: 0, sampledAt: 1 }]);
+  });
+
+  it('starts with the first rate that is known, and goes on without one', () => {
+    expect(appendBitrateSample([], undefined, 1)).toEqual([]);
+    const started = appendBitrateSample([], 2_000_000, 2);
+    expect(appendBitrateSample(started, undefined, 3)).toEqual([
+      { bitrate: 2_000_000, sampledAt: 2 },
+      { bitrate: 0, sampledAt: 3 },
+    ]);
   });
 });

@@ -221,14 +221,22 @@ async fn announce(
 }
 
 async fn create_public_room(server: &TestServer) -> CreateRoomResponse {
+    create_room(server, RoomAccessPolicy::Public, None).await
+}
+
+async fn create_room(
+    server: &TestServer,
+    access_policy: RoomAccessPolicy,
+    allowed_friend_codes: Option<Vec<String>>,
+) -> CreateRoomResponse {
     let response = reqwest::Client::new()
         .post(format!("{}/api/v1/rooms", server.base_url))
         .header("origin", &server.base_url)
         .json(&CreateRoomRequest {
             maximum_viewers: Some(4),
             expires_in_seconds: Some(3_600),
-            access_policy: Some(RoomAccessPolicy::Public),
-            allowed_friend_codes: None,
+            access_policy: Some(access_policy),
+            allowed_friend_codes,
         })
         .send()
         .await
@@ -433,6 +441,55 @@ async fn a_one_sided_add_arrives_as_a_request_and_accepting_makes_it_mutual() {
 }
 
 #[tokio::test]
+async fn a_name_reaches_friends_and_people_who_are_asked_unless_it_misleads() {
+    let server = spawn_server().await;
+    let id_a = Identity::new();
+    let id_b = Identity::new();
+    let mut a = connect_presence(&server).await;
+    let mut b = connect_presence(&server).await;
+    handshake(&mut a, &id_a, &server).await;
+    handshake(&mut b, &id_b, &server).await;
+    let named = async |socket: &mut ClientWebSocket, codes: Vec<String>, name: &str| {
+        let message = serde_json::json!({
+            "type": "presence:subscribe",
+            "protocolVersion": PROTOCOL_VERSION,
+            "codes": codes,
+            "name": name,
+        });
+        send(socket, message).await;
+    };
+    let asked = async |socket: &mut ClientWebSocket| loop {
+        if let PresenceServerMessage::Requests { codes, names, .. } = recv(socket).await {
+            let names = names.expect("this server knows names").into_iter();
+            return (codes, names.map(|known| known.name).collect::<Vec<_>>());
+        }
+    };
+    named(&mut a, vec![id_b.code()], "  Ada   L ").await;
+    assert_eq!(
+        asked(&mut b).await,
+        (vec![id_a.code()], vec!["Ada L".into()])
+    );
+    // Somebody else's code, a name that turns around what follows it and one
+    // that is too long are no names. The request stays.
+    for misleading in [id_b.code(), "\u{202e}adA".into(), "a".repeat(41)] {
+        named(&mut a, vec![id_b.code()], "Ada").await;
+        assert_eq!(asked(&mut b).await, (vec![id_a.code()], vec!["Ada".into()]));
+        named(&mut a, vec![id_b.code()], &misleading).await;
+        assert_eq!(asked(&mut b).await, (vec![id_a.code()], vec![]));
+    }
+    named(&mut a, vec![id_b.code()], "Ada").await;
+    // An older client adds back without a word about its own name.
+    subscribe(&mut b, vec![id_a.code()]).await;
+    let ada = |f: &FriendPresence| f.code == id_a.code() && f.name.as_deref() == Some("Ada");
+    wait_presence(&mut b, |f| f.online && ada(f)).await;
+    let ben = wait_presence(&mut a, |f| f.code == id_b.code() && f.online).await;
+    assert_eq!(ben.name, None);
+    // Whoever is away keeps the name.
+    drop(a);
+    wait_presence(&mut b, |f| !f.online && ada(f)).await;
+}
+
+#[tokio::test]
 async fn cancelling_an_invite_withdraws_the_request() {
     let server = spawn_server().await;
     let id_a = Identity::new();
@@ -451,6 +508,48 @@ async fn cancelling_an_invite_withdraws_the_request() {
     // A cancels: resubscribing without B withdraws the request live.
     subscribe(&mut a, Vec::new()).await;
     assert_eq!(wait_requests(&mut b).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_friends_only_room_is_shown_only_to_the_friends_it_lets_in() {
+    let server = spawn_server().await;
+    let [host, picked, other] = [(); 3].map(|()| Identity::new());
+    let mut a = connect_presence(&server).await;
+    let mut b = connect_presence(&server).await;
+    let mut c = connect_presence(&server).await;
+    handshake(&mut a, &host, &server).await;
+    handshake(&mut b, &picked, &server).await;
+    handshake(&mut c, &other, &server).await;
+    subscribe(&mut a, vec![picked.code(), other.code()]).await;
+    for friend in [&mut b, &mut c] {
+        subscribe(friend, vec![host.code()]).await;
+        wait_presence(friend, |f| f.code == host.code() && f.online).await;
+    }
+
+    let list = Some(vec![picked.code()]);
+    let room = create_room(&server, RoomAccessPolicy::FriendsOnly, list).await;
+    let _presenter = authenticate_presenter(&server, &room).await;
+    announce(
+        &mut a,
+        Some(HostedRoom {
+            room_id: room.room_id.clone(),
+            viewer_url: room.viewer_url.clone(),
+            viewer_count: 0,
+            sharing_state: SharingState::Idle,
+        }),
+        Some(room.presenter_secret.as_str()),
+    )
+    .await;
+    wait_presence(&mut b, |f| f.hosting.is_some()).await;
+
+    // The friend who was left out still hears of the host, but never of the
+    // room.
+    drop(a);
+    wait_presence(&mut c, |f| {
+        assert_eq!(f.hosting, None);
+        !f.online
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -6,17 +6,17 @@ export interface BitrateSample {
   sampledAt: number;
 }
 
+/** Adds what the rate is now. Nothing counts before the first one is known. After that, one that is
+ * not known is none. */
 export function appendBitrateSample(
   history: readonly BitrateSample[],
-  sample: BitrateSample,
-  windowMs = BITRATE_HISTORY_WINDOW_MS,
-): BitrateSample[] {
-  const cutoff = sample.sampledAt - windowMs;
-  return [...history.filter((entry) => entry.sampledAt >= cutoff), sample];
-}
-
-export function sanitizeBitrate(bitrate: number): number {
-  return Number.isFinite(bitrate) ? Math.max(0, bitrate) : 0;
+  bitrate: number | undefined,
+  sampledAt: number,
+): readonly BitrateSample[] {
+  if (bitrate === undefined && history.length === 0) return history;
+  const cutoff = sampledAt - BITRATE_HISTORY_WINDOW_MS;
+  const usable = Number.isFinite(bitrate) ? Math.max(0, bitrate!) : 0;
+  return [...history.filter((entry) => entry.sampledAt >= cutoff), { bitrate: usable, sampledAt }];
 }
 
 export function bitratePeak(samples: readonly BitrateSample[]): number {

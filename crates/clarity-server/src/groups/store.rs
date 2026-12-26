@@ -4,13 +4,15 @@ use std::{path::Path, time::Duration};
 
 mod direct;
 pub(super) mod files;
+pub(super) mod media;
 mod messages;
-use super::Online;
+mod profile;
+use super::{Online, activity::Update, device_codes::Signer};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clarity_protocol::{
-    ChannelKind, GroupChannel, GroupCommand, GroupError, GroupInvite, GroupMember, GroupReply,
-    GroupRole, GroupSnapshot, MAX_GROUP_INVITE_TTL_SECONDS, MAX_GROUP_NAME_CHARS,
-    MIN_GROUP_INVITE_TTL_SECONDS, code,
+    ChannelKind, DeviceName, GroupChannel, GroupCommand, GroupError, GroupInvite, GroupMember,
+    GroupReply, GroupRole, GroupSnapshot, InvitationPreview, MAX_GROUP_INVITE_TTL_SECONDS,
+    MAX_GROUP_NAME_CHARS, MIN_GROUP_INVITE_TTL_SECONDS, code,
 };
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -36,6 +38,10 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("attachments.sql"),
     include_str!("hidden_requests.sql"),
     include_str!("longer_messages.sql"),
+    include_str!("profiles.sql"),
+    include_str!("emoji_reactions.sql"),
+    include_str!("device_names.sql"),
+    include_str!("media.sql"),
 ];
 
 const MAX_GROUPS: usize = 128;
@@ -50,6 +56,7 @@ pub(super) struct Store(Connection, usize);
 
 pub(super) struct Commit {
     pub reply: GroupReply,
+    pub update: Option<Update>,
     pub blocks: Option<Vec<(String, String)>>,
 }
 
@@ -57,6 +64,7 @@ impl From<GroupReply> for Commit {
     fn from(reply: GroupReply) -> Self {
         Self {
             reply,
+            update: None,
             blocks: None,
         }
     }
@@ -169,26 +177,45 @@ impl Store {
                 | GroupCommand::MarkRead { .. }
                 | GroupCommand::History { .. }
                 | GroupCommand::SearchMessages { .. }
+                | GroupCommand::React { .. }
                 | GroupCommand::SetReaction { .. }
                 | GroupCommand::PostMessage { .. }
         ) {
-            let reply = messages::execute(&tx, actor, signer, command, now, self.1, None)?;
+            let carried = messages::Carried::Nothing;
+            let (reply, update) =
+                messages::execute(&tx, actor, signer, command, now, self.1, carried)?;
             tx.commit()?;
-            return Ok(reply.into());
+            return Ok(Commit {
+                update,
+                ..reply.into()
+            });
         }
         if matches!(
             command,
             GroupCommand::Block { .. } | GroupCommand::Unblock { .. } | GroupCommand::ListBlocks
         ) {
             let before = tx.total_changes();
-            let reply = personal_blocks(&tx, actor, command)?;
+            let reply = personal_blocks(&tx, actor, signer, key, command, now)?;
             // Reading the new policy is part of the write. A read failure
             // must roll back the block, so a retry cannot skip publication.
-            let blocks = (before != tx.total_changes())
-                .then(|| read_blocks(&tx))
-                .transpose()?;
+            let mut commit = Commit::from(reply);
+            if before != tx.total_changes() {
+                commit.blocks = Some(read_blocks(&tx)?);
+                // Only the account that blocks somebody may hear of it.
+                commit.update = Some(Update {
+                    channels: rows(
+                        &tx,
+                        "SELECT c.id FROM channels c JOIN members m ON m.group_id=c.group_id
+                         WHERE m.code=?1 AND c.kind='text'",
+                        [actor],
+                        |row| row.get(0),
+                    )?,
+                    by: actor.to_owned(),
+                    hidden_from: vec![],
+                });
+            }
             tx.commit()?;
-            return Ok(Commit { reply, blocks });
+            return Ok(commit);
         }
         if let GroupCommand::Recover { token } = command {
             let reply = recover(&tx, key, &token)?;
@@ -218,18 +245,41 @@ impl Store {
                 params![actor, key],
             )?;
         }
+        let left = match &command {
+            GroupCommand::Leave { group_id }
+            | GroupCommand::Kick { group_id, .. }
+            | GroupCommand::Ban { group_id, .. } => Some(group_id.clone()),
+            _ => None,
+        };
         let token = apply(&tx, actor, acting_for.map(|_| key), key, command, now)?;
+        // Reactions go with the person. Everybody sees in the roster who left.
+        let update = match left {
+            Some(group) => Some(Update {
+                channels: rows(
+                    &tx,
+                    "SELECT id FROM channels WHERE group_id=?1 AND kind='text'",
+                    [group],
+                    |row| row.get(0),
+                )?,
+                by: actor.to_owned(),
+                hidden_from: vec![Default::default()],
+            }),
+            None => None,
+        };
         let groups = snapshot(&tx, actor, signer, key, now, online)?;
         tx.commit()?;
-        Ok(match token {
+        let reply = match token {
             Some((invite_id, token)) => GroupReply::InviteCreated {
                 groups,
                 invite_id,
                 token,
             },
             None => GroupReply::Snapshot { groups },
-        }
-        .into())
+        };
+        Ok(Commit {
+            update,
+            ..reply.into()
+        })
     }
 }
 
@@ -314,6 +364,33 @@ impl Store {
     }
 }
 
+impl Store {
+    /// What an invitation shows to whoever has it, as long as it works.
+    pub(super) fn preview(&self, code: &str, now: i64) -> Result<InvitationPreview, GroupError> {
+        let preview = self.0.query_row(
+            "SELECT groups.id,groups.name,profiles.name,
+                    (SELECT count(*) FROM members WHERE group_id=groups.id)
+             FROM invites JOIN groups ON groups.id=group_id LEFT JOIN profiles ON account=issuer
+             WHERE digest=?1 AND expires_at>?2",
+            params![typed_digest(code).as_ref(), now],
+            |r| {
+                let members = r.get(3)?;
+                Ok(InvitationPreview {
+                    id: r.get(0)?,
+                    group: r.get(1)?,
+                    from: r.get(2)?,
+                    members,
+                    full: members as usize >= MAX_MEMBERS,
+                })
+            },
+        );
+        preview.map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => GroupError::InvalidInvite,
+            _ => GroupError::Unavailable,
+        })
+    }
+}
+
 // Check the signing identity as well as the account. Enumerate commands
 // explicitly so future operations must choose a delegation policy.
 fn authorize_device(
@@ -324,13 +401,17 @@ fn authorize_device(
 ) -> DbResult<()> {
     use GroupCommand::*;
     let group = match command {
-        ListDevices | LinkDevice { .. } | RevokeDevice { .. } | IssueRecovery if replacement => {
+        ListDevices | LinkDevice { .. } | IssueDeviceLink | RevokeDevice { .. } | IssueRecovery
+            if replacement =>
+        {
             return Ok(());
         }
         Create { .. }
         | Recover { .. }
+        | RedeemDeviceLink { .. }
         | IssueRecovery
         | ListDevices
+        | IssueDeviceLink
         | LinkDevice { .. }
         | RevokeDevice { .. } => {
             return Err(GroupError::Forbidden.into());
@@ -344,6 +425,7 @@ fn authorize_device(
         | LeaveVoice
         | List
         | Redeem { .. }
+        | SetProfile { .. }
         | Block { .. }
         | Unblock { .. }
         | ListBlocks => {
@@ -356,6 +438,7 @@ fn authorize_device(
         | MarkRead { group_id, .. }
         | History { group_id, .. }
         | SearchMessages { group_id, .. }
+        | React { group_id, .. }
         | SetReaction { group_id, .. }
         | PostMessage { group_id, .. }
         | JoinVoice { group_id, .. }
@@ -390,7 +473,14 @@ fn read_blocks(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     })
 }
 
-fn personal_blocks(db: &Connection, actor: &str, command: GroupCommand) -> DbResult<GroupReply> {
+fn personal_blocks(
+    db: &Connection,
+    actor: &str,
+    signer: &str,
+    key: &[u8],
+    command: GroupCommand,
+    now: i64,
+) -> DbResult<GroupReply> {
     let normalize = |code: &str| {
         code::normalize(code)
             .filter(|target| target != actor)
@@ -415,9 +505,10 @@ fn personal_blocks(db: &Connection, actor: &str, command: GroupCommand) -> DbRes
                     64,
                 )?;
                 capacity(db, "SELECT count(*) FROM blocks", [], 8192)?;
+                let seen = snapshot(db, actor, signer, key, now, &Online::default())?;
                 db.execute(
-                    "INSERT INTO blocks(account,target) VALUES(?1,?2)",
-                    [actor, &target],
+                    "INSERT INTO blocks(account,target,name) VALUES(?1,?2,?3)",
+                    params![actor, target, profile::shown(&seen, &target)],
                 )?;
             }
         }
@@ -436,6 +527,11 @@ fn personal_blocks(db: &Connection, actor: &str, command: GroupCommand) -> DbRes
             [actor],
             |row| row.get(0),
         )?,
+        names: Some(profile::kept(
+            db,
+            "SELECT target,name FROM blocks WHERE account=?1 AND name IS NOT NULL ORDER BY target",
+            [actor],
+        )?),
     })
 }
 
@@ -447,17 +543,23 @@ fn decode_key(value: &str) -> DbResult<[u8; 32]> {
         .map_err(|_| GroupError::Invalid.into())
 }
 
+/// The digest of an invitation or recovery code as somebody typed or pasted
+/// it. The codes are lower-case hex, and a phone likes to start with a capital.
+fn typed_digest(code: &str) -> impl AsRef<[u8]> + use<> {
+    Sha256::digest(code.trim().to_ascii_lowercase().as_bytes())
+}
+
 /// Redemption, authority rotation and revocation share the caller's
 /// immediate transaction. The signer still has its own separate account.
 fn recover(db: &Connection, key: &[u8], token: &str) -> DbResult<GroupReply> {
-    let digest = Sha256::digest(token.as_bytes());
+    let digest = typed_digest(token);
     let (account, public_key) = db
         .query_row(
             "SELECT account, public_key FROM recovery_tokens JOIN identities ON account=code
          WHERE digest=?1 AND public_key<>?2
            AND NOT EXISTS (SELECT 1 FROM primary_replacements p
                            WHERE p.account=recovery_tokens.account AND p.signer=?2)",
-            params![digest.as_slice(), key],
+            params![digest.as_ref(), key],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, [u8; 32]>(1)?)),
         )
         .optional()?
@@ -490,9 +592,7 @@ fn devices(
     key: &[u8],
     command: GroupCommand,
 ) -> DbResult<GroupReply> {
-    if !exists(db, "SELECT 1 FROM members WHERE code=?1", [actor])? {
-        return Err(GroupError::Forbidden.into());
-    }
+    in_any_group(db, actor)?;
     match command {
         GroupCommand::IssueRecovery => {
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -506,27 +606,9 @@ fn devices(
         }
         GroupCommand::ListDevices => (),
         GroupCommand::LinkDevice { public_key } => {
-            let device = decode_key(&public_key)?;
-            if device == key || code::encode(&device) == actor {
-                return Err(GroupError::Invalid.into());
-            }
-            if exists(
-                db,
-                "SELECT 1 FROM device_grants WHERE account=?1 AND device_key=?2",
-                params![actor, device],
-            )? {
+            if !grant(db, actor, key, &decode_key(&public_key)?)? {
                 return Err(GroupError::Conflict.into());
             }
-            capacity(
-                db,
-                "SELECT count(*) FROM device_grants WHERE account=?1",
-                [actor],
-                MAX_DEVICES,
-            )?;
-            db.execute(
-                "INSERT INTO device_grants(account,device_key) VALUES(?1,?2)",
-                params![actor, device],
-            )?;
         }
         GroupCommand::RevokeDevice { public_key } => {
             let device = decode_key(&public_key)?;
@@ -537,14 +619,144 @@ fn devices(
         }
         _ => return Err(GroupError::Invalid.into()),
     }
-    let mut public_keys = rows(
+    let mut linked = rows(
         db,
-        "SELECT device_key FROM device_grants WHERE account=?1",
+        "SELECT device_key,name FROM device_grants WHERE account=?1",
         [actor],
-        |r| Ok(STANDARD.encode(r.get::<_, [u8; 32]>(0)?)),
+        |r| {
+            let public_key = STANDARD.encode(r.get::<_, [u8; 32]>(0)?);
+            Ok((public_key, r.get::<_, Option<String>>(1)?))
+        },
     )?;
-    public_keys.sort_unstable();
-    Ok(GroupReply::Devices { public_keys })
+    linked.sort_unstable();
+    let public_keys = linked.iter().map(|(key, _)| key.clone()).collect();
+    let names = linked
+        .into_iter()
+        .filter_map(|(public_key, name)| {
+            Some(DeviceName {
+                public_key,
+                name: name?,
+            })
+        })
+        .collect();
+    Ok(GroupReply::Devices {
+        public_keys,
+        names: Some(names),
+        // The worker knows the codes.
+        link: None,
+    })
+}
+
+fn in_any_group(db: &Connection, account: &str) -> DbResult<()> {
+    if !exists(db, "SELECT 1 FROM members WHERE code=?1", [account])? {
+        return Err(GroupError::Forbidden.into());
+    }
+    Ok(())
+}
+
+/// Let a device act for the account, as the device `key` asks. False if it
+/// could already.
+fn grant(db: &Connection, account: &str, key: &[u8], device: &[u8; 32]) -> DbResult<bool> {
+    if device == key || code::encode(device) == account {
+        return Err(GroupError::Invalid.into());
+    }
+    if linked(db, account, device)? {
+        return Ok(false);
+    }
+    capacity(
+        db,
+        "SELECT count(*) FROM device_grants WHERE account=?1",
+        [account],
+        MAX_DEVICES,
+    )?;
+    db.execute(
+        "INSERT INTO device_grants(account,device_key) VALUES(?1,?2)",
+        params![account, device],
+    )?;
+    Ok(true)
+}
+
+fn linked(db: &Connection, account: &str, device: &[u8; 32]) -> DbResult<bool> {
+    exists(
+        db,
+        "SELECT 1 FROM device_grants WHERE account=?1 AND device_key=?2",
+        params![account, device],
+    )
+}
+
+/// The account that this signer may link devices to.
+fn may_link(db: &Connection, signer: &Signer) -> DbResult<String> {
+    let account = principal(
+        db,
+        &code::encode(&signer.key),
+        &signer.key,
+        signer.acting_for.as_deref(),
+        &GroupCommand::IssueDeviceLink,
+    )?;
+    in_any_group(db, &account)?;
+    Ok(account)
+}
+
+/// Link a device that sent a code of the `issuer`. One that has access already
+/// gets the same answer, and without a new name it keeps its last one.
+fn link_by_code(
+    db: &Connection,
+    issuer: &Signer,
+    device: &[u8; 32],
+    name: &str,
+) -> DbResult<GroupReply> {
+    let account = may_link(db, issuer)?;
+    if *device != issuer.key && code::encode(device) == account {
+        // This device had the account until a recovery replaced it. `Invalid`
+        // would tell it that the code is its own.
+        return Err(GroupError::Forbidden.into());
+    }
+    grant(db, &account, &issuer.key, device)?;
+    let name = clarity_protocol::profile::shareable(name);
+    if !name.is_empty() {
+        db.execute(
+            "UPDATE device_grants SET name=?3 WHERE account=?1 AND device_key=?2",
+            params![account, device, name],
+        )?;
+    }
+    let owner = profile::current(db, &account)?;
+    Ok(GroupReply::DeviceLinked {
+        public_key: issuer.account(),
+        name: (!owner.is_empty()).then_some(owner),
+    })
+}
+
+/// What the codes for devices need. The `issuer` is the device that made one.
+impl Store {
+    /// Whether the issuer may link devices, and `device` is still one of them.
+    pub(super) fn check_link(
+        &self,
+        issuer: &Signer,
+        device: Option<&[u8; 32]>,
+    ) -> Result<(), GroupError> {
+        let account = may_link(&self.0, issuer)?;
+        if let Some(device) = device
+            && !linked(&self.0, &account, device)?
+        {
+            return Err(GroupError::Forbidden);
+        }
+        Ok(())
+    }
+
+    pub(super) fn link_by_code(
+        &mut self,
+        issuer: &Signer,
+        device: &[u8; 32],
+        name: &str,
+    ) -> Result<GroupReply, GroupError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(Failure::from)?;
+        let reply = link_by_code(&tx, issuer, device, name)?;
+        tx.commit().map_err(Failure::from)?;
+        Ok(reply)
+    }
 }
 
 // Don't expose SQL, paths, codes or credentials through errors or logs.
@@ -555,6 +767,11 @@ type DbResult<T> = Result<T, Failure>;
 impl From<GroupError> for Failure {
     fn from(value: GroupError) -> Self {
         Self(value)
+    }
+}
+impl From<Failure> for GroupError {
+    fn from(value: Failure) -> Self {
+        value.0
     }
 }
 impl From<rusqlite::Error> for Failure {
@@ -605,6 +822,7 @@ fn member(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
     };
     Ok(GroupMember {
         code: row.get(0)?,
+        name: Some(row.get(4)?),
         role,
         blocked: row.get(3)?,
         online: false,
@@ -614,7 +832,7 @@ fn member(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupMember> {
 
 fn role(db: &Connection, group: &str, actor: &str) -> DbResult<GroupRole> {
     db.query_row(
-        "SELECT code,code=owner,moderator,0 FROM members JOIN groups ON id=group_id
+        "SELECT code,code=owner,moderator,0,'' FROM members JOIN groups ON id=group_id
          WHERE group_id=?1 AND code=?2 AND NOT EXISTS (SELECT 1 FROM direct_spaces WHERE id=?1)",
         [group, actor],
         member,
@@ -699,6 +917,7 @@ fn apply(
         | MarkRead { .. }
         | History { .. }
         | SearchMessages { .. }
+        | React { .. }
         | SetReaction { .. }
         | PostMessage { .. }
         | JoinVoice { .. }
@@ -724,6 +943,7 @@ fn apply(
         EraseArchive { id } => direct::erase(db, actor, &code::encode(key), &id)?,
         DismissDirect { id } => direct::dismiss(db, actor, &code::encode(key), &id)?,
         List => (),
+        SetProfile { name } => profile::set(db, actor, &name)?,
         SetPresence {
             group_id,
             visible,
@@ -757,6 +977,8 @@ fn apply(
         | Recover { .. }
         | ListDevices
         | LinkDevice { .. }
+        | IssueDeviceLink
+        | RedeemDeviceLink { .. }
         | RevokeDevice { .. } => {
             return Err(GroupError::Invalid.into());
         }
@@ -904,11 +1126,11 @@ fn apply(
             return Ok(Some((invite_id, token)));
         }
         Redeem { token } => {
-            let digest = Sha256::digest(token.as_bytes());
+            let digest = typed_digest(&token);
             let group: String = db
                 .query_row(
                     "SELECT group_id FROM invites WHERE digest=?1 AND expires_at>?2",
-                    params![digest.as_slice(), now],
+                    params![digest.as_ref(), now],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -928,7 +1150,7 @@ fn apply(
                 return Err(GroupError::Conflict.into());
             }
             join(db, &group, actor)?;
-            db.execute("DELETE FROM invites WHERE digest=?1", [digest.as_slice()])?;
+            db.execute("DELETE FROM invites WHERE digest=?1", [digest.as_ref()])?;
         }
         RevokeInvite {
             group_id,
@@ -959,7 +1181,8 @@ fn remove(db: &Connection, group: &str, actor: &str, target: &str, ban: bool) ->
             MAX_BANS,
         )?;
         db.execute(
-            "INSERT INTO bans(group_id,code) VALUES(?1,?2)",
+            "INSERT INTO bans(group_id,code,name)
+             VALUES(?1,?2,(SELECT name FROM profiles WHERE account=?2))",
             [group, target],
         )?;
         db.execute(
@@ -1021,6 +1244,7 @@ fn snapshot(
                     unread: None,
                     mentions: None,
                     alert_revision: None,
+                    activity: None,
                     notification_mode: None,
                 })
             },
@@ -1033,7 +1257,8 @@ fn snapshot(
         let mut members = rows(
             db,
             "SELECT code,code=owner,moderator,
-                EXISTS(SELECT 1 FROM blocks WHERE account=?2 AND target=members.code)
+                EXISTS(SELECT 1 FROM blocks WHERE account=?2 AND target=members.code),
+                coalesce((SELECT name FROM profiles WHERE account=members.code),'')
              FROM members JOIN groups ON id=group_id
              WHERE group_id=?1 ORDER BY members.rowid",
             [id.as_str(), actor],
@@ -1073,6 +1298,7 @@ fn snapshot(
         let mut group = GroupSnapshot {
             direct: None,
             voice_enabled: None,
+            media: None,
             show_presence: consent.is_some(),
             show_voice: consent,
             id,
@@ -1080,7 +1306,9 @@ fn snapshot(
             channels,
             members,
             bans: vec![],
+            ban_names: None,
             invites: vec![],
+            gifs: None,
         };
         if can_manage {
             group.bans = rows(
@@ -1089,6 +1317,11 @@ fn snapshot(
                 [&group.id],
                 |r| r.get(0),
             )?;
+            group.ban_names = Some(profile::kept(
+                db,
+                "SELECT code,name FROM bans WHERE group_id=?1 AND name IS NOT NULL ORDER BY code",
+                [&group.id],
+            )?);
             group.invites = rows(
                 db,
                 "SELECT id,expires_at FROM invites WHERE group_id=?1 AND expires_at>?2
@@ -1609,6 +1842,31 @@ mod tests {
     }
 
     #[test]
+    fn a_code_typed_with_capitals_or_pasted_with_spaces_still_works() {
+        let mut db = Store::memory();
+        let id = db.create();
+        let token = db.invite(1, &id);
+        let typed = format!(" {}\n", token.to_uppercase());
+        db.act(
+            2,
+            Redeem {
+                token: typed.clone(),
+            },
+        )
+        .unwrap();
+        // It still works only once, however it is written.
+        for token in [typed, token] {
+            assert_eq!(db.act(3, Redeem { token }), Err(GroupError::InvalidInvite));
+        }
+        let GroupReply::RecoveryIssued { token } = db.act(1, IssueRecovery).unwrap() else {
+            panic!()
+        };
+        let token = token.to_uppercase();
+        let recovered = GroupReply::Recovered { public_key: key(1) };
+        assert_eq!(db.act(2, Recover { token }), Ok(recovered));
+    }
+
+    #[test]
     fn recovery_replaces_only_account_authority_and_survives_restart() {
         let path = std::env::temp_dir().join(format!("clarity-{}.sqlite", Uuid::new_v4()));
         let mut db = Store::open(&path).unwrap();
@@ -1806,12 +2064,14 @@ mod tests {
         let before = vec![GroupSnapshot {
             direct: None,
             voice_enabled: None,
+            media: None,
             id: id.clone(),
             name: "Existing".into(),
             show_presence: false,
             show_voice: None,
             members: vec![GroupMember {
                 code: identity(1),
+                name: Some(String::new()),
                 role: GroupRole::Owner,
                 blocked: false,
                 online: false,
@@ -1819,21 +2079,25 @@ mod tests {
             }],
             channels: vec![],
             bans: vec![],
+            ban_names: Some(vec![]),
             invites: vec![],
+            gifs: None,
         }];
         drop(old);
 
         let mut db = Store::open(&path).unwrap();
         assert_eq!(
-            db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
                 .unwrap(),
-            17
+            MIGRATIONS.len()
         );
         assert_eq!(db.groups(1), before);
         assert_eq!(
             db.act(1, link(2)),
             Ok(GroupReply::Devices {
-                public_keys: vec![key(2)]
+                public_keys: vec![key(2)],
+                names: Some(vec![]),
+                link: None,
             })
         );
         drop(db);
@@ -1861,7 +2125,9 @@ mod tests {
         assert_eq!(
             db.act(1, RevokeDevice { public_key: key(2) }),
             Ok(GroupReply::Devices {
-                public_keys: vec![]
+                public_keys: vec![],
+                names: Some(vec![]),
+                link: None,
             })
         );
         assert_eq!(db.delegated(2, 1, List), Err(GroupError::Forbidden));
@@ -1884,6 +2150,11 @@ mod tests {
         assert_eq!(db.delegated(3, 1, List), Err(GroupError::Forbidden));
         for command in [
             link(4),
+            IssueDeviceLink,
+            RedeemDeviceLink {
+                code: "K7QM4RTX9P".into(),
+                name: None,
+            },
             ListDevices,
             RevokeDevice { public_key: key(2) },
             Create {
@@ -1994,7 +2265,7 @@ mod tests {
         // SQLite accepts invalid UTF-8 cast to TEXT. Force a failure reading
         // another account's row when constructing the policy for presence.
         db.0.execute(
-            "INSERT INTO blocks VALUES(?1,CAST(x'ff313233343536373839303132' AS TEXT))",
+            "INSERT INTO blocks(account,target) VALUES(?1,CAST(x'ff313233343536373839303132' AS TEXT))",
             [identity(2)],
         )
         .unwrap();
@@ -2005,7 +2276,8 @@ mod tests {
         assert_eq!(
             db.act(1, ListBlocks),
             Ok(GroupReply::Blocks {
-                codes: vec![identity(2)]
+                codes: vec![identity(2)],
+                names: Some(vec![]),
             })
         );
     }
@@ -2029,7 +2301,10 @@ mod tests {
         assert_eq!(db.blocks().unwrap().len(), 64);
         assert_eq!(
             db.act(2, ListBlocks),
-            Ok(GroupReply::Blocks { codes: vec![] })
+            Ok(GroupReply::Blocks {
+                codes: vec![],
+                names: Some(vec![]),
+            })
         );
         assert_eq!(
             db.act(1, Block { code: identity(67) }),
@@ -2061,7 +2336,11 @@ mod tests {
         keys.sort();
         assert_eq!(
             db.act(1, ListDevices),
-            Ok(GroupReply::Devices { public_keys: keys })
+            Ok(GroupReply::Devices {
+                public_keys: keys,
+                names: Some(vec![]),
+                link: None,
+            })
         );
         assert_eq!(db.act(1, link(2)), Err(GroupError::Conflict));
         assert_eq!(db.act(1, link(10)), Err(GroupError::LimitReached));
@@ -2140,7 +2419,8 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        db.0.execute_batch("PRAGMA user_version=18").unwrap();
+        db.0.execute_batch(&format!("PRAGMA user_version={}", MIGRATIONS.len() + 1))
+            .unwrap();
         drop(db);
         assert!(Store::open(&path).is_err());
         std::fs::remove_file(path).unwrap();
@@ -2410,6 +2690,35 @@ mod tests {
         assert_eq!(db.act(1, invite.clone()), Err(GroupError::LimitReached));
         db.execute(&identity(1), &[1; 32], invite, 160).unwrap();
         assert_eq!(db.groups(1)[0].invites.len(), 1);
+    }
+
+    #[test]
+    fn an_invitation_tells_a_full_group_from_somebody_in_too_many() {
+        let mut db = Store::memory();
+        let id = db.create();
+        for n in 2..=MAX_MEMBERS as u8 {
+            db.add(n, &id);
+        }
+        let token = db.invite(1, &id);
+        let redeem = Redeem {
+            token: token.clone(),
+        };
+        let shown = |db: &Store| {
+            let preview = db.preview(&token, 100).unwrap();
+            assert_eq!(preview.id, id);
+            (preview.members, preview.full)
+        };
+        assert_eq!(db.act(33, redeem.clone()), Err(GroupError::LimitReached));
+        assert_eq!(shown(&db), (32, true));
+        let group_id = id.clone();
+        db.act(2, Leave { group_id }).unwrap();
+        for _ in 0..MAX_MEMBERSHIPS {
+            let name = "Another".into();
+            db.act(33, Create { name }).unwrap();
+        }
+        assert_eq!(db.act(33, redeem.clone()), Err(GroupError::LimitReached));
+        assert_eq!(shown(&db), (31, false));
+        db.act(34, redeem).unwrap();
     }
 
     #[test]

@@ -1,0 +1,1546 @@
+/*
+ * The kit in src/components/ui. Every class starts with `ui-`, and only the kit uses them.
+ * Tokens are in index.css, which also puts this file in a layer below the screens' own rules.
+ */
+
+/* Shared parts */
+
+.ui-icon {
+  display: block;
+  flex: none;
+}
+
+/* Everything on the top layer: menus, popovers, tooltips and dialogs. In the page they are children
+ * of whatever opened them, so they start over with all that text and pointer style they would
+ * inherit from there. */
+.ui-layer {
+  --ui-fill: color-mix(in oklab, var(--clarity-raised), white 9%);
+
+  color: var(--clarity-text);
+  font: 400 var(--ui-text-control) / 1.45 var(--ui-font);
+  font-variant-numeric: normal;
+  letter-spacing: normal;
+  text-align: start;
+  text-indent: 0;
+  text-transform: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: default;
+  pointer-events: auto;
+  user-select: auto;
+  visibility: visible;
+}
+
+@keyframes ui-appear {
+  from {
+    opacity: 0;
+    translate: var(--ui-from-x, 0) var(--ui-from-y, 0);
+  }
+}
+
+.ui-spinner {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+}
+
+.ui-spinner svg { animation: ui-spin 900ms linear infinite; }
+
+@keyframes ui-spin {
+  to { rotate: 1turn; }
+}
+
+/* It is the only sign that something is running, so it slows down but does not stop. */
+@media (prefers-reduced-motion: reduce) {
+  .ui-spinner svg {
+    animation-duration: 2.4s !important;
+    animation-iteration-count: infinite !important;
+  }
+}
+
+.ui-skeleton {
+  position: relative;
+  display: grid;
+  gap: 4px;
+}
+
+.ui-skeleton__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  animation: ui-breathe 1.6s ease-in-out infinite alternate;
+}
+
+.ui-skeleton__avatar {
+  flex: none;
+  border-radius: 28%;
+  background: var(--ui-press);
+}
+
+.ui-skeleton__line {
+  width: 72%;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--ui-press);
+}
+
+.ui-skeleton__row:nth-child(3n) .ui-skeleton__line { width: 48%; }
+.ui-skeleton__row:nth-child(3n + 1) .ui-skeleton__line { width: 60%; }
+
+@keyframes ui-breathe {
+  to { opacity: 0.5; }
+}
+
+/* Two texts in one cell, which start at the same place. The first keeps its room while the second
+   shows, so nothing moves when they change over. It never makes room for a longer second one,
+   because then it would stand off center. */
+.ui-swap { display: inline-grid; text-align: start; }
+.ui-swap > span { grid-area: 1 / 1; }
+.ui-swap[data-shown="first"] > :last-child { display: none; }
+.ui-swap[data-shown="second"] > :first-child { visibility: hidden; }
+
+.ui-keys {
+  display: inline-flex;
+  flex: none;
+  gap: 3px;
+}
+
+.ui-keys kbd {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--ui-press);
+  color: var(--clarity-text);
+  font: 500 0.6875rem / 18px var(--ui-font);
+  text-align: center;
+}
+
+/* Buttons */
+
+.ui-button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  height: var(--ui-button-height, var(--ui-md));
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--clarity-control-radius);
+  background: transparent;
+  color: var(--clarity-text-bright);
+  font-size: var(--ui-text-control);
+  font-weight: 500;
+  line-height: 1.3;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+}
+
+.ui-button--sm {
+  gap: 6px;
+  height: var(--ui-sm);
+  padding: 0 10px;
+  font-size: var(--ui-text-secondary);
+}
+
+.ui-button--lg {
+  height: var(--ui-lg);
+  padding: 0 16px;
+}
+
+.ui-button--full { width: 100%; }
+
+/* An icon is lighter than a word, so the same padding looks wider on its side. */
+.ui-button:not(.ui-icon-button):has(> .ui-icon:first-child) { padding-left: 10px; }
+.ui-button--lg:not(.ui-icon-button):has(> .ui-icon:first-child) { padding-left: 14px; }
+
+.ui-button__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ui-button__end {
+  margin-right: -4px;
+  color: var(--clarity-text-muted);
+}
+
+.ui-button__busy {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+/* Still read out, which `visibility` would prevent. */
+.ui-button__busy + .ui-button__label { opacity: 0; }
+
+/* Dark words on a bright fill look thinner than light words on a dark one. */
+.ui-button--primary,
+.ui-button--danger-solid { font-weight: 600; }
+
+.ui-button--primary {
+  background: var(--clarity-accent);
+  color: var(--clarity-on-accent);
+}
+
+.ui-button--neutral {
+  border-color: var(--clarity-border);
+  background: var(--ui-fill);
+}
+
+.ui-button--ghost { color: var(--clarity-text); }
+
+.ui-button--live {
+  background: var(--ui-green-wash);
+  color: var(--clarity-green);
+}
+
+.ui-button--danger {
+  background: var(--ui-red-wash);
+  color: var(--ui-red-text);
+}
+
+.ui-button--danger-solid {
+  background: var(--clarity-red);
+  color: var(--clarity-page);
+}
+
+/* Nothing lights up while it is off. An icon button still meets the pointer then, for its tooltip.
+ * `:where` keeps the weight of the selectors as it is. */
+@media (hover: hover) {
+  .ui-button:where(:not([aria-disabled="true"])):hover { background: var(--ui-hover); color: var(--clarity-text-bright); }
+  .ui-button--primary:where(:not([aria-disabled="true"])):hover {
+    background: color-mix(in oklab, var(--clarity-accent), white 14%);
+    color: var(--clarity-on-accent);
+  }
+  .ui-button--neutral:where(:not([aria-disabled="true"])):hover {
+    border-color: var(--clarity-border-strong);
+    background: color-mix(in oklab, var(--ui-fill), white 6%);
+  }
+  .ui-button--live:where(:not([aria-disabled="true"])):hover {
+    background: color-mix(in oklab, var(--clarity-green) 22%, transparent);
+    color: var(--clarity-green);
+  }
+  .ui-button--danger:where(:not([aria-disabled="true"])):hover {
+    background: color-mix(in oklab, var(--clarity-red) 24%, transparent);
+    color: var(--ui-red-text);
+  }
+  .ui-button--danger-solid:where(:not([aria-disabled="true"])):hover {
+    background: color-mix(in oklab, var(--clarity-red), white 14%);
+    color: var(--clarity-page);
+  }
+}
+
+.ui-button:where(:not([aria-disabled="true"])):active { background: var(--ui-press); }
+.ui-button--primary:where(:not([aria-disabled="true"])):active { background: color-mix(in oklab, var(--clarity-accent), black 10%); }
+.ui-button--neutral:where(:not([aria-disabled="true"])):active { background: color-mix(in oklab, var(--ui-fill), white 12%); }
+.ui-button--live:where(:not([aria-disabled="true"])):active { background: color-mix(in oklab, var(--clarity-green) 30%, transparent); }
+.ui-button--danger:where(:not([aria-disabled="true"])):active { background: color-mix(in oklab, var(--clarity-red) 32%, transparent); }
+.ui-button--danger-solid:where(:not([aria-disabled="true"])):active { background: color-mix(in oklab, var(--clarity-red), black 10%); }
+
+/* Its menu or popover is open. */
+.ui-button[aria-expanded="true"]:not(.ui-button--primary) {
+  background: var(--ui-press);
+  color: var(--clarity-text-bright);
+}
+
+.ui-button[aria-pressed="true"]:not(.ui-button--danger) {
+  border-color: transparent;
+  background: var(--clarity-accent-dim);
+  color: var(--clarity-accent-text);
+}
+
+@media (hover: hover) {
+  .ui-button[aria-pressed="true"]:not(.ui-button--danger):where(:not([aria-disabled="true"])):hover {
+    background: color-mix(in oklab, var(--clarity-accent) 24%, transparent);
+  }
+}
+
+.ui-button:is(:disabled, [aria-disabled="true"]) { cursor: default; }
+.ui-button:is(:disabled, [aria-disabled="true"]:not(.ui-icon-button)) { pointer-events: none; }
+
+.ui-button:is(:disabled, [aria-disabled="true"]):not([aria-busy="true"], :focus-visible) { opacity: 0.45; }
+
+/* The same look from a veil, because a fade of the whole button would take its focus ring along. */
+.ui-button[aria-disabled="true"]:not([aria-busy="true"]):focus-visible::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  background: color-mix(in oklab, var(--clarity-window) 55%, transparent);
+}
+
+.ui-icon-button {
+  flex: none;
+  width: var(--ui-md);
+  height: var(--ui-md);
+  padding: 0;
+}
+
+.ui-icon-button--sm { width: var(--ui-sm); height: var(--ui-sm); }
+.ui-icon-button--lg { width: 44px; height: 44px; border-radius: var(--clarity-card-radius); }
+.ui-icon-button.ui-button--ghost { color: var(--clarity-text-muted); }
+
+@media (hover: hover) {
+  .ui-icon-button.ui-button--ghost:where(:not([aria-disabled="true"])):hover { color: var(--clarity-text-bright); }
+}
+
+/* On the icon's shoulder, whatever the size of the button. */
+.ui-icon-button__badge {
+  position: absolute;
+  bottom: calc(50% + 1px);
+  left: calc(50% + 2px);
+}
+
+/* Small things that say something */
+
+/* What holds a badge or a state takes no room while that shows nothing, as a badge of zero does. */
+:is(.ui-icon-button__badge, .ui-nav-row__status, .ui-nav-row__badge, .ui-pane-header__status, .ui-tabs__badge):empty {
+  display: none;
+}
+
+/* The line heights of badges and pills leave whole pixels above and below. With half of one the
+ * browser rounds, and the text sits visibly high. */
+.ui-badge {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  line-height: 0.875rem;
+}
+
+.ui-badge--unread { background: var(--clarity-text-bright); color: var(--clarity-page); }
+.ui-badge--mention { background: var(--clarity-red); color: var(--clarity-page); }
+.ui-badge--room { padding: 0; background: var(--clarity-green); color: var(--clarity-page); }
+.ui-badge--room > .ui-icon { stroke-width: 2.2; }
+.ui-badge--dot {
+  min-width: 8px;
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  background: var(--clarity-text-bright);
+}
+
+/* The red dot before something that is being recorded. Its text says the same. */
+.ui-recording::before {
+  content: "";
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--clarity-red);
+  animation: ui-breathe 900ms ease-in-out infinite alternate;
+  forced-color-adjust: none;
+}
+
+.ui-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 10px;
+  background: var(--ui-press);
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-caption);
+  font-weight: 500;
+  line-height: 0.875rem;
+  white-space: nowrap;
+}
+
+.ui-pill--live {
+  height: 18px;
+  padding: 1px 6px 0;
+  border-radius: 9px;
+  background: var(--clarity-green);
+  color: var(--clarity-page);
+  font-size: 0.65625rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 0.8125rem;
+}
+.ui-pill--success { background: var(--ui-green-wash); color: var(--clarity-green); }
+.ui-pill--warning { background: var(--ui-amber-wash); color: var(--clarity-amber); }
+.ui-pill--danger { background: var(--ui-red-wash); color: var(--ui-red-text); }
+.ui-pill--accent { background: var(--clarity-accent-dim); color: var(--clarity-accent-text); }
+
+.ui-status-icon {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: var(--clarity-text-dim);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-status-icon--warning { color: var(--clarity-amber); }
+
+.ui-avatar {
+  --dot: clamp(8px, var(--ui-avatar-size) * 0.28, 14px);
+
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: var(--ui-avatar-size);
+  height: var(--ui-avatar-size);
+  border-radius: 28%;
+  user-select: none;
+}
+
+.ui-avatar__tile {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: oklch(1 0 0 / 0.11);
+  color: var(--clarity-text-bright);
+  font-size: calc(var(--ui-avatar-size) * 0.42);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.ui-avatar--neutral > .ui-avatar__tile { color: var(--clarity-text-muted); }
+.ui-avatar--live > .ui-avatar__tile { background: var(--ui-green-wash); color: var(--clarity-green); }
+.ui-avatar--accent > .ui-avatar__tile { background: var(--clarity-accent); color: var(--clarity-on-accent); }
+
+/* The dot sits in a hole, so whatever is behind the avatar shows as a ring around it. */
+.ui-avatar[data-presence] .ui-avatar__tile {
+  --at: calc(100% - var(--dot) / 2 + 2px);
+
+  mask: radial-gradient(circle at var(--at) var(--at), transparent calc(var(--dot) / 2 + 1.5px), #000 calc(var(--dot) / 2 + 2px));
+}
+
+.ui-avatar__dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: var(--dot);
+  height: var(--dot);
+  border: 2px solid var(--clarity-text-dim);
+  border-radius: 50%;
+}
+
+.ui-avatar[data-presence="online"] .ui-avatar__dot {
+  border: 0;
+  background: var(--clarity-green);
+}
+
+.ui-avatar[data-speaking] {
+  outline: 2px solid var(--clarity-green);
+  outline-offset: 2px;
+}
+
+/* Menus, popovers and tooltips */
+
+.ui-popup {
+  position: fixed;
+  inset: auto;
+  max-width: calc(100vw - 16px);
+  margin: 0;
+  padding: 4px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--clarity-border-strong);
+  border-radius: var(--clarity-card-radius);
+  background: var(--clarity-raised);
+  box-shadow: var(--ui-shadow);
+  animation: ui-appear 120ms ease-out;
+}
+
+.ui-popup[data-side="bottom"] { --ui-from-y: -4px; }
+.ui-popup[data-side="top"] { --ui-from-y: 4px; }
+.ui-popup[data-side="right"] { --ui-from-x: -4px; }
+.ui-popup[data-side="left"] { --ui-from-x: 4px; }
+
+.ui-menu {
+  width: max-content;
+  min-width: 184px;
+  max-width: min(320px, calc(100vw - 16px));
+}
+
+.ui-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--ui-md);
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--clarity-text-bright);
+  font-size: var(--ui-text-control);
+  line-height: 1.3;
+  text-align: start;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.ui-menu__item > .ui-icon { color: var(--clarity-text-muted); }
+.ui-menu__item:focus { background: var(--ui-press); }
+.ui-menu__item:focus > .ui-icon { color: inherit; }
+.ui-menu__item:focus-visible { outline-offset: -2px; }
+.ui-menu__label { flex: 1; min-width: 0; }
+.ui-menu__note { color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+
+.ui-menu__item > .ui-menu__check {
+  margin-right: -2px;
+  color: var(--clarity-accent);
+  visibility: hidden;
+}
+.ui-menu__item[aria-checked="true"] > .ui-menu__check { visibility: visible; color: var(--clarity-accent); }
+
+.ui-menu__item--danger,
+.ui-menu__item--danger > .ui-icon { color: var(--ui-red-text); }
+.ui-menu__item--danger:focus { background: var(--ui-red-wash); }
+
+.ui-menu__item[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ui-menu__row { display: flex; gap: 2px; }
+.ui-menu__row > .ui-menu__item { flex: 1; justify-content: center; min-width: 36px; min-height: 36px; padding: 0; font-size: 1.125rem; }
+.ui-menu__row .ui-menu__label { flex: none; line-height: 1; }
+.ui-menu__row .ui-menu__check { display: none; }
+.ui-menu__row > .ui-menu__item[aria-checked="true"] { background: var(--clarity-accent-dim); box-shadow: inset 0 0 0 1px var(--clarity-accent); }
+
+.ui-menu__heading {
+  display: block;
+  padding: 8px 10px 4px;
+  color: var(--clarity-text-dim);
+  font-size: var(--ui-text-caption);
+  font-weight: 500;
+}
+
+.ui-menu__separator {
+  height: 1px;
+  margin: 4px 10px;
+  background: var(--clarity-border);
+}
+
+.ui-popover {
+  width: var(--ui-popover-width);
+  padding: 16px;
+}
+
+/* A panel to search and pick from. The list gets what the other rows leave. */
+.ui-picker {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+/* What is in it can ask how tall it is. Without a search it is as tall as its list. */
+.ui-picker:has(> .ui-picker__search) { container: picker / size; }
+
+.ui-picker__search { flex: none; padding: 8px 8px 0; }
+.ui-picker__list { flex: 1; min-height: 0; margin: 8px 0 0 8px; overflow: hidden auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.ui-picker__cells { position: relative; min-height: 100%; }
+.ui-picker__list:first-child { margin-top: 0; }
+.ui-picker__cells [data-cell] { position: absolute; }
+/* A line outside of the first cell would be cut off. */
+.ui-picker__cells [data-cell]:focus-visible { outline-offset: -2px; }
+
+.ui-picker__foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-top: 1px solid var(--clarity-border);
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-secondary);
+}
+
+/* In a very low window the list needs the room more. */
+@container picker (max-height: 260px) {
+  .ui-picker__foot { display: none; }
+}
+
+/* On a phone it takes the keyboard's place. A keyboard for its own search pushes it up. */
+.ui-picker[data-docked] {
+  inset: auto 0 0;
+  width: 100%;
+  max-width: none;
+  height: var(--ui-dock);
+  padding-bottom: env(safe-area-inset-bottom);
+  border-width: 1px 0 0;
+  border-radius: var(--clarity-sheet-radius) var(--clarity-sheet-radius) 0 0;
+}
+.ui-picker[data-docked]:has(input:focus) { bottom: calc(100dvh - var(--visible-top, 0px) - var(--visible-height, 100dvh)); }
+
+.ui-tooltip {
+  position: fixed;
+  inset: auto;
+  max-width: min(280px, calc(100vw - 16px));
+  margin: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--clarity-border-strong);
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-raised);
+  box-shadow: 0 4px 16px oklch(0 0 0 / 0.36);
+  color: var(--clarity-text-bright);
+  font-size: var(--ui-text-secondary);
+  font-weight: 500;
+  line-height: 1.35;
+  animation: ui-appear 120ms ease-out;
+}
+
+.ui-tooltip:has(> .ui-keys) {
+  align-items: center;
+  gap: 8px;
+  padding-right: 5px;
+}
+.ui-tooltip:has(> .ui-keys):popover-open { display: flex; flex-wrap: wrap; }
+.ui-tooltip__note { display: block; flex: 1 0 100%; margin-top: 2px; color: var(--clarity-text-muted); font-weight: 400; }
+
+/* Dialogs */
+
+.ui-dialog {
+  position: fixed;
+  inset: var(--visible-top, 0) 0 auto;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  width: 100%;
+  height: var(--visible-height, 100dvh);
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 16px;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+}
+
+.ui-dialog[open] { display: grid; }
+
+.ui-dialog::backdrop {
+  background: oklch(0 0 0 / 0.6);
+  animation: ui-appear 140ms ease-out;
+}
+
+.ui-dialog__card {
+  --ui-from-y: 8px;
+
+  display: flex;
+  flex-direction: column;
+  width: min(var(--ui-dialog-width), 100%);
+  max-height: 100%;
+  border: 1px solid var(--clarity-border-strong);
+  border-radius: var(--clarity-sheet-radius);
+  background: var(--clarity-raised);
+  box-shadow: var(--ui-shadow);
+  animation: ui-appear 160ms ease-out;
+}
+
+.ui-dialog__header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  padding: 20px 20px 0;
+}
+
+.ui-dialog__header h2 { font-size: 1.0625rem; }
+.ui-dialog__actions { display: flex; gap: 4px; margin: -4px -8px -4px 0; }
+.ui-dialog__header p { grid-column: 1 / -1; color: var(--clarity-text-muted); }
+
+/* The padding fades, so content that scrolls slips under the title and the buttons. */
+.ui-dialog__body {
+  display: grid;
+  gap: 16px;
+  min-height: 0;
+  padding: 16px 20px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  mask: linear-gradient(transparent, #000 10px, #000 calc(100% - 10px), transparent);
+}
+
+.ui-dialog__body:last-child { padding-bottom: 20px; }
+.ui-dialog__body > :is(.ui-button, .ui-segmented):not(.ui-button--full, .ui-segmented--full) { justify-self: start; }
+
+.ui-dialog__footer {
+  --ui-button-height: var(--ui-lg);
+
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 20px;
+}
+
+.ui-dialog__body + .ui-dialog__footer { padding-top: 8px; }
+
+.ui-dialog__footer .ui-button { padding-inline: 16px; }
+
+/* Nothing of the page behind may be mistaken for a part of it. */
+.ui-dialog--full { padding: 0; }
+.ui-dialog--full::backdrop { background: oklch(0.12 0.01 260 / 0.97); }
+.ui-dialog--full > .ui-dialog__card { width: 100%; height: 100%; border: 0; border-radius: 0; background: none; box-shadow: none; }
+.ui-dialog--full .ui-dialog__header { grid-template-areas: "title actions" "note actions"; row-gap: 0; align-items: center; padding: 8px 16px; }
+.ui-dialog--full .ui-dialog__header h2 { grid-area: title; overflow: hidden; font-size: var(--ui-text-body); text-overflow: ellipsis; white-space: nowrap; }
+.ui-dialog--full .ui-dialog__header p { grid-area: note; font-size: var(--ui-text-secondary); }
+.ui-dialog--full .ui-dialog__actions { grid-area: actions; margin-block: 0; }
+.ui-dialog--full .ui-dialog__body { flex: 1; padding: 0; overflow: hidden; mask: none; }
+
+@media (max-width: 480px) {
+  .ui-dialog__footer > .ui-button { flex: 1 1 auto; }
+}
+
+/* Fields */
+
+.ui-field {
+  display: grid;
+  gap: 6px;
+}
+
+.ui-field > label {
+  justify-self: start;
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-secondary);
+  font-weight: 500;
+}
+
+.ui-field__message {
+  display: flex;
+  gap: 6px;
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-secondary);
+}
+
+.ui-field__message[role="alert"] { color: var(--ui-red-text); }
+.ui-field__message > .ui-icon { margin-top: 2px; }
+
+.ui-control {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  height: var(--ui-control-height, var(--ui-lg));
+  border: 1px solid var(--clarity-border-strong);
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-input);
+  color: var(--clarity-text-bright);
+  font-size: var(--ui-text-control);
+  transition: border-color 120ms ease-out;
+}
+
+.ui-control--md { height: var(--ui-md); }
+.ui-control--lg { height: var(--ui-lg); }
+.ui-control--mono > input { font-family: var(--ui-mono); }
+.ui-control--mono > input::placeholder { font-family: var(--ui-font); }
+
+/* The control fills the box, under the icon and the border as well, so all of it can be pressed. */
+.ui-control > :is(input, select, textarea) {
+  width: calc(100% + 2px);
+  height: calc(100% + 2px);
+  margin: -1px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: inherit;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  appearance: none;
+}
+
+.ui-control > input { grid-area: 1 / 1 / auto / span 2; }
+.ui-control > .ui-icon {
+  position: relative;
+  z-index: 1;
+  color: var(--clarity-text-dim);
+  pointer-events: none;
+}
+.ui-control > .ui-icon:first-child { grid-area: 1 / 1; margin-left: 10px; }
+.ui-control > .ui-icon:first-child + input { padding-left: 35px; }
+.ui-control > .ui-icon-button { margin-right: 1px; border-radius: 7px; }
+.ui-control--md > .ui-icon-button { height: calc(100% - 2px); }
+
+.ui-control ::placeholder { color: var(--clarity-text-dim); opacity: 1; }
+
+.ui-control:has(> [aria-invalid="true"]) { border-color: var(--clarity-red); }
+.ui-control:has(> :focus-visible) {
+  border-color: transparent;
+  outline: 2px solid var(--clarity-accent);
+  outline-offset: -1px;
+}
+.ui-control:has(> :disabled) { opacity: 0.5; }
+
+@media (hover: hover) {
+  .ui-control:not(:has(> :is(:focus-visible, :disabled, [aria-invalid="true"]))):hover {
+    border-color: oklch(1 0 0 / 0.26);
+  }
+}
+
+.ui-control--select > select {
+  grid-area: 1 / 1 / auto / -1;
+  padding-right: 33px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.ui-control--select > .ui-icon { grid-area: 1 / 3; margin-right: 10px; }
+.ui-control--select option { background: var(--clarity-raised); color: var(--clarity-text-bright); }
+
+/* The height comes from the text itself, drawn again in the same cell, so typing never waits for a
+ * measurement and what is above never jumps. */
+.ui-text-area {
+  --ui-line: 1.25rem;
+  --ui-pad: 0px;
+
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  max-height: calc(var(--ui-max-rows) * var(--ui-line) + var(--ui-pad) * 2);
+  line-height: var(--ui-line);
+}
+
+.ui-text-area > textarea,
+.ui-text-area--grow::after {
+  grid-area: 1 / 1;
+  min-height: 0;
+  padding: var(--ui-pad) 0;
+  line-height: inherit;
+  overflow-wrap: break-word;
+}
+
+.ui-text-area > textarea {
+  width: 100%;
+  margin: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  resize: none;
+}
+
+.ui-text-area--grow::after {
+  content: attr(data-text) " ";
+  overflow: hidden;
+  visibility: hidden;
+  white-space: pre-wrap;
+}
+
+.ui-control--area {
+  /* With its two borders, one line is as tall as any other field. */
+  --ui-pad: calc((var(--ui-lg) - var(--ui-line)) / 2 - 1px);
+
+  align-items: stretch;
+  box-sizing: content-box;
+  height: auto;
+}
+
+.ui-control--area > textarea { width: 100%; height: auto; margin: 0; }
+.ui-control--area > textarea,
+.ui-control--area::after { padding: var(--ui-pad) 12px; }
+
+/* Where a message is written. It has the focus most of the time, so one thin line says so. */
+.ui-message-box {
+  border: 1px solid var(--clarity-border-strong);
+  border-radius: var(--clarity-card-radius);
+  background: var(--clarity-input);
+}
+
+.ui-message-box:has(textarea:focus-visible) { border-color: var(--clarity-accent); }
+.ui-message-box__row { display: flex; align-items: flex-end; gap: 4px; padding: 4px; }
+
+/* One line is as tall as the buttons beside it. */
+.ui-message-box .ui-text-area {
+  --ui-pad: calc((var(--ui-md) - var(--ui-line)) / 2);
+
+  flex: 1;
+  min-width: 0;
+  color: var(--clarity-text-bright);
+  font-size: var(--ui-text-body);
+}
+
+.ui-message-box .ui-text-area:first-child { margin-left: 8px; }
+.ui-message-box .ui-text-area:last-child { margin-right: 8px; }
+.ui-message-box textarea::placeholder { overflow: hidden; color: var(--clarity-text-dim); opacity: 1; text-overflow: ellipsis; white-space: nowrap; }
+
+.ui-switch__track {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  margin: 0;
+  border-radius: 11px;
+  background: var(--clarity-border-strong);
+  appearance: none;
+  cursor: inherit;
+  transition: background-color 140ms ease-out;
+}
+
+.ui-switch__track::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--clarity-text-bright);
+  transition: translate 140ms ease-out, background-color 140ms ease-out;
+}
+
+.ui-switch__track:checked { background: var(--clarity-accent); }
+.ui-switch__track:checked::before { background: var(--clarity-on-accent); translate: 18px 0; }
+.ui-switch__track[aria-busy="true"] { opacity: 0.6; }
+
+.ui-switch {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.ui-switch[data-disabled] { cursor: default; opacity: 0.5; }
+
+@media (hover: hover) {
+  .ui-switch:not([data-disabled]):hover .ui-switch__track:not(:checked) { background: oklch(1 0 0 / 0.24); }
+  .ui-switch:not([data-disabled]):hover .ui-switch__track:checked {
+    background: color-mix(in oklab, var(--clarity-accent), white 10%);
+  }
+}
+
+.ui-segmented {
+  display: inline-flex;
+  max-width: 100%;
+  height: var(--ui-control-height, var(--ui-md));
+  padding: 2px;
+  border: 1px solid var(--clarity-border);
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-input);
+}
+
+.ui-segmented--full { display: flex; width: 100%; }
+.ui-segmented--full > .ui-segmented__option { flex: 1 1 0; }
+
+.ui-segmented__option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 min(12px, 2.4vw);
+  border-radius: 6px;
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-control);
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.ui-segmented__option > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The radio button itself lies over its option, so a finger or a pointer presses it directly. */
+.ui-segmented__option > input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border-radius: inherit;
+  appearance: none;
+  cursor: inherit;
+}
+
+.ui-segmented__option:has(:checked) { background: var(--ui-fill); color: var(--clarity-text-bright); }
+.ui-segmented__option:has(:disabled) { opacity: 0.45; cursor: default; }
+
+@media (hover: hover) {
+  .ui-segmented__option:hover:not(:has(:disabled)) { color: var(--clarity-text-bright); }
+}
+
+.ui-slider { display: grid; gap: 4px; min-width: 96px; }
+
+.ui-slider__head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--clarity-text-bright);
+  font-size: var(--ui-text-control);
+}
+
+.ui-slider__head > span { color: var(--clarity-text-muted); font-variant-numeric: tabular-nums; }
+
+/* slider.tsx reads the width of the thumb, for a finger. */
+.ui-slider > input {
+  --thumb: 16px;
+  --track: linear-gradient(to right, var(--clarity-accent) calc(var(--thumb) / 2 + var(--ui-filled) * (100% - var(--thumb))), oklch(1 0 0 / 0.18) 0);
+
+  width: 100%;
+  height: 20px;
+  margin: 0;
+  outline: none;
+  background: transparent;
+  appearance: none;
+  cursor: pointer;
+  touch-action: pan-y pinch-zoom;
+}
+
+.ui-slider > input::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--track); }
+.ui-slider > input::-moz-range-track { height: 4px; border-radius: 2px; background: var(--track); }
+
+.ui-slider > input::-webkit-slider-thumb {
+  width: var(--thumb);
+  height: var(--thumb);
+  margin-top: calc(2px - var(--thumb) / 2);
+  border: 0;
+  border-radius: 50%;
+  background: var(--clarity-text-bright);
+  box-shadow: 0 1px 3px oklch(0 0 0 / 0.5);
+  appearance: none;
+}
+
+.ui-slider > input::-moz-range-thumb {
+  width: var(--thumb);
+  height: var(--thumb);
+  border: 0;
+  border-radius: 50%;
+  background: var(--clarity-text-bright);
+  box-shadow: 0 1px 3px oklch(0 0 0 / 0.5);
+}
+
+.ui-slider > input:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--clarity-accent); outline-offset: 2px; }
+.ui-slider > input:focus-visible::-moz-range-thumb { outline: 2px solid var(--clarity-accent); outline-offset: 2px; }
+.ui-slider > input:disabled { opacity: 0.45; cursor: default; }
+
+.ui-copy { position: relative; display: inline-flex; min-width: 0; }
+.ui-copy--full { display: flex; }
+
+.ui-copy__text {
+  position: relative;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.ui-copy__text > .ui-swap > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (hover: hover) {
+  .ui-copy__text:hover { color: var(--clarity-text-bright); }
+}
+
+.ui-copy__manual { --ui-popover-width: 300px; }
+.ui-copy__manual > p { margin-bottom: 8px; }
+.ui-copy__secret > input { -webkit-text-security: disc; }
+
+/* Lines, panels and pages */
+
+.ui-row-text {
+  display: grid;
+  flex: 1 1 140px;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ui-row-text__title { color: var(--clarity-text-bright); font-size: var(--ui-text-control); }
+.ui-row-text__description { color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+
+.ui-settings__title { font-size: var(--ui-text-control); font-weight: 500; }
+.ui-settings__description { margin-top: 2px; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+.ui-settings__title + .ui-settings__card,
+.ui-settings__description + .ui-settings__card { margin-top: 8px; }
+
+.ui-settings__card {
+  border: 1px solid var(--clarity-border);
+  border-radius: var(--clarity-card-radius);
+  background: var(--clarity-card);
+}
+
+.ui-settings__card > * {
+  position: relative;
+  min-height: 48px;
+  padding: 12px 16px;
+}
+
+/* Hairlines stop short of the card's edge, like the text. */
+.ui-settings__card > * + *::before {
+  content: "";
+  position: absolute;
+  inset: 0 16px auto;
+  height: 1px;
+  background: var(--clarity-border-soft);
+}
+
+.ui-settings__row {
+  --ui-control-height: var(--ui-md);
+
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.ui-settings__control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+}
+
+/* What went wrong with a row belongs to it, so no line comes between them. */
+.ui-settings__card > .ui-banner { min-height: 40px; margin: 0 8px 8px; padding: 6px 8px 6px 12px; }
+.ui-settings__card > .ui-banner::before { content: none; }
+
+.ui-settings__control > .ui-control { width: 220px; max-width: 100%; }
+/* As far from the words as in a row of a list. */
+.ui-settings__lead { display: grid; flex: none; place-items: center; min-width: 24px; margin-right: -8px; color: var(--clarity-text-dim); }
+.ui-settings__below { display: grid; flex: 1 1 100%; gap: 8px; min-width: 0; }
+/* It starts where the words do. */
+.ui-settings__lead ~ .ui-settings__below { padding-left: 32px; }
+
+/* The button goes below a code that would have little room beside it. */
+.ui-copy-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--clarity-border-soft);
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-input);
+}
+.ui-copy-code > code { flex: 1 1 220px; min-width: 0; color: var(--clarity-text); font-family: var(--ui-mono); font-size: var(--ui-text-secondary); overflow-wrap: anywhere; user-select: all; }
+
+/* Cameras read dark on white, so it looks the same in every theme. */
+.ui-qr { display: block; max-width: 100%; height: auto; border-radius: var(--clarity-card-radius); background: #fff; fill: #111; shape-rendering: crispEdges; forced-color-adjust: none; }
+
+@media (max-width: 480px) {
+  .ui-settings__control:has(.ui-control, .ui-segmented) { flex: 1 1 100%; }
+  .ui-settings__control > .ui-control { width: 100%; }
+  .ui-settings__control > .ui-segmented,
+  .ui-settings__control > .ui-segmented > .ui-segmented__option { flex: 1 1 auto; }
+
+  .ui-settings__row:has(> .ui-settings__lead) { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .ui-settings__lead ~ .ui-settings__control { grid-column: 2; }
+  .ui-settings__lead ~ .ui-settings__below { grid-column: 1 / -1; padding-left: 0; }
+}
+
+.ui-nav-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: var(--clarity-control-radius);
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-control);
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.ui-nav-row + .ui-nav-row { margin-top: 1px; }
+.ui-nav-row--avatar { min-height: 36px; }
+.ui-nav-row--tall { min-height: 44px; }
+.ui-nav-row--indent { min-height: 28px; padding-left: 40px; }
+
+.ui-nav-row__lead {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  min-width: 24px;
+}
+
+.ui-nav-row__text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+/* The one control of the row. It covers all of it, and the row's own actions lie above. */
+/* The label comes first. When there is no room for a note as well, it goes to a second line, where
+ * nobody sees it. */
+.ui-nav-row__main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  max-height: 1lh;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  color: inherit;
+  line-height: 1.35;
+  text-align: start;
+  text-decoration: none;
+}
+
+.ui-nav-row--control > .ui-nav-row__text > .ui-nav-row__main { outline: none; cursor: pointer; }
+.ui-nav-row--control > .ui-nav-row__text > .ui-nav-row__main::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--clarity-control-radius);
+}
+
+.ui-nav-row__main:focus-visible::before { outline: 2px solid var(--clarity-accent); outline-offset: 2px; }
+.ui-nav-row:has(> .ui-nav-row__text > :focus-visible) { z-index: 1; }
+
+.ui-nav-row__label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-nav-row__note { flex: none; color: var(--clarity-text-dim); font-weight: 400; }
+.ui-nav-row__caption {
+  overflow: hidden;
+  color: var(--clarity-text-dim);
+  font-size: var(--ui-text-caption);
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-nav-row__status {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.ui-nav-row__badge,
+.ui-tabs__badge { display: flex; flex: none; }
+
+/* Hidden without leaving the page, so the keyboard still reaches them. They open up before the
+ * status and the badge, which therefore stay where they are. */
+.ui-nav-row__actions {
+  position: relative;
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+
+/* With nothing after them, their icons end on the same line as the badges of other rows. */
+.ui-nav-row__actions:not(:has(~ :not(:empty, .sr-only))) { margin-right: -6px; }
+
+@media (hover: hover) {
+  .ui-nav-row--control:hover { background: var(--ui-hover); color: var(--clarity-text); }
+
+  .ui-nav-row:not(:hover, .ui-nav-row--selected, :has(:focus-visible, [aria-expanded="true"])) > .ui-nav-row__actions {
+    width: 0;
+    margin-left: -8px;
+    overflow: hidden;
+    opacity: 0;
+  }
+}
+
+.ui-nav-row--unread { color: var(--clarity-text-bright); font-weight: 500; }
+.ui-nav-row--dimmed { color: var(--clarity-text-dim); }
+.ui-nav-row--dimmed > .ui-nav-row__lead { opacity: 0.6; }
+.ui-nav-row--live > .ui-nav-row__lead { color: var(--clarity-green); }
+.ui-nav-row:has(> .ui-nav-row__actions [aria-expanded="true"]) { background: var(--ui-hover); }
+.ui-nav-row--selected,
+.ui-nav-row--selected:hover { background: var(--ui-fill); color: var(--clarity-text-bright); }
+
+.ui-nav-section { display: grid; }
+.ui-nav-section:not(:first-child) { margin-top: 16px; }
+
+.ui-nav-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+  padding: 0 2px 0 8px;
+}
+
+.ui-nav-section__head h3 { color: var(--clarity-text-dim); font-size: var(--ui-text-caption); }
+
+.ui-nav-section__note {
+  padding: 0 8px 4px;
+  color: var(--clarity-text-dim);
+  font-size: var(--ui-text-caption);
+}
+
+.ui-pane-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 3rem;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--clarity-border);
+}
+
+.ui-pane-header:has(> .ui-icon-button:first-child) { padding-left: 8px; }
+.ui-pane-header__icon { color: var(--clarity-text-dim); }
+
+/* It has what the buttons leave. The quiet text gives way first, before the title loses a letter. */
+.ui-pane-header__title {
+  display: flex;
+  flex: 1 1 0;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ui-pane-header__title > .ui-spinner { align-self: center; }
+
+.ui-pane-header__title > :is(h1, h2) {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  letter-spacing: normal;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-pane-header__status {
+  display: flex;
+  flex: none;
+  align-items: center;
+  align-self: center;
+  gap: 4px;
+}
+
+.ui-pane-header__meta {
+  flex: 0 99999 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-pane-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* A phone has no room for both on one line, so the quiet words go under the title. */
+@media (max-width: 759px) {
+  .ui-pane-header__title:has(> .ui-pane-header__meta) {
+    display: grid;
+    grid-template: "title status busy" "meta meta meta" / minmax(0, max-content) auto minmax(0, 1fr);
+    gap: 0 8px;
+  }
+
+  .ui-pane-header__title > .ui-pane-header__meta { grid-area: meta; line-height: 1.3; }
+  .ui-pane-header__title:has(> .ui-pane-header__meta) > :is(h1, h2) { line-height: 1.25; }
+}
+
+/* On a phone the title needs the room. A button with an icon shows only that, keeps its name, and
+ * looks like the icon buttons beside it. */
+@media (max-width: 480px) {
+  :is(.ui-pane-header__actions, .ui-pane-header__actions > .ui-copy) > .ui-button:has(> :is(.ui-icon, .ui-spinner):first-child) {
+    flex: none;
+    width: var(--ui-md);
+    padding: 0;
+  }
+
+  :is(.ui-pane-header__actions, .ui-pane-header__actions > .ui-copy) > .ui-button--neutral:has(> :is(.ui-icon, .ui-spinner):first-child):not(:hover, :active) {
+    border-color: transparent;
+    background: transparent;
+  }
+
+  :is(.ui-pane-header__actions, .ui-pane-header__actions > .ui-copy) > .ui-button > :first-child ~ :is(.ui-button__label, .ui-button__end) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+}
+
+/* On the smallest ones the words matter more than the picture beside them, and than air. */
+@media (max-width: 375px) {
+  .ui-pane-header { gap: 4px; }
+  .ui-pane-header > .ui-avatar { margin-right: 4px; }
+  .ui-pane-header:has(> .ui-icon-button:first-child) { padding-left: 4px; }
+  .ui-pane-header:has(> .ui-pane-header__actions) { padding-right: 4px; }
+  .ui-pane-header > .ui-icon-button + .ui-pane-header__icon { display: none; }
+}
+
+.ui-tabs { display: flex; flex-direction: column; min-height: 0; }
+
+.ui-tabs__bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  height: 3rem;
+  padding: 0 8px 0 6px;
+  border-bottom: 1px solid var(--clarity-border);
+}
+
+.ui-tabs__list { display: flex; gap: 4px; height: 100%; }
+
+.ui-tabs__tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 0;
+  background: none;
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-control);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 120ms ease-out;
+}
+
+.ui-tabs__tab::after {
+  content: "";
+  position: absolute;
+  inset: auto 10px -1px;
+  height: 2px;
+  border-radius: 1px;
+}
+
+.ui-tabs__tab[aria-selected="true"] { color: var(--clarity-text-bright); }
+.ui-tabs__tab[aria-selected="true"]::after { background: var(--clarity-accent); }
+.ui-tabs__tab:focus-visible { border-radius: var(--clarity-control-radius); outline-offset: -4px; }
+
+@media (hover: hover) {
+  .ui-tabs__tab:hover { color: var(--clarity-text-bright); }
+}
+
+.ui-tabs__panel { flex: 1; min-height: 0; overflow: auto; }
+
+.ui-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-height: 40px;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--clarity-control-radius);
+  background: var(--ui-hover);
+  color: var(--clarity-text-bright);
+  font-size: var(--ui-text-control);
+}
+
+/* The button moves below when it would squeeze the sentence. */
+.ui-banner__text { display: flex; flex: 1 1 200px; gap: 10px; min-width: 0; }
+.ui-banner__text > .ui-icon { margin-top: 1px; color: var(--clarity-text-muted); }
+.ui-banner__actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.ui-banner--warning { background: var(--ui-amber-wash); }
+.ui-banner--warning > .ui-banner__text > .ui-icon { color: var(--clarity-amber); }
+.ui-banner--error { background: var(--ui-red-wash); }
+.ui-banner--error > .ui-banner__text > .ui-icon { color: var(--ui-red-text); }
+
+.ui-empty {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  align-content: center;
+  gap: 4px;
+  padding: 32px 24px;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.ui-empty > :is(.ui-icon, .ui-spinner) { margin-bottom: 12px; color: var(--clarity-text-dim); }
+.ui-empty > :is(h1, h2, h3) { font-size: var(--ui-text-title); font-weight: 500; line-height: 1.35; letter-spacing: normal; }
+.ui-empty > p { max-width: 44ch; color: var(--clarity-text-muted); font-size: var(--ui-text-control); text-wrap: balance; }
+
+.ui-empty__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+/* Stacked, and all as wide as the widest. */
+@media (max-width: 480px) {
+  .ui-empty__actions { display: grid; }
+}
+
+/* Touch. Controls that look smaller than 44 pixels still answer to that much around them. */
+
+@media (pointer: coarse) {
+  .ui-keys { display: none; }
+
+  :is(.ui-button, .ui-copy__text)::after {
+    content: "";
+    position: absolute;
+    inset: min(0px, calc((100% - 44px) / 2));
+  }
+
+  .ui-menu__item,
+  .ui-switch,
+  .ui-nav-row--control { min-height: 44px; }
+  .ui-menu__row > .ui-menu__item { min-width: 44px; min-height: 44px; }
+  .ui-nav-row--tall { min-height: 52px; }
+  .ui-nav-row--indent:not(.ui-nav-row--control) { min-height: 36px; }
+
+  .ui-control--md,
+  .ui-segmented { height: 2.75rem; }
+  .ui-segmented__option > input { inset: -3px 0; height: auto; }
+  .ui-settings__row { --ui-control-height: 2.75rem; --ui-button-height: 2.75rem; }
+  .ui-message-box__row { --ui-md: 2.75rem; }
+
+  /* Safari zooms into fields with smaller text and does not zoom out again. */
+  .ui-control,
+  .ui-text-area > textarea,
+  .ui-text-area--grow::after { font-size: max(16px, 1rem); }
+
+  .ui-slider > input { --thumb: 22px; height: 44px; margin-block: -10px; }
+}
+
+/* A menu that opens on a long press replaces the browser's own. */
+[data-long-press] { -webkit-touch-callout: none; }
+@media (pointer: coarse) {
+  [data-long-press] { user-select: none; }
+}
+
+/* Windows high contrast takes the backgrounds away, so state needs a line, and lines a color. */
+@media (forced-colors: active) {
+  .ui-button { border-color: ButtonBorder; }
+  .ui-button[aria-pressed="true"],
+  .ui-nav-row--selected,
+  .ui-segmented__option:has(:checked) { outline: 2px solid Highlight; outline-offset: -2px; }
+  .ui-menu__item:focus { outline: 2px solid Highlight; outline-offset: -2px; }
+  .ui-menu__row > .ui-menu__item[aria-checked="true"] { background: Highlight; }
+  .ui-menu__row > .ui-menu__item[aria-checked="true"]:focus { outline-color: CanvasText; }
+  .ui-switch__track { border: 1px solid ButtonBorder; }
+  .ui-switch__track::before { top: 2px; left: 2px; background: ButtonText; }
+  .ui-switch__track:checked { background: Highlight; }
+  .ui-tabs__tab[aria-selected="true"]::after,
+  .ui-badge--dot,
+  .ui-avatar[data-presence="online"] .ui-avatar__dot { background: Highlight; }
+  .ui-slider > input::-webkit-slider-runnable-track { background: ButtonBorder; }
+  .ui-slider > input::-moz-range-track { background: ButtonBorder; }
+  .ui-slider > input::-webkit-slider-thumb { background: Highlight; }
+  .ui-slider > input::-moz-range-thumb { background: Highlight; }
+  .ui-menu__separator,
+  .ui-settings__card > * + *::before { background: GrayText; }
+  :is(.ui-skeleton__avatar, .ui-skeleton__line) { border: 1px solid GrayText; }
+}

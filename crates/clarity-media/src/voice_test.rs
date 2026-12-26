@@ -40,6 +40,7 @@ impl Meter {
 /// A ten-second microphone check with no output device, encoder or network.
 /// Dropping the handle signals the owning thread to close capture immediately.
 pub struct MicTest {
+    input: VoiceInput,
     meter: Arc<Mutex<Meter>>,
     stop: mpsc::SyncSender<()>,
 }
@@ -99,12 +100,12 @@ impl MicTest {
         let (stop, cancel) = mpsc::sync_channel(1);
         let failed = stop.clone();
         let meter = Arc::new(Mutex::new(Meter::Measuring(0.0)));
-        let reading = meter.clone();
+        let (reading, heard) = (meter.clone(), input.clone());
         let deadline = Instant::now() + limit;
         thread::Builder::new()
             .name("voice-mic-check".into())
             .spawn(move || {
-                let Ok(pipeline) = Self::pipeline(input, reading.clone(), failed) else {
+                let Ok(pipeline) = Self::pipeline(heard, reading.clone(), failed) else {
                     reading.lock().expect("mic meter").stop();
                     return;
                 };
@@ -120,7 +121,11 @@ impl MicTest {
                 let _ = pipeline.set_state(gst::State::Null);
             })
             .map_err(|_| UNAVAILABLE)?;
-        Ok(Self { meter, stop })
+        Ok(Self { input, meter, stop })
+    }
+
+    pub fn input(&self) -> &VoiceInput {
+        &self.input
     }
 
     /// Linear amplitude in 0..=1, or None once the check has ended.
@@ -164,6 +169,7 @@ mod tests {
         let (tx, _) = mpsc::sync_channel(1);
         let meter = Arc::new(Mutex::new(Meter::Measuring(0.0)));
         let input = VoiceInput::Test(crate::VoiceProcessing {
+            echo_cancellation: true,
             noise_suppression: true,
             automatic_gain: true,
         });
@@ -171,6 +177,8 @@ mod tests {
         let dsp = pipeline.by_name("processing").unwrap();
         assert!(dsp.property::<bool>("noise-suppression"));
         assert!(dsp.property::<bool>("gain-control"));
+        // Nothing plays in a test, so there is no echo to take out.
+        assert!(!dsp.property::<bool>("echo-cancel"));
         assert_eq!(
             dsp.static_pad("src")
                 .unwrap()

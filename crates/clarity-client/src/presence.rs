@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clarity_protocol::{
     ErrorCode, FriendPresence, HostedRoom, PROTOCOL_VERSION, PresenceClientMessage,
-    PresenceServerMessage,
+    PresenceServerMessage, SharedName, profile,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -75,18 +75,40 @@ async fn group_exchange(
     command: GroupCommand,
 ) -> Option<Result<GroupReply, GroupError>> {
     config.url.push_str("?archives=1");
-    let mut socket = authenticate_groups(config).await?;
+    let mut socket = authenticate_groups(config).await.ok()?;
     Some(
         group_reply(&mut socket, primary, 1, command, None)
             .await
+            .map(|answer| answer.result)
             .unwrap_or_else(Err),
     )
 }
 
 mod files;
-pub use files::{FileClient, MAX_FILE_BYTES};
+pub use files::{FILE_CAPTION, FileClient, MAX_FILE_BYTES, MAX_MEDIA_BYTES, MediaFile, Moved};
+mod links;
+pub use links::{Previewed, Redeemed, preview_invitation, redeem_device_link};
 
-async fn authenticate_groups(config: PresenceConfig) -> Option<Socket> {
+/// Why there is no signed-in group socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoSocket {
+    /// The server has no such address. It only gets one when its owner turns
+    /// groups on, so this is an answer and not a failure.
+    NotEnabled,
+    Unavailable,
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for NoSocket {
+    fn from(error: tokio_tungstenite::tungstenite::Error) -> Self {
+        use tokio_tungstenite::tungstenite::{Error, http::StatusCode};
+        match error {
+            Error::Http(answer) if answer.status() == StatusCode::NOT_FOUND => Self::NotEnabled,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+async fn authenticate_groups(config: PresenceConfig) -> Result<Socket, NoSocket> {
     authenticate_with_limits(config, None, false).await
 }
 
@@ -94,24 +116,24 @@ async fn authenticate_with_limits(
     config: PresenceConfig,
     limits: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>,
     alerts: bool,
-) -> Option<Socket> {
-    let mut request = build_request(&config).ok()?;
+) -> Result<Socket, NoSocket> {
+    const FAILED: NoSocket = NoSocket::Unavailable;
+    let mut request = build_request(&config).map_err(|_| FAILED)?;
     if alerts {
         // Older hosts ignore the header and retain ordinary roster updates.
         request
             .headers_mut()
             .insert("x-clarity-alerts", HeaderValue::from_static("1"));
     }
-    let (mut socket, _) = tokio_tungstenite::connect_async_with_config(request, limits, false)
-        .await
-        .ok()?;
-    let PresenceServerMessage::Challenge {
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async_with_config(request, limits, false).await?;
+    let Some(PresenceServerMessage::Challenge {
         nonce,
         protocol_version: PROTOCOL_VERSION,
         ..
-    } = recv(&mut socket).await?
+    }) = recv(&mut socket).await
     else {
-        return None;
+        return Err(FAILED);
     };
     let payload = clarity_protocol::identity_challenge_payload(
         clarity_protocol::IDENTITY_CONTEXT_GROUPS,
@@ -126,21 +148,15 @@ async fn authenticate_with_limits(
             signature: BASE64.encode((config.sign)(payload.as_bytes())),
         },
     )
-    .await
-    .ok()?;
-    let PresenceServerMessage::Ready {
-        code,
-        protocol_version: PROTOCOL_VERSION,
-        ..
-    } = recv(&mut socket).await?
-    else {
-        return None;
-    };
-    if code != clarity_protocol::code::encode(&config.public_key) {
-        return None;
+    .await?;
+    match recv(&mut socket).await {
+        Some(PresenceServerMessage::Ready {
+            code,
+            protocol_version: PROTOCOL_VERSION,
+            ..
+        }) if code == clarity_protocol::code::encode(&config.public_key) => Ok(socket),
+        _ => Err(FAILED),
     }
-
-    Some(socket)
 }
 
 fn group_close(message: Message) -> GroupError {
@@ -152,6 +168,14 @@ fn group_close(message: Message) -> GroupError {
     }
 }
 
+/// The answer to one command, and what the server says beside it.
+struct Answer {
+    result: Result<GroupReply, GroupError>,
+    can_create: Option<bool>,
+    /// The server knows links into groups and codes for devices.
+    links: bool,
+}
+
 // An outer error ends the socket. An ordinary command denial does not.
 async fn group_reply(
     socket: &mut Socket,
@@ -159,7 +183,7 @@ async fn group_reply(
     request_id: u32,
     command: GroupCommand,
     push: Option<&(dyn Fn(Vec<clarity_protocol::GroupSnapshot>) + Sync)>,
-) -> Result<Result<GroupReply, GroupError>, GroupError> {
+) -> Result<Answer, GroupError> {
     let lost = GroupError::Unavailable;
     let request = GroupRequest {
         request_id,
@@ -192,9 +216,13 @@ async fn group_reply(
                 if response.request_id != request.request_id {
                     return Err(lost);
                 }
-                return Ok(match response.result {
-                    GroupResult::Ok { reply } => Ok(reply),
-                    GroupResult::Error { error } => Err(error),
+                return Ok(Answer {
+                    result: match response.result {
+                        GroupResult::Ok { reply } => Ok(reply),
+                        GroupResult::Error { error } => Err(error),
+                    },
+                    can_create: response.can_create_group,
+                    links: response.links == Some(true),
                 });
             }
             other => return Err(group_close(other)),
@@ -205,22 +233,23 @@ async fn group_reply(
 mod liveness;
 use liveness::Pulse;
 mod group_session;
-pub use group_session::GroupSession;
+pub use group_session::{GroupSession, SessionEnd};
 
 /// Presence connection health. Each state is reported once, on entry:
 ///
 /// ```text
 /// Connecting   --handshake done-->                 Connected     (the backoff resets)
 /// Connecting | Connected --dial failed / socket lost--> Reconnecting
-/// Reconnecting --backoff over, handshake done-->   Connected
-/// Reconnecting --backoff over, redial failed-->    Reconnecting  (not reported again)
+/// Reconnecting --backoff over | hurry, handshake done-->   Connected
+/// Reconnecting --backoff over | hurry, redial failed-->    Reconnecting  (not reported again)
 /// Connecting | Reconnecting --identity or protocol version refused--> Failed (terminal)
 /// (unusable URL or origin)                         Failed        (terminal)
 /// any          --stop-->                           Closed        (terminal)
 /// ```
 ///
 /// Subscriptions and announcements made while reconnecting update what the
-/// next connection applies; they never cut the backoff short.
+/// next connection applies; they never cut the backoff short. Only
+/// [`PresenceSession::hurry`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceState {
     Connecting,
@@ -243,8 +272,11 @@ pub enum PresenceEvent {
     Update(FriendPresence),
     /// The full set of codes that added this identity and are waiting for it
     /// to add them back — its incoming friend requests. Replaces any previous
-    /// set.
-    Requests(Vec<String>),
+    /// set. `names` has the names they chose, for those who have one.
+    Requests {
+        codes: Vec<String>,
+        names: Vec<SharedName>,
+    },
 }
 
 #[derive(Clone)]
@@ -267,8 +299,9 @@ pub struct HostingAnnouncement {
 }
 
 enum Command {
-    Subscribe(Vec<String>),
+    Subscribe { codes: Vec<String>, name: String },
     Announce(Option<HostingAnnouncement>),
+    Hurry,
     Stop,
 }
 
@@ -287,14 +320,23 @@ impl PresenceSession {
         (Self { commands, worker }, event_receiver)
     }
 
-    /// Replaces the watched set of friend codes (typically the contact list).
-    pub fn subscribe(&self, codes: Vec<String>) {
-        let _ = self.commands.send(Command::Subscribe(codes));
+    /// Replaces the watched set of friend codes (typically the contact list)
+    /// and what friends call this person. The part of `name` that can be
+    /// shared is sent, see [`profile::shareable`].
+    pub fn subscribe(&self, codes: Vec<String>, name: &str) {
+        let name = profile::shareable(name);
+        let _ = self.commands.send(Command::Subscribe { codes, name });
     }
 
     /// Announces the room being hosted now, or `None` when not sharing.
     pub fn announce(&self, hosting: Option<HostingAnnouncement>) {
         let _ = self.commands.send(Command::Announce(hosting));
+    }
+
+    /// Tries a lost connection again now: somebody asked for it, or the server
+    /// can be reached again. Changes nothing while it is connected.
+    pub fn hurry(&self) {
+        let _ = self.commands.send(Command::Hurry);
     }
 
     pub fn stop(&self) {
@@ -320,9 +362,11 @@ enum Outcome {
 }
 
 /// State carried across reconnects so a fresh connection re-establishes the
-/// same subscription and hosting announcement.
+/// same subscription, name and hosting announcement. There is no name until
+/// the first subscription brings one.
 struct Applied {
     codes: Vec<String>,
+    name: Option<String>,
     hosting: Option<HostingAnnouncement>,
 }
 
@@ -363,6 +407,7 @@ async fn run(
     let public_key = BASE64.encode(&config.public_key);
     let mut applied = Applied {
         codes: Vec::new(),
+        name: None,
         hosting: None,
     };
     let mut backoff = Backoff::default();
@@ -396,12 +441,17 @@ async fn run(
         }
         report.enter(PresenceState::Reconnecting);
         let until = backoff.next(Instant::now(), rand::random::<f64>());
+        let mut hurry = false;
         let waited = wait_out(until, &mut commands, |command| match command {
             Command::Stop => false,
+            Command::Hurry => {
+                hurry = true;
+                false
+            }
             // Keep the intended state current while offline; it is applied
             // on the next successful connection.
-            Command::Subscribe(codes) => {
-                applied.codes = codes;
+            Command::Subscribe { codes, name } => {
+                (applied.codes, applied.name) = (codes, Some(name));
                 true
             }
             Command::Announce(hosting) => {
@@ -410,7 +460,7 @@ async fn run(
             }
         })
         .await;
-        if !waited {
+        if !waited && !hurry {
             report.enter(PresenceState::Closed);
             return;
         }
@@ -468,10 +518,7 @@ async fn session(
     report.enter(PresenceState::Connected);
 
     // Re-apply the current intent for this fresh connection.
-    if send(socket, &subscribe_message(&applied.codes))
-        .await
-        .is_err()
-    {
+    if send(socket, &subscribe_message(applied)).await.is_err() {
         return Outcome::ConnectionLost;
     }
     if applied.hosting.is_some()
@@ -492,9 +539,10 @@ async fn session(
             }
             command = commands.recv() => match command {
                 None | Some(Command::Stop) => return Outcome::Stopped,
-                Some(Command::Subscribe(codes)) => {
-                    applied.codes = codes;
-                    if send(socket, &subscribe_message(&applied.codes)).await.is_err() {
+                Some(Command::Hurry) => {}
+                Some(Command::Subscribe { codes, name }) => {
+                    (applied.codes, applied.name) = (codes, Some(name));
+                    if send(socket, &subscribe_message(applied)).await.is_err() {
                         return Outcome::ConnectionLost;
                     }
                 }
@@ -520,8 +568,9 @@ async fn session(
                     Ok(PresenceServerMessage::Update { friend, .. }) => {
                         let _ = events.send(PresenceEvent::Update(friend));
                     }
-                    Ok(PresenceServerMessage::Requests { codes, .. }) => {
-                        let _ = events.send(PresenceEvent::Requests(codes));
+                    Ok(PresenceServerMessage::Requests { codes, names, .. }) => {
+                        let names = names.unwrap_or_default();
+                        let _ = events.send(PresenceEvent::Requests { codes, names });
                     }
                     Ok(_) => {}
                     Err(_) => return Outcome::ConnectionLost,
@@ -551,10 +600,11 @@ async fn send(
     socket.send(Message::text(json)).await
 }
 
-fn subscribe_message(codes: &[String]) -> PresenceClientMessage {
+fn subscribe_message(applied: &Applied) -> PresenceClientMessage {
     PresenceClientMessage::Subscribe {
         protocol_version: PROTOCOL_VERSION,
-        codes: codes.to_vec(),
+        codes: applied.codes.clone(),
+        name: applied.name.clone(),
     }
 }
 

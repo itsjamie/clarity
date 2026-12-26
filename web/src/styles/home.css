@@ -1,0 +1,339 @@
+/* Home, Friends, the first run and the search. */
+
+.home-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.home-block > h2 { font-size: var(--ui-text-control); font-weight: 500; }
+.home-more { padding: 8px 12px; }
+
+/* On a page a row is what you came for. Its title is as bright as any, and the line below is there to be read. */
+.home-block .ui-nav-row { gap: 12px; padding-block: 7px; }
+.home-block .ui-nav-row:not(.ui-nav-row--dimmed) { color: var(--clarity-text-bright); }
+.home-block .ui-nav-row__caption { color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); font-variant-numeric: tabular-nums; }
+.home-block .ui-nav-row--dimmed .ui-nav-row__caption { color: var(--clarity-text-dim); }
+.home-block .ui-nav-row__actions { align-items: center; gap: 8px; }
+/* What has an edge of its own ends where the badges of the other rows end. */
+.home-block .ui-nav-row > .ui-nav-row__actions:has(> :is(.ui-button:not(.ui-icon-button), .answers):last-child) { margin-right: 0; }
+
+/* As tall as the rows that follow. */
+.home-block .ui-skeleton__row { gap: 12px; height: 50px; padding-inline: 12px; }
+
+/* Every word of what a row does, also on the smallest phone. */
+.home-block .ui-nav-row:has(.home-go) .ui-nav-row__caption { display: block; overflow: visible; white-space: normal; }
+
+/* The end of a sentence about a call is where the call is. */
+.home-block .ui-nav-row__main { max-height: none; }
+.home-block .ui-nav-row__label {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* These only show what a press on the row does. */
+.home-go, .friend-message { display: grid; place-items: center; width: var(--ui-md); color: var(--clarity-text-dim); pointer-events: none; }
+
+@media (hover: hover) {
+  .ui-nav-row:hover > .ui-nav-row__actions > :is(.home-go, .friend-message) { color: var(--clarity-text-bright); }
+}
+
+/* The smallest phones have room for a name or for a pill beside the button. So the pill stands above it. */
+@media (max-width: 359px) {
+  .home-block .ui-nav-row__actions:has(> .ui-pill) { display: grid; grid-auto-flow: column; justify-items: center; gap: 4px 8px; }
+  .home-block .ui-nav-row__actions:has(> .ui-pill) > * { grid-row: 1 / 3; }
+  .home-block .ui-nav-row__actions:has(> .ui-pill) > .ui-pill { grid-row: 1; }
+  .home-block .ui-nav-row__actions:has(> .ui-pill) > .ui-pill + * { grid-row: 2; }
+}
+
+.known-code { margin-left: 4px; font-family: var(--ui-mono); }
+.last-seen { color: var(--clarity-text-dim); font-size: var(--ui-text-caption); font-variant-numeric: tabular-nums; }
+.answers { display: flex; gap: 8px; }
+.friends { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
+
+/* Their code goes in, and yours goes out. */
+
+.add-friend { display: grid; grid-template-columns: minmax(0, 1fr); }
+
+.add-friend__form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+}
+
+/* Beside the fields, not beside their labels. */
+.add-friend__form > .ui-button { margin-top: calc(var(--ui-text-secondary) * 1.45 + 6px); }
+
+.add-friend__sent { color: var(--clarity-green); font-size: var(--ui-text-secondary); }
+.add-friend__sent[data-waits] { color: var(--clarity-text-muted); }
+.add-friend__sent:not(:empty) { padding-top: 12px; }
+.add-friend__sent > .ui-icon { display: inline-block; margin-right: 6px; vertical-align: -3px; }
+
+.add-friend__yours {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 20px;
+  padding-top: 20px;
+  border-top: 1px solid var(--clarity-border-soft);
+}
+
+.add-friend__yours > div:first-child { flex: 1 1 200px; }
+.add-friend__yours > .friend-code { flex: 0 1 248px; }
+.add-friend__yours h3 { color: var(--clarity-text-bright); font-size: var(--ui-text-control); font-weight: 500; }
+.add-friend__yours p { color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+
+.friend-code {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 3px 3px 12px;
+  border: 1px solid var(--clarity-border);
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-input);
+}
+
+.friends-code {
+  color: var(--clarity-text-bright);
+  font: 500 1rem / 1.4 var(--ui-mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+@media (max-width: 759px), (max-width: 1023px) and (max-height: 499px) and (pointer: coarse) {
+  .add-friend__form { grid-template-columns: minmax(0, 1fr); }
+  .add-friend__form > .ui-button { margin-top: 0; }
+  .add-friend__yours > .friend-code { flex: 1 0 100%; }
+
+  /* Two answers need a line of their own below the question. */
+  .home-block .ui-nav-row:has(.answers) { flex-wrap: wrap; row-gap: 10px; padding-block: 10px 12px; }
+  .home-block .ui-nav-row > .ui-nav-row__actions:has(.answers) { flex: 1 0 100%; padding-left: 48px; }
+  .answers { flex: 1; }
+  .answers > .ui-button { flex: 1; }
+}
+
+/* Creating a room */
+
+.create-room { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+/* Three answers of different length share a narrow phone fairly. */
+.create-room .ui-segmented--full > .ui-segmented__option { flex: 1 1 auto; padding-inline: min(12px, 1.6vw); }
+.create-room legend { margin-bottom: 8px; padding: 0; color: var(--clarity-text-bright); font-size: var(--ui-text-control); font-weight: 500; }
+.create-room > fieldset > p { margin-top: 8px; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+.create-room .ui-settings__control > .ui-control--select { width: 136px; }
+.create-room__head { display: flex; align-items: center; justify-content: space-between; min-height: var(--ui-sm); margin-bottom: 4px; }
+
+/* The last row in view is cut, so it is plain that there are more. */
+.create-room__friends {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--clarity-border);
+  border-radius: var(--clarity-card-radius);
+  background: var(--clarity-card);
+}
+
+.create-room__friends > label { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 4px 16px; }
+.create-room__friends > label > input { width: 16px; height: 16px; margin: 0; accent-color: var(--clarity-accent); }
+.create-room__friends > label > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (pointer: coarse) {
+  .create-room__friends > label { min-height: 44px; }
+}
+
+/* What Clarity is. The picture ends at the edges of whatever it stands in. */
+
+.welcome {
+  position: relative;
+  display: grid;
+  align-content: center;
+  gap: 4px;
+  min-height: 136px;
+  padding: 20px 24px;
+  overflow: hidden;
+}
+
+.welcome > img { position: absolute; right: 0; bottom: 0; width: auto; height: 136px; }
+.welcome > :is(h1, p) { position: relative; }
+.welcome > h1 { font-size: 1.75rem; line-height: 1.2; }
+.welcome > p { max-width: 168px; }
+
+@media (max-width: 480px) {
+  /* The words need the space of the light and of the far shore. */
+  .welcome > img { height: 104px; mask: linear-gradient(90deg, transparent 12%, #000 45%); }
+  .welcome > p { max-width: min(168px, 47vw - 16px); }
+
+  .create-room .ui-settings__control:has(> .ui-control--select) { flex: none; }
+  .create-room .ui-row-text { flex-basis: 100px; }
+}
+
+/* The first run */
+
+/* It hangs from the top, so nothing moves when a line comes or goes further down. */
+.first-run, .landing {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: start center;
+  min-height: var(--visible-height, 100dvh);
+  padding: clamp(16px, 12dvh, 140px) 16px 24px;
+  background: var(--clarity-window);
+}
+
+.first-run__card, .landing .welcome {
+  overflow: hidden;
+  border: 1px solid var(--clarity-border);
+  border-radius: var(--clarity-sheet-radius);
+  background: var(--clarity-card);
+}
+
+.first-run__card { width: min(100%, 480px); }
+.first-run__step { display: grid; gap: 16px; padding: 24px; }
+.first-run h2 { font-size: var(--ui-text-page); text-wrap: balance; }
+.first-run__step > .quiet { text-wrap: pretty; }
+/* What the page is about, in names that somebody else chose. */
+.first-run__who { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.first-run__who > p { color: var(--clarity-text-muted); text-wrap: balance; }
+.first-run .ui-row-text__description { text-wrap: pretty; }
+.first-run .quiet > a { white-space: nowrap; }
+/* It begins where the words will. */
+.first-run .ui-skeleton__row { padding-inline: 0; }
+/* The words of the button end where the card's do, or begin there on a line of their own. */
+.first-run__desktop { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; }
+.first-run__desktop > .ui-copy { margin: -4px -10px; }
+
+/* For guests */
+
+.landing__page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 344px;
+  align-items: start;
+  gap: 16px;
+  width: min(100%, 880px);
+}
+
+.landing :is(.welcome, .home-block) { grid-column: 1 / -1; }
+.landing .welcome > p { max-width: 34ch; font-size: 1rem; }
+.landing .card > form { display: grid; gap: 16px; }
+.landing__others { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.landing__page > .quiet { grid-column: 1 / -1; padding: 8px 4px 0; text-wrap: balance; }
+
+@media (max-width: 859px) {
+  .landing { padding-top: 16px; }
+  .landing__page { grid-template-columns: minmax(0, 1fr); width: min(100%, 480px); }
+  .landing .welcome > p { max-width: min(168px, 47vw - 16px); font-size: inherit; }
+}
+
+/* The search, in the upper third */
+
+.palette {
+  position: fixed;
+  inset: var(--visible-top, 0) 0 auto;
+  width: 100%;
+  height: var(--visible-height, 100dvh);
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: min(16vh, 160px) 16px 16px;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.palette[open] { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: start center; }
+.palette::backdrop { background: oklch(0 0 0 / 0.6); }
+
+.palette__card {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 600px);
+  max-height: min(100%, 480px);
+  overflow: hidden;
+  border: 1px solid var(--clarity-border-strong);
+  border-radius: var(--clarity-sheet-radius);
+  background: var(--clarity-raised);
+  box-shadow: var(--ui-shadow);
+}
+
+.palette__field {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: 52px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--clarity-border);
+  color: var(--clarity-text-dim);
+}
+
+.palette__field > input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--clarity-text-bright);
+  font-size: 1rem;
+}
+
+.palette__field > input::placeholder { color: var(--clarity-text-dim); opacity: 1; }
+
+.palette__list { padding: 8px; overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: 8px; }
+.palette__list:empty { display: none; }
+.palette__list > * + * { margin-top: 8px; }
+
+.palette__title {
+  padding: 6px 8px;
+  color: var(--clarity-text-dim);
+  font-size: var(--ui-text-caption);
+  font-weight: 500;
+}
+
+.palette__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: var(--clarity-control-radius);
+  color: var(--clarity-text);
+  font-size: var(--ui-text-control);
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.palette__item[aria-selected="true"] { background: var(--ui-press); color: var(--clarity-text-bright); }
+.palette__lead { display: grid; flex: none; place-items: center; width: 24px; color: var(--clarity-text-muted); }
+.palette__lead[data-live] { color: var(--clarity-green); }
+.palette__label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette__label[data-unread] { color: var(--clarity-text-bright); font-weight: 500; }
+/* What it is gives way before its name loses a letter. */
+.palette__context {
+  flex: 0 99999 auto;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.palette__item > .ui-keys { margin-left: auto; }
+.palette__context ~ .ui-keys { margin-left: 0; }
+
+.palette__empty { display: grid; gap: 4px; padding: 24px 16px 28px; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); text-align: center; text-wrap: balance; }
+.palette__empty > strong { color: var(--clarity-text-bright); font-size: var(--ui-text-control); font-weight: 500; }
+
+@media (max-width: 759px), (max-width: 1023px) and (max-height: 499px) and (pointer: coarse) {
+  .palette { padding-top: 12px; }
+}
+
+@media (pointer: coarse) {
+  .palette__item { min-height: 44px; }
+}
+
+@media (forced-colors: active) {
+  .palette__item[aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
+}

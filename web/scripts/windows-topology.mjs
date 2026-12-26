@@ -37,7 +37,7 @@ try {
     await video.screenshot({ path: join(output, scenario + '-after.png') });
     console.log('Video continued. Compare the two captures for the same window, readable text and an uncropped frame.');
   } else {
-    const status = page.getByText('Nobody is sharing right now. Chat stays open.');
+    const status = page.getByRole('heading', { name: 'Waiting for the presenter to share' });
     await status.waitFor({ timeout: 45000 });
     console.log('Viewer status: ' + await status.innerText());
     await page.screenshot({ path: join(output, scenario + '-idle.png') });

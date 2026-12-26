@@ -1,5 +1,6 @@
 import type { IceConfiguration } from '@/generated/protocol';
 
+import { CHAT_MAX_BUFFERED_BYTES, CHAT_MAX_QUEUED_MESSAGES } from '@/lib/chat/chat-channel';
 import { sdpSessionId, ViewerPeerConnection } from './viewer-peer-connection';
 
 const iceConfiguration: IceConfiguration = {
@@ -178,7 +179,114 @@ describe('viewer peer connection offers', () => {
     expect(onState).toHaveBeenLastCalledWith('connected', 'new');
     viewer.close();
   });
+
+  it('reports a connection that the browser closed, and not one it closes itself', async () => {
+    const { viewer, onState } = viewerWithSignals();
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 2));
+    const slept = FakePeerConnection.instances[0]!;
+    slept.onsignalingstatechange?.();
+    expect(onState).not.toHaveBeenCalled();
+
+    slept.close();
+    slept.onsignalingstatechange?.();
+    expect(onState).toHaveBeenCalledExactlyOnceWith('closed', 'new');
+
+    viewer.close();
+    expect(slept.onsignalingstatechange).toBeNull();
+  });
+
+  it('leaves out a candidate found while the server is out of reach', async () => {
+    const { viewer, sendSignal } = viewerWithSignals();
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 2));
+    sendSignal.mockImplementation(() => { throw new Error('Signaling is not connected.'); });
+    const candidate = { toJSON: () => ({ candidate: 'candidate:1' }) } as RTCIceCandidate;
+    const connection = FakePeerConnection.instances[0]!;
+    expect(() => connection.onicecandidate?.({ candidate } as RTCPeerConnectionIceEvent)).not.toThrow();
+    viewer.close();
+  });
+
+  it('holds chat until the presenter opens the channel, and refuses what it cannot hold', async () => {
+    const { viewer, connection } = await connectedViewer();
+    const line = (index: number) => ({ sender: 'June', text: String(index) });
+    for (let index = 0; index < CHAT_MAX_QUEUED_MESSAGES; index += 1) {
+      expect(viewer.sendChat(line(index))).toBe(true);
+    }
+    expect(viewer.sendChat(line(99))).toBe(false);
+
+    const channel = new FakeChatChannel('connecting');
+    connection.ondatachannel?.({ channel } as unknown as RTCDataChannelEvent);
+    channel.open();
+
+    expect(channel.sent).toHaveLength(CHAT_MAX_QUEUED_MESSAGES);
+    expect(channel.sent[0]).toBe(JSON.stringify(line(0)));
+    expect(channel.sent.at(-1)).toBe(JSON.stringify(line(CHAT_MAX_QUEUED_MESSAGES - 1)));
+    expect(viewer.sendChat(line(100))).toBe(true);
+    viewer.close();
+  });
+
+  it('holds no more chat than an open channel takes at once', async () => {
+    const { viewer, connection } = await connectedViewer();
+    const long = { sender: 'June', text: '\u{1F600}'.repeat(1_900) };
+    let held = 0;
+    while (viewer.sendChat(long)) held += 1;
+
+    const channel = new FakeChatChannel('open');
+    connection.ondatachannel?.({ channel } as unknown as RTCDataChannelEvent);
+    expect(channel.sent).toHaveLength(held);
+    viewer.close();
+  });
+
+  it('asks each new connection for the smaller picture', async () => {
+    const { viewer } = viewerWithSignals();
+    const open = () => {
+      const channel = new FakeChatChannel('open');
+      FakePeerConnection.instances.at(-1)?.ondatachannel?.({ channel } as unknown as RTCDataChannelEvent);
+      return channel;
+    };
+    const reduced = JSON.stringify({ kind: 'videoLimit', reduced: true });
+    await viewer.acceptOffer('presenter-1', offerSdp('111', 2));
+    const first = open();
+    expect(first.sent).toEqual([]);
+    viewer.limitVideo(true);
+    expect(first.sent).toEqual([reduced]);
+
+    await viewer.acceptOffer('presenter-1', offerSdp('222', 2));
+    expect(open().sent).toEqual([reduced]);
+    viewer.close();
+  });
+
+  it('says so when an open channel refuses a chat line', async () => {
+    const { viewer, connection } = await connectedViewer();
+    const channel = new FakeChatChannel('open');
+    connection.ondatachannel?.({ channel } as unknown as RTCDataChannelEvent);
+    channel.bufferedAmount = CHAT_MAX_BUFFERED_BYTES;
+    expect(viewer.sendChat({ sender: 'June', text: 'hello' })).toBe(false);
+    channel.bufferedAmount = 0;
+    expect(viewer.sendChat({ sender: 'June', text: 'hello' })).toBe(true);
+    viewer.close();
+  });
 });
+
+/** Counts what it was given as still buffered, as a slow connection does. */
+class FakeChatChannel {
+  readonly label = 'chat';
+  readonly sent: string[] = [];
+  bufferedAmount = 0;
+  onmessage: unknown = null;
+  onopen: (() => void) | null = null;
+
+  public constructor(public readyState: RTCDataChannelState) {}
+
+  public open(): void {
+    this.readyState = 'open';
+    this.onopen?.();
+  }
+
+  public send(payload: string): void {
+    this.sent.push(payload);
+    this.bufferedAmount += new TextEncoder().encode(payload).byteLength;
+  }
+}
 
 function viewerWithSignals(): {
   viewer: ViewerPeerConnection;
@@ -277,12 +385,14 @@ class FakePeerConnection {
 
   connectionState: RTCPeerConnectionState = 'new';
   iceConnectionState: RTCIceConnectionState = 'new';
+  signalingState: RTCSignalingState = 'stable';
   remoteDescription: RTCSessionDescription | null = null;
   onicecandidate: ((event: RTCPeerConnectionIceEvent) => void) | null = null;
   ontrack: ((event: RTCTrackEvent) => void) | null = null;
   ondatachannel: ((event: RTCDataChannelEvent) => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
   oniceconnectionstatechange: (() => void) | null = null;
+  onsignalingstatechange: (() => void) | null = null;
 
   public constructor() {
     FakePeerConnection.instances.push(this);
@@ -315,5 +425,6 @@ class FakePeerConnection {
 
   public close(): void {
     this.connectionState = 'closed';
+    this.signalingState = 'closed';
   }
 }

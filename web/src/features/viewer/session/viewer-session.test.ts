@@ -3,11 +3,16 @@ import { PROTOCOL_VERSION } from '@/config/environment';
 import { NAME_NOT_SAVED } from './name-editor-machine';
 import { ViewerSession } from './viewer-session';
 
+const identity = vi.hoisted(() => {
+  const snapshot: { status: string; publicKeyBase64?: string } = { status: 'absent' };
+  return { snapshot };
+});
+
 vi.mock('@/lib/presence/presence-service', () => ({
   identityStore: {
     load: () => Promise.resolve(),
-    getSnapshot: () => ({ status: 'absent' }),
-    sign: () => Promise.reject(new Error('No identity.')),
+    getSnapshot: () => identity.snapshot,
+    sign: () => Promise.resolve(new Uint8Array([1, 2, 3])),
   },
 }));
 
@@ -18,6 +23,7 @@ const PRESENTER = 'presenter-1';
 describe('viewer session', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    identity.snapshot = { status: 'absent' };
     window.sessionStorage.clear();
     FakeWebSocket.instances.length = 0;
     FakePeerConnection.instances.length = 0;
@@ -115,6 +121,47 @@ describe('viewer session', () => {
     session.disconnect();
   });
 
+  it('asks for a new offer when the browser closed its connection but not its socket', async () => {
+    const { session, socket } = joined();
+    socket.receive(offer('111'));
+    await flush();
+    FakePeerConnection.latest().setState('connected');
+
+    FakePeerConnection.latest().closeByBrowser();
+    expect(session.getSnapshot().phase).toMatchObject({ kind: 'admitted', media: 'recovering' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const resumed = FakeWebSocket.latest();
+    expect(resumed).not.toBe(socket);
+    expect(socket.closed).toBe(true);
+    resumed.open();
+    expect(resumed.sentOfType('session:resume')).toMatchObject({ needsOffer: true });
+    resumed.receive(authSucceeded());
+    resumed.receive(offer('222'));
+    await flush();
+    FakePeerConnection.latest().setState('connected');
+
+    expect(FakePeerConnection.instances).toHaveLength(2);
+    expect(session.getSnapshot().phase).toMatchObject({ kind: 'admitted', media: 'connected', reconnecting: false });
+    session.disconnect();
+  });
+
+  it('asks for a new offer with the next resume when the socket is gone as well', async () => {
+    const { session, socket } = joined();
+    socket.receive(offer('111'));
+    await flush();
+    FakePeerConnection.latest().setState('connected');
+
+    socket.drop();
+    FakePeerConnection.latest().closeByBrowser();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.latest().open();
+    expect(FakeWebSocket.latest().sentOfType('session:resume')).toMatchObject({ needsOffer: true });
+    session.disconnect();
+  });
+
   it('clears the presenter banner from the snapshot when presenter:resumed was missed', async () => {
     const { session, socket } = joined();
     socket.receive(offer('111'));
@@ -182,10 +229,75 @@ describe('viewer session', () => {
     vi.stubGlobal('MediaStream', undefined);
     const session = new ViewerSession('room', 'secret');
     session.requestAccess(null);
-    const { phase } = session.getSnapshot();
-    expect(phase).toMatchObject({ kind: 'ended', reason: 'failed' });
-    expect(phase.kind === 'ended' && phase.error).toContain('WebRTC');
+    expect(session.getSnapshot().phase).toEqual({ kind: 'ended', reason: 'failed', failure: 'unsupported' });
     expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
+  it('says a stale link failed, not that the room is friends-only', () => {
+    const { session, socket } = joining();
+    socket.receive(refused('authentication_failed'));
+    expect(session.getSnapshot().phase)
+      .toEqual({ kind: 'ended', reason: 'failed', failure: 'authentication_failed' });
+  });
+
+  it('stops waiting as soon as a friends-only room asks a browser without an identity', async () => {
+    const { session, socket } = joining();
+    socket.receive(identityChallenge());
+    await flush();
+    expect(session.getSnapshot().phase).toEqual({ kind: 'ended', reason: 'failed', failure: 'friends-only' });
+    expect(socket.closed).toBe(true);
+  });
+
+  it('answers a friends-only room, and says so when it does not know this identity', async () => {
+    identity.snapshot = { status: 'ready', publicKeyBase64: 'key' };
+    const { session, socket } = joining();
+    socket.receive(identityChallenge());
+    await flush();
+    expect(socket.sentOfType('auth:identity')).toMatchObject({ publicKey: 'key' });
+    expect(session.getSnapshot().phase).toMatchObject({ kind: 'joining', friendsOnly: true });
+
+    socket.receive(refused('authentication_failed'));
+    expect(session.getSnapshot().phase).toEqual({ kind: 'ended', reason: 'failed', failure: 'not-on-list' });
+  });
+
+  it('ignores an identity check that finishes after the viewer left and came back', async () => {
+    const { session, socket } = joining();
+    socket.receive(identityChallenge());
+    session.disconnect();
+    session.requestAccess(null);
+    await flush();
+    expect(session.getSnapshot().phase).toEqual({ kind: 'joining', retrying: false, friendsOnly: false });
+    session.disconnect();
+  });
+
+  it('keeps chat that cannot be delivered out of the conversation', async () => {
+    const { session, socket } = joined();
+    const texts = () => session.chat.getSnapshot().entries.map((entry) => entry.text);
+    // Before the first connection a line waits for the presenter's channel.
+    expect(session.sendChat('  hello  ')).toBe(true);
+    expect(session.chat.getSnapshot().entries[0]).toMatchObject({ sender: 'Guest', text: 'hello', self: true });
+
+    socket.receive(offer('111'));
+    await flush();
+    FakePeerConnection.latest().setState('connected');
+    expect(session.sendChat('x'.repeat(2_001))).toBe(false);
+    FakePeerConnection.latest().setState('failed');
+    expect(session.sendChat('are you there?')).toBe(false);
+    expect(texts()).toEqual(['hello']);
+
+    socket.receive({ type: 'room:closed', protocolVersion: PROTOCOL_VERSION, serverTimestamp: NOW });
+    expect(session.sendChat('goodbye')).toBe(false);
+    expect(texts()).toEqual(['hello']);
+  });
+
+  it('counts who else was watching when it joined', () => {
+    const other: PeerSnapshot = {
+      peerId: 'viewer-2', displayName: 'Mara', role: 'viewer', viewerState: 'approved',
+      connected: true, joinedAt: NOW, friendCode: null,
+    };
+    const { session } = joined({ approvedViewers: [{ ...other, peerId: SELF, displayName: 'June' }, other] });
+    expect(session.getSnapshot()).toMatchObject({ displayName: 'June', room: { othersWatching: 1 } });
+    session.disconnect();
   });
 
   it('expires playback immediately on wake before the timer runs', async () => {
@@ -205,7 +317,7 @@ describe('viewer session', () => {
     await flush();
     socket.drop();
     vi.advanceTimersByTime(60_000);
-    expect(session.getSnapshot().phase).toMatchObject({ kind: 'ended', reason: 'failed' });
+    expect(session.getSnapshot().phase).toEqual({ kind: 'ended', reason: 'failed', failure: 'lost' });
     expect(FakeWebSocket.latest().closed).toBe(true);
     expect(FakePeerConnection.latest().connectionState).toBe('closed');
   });
@@ -246,7 +358,7 @@ describe('viewer session', () => {
     const request = socket.sentOfType('viewer:update-display-name');
 
     socket.receive(error(request.requestId as string, 'invalid_message'));
-    expect(session.getSnapshot().nameEditor).toMatchObject({ kind: 'editing', error: 'Rejected.' });
+    expect(session.getSnapshot().nameEditor).toEqual({ kind: 'editing', draft: 'Ada', error: NAME_NOT_SAVED });
     expect(session.getSnapshot().phase).toMatchObject({ kind: 'admitted' });
 
     session.cancelNameEdit();
@@ -264,7 +376,7 @@ describe('viewer session', () => {
     session.requestAccess(null);
 
     expect(FakeWebSocket.instances).toHaveLength(2);
-    expect(session.getSnapshot().phase).toEqual({ kind: 'joining', retrying: false });
+    expect(session.getSnapshot().phase).toEqual({ kind: 'joining', retrying: false, friendsOnly: false });
     session.disconnect();
   });
 
@@ -273,22 +385,27 @@ describe('viewer session', () => {
     session.requestAccess(null);
     FakeWebSocket.latest().drop();
 
-    expect(session.getSnapshot().phase).toEqual({ kind: 'joining', retrying: true });
+    expect(session.getSnapshot().phase).toMatchObject({ kind: 'joining', retrying: true });
     await vi.advanceTimersByTimeAsync(1_000);
     FakeWebSocket.latest().open();
-    expect(session.getSnapshot().phase).toEqual({ kind: 'joining', retrying: false });
+    expect(session.getSnapshot().phase).toMatchObject({ kind: 'joining', retrying: false });
     session.disconnect();
   });
 });
+
+function joining(): { session: ViewerSession; socket: FakeWebSocket } {
+  const session = new ViewerSession('room', 'secret');
+  session.requestAccess(null);
+  const socket = FakeWebSocket.latest();
+  socket.open();
+  return { session, socket };
+}
 
 function joined(
   snapshot: Partial<RoomSnapshot> = {},
   viewerState: ViewerState = 'approved',
 ): { session: ViewerSession; socket: FakeWebSocket } {
-  const session = new ViewerSession('room', 'secret');
-  session.requestAccess(null);
-  const socket = FakeWebSocket.latest();
-  socket.open();
+  const { session, socket } = joining();
   socket.receive(authSucceeded(snapshot, viewerState));
   return { session, socket };
 }
@@ -331,6 +448,27 @@ function authSucceeded(
       ...snapshot,
     },
     iceConfiguration: { expiresAt: '2099-01-01T00:00:00Z', iceServers: [] },
+  };
+}
+
+function identityChallenge(): ServerMessage {
+  return {
+    type: 'auth:identity-challenge',
+    protocolVersion: PROTOCOL_VERSION,
+    requestId: 'auth',
+    serverTimestamp: NOW,
+    nonce: 'nonce',
+  };
+}
+
+function refused(code: 'authentication_failed'): ServerMessage {
+  return {
+    type: 'auth:failed',
+    protocolVersion: PROTOCOL_VERSION,
+    requestId: 'auth',
+    serverTimestamp: NOW,
+    code,
+    message: 'Authentication failed.',
   };
 }
 
@@ -442,12 +580,14 @@ class FakePeerConnection {
 
   connectionState: RTCPeerConnectionState = 'new';
   iceConnectionState: RTCIceConnectionState = 'new';
+  signalingState: RTCSignalingState = 'stable';
   remoteDescription: RTCSessionDescriptionInit | null = null;
   onicecandidate: ((event: { candidate: unknown }) => void) | null = null;
   ontrack: ((event: RTCTrackEvent) => void) | null = null;
   ondatachannel: ((event: RTCDataChannelEvent) => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
   oniceconnectionstatechange: (() => void) | null = null;
+  onsignalingstatechange: (() => void) | null = null;
 
   public constructor() {
     FakePeerConnection.instances.push(this);
@@ -462,6 +602,12 @@ class FakePeerConnection {
   public setState(state: RTCPeerConnectionState): void {
     this.connectionState = state;
     this.onconnectionstatechange?.();
+  }
+
+  /** Chrome does this to every connection when the computer goes to sleep. */
+  public closeByBrowser(): void {
+    this.close();
+    this.onsignalingstatechange?.();
   }
 
   public emitCandidate(): void {
@@ -493,5 +639,6 @@ class FakePeerConnection {
 
   public close(): void {
     this.connectionState = 'closed';
+    this.signalingState = 'closed';
   }
 }

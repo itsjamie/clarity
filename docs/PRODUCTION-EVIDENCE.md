@@ -897,7 +897,7 @@ refresh. These delays remain visible even when recovery succeeds.
   Quiet the linked reader took over silently and requested a notice on the
   second post. Explorer reported both notices displayed via NIN_BALLOONSHOW.
   The delivery test passed in 4.60 seconds on the final run.
-- [x] Phase 5. The cross-compiled Linux [notice module](../crates/clarity-desktop/src/group_notice.rs)
+- [x] Phase 5. The cross-compiled Linux [notice module](../crates/clarity-desktop/src/notice.rs)
   ran as an unprivileged user in isolated containers on Hetzner. The
   GTK portal delivered to Dunst 1.12.2 on Debian 13 and Dunst 1.9.2
   on Ubuntu 24.04, each on a private Xvfb display. While

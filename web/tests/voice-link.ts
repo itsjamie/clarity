@@ -5,6 +5,7 @@ import { MotionTraffic, ViewerDownlink } from '../src/testing/viewer-downlink';
 import { cappedPlayback, fullPlayback } from '../src/testing/capped-playback';
 import { motionPattern, movingDetail } from '../src/testing/motion-pattern';
 import { gapReading, worstConcealment } from '../src/testing/microphone-quality';
+import { arriving, chooseQuality, screenFrom, screenStats, type ScreenQuality } from './groups-helper';
 
 // An isolated downstream bottleneck shared by one viewer's transports.
 // Only accept loopback clients. Remote trials use separate connected
@@ -142,10 +143,10 @@ function layerRates(next: Sender, before: Sender, elapsed: number) {
 
 // Record both ends of a switch. The viewer readout averages two seconds
 // and can still show the old rate after the high encoder has restarted.
-export async function checkTextSwitch(presenter: Page, text: Locator, stats: Locator,
-  quality: Locator, cycle: number, mode: 'auto' | 'saving') {
-  const expected = mode === 'auto'
-    ? /1920x1080 .* (?:[89]|1[0-2]) fps .* kbps/ : /1920x1080 .* [1-6] fps .* kbps/;
+export async function checkTextSwitch(presenter: Page, viewer: Page, person: string, cycle: number, mode: ScreenQuality) {
+  const expected = arriving('1920 × 1080', mode === 'auto' ? '(?:[89]|1[0-2])' : '[1-6]');
+  const text = screenFrom(viewer, person);
+  const stats = await screenStats(viewer, person);
   const started = performance.now();
   const sample = async () => {
     const [sender, frames, readout] = await Promise.all([
@@ -154,13 +155,14 @@ export async function checkTextSwitch(presenter: Page, text: Locator, stats: Loc
         const { totalVideoFrames, droppedVideoFrames } = video.getVideoPlaybackQuality();
         return totalVideoFrames - droppedVideoFrames;
       }),
-      stats.innerText(),
+      stats.textContent(),
     ]);
-    return { ms: Math.round(performance.now() - started), frames, readout, ...sender };
+    return { ms: Math.round(performance.now() - started), frames, readout: readout ?? '', ...sender };
   };
   const before = await sample();
   const timeline = [before];
-  await quality.selectOption(mode);
+  // The choice stands above the measurements, which are of the last two seconds.
+  await chooseQuality(viewer, person, mode);
   try {
     await expect.poll(async () => {
       const point = await sample();
@@ -416,15 +418,14 @@ export async function exerciseLink(viewer: Page, link: Link, text: Locator, moti
 // changes, on one browser clock. Keep participant IDs out of the trace.
 async function traceScreen(locator: Locator, profile: 'text' | 'motion') {
   return locator.evaluateHandle((video: HTMLVideoElement, profile) => {
-    const panel = video.parentElement!;
-    if (!panel.querySelector(':scope > label > select')) throw new Error('Missing screen controls');
+    const panel = video.closest('figure')?.querySelector('.watched-screen__tools');
+    if (!panel?.querySelector('button[aria-label="Picture quality"]')) throw new Error('Missing screen controls');
     const events: object[] = [];
     let previous: VideoFrameCallbackMetadata | undefined;
     let quality: string | undefined;
     const observe = () => {
-      const labels = Array.from(panel.querySelectorAll(':scope > span'), node => node.textContent);
-      const next = labels.includes('Reduced to protect voice') ? 'speech'
-        : labels.includes('Reduced after video loss') ? 'video' : 'auto';
+      const note = panel.querySelector('.watched-screen__note')?.textContent;
+      const next = note === 'Smaller, so voices stay clear' ? 'speech' : note === 'Smaller, because video got lost' ? 'video' : 'auto';
       if (next !== quality) events.push({ at: Math.round(performance.now()), quality: next });
       quality = next;
     };
@@ -512,8 +513,8 @@ async function measureLink(viewer: Page, link: Link, text: Locator, motion: Loca
       microphoneKbps: Math.round(delta.reduce((sum, mic) => sum + mic.bytes, 0) * 8 / elapsed),
       sharedAudioKbps: Math.round(sound.bytes * 8 / elapsed),
       sharedConcealPct: soundQuality.percent,
-      limited: await viewer.getByText(/Reduced to protect voice|Reduced after video loss/).count(),
-      speech: await viewer.getByText('Reduced to protect voice').count(),
+      limited: await viewer.getByText(/^Smaller, (?:so voices stay clear|because video got lost)$/).count(),
+      speech: await viewer.getByText('Smaller, so voices stay clear', { exact: true }).count(),
       text: next.text.width, motion: next.motion.width,
       textHeight: next.text.height, motionHeight: next.motion.height,
       textFps: Math.round((next.text.frames - previous.text.frames) * 1000 / elapsed),

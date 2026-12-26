@@ -1,4 +1,5 @@
-export type DisplayMode = 'fit' | 'fill' | 'pixel';
+/** All of the picture, no empty edges, or one pixel for one pixel. */
+export type DisplayMode = 'fit' | 'fill' | 'actual';
 
 export function contentBox(video: HTMLVideoElement, mode: DisplayMode) {
   const { clientWidth, clientHeight, videoWidth, videoHeight } = video;

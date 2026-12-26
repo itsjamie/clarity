@@ -1,4 +1,4 @@
-import { ContactsStore, INVITE_TTL_MS } from './contacts-store';
+import { contactName, ContactsStore, friendName, INVITE_TTL_MS } from './contacts-store';
 
 describe('contacts store', () => {
   it('normalizes codes and starts contacts unconfirmed', () => {
@@ -7,15 +7,69 @@ describe('contacts store', () => {
     expect(contact.code).toBe('clr-JOYG-7DSO');
     expect(contact.name).toBe('Mara');
     expect(contact.confirmed).toBe(false);
-    expect(store.nameOf('clr-JOYG-7DSO')).toBe('Mara');
+    expect(contactName(store.getSnapshot().contacts, 'clr-JOYG-7DSO')).toBe('Mara');
+  });
+
+  it('has no name for a contact without a nickname', () => {
+    const store = new ContactsStore(memoryStorage());
+    store.add('clr-JOYG-7DSO', '', null);
+    store.add('clr-RQGM-C6QE', 'rqgm c6qe', null);
+    const { contacts } = store.getSnapshot();
+    expect(contactName(contacts, 'clr-JOYG-7DSO')).toBeUndefined();
+    expect(contactName(contacts, 'clr-RQGM-C6QE')).toBeUndefined();
+    expect(contactName(contacts, 'clr-AAAA-AAAA')).toBeUndefined();
   });
 
   it('rejects invalid codes, the own code, and duplicates', () => {
     const store = new ContactsStore(memoryStorage());
-    expect(() => store.add('clr-abc', 'X', null)).toThrow('not a valid friend code');
+    expect(() => store.add('clr-abc', 'X', null)).toThrow('That isn’t a friend code.');
     expect(() => store.add('clr-JOYG-7DSO', 'Me', 'clr-JOYG-7DSO')).toThrow('your own code');
     store.add('clr-JOYG-7DSO', 'Mara', null);
     expect(() => store.add('joyg7dso', 'Again', null)).toThrow('already added');
+  });
+
+  it('renames and pins a friend, and keeps both after a reload', () => {
+    const storage = memoryStorage();
+    const store = new ContactsStore(storage);
+    store.add('clr-JOYG-7DSO', 'Mara', null);
+    const listener = vi.fn();
+    store.subscribe(listener);
+    store.rename('clr-JOYG-7DSO', ' Mara from work ');
+    store.pin('clr-JOYG-7DSO', true);
+    expect(new ContactsStore(storage).getSnapshot().contacts).toMatchObject([{ name: 'Mara from work', pinned: true }]);
+    store.rename('clr-JOYG-7DSO', '');
+    expect(contactName(store.getSnapshot().contacts, 'clr-JOYG-7DSO')).toBeUndefined();
+    store.pin('clr-JOYG-7DSO', false);
+    expect(listener).toHaveBeenCalledTimes(4);
+    // Nothing to tell when nothing changed, or for someone who is no contact.
+    store.pin('clr-JOYG-7DSO', false);
+    store.rename('clr-RQGM-C6QE', 'Dan');
+    expect(listener).toHaveBeenCalledTimes(4);
+    expect(store.getSnapshot().contacts).toHaveLength(1);
+  });
+
+  it('keeps what a friend calls themselves beside your name for them', () => {
+    const storage = memoryStorage();
+    const store = new ContactsStore(storage);
+    store.add('clr-JOYG-7DSO', 'Mara', null);
+    const listener = vi.fn();
+    store.subscribe(listener);
+    const known = () => friendName(store.getSnapshot().contacts, 'clr-JOYG-7DSO');
+    store.learnName('clr-JOYG-7DSO', '');
+    expect(known()).toBeUndefined();
+    expect(listener).not.toHaveBeenCalled();
+    store.learnName('clr-JOYG-7DSO', 'Captain');
+    store.learnName('clr-JOYG-7DSO', 'Captain');
+    store.learnName('clr-RQGM-C6QE', 'Nobody');
+    expect(listener).toHaveBeenCalledTimes(1);
+    const { contacts } = new ContactsStore(storage).getSnapshot();
+    expect(friendName(contacts, 'clr-JOYG-7DSO')).toBe('Captain');
+    expect(friendName(contacts, 'clr-RQGM-C6QE')).toBeUndefined();
+    expect(contactName(contacts, 'clr-JOYG-7DSO')).toBe('Mara');
+    // They took their name back.
+    store.learnName('clr-JOYG-7DSO', '');
+    expect(known()).toBeUndefined();
+    expect(storage.getItem('clarity:contacts')).not.toContain('shared');
   });
 
   it('confirms, removes, and persists across reloads', () => {
@@ -33,6 +87,45 @@ describe('contacts store', () => {
       name: 'Mara',
       confirmed: true,
     });
+  });
+
+  it('remembers which requests still have to go out', () => {
+    const storage = memoryStorage();
+    const store = new ContactsStore(storage);
+    const listener = vi.fn();
+    store.subscribe(listener);
+    const unsent = () => new ContactsStore(storage).getSnapshot().contacts.filter((contact) => contact.unsent).map(({ name }) => name);
+    store.add('clr-JOYG-7DSO', 'Mara', null);
+    expect(unsent()).toEqual(['Mara']);
+    store.markSent();
+    expect(unsent()).toEqual([]);
+    store.add('clr-RQGM-C6QE', 'Dan', null);
+    expect(unsent()).toEqual(['Dan']);
+    // Whoever answered must have got it.
+    store.confirm('clr-RQGM-C6QE');
+    expect(unsent()).toEqual([]);
+    expect(listener).toHaveBeenCalledTimes(4);
+    store.markSent();
+    expect(listener).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps the friends that another tab added, and tells about them', () => {
+    const storage = window.localStorage;
+    onTestFinished(() => storage.clear());
+    const [here, elsewhere] = [new ContactsStore(storage), new ContactsStore(storage)];
+    const told = (key: string, storageArea = storage) => window.dispatchEvent(new StorageEvent('storage', { key, storageArea }));
+    here.add('clr-JOYG-7DSO', 'Mara', null);
+    told('clarity:contacts');
+    elsewhere.add('clr-RQGM-C6QE', 'Dan', null);
+    const listener = vi.fn();
+    here.subscribe(listener);
+    told('clarity:contacts');
+    expect(here.getSnapshot().contacts.map(({ name }) => name)).toEqual(['Mara', 'Dan']);
+    told('clarity:settings');
+    told('clarity:contacts', window.sessionStorage);
+    expect(listener).toHaveBeenCalledTimes(1);
+    here.confirm('clr-JOYG-7DSO');
+    expect(new ContactsStore(storage).getSnapshot().contacts.map(({ name, confirmed }) => [name, confirmed])).toEqual([['Mara', true], ['Dan', false]]);
   });
 
   it('notifies subscribers and keeps snapshots immutable per change', () => {

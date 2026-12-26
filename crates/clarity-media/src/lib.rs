@@ -8,6 +8,8 @@
 //! [`clarity_protocol::IceConfiguration`]. The underlying media stack is not
 //! part of the interface and may change without affecting callers.
 //!
+//! [`Recorder`] makes a file of a voice message or of the screen.
+//!
 //! Screen capture is platform-specific. On Linux the desktop portal's picker
 //! chooses the source and PipeWire streams it. Windows has no system picker
 //! for desktop applications, so callers list sources with
@@ -16,8 +18,9 @@
 
 // `deny` rather than `forbid`: the native video overlay must speak to
 // libwayland and the GstVideoOverlay C API directly, and Windows source and
-// audio-session enumeration call Win32 and COM, so those modules opt back in
-// with a module-level allow. Everything else stays safe code.
+// audio-session enumeration, the runtime loader and the timers call Win32 and
+// COM, so those modules opt back in with a module-level allow. Everything else
+// stays safe code.
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
@@ -29,6 +32,12 @@ mod capture;
 #[cfg(windows)]
 #[path = "capture_windows.rs"]
 mod capture;
+mod clip;
+mod colors;
+pub use clip::{
+    ChosenFile, Clip, FileFacts, FileKind, NoFacts, PictureKind, Player, PlayerProblem,
+    PlayerState, Speed, Unplayable, look_at,
+};
 pub(crate) mod gcc;
 mod ice;
 #[cfg(not(windows))]
@@ -37,9 +46,27 @@ mod overlay;
 #[path = "overlay_windows.rs"]
 mod overlay;
 mod playback;
+mod plugins;
+mod preview;
 mod rate;
+mod record;
+pub use record::{Ended, Recorded, Recorder, Recording, RecordingProblem};
+
+mod repair;
+#[cfg(not(windows))]
+mod runtime;
+#[cfg(windows)]
+#[path = "runtime_windows.rs"]
+mod runtime;
+mod runtime_problem;
+mod speaker_test;
 mod stats;
 mod teardown;
+#[cfg(not(windows))]
+mod timers;
+#[cfg(windows)]
+#[path = "timers_windows.rs"]
+mod timers;
 mod voice_devices;
 pub use voice_devices::{AudioDevice, VoiceDevices};
 mod voice_processing;
@@ -51,10 +78,14 @@ mod voice_sdp;
 mod voice_speech;
 mod voice_test;
 mod voice_tx;
-pub use voice_rx::{PacketLoss, Quiet, ScreenStats, VoiceOutput, VoiceReceiver, VoiceRxEvent};
+pub use speaker_test::{SpeakerTest, TestSound};
+pub use voice_rx::{
+    PacketLoss, Quiet, ScreenStats, SpeakersId, VoiceOutput, VoiceReceiver, VoiceRxEvent,
+};
 pub use voice_test::MicTest;
 pub use voice_tx::{
-    Resumed, ScreenEncoder, ScreenEncoding, ScreenSender, VoiceInput, VoicePublisher, VoiceTxEvent,
+    Resumed, ScreenEncoder, ScreenEncoding, ScreenSender, ScreenSource, ScreenTracks, SoundChange,
+    VoiceInput, VoicePublisher, VoiceTxEvent,
 };
 
 #[cfg(windows)]
@@ -63,7 +94,8 @@ pub use audio_sessions::{
 };
 pub use broadcast::{
     AudioCapture, Broadcast, BroadcastConfig, BroadcastError, BroadcastEvent, EncoderSettings,
-    SourceConfig, SyntheticSource, VideoCodecCapability, VideoCodecId, video_codec_inventory,
+    REDUCED_VIDEO_KBPS, SharingGap, SharingPart, SourceConfig, SyntheticSource,
+    VideoCodecCapability, VideoCodecId, call_sharing_gap, room_sharing_gap, video_codec_inventory,
 };
 pub use broadcast::{OutgoingAudio, check_audio_inputs};
 pub use capture::{CaptureError, CaptureRequest, CaptureStream};
@@ -71,37 +103,15 @@ pub use capture::{CaptureError, CaptureRequest, CaptureStream};
 pub use capture::{CaptureSource, CaptureTarget, capture_sources};
 pub use overlay::{NativeHandle, NativeVideoSurface};
 pub use playback::{
-    AudioSampleSink, ConnectionState, FrameSink, IceState, Playback, PlaybackConfig, PlaybackError,
-    PlaybackEvent, VideoFrame,
+    AudioSampleSink, ConnectionState, FrameSink, FrameSlot, IceState, Pixels, Playback,
+    PlaybackConfig, PlaybackError, PlaybackEvent, VideoFrame,
 };
 pub use stats::{AudioStats, SenderStats, StreamStats};
 pub use teardown::drain_teardowns;
 
 pub use playback::ensure_gstreamer;
-
-/// Check the Windows shared runtime before the desktop process starts.
+pub use plugins::look_for_plugins;
 #[cfg(windows)]
-pub fn check_desktop_runtime() -> Result<(), String> {
-    let (major, minor, ..) = gstreamer::version();
-    if major != 1 || minor < 28 {
-        return Err(format!(
-            "Expected GStreamer 1.28 or newer, found {major}.{minor}"
-        ));
-    }
-    ensure_gstreamer().map_err(|e| e.to_string())?;
-    for name in [
-        "webrtcbin",
-        "nicesrc",
-        "opusenc",
-        "opusdec",
-        "rtpav1pay",
-        "rtpav1depay",
-        "vp8enc",
-        "vp9enc",
-    ] {
-        if gstreamer::ElementFactory::find(name).is_none() {
-            return Err(format!("Missing or blocked GStreamer element {name}"));
-        }
-    }
-    Ok(())
-}
+pub use runtime::check_desktop_runtime;
+pub use runtime::use_runtime;
+pub use runtime_problem::RuntimeProblem;

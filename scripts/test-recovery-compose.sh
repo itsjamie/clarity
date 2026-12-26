@@ -126,7 +126,7 @@ if [[ -n $old ]]; then
   bash scripts/check-release-volume.sh "${stack[@]}"
 fi
 start "$current"
-snapshot migrated 16 empty
+snapshot migrated 21 empty
 lab stop app
 if [[ -n $old ]]; then
   # Only try the incompatible binary on this disposable migrated database.
@@ -145,7 +145,7 @@ fi
 lab down
 restore source 15 "$current"
 start "$current"
-snapshot full 16 file
+snapshot full 21 file
 lab down
 key=$(openssl rand -hex 32)
 crypt() {
@@ -157,5 +157,5 @@ crypt --output "$work/retrieved.db" --decrypt "$work/archive.gpg"
 cp "$work/full.sha" "$work/retrieved.sha"
 restore clean retrieved "$current"
 start "$current"
-snapshot recovered 16 file
+snapshot recovered 21 file
 echo 'Verified migration and encrypted round trip with history, roles, ban and attachment'

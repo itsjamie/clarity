@@ -1,0 +1,562 @@
+/* Channels and direct messages. Lines are whole pixels tall, so hairlines stay sharp. */
+
+.conversation {
+  /* About 80 characters on a line. */
+  --measure: 36rem;
+
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+}
+
+.conversation > .ui-banner,
+.history > .ui-banner { flex: none; margin: 8px 12px 0; }
+
+.conversation__columns { position: relative; display: flex; flex: 1; min-height: 0; }
+.conversation__main { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+
+/* Where a file goes that someone holds over the window. The file still reaches what is behind. */
+.conversation__drop {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: color-mix(in oklab, var(--clarity-panel) 92%, transparent);
+  color: var(--clarity-text-bright);
+  font-size: var(--ui-text-title);
+  pointer-events: none;
+}
+
+.conversation__drop::before {
+  content: "";
+  position: absolute;
+  inset: 8px;
+  border: 2px dashed var(--clarity-accent);
+  border-radius: var(--clarity-card-radius);
+}
+
+/* In place of messages. What loads stands where the newest messages will be. */
+.conversation__state { display: grid; flex: 1; align-items: center; min-height: 0; overflow: hidden; }
+.conversation__state > .ui-skeleton { align-self: end; padding: 0 8px 16px; }
+.conversation__state .ui-skeleton__row { gap: 12px; height: 48px; }
+
+.conversation__edit { display: grid; flex: none; gap: 8px; padding: 8px 16px; }
+
+/* As wide as the message box that was here. */
+.conversation__ended {
+  display: grid;
+  flex: none;
+  gap: 4px;
+  margin: 0 16px max(16px, env(safe-area-inset-bottom));
+  padding: 12px 16px;
+  border: 1px solid var(--clarity-border-soft);
+  border-radius: var(--clarity-card-radius);
+  background: var(--clarity-card);
+}
+
+.conversation__search { width: 320px; max-width: 100%; }
+
+/* On a phone and beside a call. */
+@container (max-width: 520px) {
+  /* Words to look for need the room more than the title does. */
+  .ui-pane-header:has(.conversation__search) > :is(.ui-pane-header__title, .ui-pane-header__icon, .ui-avatar) { display: none; }
+  .ui-pane-header__actions:has(> .conversation__search) { flex: 1; }
+  .conversation__search { flex: 1; width: auto; }
+}
+
+/* History: it touches the composer, however short it is. */
+
+.history { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
+
+.history__results { flex: none; padding: 8px 16px; overflow: hidden; border-bottom: 1px solid var(--clarity-border-soft); color: var(--clarity-text-muted); text-overflow: ellipsis; white-space: nowrap; }
+.history__results > bdi { color: var(--clarity-text-bright); }
+
+/* The page keeps its own place, because the browser's guess fights with it. What gets the focus
+ * stands clear of the button at the bottom. */
+.history__scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; scroll-padding-bottom: 48px; }
+
+.history__content {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: 100%;
+  padding-top: 16px;
+}
+
+/* What a search found starts below the words it was for. */
+.history__content[data-results] { justify-content: flex-start; }
+.history__content > .ui-empty { margin-block: auto; }
+/* As tall while it waits as while it loads, and nobody has to press it. */
+.history__older { display: grid; flex: none; place-items: center; min-height: 40px; padding: 0 16px; color: var(--clarity-text-dim); }
+.history__older > .message__trouble { justify-content: center; margin: 0 0 8px; }
+.history__list { margin: 0; padding: 0 0 12px; list-style: none; }
+
+/* A new day, the first new message, or both on one line. */
+.history__break { display: flex; gap: 12px; margin: 16px 16px 4px; font-size: var(--ui-text-caption); font-weight: 500; line-height: 1rem; }
+.history__break:not(:has(> .history__day)) { margin-block: 8px 0; }
+.history__day,
+.history__new { display: flex; flex: 1; align-items: center; gap: 12px; }
+.history__day { color: var(--clarity-text-dim); }
+.history__new { color: var(--ui-red-text); }
+.history__day::before,
+.history__day::after,
+.history__new::before { content: ""; flex: 1; height: 1px; background: var(--clarity-border); }
+.history__new::before,
+.history__day:has(+ .history__new)::before,
+.history__day:has(+ .history__new)::after { background: var(--clarity-red); }
+.history__day + .history__new { flex: none; }
+.history__day + .history__new::before { content: none; }
+
+.history__start { display: grid; gap: 4px; padding: 16px 16px 0; }
+.history__start > h2 { font-size: var(--ui-text-title); line-height: 1.3125rem; overflow-wrap: anywhere; }
+.history__start > p { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; }
+.history__start > p > .ui-icon { margin: 2px 0 0; }
+
+.history__jump {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  border-color: var(--clarity-border-strong);
+  border-radius: 999px;
+  background: var(--clarity-raised);
+  box-shadow: var(--ui-shadow);
+  translate: -50%;
+}
+
+.history__jump--up { top: 8px; bottom: auto; }
+
+.history__seeking { display: flex; align-items: center; gap: 8px; min-height: 32px; margin: 0; padding: 1px 2px 1px 12px; border: 1px solid; font-size: var(--ui-text-secondary); white-space: nowrap; }
+.history__seeking > .ui-button { border-radius: 999px; }
+.history__seeking:not(:has(> .ui-button)) { padding-right: 12px; }
+
+/* Whether this is on screen says that the newest message was seen. It lies over the space under
+ * that message, so nothing moves when it comes or goes. */
+.history__boundary { position: relative; flex: none; width: 100%; height: 12px; margin-top: -12px; }
+
+/* A message */
+
+.message {
+  position: relative;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 0 12px;
+  margin-top: 12px;
+  padding: 2px 16px;
+}
+
+.message[data-grouped] { margin-top: 0; }
+.message > .ui-avatar,
+.message__avatar { margin-top: 2px; }
+.message__avatar { align-self: start; padding: 0; border: 0; background: none; cursor: pointer; }
+.message[data-found] { animation: message-found 2s ease-out; }
+@keyframes message-found { 0%, 50% { background: var(--clarity-accent-dim); } }
+/* Without motion it is just there, for as long. */
+@media (prefers-reduced-motion: reduce) { .message[data-found] { background: var(--clarity-accent-dim); } }
+.message:focus-visible { outline-offset: -2px; }
+.message:is(:focus-visible, :has(:focus-visible)) { background: oklch(1 0 0 / 0.03); }
+
+/* Someone wants your attention here. The words say so too. */
+.message[data-mentioned] { background: var(--ui-amber-wash); box-shadow: inset 2px 0 var(--clarity-amber); }
+
+.message__head { display: flex; align-items: baseline; gap: 8px; min-width: 0; line-height: 1.25rem; }
+.message__name { overflow: hidden; color: var(--clarity-text-bright); font-size: 0.875rem; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+button.message__name { padding: 0; border: 0; background: none; font-family: inherit; line-height: inherit; cursor: pointer; }
+/* Small words beside larger ones never make a line taller, so a message arrives without a jump. */
+.message__time,
+.message__mention { flex: none; font-size: var(--ui-text-caption); line-height: 1; white-space: nowrap; }
+.message__time { color: var(--clarity-text-dim); }
+.message__mention { color: var(--clarity-amber); font-weight: 500; }
+
+/* The time needs more than the width of a picture. */
+.message__gutter { margin-left: -12px; line-height: 1.3125rem; text-align: end; visibility: hidden; }
+.message__gutter > .message__time { font-size: 0.625rem; letter-spacing: -0.02em; }
+.message:is(:focus-visible, :has(:focus-visible)) > .message__gutter { visibility: visible; }
+
+/* Each line starts on the side where its own language does. Some browsers say that a list starts on the left. */
+.message__text {
+  max-width: var(--measure);
+  text-align: start;
+  font-size: var(--ui-text-body);
+  line-height: 1.3125rem;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+  white-space: pre-wrap;
+}
+
+.message__text[data-emoji] { font-size: 2rem; line-height: 2.5rem; }
+.message__text > a:not(.ui-button) { color: var(--clarity-accent-text); text-decoration: underline color-mix(in oklab, currentColor 45%, transparent); text-underline-offset: 2px; }
+.message__text > a:not(.ui-button):hover { text-decoration-color: currentColor; }
+.message__text > .ui-button { margin-block: 2px; vertical-align: middle; }
+.message__text mark { border-radius: 3px; background: color-mix(in oklab, var(--clarity-amber) 36%, transparent); color: var(--clarity-text-bright); }
+
+.message__text code { padding: 1px 4px; border-radius: 4px; background: var(--clarity-card); color: var(--clarity-text-bright); font-family: var(--ui-mono); font-size: 0.8125rem; unicode-bidi: isolate; }
+.message__code { margin: 4px 0; padding: 8px 12px; border: 1px solid var(--clarity-border); border-radius: var(--clarity-control-radius); background: var(--clarity-card); line-height: 1.25rem; white-space: inherit; }
+.message__code > code { padding: 0; background: none; }
+
+.message__person { padding: 0 3px; border-radius: 4px; background: var(--ui-press); color: var(--clarity-text-bright); font-weight: 500; }
+.message__person[data-you] { background: color-mix(in oklab, var(--clarity-amber) 24%, transparent); }
+.message__edited { color: var(--clarity-text-dim); font-size: var(--ui-text-caption); }
+
+/* What a message answers stands above it, with a line down to its picture. */
+.message__quote {
+  position: relative;
+  grid-column: 2;
+  justify-self: start;
+  max-width: min(100%, var(--measure));
+  margin: 0 0 2px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  color: var(--clarity-text-muted);
+  font: inherit;
+  font-size: var(--ui-text-secondary);
+  line-height: 1.125rem;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message:has(> .message__quote)::before {
+  content: "";
+  position: absolute;
+  top: 11px;
+  left: 34px;
+  width: 24px;
+  height: 11px;
+  border: solid var(--clarity-border-strong);
+  border-width: 2px 0 0 2px;
+  border-start-start-radius: 6px;
+}
+
+.message__quote > .message__name { font-size: inherit; }
+button.message__quote { cursor: pointer; }
+
+/* On its way, or not: the text stays readable either way. The word comes only when it takes long. */
+.message--outgoing[data-state="sending"] > :is(.ui-avatar, .message__quote, .message__content) { opacity: 0.6; }
+.message__sending { position: absolute; top: 2px; right: 16px; color: var(--clarity-text-dim); font-size: var(--ui-text-caption); line-height: 1.3125rem; animation: message-sending 1ms 500ms both; }
+@keyframes message-sending { from { opacity: 0; } }
+
+.message__trouble { max-width: var(--measure); margin-block: 4px; }
+.message__trouble > span { color: var(--ui-red-text); font-size: var(--ui-text-secondary); }
+
+/* The tools stand on the upper corner of the message, and slide down along it when the view cuts
+ * that corner off. Below the last message there is no room to slide further. */
+.message__side { position: absolute; inset: -14px 16px -28px auto; z-index: 1; pointer-events: none; }
+.history__list > :last-child .message__side { bottom: -10px; }
+
+.message__tools {
+  position: sticky;
+  top: 4px;
+  display: flex;
+  gap: 2px;
+  padding: 1px;
+  border: 1px solid var(--clarity-border-strong);
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-raised);
+  box-shadow: 0 2px 8px oklch(0 0 0 / 0.3);
+}
+
+.message__tools > :is(.ui-icon-button, .message__quick) { border-radius: 6px; }
+.message__quick { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; background: none; font-size: 1rem; line-height: 1; cursor: pointer; }
+.message__quick[aria-pressed="true"] { border-color: var(--clarity-accent); background: var(--clarity-accent-dim); }
+.message__quick[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+/* The tools of a message would lie over its words. */
+@container (max-width: 520px) {
+  .message__quick { display: none; }
+}
+
+/* Hidden, they are no stops for the keyboard. Only those of the one message where Tab stops are,
+ * unseen until the focus is there. */
+:is(.message__tools, .reactions__add) { visibility: hidden; }
+.message[tabindex="0"] :is(.message__tools, .reactions__add) { visibility: visible; opacity: 0; }
+/* A hint lies above the page, so it does not go with its button. The pointer in an open panel or
+ * menu is not over the message, and the hints there stay. */
+.history__list[data-pointed] .message:not(:hover, :has(.ui-popup)) :is(.message__tools, .reactions__add) .ui-tooltip { visibility: hidden; }
+/* One message at a time shows them: the one with something open, or else the one that the pointer or
+ * the keyboard went to last. */
+.message:has(.ui-popup) :is(.message__tools, .reactions__add),
+.history__list:not([data-pointed], :has(.ui-popup)) .message:is(:focus-visible, :has(:focus-visible)) :is(.message__tools, .reactions__add) { visibility: visible; opacity: 1; pointer-events: auto; }
+
+@media (hover: hover) {
+  button.message__quote:hover { color: var(--clarity-text); }
+  button.message__name:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .message:not([data-mentioned]):hover { background: oklch(1 0 0 / 0.03); }
+  .message:hover .message__gutter { visibility: visible; }
+  .history__list[data-pointed]:not(:has(.ui-popup)) .message:hover :is(.message__tools, .reactions__add) { visibility: visible; opacity: 1; pointer-events: auto; }
+  .message__quick:not([aria-pressed="true"], [aria-disabled="true"]):hover { background: var(--ui-press); }
+}
+
+/* A tap. The menu of a long press has the reactions, and there is no room for them here. The tools
+ * would lie over the bars of a voice message, so a tap on its controls does not bring them. */
+@media (hover: none) {
+  .message__quick { display: none; }
+  .message:not([data-mentioned]):is(:focus, :focus-within) { background: oklch(1 0 0 / 0.03); }
+  .message:is(:focus, :focus-within):not(:has(.voice :focus)) :is(.message__gutter, .message__tools) { visibility: visible; opacity: 1; pointer-events: auto; }
+  .message[tabindex] .reactions__add { visibility: visible; opacity: 1; }
+}
+
+/* Reactions */
+
+.reactions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 2px; padding: 0; list-style: none; }
+
+.reactions__chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--clarity-border);
+  border-radius: 13px;
+  background: var(--ui-hover);
+  color: var(--clarity-text);
+  font-size: var(--ui-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+button.reactions__chip { cursor: pointer; }
+.reactions__chip[data-pending] { opacity: 0.6; }
+.reactions__chip:is([aria-pressed="true"], [data-mine]) {
+  border-color: var(--clarity-accent);
+  background: var(--clarity-accent-dim);
+  color: var(--clarity-accent-text);
+}
+
+.reactions__add > .ui-icon-button { height: 26px; border-radius: 13px; }
+.reactions__who { display: flex; align-items: center; gap: 8px; }
+.reactions__large { font-size: 1.75rem; line-height: 1.25; }
+
+/* Every emoji there is */
+
+.emoji-panel__bar { display: flex; flex: none; justify-content: space-between; padding: 8px 8px 0; }
+.emoji-panel__bar > .ui-icon-button { flex-shrink: 1; min-width: 0; }
+.emoji-panel__bar > [aria-current] { background: var(--clarity-accent-dim); color: var(--clarity-accent-text); }
+
+.emoji-panel__head { position: absolute; right: 0; left: 0; display: flex; align-items: center; justify-content: space-between; height: 32px; padding: 0 4px; }
+:is(.emoji-panel__head, .quick-places__head) > h3 { color: var(--clarity-text-dim); font-size: var(--ui-text-caption); font-weight: 500; }
+.emoji-panel__hint { position: absolute; margin: 32px 0 0; padding: 0 4px; color: var(--clarity-text-muted); font-size: var(--ui-text-caption); }
+.emoji-panel__none { padding: 32px 12px; color: var(--clarity-text-muted); overflow-wrap: anywhere; text-align: center; }
+.emoji-panel__large { font-size: 1.75rem; line-height: 1; }
+
+/* The clear edge keeps a line between two that are chosen side by side. */
+:is(.emoji-panel__cell, .quick-places__place) { display: grid; place-items: center; padding: 0; border: 1px solid transparent; border-radius: var(--clarity-control-radius); background: none padding-box; font-size: 1.375rem; line-height: 1; cursor: pointer; }
+.emoji-panel__cell:is(:hover, :focus-visible) { background-color: var(--ui-press); }
+.emoji-panel__cell[aria-pressed="true"] { background-color: var(--clarity-accent-dim); box-shadow: inset 0 0 0 1px var(--clarity-accent); }
+.emoji-panel__cell[aria-disabled="true"] { background-color: transparent; opacity: 0.35; cursor: default; }
+
+/* The places beside a message, while someone fills them. */
+.quick-places { flex: none; margin-top: 8px; padding: 0 12px 8px; border-bottom: 1px solid var(--clarity-border); }
+.quick-places__head { display: flex; align-items: center; justify-content: space-between; }
+.quick-places__hint { margin: 4px 0 8px; color: var(--clarity-text-muted); font-size: var(--ui-text-caption); }
+.quick-places__hint[data-full] { color: var(--clarity-amber); }
+.quick-places__row { display: flex; gap: 4px; }
+.quick-places__place { width: 40px; height: 40px; border-color: var(--clarity-border-strong); }
+.quick-places__place[aria-disabled="true"] { border-style: dashed; cursor: default; }
+
+/* In a low panel the emoji to choose from need the room more than the way to their categories, and
+ * the results of a search need it more than the places. */
+@container picker (max-height: 340px) {
+  :is(.emoji-panel__bar:has(+ .quick-places), .ui-picker:has(input:focus) .quick-places) { display: none; }
+}
+
+/* The panel stands above the box, and in a low window it needs the room more than a long text. */
+@media (max-height: 499px) {
+  .composer:has([aria-expanded="true"]) .ui-text-area { max-height: calc(2 * var(--ui-line) + 2 * var(--ui-pad)); }
+
+  /* Where no room is left for messages, the way to the newest one would lie over the header. */
+  .history { overflow: clip; }
+}
+
+/* On a phone on its side the message to react to needs the room more than the box for another one. */
+@media (max-height: 499px) and (pointer: coarse) {
+  .conversation:has(.message [data-docked]) .composer { display: none; }
+}
+
+@media (hover: hover) {
+  button.reactions__chip:hover { border-color: var(--clarity-border-strong); }
+  .reactions__chip[aria-pressed="true"]:hover { border-color: var(--clarity-accent); }
+  .quick-places__place:not([aria-disabled="true"]):hover { background-color: var(--ui-press); }
+}
+
+@media (pointer: coarse) {
+  .reactions__add > .ui-icon-button { width: 44px; height: 32px; border-radius: 16px; }
+  .quick-places__place { width: 44px; height: 44px; }
+  /* A finger on the words means the message, and not the chips below or the name above. Chromium
+   * looks around for what reacts to a press, so the words do that too. */
+  .message__text:active { cursor: inherit; }
+  .reactions { gap: 12px 8px; margin-top: 8px; }
+  .reactions__chip { height: 32px; padding: 0 12px; border-radius: 16px; }
+  .reactions__chip::after { content: ""; position: absolute; inset: 0 0 -12px; }
+}
+
+/* Editing in place */
+
+.message-editor { display: grid; gap: 8px; max-width: var(--measure); padding: 4px 0; }
+.message-editor .ui-text-area { font-size: var(--ui-text-body); }
+.message-editor__note { color: var(--ui-red-text); font-size: var(--ui-text-secondary); }
+
+/* Files */
+
+.attachment {
+  max-width: 400px;
+  margin: 4px 0;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--clarity-border);
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-card);
+}
+
+.attachment__row,
+.attachment--gone { display: flex; align-items: center; gap: 8px; }
+.attachment .ui-icon { color: var(--clarity-text-dim); }
+.attachment--gone { width: fit-content; color: var(--clarity-text-muted); }
+.attachment__text { display: grid; flex: 1; min-width: 0; line-height: 1.125rem; }
+.attachment__text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment__text > bdi { color: var(--clarity-text-bright); }
+.attachment__error { margin-top: 4px; color: var(--ui-red-text); font-size: var(--ui-text-secondary); }
+
+/* A picture at its own size, up to 400 by 300. Until it is here the place for it has a size that
+ * fits most of them. */
+.picture {
+  --width: 320;
+  --height: 213;
+
+  display: grid;
+  place-items: center;
+  width: min(100%, 400px, var(--width) * 1px, 300px * var(--width) / var(--height));
+  min-width: 44px;
+  min-height: 44px;
+  margin: 4px 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 8px;
+  background: var(--clarity-card);
+  color: var(--clarity-text-dim);
+  aspect-ratio: var(--width) / var(--height);
+  cursor: zoom-in;
+}
+
+.picture > canvas { display: block; max-width: 100%; max-height: 100%; }
+
+/* A picture in the whole window */
+
+.picture-stage { display: grid; min-width: 0; padding: 0 24px 24px; overflow: auto; container-type: size; place-items: safe center; }
+.picture-stage__picture { width: min(var(--natural), 100cqw, 100cqh * var(--ratio)); aspect-ratio: var(--ratio); }
+.picture-stage[data-cut] > .picture-stage__picture { cursor: zoom-in; }
+.picture-stage[data-actual] > .picture-stage__picture { width: var(--natural); cursor: zoom-out; }
+.picture-stage__picture > canvas { display: block; width: 100%; height: 100%; }
+.picture-stage__note { position: absolute; bottom: 24px; left: 50%; max-width: calc(100% - 32px); outline: none; translate: -50%; }
+.picture-stage__note > p { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; background: var(--clarity-raised); color: var(--clarity-text); }
+
+/* The composer */
+
+.composer { position: relative; flex: none; padding: 0 16px max(8px, env(safe-area-inset-bottom)); }
+
+.composer__extra {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 12px;
+  border-bottom: 1px solid var(--clarity-border-soft);
+  font-size: var(--ui-text-secondary);
+}
+
+.composer__extra > .ui-icon { color: var(--clarity-text-dim); }
+.composer__picture { flex: none; height: 40px; max-width: 80px; overflow: hidden; border-radius: 4px; }
+.composer__picture > canvas { display: block; width: auto; height: 100%; }
+.composer__extra-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.composer__note { min-height: 1.25rem; padding: 4px 4px 0; color: var(--clarity-text-dim); font-size: var(--ui-text-caption); line-height: 1rem; }
+.composer__problem { color: var(--ui-red-text); }
+.composer__audience { display: flex; white-space: pre; }
+.composer__audience > bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.composer__note[data-told] { visibility: hidden; }
+
+.composer__suggestions {
+  position: absolute;
+  right: 16px;
+  bottom: 100%;
+  left: 16px;
+  z-index: 3;
+  max-width: 400px;
+  /* The room above the message box. A keyboard on a phone leaves little of it. */
+  max-height: calc(var(--visible-height, 100dvh) - 100% - 12px);
+  margin: 0 0 4px;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--clarity-border-strong);
+  border-radius: var(--clarity-card-radius);
+  background: var(--clarity-raised);
+  box-shadow: var(--ui-shadow);
+  list-style: none;
+}
+
+.composer__suggestions > li { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 8px; border-radius: 7px; color: var(--clarity-text-bright); cursor: pointer; }
+.composer__suggestions > li > bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer__suggestions > li > code { flex: none; }
+.composer__emoji { width: 24px; font-size: 1.25rem; line-height: 1; text-align: center; }
+
+.composer__suggestions > [aria-selected="true"] { background: var(--ui-press); }
+
+@media (pointer: coarse) {
+  .composer__suggestions > li { min-height: 44px; }
+}
+
+@media (max-width: 759px), (max-width: 1023px) and (max-height: 499px) and (pointer: coarse) {
+  .composer, .conversation__edit { padding-inline: 8px; }
+  .conversation__ended { margin-inline: 8px; }
+  .composer__suggestions { right: 8px; left: 8px; }
+  .message { padding-inline: 12px; }
+  .history__break { margin-inline: 12px; }
+  .history__start { padding-inline: 12px; }
+  .picture-stage { padding: 0; }
+}
+
+/* Members, beside the messages or over them */
+
+.members {
+  flex: none;
+  width: 240px;
+  padding: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  outline: none;
+  border-left: 1px solid var(--clarity-border-soft);
+  background: var(--clarity-panel);
+}
+
+.members[data-over] { --ui-from-x: 16px; position: absolute; inset: 0 0 0 auto; z-index: 4; width: min(100%, 288px); box-shadow: var(--ui-shadow); animation: ui-appear 140ms ease-out; }
+/* What lies behind steps back, and a press there only closes the list. In a call it still answers,
+ * because muting cannot wait. */
+:is(.conversation__main, .call__main) { transition: opacity 140ms ease-out; }
+:is(.conversation__main, .call__main):has(+ .members[data-over]) { opacity: 0.4; }
+.conversation__main:has(+ .members[data-over]) { pointer-events: none; }
+.members__head { display: flex; align-items: center; justify-content: space-between; min-height: 32px; margin-bottom: 8px; padding-left: 8px; }
+.members__head > h2 { font-size: 0.9375rem; font-weight: 500; }
+
+.profile { display: grid; gap: 12px; }
+.profile__head { display: flex; align-items: center; gap: 12px; }
+.profile__head > div { min-width: 0; }
+.profile__head h2 { overflow-wrap: anywhere; }
+.profile__call { display: flex; align-items: center; gap: 4px; color: var(--clarity-green); font-size: var(--ui-text-secondary); }
+.profile .ui-copy__text { color: var(--clarity-text-muted); font-family: var(--ui-mono); }
+.profile .ui-copy__text .ui-icon { display: inline-block; margin-left: 4px; vertical-align: -2px; }
+.profile__actions { display: grid; gap: 2px; margin: 0 -8px -8px; padding-top: 8px; border-top: 1px solid var(--clarity-border); }
+.profile__actions > .ui-button { justify-content: flex-start; }
+.profile__actions > .ui-button--danger:not(:hover, :active) { background: none; }
+.profile__failure { color: var(--ui-red-text); font-size: var(--ui-text-secondary); }
+
+@media (forced-colors: active) {
+  .composer__suggestions > [aria-selected="true"],
+  .emoji-panel__bar > [aria-current],
+  :is(.reactions__chip, .message__quick, .emoji-panel__cell)[aria-pressed="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
+  :is(.emoji-panel__bar > *, .reactions__chip, .message__quick, .emoji-panel__cell):focus-visible { outline-color: CanvasText; }
+}

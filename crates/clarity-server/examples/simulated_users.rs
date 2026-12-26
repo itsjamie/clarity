@@ -1,5 +1,5 @@
 //! Run from the repository root with cargo run --release -p clarity-server --example simulated_users.
-use clarity_core::{PresenceHandle, PresenceRegistry, SystemClock};
+use clarity_core::{Audience, Hosting, PresenceHandle, PresenceRegistry, SystemClock};
 use clarity_protocol::{HostedRoom, PresenceServerMessage, SharingState};
 use clarity_server::rate_limit::RateLimitService;
 use std::{
@@ -71,7 +71,10 @@ async fn presence(users: usize) {
         .await
         .unwrap();
     let friends: Vec<_> = (0..4).map(|i| format!("friend-{i}")).collect();
-    registry.subscribe(host, friends.clone()).await.unwrap();
+    registry
+        .subscribe(host, friends.clone(), None)
+        .await
+        .unwrap();
     let mut receivers = Vec::new();
     for friend in friends {
         let (tx, rx) = mpsc::channel(64);
@@ -79,17 +82,23 @@ async fn presence(users: usize) {
             .connect(friend, PresenceHandle::new(tx).0)
             .await
             .unwrap();
-        registry.subscribe(id, vec!["host".into()]).await.unwrap();
+        registry
+            .subscribe(id, vec!["host".into()], None)
+            .await
+            .unwrap();
         receivers.push(rx);
     }
     registry
         .announce(
             host,
-            Some(HostedRoom {
-                room_id: "room".into(),
-                viewer_url: "https://example.invalid/r/room".into(),
-                viewer_count: 0,
-                sharing_state: SharingState::Live,
+            Some(Hosting {
+                room: HostedRoom {
+                    room_id: "room".into(),
+                    viewer_url: "https://example.invalid/r/room".into(),
+                    viewer_count: 0,
+                    sharing_state: SharingState::Live,
+                },
+                audience: Audience::Friends,
             }),
         )
         .await

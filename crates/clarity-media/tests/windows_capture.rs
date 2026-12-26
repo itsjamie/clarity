@@ -115,7 +115,7 @@ async fn stream_one_frame(
         )
         .expect("viewer branch builds");
 
-    let frames: FrameSink = Arc::new(Mutex::new(None));
+    let frames = FrameSink::default();
     let samples: AudioSampleSink = Arc::new(Mutex::new(Vec::new()));
     // Both taps replace the device sinks, so no headless override is needed.
     let (playback, mut playback_events) = Playback::start(PlaybackConfig {
@@ -127,10 +127,7 @@ async fn stream_one_frame(
     })
     .expect("playback starts");
 
-    let received = || {
-        frames.lock().expect("frame lock").is_some()
-            && !samples.lock().expect("sample lock").is_empty()
-    };
+    let received = || frames.is_unread() && !samples.lock().expect("sample lock").is_empty();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     while !received() {
@@ -138,7 +135,7 @@ async fn stream_one_frame(
             _ = tokio::time::sleep_until(deadline) => panic!(
                 "media from {:?} did not arrive (video: {}, audio samples: {})",
                 source.name,
-                frames.lock().expect("frame lock").is_some(),
+                frames.is_unread(),
                 samples.lock().expect("sample lock").len(),
             ),
             _ = ticker.tick() => {}
@@ -167,11 +164,7 @@ async fn stream_one_frame(
         }
     }
 
-    let frame = frames
-        .lock()
-        .expect("frame lock")
-        .clone()
-        .expect("a frame arrived");
+    let frame = frames.take().expect("a frame arrived");
     if let Some(fixture) = fixture {
         fixture.close();
         let request = CaptureRequest {

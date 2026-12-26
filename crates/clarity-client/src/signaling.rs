@@ -2,11 +2,13 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::rooms::ServerEndpoints;
 use crate::session_guard::Sample;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clarity_protocol::{ClientMessage, ErrorCode, PROTOCOL_VERSION, ServerMessage};
 use futures_util::{SinkExt, StreamExt};
+use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -116,6 +118,18 @@ pub enum SignalingState {
     Failed,
 }
 
+impl SignalingState {
+    /// Whether the server is out of reach from here on. None changes nothing:
+    /// a socket that opens is no answer yet, and may well be lost again.
+    pub fn server_lost(self) -> Option<bool> {
+        match self {
+            Self::Reconnecting => Some(true),
+            Self::Connected => Some(false),
+            Self::Connecting | Self::Authenticating | Self::Closed | Self::Failed => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum SignalingEvent {
     State(SignalingState),
@@ -186,6 +200,26 @@ impl SignalingClient {
         )
     }
 
+    /// Connects to a room as its presenter, which the secret proves.
+    pub(crate) fn connect_presenter(
+        server: ServerEndpoints,
+        room_id: String,
+        presenter_secret: &SecretString,
+    ) -> (Self, mpsc::UnboundedReceiver<SignalingEvent>) {
+        Self::connect(SignalingConfig {
+            url: server.signaling_url,
+            origin: server.origin,
+            authentication: ClientMessage::AuthPresenter {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: new_request_id(),
+                room_id: room_id.clone(),
+                presenter_secret: presenter_secret.expose_secret().to_owned(),
+            },
+            room_id,
+            identity: None,
+        })
+    }
+
     pub(crate) fn set_resume_offer(&self, offer: ResumeOffer) {
         self.resume_offer.send_replace(offer);
     }
@@ -222,16 +256,21 @@ const ICE_REFRESH_LEAD: time::Duration = time::Duration::seconds(60);
 /// unanswered.
 const ICE_REFRESH_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Use two timestamps from the same server so local clock skew cannot
-/// defer refresh past expiry. Short leases refresh halfway through.
-pub(crate) fn ice_refresh_delay(server_timestamp: &str, expires_at: &str) -> Duration {
+/// How long it is from one timestamp of the server to a later one, so that the
+/// local clock does not matter.
+pub(crate) fn server_time_between(now: &str, later: &str) -> Option<time::Duration> {
     let parse = |value: &str| {
-        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
     };
-    let (Ok(now), Ok(expiry)) = (parse(server_timestamp), parse(expires_at)) else {
+    Some(parse(later)? - parse(now)?)
+}
+
+/// Local clock skew cannot defer refresh past expiry. Short leases refresh
+/// halfway through.
+pub(crate) fn ice_refresh_delay(server_timestamp: &str, expires_at: &str) -> Duration {
+    let Some(lifetime) = server_time_between(server_timestamp, expires_at) else {
         return ICE_REFRESH_RETRY;
     };
-    let lifetime = expiry - now;
     let until = lifetime - ICE_REFRESH_LEAD.min(lifetime / 2);
     Duration::try_from(until)
         .unwrap_or_default()
@@ -305,9 +344,9 @@ impl Backoff {
     }
 }
 
-/// Waits until `until` while still serving commands; a command never ends
-/// the wait early. `serve` returns `false` to stop, as does a closed command
-/// channel. Returns whether the wait ran to its deadline.
+/// Waits until `until` while still serving commands. Only `serve` ends the wait
+/// early, by returning `false`, and so does a closed command channel. Returns
+/// whether the wait ran to its deadline.
 pub(crate) async fn wait_out<C>(
     until: Instant,
     commands: &mut mpsc::UnboundedReceiver<C>,
@@ -1072,6 +1111,22 @@ mod tests {
         assert!(!machine.lost(until, 0.5), "a failed redial is not");
         assert!(machine.backoff_until().expect("still backing off") > until);
         assert_eq!(machine.state(), SignalingState::Reconnecting);
+    }
+
+    #[test]
+    fn a_lost_server_is_back_only_once_it_lets_this_session_in() {
+        let mut machine = Machine::new();
+        assert_eq!(machine.state().server_lost(), None, "nobody knows yet");
+        let now = Instant::now();
+        machine.lost(now, 0.5);
+        assert_eq!(machine.state().server_lost(), Some(true));
+        // A proxy can take the socket while the server behind it is away.
+        machine.opened(&config(), ResumeOffer::Skip);
+        assert_eq!(machine.state().server_lost(), None, "still lost");
+        machine.lost(now, 0.5);
+        machine.opened(&config(), ResumeOffer::Skip);
+        machine.on_server(&auth_succeeded("resume-1"));
+        assert_eq!(machine.state().server_lost(), Some(false));
     }
 
     #[test]

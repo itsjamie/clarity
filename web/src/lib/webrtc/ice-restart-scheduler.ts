@@ -1,5 +1,5 @@
 export interface IceRestartSchedulerOptions {
-  /** Asks the presenter for an ICE restart (`signal:ice-restart`). */
+  /** Asks the presenter for an ICE restart, or for a new connection when this one is closed. */
   requestRestart: () => void;
   /** Debounce before reacting to `disconnected`, which often self-heals. */
   disconnectedDelayMs?: number;
@@ -14,9 +14,10 @@ export const DISCONNECTED_RESTART_DELAY_MS = 3_000;
 export const MINIMUM_RESTART_INTERVAL_MS = 5_000;
 
 /**
- * Decides when a viewer should ask the presenter for an ICE restart.
- * `failed` restarts immediately, `disconnected` after a debounce, and
- * automatic requests are rate limited; a manual request bypasses the limit.
+ * Decides when a viewer should ask the presenter to recover the connection.
+ * `failed` and `closed` (by the browser, never by this app) ask immediately,
+ * `disconnected` after a debounce, and automatic requests are rate limited; a
+ * manual request bypasses the limit.
  */
 export class IceRestartScheduler {
   readonly #requestRestart: () => void;
@@ -41,13 +42,13 @@ export class IceRestartScheduler {
   public update(connectionState: RTCPeerConnectionState | 'new'): void {
     switch (connectionState) {
       case 'failed':
+      case 'closed':
         this.#schedule(0);
         break;
       case 'disconnected':
         this.#schedule(this.#disconnectedDelayMs);
         break;
       case 'connected':
-      case 'closed':
         this.#cancel();
         break;
       default:

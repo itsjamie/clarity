@@ -99,7 +99,14 @@ fn invoke(worker: &Worker, popup: isize, label: &str) {
         let menu = IAccessible::from_raw(raw);
         let first = VARIANT::from(1i32);
         assert_eq!(menu.get_accName(&first).unwrap().to_string(), label);
-        menu.accDoDefaultAction(&first).unwrap();
+        // Send keys only to the verified menu owner. No global input.
+        const DOWN: usize = 0x28;
+        const ENTER: usize = 0x0d;
+        for key in [DOWN, ENTER] {
+            assert_eq!(GetWindowThreadProcessId(popup as HWND, null_mut()), thread);
+            assert_ne!(PostMessageW(worker.window as HWND, WM_KEYDOWN, key, 1), 0);
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
 }
 
@@ -126,9 +133,9 @@ fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
         .send(Update::Observe(tx));
     let timeout = Duration::from_secs(5);
     for (mode, first, label, next) in [
-        (Enabled, 8, "Pause group alerts", Some(Quiet)),
-        (Quiet, 9, "Resume group alerts", Some(Enabled)),
-        (Off, 4, "Open Clarity", None),
+        (Enabled, QUIET, "Notify me of new messages", Some(Quiet)),
+        (Quiet, NOTIFY, "Notify me of new messages", Some(Enabled)),
+        (Off, OPEN, "Open Clarity Share", None),
     ] {
         if mode == Off {
             state.set_group_alerts(Off);
@@ -145,9 +152,10 @@ fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
         let Event::Menu(items) = events.recv_timeout(timeout).unwrap() else {
             panic!("expected menu")
         };
-        assert_eq!(items[0], (first, label.to_owned()));
+        assert_eq!(items[0], (first as u32, label.to_owned()));
+        let alerts = [QUIET, NOTIFY].map(|id| id as u32);
         assert_eq!(
-            items.iter().filter(|(id, _)| matches!(id, 8 | 9)).count(),
+            items.iter().filter(|(id, _)| alerts.contains(id)).count(),
             usize::from(next.is_some())
         );
         let Event::Popup(popup) = events.recv_timeout(timeout).unwrap() else {
@@ -164,12 +172,12 @@ fn windows_tray_group_alerts_pause_resume_and_hide_when_disabled() {
                 pump(&mut state, &mut groups, &ctx);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(state.alert_save.is_ok());
+            assert!(state.settings_save.is_ok());
             assert_eq!(Store::open().unwrap().settings.group_alerts, next);
         } else {
             assert!(matches!(
                 worker.actions.recv_timeout(timeout),
-                Ok(Action::Menu(Snapshot::Ready, 4))
+                Ok(Action::Menu(shown, OPEN)) if shown == beside(&Snapshot::Ready, None)
             ));
         }
     }
@@ -194,7 +202,8 @@ fn windows_shell_reports_showing_a_notification_while_minimized() {
         fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
             if self.fixture.poll(ctx, self.activity.try_recv().is_ok()) {
                 self.requested.send(()).unwrap();
-                self.tray.notify(crate::group_notice::MESSAGE.into());
+                self.tray
+                    .notify(crate::notice::Notice::Messages.words().into());
             }
         }
         fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
@@ -219,7 +228,8 @@ fn windows_shell_reports_showing_a_notification_while_minimized() {
                 unreachable!()
             };
             let ctx = cc.egui_ctx.clone();
-            let worker = Worker::start(ctx.clone(), Snapshot::Ready).expect("tray icon");
+            let worker =
+                Worker::start(ctx.clone(), beside(&Snapshot::Ready, None)).expect("tray icon");
             let (tx, events) = mpsc::channel();
             worker.send(Update::Observe(tx));
             let (trigger, activity) = mpsc::channel();
@@ -271,4 +281,66 @@ fn windows_shell_reports_showing_a_notification_while_minimized() {
     let (before, shown, after) = checked.try_recv().unwrap();
     assert!(before && after, "test window must remain minimized");
     assert!(shown, "Windows did not report a displayed notification");
+}
+
+#[test]
+#[ignore = "opens a temporary Windows tray menu for a simulated share"]
+fn windows_tray_stops_sharing_without_copying_the_link_or_closing_the_room() {
+    if run_in_disposable_profile() {
+        return;
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ctx = egui::Context::default();
+    let mut state = AppState::new(clarity_identity::Store::open().unwrap());
+    let mut groups = Groups::default();
+    let (link, mut commands) = crate::presenter::PresenterLink::test_channels(
+        rt.handle(),
+        &ctx,
+        state.store.settings.capture_profile,
+    );
+    state.set_session(Session::Hosting {
+        link,
+        view: crate::room::demo::presenter_view("live"),
+    });
+    pump(&mut state, &mut groups, &ctx);
+    let worker = state.tray.worker.as_ref().unwrap();
+    let (tx, events) = mpsc::channel();
+    worker.send(Update::Observe(tx));
+    let timeout = Duration::from_secs(5);
+    // SAFETY: the message targets only the disposable worker's tray window.
+    assert_ne!(
+        unsafe { PostMessageW(worker.window as HWND, CALLBACK, 1, WM_RBUTTONUP as LPARAM) },
+        0
+    );
+    let Event::Menu(items) = events.recv_timeout(timeout).unwrap() else {
+        panic!()
+    };
+    assert_eq!(items[0], (3, "Stop sharing".into()));
+    assert!(items.iter().any(|(id, _)| *id == 1));
+    let Event::Popup(popup) = events.recv_timeout(timeout).unwrap() else {
+        panic!()
+    };
+    invoke(worker, popup, "Stop sharing");
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        pump(&mut state, &mut groups, &ctx);
+        if let Ok(command) = commands.try_recv() {
+            assert!(matches!(
+                command,
+                clarity_client::presenter::PresenterCommand::StopShare
+            ));
+            assert!(commands.try_recv().is_err());
+            assert!(
+                state
+                    .session
+                    .hosting()
+                    .unwrap()
+                    .open()
+                    .is_some_and(|room| !room.closing)
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "missing StopShare");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

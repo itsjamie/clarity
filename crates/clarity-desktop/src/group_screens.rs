@@ -1,31 +1,27 @@
-use super::{Peer, RemoteScreen, VoiceCommand, VoicePeer, Volume, WATCH_LIMIT};
+//! Screens that others share: the newest picture, its sound, and where it is
+//! shown. Pages draw what `model` says.
+use super::{
+    CallAct, OnAir, Panel, Peer, RemoteScreen, Screen, VoiceCommand, Watched, call_screen,
+    call_view::Notice, find,
+};
+use crate::{
+    names::Names,
+    placement::{Move, Placement},
+    screen_tools,
+    theme::Palette,
+    ui::Motion,
+    volume::Volume,
+};
 use clarity_client::voice::{ScreenQuality, ScreenStats};
-use std::{sync::Arc, time::Duration};
-
-/// Each subscription starts inline. Pop out opens an immediate viewport.
-/// Closing the viewport or choosing Return restores inline playback.
-/// Pause retains placement. Unsubscribe, replacement and recovery discard
-/// the placement with the subscription, so late closes cannot affect it.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Placement {
-    #[default]
-    Inline,
-    Window,
-}
-
-impl Placement {
-    fn toggle(self) -> Self {
-        match self {
-            Self::Inline => Self::Window,
-            Self::Window => Self::Inline,
-        }
-    }
-}
+use std::{sync::Arc, time::Instant};
 
 #[derive(Clone)]
 pub(super) struct Display {
+    chosen: Instant,
     placement: Placement,
-    texture: Option<egui::TextureHandle>,
+    picture: Motion,
+    /// Of the last picture, because a paused screen has none and must not move the others.
+    ratio: f32,
     sound: Volume,
 }
 
@@ -58,264 +54,273 @@ impl Display {
                 display.sound.restore(f64::from(level) / 100.0);
             }
             if *paused {
-                display.texture = None;
-                sink.lock().expect("screen frames").take();
+                display.picture = Motion::default();
+                sink.clear();
             }
             return display;
         }
         Self {
-            placement: Placement::Inline,
-            texture: None,
+            chosen: Instant::now(),
+            placement: Placement::Stage,
+            picture: Motion::default(),
+            ratio: 16.0 / 9.0,
             sound: Volume::Playing(level),
         }
     }
+}
 
-    fn audio_controls(&mut self, ui: &mut egui::Ui, member: &VoicePeer) -> Option<VoiceCommand> {
-        let RemoteScreen::Watching {
-            audio: Some(track),
-            frames,
-            ..
-        } = &member.screen
-        else {
-            return None;
-        };
-        ui.push_id((Arc::as_ptr(frames), track), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Screen audio");
-                let muted = matches!(self.sound, Volume::Muted(_));
-                let mut value = self.sound.percent();
-                let slider = ui.add_enabled(
-                    !muted,
-                    egui::Slider::new(&mut value, 0..=100).show_value(false),
-                );
-                ui.label(format!("{value}%"));
-                let level = if ui
-                    .button(if muted {
-                        "Unmute screen"
-                    } else {
-                        "Mute screen"
-                    })
-                    .clicked()
-                {
-                    self.sound.toggle()
-                } else if slider.changed() || matches!(self.sound, Volume::Dragging(_)) {
-                    self.sound.set(value, slider.dragged())?
-                } else {
-                    return None;
-                };
-                Some(VoiceCommand::ScreenVolume {
-                    peer: member.clone(),
-                    percent: (level * 100.0).round() as u16,
-                })
-            })
-            .inner
-        })
-        .inner
-    }
+pub(super) fn watching(screen: &RemoteScreen) -> bool {
+    matches!(screen, RemoteScreen::Watching { .. })
+}
 
-    fn paint(&self, ui: &mut egui::Ui, paused: bool, bounds: egui::Vec2) {
-        let (rect, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
-        ui.painter().rect_filled(rect, 4.0, egui::Color32::BLACK);
-        if !paused && let Some(texture) = &self.texture {
-            let image = texture.size_vec2();
-            let scale = (rect.width() / image.x).min(rect.height() / image.y);
-            egui::Image::new(texture).paint_at(
-                ui,
-                egui::Rect::from_center_size(rect.center(), image * scale),
-            );
-        } else {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                if paused {
-                    "Screen paused"
-                } else {
-                    "Waiting for video..."
-                },
-                egui::FontId::proportional(14.0),
-                egui::Color32::WHITE,
-            );
-        }
-    }
-
-    fn show(&mut self, ui: &mut egui::Ui, member: &VoicePeer) {
-        let RemoteScreen::Watching {
-            sid,
+pub(super) fn model(display: &Display, screen: &RemoteScreen) -> Screen {
+    match screen {
+        RemoteScreen::None => Screen::None,
+        RemoteScreen::Available { paused, .. } => Screen::Offered { paused: *paused },
+        RemoteScreen::Watching {
+            startup,
             paused,
+            audio,
             frames,
+            quality,
+            stats,
             ..
-        } = &member.screen
-        else {
-            return;
-        };
-        if !paused {
-            crate::ui::upload_frame(
-                ui.ctx(),
-                "group-screen",
-                frames,
-                &mut self.texture,
-                &mut None,
-            );
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } => Screen::Watched(Watched {
+            stream: egui::Id::new((Arc::as_ptr(frames), audio)),
+            chosen: display.chosen,
+            paused: *paused,
+            placement: display.placement,
+            picture: display.picture.texture().cloned(),
+            ratio: display.ratio,
+            sound: audio.is_some().then_some(display.sound),
+            saving: *quality == ScreenQuality::Saving,
+            reduced: match quality {
+                _ if *paused => None,
+                ScreenQuality::Limited { speech: true, .. } => Some("Reduced to protect voice"),
+                ScreenQuality::Limited { .. } => Some("Reduced after video loss"),
+                _ => None,
+            },
+            restarting: !paused && startup.refreshing(),
+            stats: stats.filter(|s| !paused && !s.unseen && s.width > 0 && s.height > 0),
+        }),
+    }
+}
+
+impl OnAir {
+    /// The same in words, for a place without the pill.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::No => None,
+            Self::Live => Some("Sharing a screen"),
+            Self::Paused => Some("Screen paused"),
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.monospace(&member.code);
-            let action = match self.placement {
-                Placement::Inline => "Pop out",
-                Placement::Window => "Return",
-            };
-            if ui.button(action).clicked() {
-                self.placement = self.placement.toggle();
-            }
-        });
-        match self.placement {
-            Placement::Inline => {
-                let width = ui.available_width();
-                self.paint(
-                    ui,
-                    *paused,
-                    egui::vec2(width, (width * 9.0 / 16.0).min(210.0)),
-                );
-            }
-            Placement::Window => {
-                let close = ui.ctx().show_viewport_immediate(
-                    egui::ViewportId::from_hash_of(("group-screen", sid, Arc::as_ptr(frames))),
-                    egui::ViewportBuilder::default()
-                        .with_title("Clarity | Shared screen")
-                        .with_inner_size([960.0, 540.0]),
-                    |ui, _| {
-                        self.paint(ui, *paused, ui.available_size());
-                        ui.input(|input| input.viewport().close_requested())
-                    },
-                );
-                if close {
-                    self.placement = self.placement.toggle();
-                    ui.ctx().request_repaint();
-                }
-            }
-        }
+    }
+}
+
+impl Watched {
+    /// The measured picture, for people who look for numbers.
+    pub fn readout(&self) -> Option<String> {
+        self.stats.as_ref().map(readout)
     }
 }
 
 fn readout(stats: &ScreenStats) -> String {
-    let mut text = format!(
-        "{}×{} · {} fps · {} kbps",
-        stats.width, stats.height, stats.fps, stats.kbps
-    );
-    if let Some(loss) = stats.loss {
-        text.push_str(&format!(" · {:.1}% loss", loss.fraction() * 100.0));
-    }
-    text
+    let size = (stats.width, stats.height);
+    let loss = stats.loss.map(|loss| loss.fraction() * 100.0);
+    screen_tools::readout(size, Some(stats.fps), Some(stats.kbps), loss)
 }
 
-fn quality_controls(ui: &mut egui::Ui, member: &VoicePeer) -> Option<VoiceCommand> {
-    let RemoteScreen::Watching {
-        quality,
-        startup,
-        stats,
-        paused,
-        frames,
-        ..
-    } = &member.screen
-    else {
-        return None;
-    };
-    let saving = matches!(quality, ScreenQuality::Saving);
-    let change = ui
-        .push_id(("quality", Arc::as_ptr(frames)), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let auto = ui.selectable_label(!saving, "Auto");
-                let low = ui
-                    .selectable_label(saving, "Save bandwidth")
-                    .on_hover_text("Request a smaller video layer when available");
-                ((saving && auto.clicked()) || (!saving && low.clicked())).then(|| {
-                    VoiceCommand::ScreenQuality {
-                        peer: member.clone(),
-                        save: !saving,
-                    }
-                })
-            })
-            .inner
-        })
-        .inner;
-    if !paused {
-        if startup.refreshing() {
-            ui.small("Restarting video…");
-        }
-        if let ScreenQuality::Limited { speech, .. } = quality {
-            ui.small(if *speech {
-                "Reduced to protect voice"
-            } else {
-                "Reduced after video loss"
-            });
-        }
-        if let Some(stats) = stats
-            && stats.width > 0
-            && stats.height > 0
-        {
-            ui.small(readout(stats));
-        }
-    }
-    change
-}
-
-pub(super) fn gallery(
-    ui: &mut egui::Ui,
-    peers: &mut [Peer],
-    mut send: impl FnMut(VoiceCommand) -> bool,
-) -> Option<usize> {
-    let mut screens = peers
-        .iter_mut()
-        .filter(|peer| matches!(peer.member.screen, RemoteScreen::Watching { .. }))
-        .take(WATCH_LIMIT)
-        .collect::<Vec<_>>();
-    let count = screens.len();
-    if count > 0 {
-        ui.small(format!(
-            "Watching {count} of {WATCH_LIMIT} possible screens."
-        ));
-        ui.columns(count, |columns| {
-            for (column, peer) in columns.iter_mut().zip(&mut screens) {
-                peer.display.show(column, &peer.member);
-                if let Some(command) = quality_controls(column, &peer.member)
-                    && !send(command)
-                {
-                    return None;
-                }
-                if let Some(command) = peer.display.audio_controls(column, &peer.member)
-                    && !send(command)
-                {
-                    return None;
-                }
-            }
-            Some(())
-        })?;
-    }
-    Some(count)
-}
-
-pub(super) fn status(screen: &RemoteScreen) -> Option<&'static str> {
-    let paused = match screen {
-        RemoteScreen::None => return None,
-        RemoteScreen::Available { paused, .. } | RemoteScreen::Watching { paused, .. } => *paused,
-    };
-    Some(if paused {
-        "Screen paused"
-    } else {
-        "Sharing screen"
-    })
-}
-
-pub(super) fn controls(ui: &mut egui::Ui, peer: &VoicePeer, space: bool) -> Option<VoiceCommand> {
-    ui.label(status(&peer.screen)?);
-    let enable = matches!(peer.screen, RemoteScreen::Available { .. });
-    let button = egui::Button::new(if enable { "Watch" } else { "Stop watching" });
-    ui.add_enabled(!enable || space, button)
-        .clicked()
-        .then(|| VoiceCommand::Watch {
-            peer: peer.clone(),
+/// What the user can do with somebody's screen. None when it no longer
+/// applies.
+impl Peer {
+    pub(super) fn watch(&self, enable: bool) -> Option<VoiceCommand> {
+        let can = match self.member.screen {
+            RemoteScreen::None => false,
+            RemoteScreen::Available { .. } => enable,
+            RemoteScreen::Watching { .. } => !enable,
+        };
+        can.then(|| VoiceCommand::Watch {
+            peer: self.member.clone(),
             enable,
         })
+    }
+
+    fn place(&mut self, step: Move) {
+        if watching(&self.member.screen) {
+            self.display.placement = self.display.placement.after(step);
+        }
+    }
+
+    pub(super) fn pop_out(&mut self) {
+        let ratio = self.display.ratio;
+        self.place(Move::PopOut { ratio });
+    }
+
+    pub(super) fn bring_back(&mut self) {
+        self.place(Move::Back);
+    }
+
+    pub(super) fn keep_on_top(&mut self) {
+        self.place(Move::KeepOnTop);
+    }
+
+    /// Takes the newest picture. Call it in the window that shows it.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if let RemoteScreen::Watching {
+            paused: false,
+            frames,
+            ..
+        } = &self.member.screen
+        {
+            self.display.picture.refresh(ctx, frames);
+        }
+        if let Some(texture) = self.display.picture.texture() {
+            self.display.ratio = texture.aspect_ratio().clamp(0.25, 4.0);
+        }
+    }
+
+    pub(super) fn save(&self, save: bool) -> Option<VoiceCommand> {
+        let RemoteScreen::Watching { quality, .. } = &self.member.screen else {
+            return None;
+        };
+        (save != (*quality == ScreenQuality::Saving)).then(|| VoiceCommand::ScreenQuality {
+            peer: self.member.clone(),
+            save,
+        })
+    }
+
+    pub(super) fn screen_volume(&mut self, percent: u16, dragging: bool) -> Option<VoiceCommand> {
+        self.has_sound().then_some(())?;
+        let level = self.display.sound.set(percent.min(100), dragging)?;
+        Some(self.screen_level(level))
+    }
+
+    pub(super) fn mute_screen(&mut self) -> Option<VoiceCommand> {
+        self.has_sound().then_some(())?;
+        let level = self.display.sound.toggle();
+        Some(self.screen_level(level))
+    }
+
+    fn has_sound(&self) -> bool {
+        matches!(
+            self.member.screen,
+            RemoteScreen::Watching { audio: Some(_), .. }
+        )
+    }
+
+    fn screen_level(&self, level: f64) -> VoiceCommand {
+        VoiceCommand::ScreenVolume {
+            peer: self.member.clone(),
+            percent: (level * 100.0).round() as u16,
+        }
+    }
+}
+
+/// Gives this person's screen the whole window of the app, or takes it back.
+pub(super) fn full_screen(peers: &mut [Peer], id: &str) {
+    let Some(peer) = find(peers, id) else { return };
+    peer.place(Move::FullScreen);
+    if peer.display.placement == Placement::Full {
+        for other in peers.iter_mut().filter(|peer| peer.member.sid != id) {
+            other.leave_full_screen();
+        }
+    }
+}
+
+impl Peer {
+    fn leave_full_screen(&mut self) {
+        if self.display.placement == Placement::Full {
+            self.place(Move::Back);
+        }
+    }
+}
+
+/// Takes the newest picture of every screen that this page shows, and the next
+/// one draws the app again. Pictures nobody looks at stay where they are, and
+/// only the latest one is kept there.
+fn take_pictures(ctx: &egui::Context, peers: &mut [Peer]) {
+    let place = |peer: &Peer| peer.display.placement;
+    let alone = peers.iter().any(|peer| place(peer) == Placement::Full);
+    for peer in peers {
+        if place(peer) == Placement::Full || (place(peer) == Placement::Stage && !alone) {
+            peer.refresh(ctx);
+        }
+    }
+}
+
+/// Draws the screens that have a window of their own, and returns what was
+/// chosen in one of them.
+fn show_windows(
+    ctx: &egui::Context,
+    pal: &Palette,
+    names: Names,
+    peers: &mut [Peer],
+    news: &[Notice],
+) -> Option<CallAct> {
+    let mut act = None;
+    for peer in peers {
+        let Placement::Window(window) = peer.display.placement else {
+            continue;
+        };
+        let RemoteScreen::Watching { sid, frames, .. } = &peer.member.screen else {
+            continue;
+        };
+        let id = ("group-screen", sid.clone(), Arc::as_ptr(frames));
+        let name = names.of(&peer.member.code).to_owned();
+        let title = format!("{name}'s screen");
+        let (chosen, closed) = window.show(ctx, id, title, |ui| {
+            peer.refresh(ui.ctx());
+            // Who speaks is told on the page of the call.
+            let who = peer.model(false, Instant::now());
+            call_screen::window(ui, pal, &name, &who, news)
+        });
+        if closed {
+            peer.bring_back();
+            ctx.request_repaint();
+        }
+        act = chosen.or(act);
+    }
+    act
+}
+
+impl Panel {
+    /// Call this before drawing the watched screens and your own on a page.
+    pub(in crate::groups) fn refresh_screens(&mut self, ctx: &egui::Context) {
+        if let Some(session) = self.session() {
+            take_pictures(ctx, &mut session.peers);
+            session.share.refresh(ctx);
+        }
+    }
+
+    /// The windows of popped out screens, and what was chosen there. They stay
+    /// open on every screen of the app, so every screen calls this. They can
+    /// be all that somebody sees of the call, so they show the news too.
+    pub(in crate::groups) fn windows(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        names: Names,
+        news: &[Notice],
+    ) -> Option<CallAct> {
+        show_windows(ctx, pal, names, &mut self.session()?.peers, news)
+    }
+
+    /// A watched screen has the app's window to itself.
+    pub(in crate::groups) fn full_screen(&self) -> bool {
+        self.active().is_some_and(|(_, session)| {
+            let mut peers = session.peers.iter();
+            peers.any(|peer| peer.display.placement == Placement::Full)
+        })
+    }
+
+    /// Back to the stage. False when no screen was full.
+    pub(in crate::groups) fn leave_full_screen(&mut self) -> bool {
+        let full = self.full_screen();
+        if let Some(session) = self.session() {
+            session.peers.iter_mut().for_each(Peer::leave_full_screen);
+        }
+        full
+    }
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -325,7 +330,8 @@ mod popout;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::groups::group_voice::{RemoteMic, roster};
+    use crate::groups::group_voice::{Port, RemoteMic, roster};
+    use clarity_client::voice::{VoiceEvent, VoicePeer};
 
     #[test]
     fn readout_omits_unknown_loss_and_keeps_small_percentages() {
@@ -337,9 +343,21 @@ mod tests {
             kbps: 980,
             ..Default::default()
         };
-        assert_eq!(readout(&stats), "640×360 · 26 fps · 980 kbps");
+        assert_eq!(readout(&stats), "640×360 · 26 fps\n980 kbps");
         stats.loss = clarity_client::voice::PacketLoss::new(7, 1000);
-        assert_eq!(readout(&stats), "640×360 · 26 fps · 980 kbps · 0.7% loss");
+        assert_eq!(readout(&stats), "640×360 · 26 fps\n980 kbps · 0.7% loss");
+        // While nobody looks nothing is decoded, and 0 fps would look like a fault.
+        for unseen in [false, true] {
+            let mut screen = peer("alice").screen;
+            let RemoteScreen::Watching { stats: shown, .. } = &mut screen else {
+                panic!()
+            };
+            *shown = Some(ScreenStats { unseen, ..stats });
+            let Screen::Watched(watched) = model(&Display::restore(None, &screen), &screen) else {
+                panic!()
+            };
+            assert_eq!(watched.readout().is_none(), unseen);
+        }
     }
 
     #[test]
@@ -367,7 +385,7 @@ mod tests {
         assert_eq!(first[0].activity, rows[0].activity);
         assert_eq!(first[0].display.sound, Volume::Playing(60));
         assert_eq!(first[0].display.sound.set(23, true), None);
-        first[0].display.placement = Placement::Window;
+        first[0].pop_out();
         let mut update = peer(Some("one"), 60);
         let RemoteScreen::Watching { quality, stats, .. } = &mut update.screen else {
             unreachable!()
@@ -386,7 +404,7 @@ mod tests {
             ..Default::default()
         });
         let during = roster(&first, vec![update]);
-        assert!(during[0].display.placement == Placement::Window);
+        assert_eq!(during[0].display.placement, first[0].display.placement);
         assert_eq!(during[0].activity, first[0].activity);
         assert_eq!(during[0].display.sound, Volume::Dragging(23));
         let mut next = roster(&during, vec![peer(Some("two"), 60)]);
@@ -412,18 +430,26 @@ mod tests {
                 audio: Some(format!("audio-{sid}")),
                 volume: 100,
                 paused: false,
-                frames: Arc::new(std::sync::Mutex::new(Some(clarity_client::VideoFrame {
-                    width: 2,
-                    height: 1,
-                    data: vec![255; 8],
-                }))),
+                frames: {
+                    let frames = clarity_client::FrameSink::default();
+                    frames.put(clarity_client::VideoFrame {
+                        width: 2,
+                        height: 1,
+                        data: vec![255; 8].into(),
+                    });
+                    frames
+                },
             },
         }
     }
 
+    fn status(screen: &RemoteScreen) -> OnAir {
+        model(&Display::restore(None, screen), screen).on_air()
+    }
+
     #[test]
     fn roster_reports_sharing_and_pause_regardless_of_subscription() {
-        assert_eq!(status(&RemoteScreen::None), None);
+        assert_eq!(status(&RemoteScreen::None), OnAir::No);
         let mut watched = peer("alice").screen;
         for paused in [false, true] {
             let available = RemoteScreen::Available {
@@ -435,13 +461,9 @@ mod tests {
                 panic!()
             };
             *flag = paused;
-            let expected = if paused {
-                "Screen paused"
-            } else {
-                "Sharing screen"
-            };
-            assert_eq!(status(&available), Some(expected));
-            assert_eq!(status(&watched), Some(expected));
+            let expected = if paused { OnAir::Paused } else { OnAir::Live };
+            assert_eq!(status(&available), expected);
+            assert_eq!(status(&watched), expected);
         }
     }
 
@@ -452,13 +474,10 @@ mod tests {
         let mut rows = roster(&[], vec![first.clone(), second.clone()]);
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            assert_eq!(
-                gallery(ui, &mut rows, |_| panic!("unexpected command")),
-                Some(2)
-            )
+            take_pictures(ui.ctx(), &mut rows);
         });
         output.textures_delta.clear();
-        let texture = |row: &Peer| row.display.texture.as_ref().unwrap().id();
+        let texture = |row: &Peer| row.display.picture.texture().unwrap().id();
         let second_id = texture(&rows[1]);
         assert_ne!(texture(&rows[0]), second_id);
         let RemoteScreen::Watching { paused, .. } = &mut first.screen else {
@@ -466,12 +485,12 @@ mod tests {
         };
         *paused = true;
         let refreshed = roster(&rows, vec![first, second]);
-        assert!(refreshed[0].display.texture.is_none());
+        assert!(refreshed[0].display.picture.texture().is_none());
         assert_eq!(texture(&refreshed[1]), second_id);
     }
 
     #[test]
-    fn popout_survives_pause_but_not_a_fresh_subscription() {
+    fn a_window_survives_a_pause_but_not_a_fresh_subscription() {
         let frames = clarity_client::FrameSink::default();
         let peer = |frames, paused| VoicePeer {
             sid: "peer".into(),
@@ -489,14 +508,105 @@ mod tests {
             },
         };
         let mut rows = roster(&[], vec![peer(frames.clone(), false)]);
-        let display = &mut rows[0].display;
-        assert!(display.placement == Placement::Inline);
-        display.placement = display.placement.toggle();
+        assert_eq!(rows[0].display.placement, Placement::Stage);
+        rows[0].pop_out();
+        let window = rows[0].display.placement;
+        assert!(matches!(window, Placement::Window(_)));
         let paused = roster(&rows, vec![peer(frames.clone(), true)]);
-        assert!(paused[0].display.placement == Placement::Window);
+        assert_eq!(paused[0].display.placement, window);
         let restored = roster(&paused, vec![peer(frames, false)]);
-        assert!(restored[0].display.placement.toggle() == Placement::Inline);
+        assert_eq!(restored[0].display.placement, window);
         let replacement = roster(&restored, vec![peer(Default::default(), false)]);
-        assert!(replacement[0].display.placement == Placement::Inline);
+        assert_eq!(replacement[0].display.placement, Placement::Stage);
+    }
+
+    #[test]
+    fn a_screen_stays_in_its_place_when_another_one_is_chosen() {
+        let ctx = egui::Context::default();
+        let mut call = Panel::default();
+        call.join(("g", "c"), |_| Port::demo());
+        let offered = |sid: &str| VoicePeer {
+            screen: RemoteScreen::Available {
+                sid: format!("video-{sid}"),
+                paused: false,
+                audio: None,
+            },
+            ..peer(sid)
+        };
+        let mut people = ["alice", "bob", "cara"].map(offered);
+        let mut choose = |call: &mut Panel, index: usize, watched: bool| {
+            let sid = people[index].sid.clone();
+            people[index] = if watched { peer(&sid) } else { offered(&sid) };
+            call.says(&ctx, vec![VoiceEvent::Roster(people.to_vec())]);
+            let model = call.model(&[]).unwrap();
+            let shown = model.watched().map(|(who, _)| who.id.clone());
+            shown.collect::<Vec<_>>()
+        };
+        assert_eq!(choose(&mut call, 2, true), ["cara"]);
+        assert_eq!(choose(&mut call, 0, true), ["cara", "alice"]);
+        call.act(CallAct::PopOut("cara".into()));
+        call.act(CallAct::BringBack("cara".into()));
+        assert_eq!(choose(&mut call, 1, false), ["cara", "alice"]);
+        // Whoever is chosen again comes last.
+        assert_eq!(choose(&mut call, 2, false), ["alice"]);
+        assert_eq!(choose(&mut call, 1, true), ["alice", "bob"]);
+        assert_eq!(choose(&mut call, 0, false), ["bob"]);
+        assert_eq!(choose(&mut call, 0, true), ["bob", "alice"]);
+    }
+
+    #[test]
+    fn only_one_screen_has_the_window_of_the_app_to_itself() {
+        let mut rows = roster(&[], vec![peer("alice"), peer("bob"), peer("cara")]);
+        rows[2].pop_out();
+        let own = rows[2].display.placement;
+        let places = |rows: &[Peer]| [0, 1, 2].map(|i| rows[i].display.placement);
+        full_screen(&mut rows, "alice");
+        assert_eq!(places(&rows), [Placement::Full, Placement::Stage, own]);
+        full_screen(&mut rows, "bob");
+        assert_eq!(places(&rows), [Placement::Stage, Placement::Full, own]);
+        // A window fills a display by itself.
+        full_screen(&mut rows, "cara");
+        assert_eq!(rows[1].display.placement, Placement::Full);
+        assert!(rows[2].display.placement.full());
+        full_screen(&mut rows, "nobody");
+        full_screen(&mut rows, "bob");
+        assert_eq!(rows[1].display.placement, Placement::Stage);
+    }
+
+    #[test]
+    fn a_page_takes_only_the_pictures_it_shows() {
+        let taken =
+            |rows: &[Peer]| [0, 1, 2].map(|i: usize| rows[i].display.picture.texture().is_some());
+        let mut rows = roster(&[], vec![peer("alice"), peer("bob"), peer("cara")]);
+        rows[2].pop_out();
+        full_screen(&mut rows, "bob");
+        let ctx = egui::Context::default();
+        let draw = |rows: &mut Vec<Peer>| {
+            let mut output = ctx.run_ui(Default::default(), |ui| take_pictures(ui.ctx(), rows));
+            output.textures_delta.clear();
+        };
+        draw(&mut rows);
+        assert_eq!(taken(&rows), [false, true, false]);
+        full_screen(&mut rows, "bob");
+        draw(&mut rows);
+        assert_eq!(taken(&rows), [true, true, false]);
+    }
+
+    #[test]
+    fn a_screen_keeps_the_shape_of_its_last_picture_while_it_is_paused() {
+        let mut shared = peer("alice");
+        let mut rows = roster(&[], vec![shared.clone()]);
+        assert_eq!(rows[0].display.ratio, 16.0 / 9.0, "a guess");
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| rows[0].refresh(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(rows[0].display.ratio, 2.0);
+        let RemoteScreen::Watching { paused, .. } = &mut shared.screen else {
+            unreachable!()
+        };
+        *paused = true;
+        let rows = roster(&rows, vec![shared]);
+        assert!(rows[0].display.picture.texture().is_none());
+        assert_eq!(rows[0].display.ratio, 2.0);
     }
 }

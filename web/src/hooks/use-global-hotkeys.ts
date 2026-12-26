@@ -11,19 +11,11 @@ export interface GlobalHotkeyHandlers {
   onOpenSettings: () => void;
 }
 
-function isTypingTarget(target: EventTarget | null): boolean {
-  const element = target as HTMLElement | null;
-  return (
-    !!element &&
-    (element.isContentEditable || /^(?:input|textarea|select)$/iu.test(element.tagName))
-  );
-}
-
 /**
- * App-wide keyboard shortcuts. Every binding requires Ctrl or Cmd. The
- * navigation shortcuts are skipped while a form field is focused so typing is
- * never hijacked; the palette toggle is the exception, so Ctrl/Cmd+K can close
- * the palette from its own search box.
+ * App-wide keyboard shortcuts. Every binding needs Ctrl or Cmd and none is used
+ * for editing text, so they also work from a field: the message box has focus
+ * most of the time. Alt is left out, because AltGr reports as Ctrl+Alt while
+ * someone types. A dialog keeps its key presses, so nothing opens on top of it.
  */
 export function useGlobalHotkeys(handlers: GlobalHotkeyHandlers): void {
   const handlersRef = useRef(handlers);
@@ -38,15 +30,12 @@ export function useGlobalHotkeys(handlers: GlobalHotkeyHandlers): void {
         event.preventDefault();
         handlersRef.current.onTogglePalette();
       } else if (key === 'n' && !event.shiftKey) {
-        if (isTypingTarget(event.target)) return;
         event.preventDefault();
         handlersRef.current.onCreateRoom();
       } else if (key === 'a' && event.shiftKey) {
-        if (isTypingTarget(event.target)) return;
         event.preventDefault();
         handlersRef.current.onAddFriend();
       } else if (key === ',' && !event.shiftKey) {
-        if (isTypingTarget(event.target)) return;
         event.preventDefault();
         handlersRef.current.onOpenSettings();
       }

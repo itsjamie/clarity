@@ -7,16 +7,13 @@ export interface SenderParameterResult {
 
 type EncodingKey = SenderParameterResult['applied'][number];
 
+/**
+ * Asks the browser for a quality level. The level alone sets the size of the picture. A browser that
+ * may choose the size to keep the frame rate goes far too low: Chrome 161 sent a moving 1440p window
+ * as 354 by 190 pixels on a perfect connection, and stayed there.
+ */
 export class SenderParameterController {
-  public async apply(
-    sender: RTCRtpSender,
-    profile: EncodingProfile,
-    mode: 'text' | 'motion',
-  ): Promise<SenderParameterResult> {
-    const parameters = sender.getParameters();
-    if (parameters.encodings.length === 0) parameters.encodings = [{}];
-    parameters.degradationPreference =
-      mode === 'text' ? 'maintain-resolution' : 'maintain-framerate';
+  public async apply(sender: RTCRtpSender, profile: EncodingProfile): Promise<SenderParameterResult> {
     const requested: Record<EncodingKey, number> = {
       maxBitrate: profile.maxBitrate,
       maxFramerate: profile.maxFramerate,
@@ -34,7 +31,7 @@ export class SenderParameterController {
         continue;
       }
       encoding[key] = requested[key];
-      if (key === 'maxBitrate') candidate.degradationPreference = parameters.degradationPreference;
+      if (key === 'maxBitrate') candidate.degradationPreference = 'maintain-resolution';
       try {
         await sender.setParameters(candidate);
         applied.push(key);

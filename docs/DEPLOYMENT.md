@@ -21,6 +21,19 @@ A host running a release from before groups has no such volume yet. Create
 and adopt one during its
 [first upgrade](RELEASING.md#first-upgrade-from-a-release-without-groups).
 
+With groups enabled, the server fetches [GIFs](GROUPS.md#gifs) from GifSnap
+for its members. It connects to `gifsnap.com` and `media.gifsnap.com` on
+port 443, directly and without regard to proxy settings. Set
+`GROUPS_GIFS=off` if it must not do that. If the host blocks these
+connections, only GIFs fail. The image contains the certificate authorities
+that the server trusts, and rebuilding it with `--pull` updates them.
+Outside the image the server uses those of the operating system.
+
+Voice messages and videos can add 1 GB to the database and to every backup
+that you keep. `GROUPS_MEDIA_MB` in the private environment file changes this
+space, and `0` takes no new ones. See [the limits](GROUPS.md#limits-and-recovery)
+and [the space for backups](GROUP-RECOVERY.md#storage-and-schedule).
+
 ## Optional group voice
 
 On Linux amd64, enable private groups first. For a host with a directly
@@ -157,7 +170,7 @@ curl --fail https://share.example.com/healthz
 curl --fail https://share.example.com/readyz
 ```
 
-Create a short-lived room from the UI, join from a different network, approve the viewer, and confirm the quality HUD shows live video and a Direct or TURN relay path. Then execute the forced-relay test described in [WebRTC diagnostics](WEBRTC-DIAGNOSTICS.md#forced-relay-acceptance-test).
+Create a short-lived room from the UI, join from a different network, let the viewer in, and confirm that the screen appears and that Stats shows a Direct connection or one through the server, which is the TURN relay. Then execute the forced-relay test described in [WebRTC diagnostics](WEBRTC-DIAGNOSTICS.md#forced-relay-acceptance-test).
 
 ## Upgrades and rollback
 
@@ -169,7 +182,7 @@ docker compose --env-file .env -f deploy/compose.yaml up -d --remove-orphans
 
 On SIGTERM the service withdraws readiness and rejects new rooms while keeping existing rooms available for up to DRAIN_SECONDS (default 60). Allow five additional seconds for cleanup. Set COMPOSE_STOP_GRACE above this total (default 75s). A process restart loses remaining rooms. For verified-image deployment, rollback and monitored installations follow [Releasing](RELEASING.md) and [Operations](OPERATIONS.md).
 
-Back up `.env` securely and the Compose/config files. Caddy's `caddy_data` volume contains account and certificate state and should be included in host backups. There is no room/media database to back up. Never copy the TURN shared secret into the frontend or Caddy configuration.
+Back up `.env` securely and the Compose/config files. Caddy's `caddy_data` volume contains account and certificate state and should be included in host backups. Rooms and their live media are never stored. The database of private groups has [backups of its own](GROUP-RECOVERY.md). Never copy the TURN shared secret into the frontend or Caddy configuration.
 
 ## Operations
 

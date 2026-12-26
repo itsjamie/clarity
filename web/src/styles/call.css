@@ -1,0 +1,264 @@
+/* The call while it is on screen. The panel that shows it in short is part of the frame. */
+
+.call { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.call[hidden] { display: none; }
+
+.call__columns { position: relative; display: flex; flex: 1; min-height: 0; }
+.call__main { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+
+/* The chat, beside the call or over it. The stage works in a narrow column as well, so
+ * a picture is rather small than half covered. */
+.call__side { display: flex; flex: none; width: 340px; border-left: 1px solid var(--clarity-border-soft); background: var(--clarity-window); }
+.call__side > .ui-empty { margin: auto; }
+
+@media (max-width: 999px) {
+  .call__side { position: absolute; inset: 0 0 0 auto; z-index: 4; box-shadow: var(--ui-shadow); }
+}
+
+.call__status { color: var(--clarity-amber); font-size: var(--ui-text-secondary); font-weight: 500; }
+
+/* What needs attention */
+
+.call__notes { display: grid; flex: none; gap: 8px; padding: 12px 12px 0; }
+.call__notes:empty { display: none; }
+
+/* The stage. Script works out where everything goes, because pictures keep their shape. */
+
+.call__main[data-watching] { background: var(--clarity-stage); }
+.call__stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.call__main[data-watching] > .call__notes:not(:empty) { padding-bottom: 12px; }
+
+/* On a phone on its side they would take a third of the picture. They lie over it there. */
+@media (max-height: 499px) {
+  .call__main[data-watching] { position: relative; }
+  .call__main[data-watching] > .call__notes:not(:empty) { position: absolute; inset: 0 0 auto; z-index: 1; padding: 8px; background: var(--clarity-stage); }
+}
+
+.call__waiting { display: flex; height: 100%; padding: 24px; overflow-y: auto; }
+.call__waiting > .ui-empty { margin: auto; }
+
+/* The space around the tiles is for the ring of the one with focus. */
+.call__people {
+  position: absolute;
+  box-sizing: content-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: safe center;
+  justify-content: center;
+  gap: 8px;
+  margin: -6px;
+  padding: 6px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.call__people[data-line] { flex-wrap: nowrap; justify-content: safe center; margin: -6px -12px; padding: 6px 12px; overflow: auto hidden; scrollbar-width: none; }
+
+.person-tile {
+  --tile: var(--clarity-card);
+
+  position: relative;
+  display: flex;
+  flex: none;
+  border: 2px solid transparent;
+  border-radius: var(--clarity-card-radius);
+  background: var(--tile);
+  transition: background-color 120ms, border-color 120ms;
+}
+
+.person-tile[data-form="tall"] { flex-direction: column; align-items: center; justify-content: center; padding: 6px 8px; }
+.person-tile[data-form="slim"] { align-items: center; gap: 8px; padding: 0 6px; }
+
+@media (hover: hover) {
+  .person-tile:hover { --tile: color-mix(in oklab, var(--clarity-card), white 4%); }
+}
+
+/* Someone talks: the frame, the avatar and the whole tile turn green. */
+.person-tile[data-speaking] { --tile: color-mix(in oklab, var(--clarity-card), var(--clarity-green) 9%); border-color: var(--clarity-green); }
+
+.person-tile__face { position: relative; display: grid; flex: none; justify-items: center; }
+.person-tile[data-form="tall"] > .person-tile__face { margin-bottom: 12px; }
+.person-tile__face > .ui-pill { position: absolute; bottom: -9px; box-shadow: 0 0 0 2px var(--tile); }
+/* Nothing shines through this one from behind. */
+.person-tile .ui-pill--warning { background: color-mix(in oklab, var(--clarity-amber) 18%, var(--clarity-card)); }
+
+/* The name comes first. "(you)" goes to a second line when there is no room, where nobody sees it. */
+.person-tile__name { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 6px; min-width: 0; max-width: 100%; height: 1.25rem; overflow: hidden; line-height: 1.25rem; }
+.person-tile[data-form="slim"] > .person-tile__name { flex: 1; justify-content: start; gap: 0 4px; }
+.person-tile__name > small { color: var(--clarity-text-dim); font-size: inherit; }
+.person-tile__who { display: flex; align-items: center; gap: inherit; min-width: 0; max-width: 100%; height: 1.25rem; }
+
+.person-tile__open {
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  color: var(--clarity-text-bright);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* All of the tile opens the card. */
+.person-tile__open::before { position: absolute; inset: -2px; border-radius: var(--clarity-card-radius); content: ""; }
+.person-tile__open:focus-visible { outline: 0; }
+.person-tile__open:focus-visible::before { outline: 2px solid var(--clarity-accent); outline-offset: 2px; }
+
+.person-tile__volume { display: flex; flex: none; align-items: center; gap: 2px; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); font-variant-numeric: tabular-nums; }
+.person-tile__note { max-width: 100%; overflow: hidden; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); line-height: 1rem; text-overflow: ellipsis; white-space: nowrap; }
+.person-tile__actions { position: relative; display: flex; flex: none; align-items: center; gap: 4px; }
+.person-tile[data-form="tall"] > .person-tile__actions { margin-top: 8px; }
+
+/* Your own shared screen */
+
+.call__own { position: absolute; }
+
+.own-share { display: grid; gap: 12px; min-width: 0; }
+.call__own > .own-share { height: 100%; padding: 12px; border-radius: var(--clarity-card-radius); background: var(--clarity-card); }
+
+.own-share[data-form="lying"] { grid-template: 1fr auto auto 1fr / auto minmax(0, 1fr); gap: 0 20px; }
+/* The picture gives way when the words need more lines. */
+.own-share[data-form="standing"] { grid-template-rows: minmax(0, 1fr) auto auto; }
+.own-share[data-form="standing"] > :first-child { align-self: center; max-height: 100%; }
+
+.own-picture { position: relative; display: block; overflow: hidden; border-radius: min(var(--clarity-control-radius), 14%); background: var(--clarity-stage); }
+.own-picture > video { display: block; width: 100%; height: 100%; object-fit: contain; }
+.own-picture > span { position: absolute; inset: 0; }
+/* The search for this page in the shared picture knows these two. */
+.own-picture__cover { background: #000; }
+.own-picture__cover[data-lit] { background: #1c1c1c; }
+.own-picture__paused { display: grid; place-items: center; background: oklch(0 0 0 / 0.6); color: var(--clarity-text); }
+
+.own-share__none {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 8px;
+  padding: 16px 24px;
+  border-radius: var(--clarity-control-radius);
+  background: var(--clarity-input);
+  color: var(--clarity-text-muted);
+  font-size: var(--ui-text-secondary);
+  text-align: center;
+  text-wrap: balance;
+}
+.own-share[data-form="lying"] > :first-child { grid-row: 1 / -1; align-self: center; }
+.own-share[data-form] > .own-share__none { align-self: stretch; }
+.own-share[data-form="lying"] > .own-share__none { width: 264px; }
+.own-share[data-form="standing"] > .own-picture { justify-self: center; }
+
+.own-share__words { display: grid; justify-items: start; gap: 4px; min-width: 0; line-height: 1.35; }
+.own-share__words > :is(.ui-pill, .ui-spinner) { margin-bottom: 4px; }
+.own-share__words > strong { max-width: 100%; color: var(--clarity-text-bright); font-size: var(--ui-text-body); font-weight: 500; overflow-wrap: anywhere; }
+.own-share__words > p { color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+.own-share[data-form="lying"] > .own-share__words { grid-row: 2; }
+
+.own-share__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.own-share[data-form="lying"] > .own-share__actions { grid-row: 3; margin-top: 16px; }
+
+/* A screen that you watch, with the tools over it */
+
+.watched-screen { position: absolute; margin: 0; overflow: hidden; background: var(--clarity-stage); }
+.watched-screen[hidden] { display: none; }
+.watched-screen:focus-visible { outline: 2px solid var(--clarity-accent); outline-offset: -2px; }
+.watched-screen > video { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+.watched-screen__message {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: var(--clarity-stage);
+  color: var(--clarity-text-muted);
+}
+
+.watched-screen__tools {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 48px 8px 8px 16px;
+  background: linear-gradient(transparent, oklch(0 0 0 / 0.55) 45%, oklch(0 0 0 / 0.85));
+  pointer-events: none;
+  transition: opacity 140ms;
+}
+
+.watched-screen__tools > * { pointer-events: auto; }
+.watched-screen[data-quiet] > .watched-screen__tools { opacity: 0; }
+.watched-screen[data-quiet] > .watched-screen__tools > * { pointer-events: none; }
+.watched-screen[data-quiet]:fullscreen { cursor: none; }
+.watched-screen:fullscreen > .watched-screen__tools { padding: 64px 16px max(16px, env(safe-area-inset-bottom)) 24px; }
+
+.watched-screen__who { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; }
+.watched-screen__who > strong { min-width: 0; overflow: hidden; color: var(--clarity-text-bright); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.watched-screen__note { min-width: 0; overflow: hidden; color: var(--clarity-amber); font-size: var(--ui-text-secondary); text-overflow: ellipsis; white-space: nowrap; }
+.watched-screen__buttons, .watched-screen__mic { display: flex; flex: none; align-items: center; gap: 4px; }
+.watched-screen:fullscreen .watched-screen__buttons { flex: 1; justify-content: flex-end; }
+/* Over a picture no tool has a ground of its own. Red is for what is off. */
+.watched-screen__tools .ui-icon-button:not(.ui-button--danger) { color: var(--clarity-text-bright); }
+.watched-screen__mic > .ui-icon-button:not(:hover, :active) { border-color: transparent; background: transparent; }
+
+/* What you can always do */
+
+.call__bar {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 12px 12px max(12px, env(safe-area-inset-bottom));
+}
+
+.call__controls { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.call__controls > .hold-to-talk { height: 44px; border-radius: var(--clarity-card-radius); }
+.call__bar-end { justify-self: end; }
+
+.call__talk { display: flex; align-items: center; gap: 6px; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+.call__talk[data-heard] { color: var(--clarity-green); font-weight: 500; }
+
+/* Everyone, while the pictures need all of the stage */
+
+.call__people-bar { display: flex; align-items: center; gap: 8px; list-style: none; }
+.person-badge { display: flex; flex: none; align-items: center; gap: 8px; }
+.person-badge__open { position: relative; display: grid; justify-items: center; padding: 0; border: 0; border-radius: 28%; background: none; cursor: pointer; }
+.person-badge__open > .ui-pill { position: absolute; bottom: -10px; box-shadow: 0 0 0 2px var(--clarity-stage); }
+.person-badge__mark {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--clarity-stage);
+  color: var(--clarity-text-muted);
+}
+.person-badge__mark[data-screen] { color: var(--clarity-amber); }
+.call__more { color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); font-weight: 500; }
+
+/* Small panels: what you hear of someone, and how their screen arrives */
+
+.person-sound { display: grid; gap: 12px; }
+.screen-quality { display: grid; gap: 12px; }
+.screen-quality > .stat-rows { padding-top: 12px; border-top: 1px solid var(--clarity-border); }
+.person-sound > .ui-button { justify-self: start; }
+
+@media (max-width: 759px), (max-width: 1023px) and (max-height: 499px) and (pointer: coarse) {
+  .call__bar { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .call__bar-start:empty, .call__bar-end:empty { display: none; }
+  .call__bar-end { order: -1; justify-self: center; }
+  .call__controls > .hold-to-talk { flex: 1 0 100%; }
+}
+
+@media (forced-colors: active) {
+  .person-tile[data-speaking] { border-color: Highlight; }
+  .watched-screen__tools { background: Canvas; }
+}

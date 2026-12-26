@@ -77,7 +77,10 @@ impl<T> Key<T> {
 }
 
 impl GlobalTalk {
-    pub const LABEL: &str = "Reserve F8 across apps";
+    pub const LABEL: &str = "Use F8 in every app";
+    pub const ABOUT: &str = "Such as in a game. Switching to another window lets go of the key.";
+    pub const REFUSED: &str =
+        "Another app uses F8, so it works only while Clarity Share is in front.";
 
     /// The listener needs its own thread for the Windows message queue, so
     /// only the Linux portal uses the runtime.
@@ -124,7 +127,12 @@ impl GlobalTalk {
     }
 
     pub fn hint(&self) -> String {
-        "Hold F8 to talk. Switching windows releases it.".into()
+        "Hold F8 to talk".into()
+    }
+
+    pub fn is_down(&self) -> bool {
+        // SAFETY: this only queries the down bit of the registered key.
+        unsafe { GetAsyncKeyState(VK_F8.into()) < 0 }
     }
 
     #[cfg(test)]

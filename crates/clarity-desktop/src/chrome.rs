@@ -1,847 +1,921 @@
-//! The window chrome: the custom title bar and the left sidebar. Both persist
-//! across every screen (the sidebar hides only in theatre mode).
+//! The frame around every screen: the title bar, the rail with your groups,
+//! the sidebar that belongs to the screen, what you are in right now, and
+//! your card. Only a picture alone and the first run hide the rail and the
+//! sidebar.
+//!
+//! The groups keep going whatever is on screen, so this only reads them and
+//! moves between places. The lists themselves are in `home_sidebar.rs` and
+//! `group_sidebar.rs`.
 
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Sense, Stroke, Vec2, vec2,
+use egui::{
+    Align, CornerRadius, FontId, Frame, Layout, Margin, Rect, Response, ScrollArea, Sense, Stroke,
+    Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
 use clarity_protocol::SharingState;
 
-use crate::host::{HostPhase, Share};
-use crate::state::{AppState, Mode, Screen, Session};
-use crate::theme::Palette;
-use crate::ui::{avatar, mono_text, section_label, status_dot, strong, text};
-use crate::watch::WatchPhase;
+use crate::groups::{
+    CallAct, CallEnd, CallModel, Connection, Groups, OnAir, Place, Tile, call_buttons,
+};
+use crate::home_sidebar::home_sidebar;
+use crate::host::{HostStage, PresenterView};
+use crate::icons::{self, Icon};
+use crate::state::{AppState, Mode, Screen, Session, SettingsSection};
+use crate::theme::{BUTTON_TEXT, CARD_RADIUS, Palette};
+use crate::ui::{
+    Badge, IconButton, NavRow, Presence, Size, Tone, avatar_with, copy_text, focus_ring, hairline,
+    initials, keep_focus, keyed, note, paint_badge, paint_initials, plain, section, side_tooltip,
+    skeleton_fill, stay_in_view, strong, tooltip,
+};
+use crate::watch::WatchStage;
 
-const SIDEBAR_W: f32 = 236.0;
+const TITLE_BAR: f32 = 44.0;
+const RAIL: f32 = 64.0;
+const SIDEBAR: f32 = 240.0;
+const TILE: f32 = 44.0;
 
-pub fn title_bar(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
+/// Where you are at the left, the search in the middle, then what of your
+/// screen others can see, and the window controls.
+pub fn title_bar(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &mut Groups) {
+    const CONTROLS: f32 = 3.0 * 40.0;
     egui::Panel::top("titlebar")
-        .exact_size(44.0)
-        .frame(
-            Frame::NONE
-                .fill(pal.panel)
-                .inner_margin(Margin::symmetric(14, 0))
-                .stroke(Stroke::NONE),
-        )
+        .exact_size(TITLE_BAR)
+        .frame(Frame::NONE.fill(pal.panel))
         .show(ui, |ui| {
-            // The whole bar is a drag handle for moving the window. Start the OS
-            // move once, on drag start — sending it every dragged() frame
-            // re-grabs the window each frame so it never releases on mouse-up.
             let bar = ui.max_rect();
-            if ui
-                .interact(bar, ui.id().with("drag"), Sense::click_and_drag())
-                .drag_started()
-            {
+            // The whole bar moves the window. Start the move once: sending it
+            // on every frame of the drag would grab the window again and
+            // again, and it would never let go. The keyboard has no use for
+            // it, so Tab goes past.
+            let sense = Sense::CLICK | Sense::DRAG;
+            let drag = ui.interact(bar, ui.id().with("drag"), sense);
+            if drag.drag_started() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            } else if drag.double_clicked() {
+                toggle_maximized(ui);
             }
 
-            ui.horizontal_centered(|ui| {
-                ui.add_space(4.0);
-                ui.label(strong(window_title(state), 14.0, pal.text_bright));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-                    #[cfg(windows)]
-                    let to_tray = state.tray.available();
-                    #[cfg(not(windows))]
-                    let to_tray = false;
-                    if caption_button(ui, pal, Caption::Close, "Quit Clarity") {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if caption_button(
-                        ui,
-                        pal,
-                        Caption::Size,
-                        if maximized { "Restore" } else { "Maximize" },
-                    ) {
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                    }
-                    if caption_button(
-                        ui,
-                        pal,
-                        Caption::Minimize,
-                        if to_tray {
-                            "Hide in system tray"
-                        } else {
-                            "Minimize"
-                        },
-                    ) {
-                        #[cfg(windows)]
-                        if to_tray {
-                            state.tray.hide(ui.ctx());
-                        }
-                        if !to_tray {
-                            ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        }
-                    }
-                    ui.add_space(18.0);
-                    // The first run has nothing to search or run yet.
-                    if matches!(state.mode, Mode::Main { .. }) {
-                        if search_button(ui, pal).clicked() {
-                            state.open_palette();
-                        }
-                        ui.add_space(8.0);
-                    }
-                    if capture_indicator(ui, pal, state).is_some_and(|r| r.clicked()) {
-                        state.go(Screen::Room);
-                    }
+            let width = (bar.width() * 0.32).clamp(220.0, 380.0);
+            let search = Rect::from_center_size(bar.center(), vec2(width, 28.0));
+            if let Some((icon, name)) = location(state, groups) {
+                // The icon stands in the middle of the rail below it.
+                let middle = pos2(bar.left() + RAIL / 2.0, bar.center().y);
+                let square = Rect::from_center_size(middle, Vec2::splat(16.0));
+                icons::paint(ui, icon, square, pal.text_dim);
+                let words = bar
+                    .with_min_x(square.right() + 8.0)
+                    .with_max_x(search.left() - 16.0);
+                within(ui, words, Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(plain(strong(name, BUTTON_TEXT, pal.text_bright)).truncate());
                 });
+            }
+            // The first run has nothing to search yet.
+            let main = matches!(state.mode, Mode::Main { .. });
+            if main && search_button(ui, pal, search).clicked() {
+                state.open_palette();
+            }
+            let controls = bar.with_min_x(bar.right() - CONTROLS);
+            let pill = bar
+                .with_min_x(search.right() + 16.0)
+                .with_max_x(controls.left() - 12.0);
+            within(ui, pill, Layout::right_to_left(Align::Center), |ui| {
+                if let Some((to, paused)) = capture(state, groups)
+                    // The header of the room says it already.
+                    && !(to == Screen::Room && state.on_screen(to) && !state.room_alone())
+                    && capture_pill(ui, pal, to, paused).clicked()
+                {
+                    if to == Screen::Groups {
+                        groups.open_call();
+                    }
+                    state.go(to);
+                }
+            });
+            within(ui, controls, Layout::left_to_right(Align::Center), |ui| {
+                window_controls(ui, pal);
             });
         });
 }
 
-fn window_title(state: &AppState) -> String {
-    let suffix = match state.mode {
-        Mode::FirstRun { .. } => "Welcome",
-        Mode::Main { screen } => match (screen, &state.session) {
-            (Screen::Home, _) => "Home",
-            // In the Room, reflect the real session rather than a fixed name.
-            (Screen::Room, Session::Hosting { .. }) => "Your room",
-            (Screen::Room, Session::Watching { view, .. }) => view.headline(),
-            (Screen::Room, Session::None) => "Room",
-            (Screen::Friends, _) => "Add a friend",
-            (Screen::Groups, _) => "Groups",
-            (Screen::Settings, _) => "Settings",
+fn within(ui: &mut Ui, rect: Rect, layout: Layout, add: impl FnOnce(&mut Ui)) {
+    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(layout), add);
+}
+
+/// The place on screen, in the words its own page uses. None on the first run.
+fn location(state: &AppState, groups: &Groups) -> Option<(Icon, String)> {
+    let (icon, name) = match state.screen()? {
+        Screen::Home => (Icon::Home, "Home"),
+        Screen::Friends => (Icon::People, "Friends"),
+        Screen::Settings => (Icon::Settings, "Settings"),
+        Screen::Room => match session_entry(state) {
+            Some(room) => return Some((Icon::Monitor, room.title)),
+            None => (Icon::Monitor, "Room"),
         },
+        Screen::Groups => return groups.here(groups.roster().names(&state.store)),
     };
-    format!("Clarity — {suffix}")
+    Some((icon, name.to_owned()))
 }
 
-/// Whether the user's screen is being captured right now, as the title bar
-/// shows it: `Live`, `Paused`, or `None` when nothing is captured.
-fn capture_state(state: &AppState) -> Option<SharingState> {
-    state
-        .session
-        .hosting()
-        .and_then(|view| view.sharing())
-        .filter(|sharing| *sharing != SharingState::Idle)
-}
-
-/// The title bar's live-capture pill, on every screen while the user's
-/// screen is shared or paused; clicking it returns to the room.
-fn capture_indicator(ui: &mut egui::Ui, pal: &Palette, state: &AppState) -> Option<egui::Response> {
-    let sharing = capture_state(state)?;
-    let (label, color) = match sharing {
-        SharingState::Paused => ("Share paused", pal.amber),
-        _ => ("Sharing your screen", pal.green),
-    };
-    let font = egui::FontId::new(10.5, crate::theme::mono());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), color);
-    let size = vec2(galley.size().x + 30.0, 23.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if resp.hovered() {
-        color.gamma_multiply(0.22)
-    } else {
-        color.gamma_multiply(0.14)
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(255),
-        fill,
-        Stroke::new(1.0_f32, color.gamma_multiply(0.45)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter()
-        .circle_filled(rect.left_center() + vec2(12.0, 0.0), 3.0, color);
-    ui.painter().galley(
-        rect.left_center() + vec2(20.0, -galley.size().y / 2.0),
-        galley,
-        color,
-    );
-    Some(
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Back to your room"),
-    )
-}
-
-/// The sidebar's entry for the running session: what it is and how it
-/// stands, one click (or Enter) from the Room. `None` with no session.
-fn session_entry(state: &AppState) -> Option<(&'static str, String, SessionTone)> {
-    match &state.session {
-        Session::None => None,
-        Session::Hosting { view, .. } => {
-            let here = view.connected_viewers() + 1;
-            let (sub, tone) = match &view.phase {
-                HostPhase::Creating => ("setting up…".to_owned(), SessionTone::Pending),
-                HostPhase::Ended { .. } => (view.status().to_lowercase(), SessionTone::Off),
-                HostPhase::Open(open) if open.closing => {
-                    ("closing…".to_owned(), SessionTone::Pending)
-                }
-                HostPhase::Open(open) => match open.share {
-                    Share::Picking { .. } => {
-                        ("choosing a source…".to_owned(), SessionTone::Pending)
-                    }
-                    Share::Starting { .. } => ("starting…".to_owned(), SessionTone::Pending),
-                    Share::Live => (format!("sharing · {here} here"), SessionTone::Live),
-                    Share::Paused => (format!("paused · {here} here"), SessionTone::Pending),
-                    Share::Idle => ("open · not sharing".to_owned(), SessionTone::Idle),
-                },
-            };
-            Some(("Your room", sub, tone))
-        }
-        Session::Watching { view, .. } => {
-            let tone = match view.phase {
-                WatchPhase::Live { recovering: false } => SessionTone::Live,
-                WatchPhase::Ended(_) => SessionTone::Off,
-                _ => SessionTone::Pending,
-            };
-            Some((view.headline(), view.status().to_lowercase(), tone))
-        }
+/// Where the user's own screen is shared from right now, and whether it is
+/// paused. None while nothing is captured.
+fn capture(state: &AppState, groups: &Groups) -> Option<(Screen, bool)> {
+    let room = state.session.hosting().and_then(|view| view.sharing());
+    match room {
+        Some(SharingState::Live) => return Some((Screen::Room, false)),
+        Some(SharingState::Paused) => return Some((Screen::Room, true)),
+        Some(SharingState::Idle) | None => {}
+    }
+    match groups.call()?.on_air {
+        OnAir::Live => Some((Screen::Groups, false)),
+        OnAir::Paused => Some((Screen::Groups, true)),
+        OnAir::No => None,
     }
 }
 
-#[derive(Clone, Copy)]
-enum SessionTone {
-    Live,
-    Idle,
-    Pending,
-    Off,
+/// Stands on every screen that does not say it otherwise while the user's own
+/// screen is captured.
+fn capture_pill(ui: &mut Ui, pal: &Palette, to: Screen, paused: bool) -> Response {
+    let (label, color) = match paused {
+        true => ("Share paused", pal.amber),
+        false => ("Sharing your screen", pal.green),
+    };
+    let font = FontId::new(12.5, crate::theme::medium());
+    let words = ui.painter().layout_no_wrap(label.into(), font, color);
+    let size = vec2(words.size().x + 34.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    let strength = if response.hovered() { 0.24 } else { 0.16 };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), color.gamma_multiply(strength));
+    painter.circle_filled(rect.left_center() + vec2(13.0, 0.0), 3.5, color);
+    let at = rect.left_center() + vec2(23.0, -words.size().y / 2.0);
+    painter.galley(at, words, color);
+    focus_ring(ui, rect, 12.0, &response);
+    let hint = match to {
+        Screen::Groups => "Go to the call",
+        _ => "Go to your room",
+    };
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    tooltip(response, pal, hint, None)
 }
 
-/// The session entry as a full-width row: a status dot, the session's name,
-/// and a one-line state. Highlighted while the Room is shown.
-fn session_row(
-    ui: &mut egui::Ui,
-    pal: &Palette,
-    title: &str,
-    sub: &str,
-    tone: SessionTone,
-    current: bool,
-) -> egui::Response {
-    let dot = match tone {
-        SessionTone::Live => pal.green,
-        SessionTone::Idle => pal.text_dim,
-        SessionTone::Pending => pal.amber,
-        SessionTone::Off => pal.text_faint,
-    };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    let (fill, border) = if current {
-        (pal.accent_wash, pal.accent_dim.gamma_multiply(2.4))
-    } else if resp.hovered() {
-        (Color32::from_white_alpha(10), pal.border_strong)
-    } else {
-        (Color32::TRANSPARENT, pal.border)
+/// Looks like the field it opens.
+fn search_button(ui: &mut Ui, pal: &Palette, rect: Rect) -> Response {
+    let response = ui.interact(rect, ui.id().with("search"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Search"));
+    let (border, color) = match response.hovered() {
+        true => (pal.border_strong, pal.text),
+        false => (pal.border, pal.text_dim),
     };
     ui.painter().rect(
         rect,
         CornerRadius::same(8),
-        fill,
-        Stroke::new(1.0_f32, border),
+        pal.input,
+        Stroke::new(1.0, border),
         egui::StrokeKind::Inside,
     );
-    ui.painter()
-        .circle_filled(rect.left_center() + vec2(14.0, 0.0), 3.5, dot);
-    ui.painter().text(
-        rect.left_top() + vec2(26.0, 8.0),
-        egui::Align2::LEFT_TOP,
-        title,
-        egui::FontId::new(12.5, crate::theme::medium()),
-        pal.text_bright,
-    );
-    ui.painter().text(
-        rect.left_top() + vec2(26.0, 25.0),
-        egui::Align2::LEFT_TOP,
-        sub,
-        egui::FontId::new(9.5, crate::theme::mono()),
-        dot,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let icon = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), Vec2::splat(16.0));
+    icons::paint(ui, Icon::Search, icon, color);
+    let write = |at, align, words: String| {
+        let font = FontId::proportional(13.0);
+        ui.painter().text(at, align, words, font, color);
+    };
+    let label = rect.left_center() + vec2(34.0, 0.0);
+    write(label, egui::Align2::LEFT_CENTER, "Search".into());
+    let keys = format!("{} K", crate::theme::mod_key());
+    let end = rect.right_center() - vec2(12.0, 0.0);
+    write(end, egui::Align2::RIGHT_CENTER, keys);
+    focus_ring(ui, rect, 8.0, &response);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn toggle_maximized(ui: &Ui) {
+    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    ui.ctx()
+        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+}
+
+/// The same three as on every other window. What becomes of the app when it
+/// closes is up to `closing::Exit`.
+fn window_controls(ui: &mut Ui, pal: &Palette) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    if caption_button(ui, pal, Caption::Minimize, "Minimize") {
+        let minimize = egui::ViewportCommand::Minimized(true);
+        ui.ctx().send_viewport_cmd(minimize);
+    }
+    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    let size = if maximized { "Restore" } else { "Maximize" };
+    if caption_button(ui, pal, Caption::Size, size) {
+        toggle_maximized(ui);
+    }
+    if caption_button(ui, pal, Caption::Close, "Close") {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Caption {
     Close,
     Size,
     Minimize,
 }
 
-fn caption_button(ui: &mut egui::Ui, pal: &Palette, button: Caption, label: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 32.0), Sense::click());
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(
-            rect,
-            5,
-            if matches!(button, Caption::Close) {
-                pal.red.gamma_multiply(0.6)
-            } else {
-                pal.raised
-            },
-        );
+fn caption_button(ui: &mut Ui, pal: &Palette, button: Caption, label: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(40.0, 32.0), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    let painter = ui.painter();
+    if response.hovered() {
+        let fill = match button {
+            Caption::Close => pal.red.gamma_multiply(0.6),
+            _ => pal.raised,
+        };
+        painter.rect_filled(rect, 5, fill);
     }
-    let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(10.0));
+    let sign = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
     let stroke = Stroke::new(1.2, pal.text);
     match button {
         Caption::Close => {
-            p.line_segment([r.left_top(), r.right_bottom()], stroke);
-            p.line_segment([r.left_bottom(), r.right_top()], stroke);
+            painter.line_segment([sign.left_top(), sign.right_bottom()], stroke);
+            painter.line_segment([sign.left_bottom(), sign.right_top()], stroke);
         }
         Caption::Size => {
-            p.rect_stroke(r, 1, stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(sign, 1, stroke, egui::StrokeKind::Middle);
         }
         Caption::Minimize => {
-            p.hline(r.x_range(), r.center().y, stroke);
+            painter.hline(sign.x_range(), sign.center().y, stroke);
         }
     }
-    resp.on_hover_text(label).clicked()
+    focus_ring(ui, rect.shrink(2.0), 5.0, &response);
+    tooltip(response, pal, label, None).clicked()
 }
 
-/// The full-width "Join by link" button under Create, matching the design's
-/// sidebar. Neutral (transparent, bordered) so Create stays the primary action.
-fn join_link_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-    let (fg, bg, border) = if resp.hovered() {
-        (pal.text, Color32::from_white_alpha(10), pal.border_strong)
-    } else {
-        (pal.text_muted, Color32::TRANSPARENT, pal.border)
+/// The rail and the sidebar.
+pub fn sidebar(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &mut Groups) {
+    let panel = |name, width: f32| {
+        egui::Panel::left(name)
+            .exact_size(width)
+            .resizable(false)
+            .frame(Frame::NONE.fill(pal.panel))
     };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(8),
-        bg,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    let galley = ui.painter().layout_no_wrap(
-        "Join by link".to_owned(),
-        egui::FontId::new(12.0, crate::theme::medium()),
-        fg,
-    );
+    panel("rail", RAIL).show(ui, |ui| rail(ui, pal, state, groups));
+    panel("sidebar", SIDEBAR).show(ui, |ui| {
+        let bounds = ui.max_rect();
+        // Tab goes down the sidebar as the eye does, so the list is drawn
+        // first and needs to know how much the foot took in the last pass.
+        let key = ui.id().with("foot height");
+        let height = ui.data(|data| data.get_temp::<f32>(key)).unwrap_or(0.0);
+        let edge = bounds.bottom() - height;
+        // The Home sidebar has a row for the room.
+        let mut lists_room = false;
+        part(ui, "list", bounds.with_max_y(edge), |ui| {
+            match state.screen() {
+                Some(Screen::Settings) => settings_sidebar(ui, pal, state),
+                Some(Screen::Groups) if groups.open_group_id().is_some() => {
+                    groups.sidebar(ui, pal, &state.store);
+                }
+                _ => {
+                    lists_room = true;
+                    home_sidebar(ui, pal, state, groups);
+                }
+            }
+        });
+        let used = part(ui, "foot", bounds.with_min_y(edge), |ui| {
+            if let Some(call) = groups.call() {
+                call_card(ui, pal, state, groups, &call);
+            } else if let Some(end) = groups.call_end() {
+                ended_card(ui, pal, state, groups, &end);
+            }
+            if !lists_room {
+                room_card(ui, pal, state);
+            }
+            hairline(ui, pal);
+            you_card(ui, pal, state, groups);
+        });
+        if (used - height).abs() > 0.5 {
+            ui.data_mut(|data| data.insert_temp(key, used));
+            let why = "Clarity: the foot of the sidebar has another height";
+            ui.ctx().request_discard(why);
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// One of the two parts of the sidebar. Its controls stay the same ones
+/// whatever the other part does. Returns its height.
+fn part(ui: &mut Ui, name: &str, rect: Rect, add: impl FnOnce(&mut Ui)) -> f32 {
+    let builder = UiBuilder::new()
+        .id(ui.id().with(name))
+        .max_rect(rect)
+        .layout(Layout::top_down(Align::Min));
+    let show = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui);
+        ui.min_rect().height()
+    };
+    ui.scope_builder(builder, show).inner
+}
+
+/// The top of a sidebar: a row as tall as the header of the page beside it,
+/// with the same line below.
+pub fn sidebar_header(ui: &mut Ui, pal: &Palette, row: NavRow) -> Response {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 48.0));
+    let line = Stroke::new(1.0, pal.border_soft);
     ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, fg);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .hline(rect.x_range(), rect.bottom() - 0.5, line);
+    let inside = rect.shrink2(vec2(8.0, 4.0));
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(inside));
+    let row = row.size(Size::Large).in_column().unread(true);
+    row.show(&mut ui, pal)
 }
 
-fn search_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
-    let label = format!("Search or run · {} K", crate::theme::mod_key());
-    let galley = ui.painter().layout_no_wrap(
-        label.clone(),
-        egui::FontId::new(10.5, crate::theme::mono()),
-        pal.text_dim,
-    );
-    let size = vec2(galley.size().x + 18.0, 23.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let border = if resp.hovered() {
-        pal.border_strong
-    } else {
-        pal.border
-    };
-    let fg = if resp.hovered() {
-        pal.text
-    } else {
-        pal.text_dim
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(6),
-        pal.card,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label, egui::FontId::new(10.5, crate::theme::mono()), fg);
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, fg);
-    resp
+/// The rows of a sidebar. Each `name` keeps its own scroll.
+pub fn sidebar_rows(ui: &mut Ui, name: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical()
+        .id_salt(name)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let margin = Margin::symmetric(8, 12);
+            Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                add(ui);
+                keep_focus(ui);
+            });
+        });
 }
 
-pub fn sidebar(
-    ui: &mut egui::Ui,
+/// A quiet sentence where rows would be.
+pub fn sidebar_note(ui: &mut Ui, pal: &Palette, sentence: &str) {
+    let margin = Margin::symmetric(8, 4);
+    Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        note(ui, pal, Tone::Info, sentence);
+    });
+}
+
+/// What a tile shows.
+#[derive(Clone, Copy)]
+enum Face<'a> {
+    Home,
+    Letters(&'a str),
+    Add,
+}
+
+/// Which rooms are open that you could go into: your own that you left, or those of friends.
+/// Nothing where that is on the page anyway.
+fn rooms_elsewhere(ctx: &egui::Context, state: &AppState, groups: &Groups) -> Option<String> {
+    if state.on_screen(Screen::Home) {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    if let Some(closes) = state.left_rooms.open(now).map(|room| room.closes_at).min() {
+        ctx.request_repaint_after(closes - now);
+        return Some("your room is still open".into());
+    }
+    if state.on_screen(Screen::Friends) {
+        return None;
+    }
+    let roster = groups.roster();
+    let rooms = state.hosted_rooms(roster.names(&state.store));
+    let names: Vec<_> = rooms
+        .filter(|(_, room)| !state.watches(room))
+        .map(|(name, _)| name)
+        .collect();
+    match names[..] {
+        [] => None,
+        [name] => Some(format!("{name} has a room open")),
+        _ => Some(format!("{} friends have a room open", names.len())),
+    }
+}
+
+/// Home, one tile per group, and the page to add one.
+fn rail(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &mut Groups) {
+    let on_groups = state.on_screen(Screen::Groups);
+    let open = groups.open_group_id().filter(|_| on_groups);
+    let open = open.map(str::to_owned);
+    let adding = on_groups && matches!(groups.place(), Some(Place::Add | Place::Invitation));
+    // Friends, direct messages and your room are all reached from Home.
+    let at_home = !state.on_screen(Screen::Settings) && open.is_none() && !adding;
+    ScrollArea::vertical()
+        .id_salt("rail")
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.add_space(8.0);
+            let asking = state.friend_requests().count() + state.at_the_door().len();
+            let home = Tile {
+                rooms: rooms_elsewhere(ui.ctx(), state, groups),
+                ..groups.home_tile(asking)
+            };
+            if tile(ui, pal, &home, Face::Home, at_home).clicked() {
+                state.go(Screen::Home);
+            }
+            let middle = pos2(ui.max_rect().center().x, ui.cursor().top());
+            let line = Rect::from_center_size(middle, vec2(28.0, 1.0));
+            ui.painter().rect_filled(line, 0, pal.border_strong);
+            ui.add_space(8.0);
+            if !groups.loaded() && groups.connection() == Connection::Connecting {
+                for _ in 0..2 {
+                    let (row, _) = ui.allocate_exact_size(vec2(RAIL, TILE), Sense::hover());
+                    let rect = Rect::from_center_size(row.center(), Vec2::splat(TILE));
+                    let fill = skeleton_fill(ui, pal);
+                    ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
+                }
+            }
+            for group in groups.tiles() {
+                let current = open.as_deref() == Some(&group.id);
+                let letters = initials(&group.name);
+                let face = Face::Letters(&letters);
+                let shown = keyed(ui, ("group", &group.id), |ui| {
+                    let shown = tile(ui, pal, &group, face, current);
+                    let moved = groups.group_menu(ui, pal, &shown, &group.id);
+                    if moved {
+                        state.go(Screen::Groups);
+                    }
+                    shown
+                });
+                if shown.clicked() {
+                    groups.open_group(&group.id);
+                    state.go(Screen::Groups);
+                }
+            }
+            let add = keyed(ui, "add a group", |ui| {
+                tile(ui, pal, &Tile::plain("Add a group"), Face::Add, adding)
+            });
+            if add.clicked() {
+                groups.open_add();
+                state.go(Screen::Groups);
+            }
+            ui.add_space(8.0);
+        });
+}
+
+/// A place in the rail. The bar at its edge is tall where you are and short
+/// where something is new. The red number counts what calls you, and takes the
+/// place of the mark for an open room.
+fn tile(ui: &mut Ui, pal: &Palette, place: &Tile, face: Face, current: bool) -> Response {
+    let (row, response) = ui.allocate_exact_size(vec2(RAIL, TILE), Sense::click());
+    let rect = Rect::from_center_size(row.center(), Vec2::splat(TILE));
+    let count = Badge::Mention(place.mentions);
+    let badge = match place.rooms {
+        Some(_) if !count.any() => Badge::Room,
+        _ => count,
+    };
+    let named = |news: Option<String>| {
+        let words = [Some(place.name.clone()), news, place.rooms.clone()];
+        words.into_iter().flatten().collect::<Vec<_>>().join(", ")
+    };
+    let news = count
+        .text()
+        .or_else(|| place.unread.then(|| "unread".to_owned()));
+    let name = named(news);
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, current, &*name));
+    if current {
+        stay_in_view(ui, response.id, row);
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let over = response.hovered();
+    let ink = match (current, over || place.unread) {
+        (true, _) => pal.on_accent,
+        (false, true) => pal.text_bright,
+        (false, false) => pal.text_muted,
+    };
+    let painter = ui.painter();
+    let fill = match (current, over) {
+        (true, _) => Some(pal.accent),
+        // The same step as under a button.
+        (false, true) => Some(pal.raised.lerp_to_gamma(egui::Color32::WHITE, 0.07)),
+        // It is an action among places, so it stays in the background.
+        (false, false) if matches!(face, Face::Add) => None,
+        (false, false) => Some(pal.raised),
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(rect, CornerRadius::same(12), fill);
+    }
+    match face {
+        // The color would look like the selection when you are elsewhere.
+        Face::Home if current => {
+            egui::Image::new(egui::include_image!("../assets/clarity-logo.svg")).paint_at(ui, rect);
+        }
+        Face::Home => {
+            egui::Image::new(egui::include_image!("../assets/clarity-mark.svg"))
+                .tint(ink)
+                .paint_at(ui, rect.shrink(4.0));
+        }
+        Face::Letters(letters) => {
+            let font = FontId::new(15.0, crate::theme::bold());
+            paint_initials(painter, rect.center(), letters, font, ink);
+        }
+        Face::Add => {
+            let sign = Rect::from_center_size(rect.center(), Vec2::splat(20.0));
+            icons::paint(ui, Icon::Plus, sign, ink);
+        }
+    }
+    let height = match (current, over, place.unread) {
+        (true, ..) => 32.0,
+        (_, true, _) => 20.0,
+        (.., true) => 8.0,
+        _ => 0.0,
+    };
+    let time = ui.style().animation_time;
+    let height = ui
+        .ctx()
+        .animate_value_with_time(response.id.with("bar"), height, time);
+    if height > 0.5 {
+        let middle = pos2(row.left() + 2.0, row.center().y);
+        let bar = Rect::from_center_size(middle, vec2(4.0, height));
+        painter.rect_filled(bar, CornerRadius::same(2), pal.text_bright);
+    }
+    // A wide number covers more of the tile, so that it stays in the rail.
+    let inward = match place.mentions {
+        0..10 => 6.0,
+        10..100 => 11.0,
+        _ => 17.0,
+    };
+    let corner = rect.right_bottom() - vec2(inward, 6.0);
+    paint_badge(ui, pal, corner, badge, Some(pal.panel));
+    focus_ring(ui, rect, 12.0, &response);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    side_tooltip(response, pal, &named(None))
+}
+
+/// The sections of the app's settings, one of which is on screen.
+fn settings_sidebar(ui: &mut Ui, pal: &Palette, state: &mut AppState) {
+    let back = NavRow::new("Back").icon(Icon::ArrowLeft);
+    let back = sidebar_header(ui, pal, back);
+    let back = tooltip(back, pal, "", Some("Esc")).clicked();
+    let mut open = None;
+    sidebar_rows(ui, "settings sidebar", |ui| {
+        for (title, sections) in SettingsSection::GROUPS {
+            section(ui, pal, title, |_| {});
+            for &page in sections {
+                let row = NavRow::new(page.label())
+                    .icon(page.icon())
+                    .selected(page == state.settings.section);
+                if row.show(ui, pal).clicked() {
+                    open = Some(page);
+                }
+            }
+            ui.add_space(8.0);
+        }
+    });
+    if back {
+        state.close_settings();
+    } else if let Some(section) = open {
+        state.open_settings(section);
+    }
+}
+
+/// Inside the edge of the card for what you are in.
+const INSET: i8 = 4;
+
+/// What you are in has a card of its own, so that nobody takes its buttons
+/// for a part of the card below, which is about you.
+fn inset(ui: &mut Ui, pal: &Palette, add: impl FnOnce(&mut Ui)) {
+    Frame::NONE
+        .fill(pal.card)
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .outer_margin(Margin::same(8))
+        .inner_margin(Margin::same(INSET))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            add(ui);
+        });
+}
+
+/// A row in that card, with its icon and words in line with the lists above.
+fn in_card(row: NavRow) -> NavRow {
+    row.in_column().indent(-f32::from(INSET))
+}
+
+/// The call you are in. Its words open its page.
+fn call_card(
+    ui: &mut Ui,
     pal: &Palette,
     state: &mut AppState,
-    groups: &mut crate::groups::Groups,
-) -> Option<crate::groups::Jump> {
-    let mut jump = None;
-    egui::Panel::left("communities")
-        .exact_size(64.0)
-        .resizable(false)
-        .frame(Frame::NONE.fill(pal.window))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("icons")
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 9.0;
-                    ui.add_space(5.0);
-                    let mut tile = |label: &str, active: bool, caption: Option<String>| {
-                        let (row, r) = ui.allocate_exact_size(vec2(64., 44.), Sense::click());
-                        let rect = egui::Rect::from_center_size(row.center(), Vec2::splat(44.));
-                        if active || r.hovered() {
-                            ui.painter().rect_filled(
-                                egui::Rect::from_center_size(
-                                    row.left_center(),
-                                    vec2(8., if active { 29. } else { 14. }),
-                                ),
-                                4,
-                                pal.accent,
-                            );
-                        }
-                        if let Some(text) = caption {
-                            ui.painter().rect_filled(
-                                rect,
-                                if active || r.hovered() { 13 } else { 22 },
-                                if active {
-                                    pal.accent
-                                } else if r.hovered() {
-                                    pal.accent_dim
-                                } else {
-                                    pal.raised
-                                },
-                            );
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                text,
-                                egui::FontId::new(16., crate::theme::bold()),
-                                pal.text_bright,
-                            );
-                        } else {
-                            egui::Image::new(egui::include_image!("../assets/clarity-logo.svg"))
-                                .paint_at(ui, rect);
-                        }
-                        r.on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(label)
-                            .clicked()
-                    };
-                    if tile(
-                        "Clarity · Friends and rooms",
-                        !state.on_screen(Screen::Groups),
-                        None,
-                    ) {
-                        groups.directory();
-                        state.go(Screen::Home);
-                    }
-                    let mut clicked = None;
-                    for (id, name) in groups.icons() {
-                        if tile(
-                            name,
-                            groups.selected_group(id),
-                            Some(crate::ui::initials(name)),
-                        ) {
-                            clicked = Some(id.clone());
-                        }
-                    }
-                    if let Some(id) = clicked {
-                        state.go(Screen::Groups);
-                        groups.open_group(id);
-                    }
-                    if tile(
-                        "Join or create a group",
-                        state.on_screen(Screen::Groups) && !groups.in_group(),
-                        Some("+".into()),
-                    ) {
-                        groups.directory();
-                        state.go(Screen::Groups);
-                    }
-                });
-        });
-    egui::Panel::left("sidebar")
-        .exact_size(SIDEBAR_W)
-        .resizable(false)
-        .frame(Frame::NONE.fill(pal.panel))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-            // The identity footer, pinned to the bottom, is the entry to Settings.
-            egui::Panel::bottom("sidebar-footer")
-                .exact_size(60.0)
-                .resizable(false)
-                .frame(Frame::NONE.fill(pal.panel))
-                .show(ui, |ui| identity_footer(ui, pal, state));
-
-            if state.on_screen(Screen::Groups) && groups.in_group() {
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE.fill(pal.panel).inner_margin(10))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("channels")
-                            .show(ui, |ui| {
-                                jump = groups.sidebar(ui, pal, &state.store.contacts);
-                            });
-                    });
-                return;
-            }
-            // Create a room / join by link.
-            egui::Panel::top("sidebar-actions")
-                .resizable(false)
-                .frame(Frame::NONE.fill(pal.panel).inner_margin(Margin {
-                    left: 12,
-                    right: 12,
-                    top: 14,
-                    bottom: 10,
-                }))
-                .show(ui, |ui| {
-                    let invites = state
-                        .presence_view
-                        .requests
-                        .iter()
-                        .filter(|code| state.store.contacts.name_of(code).is_none())
-                        .filter(|code| !state.store.settings.dismissed_requests.contains(code))
-                        .count();
-                    for (screen, label, icon) in [
-                        (
-                            Screen::Home,
-                            "Home",
-                            egui::include_image!("../assets/home.svg"),
-                        ),
-                        (
-                            Screen::Groups,
-                            "Groups & messages",
-                            egui::include_image!("../assets/groups.svg"),
-                        ),
-                        (
-                            Screen::Friends,
-                            "Add a friend",
-                            egui::include_image!("../assets/friend.svg"),
-                        ),
-                        (
-                            Screen::Settings,
-                            "Settings",
-                            egui::include_image!("../assets/settings.svg"),
-                        ),
-                    ] {
-                        let selected = state.on_screen(screen);
-                        let (rect, response) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 37.0), Sense::click());
-                        if selected || response.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                8,
-                                if selected { pal.accent_dim } else { pal.raised },
-                            );
-                        }
-                        let fg = if selected { pal.accent_text } else { pal.text };
-                        egui::Image::new(icon).tint(fg).paint_at(
-                            ui,
-                            egui::Rect::from_center_size(
-                                rect.left_center() + vec2(20.0, 0.0),
-                                Vec2::splat(18.0),
-                            ),
-                        );
-                        ui.painter().text(
-                            rect.left_center() + vec2(40.0, 0.0),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            egui::FontId::new(14.0, crate::theme::medium()),
-                            fg,
-                        );
-                        if screen == Screen::Friends && invites > 0 {
-                            ui.painter().text(
-                                rect.right_center() - vec2(14.0, 0.0),
-                                egui::Align2::RIGHT_CENTER,
-                                invites,
-                                egui::FontId::proportional(14.0),
-                                pal.accent,
-                            );
-                        }
-                        if response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            state.go(screen);
-                        }
-                        ui.add_space(3.0);
-                    }
-                    ui.add_space(15.0);
-                    if let Some((title, sub, tone)) = session_entry(state) {
-                        let current = state.on_screen(Screen::Room);
-                        if session_row(ui, pal, title, &sub, tone, current).clicked() {
-                            state.go(Screen::Room);
-                        }
-                        ui.add_space(10.0);
-                    }
-                    if !state.on_screen(Screen::Groups) {
-                        room_actions(ui, pal, state);
-                    }
-                });
-
-            // Live now + friends, scrolling in the middle.
-            egui::CentralPanel::default()
-                .frame(Frame::NONE.fill(pal.panel))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            Frame::NONE
-                                .inner_margin(Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
-                                    if state.on_screen(Screen::Groups) {
-                                        jump = groups.sidebar(ui, pal, &state.store.contacts);
-                                        ui.add_space(12.0);
-                                        ui.separator();
-                                        room_actions(ui, pal, state);
-                                        ui.add_space(10.0);
-                                    }
-                                    live_now(ui, pal, state);
-                                    ui.add_space(4.0);
-                                    friends_list(ui, pal, state);
-                                });
-                        });
-                });
-        });
-    jump
-}
-
-fn room_actions(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    if start_room_button(ui, pal).clicked() {
-        state.open_create();
-    }
-    ui.add_space(6.0);
-    if join_link_button(ui, pal).clicked() {
-        state.open_join();
-    }
-}
-
-/// The bottom-of-sidebar identity card: this device's name and friend code, a
-/// full-width button into Settings.
-fn identity_footer(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    let area = ui.max_rect();
-    // Hover background and the top hairline, painted before the content.
-    if ui.rect_contains_pointer(area) {
-        ui.painter()
-            .rect_filled(area, CornerRadius::ZERO, Color32::from_white_alpha(8));
-    }
-    ui.painter().hline(
-        area.x_range(),
-        area.top(),
-        Stroke::new(1.0_f32, pal.border_soft),
-    );
-
-    if let Some(identity) = &state.store.identity {
-        let name = identity.display_name().to_owned();
-        let code = identity.friend_code();
-        Frame::NONE
-            .inner_margin(Margin::symmetric(14, 11))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    avatar(
-                        ui,
-                        26.0,
-                        &crate::ui::initials(&name),
-                        pal.accent.gamma_multiply(0.55),
-                        pal.accent_text,
-                    );
-                    ui.add_space(9.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                        ui.add(egui::Label::new(strong(&name, 13.0, pal.text_bright)).truncate());
-                        ui.label(mono_text(&code, 9.5, pal.text_dim));
-                    });
-                });
+    groups: &mut Groups,
+    call: &CallModel,
+) {
+    const LEAVE: f32 = 32.0;
+    let (mut open, mut act) = (false, None);
+    inset(ui, pal, |ui| {
+        let place = format!("{}, {}", call.channel_name, call.group_name);
+        let (words, color) = call.state(pal);
+        let row = NavRow::new(words)
+            .icon(Icon::Signal)
+            .tone(color)
+            .subtitle(&place)
+            .id_salt("call");
+        open = in_card(row).show(ui, pal).clicked();
+        ui.horizontal(|ui| {
+            act = call_buttons(ui, pal, call, LEAVE, |ui| {
+                // Leaving stands apart from what is used all the time.
+                ui.add_space(ui.available_width() - LEAVE);
+                None
             });
+        });
+    });
+    if let Some(act) = act {
+        groups.call_act(act);
     }
-
-    if ui
-        .interact(area, ui.id().with("identity-footer"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
-        state.go(Screen::Settings);
+    if open && groups.open_call() {
+        state.go(Screen::Groups);
     }
 }
 
-fn live_now(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    let count = state.presence_view.live().count();
-    if count == 0 {
+/// The last call, which ended without the user leaving it.
+fn ended_card(
+    ui: &mut Ui,
+    pal: &Palette,
+    state: &mut AppState,
+    groups: &mut Groups,
+    end: &CallEnd,
+) {
+    let (mut open, mut close) = (false, false);
+    inset(ui, pal, |ui| {
+        let row = NavRow::new(end.reason.brief())
+            .icon_colored(Icon::LeaveCall, pal.amber)
+            .subtitle("See what happened")
+            .id_salt("call")
+            .trailing(|ui| {
+                let button = IconButton::new(Icon::Close, "Close").size(28.0);
+                close = button.show(ui, pal).clicked();
+            })
+            .keep_trailing();
+        open = in_card(row).show(ui, pal).clicked();
+    });
+    if close {
+        groups.call_act(CallAct::Leave);
+    } else if open && groups.open_call() {
+        state.go(Screen::Groups);
+    }
+}
+
+/// The room you host or watch. It takes you back there.
+fn room_card(ui: &mut Ui, pal: &Palette, state: &mut AppState) {
+    let Some(entry) = session_entry(state) else {
         return;
-    }
-    let badge = count.to_string();
-    Frame::NONE
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| section_label(ui, pal, "Open rooms", Some(&badge)));
-    ui.add_space(4.0);
-
-    let mut join = None;
-    for (name, room) in state.hosted_rooms() {
-        // "Here" counts everyone in the room including the presenter, the
-        // same convention as the web sidebar and room panel headers
-        // (`viewer_count` itself excludes the presenter).
-        let here = room.viewer_count.saturating_add(1);
-        // The design distinguishes a live share from a room sitting open idle.
-        let (dot, label) = match room.sharing_state {
-            clarity_protocol::SharingState::Live => (pal.green, format!("sharing · {here} here")),
-            clarity_protocol::SharingState::Paused => (pal.amber, format!("paused · {here} here")),
-            clarity_protocol::SharingState::Idle => {
-                (pal.text_dim, format!("idle room · {here} here"))
-            }
-        };
-        crate::ui::card(
-            ui,
-            pal.accent_wash,
-            pal.accent_dim.gamma_multiply(2.4),
-            Margin::same(9),
-            |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    avatar(
-                        ui,
-                        26.0,
-                        &crate::ui::initials(name),
-                        pal.accent.gamma_multiply(0.55),
-                        pal.accent_text,
-                    );
-                    ui.add_space(9.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                        ui.add(egui::Label::new(strong(name, 13.0, pal.text_bright)).truncate());
-                        ui.horizontal(|ui| {
-                            status_dot(ui, 5.0, dot);
-                            ui.add_space(3.0);
-                            ui.label(mono_text(label, 9.5, dot));
-                        });
-                    });
-                });
-                ui.add_space(9.0);
-                if crate::ui::neutral_button(ui, pal, "Join", 28.0)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    join = Some(room.viewer_url.clone());
-                }
-            },
-        );
-        ui.add_space(6.0);
-    }
-    if let Some(url) = join {
-        state.join_room(url);
+    };
+    let mut open = false;
+    inset(ui, pal, |ui| {
+        open = in_card(entry.row(pal)).show(ui, pal).clicked();
+    });
+    if open {
+        state.go(Screen::Room);
     }
 }
 
-fn friends_list(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
-    ui.add_space(4.0);
-    let count = state.store.contacts.len();
-    let badge = (count > 0).then(|| count.to_string());
-    Frame::NONE
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| section_label(ui, pal, "Friends", badge.as_deref()));
-    ui.add_space(2.0);
-
-    if count == 0 {
-        Frame::NONE
-            .inner_margin(Margin::symmetric(9, 6))
-            .show(ui, |ui| {
-                ui.label(text(
-                    "Use Add a friend to exchange codes.",
-                    11.0,
-                    pal.text_dim,
-                ));
-            });
-    } else {
-        let pins = &mut state.store.settings.favorites;
-        let mut rows: Vec<_> = state.store.contacts.iter().collect();
-        rows.sort_by_key(|contact| !pins.contains(&contact.code));
-        for contact in rows {
-            let presence = state.presence_view.friends.get(&contact.code);
-            let pinned = state.store.settings.favorites.contains(&contact.code);
-            let clicked = ui
-                .push_id(&contact.code, |ui| {
-                    friend_row(
-                        ui,
-                        pal,
-                        &contact.name,
-                        contact.pending,
-                        presence.is_some_and(|friend| friend.online),
-                        presence.and_then(|friend| friend.last_seen_seconds_ago),
-                        pinned,
-                    )
-                })
-                .inner;
-            if clicked {
-                if pinned {
-                    state
-                        .store
-                        .settings
-                        .favorites
-                        .retain(|code| code != &contact.code);
-                } else {
-                    state.store.settings.favorites.push(contact.code.clone());
+/// Your name and friend code, and the way to the settings.
+fn you_card(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &Groups) {
+    let Some(identity) = &state.store.identity else {
+        return;
+    };
+    // Friends and groups have a connection each, to the same server.
+    let lost = groups.connection() == Connection::Retrying;
+    let presence = match state.presence_view.link.connected() && !lost {
+        true => Presence::Online,
+        false => Presence::Offline,
+    };
+    let mut settings = false;
+    Frame::NONE.inner_margin(8).show(ui, |ui| {
+        let row = vec2(ui.available_width(), 40.0);
+        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let code = identity.friend_code();
+            let name = Some(identity.display_name()).filter(|name| !name.is_empty());
+            avatar_with(ui, pal, 36.0, name.unwrap_or(&code), presence);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 40.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                match name {
+                    Some(name) => {
+                        ui.add(plain(strong(name, BUTTON_TEXT, pal.text_bright)).truncate());
+                    }
+                    // The code alone is in the middle of the card.
+                    None => ui.add_space(11.0),
                 }
-                let _ = state.store.persist_settings();
-            }
+                copy_text(ui, pal, "Copy friend code", &code);
+            });
+            let keys = format!("{} ,", crate::theme::mod_key());
+            settings = IconButton::new(Icon::Settings, "Settings")
+                .shortcut(&keys)
+                .pressed(state.on_screen(Screen::Settings))
+                .show(ui, pal)
+                .clicked();
+        });
+    });
+    if settings {
+        match state.on_screen(Screen::Settings) {
+            true => state.close_settings(),
+            false => state.go(Screen::Settings),
+        }
+    }
+}
+
+/// The color beside the words that say how a room stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionTone {
+    /// A picture goes out or comes in.
+    Live,
+    /// Nothing to see yet, and nothing wrong.
+    Quiet,
+    /// Paused, or in trouble.
+    Interrupted,
+    Over,
+}
+
+impl SessionTone {
+    fn color(self, pal: &Palette) -> egui::Color32 {
+        match self {
+            Self::Live => pal.green,
+            Self::Quiet => pal.text_muted,
+            Self::Interrupted => pal.amber,
+            Self::Over => pal.text_dim,
+        }
+    }
+}
+
+/// The room you host or watch: what it is called, how it stands, and how many
+/// people ask to come in.
+pub struct SessionEntry {
+    title: String,
+    sub: String,
+    tone: SessionTone,
+    asking: u32,
+}
+
+impl SessionEntry {
+    pub fn row(&self, pal: &Palette) -> NavRow<'_> {
+        NavRow::new(&self.title)
+            .icon_colored(Icon::Monitor, self.tone.color(pal))
+            .subtitle(&self.sub)
+            .unread(self.asking > 0)
+            .badge(Badge::Mention(self.asking))
+            .id_salt("room")
+    }
+}
+
+/// None without a room.
+pub fn session_entry(state: &AppState) -> Option<SessionEntry> {
+    let asking = state.at_the_door().len();
+    let (title, (sub, tone)) = match &state.session {
+        Session::None => return None,
+        Session::Hosting { view, .. } => ("Your room".to_owned(), hosted(view, asking)),
+        Session::Watching { view, .. } => {
+            let stage = view.stage();
+            let words = stage.phrase().to_owned();
+            (view.title(), (words, watched(stage)))
+        }
+    };
+    let asking = u32::try_from(asking).unwrap_or(u32::MAX);
+    Some(SessionEntry {
+        title,
+        sub,
+        tone,
+        asking,
+    })
+}
+
+/// Follows the stage, like the header of the room, so that the two agree.
+/// Somebody who waits for an answer comes before who is there already.
+fn hosted(view: &PresenterView, asking: usize) -> (String, SessionTone) {
+    let stage = view.stage();
+    let lost = view.offline() && stage != HostStage::Closing;
+    let with_people = |words: &str| match view.connected_viewers() {
+        0 => format!("{words}, only you here"),
+        others => format!("{words}, {} here", others + 1),
+    };
+    let words = match stage {
+        _ if lost => "Can't reach the server".to_owned(),
+        _ if asking == 1 => "Somebody wants to join".to_owned(),
+        _ if asking > 1 => format!("{asking} people want to join"),
+        HostStage::Live { .. } | HostStage::Paused | HostStage::Idle => with_people(stage.phrase()),
+        _ => stage.phrase().to_owned(),
+    };
+    let tone = match stage {
+        HostStage::Ended { .. } => SessionTone::Over,
+        HostStage::Paused => SessionTone::Interrupted,
+        _ if lost => SessionTone::Interrupted,
+        _ if view.live() => SessionTone::Live,
+        _ => SessionTone::Quiet,
+    };
+    (words, tone)
+}
+
+fn watched(stage: WatchStage<'_>) -> SessionTone {
+    match stage {
+        WatchStage::Watching(None) => SessionTone::Live,
+        WatchStage::Joining
+        | WatchStage::Waiting
+        | WatchStage::NotSharing
+        | WatchStage::Starting => SessionTone::Quiet,
+        WatchStage::Watching(Some(_))
+        | WatchStage::Paused
+        | WatchStage::PresenterAway
+        | WatchStage::Reconnecting { .. }
+        | WatchStage::PictureLost
+        | WatchStage::ServerLost { .. } => SessionTone::Interrupted,
+        WatchStage::Ended(_) => SessionTone::Over,
+    }
+}
+
+/// "Sharing, 4 here". The count includes the presenter, as everywhere.
+pub fn room_state(room: &clarity_protocol::HostedRoom) -> String {
+    let here = room.viewer_count.saturating_add(1);
+    format!("{}, {here} here", doing(room.sharing_state))
+}
+
+/// What whoever has a room does there.
+pub fn doing(sharing: SharingState) -> &'static str {
+    match sharing {
+        SharingState::Live => "Sharing",
+        SharingState::Paused => "Paused",
+        SharingState::Idle => "Not sharing",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::HostEvent;
+    use crate::room::demo;
+
+    /// The demo room at a stage, with its picture once viewers see it.
+    fn room(scene: &str) -> PresenterView {
+        let mut view = demo::presenter_view(scene);
+        if view.sharing() == Some(SharingState::Live) {
+            view.picture = demo::picture(&egui::Context::default());
+        }
+        view
+    }
+
+    #[test]
+    fn choosing_another_source_is_still_sharing_in_the_sidebar() {
+        let mut view = room("live");
+        let sharing = hosted(&view, 0);
+        assert_eq!(sharing.1, SessionTone::Live, "{sharing:?}");
+        view.on(HostEvent::Share);
+        assert_eq!(hosted(&view, 0), sharing);
+    }
+
+    #[test]
+    fn the_sidebar_says_first_that_somebody_asks_to_come_in() {
+        let view = room("live");
+        let words = |asking| hosted(&view, asking);
+        assert_eq!(words(0).0, "Sharing, 3 here");
+        assert_eq!(words(1).0, "Somebody wants to join");
+        assert_eq!(words(4).0, "4 people want to join");
+        assert_eq!(words(1).1, SessionTone::Live, "it is still shared");
+        // Nobody can be answered then.
+        let lost = hosted(&room("reconnecting"), 1);
+        assert_eq!(lost.0, "Can't reach the server");
+    }
+
+    /// Green in the sidebar means what LIVE means in the room.
+    #[test]
+    fn the_sidebar_is_green_only_while_the_room_is_live() {
+        let mut live = 0;
+        for scene in [
+            "creating",
+            "idle",
+            "picking",
+            "starting",
+            "live",
+            "alone",
+            "paused",
+            "reconnecting",
+            "closing",
+            "ended",
+            "gone",
+        ] {
+            let view = room(scene);
+            let (words, tone) = hosted(&view, 0);
+            assert_eq!(tone == SessionTone::Live, view.live(), "{scene}: {words}");
+            live += usize::from(view.live());
+        }
+        assert_eq!(live, 2, "shared with somebody, and with nobody yet");
+        for scene in ["reconnecting", "unanswered"] {
+            let lost = hosted(&room(scene), 0);
+            let words = "Can't reach the server".to_owned();
+            assert_eq!(lost, (words, SessionTone::Interrupted), "{scene}");
         }
     }
 
-    ui.add_space(10.0);
-}
-
-fn friend_row(
-    ui: &mut egui::Ui,
-    pal: &Palette,
-    name: &str,
-    pending: bool,
-    online: bool,
-    last_seen: Option<u64>,
-    pinned: bool,
-) -> bool {
-    let mut toggle = false;
-    // Offline friends dim, per the design's faded rows with a "2d" label.
-    let name_color = if online || pending {
-        pal.text
-    } else {
-        pal.text_muted
-    };
-    Frame::NONE
-        .inner_margin(Margin::symmetric(9, 7))
-        .corner_radius(CornerRadius::same(7))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                avatar(ui, 24.0, &crate::ui::initials(name), pal.raised, name_color);
-                ui.add_space(9.0);
-                let label = ui.label(strong(name, 12.5, name_color));
-                if !pending {
-                    label.on_hover_text("Right-click to copy a share request").context_menu(|ui| {
-                        if ui.button("Copy share request").clicked() {
-                            ui.ctx().copy_text(format!("Hey {name}, could you share your screen with me in Clarity? Paste the invite here when you're ready."));
-                            ui.close();
-                        }
-                    });
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !pending {
-                        toggle = ui
-                            .add(egui::Button::new(if pinned { "★" } else { "☆" }).frame(false))
-                            .on_hover_text(if pinned { "Unpin friend" } else { "Pin friend" })
-                            .clicked();
-                    }
-                    if pending {
-                        ui.label(mono_text("pending", 9.5, pal.amber));
-                    } else if online {
-                        status_dot(ui, 6.0, pal.green);
-                    } else if let Some(seconds) = last_seen {
-                        ui.label(mono_text(
-                            clarity_core::ago_compact(seconds),
-                            9.5,
-                            pal.text_faint,
-                        ));
-                    } else {
-                        status_dot(ui, 6.0, pal.text_faint);
-                    }
-                });
-            });
-        });
-    toggle
-}
-
-fn start_room_button(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-    let bg = if resp.hovered() {
-        crate::ui::lighten(pal.accent, 0.08)
-    } else {
-        pal.accent
-    };
-    ui.painter().rect_filled(rect, 8, bg);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "Create room",
-        egui::FontId::new(14.0, crate::theme::medium()),
-        pal.on_accent,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{} N", crate::theme::mod_key()))
+    #[test]
+    fn a_room_where_nothing_is_wrong_never_looks_like_trouble_in_the_sidebar() {
+        for scene in ["creating", "idle", "picking", "starting", "closing"] {
+            let (words, tone) = hosted(&room(scene), 0);
+            assert_eq!(tone, SessionTone::Quiet, "{scene}: {words}");
+        }
+        for stage in [
+            WatchStage::Joining,
+            WatchStage::Waiting,
+            WatchStage::NotSharing,
+            WatchStage::Starting,
+        ] {
+            assert_eq!(watched(stage), SessionTone::Quiet, "{stage:?}");
+        }
+    }
 }

@@ -31,7 +31,11 @@ video payload only. Do not subtract the first row from the second to
 infer screen bitrate. The audio sources and counter boundaries differ.
 Multiply outbound Mbps by 0.45 and monthly call hours for decimal GB.
 Budget separately for content complexity, retries, TURN, guest shares,
-attachments, backups and other services on the same host.
+attachments, GIFs, backups and other services on the same host.
+
+[GIFs](GROUPS.md#gifs) go through the server. One of 1 MB that ten people
+see costs about 1 MB in and 10 MB out. Browsers keep it for a day. In memory
+all GIFs together take at most 192 MB.
 
 For a comparable [CX23 in Finland](https://www.hetzner.com/cloud/cost-optimized/),
 budget about **€5.99/month before tax** using the
@@ -60,9 +64,14 @@ median, 16.9 ms p95 and 17.7 ms maximum request-to-reply time. The mixed
 media test was running in a separate instance. This short burst measures
 local acknowledgements. It excludes UI polling and WAN delay.
 The default group command budget is 240 per source per minute. Fifteen
-browser tabs behind one address polling history every five seconds and
-membership every thirty seconds can consume about 210 commands per minute
-before user actions. Leave headroom for joins, refresh and retries.
+browser tabs behind one address read their groups every thirty seconds and the
+messages on screen once a minute, which takes about 45 commands per minute.
+After a post, an edit, a deletion or a reaction each tab that shows the channel
+reads it once more. While somebody reacts without a pause, it does that three
+times and then once every five seconds, which takes fifteen tabs to about 210
+commands per minute. A tab in the background waits until someone looks at it
+again. A tab that is refused waits five seconds.
+Leave headroom for joins, refresh and retries.
 The write trial uses the default command budget without background polls.
 
 ## Shared address workload

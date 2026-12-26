@@ -1,6 +1,8 @@
 use super::*;
 use clarity_protocol::{FileAction, FileRequest, FileResponse};
 
+#[path = "media.rs"]
+mod media;
 #[path = "recovery.rs"]
 mod recovery;
 
@@ -84,6 +86,8 @@ async fn file_socket_commits_only_complete_authorized_uploads_and_checks_each_do
         channel_id: channel_id.clone(),
         before: None,
     };
+    let mut channels = list(&mut b).await.remove(0).channels;
+    let started = channels.remove(0).activity.unwrap();
     let mut abandoned = open(&server, &owner, &upload).await;
     assert!(matches!(reply(&mut abandoned).await, FileResponse::Ready));
     abandoned.send(first.clone()).await.unwrap();
@@ -125,10 +129,15 @@ async fn file_socket_commits_only_complete_authorized_uploads_and_checks_each_do
         reply(&mut live).await,
         FileResponse::Stored { .. }
     ));
-    let GroupReply::Messages { messages, .. } = run(&mut b, history.clone()).await.unwrap() else {
+    let GroupReply::Messages {
+        messages, activity, ..
+    } = run(&mut b, history.clone()).await.unwrap()
+    else {
         panic!()
     };
     assert_eq!(messages.len(), 1);
+    // The friend's app hears of a file like of any other message.
+    assert_eq!(activity, Some(started.wrapping_add(1)));
     let fetch = FileRequest {
         action: FileAction::Fetch {
             message_id: messages[0].id.clone(),

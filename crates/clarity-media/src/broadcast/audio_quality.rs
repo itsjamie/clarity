@@ -159,8 +159,7 @@ impl Call {
             audio_stats: Default::default(),
         };
         tokio::time::timeout(Duration::from_secs(20), async {
-            while call.samples.lock().unwrap().len() < RATE / 2 || frames.lock().unwrap().is_none()
-            {
+            while call.samples.lock().unwrap().len() < RATE / 2 || !frames.is_unread() {
                 call.pump(Duration::from_millis(100)).await;
             }
         })

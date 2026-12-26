@@ -1,187 +1,344 @@
-//! The foreground Groups view owns the only roster and conversation.
-//! Sidebar clicks are consumed against the current snapshot in the same frame.
+//! The column beside a group: its channels and who is in a call, or the
+//! list of its settings while those are open.
 use super::{
-    Groups, RefreshMode, View,
-    channel_chat::{Chat, channel_label, conversation_label},
-    direct,
-    group_voice::Destination,
-    listed_in,
+    Groups, Intent, Pane, Place, Section,
+    lists::channel_mark,
+    members::{SHOW_ME, listed_in, shows_me},
+    new_channel,
+    place::role,
 };
-use crate::{theme::Palette, ui::section_label};
-use clarity_identity::Contacts;
-use clarity_protocol::{ChannelKind, DirectState, GroupSnapshot};
+use crate::{
+    chrome::{sidebar_header, sidebar_note, sidebar_rows},
+    icons::{self, Icon},
+    names::Names,
+    theme::Palette,
+    ui::{
+        IconButton, NavRow, Presence, Size, context_menu, menu, menu_check, menu_danger, menu_item,
+        menu_separator, section, skeleton, status_icon, tooltip,
+    },
+};
+use clarity_identity::Store;
+use clarity_protocol::{ChannelKind, GroupChannel, GroupCommand, GroupRole, GroupSnapshot};
+use egui::{Response, Ui};
 
-pub enum Jump {
-    Group(String),
-    Channel(String, String),
-    JoinVoice(String, String),
+use super::group_voice::{CallModel, Caller, Mic, OnAir, Phase, share_pill};
+
+/// Somebody under a voice channel.
+struct Present<'a> {
+    code: &'a str,
+    /// None when only being there is known.
+    mic: Option<Mic>,
+    on_air: OnAir,
 }
 
-impl Jump {
-    pub(super) fn joins(
-        &self,
-        group: &GroupSnapshot,
-        channel: &clarity_protocol::GroupChannel,
-    ) -> bool {
-        matches!(self, Self::JoinVoice(g,c) if g == &group.id && c == &channel.id)
-            && group.direct.is_none()
-            && group.voice_enabled == Some(true)
-            && channel.kind == ChannelKind::Voice
-    }
-
-    pub(super) fn focus(&self, groups: &[GroupSnapshot], chat: &mut Chat) {
-        let Self::Channel(id, target) = self else {
-            return;
-        };
-        let Some(group) = groups.iter().find(|g| g.id == *id) else {
-            return;
-        };
-        let allowed = if group.direct.is_some() {
-            direct::channel(group).is_some_and(|c| c.id == *target)
-        } else {
-            group
-                .channels
-                .iter()
-                .any(|c| c.id == *target && c.kind == ChannelKind::Text)
-        };
-        if allowed {
-            chat.focus(id, target);
+/// Who is in a voice channel. The user comes first in their own call, and
+/// everybody else has the order of the group. The call knows more about
+/// people than the roster, but meets them a moment later and sorts them its
+/// own way, so nobody appears, leaves or changes places twice.
+fn present<'a>(
+    group: &'a GroupSnapshot,
+    channel: &GroupChannel,
+    call: Option<&'a CallModel>,
+    me: &'a str,
+) -> Vec<Present<'a>> {
+    let in_call = |who: &'a Caller| Present {
+        code: &who.code,
+        mic: Some(who.mic),
+        on_air: who.screen.on_air(),
+    };
+    let people = call.map_or(&[][..], |call| &call.people);
+    let mut everyone = Vec::from_iter(call.map(|call| Present {
+        code: me,
+        mic: Some(call.your_mic()),
+        on_air: call.on_air,
+    }));
+    for member in &group.members {
+        if call.is_some() && member.code == me {
+            continue;
+        }
+        if let Some(who) = people.iter().find(|who| who.code == member.code) {
+            everyone.push(in_call(who));
+        } else if listed_in(member, &channel.id) {
+            everyone.push(Present {
+                code: &member.code,
+                mic: None,
+                on_air: OnAir::No,
+            });
         }
     }
-
-    pub(super) fn group(&self, id: &str) -> bool {
-        matches!(self, Self::Group(group) if group == id)
-    }
-
-    pub(super) fn channel(&self, id: &str, target: &str) -> bool {
-        matches!(self, Self::Channel(group, channel) if group == id && channel == target)
-    }
+    // Nobody hears a call without being on the list.
+    let member = |who: &Caller| group.members.iter().any(|m| m.code == who.code);
+    everyone.extend(people.iter().filter(|who| !member(who)).map(in_call));
+    everyone
 }
 
 impl Groups {
-    pub fn sidebar(
-        &mut self,
-        ui: &mut egui::Ui,
-        pal: &Palette,
-        contacts: &Contacts,
-    ) -> Option<Jump> {
-        let groups = match &self.view {
-            View::Roster { groups, .. } | View::Refreshing { groups, .. } => groups,
-            _ => return None,
+    /// Draws the open group's column, 240 wide. Clicks act at once.
+    pub fn sidebar(&mut self, ui: &mut Ui, pal: &Palette, store: &Store) {
+        let Some(id) = self.open_group_id().map(str::to_owned) else {
+            return;
         };
-        let mut jump = None;
-        let directory = !self.in_group();
-        ui.scope(|ui| {
-            // A timed read starts by itself, so it must not swallow a click.
-            if matches!(&self.view, View::Refreshing { mode, .. } if !matches!(mode, RefreshMode::Timed(_)))
-            {
-                ui.disable();
-            }
-            ui.spacing_mut().item_spacing.y = 3.0;
-            if directory && groups.iter().any(|g| g.direct.is_some()) {
-                section_label(ui, pal, "Direct messages", None);
-            }
-            for group in groups.iter().filter(|_| directory) {
-                let Some(dm) = &group.direct else { continue };
-                let name = contacts.name_of(&dm.peer).unwrap_or(&dm.peer);
-                let channel = direct::channel(group);
-                let label = match dm.state {
-                    DirectState::Incoming => format!("{name} · Request"),
-                    DirectState::Outgoing => format!("{name} · Pending"),
-                    DirectState::Archived if direct::archive(group).is_some() => {
-                        format!("{name} · Archive")
-                    }
-                    DirectState::Active if let Some(c) = channel => {
-                        conversation_label(name, c.unread, c.mentions)
-                    }
-                    _ => continue,
-                };
-                let active = channel.is_some_and(|c| self.chat.selected(&c.id));
-                if ui
-                    .push_id(&group.id, |ui| ui.selectable_label(active, label))
-                    .inner
-                    .clicked()
-                {
-                    jump = Some(match channel {
-                        Some(c) => Jump::Channel(group.id.clone(), c.id.clone()),
-                        None => Jump::Group(group.id.clone()),
-                    });
-                }
-            }
+        let roster = self.roster();
+        let Some(group) = roster.group(&id) else {
+            // Opened before the first list arrived.
+            ui.add_space(16.0);
+            return skeleton(ui, pal, 5);
+        };
+        if let Some(Place::Group {
+            pane: Pane::Settings { section, .. },
+            ..
+        }) = self.place()
+        {
+            let section = *section;
+            return self.settings_sections(ui, pal, group, section);
+        }
+        let header = NavRow::new(&group.name).id_salt(&group.id).status(|ui| {
+            icons::show(ui, Icon::ChevronDown, 16.0, pal.text_muted);
+        });
+        let header = sidebar_header(ui, pal, header);
+        menu(ui, pal, &header, |ui| {
+            self.group_actions(ui, pal, group);
+        });
+        let names = roster.names(store);
+        sidebar_rows(ui, ("channels", &id), |ui| {
+            self.text_channels(ui, pal, group);
+            ui.add_space(12.0);
+            self.voice_channels(ui, pal, names, group);
+        });
+    }
 
-            for group in groups.iter().filter(|g| self.workspace.matches(&g.id)) {
-                ui.push_id(&group.id, |ui| {
-                    ui.add_space(6.0);
+    /// The menu behind a right click on the group's tile in the rail. True
+    /// when it opened one of the group's pages.
+    pub fn group_menu(&mut self, ui: &mut Ui, pal: &Palette, tile: &Response, id: &str) -> bool {
+        let roster = self.roster();
+        let mut moved = false;
+        if let Some(group) = roster.group(id) {
+            context_menu(ui, pal, tile, |ui| {
+                moved = self.group_actions(ui, pal, group);
+            });
+        }
+        moved
+    }
 
-                    ui.spacing_mut().interact_size.y = 30.0;
-                    if ui.add_sized([ui.available_width(),34.0], egui::Button::selectable(false, "").left_text(crate::ui::heading(&group.name, 16.0, pal.text_bright)).truncate())
-                        .on_hover_text("Group details, members and invites")
-                        .clicked()
-                    {
-                        jump = Some(Jump::Group(group.id.clone()));
-                    }
-                    for (kind,title) in [(ChannelKind::Text,"TEXT CHANNELS"),(ChannelKind::Voice,"VOICE CHANNELS")] {
-                    if (kind == ChannelKind::Voice && group.voice_enabled != Some(true)) || !group.channels.iter().any(|c| c.kind == kind) {continue;}
-                    ui.add_space(6.0);
-                    ui.label(crate::ui::strong(title,11.0,pal.text_muted));
-                    for channel in group.channels.iter().filter(|c| c.kind == kind) {
-                        let (selected, label) = match channel.kind {
-                            ChannelKind::Text => (
-                                self.chat.selected(&channel.id),
-                                channel_label(&channel.name, channel.unread, channel.mentions),
-                            ),
-                            ChannelKind::Voice if group.voice_enabled == Some(true) => (
-                                self.voice.destination(group, channel) == Destination::Current,
-                                format!("{} · {}", match self.voice.destination(group,channel) {
-                                    Destination::Join => "Join", Destination::Switch => "Switch", Destination::Current => "In voice"
-                                }, channel.name),
-                            ),
-                            ChannelKind::Voice => continue,
-                        };
-                        if ui
-                            .push_id((&channel.id, "jump"), |ui| {
-                                ui.add_sized([ui.available_width(),32.0], egui::Button::selectable(selected, "").left_text(&label).truncate())
-                                    .on_hover_text(if kind == ChannelKind::Text || selected {label} else {format!("{label} muted. Switching leaves your current call. Leaving Groups ends voice.")})
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            if kind == ChannelKind::Voice {
-                                if !selected { jump = Some(Jump::JoinVoice(group.id.clone(),channel.id.clone())); }
-                            } else { jump = Some(Jump::Channel(group.id.clone(), channel.id.clone())); }
-                        }
-                        if channel.kind == ChannelKind::Voice {
-                            ui.indent(&channel.id, |ui| {
-                                if selected && self.voice.joined_roster(ui, contacts) {
-                                    return;
-                                }
-                                for m in group.members.iter().filter(|m| listed_in(m, &channel.id))
-                                {
-                                    ui.horizontal(|ui| {
-                                        crate::ui::status_dot(ui,7.0,pal.green);
-                                        ui.add_space(6.0);
-                                        ui.add(egui::Label::new(contacts.name_of(&m.code).unwrap_or(&m.code)).truncate());
-                                    });
-                                }
-                            });
-                        }
-                    }
-                    }
+    /// What can be done with a group. True when that opened a page.
+    fn group_actions(&mut self, ui: &mut Ui, pal: &Palette, group: &GroupSnapshot) -> bool {
+        let role = role(group, &self.me);
+        let mut moved = false;
+        if Section::Invitations.open_to(role)
+            && menu_item(ui, pal, Some(Icon::PersonAdd), "Invite people").clicked()
+        {
+            self.invite(&group.id);
+            moved = true;
+        }
+        if menu_item(ui, pal, Some(Icon::Settings), "Group settings").clicked() {
+            self.open_group_settings(&group.id, Section::Overview);
+            moved = true;
+        }
+        if menu_check(ui, pal, shows_me(group), SHOW_ME).clicked() {
+            self.show_me(group, !shows_me(group));
+        }
+        // Owners give the group away first, which its settings explain.
+        if role != GroupRole::Owner {
+            menu_separator(ui, pal);
+            if menu_danger(ui, pal, Some(Icon::Leave), "Leave group").clicked() {
+                self.ask_first(GroupCommand::Leave {
+                    group_id: group.id.clone(),
                 });
             }
+        }
+        moved
+    }
+
+    /// The title of the channels of one kind. People who may change them get
+    /// a button to add one, and a whole row for the first.
+    fn channels_title(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        group: &GroupSnapshot,
+        (kind, none): (ChannelKind, bool),
+    ) {
+        let title = match kind {
+            ChannelKind::Text => "Text channels",
+            ChannelKind::Voice => "Voice channels",
+        };
+        let label = new_channel::title(kind);
+        let adds = Section::Channels.open_to(role(group, &self.me));
+        let mut add = false;
+        section(ui, pal, title, |ui| {
+            let button = IconButton::new(Icon::Plus, label).size(28.0);
+            add = adds && !none && button.show(ui, pal).clicked();
         });
-        jump
+        if adds && none {
+            let row = NavRow::new(label).icon(Icon::Plus).dimmed(true);
+            add = row.show(ui, pal).clicked();
+        }
+        if add {
+            self.add_channel(&group.id, kind == ChannelKind::Voice);
+        }
+    }
+
+    fn text_channels(&mut self, ui: &mut Ui, pal: &Palette, group: &GroupSnapshot) {
+        let none = super::place::texts(group).next().is_none();
+        self.channels_title(ui, pal, group, (ChannelKind::Text, none));
+        let mut open = None;
+        for channel in super::place::texts(group) {
+            let mark = channel_mark(channel);
+            let here = self.place()
+                == Some(&Place::Group {
+                    group: group.id.clone(),
+                    pane: Pane::Conversation(channel.id.clone()),
+                });
+            let draft = !here && self.has_draft(&group.id, &channel.id);
+            let row = NavRow::new(&channel.name)
+                .icon(Icon::Hash)
+                .id_salt(&channel.id)
+                .selected(here)
+                .unread(mark.any())
+                .badge(mark)
+                .status(|ui| {
+                    if draft {
+                        status_icon(ui, pal, Icon::Pencil, "Draft", pal.text_dim);
+                    }
+                });
+            if row.show(ui, pal).clicked() {
+                open = Some(channel.id.clone());
+            }
+        }
+        if let Some(channel) = open {
+            self.open_channel(&group.id, &channel);
+        }
+    }
+
+    fn voice_channels(&mut self, ui: &mut Ui, pal: &Palette, names: Names, group: &GroupSnapshot) {
+        let mut channels = group
+            .channels
+            .iter()
+            .filter(|channel| channel.kind == ChannelKind::Voice)
+            .peekable();
+        let none = channels.peek().is_none();
+        let calls = group.voice_enabled == Some(true);
+        if none && !(calls && Section::Channels.open_to(role(group, &self.me))) {
+            return;
+        }
+        self.channels_title(ui, pal, group, (ChannelKind::Voice, none));
+        if !calls {
+            sidebar_note(ui, pal, "Calls aren't available on this server.");
+        }
+        let call = self.call();
+        let me = self.me.clone();
+        for channel in channels {
+            let call = call
+                .as_ref()
+                .filter(|c| c.group == group.id && c.channel == channel.id);
+            let mine = call.is_some();
+            let shown = mine
+                && matches!(
+                    self.place(),
+                    Some(Place::Group {
+                        pane: Pane::Call,
+                        ..
+                    })
+                );
+            let joins = self.can_join_call(&group.id, &channel.id);
+            let row = NavRow::new(&channel.name)
+                .id_salt(&channel.id)
+                .selected(shown);
+            let row = match mine {
+                true => row.icon_colored(Icon::Speaker, pal.green),
+                false => row.icon(Icon::Speaker).dimmed(!joins),
+            };
+            let row = ui
+                .add_enabled_ui(mine || joins, |ui| row.show(ui, pal))
+                .inner;
+            if row.clicked() && mine {
+                self.open_call();
+            } else if row.clicked() {
+                // Joining may have to end something else first.
+                self.intents.push(Intent::JoinCall {
+                    group: group.id.clone(),
+                    channel: channel.id.clone(),
+                });
+            }
+            let joined = call.is_some_and(|c| c.phase != Phase::Joining);
+            for who in present(group, channel, call, &me) {
+                let name = names.of(who.code);
+                let presence = match who.mic {
+                    Some(Mic::Speaking) => Presence::Speaking,
+                    _ => Presence::None,
+                };
+                let row = NavRow::new(name)
+                    .avatar(name, presence)
+                    .size(Size::Compact)
+                    .indent(32.0)
+                    // On the way in or out, as far as the user's call knows.
+                    .dimmed(joined && who.mic.is_none())
+                    .you(who.code == &*me)
+                    .id_salt((&channel.id, who.code))
+                    .status(|ui| {
+                        share_pill(ui, pal, who.on_air);
+                        if let Some((mic, icon)) = who.mic.and_then(|m| Some((m, m.icon()?))) {
+                            status_icon(ui, pal, icon, mic.label(), pal.text_dim);
+                        }
+                    });
+                let row = row.show(ui, pal);
+                self.person_card(ui, pal, &row, names, group, who.code);
+            }
+        }
+    }
+
+    /// Like the list of the app's settings, with the way back in the same place.
+    fn settings_sections(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        group: &GroupSnapshot,
+        current: Section,
+    ) {
+        let role = role(group, &self.me);
+        let back = NavRow::new(&group.name)
+            .icon(Icon::ArrowLeft)
+            .id_salt("back");
+        let back = sidebar_header(ui, pal, back);
+        ui.ctx().accesskit_node_builder(back.id, |node| {
+            node.set_label(format!("Back to {}", group.name));
+        });
+        let back = tooltip(back, pal, "Back", Some("Esc")).clicked();
+        let mut open = None;
+        sidebar_rows(ui, ("group settings", &group.id), |ui| {
+            for section in Section::ALL.into_iter().filter(|s| s.open_to(role)) {
+                let row = NavRow::new(section.label())
+                    .icon(section.icon())
+                    .selected(section == current);
+                if row.show(ui, pal).clicked() {
+                    open = Some(section);
+                }
+            }
+        });
+        if back {
+            self.back();
+        } else if let Some(section) = open {
+            self.open_group_settings(&group.id, section);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clarity_protocol::{
-        DirectConversation, GroupChannel, GroupMember, GroupRole, GroupSnapshot,
-    };
+    use crate::groups::demo;
+    use crate::ui::testing::Bench;
+    use clarity_protocol::GroupMember;
 
     fn group() -> GroupSnapshot {
+        let member = |code: &str, blocked| GroupMember {
+            code: code.into(),
+            name: None,
+            role: GroupRole::Member,
+            online: true,
+            blocked,
+            voice_channel_id: Some("lounge".into()),
+        };
         let channel = |id: &str, kind| GroupChannel {
             id: id.into(),
             name: id.into(),
@@ -189,221 +346,133 @@ mod tests {
             unread: Some(2),
             mentions: None,
             alert_revision: None,
+            activity: None,
             notification_mode: None,
-        };
-        let member = |code: &str, blocked| GroupMember {
-            code: code.into(),
-            role: GroupRole::Member,
-            online: true,
-            blocked,
-            voice_channel_id: Some("Lounge".into()),
         };
         GroupSnapshot {
             id: "id".into(),
             name: "Friends".into(),
-            direct: None,
             voice_enabled: Some(true),
-            show_voice: None,
-            show_presence: false,
-            bans: vec![],
-            invites: vec![],
             members: vec![member("visible", false), member("hidden", true)],
             channels: vec![
                 channel("general", ChannelKind::Text),
-                channel("Lounge", ChannelKind::Voice),
+                channel("plans", ChannelKind::Text),
+                channel("lounge", ChannelKind::Voice),
             ],
+            ..super::super::channel_notifications::tests::group()
         }
     }
 
-    fn panel(group: GroupSnapshot) -> Groups {
-        Groups {
-            workspace: if group.direct.is_none() {
-                super::super::Workspace::Selected(group.id.clone())
-            } else {
-                Default::default()
-            },
-            view: View::Roster {
-                groups: vec![group],
-                due: std::time::Instant::now(),
-                held: None,
-            },
-            ..Default::default()
-        }
+    struct Shown {
+        groups: Groups,
+        profile: demo::Profile,
     }
 
-    fn draw(
-        groups: &mut Groups,
-        ctx: &egui::Context,
-        events: Vec<egui::Event>,
-    ) -> (Option<Jump>, Vec<(String, egui::Pos2)>) {
-        let mut jump = None;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events,
-                ..Default::default()
+    fn bench(roster: Vec<GroupSnapshot>) -> Bench<Shown> {
+        let profile = demo::Profile::new("sidebar");
+        let mut groups = Groups::connected(&profile, roster);
+        groups.open_group("id");
+        Bench::sized(
+            egui::vec2(240.0, 600.0),
+            Shown { groups, profile },
+            |ui, shown| {
+                let pal = Palette::clarity();
+                shown.groups.sidebar(ui, &pal, &shown.profile);
             },
-            |ui| {
-                ui.set_width(196.);
-                jump = groups.sidebar(ui, &Palette::clarity(), &Contacts::default());
-            },
-        );
-        output.textures_delta.clear();
-        let labels = output
-            .shapes
-            .into_iter()
-            .filter_map(|shape| match shape.shape {
-                egui::Shape::Text(t) => {
-                    Some((t.galley.text().to_owned(), t.pos + egui::vec2(3., 5.)))
-                }
-                _ => None,
-            })
-            .collect();
-        (jump, labels)
-    }
-
-    fn context() -> egui::Context {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        ctx
-    }
-
-    fn click(groups: &mut Groups, label: &str) -> Jump {
-        try_click(groups, &context(), label).unwrap()
-    }
-
-    fn try_click(groups: &mut Groups, ctx: &egui::Context, label: &str) -> Option<Jump> {
-        let (_, labels) = draw(groups, ctx, vec![]);
-        let pos = labels
-            .iter()
-            .find(|(text, _)| text == label)
-            .unwrap_or_else(|| panic!("{labels:?}"))
-            .1;
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        draw(
-            groups,
-            ctx,
-            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
         )
-        .0
+    }
+
+    fn conversation(id: &str) -> Place {
+        Place::Group {
+            group: "id".into(),
+            pane: Pane::Conversation(id.into()),
+        }
     }
 
     #[test]
-    fn voice_intent_targets_only_enabled_voice_and_preserves_chat() {
-        let mut groups = panel(group());
-        assert!(click(&mut groups, "Friends").group("id"));
-        let jump = click(&mut groups, "# general  ·  2 unread");
-        assert!(jump.channel("id", "general"));
-        assert!(!jump.channel("other", "general"));
-        jump.focus(&[], &mut groups.chat);
-        assert!(!groups.chat.selected("general"));
-        jump.focus(&[group()], &mut groups.chat);
-        assert!(groups.chat.selected("general"));
-        let voice = click(&mut groups, "Join · Lounge");
-        let mut snapshot = group();
-        let channel = snapshot
-            .channels
-            .iter()
-            .find(|c| c.kind == ChannelKind::Voice)
-            .unwrap()
-            .clone();
-        assert!(voice.joins(&snapshot, &channel));
-        assert!(!voice.joins(&snapshot, &snapshot.channels[0]));
-        snapshot.voice_enabled = Some(false);
-        assert!(!voice.joins(&snapshot, &channel));
-        snapshot.voice_enabled = Some(true);
-        snapshot.id = "other".into();
-        assert!(!voice.joins(&snapshot, &channel));
-        voice.focus(&[group()], &mut groups.chat);
-        assert!(groups.chat.selected("general"));
-        assert!(groups.voice.can_join());
+    fn a_text_channel_opens_and_a_voice_channel_asks_the_app_to_join() {
+        let mut bench = bench(vec![group()]);
+        bench.click("plans");
+        assert_eq!(bench.state.groups.place(), Some(&conversation("plans")));
+        bench.click("lounge");
+        // Whether something else has to end first is not for the sidebar.
+        let wanted = Intent::JoinCall {
+            group: "id".into(),
+            channel: "lounge".into(),
+        };
+        assert_eq!(bench.state.groups.take_intents(), [wanted]);
+        assert_eq!(bench.state.groups.place(), Some(&conversation("plans")));
+        assert!(bench.state.groups.call().is_none());
     }
 
     #[test]
-    fn rail_selection_waits_for_access_and_limits_channels_to_one_group() {
-        let mut app = Groups::default();
+    fn only_a_voice_channel_of_a_group_with_calls_can_be_joined() {
+        let mut bench = bench(vec![group()]);
+        let groups = &bench.state.groups;
+        assert!(groups.can_join_call("id", "lounge"));
+        assert!(!groups.can_join_call("id", "general"));
+        assert!(!groups.can_join_call("other", "lounge"));
+        let silent = GroupSnapshot {
+            voice_enabled: Some(false),
+            ..group()
+        };
+        bench.state.groups.push_roster(vec![silent]);
+        assert!(!bench.state.groups.can_join_call("id", "lounge"));
+        bench.click("lounge");
+        assert!(bench.state.groups.take_intents().is_empty());
+        assert!(bench.has("Calls aren't available on this server."));
+    }
+
+    #[test]
+    fn the_sidebar_stays_usable_while_a_command_runs() {
+        let mut bench = bench(vec![group()]);
+        for command in [
+            GroupCommand::List,
+            GroupCommand::Leave {
+                group_id: "id".into(),
+            },
+        ] {
+            bench.state.groups.issue(command);
+            bench.state.groups.deliver();
+            assert!(bench.state.groups.busy());
+            bench.click("plans");
+            assert_eq!(bench.state.groups.place(), Some(&conversation("plans")));
+            bench.click("general");
+            assert_eq!(bench.state.groups.place(), Some(&conversation("general")));
+            bench
+                .state
+                .groups
+                .answer(Err(clarity_protocol::GroupError::Conflict));
+        }
+    }
+
+    #[test]
+    fn blocked_people_stay_out_of_the_call_list_and_a_new_account_starts_empty() {
+        let mut bench = bench(vec![group()]);
+        bench.step(vec![]);
+        assert!(bench.has("visible"));
+        assert!(!bench.has("hidden"));
+        bench.state.groups.use_account(Some([2; 32]));
+        bench.step(vec![]);
+        assert!(!bench.has("visible"));
+        assert!(!bench.has("general"));
+        assert!(bench.state.groups.tiles().is_empty());
+    }
+
+    #[test]
+    fn only_one_groups_channels_are_listed() {
         let mut other = group();
         other.id = "another".into();
-        other.channels[0].id = "second".into();
+        other.channels.truncate(1);
         other.channels[0].name = "different".into();
-        let roster = vec![group(), other];
-        app.open_group("id".into());
-        assert!(!app.chat.selected("general"));
-        app.confirm(&roster);
-        assert!(app.chat.selected("general"));
-        assert_eq!(app.icons().len(), 2);
-        app.view = View::Roster {
-            groups: roster.clone(),
-            due: std::time::Instant::now(),
-            held: None,
-        };
-        let labels = draw(&mut app, &context(), vec![]).1;
-        assert!(!labels.iter().any(|(s, _)| s.contains("different")));
-        app.open_group("another".into());
-        assert!(app.chat.selected("second"));
-        app.confirm(&roster[..1]);
-        assert!(!app.in_group());
-        app.open_group("id".into());
-        app.directory();
-        assert!(!app.in_group());
-        app.hide();
-        assert_eq!(app.icons().len(), 1);
-        app.select(Some([2; 32]));
-        assert!(app.icons().is_empty());
-        app.open_group("unknown".into());
-        app.confirm(&roster);
-        assert!(!app.in_group());
-    }
-
-    #[test]
-    fn sidebar_stays_usable_during_a_timed_read() {
-        let mut groups = panel(group());
-        let (_reply, rx) = tokio::sync::oneshot::channel();
-        assert!(groups.view.refresh(std::time::Instant::now(), rx));
-        assert!(click(&mut groups, "# general  ·  2 unread").channel("id", "general"));
-        let View::Refreshing { mode, .. } = &mut groups.view else {
-            panic!("the read is still pending");
-        };
-        *mode = RefreshMode::ReloadLatest;
-        let ctx = context();
-        assert!(try_click(&mut groups, &ctx, "# general  ·  2 unread").is_none());
-    }
-
-    #[test]
-    fn sidebar_limits_voice_visibility_and_clears_on_hide() {
-        let mut groups = panel(group());
-        let ctx = context();
-        let (_, labels) = draw(&mut groups, &ctx, vec![]);
-        assert!(labels.iter().any(|(text, _)| text == "visible"));
-        assert!(!labels.iter().any(|(text, _)| text == "hidden"));
-        groups.hide();
-        assert!(draw(&mut groups, &ctx, vec![]).1.is_empty());
-    }
-
-    #[test]
-    fn only_active_unblocked_directs_open_writable_history() {
-        let mut dm = group();
-        dm.channels.truncate(1);
-        dm.members.truncate(1);
-        dm.direct = Some(DirectConversation {
-            peer: "friend".into(),
-            state: DirectState::Active,
-            ended_at: None,
-        });
-        let jump = click(&mut panel(dm.clone()), "friend  ·  2 unread");
-        assert!(jump.channel("id", "general"));
-        dm.members[0].blocked = true;
-        let mut blocked = panel(dm.clone());
-        jump.focus(std::slice::from_ref(&dm), &mut blocked.chat);
-        assert!(!blocked.chat.selected("general"));
-        let (_, labels) = draw(&mut blocked, &context(), vec![]);
-        assert!(!labels.iter().any(|(text, _)| text.contains("friend")));
-        dm.members[0].blocked = false;
-        dm.direct.as_mut().unwrap().state = DirectState::Archived;
-        assert!(click(&mut panel(dm), "friend · Archive").group("id"));
+        let mut bench = bench(vec![group(), other]);
+        bench.step(vec![]);
+        assert!(bench.has("general"));
+        assert!(!bench.has("different"));
+        bench.state.groups.open_group("another");
+        bench.step(vec![]);
+        assert!(bench.has("different"));
+        assert!(!bench.has("general"));
+        assert_eq!(bench.state.groups.tiles().len(), 2);
     }
 }

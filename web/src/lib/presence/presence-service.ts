@@ -8,6 +8,7 @@ import { presenceUrl } from '@/config/environment';
 import { ContactsStore } from '@/lib/identity/contacts-store';
 import { DismissedRequestsStore } from '@/lib/identity/dismissed-requests';
 import { IdentityStore } from '@/lib/identity/identity-store';
+import { shareableName } from '@/lib/identity/profile-name';
 import type { ExternalStateStore } from '@/hooks/use-session-state';
 import {
   PresenceClient,
@@ -45,22 +46,22 @@ export const presenceStore: ExternalStateStore<PresenceState> = {
 
 /**
  * Loads the identity and, once it is ready, connects the presence socket,
- * keeps the contact subscription current, and confirms contacts the first
- * time they are seen online. Idempotent; call from any route that needs
- * presence.
+ * keeps the contact subscription and the name that friends see current, and
+ * takes over what the server tells about contacts. Idempotent; call from any
+ * route that needs presence.
  */
 export function ensurePresenceStarted(): void {
   if (started) return;
   started = true;
-  contactsStore.subscribe(() => client?.setContacts(contactCodes()));
+  contactsStore.subscribe(tellContacts);
   // Invites are meant to be answered in the moment: sweep aged-out pending
   // contacts on start and periodically. The store subscription above then
   // shrinks the presence subscription, withdrawing the request server-side.
   contactsStore.expireInvites();
   window.setInterval(() => contactsStore.expireInvites(), 30_000);
   void identityStore.load().then(() => {
-    connectWhenReady();
-    identityStore.subscribe(connectWhenReady);
+    followIdentity();
+    identityStore.subscribe(followIdentity);
   });
 }
 
@@ -70,36 +71,51 @@ export function announceHosting(hosting: HostingAnnouncement | null): void {
   client?.announce(hosting);
 }
 
-function connectWhenReady(): void {
+function followIdentity(): void {
   const identity = identityStore.getSnapshot();
   if (identity.status !== 'ready') return;
-  if (clientKey === identity.publicKeyBase64) return;
+  if (clientKey !== identity.publicKeyBase64) connectAs(identity.publicKeyBase64);
+  client?.setName(shareableName(identity.displayName ?? ''));
+}
+
+function connectAs(publicKeyBase64: string): void {
   client?.disconnect();
-  clientKey = identity.publicKeyBase64;
+  clientKey = publicKeyBase64;
   client = new PresenceClient({
     url: presenceUrl(),
     identity: {
-      publicKeyBase64: identity.publicKeyBase64,
+      publicKeyBase64,
       sign: (message) => identityStore.sign(message),
     },
   });
   client.subscribe(() => {
-    confirmSeenContacts();
+    tellContacts();
+    learnContacts();
     listeners.forEach((listener) => listener());
   });
-  client.setContacts(contactCodes());
+  tellContacts();
   if (pendingAnnouncement) client.announce(pendingAnnouncement);
   client.connect();
   listeners.forEach((listener) => listener());
 }
 
-function contactCodes(): string[] {
-  return contactsStore.getSnapshot().contacts.map((contact) => contact.code);
+/** Tells the server who your contacts are. Without a connection that waits for
+ * the next one, and so does the request to a new contact. */
+function tellContacts(): void {
+  client?.setContacts(contactsStore.getSnapshot().contacts.map((contact) => contact.code));
+  if (client?.getSnapshot().status === 'ready') contactsStore.markSent();
 }
 
-function confirmSeenContacts(): void {
+/**
+ * Takes over what the server tells about contacts. It only reveals a friend
+ * once both sides added each other, so seeing one is the answer that a request
+ * waits for. The desktop does the same in `presence::learn`.
+ */
+function learnContacts(): void {
   const friends = client?.getSnapshot().friends ?? [];
-  for (const friend of friends) {
-    contactsStore.confirm(friend.code);
+  for (const { code, name } of friends) {
+    contactsStore.confirm(code);
+    // Somebody with an older app has none to tell.
+    if (name !== undefined) contactsStore.learnName(code, name);
   }
 }

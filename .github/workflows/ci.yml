@@ -12,7 +12,9 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A cold workspace build and tests can take 45 minutes before the
+    # release build, browser tests and voice checks start.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -202,10 +204,14 @@ jobs:
           CLARITY_NATIVE_TESTS: '1'
           CLARITY_TEST_GROUPS: '1'
         working-directory: web
-        # The DM scenario makes repeated connections from the same IP as
-        # all the other profiles. Run it on a fresh server at normal limits.
+        # Each invocation starts a fresh database. The shared creator can
+        # belong to only 16 groups, including those left by retries. Split
+        # within spec files but keep one worker for the shared local ports.
         run: |
-          pnpm exec playwright test --grep-invert 'direct chat needs consent'
+          for shard in {1..8}; do
+            pnpm exec playwright test --fully-parallel --workers=1 --shard="$shard/8" --grep-invert 'direct chat needs consent'
+          done
+          # This case also needs a fresh per-IP connection budget.
           pnpm exec playwright test groups.spec.ts --grep 'direct chat needs consent'
 
       - name: Verify linked readers across release server restarts
@@ -291,6 +297,11 @@ jobs:
           docker compose --env-file .env.example -f deploy/compose.yaml -f deploy/monitoring.yaml -f deploy/alerting.yaml config --quiet
           docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
           docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts.test.yml
+      - name: Check the proxy configuration
+        run: >-
+          docker run --rm --network none -e APP_DOMAIN=clarity.example.com -e CADDY_EMAIL=admin@example.com
+          -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.10-alpine
+          caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
 
   alerting:
     runs-on: ubuntu-latest

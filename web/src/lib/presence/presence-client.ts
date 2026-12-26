@@ -8,6 +8,7 @@ import type {
   HostedRoom,
   PresenceClientMessage,
   PresenceServerMessage,
+  SharedName,
 } from '@/generated/protocol';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
@@ -31,8 +32,9 @@ export interface PresenceIdentity {
 
 /**
  * The presence session. Friend data is only known while `ready`; every other
- * status carries none, so a dropped connection never shows a stale LIVE room
- * or Join button.
+ * status carries none. `LiveProvider` keeps what was on screen for a moment,
+ * in case the connection is back at once. After that no page shows a stale
+ * LIVE room or Join button.
  *
  *   idle ──connect()──▶ connecting ──open──▶ authenticating ──presence:ready──▶ ready
  *   connecting | authenticating | ready ──socket closed, or signing failed──▶ reconnecting
@@ -53,6 +55,8 @@ export type PresenceState =
        * back — incoming friend requests, as the server last reported them.
        */
       requests: readonly string[];
+      /** What they call themselves. An older server does not tell. */
+      names?: readonly SharedName[];
     }
   | {
       status: Exclude<PresenceStatus, 'ready'>;
@@ -60,6 +64,7 @@ export type PresenceState =
       selfCode: string | null;
       friends: readonly [];
       requests: readonly [];
+      names?: undefined;
     };
 
 /**
@@ -87,6 +92,7 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
   #attempt = 0;
   #reconnectTimer: number | null = null;
   #contactCodes: readonly string[] = [];
+  #name: string | undefined;
   #hosting: HostingAnnouncement | null = null;
   #state: PresenceState = { status: 'idle', selfCode: null, friends: [], requests: [] };
 
@@ -121,15 +127,22 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
 
   /**
    * Replaces the watched contact set. Sent immediately when the session is
-   * ready and replayed after every reconnect.
+   * ready and replayed after every reconnect. The same set again sends nothing.
    */
   public setContacts(codes: readonly string[]): void {
+    if (codes.join() === this.#contactCodes.join()) return;
     this.#contactCodes = [...codes];
-    this.#sendWhenReady({
-      type: 'presence:subscribe',
-      protocolVersion: PROTOCOL_VERSION,
-      codes: [...codes],
-    });
+    this.#sendWhenReady(this.#subscription());
+  }
+
+  /**
+   * What friends call this person, and whoever gets a friend request. Empty
+   * for no name. Sent and replayed like the contact set.
+   */
+  public setName(name: string): void {
+    if (name === this.#name) return;
+    this.#name = name;
+    this.#sendWhenReady(this.#subscription());
   }
 
   /**
@@ -203,11 +216,7 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
         this.#attempt = 0;
         // Friend data starts empty; the subscription below brings a snapshot.
         this.#setState({ status: 'ready', selfCode: message.code, friends: [], requests: [] });
-        this.#sendOn(socket, {
-          type: 'presence:subscribe',
-          protocolVersion: PROTOCOL_VERSION,
-          codes: [...this.#contactCodes],
-        });
+        this.#sendOn(socket, this.#subscription());
         if (this.#hosting) {
           this.#sendOn(socket, announceMessage(this.#hosting));
         }
@@ -216,7 +225,7 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
         this.#updateReady((state) => ({ ...state, friends: sortFriends(message.friends) }));
         break;
       case 'presence:requests':
-        this.#updateReady((state) => ({ ...state, requests: [...message.codes] }));
+        this.#updateReady((state) => ({ ...state, requests: [...message.codes], names: message.names }));
         break;
       case 'presence:update':
         this.#updateReady((state) => ({
@@ -239,6 +248,15 @@ export class PresenceClient implements ExternalStateStore<PresenceState> {
         }
         break;
     }
+  }
+
+  #subscription(): PresenceClientMessage {
+    return {
+      type: 'presence:subscribe',
+      protocolVersion: PROTOCOL_VERSION,
+      codes: [...this.#contactCodes],
+      name: this.#name,
+    };
   }
 
   #sendWhenReady(message: PresenceClientMessage): void {

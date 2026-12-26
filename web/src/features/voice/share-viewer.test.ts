@@ -35,6 +35,23 @@ function watchingBoth() {
   return { viewer, a, b, mic };
 }
 
+it('keeps what is watched in the order it was chosen, whoever came first', () => {
+  const [a, b, c] = ['a', 'b', 'c'].map(screen) as [ReturnType<typeof screen>, ReturnType<typeof screen>, ReturnType<typeof screen>];
+  const room = { remoteParticipants: new Map([a, b, c].map(item => [item.trackSid, { trackPublications: new Map([['video', item]]) }])) } as unknown as Room;
+  const viewer = new ShareViewer(room, vi.fn());
+  const order = () => viewer.snapshot.map(({ id, watching }) => watching ? id + '!' : id);
+  expect(order()).toEqual(['a', 'b', 'c']);
+  viewer.watch('c', true);
+  viewer.watch('a', true);
+  expect(order()).toEqual(['c!', 'a!', 'b']);
+  viewer.watch('b', true, 'c');
+  expect(order()).toEqual(['b!', 'a!', 'c']);
+  expect(c.setSubscribed.mock.calls).toEqual([[true], [false]]);
+  expect(a.setSubscribed.mock.calls).toEqual([[true]]);
+  viewer.watch('b', false);
+  expect(order()).toEqual(['a!', 'b', 'c']);
+});
+
 it('silences a paused screen before its separate display audio mute arrives', () => {
   const video = screen('a');
   const audio = {
@@ -66,6 +83,21 @@ it('silences a paused screen before its separate display audio mute arrives', ()
   expect(audio.isEnabled).toBe(true);
   expect(viewer.snapshot[0]?.volume).toBe(70);
   expect(audio.setSubscribed.mock.calls).toEqual([[true]]);
+});
+
+it('takes a screen whose sound alone is muted for one without sound', () => {
+  const video = screen('a');
+  const audio = { source: Track.Source.ScreenShareAudio, kind: Track.Kind.Audio, isMuted: false };
+  const tracks = new Map<string, unknown>([['video', video], ['audio', audio]]);
+  const room = { remoteParticipants: new Map([['alice', { trackPublications: tracks }]]) } as unknown as Room;
+  const heard = () => new ShareViewer(room, vi.fn()).snapshot[0]?.hasAudio;
+  expect(heard()).toBe(true);
+  audio.isMuted = true;
+  expect(heard()).toBe(false);
+  video.isMuted = true;
+  expect(heard()).toBe(true);
+  tracks.delete('audio');
+  expect(heard()).toBe(false);
 });
 
 it('starts a fresh speech baseline after all watched screens pause', () => {

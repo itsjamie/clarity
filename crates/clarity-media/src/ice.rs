@@ -1,6 +1,14 @@
 use clarity_protocol::IceConfiguration;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
+/// `CLARITY_LOCAL_MEDIA=1` keeps every media connection of a debug build on
+/// 127.0.0.1. Local tests and a local call server need nothing else, and
+/// Windows has no firewall question to ask about each new test program.
+/// Release builds ignore it.
+pub(crate) fn local_only() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("CLARITY_LOCAL_MEDIA").is_some()
+}
+
 /// libnice normally excludes loopback. The synthetic voice lab and
 /// local media unit tests must work without an external interface.
 pub(crate) fn loopback_only(peer: &gstreamer::Element) -> Result<(), String> {
@@ -29,12 +37,15 @@ pub(crate) struct IceEndpoints {
     pub turn_servers: Vec<String>,
 }
 
-#[cfg(test)]
 impl IceEndpoints {
-    pub(crate) fn bind_local_fixture(&self, peer: &gstreamer::Element) {
-        if self.stun_server.is_none() && self.turn_servers.is_empty() {
-            loopback_only(peer).expect("local media fixture requires loopback ICE");
+    /// Unit tests without a relay stay on this computer, and so does
+    /// everything after `CLARITY_LOCAL_MEDIA`.
+    pub(crate) fn bind_local(&self, peer: &gstreamer::Element) -> Result<(), String> {
+        let fixture = cfg!(test) && self.stun_server.is_none() && self.turn_servers.is_empty();
+        if fixture || local_only() {
+            loopback_only(peer)?;
         }
+        Ok(())
     }
 }
 

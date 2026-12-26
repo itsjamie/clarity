@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::identity::StoredIdentity;
+use crate::settings::readable;
 use crate::{Contacts, Identity, Settings};
 
 #[cfg(any(target_os = "linux", test))]
@@ -24,24 +25,26 @@ mod linux;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("The saved identity changed in another process. Reopen Clarity before editing it.")]
+    #[error(
+        "Another copy of Clarity Share changed your identity. Restart this one before you change it here."
+    )]
     IdentityChanged,
-    #[error("Another process is updating this identity. Retry once it finishes.")]
+    #[error("Another copy of Clarity Share is changing your identity. Try again in a moment.")]
     IdentityBusy,
     #[error("CLARITY_IDENTITY_STORAGE must be file or secret-service")]
     StorageSetting,
     #[error(
-        "Cannot read or save the protected identity. Check the Secret Service keyring and libsecret-tools."
+        "Can't read or save the protected identity. Check the Secret Service keyring and libsecret-tools."
     )]
     Keyring,
-    #[error("the config directory could not be located")]
+    #[error("Clarity Share can't find the folder for its settings.")]
     NoConfigDir,
-    #[error("could not access {path}: {source}")]
+    #[error("Couldn't access {path}: {source}")]
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("{path} is corrupt and could not be read")]
+    #[error("{path} is corrupt and couldn't be read")]
     Corrupt { path: PathBuf },
 }
 
@@ -63,6 +66,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// The folder of this profile.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Opens the store, creating the config directory if needed. A missing file
     /// is the normal first-run state and loads as a default (identity `None`);
     /// a present-but-unreadable file is an error, so a typo or disk fault is
@@ -72,6 +80,16 @@ impl Store {
             config_dir()?,
             #[cfg(target_os = "linux")]
             linux::Storage::from_env()?,
+        )
+    }
+
+    /// A profile in a folder of its own, for tests and demos. The identity
+    /// goes to a file there on every platform, never to the keyring.
+    pub fn open_in(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        Self::open_at(
+            dir.into(),
+            #[cfg(target_os = "linux")]
+            linux::Storage::PrivateFile,
         )
     }
 
@@ -110,7 +128,8 @@ impl Store {
             }
         };
         let contacts = read_json(&dir.join(CONTACTS_FILE))?.unwrap_or_default();
-        let settings = read_json(&dir.join(SETTINGS_FILE))?.unwrap_or_default();
+        let settings = read_json(&dir.join(SETTINGS_FILE))?;
+        let settings = settings.map(readable).unwrap_or_default();
 
         Ok(Self {
             dir,

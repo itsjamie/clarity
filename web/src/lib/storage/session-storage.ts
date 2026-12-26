@@ -1,4 +1,6 @@
+import { parseAppLink, type AppLink } from '@/lib/rooms/app-link';
 import type { CaptureMode } from '@/lib/webrtc/profiles';
+import { browserStorage, type BrowserStorage } from './browser-storage';
 
 export const storageKeys = {
   presenterExpiry: (roomId: string) => `clarity:room:${roomId}:presenter-expiry`,
@@ -8,12 +10,9 @@ export const storageKeys = {
   captureMode: (roomId: string) => `clarity:room:${roomId}:capture-mode`,
   resumeToken: (roomId: string, role: 'presenter' | 'viewer') =>
     `clarity:room:${roomId}:${role}:resume-token`,
+  linkCode: (kind: AppLink['kind']) => `clarity:link:${kind}`,
   syntheticCapture: 'clarity:test:synthetic-capture',
 } as const;
-
-export function storeSessionSecret(key: string, value: string): void {
-  window.sessionStorage.setItem(key, value);
-}
 
 export interface PresenterCredentials {
   presenterSecret: string;
@@ -98,15 +97,14 @@ export function loadRoomCaptureMode(roomId: string): CaptureMode | null {
   return null;
 }
 
-function credentialStorages(): Storage[] {
-  const storages: Array<Storage | undefined> = [window.sessionStorage, window.localStorage];
-  return storages.filter((storage): storage is Storage => storage !== undefined);
+function credentialStorages(): BrowserStorage[] {
+  return [browserStorage('sessionStorage'), browserStorage('localStorage')];
 }
 
 export function takeInviteSecret(
   roomId: string,
   location: Pick<Location, 'hash' | 'pathname' | 'search'> = window.location,
-  storage: Pick<Storage, 'getItem' | 'setItem'> = window.sessionStorage,
+  storage: Pick<Storage, 'getItem' | 'setItem'> = browserStorage('sessionStorage'),
   history: Pick<History, 'replaceState'> = window.history,
 ): string | null {
   const key = storageKeys.viewerSecret(roomId);
@@ -119,4 +117,33 @@ export function takeInviteSecret(
     return fragment;
   }
   return storage.getItem(key);
+}
+
+/**
+ * The code of the link that opened `/join` or `/link`, taken out of the address
+ * bar. It stays with this tab until it is used, so a reload still has it, and so
+ * does a phone that dropped the page while someone looked at another app. An
+ * address with something else behind the `#` replaces it with nothing.
+ */
+export function takeLinkCode(
+  kind: AppLink['kind'],
+  location: Pick<Location, 'hash' | 'origin' | 'pathname'> = window.location,
+  history: Pick<History, 'replaceState' | 'state'> = window.history,
+): string | null {
+  if (location.hash.length > 1) {
+    const link = parseAppLink(location.origin + location.pathname + location.hash);
+    history.replaceState(history.state, '', location.pathname);
+    if (link?.kind === kind) keepLinkCode(link);
+    else forgetLinkCode(kind);
+  }
+  return browserStorage('sessionStorage').getItem(storageKeys.linkCode(kind));
+}
+
+/** Hands a pasted code to the page for it, without an address that shows it. */
+export function keepLinkCode({ kind, code }: Pick<AppLink, 'kind' | 'code'>): void {
+  browserStorage('sessionStorage').setItem(storageKeys.linkCode(kind), code);
+}
+
+export function forgetLinkCode(kind: AppLink['kind']): void {
+  browserStorage('sessionStorage').removeItem(storageKeys.linkCode(kind));
 }

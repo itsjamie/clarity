@@ -1,10 +1,16 @@
 //! One operation per independently authenticated group socket. No file
 //! paths, storage keys or download credentials cross the wire.
 use super::{
-    AppState, Groups, Job, send,
-    store::files::{ResultFrame, Transfer, Upload},
+    AppState, Groups, Job, media_socket, send,
+    store::{
+        files::{ResultFrame, Transfer, Upload},
+        media::Signed,
+    },
 };
-use axum::extract::ws::{Message, WebSocket};
+use axum::{
+    body::Bytes,
+    extract::ws::{Message, WebSocket},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clarity_protocol::{FileAction, FileRequest, FileResponse, GroupError};
 use std::{
@@ -17,16 +23,16 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 /// Leaves a 4 MiB file enough time at 200 kbit/s. Clients wait a little longer.
 const DEADLINE: Duration = Duration::from_secs(180);
 /// The longest wait for one frame to arrive or leave.
-const STALL: Duration = Duration::from_secs(15);
+pub(super) const STALL: Duration = Duration::from_secs(15);
 /// Below the server-wide limit, so one account cannot occupy every slot.
 const PER_ACCOUNT: usize = 2;
-const CHUNK: usize = 4096;
+pub(super) const CHUNK: usize = 4096;
 
 /// Receiving expects one full binary chunk or the exact final remainder.
 /// Each chunk reduces the remaining count. Complete and Invalid are terminal.
 /// A socket owns exactly one instance, discarded on timeout or disconnect.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Progress {
+pub(super) enum Progress {
     Receiving(usize),
     Complete,
     Invalid,
@@ -52,10 +58,10 @@ impl Progress {
 #[derive(Clone, Default)]
 pub(super) struct Accounts(Arc<Mutex<HashMap<String, usize>>>);
 
-struct Lease(Accounts, String);
+pub(super) struct Lease(Accounts, String);
 
 impl Accounts {
-    fn enter(&self, account: String) -> Option<Lease> {
+    pub(super) fn enter(&self, account: String) -> Option<Lease> {
         let mut running = self.0.lock().expect("file transfers");
         let count = running.entry(account.clone()).or_default();
         if *count >= PER_ACCOUNT {
@@ -80,6 +86,41 @@ impl Drop for Lease {
 
 type Permit = (OwnedSemaphorePermit, Lease);
 
+/// The selected account by its public key, whether or not it exists.
+pub(super) fn account(key: &[u8; 32], request: &FileRequest) -> String {
+    let own = || STANDARD.encode(key);
+    request.acting_for.clone().unwrap_or_else(own)
+}
+
+pub(super) async fn next_chunk(
+    socket: &mut WebSocket,
+    progress: &mut Progress,
+) -> Result<Bytes, GroupError> {
+    let frame = tokio::time::timeout(STALL, socket.recv())
+        .await
+        .map_err(|_| GroupError::Unavailable)?;
+    let Some(Ok(Message::Binary(chunk))) = frame else {
+        return Err(GroupError::Invalid);
+    };
+    *progress = progress.accept(chunk.len());
+    if *progress == Progress::Invalid {
+        return Err(GroupError::Invalid);
+    }
+    Ok(chunk)
+}
+
+pub(super) async fn send_chunks(socket: &mut WebSocket, bytes: Vec<u8>) -> Option<()> {
+    let mut bytes = Bytes::from(bytes);
+    while !bytes.is_empty() {
+        let chunk = bytes.split_to(bytes.len().min(CHUNK));
+        tokio::time::timeout(STALL, socket.send(Message::Binary(chunk)))
+            .await
+            .ok()?
+            .ok()?;
+    }
+    Some(())
+}
+
 async fn submit(groups: &Groups, job: Transfer) -> Result<ResultFrame, GroupError> {
     let (response, result) = oneshot::channel();
     groups
@@ -96,12 +137,9 @@ async fn submit(groups: &Groups, job: Transfer) -> Result<ResultFrame, GroupErro
 async fn exchange(
     socket: &mut WebSocket,
     groups: &Groups,
-    key: [u8; 32],
+    signed: &Signed,
 ) -> Result<(ResultFrame, Permit), GroupError> {
-    let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(STALL, socket.recv()).await else {
-        return Err(GroupError::Invalid);
-    };
-    let request: FileRequest = serde_json::from_str(&text).map_err(|_| GroupError::Invalid)?;
+    let (key, request) = (signed.key, &signed.request);
     let permit = groups.transfers.clone().try_acquire_owned().map_err(|_| {
         groups.counters.transfers_full.fetch_add(1, super::Relaxed);
         GroupError::LimitReached
@@ -117,13 +155,9 @@ async fn exchange(
     .await?;
     // Count the account only once it is authorized, so nobody can use up
     // someone else's share by naming their account.
-    let account = request
-        .acting_for
-        .clone()
-        .unwrap_or_else(|| STANDARD.encode(key));
     let lease = groups
         .transferring
-        .enter(account)
+        .enter(account(&key, request))
         .ok_or(GroupError::LimitReached)?;
     let permit = (permit, lease);
     let FileAction::Upload { name, size, .. } = &request.action else {
@@ -138,17 +172,7 @@ async fn exchange(
     let mut bytes = Vec::with_capacity(*size as usize);
     let mut progress = Progress::Receiving(*size as usize);
     while progress != Progress::Complete {
-        let chunk = tokio::time::timeout(STALL, socket.recv())
-            .await
-            .map_err(|_| GroupError::Unavailable)?;
-        let Some(Ok(Message::Binary(chunk))) = chunk else {
-            return Err(GroupError::Invalid);
-        };
-        progress = progress.accept(chunk.len());
-        if progress == Progress::Invalid {
-            return Err(GroupError::Invalid);
-        }
-        bytes.extend_from_slice(&chunk);
+        bytes.extend_from_slice(&next_chunk(socket, &mut progress).await?);
     }
     let name = name.clone();
     // Retain the permit even if a timeout abandons the blocking decoder.
@@ -160,7 +184,7 @@ async fn exchange(
         groups,
         Transfer {
             key,
-            request,
+            request: request.clone(),
             upload: Some(upload?),
         },
     )
@@ -175,27 +199,45 @@ pub(super) async fn serve(
     ip: &str,
     key: [u8; 32],
 ) -> Option<()> {
-    tokio::time::timeout(DEADLINE, async {
-        let result = if state.rate_limits.check("group-files", ip, 24) {
-            exchange(&mut socket, groups, key).await
-        } else {
-            Err(GroupError::RateLimited)
-        };
-        let ((reply, bytes), _permit) = match result {
+    let allowed = state.rate_limits.check("group-files", ip, 24);
+    // Refused or not, the request comes first. Closing while it is on its way would reset the
+    // connection, and the reason could be lost with it.
+    let request = receive_request(&mut socket).await;
+    let request = match request.and_then(|it| allowed.then_some(it).ok_or(GroupError::RateLimited))
+    {
+        Ok(request) => request,
+        Err(error) => return send(&mut socket, FileResponse::Error { error }, STALL).await,
+    };
+    let signed = Signed { key, request };
+    if matches!(signed.request.action, FileAction::UploadMedia { .. }) {
+        return media_socket::receive(&mut socket, groups, signed).await;
+    }
+    let head = tokio::time::timeout(DEADLINE, async {
+        let ((reply, bytes), _permit) = match exchange(&mut socket, groups, &signed).await {
             Ok(success) => success,
-            Err(error) => return send(&mut socket, FileResponse::Error { error }, STALL).await,
+            Err(error) => {
+                send(&mut socket, FileResponse::Error { error }, STALL).await?;
+                return None;
+            }
         };
-        send(&mut socket, reply, STALL).await?;
-        for chunk in bytes.chunks(CHUNK) {
-            tokio::time::timeout(STALL, socket.send(Message::Binary(chunk.to_vec().into())))
-                .await
-                .ok()?
-                .ok()?;
+        if matches!(reply, FileResponse::Media { .. }) && bytes.is_empty() {
+            return Some(reply);
         }
-        Some(())
+        send(&mut socket, reply, STALL).await?;
+        send_chunks(&mut socket, bytes).await?;
+        None
     })
     .await
-    .ok()?
+    .ok()??;
+    // Only announced so far. The parts take slots and time of their own.
+    media_socket::stream(&mut socket, groups, signed, head).await
+}
+
+async fn receive_request(socket: &mut WebSocket) -> Result<FileRequest, GroupError> {
+    let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(STALL, socket.recv()).await else {
+        return Err(GroupError::Invalid);
+    };
+    serde_json::from_str(&text).map_err(|_| GroupError::Invalid)
 }
 
 #[test]

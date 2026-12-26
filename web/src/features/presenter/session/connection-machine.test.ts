@@ -10,19 +10,20 @@ describe('presenter connection machine', () => {
 
   it('reconnects, rather than connects again, after signaling drops', () => {
     for (const state of ['reconnecting', 'connecting', 'authenticating', 'failed', 'closed'] as const) {
-      expect(signal({ kind: 'connected' }, state)).toEqual({ kind: 'reconnecting' });
+      expect(signal({ kind: 'connected' }, state)).toEqual({ kind: 'reconnecting', since: 1 });
     }
+    // The first loss counts, however long the way back takes.
     const reconnecting = signal({ kind: 'connected' }, 'reconnecting', 'connecting', 'authenticating');
-    expect(reconnecting).toEqual({ kind: 'reconnecting' });
+    expect(reconnecting).toEqual({ kind: 'reconnecting', since: 1 });
     expect(signal(reconnecting, 'connected')).toEqual({ kind: 'connected' });
   });
 
-  it('stays rejected after a definitive authentication failure', () => {
+  it('stays rejected after a definitive refusal until it connects afresh', () => {
     const rejected = connectionTransition(
       signal({ kind: 'connecting' }, 'failed'),
-      { type: 'AUTH_FAILED', message: 'authentication failed' },
+      { type: 'REJECTED', reason: 'authentication_failed' },
     );
-    expect(rejected).toEqual({ kind: 'rejected', message: 'authentication failed' });
+    expect(rejected).toEqual({ kind: 'rejected', reason: 'authentication_failed' });
     expect(signal(rejected, 'closed', 'failed')).toBe(rejected);
     expect(signal(rejected, 'connecting')).toEqual({ kind: 'connecting' });
   });
@@ -30,7 +31,7 @@ describe('presenter connection machine', () => {
 
 function signal(connection: PresenterConnection, ...states: SignalingState[]): PresenterConnection {
   return states.reduce(
-    (current, state) => connectionTransition(current, { type: 'SIGNALING', state }),
+    (current, state, index) => connectionTransition(current, { type: 'SIGNALING', state, now: index + 1 }),
     connection,
   );
 }

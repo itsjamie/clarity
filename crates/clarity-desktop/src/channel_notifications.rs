@@ -1,25 +1,41 @@
 //! Notification controls render only acknowledged server projections. No
 //! event queue, previews, or private message bodies are persisted here.
-use super::direct;
+use super::{Groups, direct, explanation};
+use crate::{
+    icons::Icon,
+    theme::Palette,
+    ui::{
+        IconButton, MenuItem, Presence, Select, SettingsGroup, SettingsRow, keyed, menu,
+        menu_heading, menu_separator,
+    },
+};
 use clarity_identity::Store;
 use clarity_protocol::{ChannelKind, GroupChannel, GroupCommand, GroupSnapshot, NotificationMode};
 
-fn attention(channel: &GroupChannel) -> bool {
+const MODES: [NotificationMode; 3] = [
+    NotificationMode::All,
+    NotificationMode::Mentions,
+    NotificationMode::Muted,
+];
+
+/// What is new in a conversation under its own setting. A muted one never has
+/// news, and keeps its unread count.
+pub(super) fn news(channel: &GroupChannel) -> u32 {
     if channel.kind != ChannelKind::Text {
-        return false;
+        return 0;
     }
     match channel.notification_mode {
-        Some(NotificationMode::All) => channel.unread.unwrap_or_default() > 0,
-        Some(NotificationMode::Mentions) => channel.mentions.unwrap_or_default() > 0,
-        Some(NotificationMode::Muted) | None => false,
+        Some(NotificationMode::All) => channel.unread.unwrap_or_default(),
+        Some(NotificationMode::Mentions) => channel.mentions.unwrap_or_default(),
+        Some(NotificationMode::Muted) | None => 0,
     }
 }
 
-fn label(mode: NotificationMode) -> &'static str {
+fn look(mode: NotificationMode) -> (Icon, &'static str) {
     match mode {
-        NotificationMode::All => "All messages",
-        NotificationMode::Mentions => "Mentions only",
-        NotificationMode::Muted => "Muted",
+        NotificationMode::All => (Icon::Bell, "All messages"),
+        NotificationMode::Mentions => (Icon::At, "Mentions only"),
+        NotificationMode::Muted => (Icon::BellOff, "Muted"),
     }
 }
 
@@ -40,137 +56,113 @@ pub(super) fn channels(
         })
 }
 
-pub(super) fn show(
-    ui: &mut egui::Ui,
-    groups: &[GroupSnapshot],
-    store: &Store,
-    editable: bool,
-) -> Option<GroupCommand> {
-    let count = channels(groups).filter(|(_, c)| attention(c)).count();
-    if count > 0 {
-        let noun = if count == 1 {
-            "conversation"
-        } else {
-            "conversations"
-        };
-        ui.strong(format!("New activity in {count} {noun}"));
+/// Recognizes a change of the setting of this conversation.
+pub(super) fn changes(channel: &GroupChannel) -> impl Fn(&GroupCommand) -> bool {
+    move |command| {
+        matches!(command, GroupCommand::SetNotifications { channel_id, .. }
+            if *channel_id == channel.id)
     }
-    channels(groups).next()?;
-    let mut action = None;
-    ui.collapsing("Conversation notifications", |ui| {
-        ui.small("Choose what counts as new activity. Muting keeps unread badges visible.");
-        if !editable {
-            ui.small("Refresh groups to change these settings.");
-        }
-        for (group, channel) in channels(groups) {
-            let Some(mode) = channel.notification_mode else {
-                continue;
+}
+
+fn change(group: &GroupSnapshot, channel: &GroupChannel, mode: NotificationMode) -> GroupCommand {
+    GroupCommand::SetNotifications {
+        group_id: group.id.clone(),
+        channel_id: channel.id.clone(),
+        mode,
+    }
+}
+
+impl Groups {
+    pub fn has_notification_choices(&self) -> bool {
+        channels(&self.roster()).next().is_some()
+    }
+
+    /// The setting of every conversation in one place: a card for each group, and one for direct
+    /// messages.
+    pub fn notification_choices(&mut self, ui: &mut egui::Ui, pal: &Palette, store: &Store) {
+        let roster = self.roster();
+        let names = roster.names(store);
+        let (groups, direct): (Vec<_>, Vec<_>) =
+            channels(&roster).partition(|(group, _)| group.direct.is_none());
+        let cards = groups.chunk_by(|(a, _), (b, _)| a.id == b.id);
+        let mut chosen = None;
+        for card in cards.chain([&*direct]).filter(|card| !card.is_empty()) {
+            let (title, key) = match &card[0].0 {
+                group if group.direct.is_none() => (&*group.name, &*group.id),
+                _ => ("Direct messages", "direct"),
             };
-            ui.push_id(&channel.id, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if attention(channel) {
-                        ui.strong("New");
-                    }
-                    if let Some(dm) = &group.direct {
-                        if let Some(name) = store.contacts.name_of(&dm.peer) {
-                            ui.label(name);
-                        }
-                        ui.monospace(&dm.peer);
-                    } else {
-                        ui.label(format!("{} / #{}", group.name, channel.name));
-                    }
-                    ui.add_enabled_ui(editable, |ui| {
-                        if let Some(next) = mode_picker(ui, mode) {
-                            action = Some(GroupCommand::SetNotifications {
-                                group_id: group.id.clone(),
-                                channel_id: channel.id.clone(),
-                                mode: next,
-                            });
-                        }
+            let running = |(_, channel): &(_, &GroupChannel)| self.task(changes(channel)).running();
+            let list = SettingsGroup::new().title(title).key(key);
+            list.busy(card.iter().any(running)).show(ui, pal, |ui| {
+                for (group, channel) in card {
+                    let error = self.task(changes(channel)).error();
+                    let peer = group.direct.as_ref().map(|direct| names.of(&direct.peer));
+                    let row = match peer {
+                        Some(name) => SettingsRow::new(name).avatar(name, Presence::None),
+                        None => SettingsRow::new(&channel.name).icon(Icon::Hash),
+                    };
+                    let label = match peer {
+                        Some(name) => name.to_owned(),
+                        None => format!("#{}", channel.name),
+                    };
+                    let modes = MODES.map(|mode| (mode, look(mode).1));
+                    let picked = keyed(ui, &channel.id, |ui| {
+                        row.wrong(error.map(explanation)).show(ui, pal, |ui| {
+                            let select = Select::new(&label);
+                            select.show(ui, pal, &modes, channel.notification_mode?)
+                        })
                     });
-                });
+                    if let Some(mode) = picked {
+                        chosen = Some(change(group, channel, mode));
+                    }
+                }
             });
         }
-    });
-    action
-}
+        if let Some(command) = chosen {
+            self.issue(command);
+        }
+    }
 
-fn mode_picker(ui: &mut egui::Ui, mode: NotificationMode) -> Option<NotificationMode> {
-    use NotificationMode::*;
-    let mut chosen = mode;
-    egui::ComboBox::from_id_salt("notifications")
-        .selected_text(label(mode))
-        .show_ui(ui, |ui| {
-            for next in [All, Mentions, Muted] {
-                ui.selectable_value(&mut chosen, next, label(next));
-            }
-        });
-    (chosen != mode).then_some(chosen)
-}
-
-fn peers<'a>(group: &'a GroupSnapshot, actor: &str) -> Vec<&'a str> {
-    if let Some(dm) = &group.direct {
-        return if actor != dm.peer && direct::channel(group).is_some() {
-            vec![dm.peer.as_str()]
-        } else {
-            vec![]
+    /// What counts as new activity in one conversation, and an end to what is new.
+    pub(super) fn notifications(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        group: &GroupSnapshot,
+        channel: &GroupChannel,
+    ) {
+        // Nothing new comes to a conversation that is over.
+        let over = direct::archive(group).is_some();
+        let Some(mode) = channel.notification_mode.filter(|_| !over) else {
+            return;
         };
-    }
-    group
-        .members
-        .iter()
-        .filter(|m| !m.blocked && m.code != actor)
-        .map(|m| m.code.as_str())
-        .collect()
-}
-
-fn suffix(draft: &str, code: &str) -> Option<String> {
-    let pad = if draft.is_empty() || draft.ends_with(char::is_whitespace) {
-        ""
-    } else {
-        " "
-    };
-    let text = format!("{pad}@{code} ");
-    (draft.len() + text.len() <= super::channel_chat::MAX_MESSAGE_BYTES).then_some(text)
-}
-
-pub(super) fn picker(
-    ui: &mut egui::Ui,
-    group: &GroupSnapshot,
-    actor: &str,
-    contacts: &clarity_identity::Contacts,
-    draft: &mut String,
-    composer: &egui::Response,
-) {
-    let peers = peers(group, actor);
-    if peers.is_empty() {
-        return;
-    }
-    ui.menu_button("@ Mention", |ui| {
-        for code in peers {
-            let name = contacts
-                .name_of(code)
-                .map_or_else(|| code.to_owned(), |name| format!("{name} ({code})"));
-            let text = suffix(draft, code);
-            if ui
-                .add_enabled(text.is_some(), egui::Button::new(name))
-                .clicked()
-                && let Some(text) = text
-            {
-                draft.push_str(&text);
-                ui.close();
-                composer.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), composer.id) {
-                    let end = egui::text::CCursor::new(draft.chars().count());
-                    state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                    state.store(ui.ctx(), composer.id);
+        let bell = IconButton::new(look(mode).0, "Notifications")
+            .busy(self.task(changes(channel)).running())
+            .show(ui, pal);
+        ui.ctx()
+            .accesskit_node_builder(bell.id, |node| node.set_description(look(mode).1));
+        let mut chosen = None;
+        menu(ui, pal, &bell, |ui| {
+            menu_heading(ui, pal, "Notifications");
+            for next in MODES {
+                let item = MenuItem::new(look(next).1).checked(next == mode);
+                if item.show(ui, pal).clicked() && next != mode {
+                    chosen = Some(next);
                 }
             }
+            menu_separator(ui, pal);
+            let unread = self.chats.can_mark_read(&group.id, channel);
+            let read = MenuItem::new("Mark as read").enabled(unread);
+            if read.show(ui, pal).clicked() {
+                self.chats.mark_read(&group.id, channel);
+            }
+        });
+        if let Some(mode) = chosen {
+            self.issue(change(group, channel, mode));
         }
-    });
+    }
 }
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -180,6 +172,7 @@ pub(super) mod tests {
     pub(in crate::groups) fn group() -> GroupSnapshot {
         let member = |code: &str, blocked| GroupMember {
             code: code.into(),
+            name: None,
             role: GroupRole::Member,
             blocked,
             online: false,
@@ -190,10 +183,13 @@ pub(super) mod tests {
             name: "test".into(),
             direct: None,
             voice_enabled: None,
+            media: None,
             show_presence: false,
             show_voice: None,
             bans: vec![],
+            ban_names: None,
             invites: vec![],
+            gifs: None,
             members: vec![
                 member("me", false),
                 member("friend", false),
@@ -206,13 +202,14 @@ pub(super) mod tests {
                 unread: Some(100),
                 mentions: Some(3),
                 alert_revision: None,
+                activity: None,
                 notification_mode: Some(All),
             }],
         }
     }
 
     #[test]
-    fn attention_counts_each_matching_conversation_once() {
+    fn news_counts_each_matching_conversation_once() {
         let mut group = group();
         for (i, mode) in [Some(Muted), Some(Mentions), None].into_iter().enumerate() {
             let mut c = group.channels[0].clone();
@@ -222,7 +219,7 @@ pub(super) mod tests {
         }
         let count = |g: &GroupSnapshot| {
             channels(std::slice::from_ref(g))
-                .filter(|(_, c)| attention(c))
+                .filter(|(_, c)| news(c) > 0)
                 .count()
         };
         assert_eq!(count(&group), 2);
@@ -235,30 +232,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn mention_candidates_exclude_self_blocks_and_pending_requests() {
-        let mut g = group();
-        assert_eq!(peers(&g, "me"), ["friend"]);
-        g.members.clear();
-        g.direct = Some(DirectConversation {
-            peer: "dm".into(),
-            state: DirectState::Incoming,
-            ended_at: None,
-        });
-        assert!(peers(&g, "me").is_empty());
-        g.direct.as_mut().unwrap().state = DirectState::Active;
-        assert_eq!(peers(&g, "me"), ["dm"]);
-        assert!(peers(&g, "dm").is_empty());
-        g.direct.as_mut().unwrap().state = DirectState::Archived;
-        assert!(peers(&g, "me").is_empty());
-        assert!(channels(&[g]).next().is_none());
-    }
-
-    #[test]
-    fn mention_suffix_keeps_full_tokens_separate_within_byte_limit() {
-        let code = "clr-ABCD-EFGH";
-        assert_eq!(suffix("hi", code).as_deref(), Some(" @clr-ABCD-EFGH "));
-        assert_eq!(suffix("hi\n", code).as_deref(), Some("@clr-ABCD-EFGH "));
-        assert!(suffix(&"a".repeat(3056), code).is_some());
-        assert!(suffix(&"a".repeat(3057), code).is_none());
+    fn a_conversation_that_has_not_begun_or_is_over_has_no_news() {
+        let mut group = group();
+        group.members.clear();
+        for (state, count) in [
+            (DirectState::Incoming, 0),
+            (DirectState::Active, 1),
+            (DirectState::Archived, 0),
+        ] {
+            group.direct = Some(DirectConversation {
+                peer: "dm".into(),
+                name: None,
+                state,
+                ended_at: None,
+            });
+            assert_eq!(channels(std::slice::from_ref(&group)).count(), count);
+        }
     }
 }

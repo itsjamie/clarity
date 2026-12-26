@@ -7,10 +7,13 @@ fn request(group: &str, n: u8) -> GroupCommand {
         code: identity(n),
     }
 }
-fn pair(db: &mut Store, group: &str) -> Channel {
-    db.act(1, request(group, 2)).unwrap();
+pub(super) fn pair(db: &mut Store, group: &str) -> Channel {
+    pair_with(db, group, 2)
+}
+fn pair_with(db: &mut Store, group: &str, other: u8) -> Channel {
+    db.act(1, request(group, other)).unwrap();
     let pending = db
-        .groups(2)
+        .groups(other)
         .into_iter()
         .find(|g| {
             g.direct
@@ -23,7 +26,7 @@ fn pair(db: &mut Store, group: &str) -> Channel {
         DirectState::Incoming
     ));
     db.act(
-        2,
+        other,
         AcceptDirect {
             id: pending.id.clone(),
         },
@@ -350,7 +353,7 @@ fn hidden_last_membership_preserves_revocation_and_recovery_cancels_requests() {
         GroupReply::Snapshot { groups: vec![] }
     );
     assert!(
-        matches!(db.delegated(5,2,ListDevices),Ok(GroupReply::Devices{public_keys}) if public_keys == vec![key(4)])
+        matches!(db.delegated(5,2,ListDevices),Ok(GroupReply::Devices{public_keys,..}) if public_keys == vec![key(4)])
     );
     db.delegated(5, 2, RevokeDevice { public_key: key(4) })
         .unwrap();
@@ -561,4 +564,33 @@ fn ending_always_frees_the_active_slot_and_erasing_frees_archive_capacity() {
     db.act(2, accept).unwrap();
     assert_eq!(db.groups(1).len(), 2);
     assert_eq!(db.groups(2).len(), 129);
+}
+
+#[test]
+fn dm_recency_includes_own_and_read_posts_but_excludes_deletions() {
+    let mut db = Store::memory();
+    let g = db.create();
+    db.add(2, &g);
+    db.add(3, &g);
+    let first = pair(&mut db, &g);
+    let second = pair_with(&mut db, &g, 3);
+    let newest = |db: &mut Store| {
+        db.groups(1)
+            .into_iter()
+            .find(|g| {
+                g.direct
+                    .as_ref()
+                    .is_some_and(|d| d.state == DirectState::Active)
+            })
+            .unwrap()
+            .id
+    };
+    assert_eq!(newest(&mut db), second.group);
+    let (posts, _) = page(db.act(2, first.post("one")).unwrap());
+    db.act(1, first.mark(&posts[0].id)).unwrap();
+    assert_eq!(newest(&mut db), first.group);
+    let (sent, _) = page(db.act(1, second.post("two")).unwrap());
+    assert_eq!(newest(&mut db), second.group);
+    db.act(1, second.delete(&sent[0].id, 0)).unwrap();
+    assert_eq!(newest(&mut db), first.group);
 }

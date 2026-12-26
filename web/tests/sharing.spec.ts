@@ -1,4 +1,10 @@
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { settingsRow, start } from './groups-helper';
+
+import {
+  askToJoin, choose, closeRoom, enableSyntheticCapture, expectSharing, expectWatching, joinRequests, letIn,
+  openRoom, openTab, roomState, shareScreen, stageMessage, statValue, viewerInvite,
+} from './rooms';
 
 interface ViewerHarness {
   context: BrowserContext;
@@ -7,35 +13,77 @@ interface ViewerHarness {
 }
 
 test.describe('Clarity Share browser mesh', () => {
+  test('guest setup puts access, profile and Create room above the fold', async ({ page }) => {
+    await page.goto('/welcome');
+    for (const [width, height] of [[1280, 720], [390, 844], [320, 760]] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(page.getByRole('group', { name: 'Who can join' })).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('radiogroup', { name: 'Best for' })).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('button', { name: 'Create room' })).toBeInViewport({ ratio: 1 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    }
+  });
+
+  test('identity replacement is isolated in Settings and defaults to Cancel', async ({ page }) => {
+    await start(page, 'Casey');
+    await page.goto('/friends');
+    const code = page.locator('.friends-code');
+    await expect(code).toHaveText(/^clr-/u);
+    const original = await code.innerText();
+    await expect(page.getByRole('button', { name: /Rotate|Replace identity/u })).toHaveCount(0);
+    await page.getByRole('group', { name: 'You' }).getByRole('button', { name: 'Settings' }).click();
+    const review = settingsRow(page, 'Replace your identity').getByRole('button', { name: 'Replace identity', exact: true });
+    await review.click();
+    const dialog = page.getByRole('dialog', { name: /Replace your identity/u });
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Control+k');
+    await page.keyboard.press('Enter');
+    await expect(dialog).not.toBeVisible();
+    await expect(page.getByText(original, { exact: false }).last()).toBeVisible();
+    await review.click();
+    await page.keyboard.press('Escape');
+    await expect(review).toBeFocused();
+    await review.click();
+    await dialog.getByRole('button', { name: 'Replace identity', exact: true }).click();
+    await expect(page.getByText(/Identity replaced/u)).toBeVisible();
+    await expect(page.getByLabel('Display name')).toHaveValue('Casey');
+    await page.goto('/friends');
+    await expect(code).toHaveText(/^clr-/u);
+    await expect(code).not.toHaveText(original);
+  });
+
   test('admits a selected friend after mutual contact confirmation', async ({ browser, page, baseURL }) => {
     const friend = await browser.newPage({ baseURL });
     try {
       await enableSyntheticCapture(page);
       for (const client of [page, friend]) {
         await client.goto('/');
-        await client.getByLabel('Display name').fill(client === friend ? 'Viewer' : 'Host');
-        await client.getByRole('button', { name: 'Create my identity' }).click();
-        await expect(client.getByRole('link', { name: /Add a friend/u }).first()).toBeVisible();
+        const host = new URL(client.url()).host;
+        await expect(client.getByText('Room chat disappears when the room ends. Group messages and DMs are saved on this server, ' + host + '.')).toBeVisible();
+        await client.getByLabel('Your name').fill(client === friend ? 'Viewer' : 'Host');
+        await client.getByRole('button', { name: 'Continue' }).click();
+        await client.getByRole('button', { name: 'Go to Home' }).click();
+        await expect(client.getByRole('main').getByRole('button', { name: 'Add a friend' })).toBeVisible();
         await client.goto('/friends');
       }
       const code = friend.locator('.friends-code');
       await expect(code).toHaveText(/^clr-/iu);
       await page.getByLabel('Friend code', { exact: true }).fill(await code.innerText());
-      await page.getByPlaceholder('e.g. Mara').fill('Test contact');
-      await page.getByRole('button', { name: 'Add friend', exact: true }).click();
-      await friend.getByRole('button', { name: 'Accept', exact: true }).click();
+      await page.getByLabel('Nickname').fill('Test contact');
+      await page.getByRole('button', { name: 'Send request' }).click();
+      await friend.getByRole('button', { name: /^Accept / }).click();
       await expect(page.getByLabel('Your friends').getByText('Test contact')).toBeVisible();
       await page.goto('/welcome');
-      await page.getByRole('button', { name: /Friends only/u }).click();
+      await page.getByRole('radio', { name: 'Friends only' }).check();
       await page.getByRole('checkbox', { name: /Test contact/u }).check();
-      await page.getByRole('button', { name: 'Open room' }).click();
-      await expect(page.getByText('Ready to share', { exact: true })).toBeVisible();
-      await page.getByRole('button', { name: 'Share my screen' }).click();
-      await friend.goto(await viewerInvite(page, baseURL ?? 'http://127.0.0.1:5173'));
+      await page.getByRole('button', { name: 'Create room' }).click();
+      await shareScreen(page);
+      await friend.goto(await viewerInvite(page, baseURL));
       await friend.getByRole('button', { name: 'Join room' }).click();
-      await expect(friend.locator('.shared-video')).toBeVisible({ timeout: 15_000 });
-      await expectViewerLive(friend);
-      await expect(page.locator('.join-prompt')).toHaveCount(0);
+      await expectWatching(friend);
+      await expect(joinRequests(page)).toHaveCount(0);
+      // The host's own name for a friend counts, not the one the friend gives.
+      await expect((await openTab(page, 'People')).getByText('Test contact')).toBeVisible();
     } finally {
       await friend.close();
     }
@@ -49,96 +97,151 @@ test.describe('Clarity Share browser mesh', () => {
         value: { writeText: () => Promise.reject(new Error('Blocked by browser')) },
       });
     });
-    await page.goto('/');
-    await page.getByRole('button', { name: 'Create my identity' }).click();
-    const nav = page.getByRole('navigation', { name: 'Main navigation' });
+    await start(page, 'Casey');
+    const nav = page.getByRole('navigation', { name: 'Tabs' });
+    const back = page.getByRole('button', { name: 'Back', exact: true });
     for (const name of ['Friends', 'Settings', 'Home']) {
       const link = nav.getByRole('link', { name });
       await link.click();
       await expect(link).toHaveAttribute('aria-current', 'page');
       if (name === 'Settings') {
-        const server = page.getByLabel('Signaling server');
-        await expect(server).toHaveValue(new URL(page.url()).origin);
-        await expect(server).not.toBeEditable();
+        await page.getByRole('link', { name: 'Server and network', exact: true }).click();
+        const server = settingsRow(page, 'Server address');
+        await expect(server.locator('code')).toHaveText(new URL(page.url()).origin);
+        await expect(server.getByRole('textbox')).toHaveCount(0);
+        await back.click();
+        await page.getByRole('link', { name: 'Screen sharing', exact: true }).click();
         await page.getByLabel('Preferred codec').selectOption('VP8');
-        await page.getByLabel('Quality control').selectOption('fixed');
+        await page.getByRole('switch', { name: 'Adapt to slow connections' }).setChecked(false);
+        await back.click();
       }
     }
-    const create = page.getByRole('main').getByRole('button', { name: 'Create room' });
+    const create = page.getByRole('main').getByRole('button', { name: 'Create a room' });
     await create.click();
     const modal = page.getByRole('dialog', { name: 'Create a room' });
     await expect(modal).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(create).toBeFocused();
     await create.click();
-    await expect(modal.getByRole('button', { name: 'Open room' })).toBeInViewport({ ratio: 1 });
-    await modal.getByRole('button', { name: 'Open room' }).click();
-    await expect(page.getByLabel('Codec')).toHaveValue('VP8');
-    await expect(page.getByLabel('Quality control')).toHaveValue('fixed');
-    await page.getByRole('button', { name: 'Share my screen' }).click();
+    await expect(modal.getByRole('button', { name: 'Create room' })).toBeInViewport({ ratio: 1 });
+    await modal.getByRole('button', { name: 'Create room' }).click();
+    // What was chosen in Settings holds here. The codec is a technical detail, so it is in Stats.
+    const codec = page.getByLabel('Preferred codec');
+    await expect(codec).toHaveCount(0);
+    await page.getByRole('button', { name: 'Quality' }).click();
+    await expect(page.getByRole('switch', { name: 'Adapt to slow connections' })).not.toBeChecked();
+    await page.keyboard.press('Escape');
+    await shareScreen(page);
     await expect(page.getByRole('button', { name: 'Stop sharing' })).toBeVisible();
-    await page.getByRole('button', { name: 'Copy invite' }).click();
-    const field = page.getByLabel('Clipboard blocked', { exact: false });
+    const copy = page.getByRole('button', { name: 'Copy invite link' });
+    await copy.click();
+    const field = page.getByLabel('Text to copy');
     await expect(field).toHaveValue(/\/r\/.+#.+/u);
-    await field.click();
+    await expect(field).toBeFocused();
     expect(await field.evaluate((node: HTMLInputElement) =>
       node.selectionStart === 0 && node.selectionEnd === node.value.length)).toBe(true);
-    await page.getByRole('button', { name: 'Done' }).click();
+    await page.keyboard.press('Escape');
     await expect(field).toHaveCount(0);
+    await expect(copy).toBeFocused();
     const chat = page.getByRole('tab', { name: 'Chat' });
     await chat.focus();
     await page.keyboard.press('ArrowRight');
-    await expect(page.getByRole('tab', { name: 'Diagnostics' })).toBeFocused();
+    await expect(page.getByRole('tab', { name: 'People' })).toBeFocused();
     await page.keyboard.press('End');
-    await expect(page.getByRole('tab', { name: 'Room', exact: true })).toHaveAttribute('aria-selected', 'true');
-    await page.evaluate(() => window.scrollTo(0, 0));
+    await expect(page.getByRole('tab', { name: 'Stats' })).toHaveAttribute('aria-selected', 'true');
+    await expect(codec).toHaveValue('VP8');
     for (const width of [320, 390, 768, 1024, 1200]) {
       await page.setViewportSize({ width, height: 760 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-      await expect(page.getByRole('button', { name: 'Close room', exact: true })).toBeInViewport({ ratio: 1 });
+      await expectTidyBar(page.getByRole('group', { name: 'Sharing controls' }));
+      await expect(page.getByRole('button', { name: 'Stop sharing' })).toBeInViewport({ ratio: 1 });
+      await page.getByRole('button', { name: 'More', exact: true }).click();
+      await expect(page.getByRole('menuitem', { name: 'Close room' })).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press('Escape');
     }
-    await page.getByRole('button', { name: 'Close room', exact: true }).click();
-    await page.getByRole('button', { name: 'Close room now' }).click();
-    await expect(page.getByRole('heading', { name: 'This room has ended' })).toBeVisible();
+    await closeRoom(page);
+  });
+
+  test('closes one layer with each Escape over theatre and gives focus back', async ({ page }) => {
+    await enableSyntheticCapture(page);
+    await openRoom(page);
+    await shareScreen(page);
+    const header = page.getByRole('banner');
+    await page.getByRole('button', { name: 'Theatre' }).click();
+    await expect(header).toHaveCount(0);
+    const quality = page.getByRole('button', { name: 'Quality' });
+    await quality.click();
+    await expect(page.getByRole('dialog', { name: 'Quality' })).toBeVisible();
+    const chat = page.getByRole('button', { name: 'Chat' });
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Quality' })).toHaveCount(0);
+    await expect(quality).toBeFocused();
+    await expect(header).toHaveCount(0);
+    await chat.click();
+    await expect(page.getByPlaceholder('Message the room')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('log')).toHaveCount(0);
+    await expect(chat).toBeFocused();
+    await expect(header).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(header).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Theatre' })).toBeFocused();
+    // Beside the picture the panel stays. Closing it there would take nothing out of the way.
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('log')).toBeVisible();
   });
 
   test('defaults to public admission and connects an invited viewer without approval', async ({ browser, page, baseURL }) => {
     await enableSyntheticCapture(page);
     await page.goto('/welcome');
-    await expect(page.getByRole('button', { name: /Anyone with the link/u })).toHaveAttribute('aria-pressed', 'true');
-    const creationLimit = page.getByRole('spinbutton', { name: /Viewer limit/u });
-    await expect(creationLimit).toHaveValue('10');
-    await expect(creationLimit).toBeDisabled();
-    await page.getByRole('button', { name: 'Open room' }).click();
-    await expect(page.getByText('Ready to share', { exact: true })).toBeVisible();
-    await openRoomTab(page);
-    await expect(page.getByText(/Public link · Expires in/u)).toBeVisible();
-    await page.getByRole('button', { name: 'Share my screen' }).click();
+    await expect(page.getByRole('radio', { name: 'Anyone' })).toBeChecked();
+    // Nobody has to be let in, so the limit is always the largest. Access says it below.
+    await expect(page.getByLabel('Viewer limit')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Create room' }).click();
+    await expect(roomState(page)).toHaveText('Not sharing');
+    const header = page.getByRole('banner');
+    await expect(header.getByText('Only you here')).toBeVisible();
+    await expect(header.getByText(/^\d+h \d+m left$/u)).toBeVisible();
+    await expect(page.getByRole('main').getByText('Anyone with the link can watch.')).toBeVisible();
+    await shareScreen(page);
 
-    const toolbarBounds = await page.locator('.presenter-stage__toolbar').boundingBox();
-    const changeSourceBounds = await page.getByRole('button', { name: 'Change source' }).boundingBox();
-    const codecBounds = await page.getByLabel('Codec').boundingBox();
-    expect(toolbarBounds).not.toBeNull();
-    expect(changeSourceBounds).not.toBeNull();
-    expect(codecBounds).not.toBeNull();
-    expect(changeSourceBounds!.x + changeSourceBounds!.width)
-      .toBeLessThanOrEqual(toolbarBounds!.x + toolbarBounds!.width + 0.5);
-    expect(Math.abs(changeSourceBounds!.height - codecBounds!.height)).toBeLessThanOrEqual(1);
+    const bar = page.getByRole('group', { name: 'Sharing controls' });
+    await expectTidyBar(bar);
+    await expect(bar.getByRole('button', { name: 'Change source' })).toBeInViewport({ ratio: 1 });
+    // Settings stay out of the way until they are asked for.
+    await expect(page.getByRole('switch', { name: 'Share sound' })).toHaveCount(0);
+    const missing = 'Shared without sound. Change the source, and turn on sound in the browser as well.';
+    const note = page.getByRole('main').getByRole('status').filter({ hasText: missing });
+    await expect(note).toBeInViewport({ ratio: 1 });
+    await page.getByRole('main').getByRole('button', { name: 'Dismiss' }).click();
+    await expect(note).toHaveCount(0);
+    await bar.getByRole('button', { name: 'Sound' }).click();
+    await expect(page.getByRole('switch', { name: 'Share sound' })).toBeChecked();
+    await expect(page.getByRole('dialog', { name: 'Sound' }).getByText(missing)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('radiogroup', { name: 'Largest size' })).toHaveCount(0);
+    await bar.getByRole('button', { name: 'Quality' }).click();
+    await expect(page.getByRole('radiogroup', { name: 'Largest size' })).toBeVisible();
+    await expect(page.getByRole('switch', { name: 'Adapt to slow connections' })).toBeChecked();
+    await page.keyboard.press('Escape');
 
-    const invite = await viewerInvite(page, baseURL ?? 'http://127.0.0.1:5173');
+    const invite = await viewerInvite(page, baseURL);
     const viewer = await joinViewer(browser, invite, 'Public Viewer', false);
-    await expectViewerLive(viewer.page);
-    await expect(page.getByText(/received your video/u)).toBeVisible();
-    await expect(page.locator('.room-header__meta')).not.toContainText('waiting');
-    const video = viewer.page.locator('.shared-video');
+    await expectWatching(viewer.page);
+    await expect(roomState(page)).toContainText('Guest is watching');
+    await expect(header.getByText('2 here')).toBeVisible();
+    await expect(page.getByRole('main').getByRole('status').filter({ hasText: '2 here' })).toHaveCount(1);
+    await expect(joinRequests(page)).toHaveCount(0);
+    const picture = viewer.page.getByRole('group', { name: 'Shared screen' });
+    const video = picture.locator('video');
     await video.click();
-    await expect(viewer.page.locator('.video-viewport')).toHaveClass(/video-viewport--pixel/u);
-    await viewer.page.getByRole('tab', { name: 'Chat' }).focus();
+    await expect(picture).toHaveAttribute('data-mode', 'actual');
+    await viewer.page.getByRole('button', { name: 'Chat' }).focus();
     await viewer.page.keyboard.press('f');
-    await expect(viewer.page.locator('.video-viewport')).toHaveClass(/video-viewport--fit/u);
+    await expect(picture).toHaveAttribute('data-mode', 'fit');
     await video.click({ modifiers: ['Shift'] });
-    await expect(page.locator('.viewer-pointer')).toBeVisible();
-    await expect(viewer.page.locator('.viewer-pointer')).toBeVisible();
+    await expect(page.locator('.stage-pointer')).toBeVisible();
+    await expect(viewer.page.locator('.stage-pointer')).toBeVisible();
     const bounds = await video.boundingBox();
     if (!bounds) throw new Error('Missing viewport');
     await viewer.page.keyboard.down('Shift');
@@ -150,35 +253,62 @@ test.describe('Clarity Share browser mesh', () => {
     }
     await viewer.page.mouse.up();
     await viewer.page.keyboard.up('Shift');
-    await expect(page.locator('.presenter-stage__preview polyline')).toHaveCount(1);
-    await expect(viewer.page.locator('.video-viewport polyline')).toHaveCount(1);
-    await page.getByRole('button', { name: 'Pointers on' }).click();
-    await expect(page.locator('.viewer-pointer')).toHaveCount(0);
+    await expect(page.locator('.presenter-preview polyline')).toHaveCount(1);
+    await expect(picture.locator('polyline')).toHaveCount(1);
+    const pointers = page.getByRole('button', { name: 'Pointers' });
+    await expect(pointers).toHaveAttribute('aria-pressed', 'true');
+    await pointers.click();
+    await expect(pointers).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.stage-pointer')).toHaveCount(0);
     await video.click({ modifiers: ['Shift'] });
-    await expect(viewer.page.locator('.viewer-pointer')).toHaveCount(0);
-    await expect(page.locator('.viewer-pointer')).toHaveCount(0);
-    await expect(page.getByLabel('Room limit')).toHaveValue('10');
-    await expect(page.getByRole('heading', { name: "Who's watching" })).toBeVisible();
-    await expect(page.getByText('1 active', { exact: true })).toBeVisible();
-    const publicViewerCard = page.locator('.peer-card').first();
-    await expect(publicViewerCard).toBeVisible();
-    await expect(publicViewerCard).toContainText('Anonymous viewer');
-    await viewer.page.locator('.viewer-controls-zone').hover();
-    await viewer.page.getByRole('button', { name: 'Set viewer name' }).click();
-    await viewer.page.getByLabel('Name shown to presenter').fill('Public Viewer');
+    await expect(viewer.page.locator('.stage-pointer')).toHaveCount(0);
+    await expect(page.locator('.stage-pointer')).toHaveCount(0);
+
+    await choose(page, 'Access');
+    await expect(page.getByLabel('Viewer limit')).toHaveValue('10');
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('button', { name: 'More', exact: true })).toBeFocused();
+    const access = header.getByRole('button', { name: 'Access: Anyone with the link' });
+    await access.click();
+    await expect(page.getByRole('dialog', { name: 'Access' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(access).toBeFocused();
+    const people = await openTab(page, 'People');
+    await expect(people.getByText('Anyone with the link can watch. 1 of 10 places taken.')).toBeVisible();
+    const row = people.locator('.ui-nav-row').nth(1);
+    await expect(row).toContainText('Guest');
+    await expect(row).toContainText('Good connection');
+    await (await openTab(viewer.page, 'People')).getByRole('button', { name: 'Add your name' }).click();
+    await viewer.page.getByLabel('Your name').fill('Public Viewer');
     await viewer.page.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(viewer.page.getByRole('button', { name: 'Edit viewer name' })).toBeVisible();
-    await expect(publicViewerCard).toContainText('Public Viewer');
-    await expect(metricValue(publicViewerCard, 'Codec')).toContainText('video/AV1', { timeout: 10_000 });
-    await expect(metricValue(publicViewerCard, 'Profile')).toHaveText('Text High');
-    await viewer.page.getByRole('tab', { name: 'Diagnostics' }).click();
-    await viewer.page.getByRole('button', { name: 'Data saver' }).click();
-    await expect(metricValue(publicViewerCard, 'Profile')).toHaveText('Text Low', { timeout: 10_000 });
-    await viewer.page.getByRole('button', { name: 'Normal', exact: true }).click();
-    await expect(metricValue(publicViewerCard, 'Profile')).toHaveText('Text High', { timeout: 10_000 });
+    await expect(viewer.page.getByRole('button', { name: 'Change name' })).toBeFocused();
+    await expect(row).toContainText('Public Viewer');
+    // Everything technical is in Stats, and only there.
+    await expect(page.locator('.stat-rows')).toHaveCount(0);
+    const details = (await openTab(page, 'Stats')).getByRole('group').filter({ hasText: 'Public Viewer' });
+    await expect(statValue(details, 'Video codec')).toHaveText('AV1', { timeout: 10_000 });
+    await expect(statValue(details, 'Quality level')).toHaveText('Text, high');
+    const saving = (await openTab(viewer.page, 'Stats')).getByRole('switch', { name: 'Save bandwidth' });
+    await saving.check();
+    await expect(statValue(details, 'Quality level')).toHaveText('Text, low', { timeout: 10_000 });
+    await expect(details.getByText('They turned on Save bandwidth.')).toBeVisible();
+    await saving.uncheck();
+    await expect(statValue(details, 'Quality level')).toHaveText('Text, high', { timeout: 10_000 });
     await expect(page.getByRole('img', { name: /Upload bitrate over the last 30 seconds/u })).toBeVisible();
-    await expect(page.locator('.bitrate-chart__line')).toBeVisible();
-    await expect(page.locator('.pending-list')).toHaveCount(0);
+    await expect(page.locator('.bitrate-graph polyline')).toBeVisible();
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export report' }).click();
+    const saved = await download;
+    expect(saved.suggestedFilename()).toBe('clarity-diagnostics.json');
+    const report = await saved.createReadStream();
+    let json = '';
+    for await (const part of report) json += String(part);
+    expect(JSON.parse(json)).toBeTruthy();
+    expect(json).not.toContain('Public Viewer');
+    expect(json).not.toContain(new URL(invite).hash.slice(1));
+    expect(json).not.toContain(new URL(invite).pathname.split('/').at(-1));
+    await viewer.page.getByRole('button', { name: 'Leave room' }).click();
+    await expect(header.getByText('Only you here')).toBeVisible();
     await viewer.context.close();
   });
 
@@ -186,97 +316,222 @@ test.describe('Clarity Share browser mesh', () => {
     await enableSyntheticCapture(page);
     await page.goto('/welcome');
     await selectApprovalRequired(page);
-    await page.getByRole('button', { name: 'Open room' }).click();
+    await page.getByRole('button', { name: 'Create room' }).click();
     await expect(page).toHaveURL(/\/present\//u);
-    await expect(page.getByText('Ready to share', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Share my screen' }).click();
-    await expect(page.getByText("You're sharing your screen", { exact: true })).toBeVisible();
-    await openRoomTab(page);
+    await expect(roomState(page)).toHaveText('Not sharing');
+    await shareScreen(page);
+    const here = page.getByRole('banner');
 
-    const invite = await viewerInvite(page, baseURL ?? 'http://127.0.0.1:5173');
+    const invite = await viewerInvite(page, baseURL);
     const first = await joinViewer(browser, invite, 'Ada Viewer');
-    await approveViewer(page, 'Ada Viewer');
-    await expectViewerLive(first.page);
+    await letIn(page, 'Ada Viewer');
+    await expectWatching(first.page);
     await expect(first.page).not.toHaveURL(/#/u);
 
-    await first.page.locator('.viewer-controls-zone').hover();
-    await expect(first.page.getByRole('toolbar', { name: 'Viewing controls' })).toBeVisible();
-    await first.page.getByRole('button', { name: 'Fill', exact: true }).click();
-    await expect(first.page.locator('.video-viewport')).toHaveClass(/video-viewport--fill/u);
-    await first.page.getByRole('button', { name: '1:1' }).click();
-    await expect(first.page.locator('.video-viewport')).toHaveClass(/video-viewport--pixel/u);
-    await first.page.getByRole('button', { name: 'Zoom in' }).click();
-    await expect(first.page.locator('.viewer-zoom-control output')).toHaveText('125%');
-    await first.page.getByRole('button', { name: 'Fit', exact: true }).click();
-    await first.page.locator('.viewer-controls-zone').hover();
-    await first.page.getByRole('button', { name: 'Diagnostics' }).click();
-    await expect(first.page.locator('.room-diag')).toBeVisible();
-    await expect(first.page.getByRole('button', { name: 'Enter fullscreen' })).toBeVisible();
+    const controls = first.page.getByRole('group', { name: 'Viewing controls' });
+    const picture = first.page.getByRole('group', { name: 'Shared screen' });
+    await expectTidyBar(controls);
+    await controls.getByRole('button', { name: 'Picture size: Fit' }).click();
+    const sizes = first.page.getByRole('dialog', { name: 'Picture size' });
+    await sizes.getByRole('radio', { name: 'Fill' }).check();
+    await expect(picture).toHaveAttribute('data-mode', 'fill');
+    await sizes.getByRole('radio', { name: 'Actual size' }).check();
+    await expect(picture).toHaveAttribute('data-mode', 'actual');
+    await sizes.getByRole('slider', { name: 'Zoom' }).press('ArrowRight');
+    await expect(controls.getByRole('button', { name: 'Picture size: 125%' })).toBeVisible();
+    await expect(picture.locator('video')).toHaveCSS('width', '3200px');
+    await sizes.getByRole('radio', { name: 'Fit' }).check();
+    await expect(picture).toHaveAttribute('data-mode', 'fit');
+    await first.page.keyboard.press('Escape');
+    await openTab(first.page, 'Stats');
+    await expect(first.page.locator('.stat-rows')).toBeVisible();
+    const full = first.page.getByRole('button', { name: 'Full screen' });
+    await expect(full).toBeVisible();
+    if (await first.page.evaluate(() => document.fullscreenEnabled)) {
+      await full.click();
+      const fullscreen = first.page.locator('.room:fullscreen');
+      await expect(fullscreen).toBeVisible();
+      await expect(full).toHaveAccessibleName('Leave full screen');
+      const toggle = fullscreen.getByRole('button', { name: 'Chat' });
+      await toggle.click();
+      await expect(fullscreen.getByRole('log')).toBeInViewport();
+      await toggle.click();
+      await expect(fullscreen.getByRole('log')).toHaveCount(0);
+      await full.click();
+      await expect(fullscreen).toHaveCount(0);
+    }
 
     const second = await joinViewer(browser, invite, 'Grace Viewer');
-    await approveViewer(page, 'Grace Viewer');
-    await expectViewerLive(second.page);
-    await expectViewerLive(first.page);
+    await letIn(page, 'Grace Viewer');
+    await expectWatching(second.page);
+    await expectWatching(first.page);
 
     await page.getByRole('button', { name: 'Change source' }).click();
-    await expect(page.getByText("You're sharing your screen", { exact: true })).toBeVisible();
-    await expectViewerLive(first.page);
-    await expectViewerLive(second.page);
+    await expectSharing(page);
+    await expectWatching(first.page);
+    await expectWatching(second.page);
 
+    const floats = await first.page.evaluate(() => document.pictureInPictureEnabled);
+    const floating = () => expect.poll(() => first.page.evaluate(() => document.pictureInPictureElement !== null));
+    if (floats) {
+      await first.page.getByRole('button', { name: 'Open in a window' }).click();
+      await floating().toBe(true);
+    }
     await page.getByRole('button', { name: 'Pause', exact: true }).click();
-    await expect(page.locator('#presenter-stage-status')).toHaveText('Sharing paused');
-    await expect(page.getByText('2 active', { exact: true })).toBeVisible();
-    await expect(first.page.locator('.viewer-sharing-paused')).toBeVisible();
-    await expect(second.page.locator('.viewer-sharing-paused')).toBeVisible();
-    await expect(first.page.getByRole('heading', { name: 'The share has ended' })).toHaveCount(0);
-    await expect(second.page.getByRole('heading', { name: 'The share has ended' })).toHaveCount(0);
+    await expect(roomState(page)).toHaveText('Paused');
+    await expect(here.getByText('3 here')).toBeVisible();
+    // Its own window stays, with a few words in the shape of the picture.
+    if (floats) await expectViewerResolution(first.page, 960, 540);
+    for (const viewer of [first, second]) {
+      await expect(stageMessage(viewer.page, 'Sharing is paused')).toBeVisible();
+      await expect(roomState(viewer.page)).toHaveText('');
+      await expect(stageMessage(viewer.page, 'This room has ended')).toHaveCount(0);
+    }
 
     const late = await joinViewer(browser, invite, 'Late Viewer');
-    await approveViewer(page, 'Late Viewer');
-    await expect(late.page.locator('.viewer-sharing-paused')).toBeVisible();
-    await expect(page.getByText('3 active', { exact: true })).toBeVisible();
+    await letIn(page, 'Late Viewer');
+    await expect(stageMessage(late.page, 'Sharing is paused')).toBeVisible();
+    await expect(here.getByText('4 here')).toBeVisible();
 
     await page.getByRole('button', { name: 'Resume sharing' }).click();
-    await expect(page.getByText("You're sharing your screen", { exact: true })).toBeVisible();
+    await expectSharing(page);
     await expectViewerResolution(first.page, 2560, 1440);
     await expectViewerResolution(second.page, 2560, 1440);
     await expectViewerResolution(late.page, 2560, 1440);
-    await expect(late.page.locator('.viewer-sharing-paused')).toHaveCount(0);
+    await expect(stageMessage(late.page, 'Sharing is paused')).toHaveCount(0);
+    if (floats) {
+      await floating().toBe(true);
+      await first.page.getByRole('button', { name: 'Bring back' }).click();
+      await floating().toBe(false);
+      await expectWatching(first.page);
+    }
 
-    const graceCard = page.locator('.peer-card').filter({ hasText: 'Grace Viewer' });
-    await graceCard.getByRole('button', { name: 'Remove viewer' }).click();
-    await expect(second.page.getByRole('heading', { name: 'You were removed' })).toBeVisible();
-    await expectViewerLive(first.page);
+    const people = await openTab(page, 'People');
+    await people.getByText('Grace Viewer').hover();
+    await people.getByRole('button', { name: 'Options for Grace Viewer' }).click();
+    await page.getByRole('menuitem', { name: 'Remove' }).click();
+    const question = page.getByRole('dialog', { name: 'Remove Grace Viewer?' });
+    await expect(question.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await question.getByRole('button', { name: 'Remove' }).click();
+    await expect(stageMessage(second.page, 'You were removed')).toBeVisible();
+    await expectWatching(first.page);
 
-    await page.getByRole('button', { name: 'Close room', exact: true }).click();
-    await page.getByRole('button', { name: 'Close room now' }).click();
-    await expect(first.page.getByRole('heading', { name: 'The share has ended' })).toBeVisible();
-    await expect(late.page.getByRole('heading', { name: 'The share has ended' })).toBeVisible();
+    await closeRoom(page);
+    for (const viewer of [first, late]) {
+      await expect(stageMessage(viewer.page, 'This room has ended')).toBeVisible();
+      await expect(viewer.page.locator('video')).toHaveCount(0);
+    }
 
     await first.context.close();
     await second.context.close();
     await late.context.close();
   });
 
+  test('leads back into a room that was left, from any tab, or closes it from there', async ({ browser, page, baseURL }) => {
+    await enableSyntheticCapture(page);
+    await openRoom(page);
+    await shareScreen(page);
+    const viewer = await browser.newPage();
+    await viewer.goto(await viewerInvite(page, baseURL));
+    await expectWatching(viewer);
+    const wayBack = (tab: Page) => tab.getByRole('region', { name: 'Happening now' });
+
+    await choose(page, 'Leave room');
+    await page.getByRole('dialog', { name: 'Leave your room?' }).getByRole('button', { name: 'Leave room' }).click();
+    await expect(wayBack(page)).toContainText(/Your room is still open.*It closes in \d+ seconds without you\./u);
+    await page.reload();
+    const other = await page.context().newPage();
+    await other.goto('/');
+    await expect(wayBack(page)).toBeVisible();
+    await wayBack(other).getByRole('link', { name: 'Go back to your room' }).click();
+    await expect(roomState(other)).toHaveText('Not sharing');
+    await expect(wayBack(page)).toHaveCount(0);
+
+    // A tab that is closed leaves the room as well.
+    await other.close();
+    await wayBack(page).getByRole('button', { name: 'Close room' }).click();
+    await expect(wayBack(page)).toHaveCount(0);
+    await expect(stageMessage(viewer, 'This room has ended')).toBeVisible();
+    await viewer.close();
+  });
+
+  test('has a room in one tab at a time, and leads back to it once that one is gone', async ({ page }) => {
+    await enableSyntheticCapture(page);
+    await openRoom(page);
+    await shareScreen(page);
+    const other = await page.context().newPage();
+    await other.goto(page.url());
+    await expect(roomState(other)).toHaveText('Not sharing');
+    await expect(stageMessage(page, 'Your room moved to another tab')).toBeVisible();
+    await page.getByRole('button', { name: 'Use this tab' }).click();
+    await expect(roomState(page)).toHaveText('Not sharing');
+    await expect(stageMessage(other, 'Your room moved to another tab')).toBeVisible();
+
+    // The tab without the room goes away, and nothing is left to come back to.
+    const wayBack = other.getByRole('region', { name: 'Happening now' });
+    await other.goto('/welcome');
+    await expect(other.getByRole('button', { name: 'Create room' })).toBeVisible();
+    await expect(wayBack).toHaveCount(0);
+    await page.close();
+    await expect(wayBack).toContainText('Your room is still open');
+    await wayBack.getByRole('button', { name: 'Close room' }).click();
+    await expect(wayBack).toHaveCount(0);
+  });
+
   test('relays chat between peers over the data channel while the room is idle', async ({ browser, page, baseURL }) => {
     await enableSyntheticCapture(page);
-    await page.goto('/welcome');
-    await page.getByRole('button', { name: 'Open room' }).click();
-    await expect(page.getByText('Ready to share', { exact: true })).toBeVisible();
+    await openRoom(page);
 
-    const invite = await viewerInvite(page, baseURL ?? 'http://127.0.0.1:5173');
+    const invite = await viewerInvite(page, baseURL);
     const first = await joinViewer(browser, invite, 'First Viewer', false);
     const second = await joinViewer(browser, invite, 'Second Viewer', false);
-    await expect(first.page.getByText('Nobody is sharing right now. Chat stays open.')).toBeVisible({ timeout: 15_000 });
-    await expect(second.page.getByText('Nobody is sharing right now. Chat stays open.')).toBeVisible({ timeout: 15_000 });
+    for (const viewer of [first, second]) {
+      await expect(stageMessage(viewer.page, 'Waiting for the presenter to share')).toBeVisible({ timeout: 15_000 });
+    }
 
+    // On a middling window the chat lies over the stage, so it waits behind its button.
+    await first.page.setViewportSize({ width: 1024, height: 700 });
+    const toggle = first.page.getByRole('button', { name: 'Chat' });
+    await expect(toggle).toHaveCount(1);
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    await expect(first.page.getByRole('log')).toHaveCount(0);
     await page.getByPlaceholder('Message the room').fill('hello from the presenter');
     await page.getByPlaceholder('Message the room').press('Enter');
-    await expect(first.page.getByText('hello from the presenter')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText('Everyone here sees this. Nothing is saved.')).toBeVisible();
+    await expect(toggle).toContainText('1 unread', { timeout: 15_000 });
+    await toggle.click();
+    await expect(toggle).not.toContainText('unread');
+    await expect(first.page.getByText('hello from the presenter')).toBeVisible();
     await expect(second.page.getByText('hello from the presenter')).toBeVisible();
+    const composer = first.page.getByPlaceholder('Message the room');
+    await composer.fill('unsent');
+    await toggle.click();
+    await expect(composer).toHaveCount(0);
 
-    await first.page.getByPlaceholder('Message the room').fill('hi from a viewer');
-    await first.page.getByPlaceholder('Message the room').press('Enter');
+    // A phone shows it under the stage from the start, also with the keyboard open.
+    await first.page.setViewportSize({ width: 390, height: 844 });
+    await expect(toggle).toHaveCount(0);
+    await expect(composer).toBeInViewport({ ratio: 1 });
+    await expect(composer).toHaveValue('unsent');
+    await first.page.setViewportSize({ width: 390, height: 440 });
+    await expect(composer).toBeInViewport({ ratio: 1 });
+    expect((await first.page.locator('.room-stage').boundingBox())!.height).toBeGreaterThan(90);
+
+    // The draft goes along into theatre and back.
+    await first.page.setViewportSize({ width: 1024, height: 700 });
+    await shareScreen(page);
+    await expectWatching(first.page);
+    await first.page.getByRole('button', { name: 'Theatre' }).click();
+    await expect(composer).toHaveCount(0);
+    await toggle.click();
+    await expect(composer).toHaveValue('unsent');
+    await first.page.getByRole('button', { name: 'Close panel' }).click();
+    await first.page.getByRole('button', { name: 'Theatre' }).click();
+    await toggle.click();
+    await expect(composer).toHaveValue('unsent');
+
+    await composer.fill('hi from a viewer');
+    await composer.press('Enter');
     await expect(page.getByText('hi from a viewer')).toBeVisible({ timeout: 15_000 });
     await expect(second.page.getByText('hi from a viewer')).toBeVisible({ timeout: 15_000 });
 
@@ -288,9 +543,9 @@ test.describe('Clarity Share browser mesh', () => {
     await enableSyntheticCapture(page);
     await page.goto('/welcome');
     await selectApprovalRequired(page);
-    await page.getByRole('button', { name: 'Open room' }).click();
-    await expect(page.getByText('Ready to share', { exact: true })).toBeVisible();
-    const invite = await viewerInvite(page, baseURL ?? 'http://127.0.0.1:5173');
+    await page.getByRole('button', { name: 'Create room' }).click();
+    await expect(roomState(page)).toHaveText('Not sharing');
+    const invite = await viewerInvite(page, baseURL);
     const parsedInvite = new URL(invite);
     expect(parsedInvite.search).toBe('');
     expect(parsedInvite.hash.length).toBeGreaterThan(20);
@@ -299,41 +554,43 @@ test.describe('Clarity Share browser mesh', () => {
     for (const name of ['One', 'Two', 'Three', 'Four']) {
       const viewer = await joinViewer(browser, invite, `Viewer ${name}`);
       viewers.push(viewer);
-      await approveViewer(page, `Viewer ${name}`);
-      await expect(viewer.page.getByText('Negotiating secure media…', { exact: true })).toBeVisible();
+      await letIn(page, `Viewer ${name}`);
+      await expect(stageMessage(viewer.page, 'Waiting for the presenter to share')).toBeVisible();
     }
     const fifth = await joinViewer(browser, invite, 'Viewer Five');
     viewers.push(fifth);
-    const pendingPrompt = page.locator('.join-prompt').filter({ hasText: 'Viewer Five' });
-    await expect(pendingPrompt.getByRole('button', { name: 'Approve' })).toBeDisabled();
-    await openRoomTab(page);
-    await expect(page.getByText('4 of 4 slots used', { exact: true })).toBeVisible();
+    const requests = joinRequests(page);
+    await expect(requests.getByRole('button', { name: 'Let in Viewer Five' })).toBeDisabled();
+    await expect((await openTab(page, 'People')).getByText(/4 of 4 places taken\.$/u)).toBeVisible();
+
+    // The request says how to make room, and then there is room.
+    await requests.getByRole('button', { name: 'Change limit' }).click();
+    await page.getByLabel('Viewer limit').selectOption('5');
+    await expect(page.getByText('4 of 5 places taken.', { exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await letIn(page, 'Viewer Five');
+    await expect(stageMessage(fifth.page, 'Waiting for the presenter to share')).toBeVisible();
+    await expect(requests).toHaveCount(0);
 
     for (const viewer of viewers) await viewer.context.close();
   });
 });
 
-async function enableSyntheticCapture(page: Page): Promise<void> {
-  await page.addInitScript(() => {
-    window.sessionStorage.setItem('clarity:test:synthetic-capture', 'enabled');
-  });
-}
-
-async function openRoomTab(page: Page): Promise<void> {
-  await page.getByRole('tab', { name: 'Room', exact: true }).click();
-}
-
-async function viewerInvite(presenter: Page, baseURL: string): Promise<string> {
-  const roomId = new URL(presenter.url()).pathname.split('/').at(-1);
-  if (!roomId) throw new Error('Presenter room id is missing.');
-  const invite = await presenter.evaluate((id) =>
-    window.sessionStorage.getItem(`clarity:room:${id}:viewer-url`), roomId);
-  if (!invite) throw new Error('Viewer invitation is missing.');
-  const parsed = new URL(invite);
-  const testOrigin = new URL(baseURL);
-  parsed.protocol = testOrigin.protocol;
-  parsed.host = testOrigin.host;
-  return parsed.toString();
+/** Every control is all there, in one row, and none covers another. */
+async function expectTidyBar(bar: Locator): Promise<void> {
+  await expect.poll(() => bar.evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    let end = box.left;
+    const buttons = [...node.querySelectorAll('button')];
+    const misplaced = buttons.filter((button) => {
+      const at = button.getBoundingClientRect();
+      const fits = at.left >= end - 0.5 && at.top >= box.top - 0.5 &&
+        at.bottom <= box.bottom + 0.5 && at.right <= box.right + 0.5;
+      end = at.right;
+      return !fits;
+    });
+    return { some: buttons.length > 2, misplaced: misplaced.map((button) => button.ariaLabel ?? button.textContent) };
+  })).toEqual({ some: true, misplaced: [] });
 }
 
 async function joinViewer(
@@ -347,33 +604,19 @@ async function joinViewer(
   await page.goto(invite);
   await expect(page).not.toHaveURL(/#/u);
   if (requiresApproval) {
-    await page.getByLabel('Display name optional').fill(name);
-    await page.getByRole('button', { name: 'Join room' }).click();
-    await expect(page.getByRole('heading', { name: 'Waiting for the presenter' })).toBeVisible();
+    await askToJoin(page, name);
+    await expect(stageMessage(page, 'Waiting to be let in')).toBeVisible();
   } else {
-    await expect(page.getByLabel('Display name optional')).toHaveCount(0);
+    await expect(page.getByLabel('Your name')).toHaveCount(0);
   }
   return { context, page, name };
 }
 
 async function selectApprovalRequired(page: Page): Promise<void> {
-  await page.getByRole('button', { name: /Ask me first/u }).click();
-  await expect(page.getByRole('button', { name: /Ask me first/u })).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByRole('spinbutton', { name: /Viewer limit/u })).toHaveValue('4');
-  await expect(page.getByRole('spinbutton', { name: /Viewer limit/u })).toBeEnabled();
-}
-
-async function approveViewer(presenter: Page, name: string): Promise<void> {
-  const prompt = presenter.locator('.join-prompt').filter({ hasText: name });
-  await expect(prompt).toBeVisible();
-  await prompt.getByRole('button', { name: 'Approve' }).click();
-}
-
-async function expectViewerLive(page: Page): Promise<void> {
-  await expect.poll(async () => page.locator('video').evaluate((video) => {
-    const element = video as HTMLVideoElement;
-    return element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && element.videoWidth > 0;
-  })).toBe(true);
+  await page.getByRole('radio', { name: 'Ask me first' }).check();
+  await expect(page.getByRole('radio', { name: 'Ask me first' })).toBeChecked();
+  await expect(page.getByLabel('Viewer limit')).toHaveValue('4');
+  await expect(page.getByLabel('Viewer limit')).toBeEnabled();
 }
 
 async function expectViewerResolution(page: Page, width: number, height: number): Promise<void> {
@@ -381,8 +624,4 @@ async function expectViewerResolution(page: Page, width: number, height: number)
     const element = video as HTMLVideoElement;
     return [element.videoWidth, element.videoHeight];
   })).toEqual([width, height]);
-}
-
-function metricValue(card: Locator, label: string): Locator {
-  return card.locator('.metric-grid > div').filter({ hasText: label }).locator('dd');
 }

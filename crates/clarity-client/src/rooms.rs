@@ -1,5 +1,13 @@
-use clarity_protocol::{ApiError, CreateRoomRequest, CreateRoomResponse, RoomAccessPolicy};
+use std::time::Duration;
+
+use clarity_protocol::{
+    ApiError, ClientMessage, CreateRoomRequest, CreateRoomResponse, PROTOCOL_VERSION,
+    RoomAccessPolicy, ServerMessage,
+};
+use secrecy::SecretString;
 use url::Url;
+
+use crate::signaling::{SignalingClient, SignalingEvent, new_request_id};
 
 #[derive(Debug, Clone)]
 pub struct RoomOptions {
@@ -85,6 +93,42 @@ pub async fn create_room(
         .json::<CreateRoomResponse>()
         .await
         .map_err(|error| RoomError::Unreachable(error.to_string()))
+}
+
+/// Closes a room that no session of its presenter runs any more. One that the
+/// server doesn't know any more is as good as closed. While the server can't
+/// be reached this goes on trying for as long as it `stays` open without that.
+pub async fn close_room(
+    server: &Url,
+    room_id: String,
+    presenter_secret: &SecretString,
+    stays: Duration,
+) -> Result<(), RoomError> {
+    let endpoints = server_endpoints(server)?;
+    let (signaling, mut events) =
+        SignalingClient::connect_presenter(endpoints, room_id, presenter_secret);
+    // It waits there until the server has let this connection in.
+    signaling.send(ClientMessage::RoomClose {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: new_request_id(),
+    });
+    let over = async {
+        while let Some(event) = events.recv().await {
+            if let SignalingEvent::Message(message) = event
+                && matches!(
+                    *message,
+                    ServerMessage::RoomClosed { .. }
+                        | ServerMessage::RoomExpired { .. }
+                        | ServerMessage::AuthFailed { .. }
+                )
+            {
+                break;
+            }
+        }
+    };
+    let over = tokio::time::timeout(stays, over).await;
+    signaling.disconnect(false);
+    over.map_err(|_| RoomError::Unreachable("no answer in time".to_owned()))
 }
 
 #[cfg(test)]
