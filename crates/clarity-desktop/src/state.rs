@@ -1543,6 +1543,8 @@ impl AppState {
 
     /// Replaces the session, dropping (and so leaving) the old one.
     pub fn set_session(&mut self, session: Session) {
+        #[cfg(windows)]
+        self.tray.sounds.room_changed();
         self.stage_fit = StageFit::Fit;
         self.session = session;
         self.room.restart();

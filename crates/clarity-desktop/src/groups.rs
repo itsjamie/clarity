@@ -1844,6 +1844,26 @@ impl Groups {
         self.voice.status()
     }
 
+    /// A call can come back deafened. Wait until its worker has told us.
+    #[cfg(windows)]
+    pub fn quiet_for_notifications(&self) -> Option<&'static str> {
+        if self.chats.hear() || self.recording().is_some() {
+            return Some("Silent while you record.");
+        }
+        match self.voice {
+            group_voice::Call::In(phase, _) if phase.deafened() => Some("Silent while deafened."),
+            group_voice::Call::In(phase, _) if !phase.connected() => {
+                Some("Silent while the call connects.")
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn notification_output(audio: &Audio) -> clarity_client::voice::VoiceOutput {
+        voice_setup::routes(audio).1
+    }
+
     #[cfg(windows)]
     pub fn control_call(&mut self, action: CallAction) {
         self.voice.control(action);

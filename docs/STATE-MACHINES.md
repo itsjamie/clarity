@@ -246,7 +246,7 @@ Settings was opened from. Back and Esc return there once.
 - Only one app can have a shortcut. A refused one is tried again every ten seconds, and at once when the binding changes, so Clarity takes over by itself when the other app quits. The refusal says whether another app has it.
 - `Press` is what a press does now: `Share | Copy | Wait | Refuse(why)`. It shares in a new room, or in the open one once nothing is shared there. While something is shared or paused, it copies the invite again. While the press before is still at work it adds nothing, because that one says how it went. Whatever else is in the way a notice says: a question open in the window, a room that you watch, a server that can't be reached, or a room that is busy with something else. During a group call it brings the window to the front and asks, like every other start.
 - `Awaits` is what a press that shares still waits for: `Nothing | Share | Sound(since)`. Once its share is on, it waits for the first measurement of the sound that goes along, two seconds at most. Then it copies the invite, and the notice says who can watch and what they get. So the notice never promises sound that nobody hears. While the server is out of reach nobody could join: a notice says that once, and the press goes on waiting.
-- Whatever somebody decides in the window meanwhile, such as another source or Stop, takes the place of the press. A room that can't be opened or a capture that fails ends it too, and then a notice says so. Every press that comes to nothing has the sound for a failure.
+- Whatever somebody decides in the window meanwhile, such as another source or Stop, takes the place of the press. A room that can't be opened or a capture that fails ends it too, and then a notice says so. The copy result or failure travels with the notice so it follows the same sound preference as other notifications.
 
 **Closing the window and quitting: `Exit`** (`closing.rs`)
 - States: `Stays | Leaves`. `Leaves` is terminal, and the only state that lets the window go.
@@ -391,6 +391,13 @@ A screen looks and works the same in a room and in a call. `screen_tools.rs` has
 - `Alone` means that nobody asks any more. The next one rings, but not sooner than a minute after the last time, so nobody can keep a computer ringing by asking over and over.
 - The window in front of you and another room lead back to `Quiet`.
 - Like the notice for new messages it has fixed words, because others may see the desktop, too. **Somebody asks to join my room** under Settings > Notifications turns it off.
+
+**Windows notification sounds** ([`Sounds`](../crates/clarity-desktop/src/notification_sound.rs))
+- `Silent | Ready | Waiting(alert, deadline, reply) | Playing(alert, deadline, speakers, player) | PreviewFailed`. No terminal state. It starts `Silent`. Allowing sound brings it to `Ready`. **Off**, deafen, a call still connecting, a silent room being watched, recording and sharing the full output mix return it to `Silent`, retiring any reply or player.
+- An existing alert or **Preview** takes `Ready` to `Waiting`. The tray sends visual notices as before, with Windows audio disabled. Only a notice Windows accepted can ask for a sound. The Shell must allow notifications, as must the notification mode and app setting where available. **Preview** is a local playback request and sends no notice.
+- Each request has a private reply channel. A worker reads an embedded clip. Only the current reply within one second can start `Playing`, on the selected call speakers. Refusal, a lost reply, timeout or a disabled alert returns to `Ready`. A change of speakers retires the player. Replacing a room retires its sounds, including a late answer for its doorbell. Unrelated alerts keep their turn.
+- `Playing` holds the player for two seconds from the start, then returns to `Ready`. Additional sounds during either wait are dropped. Visual notices, message subscriptions and the room's doorbell keep their own rules. Nothing replays on resume.
+- A successful **Preview** returns to `Ready` as soon as the player ends. If it fails or times out, `PreviewFailed` explains the problem in Settings. It accepts a retry or a new alert just like `Ready`.
 
 **Color emoji: `SystemFont`** (`color_emoji.rs`)
 - `Reading | Ready(font) | Missing`. A thread reads the emoji font of the system at the start, so no frame waits for the file. It answers once, and the answer is final.

@@ -1424,6 +1424,47 @@ fn a_setting_that_was_not_saved_says_so_on_every_page_until_it_is() {
     assert!(saved.settings.always_relay);
 }
 
+#[cfg(windows)]
+#[test]
+fn notification_sound_levels_persist_without_changing_which_notices_arrive() {
+    use clarity_identity::{GroupAlerts, NotificationSounds};
+    let mut bench = app_settings("Notifications");
+    let (tray, said) = crate::tray::Tray::overheard();
+    bench.state().tray = tray;
+    bench.state().set_group_alerts(GroupAlerts::Quiet);
+    bench.settle();
+    assert_eq!(bench.get("Soft").on, Some(true));
+    assert!(bench.get("Preview").enabled);
+    bench.focus_and_enter("Normal");
+    assert_eq!(bench.get("Normal").on, Some(true));
+    let saved = Store::open_in(bench.state().store.dir()).unwrap().settings;
+    assert_eq!(saved.notification_sounds, NotificationSounds::Normal);
+    assert_eq!(saved.group_alerts, GroupAlerts::Quiet);
+    bench.click("Preview");
+    bench.settle();
+    assert!(bench.state().tray.sounds.busy());
+    assert!(!bench.get("Preview").enabled);
+    assert!(said().is_empty(), "preview never posts a notice");
+    bench.click("Off");
+    bench.settle();
+    assert_eq!(bench.get("Off").on, Some(true));
+    assert!(!bench.state().tray.sounds.busy());
+    assert!(!bench.get("Preview").enabled);
+    let saved = Store::open_in(bench.state().store.dir()).unwrap().settings;
+    assert_eq!(saved.notification_sounds, NotificationSounds::Off);
+    assert_eq!(saved.group_alerts, GroupAlerts::Quiet);
+    assert!(saved.notify_requests);
+    bench.state.app.tell(Notice::Request);
+    assert_eq!(said(), [Notice::Request.words()]);
+    assert!(!bench.state().tray.sounds.busy());
+    bench.click("Soft");
+    bench.settle();
+    assert!(bench.get("Preview").enabled);
+    bench.state.app.tell(Notice::Request);
+    assert!(bench.state().tray.sounds.busy());
+    assert_eq!(said(), [Notice::Request.words()]);
+}
+
 #[test]
 fn paused_notifications_are_resumed_or_turned_off() {
     use clarity_identity::GroupAlerts::{Enabled, Off, Quiet};

@@ -1835,6 +1835,115 @@ fn a_press_while_the_one_before_is_at_work_shares_nothing_else() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn notification_sounds_follow_listening_and_capture_without_unmuting_anything() {
+    use crate::{host::RoomSound, presenter::AudioScope};
+    let silent = |bench: &Bench<Window>| {
+        let app = &bench.state.app;
+        crate::notification_sound::quiet(&app.state, &app.groups).is_some()
+    };
+    for (scene, quiet) in [
+        ("call", false), // The microphone starts muted, the speakers do not.
+        ("call-deafened", true),
+        ("call-joining", true),
+        ("call-reconnecting", true),
+        ("record-running", true),
+        ("record-look", false),
+    ] {
+        let mut bench = window(NORMAL);
+        bench.scene(&format!("groups.{scene}"));
+        assert_eq!(silent(&bench), quiet, "{scene}");
+    }
+    let mut bench = window(NORMAL);
+    bench.watch("live");
+    for volume in [Volume::Muted(80), Volume::Playing(0), Volume::Dragging(0)] {
+        bench.watching().volume = volume;
+        assert!(silent(&bench));
+        crate::notification_sound::preview(
+            &mut bench.state.app.state,
+            &bench.state.app.groups,
+            &bench.ctx,
+        );
+        assert!(!bench.state().tray.sounds.busy());
+        assert_eq!(bench.watching().volume, volume);
+    }
+    bench.watching().volume = Volume::Playing(20);
+    assert!(!silent(&bench));
+    let _told = bench.host("live");
+    let Session::Hosting { link, view } = &mut bench.state().session else {
+        unreachable!()
+    };
+    link.audio_scope = AudioScope::All;
+    view.sound = RoomSound::default();
+    assert!(silent(&bench), "the notice would go to the audience");
+    bench.hosting().sound = RoomSound::Off;
+    assert!(!silent(&bench), "sharing only a picture");
+    let Session::Hosting { link, view } = &mut bench.state().session else {
+        unreachable!()
+    };
+    link.audio_scope = AudioScope::Filtered;
+    view.sound = RoomSound::default();
+    assert!(
+        !silent(&bench),
+        "Clarity is excluded from application capture"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn notification_sounds_coalesce_without_swallowing_tray_notices() {
+    use crate::notification_sound::{self, Alert, Sounds};
+    let mut bench = window(NORMAL);
+    let _told = bench.host("live");
+    let (tray, said) = crate::tray::Tray::overheard();
+    let app = &mut bench.state.app;
+    let ctx = &bench.ctx;
+    app.state.tray = tray;
+    app.state.store.settings.notify_viewers = true;
+    notification_sound::sync(&mut app.state, &app.groups);
+    crate::tray::pump(&mut app.state, &mut app.groups, ctx);
+    assert!(matches!(
+        app.state.tray.sounds,
+        Sounds::Waiting {
+            alert: Alert::Joined,
+            ..
+        }
+    ));
+    let Session::Hosting { view, .. } = &mut app.state.session else {
+        unreachable!()
+    };
+    view.viewers.clear();
+    crate::tray::pump(&mut app.state, &mut app.groups, ctx);
+    assert!(matches!(
+        app.state.tray.sounds,
+        Sounds::Waiting {
+            alert: Alert::Joined,
+            ..
+        }
+    ));
+    assert_eq!(
+        said(),
+        ["A viewer joined your room.", "A viewer left your room."]
+    );
+    notification_sound::drive(&mut app.state, &app.groups, ctx);
+    assert!(matches!(app.state.tray.sounds, Sounds::Ready));
+    app.state.store.settings.group_alerts = clarity_identity::GroupAlerts::Enabled;
+    app.tell(Notice::Messages);
+    assert!(matches!(
+        app.state.tray.sounds,
+        Sounds::Waiting {
+            alert: Alert::Notice(Notice::Messages),
+            ..
+        }
+    ));
+    app.state
+        .set_group_alerts(clarity_identity::GroupAlerts::Quiet);
+    notification_sound::drive(&mut app.state, &app.groups, ctx);
+    assert!(!app.state.tray.sounds.busy());
+    assert_eq!(said(), [Notice::Messages.words()]);
+}
+
 /// Whoever presses it looks at another app.
 #[cfg(windows)]
 #[test]

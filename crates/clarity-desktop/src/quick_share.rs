@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 use clarity_protocol::SharingState;
 use windows_sys::Win32::{
     Foundation::ERROR_HOTKEY_ALREADY_REGISTERED,
-    System::{Diagnostics::Debug::MessageBeep, Threading::GetCurrentThreadId},
+    System::Threading::GetCurrentThreadId,
     UI::{
         Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
         },
         WindowsAndMessaging::{
-            GetForegroundWindow, GetMessageW, MB_ICONEXCLAMATION, MB_OK, MSG, PM_NOREMOVE,
-            PeekMessageW, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
+            GetForegroundWindow, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+            WM_HOTKEY, WM_QUIT,
         },
     },
 };
@@ -256,27 +256,15 @@ impl Awaits {
     }
 }
 
-/// Copies the link, with the sound for how that went. Returns whether it worked.
+/// The tray gives the result and its sound together.
 pub fn copy_invite(url: &str) -> bool {
-    let copied = made_up()
+    made_up()
         || arboard::Clipboard::new()
             .and_then(|mut clipboard| clipboard.set_text(url))
-            .is_ok();
-    sound(copied);
-    copied
+            .is_ok()
 }
 
-/// Says how a press went to whoever looks at another app.
-pub fn sound(worked: bool) {
-    let sound = if worked { MB_OK } else { MB_ICONEXCLAMATION };
-    if !made_up() {
-        // SAFETY: this only plays a sound of the system.
-        unsafe { MessageBeep(sound) };
-    }
-}
-
-/// Tests, and whoever tries a debug build this way, must leave the clipboard and the speakers of
-/// this computer alone.
+/// Tests and trial builds leave the clipboard alone.
 fn made_up() -> bool {
     cfg!(test) || crate::trial()
 }

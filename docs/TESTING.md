@@ -314,6 +314,27 @@ until the socket has received both the handoff and a subsequent post.
 The first frame must request one alert. Check actual notification delivery,
 suppression and lock-screen visibility separately on installed clients.
 
+The Windows notification sound tests use a disposable profile and silent
+speakers. They exercise the controls, late replies, suppression and playback
+of all four embedded clips. They never post a desktop notice.
+
+```sh
+cargo test --locked -p clarity-desktop --bin clarity-gui -- notification_sound the_first_frame_notice
+cargo test --locked -p clarity-identity notification_volume
+```
+
+For an audible check on a disposable Windows desktop, select a known
+output under **Voice and audio**. In **Notifications**, preview **Soft**
+and **Normal**. **Off** should disable **Preview** and keep visual alerts,
+including Quick Share results. With sound on, minimize Clarity, ask to
+join its room and send a burst of matching messages a few seconds later.
+Expect a distinct doorbell and one message sound. Check that **Pause**,
+a muted conversation and a focused conversation at the latest message
+produce no message sound. Try a pinned friend's live notification with
+no extra Windows chime. Repeat with Do Not Disturb on, then while
+deafened and while sharing the whole computer's sound. Automatic cues
+should stay silent and there should be no catch-up sound afterwards.
+
 Use an unlocked Windows desktop with Explorer running and notifications
 allowed for the tray checks. The menu test invokes the real popup via
 Windows accessibility and verifies that **Notify me of new messages** pauses

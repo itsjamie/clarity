@@ -372,6 +372,17 @@ Choose **Pause** there to disconnect the alert subscription until you choose
 same with **Notify me of new messages**. Turning **New messages** off hides that
 menu item.
 
+On Windows, **Notification sounds** sets the level on this device. Choose
+**Soft** (the default), **Normal** or **Off**. **Preview** plays the short
+message sound on your call speakers. **Off** keeps the visual notices.
+Changing the level leaves **New messages**, **Pause** and each conversation's
+bell alone. A burst of notices plays one sound.
+
+Clarity stays silent while you are deafened, a call connects, a room you
+watch is muted or turned down to zero, you record a message or you share
+all computer sound. Muting just your microphone still lets you listen.
+Automatic sounds also check whether Windows is accepting notifications.
+
 The notices about rooms have switches of their own on the same page. **Somebody
 asks to join my room** starts on, because people wait for your answer. It says
 so once while you are not looking at Clarity, and not more than once a minute.

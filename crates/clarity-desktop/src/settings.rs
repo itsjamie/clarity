@@ -317,6 +317,8 @@ fn appearance(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 }
 
 fn notifications(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: &mut Groups) {
+    #[cfg(windows)]
+    notification_sounds(ui, pal, state, groups);
     settings_group(ui, pal, Some("Rooms"), |ui| {
         let prefs = &mut state.store.settings;
         let notices = [
@@ -375,7 +377,7 @@ fn notifications(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups:
                 GroupAlerts::Quiet => Some((paused, "Resume", GroupAlerts::Enabled)),
             };
             if let Some((row, label, other)) = other {
-                let row = row.sub("This device stays quiet until you resume.");
+                let row = row.sub("Message notifications stay paused until you resume.");
                 let button = Button::neutral(label);
                 if row.show(ui, pal, |ui| button.show(ui, pal).clicked()) {
                     next = Some(other);
@@ -390,6 +392,37 @@ fn notifications(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups:
         state.set_group_alerts(next);
     }
     groups.notification_choices(ui, pal, &state.store);
+}
+
+#[cfg(windows)]
+fn notification_sounds(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: &Groups) {
+    use clarity_identity::NotificationSounds::{Normal, Off, Soft};
+    let options = [(Off, "Off"), (Soft, "Soft"), (Normal, "Normal")];
+    let level = state.store.settings.notification_sounds;
+    let title = "Notification sounds";
+    let quiet = crate::notification_sound::quiet(state, groups);
+    let sub = match state.tray.sounds {
+        crate::notification_sound::Sounds::PreviewFailed => {
+            "Couldn't play the preview. Check Voice and audio."
+        }
+        _ => quiet.unwrap_or("Alerts and Quick Share use your call speakers."),
+    };
+    let ready = quiet.is_none() && !state.tray.sounds.busy();
+    let (picked, preview) = settings_group(ui, pal, None, |ui| {
+        settings_row(ui, pal, title, sub, |ui| {
+            let picked = segmented(ui, pal, title, &options, level);
+            let preview = Button::neutral("Preview").enabled(ready).show(ui, pal);
+            (picked, preview.clicked())
+        })
+    });
+    if let Some(level) = picked {
+        state.store.settings.notification_sounds = level;
+        crate::notification_sound::sync(state, groups);
+        state.save_settings();
+    }
+    if preview {
+        crate::notification_sound::preview(state, groups, ui.ctx());
+    }
 }
 
 /// A switch over a saved setting. True when it changed.
@@ -893,6 +926,8 @@ fn video(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: &Groups
         Some("Not during a room or a call.")
     } else {
         let busy = groups.uses_media();
+        #[cfg(windows)]
+        let busy = busy || state.tray.sounds.busy();
         busy.then_some("Not while you record or play something.")
     };
     let (mut moved, mut again) = (None, false);

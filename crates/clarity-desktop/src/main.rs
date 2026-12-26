@@ -37,6 +37,8 @@ mod main_window;
 mod message_parts;
 mod names;
 mod notice;
+#[cfg(windows)]
+mod notification_sound;
 mod onboarding;
 mod page;
 mod palette;
@@ -788,8 +790,9 @@ impl ClarityApp {
         match Press::now(&self.state) {
             Press::Wait => {}
             Press::Refuse(why) => {
-                quick_share::sound(false);
-                self.state.tray.notify(why.into());
+                self.state
+                    .tray
+                    .alert(why.into(), notification_sound::Alert::Failed);
             }
             Press::Copy => {
                 if let Session::Hosting { link, view } = &mut self.state.session {
@@ -858,16 +861,22 @@ impl ClarityApp {
     }
 
     /// Nobody sees the screen of whoever shared it in a room or a call. The window says so, too.
-    fn share_over(&self, ctx: &egui::Context, how: Notice) {
+    fn share_over(&mut self, ctx: &egui::Context, how: Notice) {
         if !notice::in_front(ctx) {
             self.tell(how);
         }
     }
 
     /// Says something outside the window.
-    fn tell(&self, notice: Notice) {
+    fn tell(&mut self, notice: Notice) {
         #[cfg(windows)]
-        self.state.tray.notify(notice.words().into());
+        {
+            notification_sound::sync(&mut self.state, &self.groups);
+            self.state.tray.alert(
+                notice.words().into(),
+                notification_sound::Alert::Notice(notice),
+            );
+        }
         #[cfg(target_os = "linux")]
         if let Some(rt) = &self.runtime {
             rt.spawn(notice.send());
@@ -975,6 +984,8 @@ impl eframe::App for ClarityApp {
         // Apply a queued Pause before polling unread changes on this frame.
         #[cfg(windows)]
         tray::pump(&mut self.state, &mut self.groups, ctx);
+        #[cfg(windows)]
+        notification_sound::drive(&mut self.state, &self.groups, ctx);
         if !self.offline
             && let Some(rt) = self.runtime.as_ref()
             && self

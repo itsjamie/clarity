@@ -1,0 +1,395 @@
+//! A sound belongs to one Windows notice. Only the app, which knows whether
+//! we still want it, starts the player.
+use crate::{
+    groups::Groups,
+    host::{RoomSound, Share},
+    notice::Notice,
+    presenter::AudioScope,
+    state::{AppState, Session},
+};
+use clarity_client::{
+    FrameSink,
+    clip::{Clip, Player, PlayerState},
+};
+use clarity_identity::{GroupAlerts, NotificationSounds, Settings, SoundDevice};
+use clarity_protocol::SharingState;
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot::{self, error::TryRecvError};
+use windows::UI::Notifications::{
+    NotificationSetting, ToastNotificationManager, ToastNotificationMode,
+};
+use windows_sys::Win32::UI::Shell::{
+    QUERY_USER_NOTIFICATION_STATE, QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState,
+};
+
+/// No names, message text or links go to the player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alert {
+    Notice(Notice),
+    FriendLive,
+    Joined,
+    Left,
+    FirstFrame,
+    Copied,
+    Failed,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cue {
+    Message,
+    Request,
+    Arrival,
+    Departure,
+}
+
+impl Alert {
+    fn cue(self) -> Cue {
+        match self {
+            Self::Notice(Notice::Messages) | Self::Preview => Cue::Message,
+            Self::Notice(Notice::Request) => Cue::Request,
+            Self::FriendLive
+            | Self::Joined
+            | Self::FirstFrame
+            | Self::Copied
+            | Self::Notice(Notice::Recorded) => Cue::Arrival,
+            Self::Left
+            | Self::Failed
+            | Self::Notice(Notice::SourceGone | Notice::ShareEnded | Notice::NotRecorded) => {
+                Cue::Departure
+            }
+        }
+    }
+
+    /// The notice already passed its own filter. Its switch can change
+    /// while the tray is busy, including a Pause from the tray menu.
+    fn wanted(self, settings: &Settings) -> bool {
+        match self {
+            Self::Notice(Notice::Messages) => settings.group_alerts == GroupAlerts::Enabled,
+            Self::Notice(Notice::Request) => settings.notify_requests,
+            Self::FriendLive => settings.notify_favorites,
+            Self::Joined | Self::Left => settings.notify_viewers,
+            Self::FirstFrame => settings.notify_first_frame,
+            Self::Notice(_) | Self::Copied | Self::Failed | Self::Preview => true,
+        }
+    }
+}
+
+impl Cue {
+    fn read(self) -> Option<Clip> {
+        let bytes: &[u8] = match self {
+            Self::Message => include_bytes!("../assets/sounds/message.webm"),
+            Self::Request => include_bytes!("../assets/sounds/request.webm"),
+            Self::Arrival => include_bytes!("../assets/sounds/arrival.webm"),
+            Self::Departure => include_bytes!("../assets/sounds/departure.webm"),
+        };
+        Clip::read(bytes.to_vec()).ok()
+    }
+}
+
+/// The tray may have a menu open. A sound that late would be misleading.
+const FRESH: Duration = Duration::from_secs(1);
+const BETWEEN: Duration = Duration::from_secs(2);
+
+/// A ticket is private to the notice that asked for it. Losing the receiver
+/// retires it, even if a later notice asks for the very same sound.
+pub(crate) struct Request {
+    alert: Alert,
+    reply: oneshot::Sender<Clip>,
+}
+
+impl Request {
+    /// The tray reports whether Windows accepted the visual notice. Preview
+    /// is an explicit playback command and has no associated notification.
+    pub fn delivered(self, accepted: bool, ctx: &egui::Context) {
+        if self.reply.is_closed() {
+            return;
+        }
+        if !accepted || (self.alert != Alert::Preview && !windows_allows_sound()) {
+            drop(self);
+            ctx.request_repaint();
+            return;
+        }
+        // Initializing GStreamer or waiting for a plugin scan must never
+        // hold up the menu, particularly Mute and Stop sharing.
+        let wake = ctx.clone();
+        let worker = std::thread::Builder::new().name("notification-sound".into());
+        if worker
+            .spawn(move || {
+                let Request { reply, alert } = self;
+                if let Some(clip) = alert.cue().read() {
+                    let _ = reply.send(clip);
+                } else {
+                    drop(reply);
+                }
+                wake.request_repaint();
+            })
+            .is_err()
+        {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn windows_allows_sound() -> bool {
+    let mut state = 0;
+    // SAFETY: the Shell writes one notification state into this local.
+    let result = unsafe { SHQueryUserNotificationState(&mut state) };
+    if result != 0 {
+        return false;
+    }
+    // Older Windows versions have no NotificationMode. An unpackaged
+    // executable may have a tray icon but no app-specific toast notifier.
+    let mode = ToastNotificationManager::GetDefault().and_then(|user| user.NotificationMode());
+    let setting = ToastNotificationManager::CreateToastNotifier().and_then(|app| app.Setting());
+    permitted(
+        state,
+        mode.map_err(|e| e.code()),
+        setting.map_err(|e| e.code()),
+    )
+}
+
+fn permitted(
+    state: QUERY_USER_NOTIFICATION_STATE,
+    mode: Result<ToastNotificationMode, windows::core::HRESULT>,
+    setting: Result<NotificationSetting, windows::core::HRESULT>,
+) -> bool {
+    // The API being unavailable differs from Windows denying permission.
+    fn allows<T: PartialEq>(reply: Result<T, windows::core::HRESULT>, enabled: T) -> bool {
+        match reply {
+            Ok(value) => value == enabled,
+            Err(error) => error.0 != windows_sys::Win32::Foundation::E_ACCESSDENIED,
+        }
+    }
+    state == QUNS_ACCEPTS_NOTIFICATIONS
+        && allows(mode, ToastNotificationMode::Unrestricted)
+        && allows(setting, NotificationSetting::Enabled)
+}
+
+/// Never feed a cue to someone recording or sharing the entire output mix.
+pub(crate) fn quiet(state: &AppState, groups: &Groups) -> Option<&'static str> {
+    if state.store.settings.notification_sounds == NotificationSounds::Off {
+        return Some("Alerts and Quick Share are silent.");
+    }
+    if let Some(why) = groups.quiet_for_notifications() {
+        return Some(why);
+    }
+    match &state.session {
+        Session::Watching { view, .. } if !view.ended() && view.volume.silent() => {
+            Some("Silent while the room is muted.")
+        }
+        Session::Hosting { link, view }
+            if link.audio_scope == AudioScope::All
+                && view.sound != RoomSound::Off
+                && view.open().is_some_and(|open| {
+                    open.share.sharing() == SharingState::Live
+                        || matches!(open.share, Share::Starting { .. })
+                }) =>
+        {
+            Some("Silent while you share all computer sound.")
+        }
+        _ => None,
+    }
+}
+
+/// One sound at a time for this device, with no backlog.
+///
+/// * Silent at first and whenever output is suppressed. Listening makes it Ready.
+/// * Ready accepts one alert, entering Waiting with its own reply channel.
+/// * Waiting accepts only that reply within FRESH. A clip starts Playing,
+///   a refusal, timeout or cancellation returns to Ready.
+/// * Playing keeps the player through the quiet interval, then returns to Ready.
+///   Extra alerts in either occupied state are discarded, never deferred.
+/// * A preview returns to Ready as soon as it ends. A timeout, missing clip
+///   or failed preview leads to PreviewFailed, which accepts a retry or any
+///   other alert just like Ready. Automatic alerts never show errors.
+/// * Muting retires the reply or player immediately. Choosing other speakers
+///   retires the old player. Replacing a room retires its sounds, leaving
+///   unrelated alerts alone. No terminal state.
+#[derive(Default)]
+pub(crate) enum Sounds<P = Player> {
+    #[default]
+    Silent,
+    Ready,
+    PreviewFailed,
+    Waiting {
+        alert: Alert,
+        until: Instant,
+        answer: oneshot::Receiver<Clip>,
+    },
+    Playing {
+        alert: Alert,
+        until: Instant,
+        speakers: Option<SoundDevice>,
+        player: P,
+    },
+}
+
+impl<P> Sounds<P> {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Waiting { .. } | Self::Playing { .. })
+    }
+
+    fn failed(alert: Alert) -> Self {
+        match alert {
+            Alert::Preview => Self::PreviewFailed,
+            _ => Self::Ready,
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if let Self::Waiting { until, alert, .. } | Self::Playing { until, alert, .. } = self
+            && now >= *until
+        {
+            *self = Self::failed(*alert);
+        }
+    }
+
+    pub fn room_changed(&mut self) {
+        if let Self::Waiting { alert, .. } | Self::Playing { alert, .. } = self
+            && matches!(
+                alert,
+                Alert::Joined
+                    | Alert::Left
+                    | Alert::FirstFrame
+                    | Alert::Copied
+                    | Alert::Failed
+                    | Alert::Notice(Notice::Request | Notice::SourceGone | Notice::ShareEnded)
+            )
+        {
+            *self = Self::Ready;
+        }
+    }
+
+    fn follow(&mut self, quiet: bool, settings: &Settings, now: Instant) {
+        self.expire(now);
+        match self {
+            _ if quiet => *self = Self::Silent,
+            Self::Silent => *self = Self::Ready,
+            Self::Playing { speakers, .. } if *speakers != settings.audio.speakers => {
+                *self = Self::Ready;
+            }
+            Self::Waiting { alert, .. } | Self::Playing { alert, .. }
+                if !alert.wanted(settings) =>
+            {
+                *self = Self::Ready;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn request(&mut self, alert: Alert, now: Instant) -> Option<Request> {
+        self.expire(now);
+        if !matches!(self, Self::Ready | Self::PreviewFailed) {
+            return None;
+        }
+        let (reply, answer) = oneshot::channel();
+        *self = Self::Waiting {
+            alert,
+            until: now + FRESH,
+            answer,
+        };
+        Some(Request { alert, reply })
+    }
+
+    fn answered(&mut self, result: Option<P>, settings: &Settings, now: Instant) {
+        if let Self::Waiting { alert, .. } = *self {
+            *self = match result {
+                Some(player) => Self::Playing {
+                    alert,
+                    until: now + BETWEEN,
+                    speakers: settings.audio.speakers.clone(),
+                    player,
+                },
+                None => Self::failed(alert),
+            };
+        }
+    }
+
+    fn preview_result(&mut self, result: PlayerState) {
+        if let Self::Playing {
+            alert: Alert::Preview,
+            ..
+        } = self
+        {
+            match result {
+                PlayerState::Ended => *self = Self::Ready,
+                PlayerState::Failed(_) => *self = Self::PreviewFailed,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A notice can report the end of a recording or share on the same frame
+/// that playing a sound becomes safe again.
+pub(crate) fn sync(state: &mut AppState, groups: &Groups) {
+    let now = Instant::now();
+    let silent = quiet(state, groups).is_some();
+    let sounds = &mut state.tray.sounds;
+    if let Sounds::Playing {
+        alert: Alert::Preview,
+        player,
+        ..
+    } = sounds
+    {
+        let result = player.state();
+        sounds.preview_result(result);
+    }
+    sounds.follow(silent, &state.store.settings, now);
+}
+
+pub(crate) fn preview(state: &mut AppState, groups: &Groups, ctx: &egui::Context) {
+    sync(state, groups);
+    if let Some(request) = state.tray.sounds.request(Alert::Preview, Instant::now()) {
+        request.delivered(true, ctx);
+    }
+}
+
+/// Run after the tray menu, including Pause. Only the current receiver
+/// can start a player, and its output is chosen at that moment.
+pub(crate) fn drive(state: &mut AppState, groups: &Groups, ctx: &egui::Context) {
+    sync(state, groups);
+    let now = Instant::now();
+    let settings = &state.store.settings;
+    let sounds = &mut state.tray.sounds;
+    if let Sounds::Waiting {
+        alert,
+        answer,
+        until,
+    } = sounds
+    {
+        let result = match answer.try_recv() {
+            Ok(clip) => {
+                let output = Groups::notification_output(&settings.audio);
+                let wake = (*alert == Alert::Preview).then(|| ctx.clone());
+                let player = Player::new(clip, output, FrameSink::default(), move || {
+                    if let Some(ctx) = &wake {
+                        ctx.request_repaint();
+                    }
+                });
+                let gain = match settings.notification_sounds {
+                    NotificationSounds::Off => 0.0,
+                    NotificationSounds::Soft => 0.5,
+                    NotificationSounds::Normal => 1.0,
+                };
+                player.set_volume(gain);
+                player.play();
+                Some(player)
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+                return;
+            }
+            Err(TryRecvError::Closed) => None,
+        };
+        sounds.answered(result, settings, now);
+    }
+    if let Sounds::Playing { until, .. } = sounds {
+        ctx.request_repaint_after(until.saturating_duration_since(now));
+    }
+}
+
+#[cfg(test)]
+#[path = "notification_sound_test.rs"]
+mod tests;

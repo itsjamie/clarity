@@ -41,7 +41,7 @@ use crate::share_check::Gap;
 use crate::state::{ChatOrigin, JoinRequest, RoomCountdown, ViewerCard, push_chat_message};
 use crate::ui::Motion;
 #[cfg(windows)]
-use crate::{quick_share::Awaits, state::UNREACHABLE};
+use crate::{notification_sound::Alert, quick_share::Awaits, state::UNREACHABLE};
 
 /// The capture the presenter shares: the portal picker normally, a synthetic
 /// pattern behind `CLARITY_PRESENT_SYNTHETIC` (dev/screenshot aid).
@@ -208,7 +208,7 @@ pub struct PresenterLink {
     #[cfg(windows)]
     pub notify_first_frame: bool,
     #[cfg(windows)]
-    pub feedback: Option<String>,
+    pub feedback: Option<(Alert, String)>,
     pub source_label: String,
     /// The self-preview sink the broadcast writes captured frames into.
     frames: FrameSink,
@@ -260,7 +260,8 @@ impl PresenterLink {
         let copied = crate::quick_share::copy_invite(&open.viewer_url);
         let audience = (!view.offline()).then(|| audience(self.access_policy));
         let what = (open.share.sharing(), &*along, &*self.source_label);
-        self.feedback = Some(copy_receipt(copied, audience.as_deref(), what));
+        let alert = if copied { Alert::Copied } else { Alert::Failed };
+        self.feedback = Some((alert, copy_receipt(copied, audience.as_deref(), what)));
     }
 
     /// Says that a press of Quick Share worked, once others can join and it is known what they
@@ -286,8 +287,7 @@ impl PresenterLink {
     #[cfg(windows)]
     fn press_delayed(&mut self, words: &str) {
         if self.awaits != Awaits::Nothing {
-            crate::quick_share::sound(false);
-            self.feedback = Some(words.to_owned());
+            self.feedback = Some((Alert::Failed, words.to_owned()));
         }
     }
 
@@ -571,8 +571,9 @@ impl PresenterLink {
                             #[cfg(windows)]
                             {
                                 self.feedback = self.feedback.take().or_else(|| {
-                                    self.notify_first_frame
-                                        .then(|| format!("{name} can see your screen"))
+                                    self.notify_first_frame.then(|| {
+                                        (Alert::FirstFrame, format!("{name} can see your screen"))
+                                    })
                                 });
                             }
                         }
@@ -1230,7 +1231,7 @@ mod tests {
             let (mut link, _told, mut view) = pressed(&runtime, &ctx);
             events.into_iter().for_each(|event| link.receive(event));
             link.pump(&ctx, &mut view);
-            assert_eq!(link.feedback.take().as_deref(), Some(words));
+            assert_eq!(link.feedback.take(), Some((Alert::Failed, words.into())));
             // Whatever fails in the window later is told there.
             link.receive(failed());
             link.pump(&ctx, &mut view);
@@ -1273,13 +1274,13 @@ mod tests {
         const SHARED: &str = "Use the tray icon to stop. You're sharing Display 1.";
         let along = "Sound from your apps goes along, except Discord.";
         let words = format!("{LINK} {along} {SHARED}");
-        assert_eq!(link.feedback.take(), Some(words));
+        assert_eq!(link.feedback.take(), Some((Alert::Copied, words)));
         // The next press says what is true by then.
         link.receive(plays(&[], 1));
         link.pump(&ctx, &mut view);
         assert_eq!(link.feedback, None, "one press, one notice");
         link.copy(&view);
-        let silent = Some(format!("{LINK} {SHARED}"));
+        let silent = Some((Alert::Copied, format!("{LINK} {SHARED}")));
         assert_eq!(link.feedback.take(), silent, "what plays can't be shared");
         view.sound = RoomSound::Off;
         link.copy(&view);
@@ -1317,14 +1318,14 @@ mod tests {
         let none = clarity_client::OutgoingAudio::Unavailable("no sound device".into());
         link.receive(Event::Audio(none));
         link.pump(&ctx, &mut view);
-        assert_eq!(link.feedback.as_deref(), Some(SHARED));
+        assert_eq!(link.feedback, Some((Alert::Copied, SHARED.into())));
 
         // This computer doesn't say what plays.
         let (mut link, _told, mut view) = shares();
         let moment = Instant::now().checked_sub(Awaits::MOMENT);
         link.awaits = Awaits::Sound(moment.expect("this computer runs for longer"));
         link.pump(&ctx, &mut view);
-        assert_eq!(link.feedback.as_deref(), Some(SHARED));
+        assert_eq!(link.feedback, Some((Alert::Copied, SHARED.into())));
     }
 
     #[cfg(windows)]
@@ -1340,13 +1341,14 @@ mod tests {
         };
         assert_eq!(hears(&mut link, opened()), None);
         let lost = hears(&mut link, Event::Reconnecting(true));
-        assert_eq!(lost.as_deref(), Some(UNREACHABLE));
+        assert_eq!(lost, Some((Alert::Failed, UNREACHABLE.into())));
         let again = hears(&mut link, Event::Reconnecting(true));
         assert_eq!(again, None, "it is still away");
         for event in [Event::Sharing(SharingState::Live), plays(&["Halo"], 0)] {
             assert_eq!(hears(&mut link, event), None);
         }
-        let shared = hears(&mut link, Event::Reconnecting(false)).expect("a notice");
+        let (alert, shared) = hears(&mut link, Event::Reconnecting(false)).expect("a notice");
+        assert_eq!(alert, Alert::Copied);
         assert!(shared.starts_with("Invite link copied. Anyone with the link can watch."));
 
         // Whoever wants the link gets it, and hears that it leads nowhere yet.
@@ -1354,7 +1356,7 @@ mod tests {
         assert_eq!(lost, None, "that press was answered");
         link.copy(&view);
         let words = format!("Invite link copied. {UNREACHABLE}");
-        assert_eq!(link.feedback, Some(words));
+        assert_eq!(link.feedback, Some((Alert::Copied, words)));
     }
 
     #[test]
@@ -1476,6 +1478,36 @@ mod tests {
             ..PresenterConfig::from_settings(&settings)
         });
         assert_eq!(view.stage(), HostStage::Starting);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_first_frame_notice_carries_one_sound_only_when_enabled() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let ctx = egui::Context::default();
+        for enabled in [true, false] {
+            let (mut link, _told) =
+                PresenterLink::channels(runtime.handle(), &ctx, CaptureProfile::Text);
+            link.notify_first_frame = enabled;
+            let mut view = PresenterView::creating(12_000);
+            link.receive(opened());
+            link.receive(Event::Sharing(SharingState::Live));
+            link.receive(Event::ViewerJoined {
+                peer_id: "p1".into(),
+                name: Some("Mara".into()),
+                friend_code: None,
+            });
+            for first in [true, false] {
+                link.receive(Event::Stage {
+                    peer_id: "p1".into(),
+                    signal: clarity_protocol::StageSignal::FirstFrame,
+                });
+                link.pump(&ctx, &mut view);
+                let expected = (enabled && first)
+                    .then(|| (Alert::FirstFrame, "Mara can see your screen".into()));
+                assert_eq!(link.feedback.take(), expected);
+            }
+        }
     }
 
     #[test]

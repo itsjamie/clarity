@@ -2,6 +2,7 @@
 //! or group call that opened the menu so a late selection cannot stop a
 //! replacement.
 use crate::groups::{CallAction, CallStatus, Groups, Microphone};
+use crate::notification_sound::{Alert, Request, Sounds};
 use crate::state::{AppState, Session};
 use clarity_identity::GroupAlerts;
 use clarity_protocol::SharingState;
@@ -378,9 +379,9 @@ impl Owner {
         }
     }
 
-    pub fn notify(&self, message: &str) {
+    fn notify(&self, message: &str) -> bool {
         if self.owner.is_null() {
-            return;
+            return false;
         }
         let mut data = self.data();
         data.uFlags = NIF_INFO;
@@ -388,9 +389,7 @@ impl Owner {
         copy(&mut data.szInfoTitle, crate::APP);
         copy(&mut data.szInfo, message);
         // SAFETY: notification data is initialized and valid for this call.
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
     }
 
     fn sync(&mut self, ctx: &egui::Context, shown: Shown) {
@@ -493,16 +492,18 @@ enum Update {
     Observe(std::sync::mpsc::Sender<interactive::Event>),
     Alerts(GroupAlerts),
     Shown(Shown),
-    Notify(String),
+    Notify(String, Option<Request>),
     Live {
         name: String,
         code: String,
         room: String,
+        sound: Option<Request>,
     },
 }
 
 #[derive(Default)]
 pub struct Tray {
+    pub(crate) sounds: Sounds,
     alerts: GroupAlerts,
     attendance: Attendance,
     last: Option<Shown>,
@@ -547,21 +548,32 @@ impl Worker {
                                     }
                                     Update::Alerts(mode) => ALERTS.set(mode),
                                     Update::Shown(shown) => owner.sync(&ctx, shown),
-                                    Update::Notify(message) => owner.notify(&message),
-                                    Update::Live { name, code, room } => {
-                                        if live_toast(
+                                    Update::Notify(message, sound) => {
+                                        let accepted = owner.notify(&message);
+                                        if let Some(sound) = sound {
+                                            sound.delivered(accepted, &ctx);
+                                        }
+                                    }
+                                    Update::Live {
+                                        name,
+                                        code,
+                                        room,
+                                        sound,
+                                    } => {
+                                        let accepted = live_toast(
                                             &name,
                                             code,
                                             room,
                                             sender.clone(),
                                             ctx.clone(),
                                         )
-                                        .is_err()
-                                        {
-                                            owner.notify(&format!(
+                                        .is_ok()
+                                            || owner.notify(&format!(
                                                 "{name} started sharing. Open {} to join.",
                                                 crate::APP
                                             ));
+                                        if let Some(sound) = sound {
+                                            sound.delivered(accepted, &ctx);
                                         }
                                     }
                                 }
@@ -586,7 +598,7 @@ impl Worker {
     }
 
     fn send(&self, update: Update) {
-        if self.updates.send(update).is_ok() {
+        if self.updates.send(update).is_ok() && self.window != 0 {
             // SAFETY: the window belongs to the worker and the message carries no pointers.
             unsafe {
                 PostMessageW(self.window as HWND, UPDATE, 0, 0);
@@ -596,6 +608,9 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        if self.window == 0 {
+            return;
+        }
         // SAFETY: no pointers are passed. Closing the menu allows the owner thread to exit.
         unsafe {
             PostMessageW(self.window as HWND, WM_CANCELMODE, 0, 0);
@@ -670,7 +685,7 @@ fn live_toast(
     // Windows sees the local display label only. The activation handler keeps
     // the room identity in memory and never serializes an invitation link.
     let xml = XmlDocument::new()?;
-    xml.LoadXml(windows::core::h!(r#"<toast><visual><binding template="ToastGeneric"><text></text><text>Click to join</text></binding></visual></toast>"#))?;
+    xml.LoadXml(windows::core::h!(r#"<toast><visual><binding template="ToastGeneric"><text></text><text>Click to join</text></binding></visual><audio silent="true"/></toast>"#))?;
     xml.GetElementsByTagName(windows::core::h!("text"))?
         .Item(0)?
         .SetInnerText(&format!("{name} started sharing").into())?;
@@ -691,35 +706,51 @@ impl Tray {
     #[cfg(test)]
     pub(crate) fn overheard() -> (Self, impl Fn() -> Vec<String>) {
         let (updates, told) = std::sync::mpsc::channel();
+        let (owner, actions) = std::sync::mpsc::channel();
         let worker = Worker {
             window: 0,
             updates,
-            actions: std::sync::mpsc::channel().1,
+            actions,
         };
         let tray = Self {
             worker: Some(worker),
             ..Self::default()
         };
         let words = |update| match update {
-            Update::Notify(words) => Some(words),
+            Update::Notify(words, _) => Some(words),
             _ => None,
         };
-        (tray, move || told.try_iter().filter_map(words).collect())
+        (tray, move || {
+            // Keep the stand-in connected across pumps. A lost icon would
+            // otherwise show the real window and start another worker.
+            let _ = &owner;
+            told.try_iter().filter_map(words).collect()
+        })
     }
 
-    pub fn friend_live(&self, name: &str, code: &str, room: &str) {
+    pub fn friend_live(&mut self, name: &str, code: &str, room: &str) {
         if let Some(worker) = &self.worker {
             worker.send(Update::Live {
                 name: name.into(),
                 code: code.into(),
                 room: room.into(),
+                sound: self
+                    .sounds
+                    .request(Alert::FriendLive, std::time::Instant::now()),
             });
         }
     }
 
     pub fn notify(&self, message: String) {
         if let Some(worker) = &self.worker {
-            worker.send(Update::Notify(message));
+            worker.send(Update::Notify(message, None));
+        }
+    }
+
+    pub fn alert(&mut self, message: String, alert: Alert) {
+        if let Some(worker) = &self.worker {
+            let sound = self.sounds.request(alert, std::time::Instant::now());
+            worker.send(Update::Notify(message, sound));
         }
     }
 
@@ -794,8 +825,8 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
         }
         if state.store.settings.notify_viewers {
             match change {
-                Change::Joined => tray.notify("A viewer joined your room.".into()),
-                Change::Left => tray.notify("A viewer left your room.".into()),
+                Change::Joined => tray.alert("A viewer joined your room.".into(), Alert::Joined),
+                Change::Left => tray.alert("A viewer left your room.".into(), Alert::Left),
                 _ => {}
             }
         }
@@ -808,9 +839,9 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
         worker.send(Update::Alerts(tray.alerts));
     }
     if let Session::Hosting { link, .. } = &mut state.session
-        && let Some(msg) = link.feedback.take()
+        && let Some((alert, msg)) = link.feedback.take()
     {
-        worker.send(Update::Notify(msg));
+        worker.send(Update::Notify(msg, tray.sounds.request(alert, now)));
     }
     let (shown, id) = match worker.actions.try_recv() {
         Ok(Action::Unavailable) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -901,6 +932,7 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
         (Snapshot::Room(..), TOOLBAR_REFUSED) => worker.send(Update::Notify(
             "Windows would show the floating controls to your viewers. Use the tray icon instead."
                 .into(),
+            None,
         )),
         _ => {}
     }

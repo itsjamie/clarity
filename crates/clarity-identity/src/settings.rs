@@ -41,6 +41,16 @@ pub enum GroupAlerts {
     Quiet,
 }
 
+/// The level of desktop notifications on this device. Choosing a level
+/// never subscribes the user to a notification.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationSounds {
+    Off,
+    #[default]
+    Soft,
+    Normal,
+}
+
 /// The groups account this device uses when it is not its own: one that
 /// gave this device access, or one that was recovered here. It counts only
 /// for this server and this device. All three are public, and the server
@@ -144,6 +154,7 @@ pub struct Settings {
     pub notify_viewers: bool,
     /// Somebody asks to come into the user's room while its window is not in front of them.
     pub notify_requests: bool,
+    pub notification_sounds: NotificationSounds,
     /// The emoji that stand beside a message, at most [`QUICK_REACTIONS`] of them.
     #[serde(deserialize_with = "quick_reactions")]
     pub quick_reactions: Vec<String>,
@@ -234,6 +245,7 @@ impl Default for Settings {
             notify_favorites: false,
             notify_viewers: false,
             notify_requests: true,
+            notification_sounds: NotificationSounds::default(),
             quick_reactions: ["👍", "❤️", "😂"].map(str::to_owned).to_vec(),
             recent_emoji: Vec::new(),
             play_gifs: true,
@@ -433,6 +445,31 @@ mod tests {
             let loaded: Settings =
                 serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
             assert_eq!(loaded.group_alerts, mode);
+        }
+    }
+
+    #[test]
+    fn notification_volume_survives_restart_without_enabling_messages() {
+        use NotificationSounds::*;
+        for level in [Off, Soft, Normal] {
+            let prefs = Settings {
+                notification_sounds: level,
+                notify_requests: false,
+                ..Settings::default()
+            };
+            let saved = serde_json::to_vec(&prefs).unwrap();
+            let loaded: Settings = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(loaded.notification_sounds, level);
+            assert_eq!(loaded.group_alerts, GroupAlerts::Off);
+            assert!(!loaded.notify_requests);
+        }
+        for old in [
+            r#"{"group_alerts":"Quiet"}"#,
+            r#"{"group_alerts":"Quiet","notification_sounds":"Unknown"}"#,
+        ] {
+            let loaded: Settings = readable(serde_json::from_str(old).unwrap());
+            assert_eq!(loaded.notification_sounds, Soft);
+            assert_eq!(loaded.group_alerts, GroupAlerts::Quiet);
         }
     }
 
