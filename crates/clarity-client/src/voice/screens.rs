@@ -1,8 +1,7 @@
 use super::{Duration, Instant, Roster, ScreenQuality, ScreenStats, VoicePeer, lk};
 use clarity_media::FrameSink;
+pub use clarity_protocol::SCREEN_WATCH_LIMIT as WATCH_LIMIT;
 use std::sync::Arc;
-
-pub const WATCH_LIMIT: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RefreshAttempt {
@@ -855,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn two_view_limit_and_late_stop_cannot_retire_a_reopened_screen() {
+    fn four_view_limit_includes_pauses_and_late_stop_cannot_retire_a_reopened_screen() {
         let mut roster = Roster {
             catalog: Default::default(),
             local: "local".into(),
@@ -867,13 +866,17 @@ mod tests {
                 .update(vec![
                     a.clone(),
                     participant("bob", "two"),
-                    participant("cara", "three")
+                    participant("cara", "three"),
+                    participant("dan", "four"),
+                    participant("eve", "five"),
                 ])
                 .is_empty()
         );
         let first = roster.peer("alice").unwrap().clone();
         let second = roster.peer("bob").unwrap().clone();
         let third = roster.peer("cara").unwrap().clone();
+        let fourth = roster.peer("dan").unwrap().clone();
+        let fifth = roster.peer("eve").unwrap().clone();
         assert_eq!(roster.watch(&first, true).as_deref(), Some("one"));
         assert!(roster.watch(&first, true).is_none());
         let active = roster.peer("alice").unwrap().clone();
@@ -886,15 +889,21 @@ mod tests {
             RemoteScreen::Watching { paused: true, .. }
         ));
         assert_eq!(roster.watch(&second, true).as_deref(), Some("two"));
-        assert!(roster.watch(&third, true).is_none());
+        assert_eq!(roster.watch(&third, true).as_deref(), Some("three"));
+        assert_eq!(roster.watch(&fourth, true).as_deref(), Some("four"));
+        assert!(roster.watch(&fifth, true).is_none());
+        a.tracks[0].muted = false;
+        roster.update(vec![a.clone()]);
+        assert_eq!(roster.screens().len(), 4);
+        assert!(roster.watch(&fifth, true).is_none());
         assert_eq!(roster.watch(&active, false).as_deref(), Some("one"));
         assert!(roster.watch(&first, true).is_some());
         assert!(roster.watch(&active, false).is_none());
         a.tracks[0].sid = "new".into();
         roster.update(vec![a.clone()]);
         assert!(roster.watch(&first, true).is_none());
-        assert_eq!(roster.screens().len(), 1);
-        assert!(roster.watch(&third, true).is_some());
+        assert_eq!(roster.screens().len(), 3);
+        assert!(roster.watch(&fifth, true).is_some());
         a.tracks.clear();
         roster.update(vec![a]);
         assert!(matches!(
@@ -904,7 +913,7 @@ mod tests {
         let mut left = participant("bob", "two");
         left.state = lk::participant_info::State::Disconnected.into();
         roster.update(vec![left]);
-        assert_eq!(roster.screens().len(), 1);
+        assert_eq!(roster.screens().len(), 3);
         assert!(roster.watch(&second, true).is_none());
     }
 }

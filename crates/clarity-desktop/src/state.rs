@@ -598,9 +598,16 @@ pub enum SessionStart {
     Call { group: String, channel: String },
     /// Close the window for good, see [`Exit`](crate::closing::Exit).
     Quit,
+    /// Quit through the same leave questions, then install and reopen.
+    #[cfg(any(windows, test))]
+    Update,
 }
 
 impl SessionStart {
+    pub fn quits(&self) -> bool {
+        matches!(self.as_start(false), Start::Quit { .. })
+    }
+
     fn as_start(&self, recording: bool) -> Start<'_> {
         match self {
             Self::Open | Self::Back(_) => Start::Open,
@@ -609,6 +616,8 @@ impl SessionStart {
             Self::Join(url) => Start::Join(url),
             Self::Call { group, channel } => Start::Call { group, channel },
             Self::Quit => Start::Quit { recording },
+            #[cfg(any(windows, test))]
+            Self::Update => Start::Quit { recording },
         }
     }
 
@@ -622,7 +631,9 @@ impl SessionStart {
 
 /// The start in progress. Every entry point goes through here: Home, the
 /// sidebar, the palette, the Create and Join dialogs, a friend's Join, the
-/// Quick Share shortcut, the tray and voice channels. So does quitting.
+/// Quick Share shortcut, the tray and voice channels. So do quitting and
+/// restarting for an update. Only a confirmed Update carries that intent
+/// to the app loop. Cancelling the question drops it like any other start.
 ///
 /// ```text
 /// any              --ask s-->                       Asked(s)        the latest request wins
@@ -1153,6 +1164,8 @@ impl RoomExpiry {
 
 pub struct AppState {
     pub codecs: crate::settings::CodecScan,
+    #[cfg(any(windows, test))]
+    pub updates: crate::updates::Updates,
     #[cfg(windows)]
     pub tray: crate::tray::Tray,
     pub mode: Mode,
@@ -1458,6 +1471,8 @@ impl AppState {
             #[cfg(windows)]
             startup: crate::startup::Startup::Stale(None),
             codecs: crate::settings::CodecScan::Idle,
+            #[cfg(any(windows, test))]
+            updates: crate::updates::Updates::new(),
             #[cfg(windows)]
             tray: crate::tray::Tray::default(),
             new_room_access: store.settings.room_access,
@@ -1611,7 +1626,7 @@ impl AppState {
     /// goes on. Quitting doesn't wait for a server that is away: without its
     /// presenter the room ends there by itself.
     pub fn waits_for_room(&self) -> bool {
-        let quits = matches!(self.starting, Starting::Agreed(_, SessionStart::Quit));
+        let quits = matches!(&self.starting, Starting::Agreed(_, start) if start.quits());
         let room = self.session.hosting();
         !quits || room.is_some_and(|room| room.open().is_some() && !room.offline())
     }

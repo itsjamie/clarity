@@ -72,6 +72,11 @@ export class VoiceEngine {
     this.#playback.selectOutput(preferences.output);
   }
 
+  get #deafened() {
+    const mic = this.#state.kind === 'connected' ? this.#state.mic : undefined;
+    return mic?.kind === 'deafened' || (mic?.kind === 'testing' && mic.then === 'deafened');
+  }
+
   get snapshot(): VoiceSnapshot {
     const mic = this.#state.kind === 'connected' ? this.#state.mic : undefined;
     const room = mic && this.#session?.room;
@@ -79,7 +84,7 @@ export class VoiceEngine {
     return {
       kind: this.#state.kind,
       muted: !mic || !heard(mic),
-      deafened: mic?.kind === 'deafened' || (mic?.kind === 'testing' && mic.then === 'deafened'),
+      deafened: this.#deafened,
       pushToTalk: mic?.mode === 'ptt',
       requesting: mic?.kind === 'requesting',
       notice: mic?.kind === 'unavailable' ? mic.reason : mic?.kind === 'reconnected' ? mic.kind : undefined,
@@ -91,10 +96,11 @@ export class VoiceEngine {
       participants: participants.map((participant: Participant) => {
         const local = participant === room?.localParticipant;
         const muted = local ? !mic || !heard(mic) : !participant.isMicrophoneEnabled;
+        const reported = participant.isSpeaking;
         return {
           identity: participant.identity,
           name: account(participant),
-          local, muted, speaking: !muted && participant.isSpeaking,
+          local, muted, speaking: !muted && (local ? reported : this.#playback.speaking(account(participant), reported)),
           ...this.#playback.settings(account(participant)),
         };
       }),
@@ -107,11 +113,11 @@ export class VoiceEngine {
   }
 
   #emit() {
-    const snapshot = this.snapshot;
-    // TrackSubscribed may arrive before connect resolves. Keep early sinks silent.
-    this.#playback.sync(snapshot.kind !== 'connected' || snapshot.deafened);
-    this.#session?.viewer.audio.sync(snapshot.kind !== 'connected' || snapshot.deafened);
-    this.#changed(snapshot);
+    // TrackSubscribed can arrive early. Mix before deriving the speaking rings.
+    const silent = this.#state.kind !== 'connected' || this.#deafened;
+    this.#playback.sync(silent);
+    this.#session?.viewer.audio.sync(silent);
+    this.#changed(this.snapshot);
   }
 
   /** Update both LiveKit transports in place. Keep the selected pair until
@@ -518,7 +524,7 @@ export class VoiceEngine {
   /** Puts away what was said about a share that ended, failed, could not change or has no sound. */
   dismissShare() { this.#session?.publisher.dismiss(); }
 
-  /** Two at a time is the most, so a third needs one that it is watched instead of. */
+  /** A fifth screen needs an explicit choice of which of the four to replace. */
   watch(id: string, enable: boolean, instead?: string) {
     if (this.#state.kind !== 'connected') return;
     this.#session?.viewer.watch(id, enable, instead);

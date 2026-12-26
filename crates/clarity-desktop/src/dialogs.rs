@@ -265,7 +265,7 @@ fn leave_words(leaving: Leaving, then: &SessionStart, call: Option<&CallModel>) 
         _ => "Leave the call?".into(),
     };
     let sharing = call.is_some_and(|call| call.share.on());
-    if *then == SessionStart::Quit {
+    if then.quits() {
         let (body, stay, leave) = match (leaving, sharing) {
             (Leaving::HostedRoom, _) => (
                 "Quitting closes your room for everyone in it.",
@@ -289,8 +289,18 @@ fn leave_words(leaving: Leaving, then: &SessionStart, call: Option<&CallModel>) 
                 "Leave and quit",
             ),
         };
+        let (title, leave) = if *then == SessionStart::Quit {
+            (format!("{}?", crate::closing::QUIT), leave)
+        } else {
+            let action = match leaving {
+                Leaving::HostedRoom => "Close room and restart",
+                Leaving::Recording => "Discard and restart",
+                _ => "Leave and restart",
+            };
+            ("Restart Clarity Share to update?".into(), action)
+        };
         return Words {
-            title: format!("{}?", crate::closing::QUIT),
+            title,
             body,
             stay,
             leave,
@@ -490,6 +500,9 @@ mod tests {
             leave_words(Leaving::Call, &SessionStart::Quit, None),
             leave_words(Leaving::HostedRoom, &SessionStart::Quit, None),
             leave_words(Leaving::Recording, &SessionStart::Quit, None),
+            leave_words(Leaving::Call, &SessionStart::Update, None),
+            leave_words(Leaving::HostedRoom, &SessionStart::Update, None),
+            leave_words(Leaving::Recording, &SessionStart::Update, None),
         ];
         for (at, words) in asked.iter().enumerate() {
             assert!(!asked[..at].contains(words), "{words:?}");

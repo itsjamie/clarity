@@ -216,6 +216,28 @@ impl Peer {
     }
 }
 
+/// Reserve a different corner for every floating picture. A pause or
+/// roster reorder keeps it, and bringing it back frees only that corner.
+fn available_corner(peers: &[Peer]) -> Option<egui::Align2> {
+    use egui::Align2;
+    [Align2::RIGHT_BOTTOM, Align2::LEFT_BOTTOM, Align2::RIGHT_TOP, Align2::LEFT_TOP]
+        .into_iter()
+        .find(|&corner| !peers.iter().any(|peer| {
+            matches!(peer.display.placement, Placement::Window(window) if window.corner == Some(corner))
+        }))
+}
+
+pub(super) fn picture_in_picture(peers: &mut [Peer], id: &str) {
+    if let Some(corner) = available_corner(peers)
+        && let Some(peer) = find(peers, id)
+    {
+        peer.place(Move::PictureInPicture {
+            ratio: peer.display.ratio,
+            corner,
+        });
+    }
+}
+
 /// Gives this person's screen the whole window of the app, or takes it back.
 pub(super) fn full_screen(peers: &mut [Peer], id: &str) {
     let Some(peer) = find(peers, id) else { return };
@@ -249,15 +271,15 @@ fn take_pictures(ctx: &egui::Context, peers: &mut [Peer]) {
 }
 
 /// Draws the screens that have a window of their own, and returns what was
-/// chosen in one of them.
+/// chosen in each of them. Several windows may act in the same frame.
 fn show_windows(
     ctx: &egui::Context,
     pal: &Palette,
     names: Names,
     peers: &mut [Peer],
     news: &[Notice],
-) -> Option<CallAct> {
-    let mut act = None;
+) -> Vec<CallAct> {
+    let mut actions = Vec::new();
     for peer in peers {
         let Placement::Window(window) = peer.display.placement else {
             continue;
@@ -265,7 +287,12 @@ fn show_windows(
         let RemoteScreen::Watching { sid, frames, .. } = &peer.member.screen else {
             continue;
         };
-        let id = ("group-screen", sid.clone(), Arc::as_ptr(frames));
+        let id = (
+            "group-screen",
+            sid.clone(),
+            Arc::as_ptr(frames),
+            peer.display.chosen,
+        );
         let name = names.of(&peer.member.code).to_owned();
         let title = format!("{name}'s screen");
         let (chosen, closed) = window.show(ctx, id, title, |ui| {
@@ -277,10 +304,11 @@ fn show_windows(
         if closed {
             peer.bring_back();
             ctx.request_repaint();
+        } else if let Some(act) = chosen {
+            actions.push(act);
         }
-        act = chosen.or(act);
     }
-    act
+    actions
 }
 
 impl Panel {
@@ -301,8 +329,11 @@ impl Panel {
         pal: &Palette,
         names: Names,
         news: &[Notice],
-    ) -> Option<CallAct> {
-        show_windows(ctx, pal, names, &mut self.session()?.peers, news)
+    ) -> Vec<CallAct> {
+        let Some(session) = self.session() else {
+            return Vec::new();
+        };
+        show_windows(ctx, pal, names, &mut session.peers, news)
     }
 
     /// A watched screen has the app's window to itself.
@@ -487,6 +518,43 @@ mod tests {
         let refreshed = roster(&rows, vec![first, second]);
         assert!(refreshed[0].display.picture.texture().is_none());
         assert_eq!(texture(&refreshed[1]), second_id);
+    }
+
+    #[test]
+    fn four_floating_pictures_keep_independent_positions_pins_and_subscriptions() {
+        let people = ["alice", "bob", "cara", "dan"].map(peer);
+        let mut rows = roster(&[], people.to_vec());
+        for person in &people {
+            picture_in_picture(&mut rows, &person.sid);
+        }
+        let window = |peer: &Peer| {
+            let Placement::Window(window) = peer.display.placement else {
+                panic!()
+            };
+            window
+        };
+        assert!(available_corner(&rows).is_none());
+        assert!(rows.iter().all(|row| window(row).on_top));
+        let corner = window(&rows[0]).corner;
+        rows[0].bring_back();
+        assert_eq!(available_corner(&rows), corner);
+        rows[1].keep_on_top();
+        full_screen(&mut rows, "cara");
+        assert!(!window(&rows[1]).on_top && window(&rows[2]).on_top);
+        assert!(!window(&rows[1]).full && window(&rows[2]).full);
+        picture_in_picture(&mut rows, "alice");
+        assert_eq!(window(&rows[0]).corner, corner);
+        let mut next = people.to_vec();
+        if let RemoteScreen::Watching { paused, .. } = &mut next[3].screen {
+            *paused = true;
+        }
+        next[1] = peer("bob");
+        next.reverse();
+        let reordered = roster(&rows, next);
+        assert_eq!(reordered[2].display.placement, Placement::Stage);
+        for index in [0, 1, 3] {
+            assert_eq!(window(&reordered[index]), window(&rows[3 - index]));
+        }
     }
 
     #[test]

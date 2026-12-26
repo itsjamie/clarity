@@ -3,6 +3,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// Maximum screens one listener can watch, including paused screens and pop-outs.
+pub const SCREEN_WATCH_LIMIT: usize = 4;
+
 /// A screen ID survives a pause and an in-place source change. Stopping
 /// retires the ID and all its viewers. Only live screens carry media.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

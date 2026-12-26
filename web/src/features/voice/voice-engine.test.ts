@@ -679,7 +679,7 @@ describe('voice engine', () => {
     engine.volume('peer', 42);
     engine.localMute('peer', true);
     engine.deafen(true);
-    expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: true, speaking: true });
+    expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: true, speaking: false });
     engine.localMute('peer', false);
     engine.deafen(false);
     expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: false });

@@ -72,6 +72,40 @@ fn an_offer_is_discoverable_without_sending_and_only_the_last_stop_revokes_it() 
 }
 
 #[test]
+fn four_watches_survive_a_fifth_request_until_one_is_released() {
+    let mut room = Demand::default();
+    room.join("viewer", true);
+    let publishers = ["a", "b", "c", "d", "e"];
+    for publisher in publishers {
+        room.join(publisher, true);
+        assert!(room.apply(publisher, publish(ONE, false)));
+    }
+    let keys = publishers.map(|id| format!("{id}/{ONE}"));
+    let select = |range: std::ops::Range<usize>| ScreenRequest::Select {
+        ids: keys[range].to_vec(),
+    };
+    let sending = |room: &Demand| {
+        publishers.map(|id| {
+            matches!(
+                room.update(id),
+                Some(ScreenEvent::Update {
+                    upload: ScreenUpload::Sending { .. },
+                    ..
+                })
+            )
+        })
+    };
+    assert!(room.apply("viewer", select(0..4)));
+    assert_eq!(sending(&room), [true, true, true, true, false]);
+    assert!(!room.apply("viewer", select(0..5)));
+    assert_eq!(sending(&room), [true, true, true, true, false]);
+    assert!(room.apply("viewer", select(1..5)));
+    assert_eq!(sending(&room), [false, true, true, true, true]);
+    room.leave("viewer");
+    assert_eq!(sending(&room), [false; 5]);
+}
+
+#[test]
 fn stale_self_and_excess_selections_cannot_authorize_a_replacement() {
     let mut room = room();
     let key = format!("a/{ONE}");
@@ -79,10 +113,14 @@ fn stale_self_and_excess_selections_cannot_authorize_a_replacement() {
     assert!(!room.apply("absent", publish(ONE, false)));
     assert!(!room.apply("b", choose(&[&key])));
     assert!(room.apply("a", publish(ONE, false)));
-    assert!(!room.apply("b", choose(&[&key, &key, &key])));
+    assert!(!room.apply("b", choose(&[key.as_str(); 5])));
     assert_eq!(upload(&room), ScreenUpload::Off);
     assert!(room.apply("c", publish(ONE, false)));
     assert!(room.apply("b", choose(&[&key, &format!("c/{ONE}")])));
+    assert!(!room.apply(
+        "b",
+        choose(&[&format!("c/{ONE}"), &key, &format!("c/{ONE}")])
+    ));
     assert!(room.apply("a", publish(TWO, false)));
     assert_eq!(upload(&room), ScreenUpload::Off);
     assert!(room.apply("a", publish(ONE, false)));

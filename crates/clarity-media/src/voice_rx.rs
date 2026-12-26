@@ -55,6 +55,7 @@ pub enum VoiceRxEvent {
         track: String,
         at: Instant,
     },
+    /// A microphone heard at its place on the playback clock.
     Speech {
         track: String,
         at: Instant,
@@ -675,16 +676,22 @@ fn attach(
         mix.microphones.insert(name.clone(), counter.clone());
         gain.set_property("volume", mix.branch_gain(&name));
     }
+    let stats = counter.clone();
     metrics::probe(pad, move |packet| {
-        counter.lock().expect("microphone stats").packet(packet)
+        stats.lock().expect("microphone stats").packet(packet)
     });
-    // Ask who owns the pad for each report. The answer can change.
+    let route = audio::MonitorRoute::install(&branch)?;
     let owner = |speech_only: bool| {
-        let (mix, name) = (mix.clone(), name.clone());
+        let (mix, name, counter) = (mix.clone(), name.clone(), counter.clone());
+        let route = route.clone();
         move || {
             let mix = mix.lock().expect("voice mix");
+            if !Arc::ptr_eq(mix.microphones.get(&name)?, &counter) {
+                return None;
+            }
             let (id, speech) = mix.bindings.get(&name)?.monitor()?;
-            (speech || !speech_only).then(|| id.to_owned())
+            ((!speech_only || (speech && route.current())) && mix.branch_gain(&name) > 0.0)
+                .then(|| id.to_owned())
         }
     };
     let heard = events.clone();
@@ -700,13 +707,17 @@ fn attach(
         .ok_or(())?;
     let routes = mix.clone();
     let (output_gain, pad_name) = (gain.clone(), name.clone());
+    let decoded = gain.static_pad("src").ok_or(())?;
     let voice = Follow::default();
     let follow = voice.clone();
     metrics::probe(&packets, move |packet| {
         let mut mix = routes.lock().expect("voice mix");
         if let Some(level) = mix.packet(&pad_name, line, packet.ssrc, &participant) {
+            let marker = route.changed();
             output_gain.set_property("volume", level);
             follow.start_over();
+            drop(mix);
+            decoded.push_event(marker);
         }
     });
     publish(pipe, &branch, &gain, mix, &name)?;
@@ -735,17 +746,21 @@ fn publish(
 /// One voice on its way to the mixer. The first queue keeps a slow decoder
 /// from holding up the network, and takes everything that waited for a lost
 /// packet at once. The one before the mixer has room for the longest hold,
-/// which the mixer itself does not.
+/// which the mixer itself does not. Split the meter off *after* Follow
+/// discarded late frames and assigned playback times on the mixed pad.
+/// Only the meter waits for the clock. Its bounded queue cannot stall
+/// playback, including while the user listens to several people.
 fn decoder() -> Result<gst::Bin, ()> {
     gst::parse::bin_from_description(
         &format!(
             "queue max-size-time=500000000 leaky=downstream ! rtpopusdepay name=packets ! \
              opusdec use-inband-fec=true plc=true ! audioconvert ! audio/x-raw,format=S16LE ! \
-             volume name=gain ! tee name=tracks tracks. ! {} \
-             tracks. ! queue max-size-time=500000000 leaky=downstream ! audioconvert ! \
-             audioresample ! capsfilter name=mixed caps=\"{}\"",
-            crate::voice_speech::BRANCH,
-            output::PCM
+             volume name=gain ! queue max-size-time=500000000 leaky=downstream ! audioconvert ! \
+             audioresample ! capsfilter name=mixed caps=\"{}\" ! tee name=tracks \
+             tracks. ! queue max-size-time=500000000 leaky=downstream ! clocksync ! {} \
+             tracks. ! identity silent=true",
+            output::PCM,
+            crate::voice_speech::METER,
         ),
         true,
     )

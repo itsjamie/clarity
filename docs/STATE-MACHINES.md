@@ -156,9 +156,17 @@ The same concept appears in several layers. A change to one machine usually mean
 
 ## Desktop app (`clarity-desktop`)
 
+**Windows self-updates, `Phase`** ([updates.rs](../crates/clarity-desktop/src/updates.rs))
+
+- The matching per-user Inno Setup installation fixes the channel and version. Only signed stable and development installs can fetch [GitHub updates](WINDOWS-UPDATES.md).
+- **Check for updates** takes Idle, Current or Failed to Checking. A reply enters Current or Available. **Download update** takes Available through Downloading and Preparing to Ready. Failure or loss of a worker enters Failed. Each attempt owns its reply channel, so a late reply cannot affect another attempt.
+- Automatic downloads are opt-in. A check runs at startup and 12 hours after a Current or Failed result. When enabled, Available starts the download. Manual retries can start immediately. Leaving About or hiding in the tray lets the work continue.
+- Ready owns the verified installer. Home links to About. **Restart and update** requests `SessionStart::Update` through `Starting`. Cancelling leaves Ready intact. A normal quit discards the file.
+- Only a confirmed Update transfers the installer to the main loop and enters terminal Restarting. A failed transfer enters Failed and leaves the app open. Only a clean window exit starts the helper. It waits for the process to end and reopens the launcher only after Setup succeeds and registers the expected version.
+
 **Windows runtime setup, `Setup`** (`crates/clarity-launcher/src/windows/setup.rs`)
 
-The MSIX starts the launcher, which finds GStreamer and starts the desktop with it.
+The per-user EXE installs a Start shortcut to the launcher, which finds GStreamer and starts the desktop with it. An upgrade keeps the profile and rejects an older version. A first install imports at most one MSIX profile into an empty native profile, staging and checking the files before installing the identity last. Ambiguous input or a failed copy stops Setup and leaves the original intact.
 - States: `Choose(reason) | Working(step, attempt) | Launched`. Every start begins in `Working(Starting)` without a window. The window opens only when that check fails or takes longer than 0.7 seconds, and a background start never opens it.
 - Steps of an attempt: `Starting`, or `Downloading(bytes)`, `Installing(bytes)` and `Checking`, then `Opening`. The attempt itself starts the app and watches its first moments, so an app that dies while loading returns to `Choose`.
 - `Downloading(bytes)` counts the bytes written across all parts of the installer, even when they finish out of order. If the server does not honor byte ranges, setup switches to a single download from the beginning.
@@ -210,7 +218,7 @@ Settings was opened from. Back and Esc return there once.
   - Moving to another voice channel asks only if that ends a shared screen.
   - Quitting asks before it loses a voice message or a screen recording that the server does not have, before it ends a call, or the user's own room for everyone in it. Otherwise it just quits, also while watching a room. Nothing else asks about a recording: a voice message stays in its conversation, and a screen recording goes on beside calls, shared screens and rooms.
 - `Starting`: `Nothing | Asked(start) | Agreed(leaving, start)`.
-  - Every entry point goes through it: Home, the sidebars, the palette, the Create and Join dialogs, a friend's Join, a tray notification, the Quick Share shortcut and voice channels. So does quitting. The latest request wins.
+  - Every entry point goes through it: Home, the sidebars, the palette, the Create and Join dialogs, a friend's Join, a tray notification, the Quick Share shortcut and voice channels. Quitting and restarting for an update use the same leave policy. The latest request wins.
   - The start holds what the user typed or chose, so a question in between never costs them that.
   - Agreeing covers exactly what the user was asked about. If something else is in the way by then, that is a new question.
   - Closing a hosted room takes a round trip, so Agreed waits for it. Only quitting doesn't wait for a server that is away: without its presenter the room ends there by itself. Moving a call replaces the old one and its shared screen in one step, so that starts at once.
@@ -263,7 +271,8 @@ Settings was opened from. Back and Esc return there once.
 - A screen recording shows beside any of these, with Stop recording first. That command carries what names the recording, and never stops a later one.
 - The tray menu has three parts, made from the same state by one pure function: what goes on now, whether new messages are announced, and the app. It never offers to unmute. Quit is always there, because quitting asks first.
 - With Quick Share enabled, a separate stop listener follows the live or paused room. A room change retires the old receiver. Idle releases it. A background launch requires an identity and a working tray before hiding. Taskbar recreation restores the current snapshot. Losing the icon makes the window visible.
-- `Startup` (startup.rs): `Stale(before) | Asking { shown, then, reply } | Known(answer)`. Windows owns this setting, so Known becomes Stale when the section opens again and when the window gets the focus, and the row then asks. Every request has a reply channel of its own and only one runs. The switch shows a choice at once. One made during a request waits in `then` and goes out after the answer, so the last choice stays. What Windows answers has the final say.
+- `Startup` (startup.rs): `Stale(before) | Asking { shown, then, reply } | Known(answer)`. Windows owns this setting, so Known becomes Stale when the section opens again and when the window gets the focus, and the row then asks. Every request has a reply channel of its own and only one runs. The switch shows a choice at once. One made during a request waits in `then` and goes out after the answer, so the last choice stays. What Windows answers has the final say. On Windows only the registered installation can offer the switch. It writes its own per-user Run entry for the launcher with `--background` and respects the user's Windows startup override. A portable copy stays unavailable.
+- The main window delegates primary title-bar drags to the OS. A double-click toggles maximization. In a restored window the four edges and four corners each request a native resize in their own direction. The bottom-right grip marks the larger corner target. Maximizing or going full screen removes these targets.
 - Attendance (tray.rs) starts Waiting. A nonzero viewer count enters Occupied for this room. Losing the last viewer with auto-close enabled enters Grace for five minutes. Rejoining cancels the deadline. Pending approvals, reconnecting, room replacement or disabling auto-close invalidate the timer. Expiry emits one close and returns to Waiting.
 - A live notification carries the contact and room IDs. Activation rechecks presence, friendship, pin, notification preference, current room and local session before joining.
 - AudioScope selects Off, Filtered, All, Unsupported or one Application executable on Windows. The presenter resolves the filter against current processes. SoundCheck (sound_check.rs) moves from Idle or Reading to Measuring on request. The current channel supplies the Reading: how loud the loudest moment was, or why viewers would hear nothing and what to do about it. A scope change or dismissal drops the token and invalidates late results.
@@ -363,6 +372,7 @@ A screen looks and works the same in a room and in a call. `screen_tools.rs` has
 
 **Where it is shown: `Placement`** (`placement.rs`)
 - `Stage | Theatre | Full | Window(size, full, on top)`. Every screen starts on the `Stage` of its page. `Theatre` gives it the window of the app and exists in rooms only. `Full` also fills the display. `Window` is a window of its own in the shape of the picture. It stays open on every page and remembers whether it fills the display and stays on top. Every way back leads to the `Stage`.
+- **Open in a window** starts a normal resizable window. **Picture in picture** starts a compact window with **Keep on top** enabled in the first free corner. The corner sets its initial position only. Each of four subscriptions owns its own window and close action. Closing it returns just that picture to the stage. `Stop watching` retires its subscription.
 - The screens of a call stand there in the order they were chosen, as in the browser. One more moves none, and one that comes back from its own window stands where it was.
 - At most one screen has the app's window to itself. The next one takes its place, and leaving the page ends it.
 - A window that is minimized or in the tray takes no pictures, so the engine decodes none for it. A screen in a window of its own goes on meanwhile.
@@ -1691,23 +1701,28 @@ it. Transition tests are beside both machines.
   and resume requests cannot reopen this publisher. Ordinary microphone
   mute leaves sharing intact.
 - [Native speech detection](../crates/clarity-media/src/voice_speech.rs)
-  runs separately on each post-volume track, and on your own microphone
-  behind its mute. Two consecutive voiced
-  16 ms frames take Quiet through Confirming to Reported. A miss clears
-  confirmation. Reports are suppressed for 250 ms before a fresh pair
-  is required. A gap or discontinuity resets the detector and frame buffer.
+  runs separately on each post-volume microphone and on your own microphone
+  behind its mute. A remote report follows the same timing and discarded
+  buffers as playback. The meter has a bounded queue and waits for the
+  playback clock. Quiet enters Confirming on a voiced 16 ms frame. A second
+  consecutive frame enters Reported. After 80 ms a fresh pair is required.
+  A miss clears confirmation. A gap or discontinuity resets the detector.
+  A reused [audio pad](../crates/clarity-media/src/voice_rx/audio.rs) goes
+  from Current to Waiting for a marker behind the old audio. Only the latest
+  marker can restore Current. Detaching retires the route.
 - [RemoteMic](../crates/clarity-client/src/voice.rs) derives Silent or Open
   from each full SFU participant update. Only an unmuted microphone audio
   track counts as Open. Silent clears recent speech. Local volume follows
   the participant SID and account through mute changes. Leaving retires
   the row. Both clients display media activity only inside the connected
   group and channel. Other channels keep the consent-filtered group view.
-- Desktop participant activity starts Quiet. A report marks that peer
-  Speaking for 600 ms. A newer timestamp extends the deadline. The UI
-  hides the label while muted or deafened, derives silence at expiry,
-  retains activity across roster refreshes and discards it on departure.
-  Your own activity works the same way and is Quiet unless your microphone
-  is on, so an old report cannot light up a microphone that opens again.
+- Desktop participant activity starts Quiet. A confirmed report enters
+  Speaking for 200 ms from the sample, extended only by newer reports.
+  Expiry renders as silence. The ring requires an open microphone, a live
+  call and audible playback for this listener. Your own ring follows the
+  open microphone. Mute, deafen, device and connection transitions enter
+  Reset with a timestamp. Samples older than the reset cannot revive the
+  ring. Departure retires the row.
 
 - [Desktop push-to-talk](../crates/clarity-desktop/src/talk.rs) follows the saved
   choice, when a call is joined and while it goes on. Off is Manual, in the window is
@@ -1992,7 +2007,8 @@ it. Transition tests are beside both machines.
   A seat that entered without the socket uses LiveKit subscriptions.
 - [Screen demand](../crates/clarity-server/src/groups/screen_demand.rs)
   belongs to a single call. Each current member can offer one screen and
-  select up to two others by publisher and share ID. A live offer with any
+  select up to four others by publisher and share ID. A fifth choice
+  cannot change the current selection. A live offer with any
   selection is Sending. Without a viewer it is Off. An older viewer needs
   Announced, a discoverable video sender with its track detached. Only an
   explicit subscription to that video SID counts as Watch. A paused share
@@ -2045,7 +2061,7 @@ it. Transition tests are beside both machines.
   participant updates request each new microphone audio SID once,
   including muted microphones. Unpublish and departure retire those SIDs.
 - [Native screen selection](../crates/clarity-client/src/voice/screens.rs)
-  moves from None to Available on publication. Watch selects up to two
+  moves from None to Available on publication. Watch selects up to four
   current publications. Watching retains its frame slot across pause and
   resume. Pause clears the frame, keeps the slot counted against the limit
   and resets the quality recovery streak while retaining the quality mode.
@@ -2124,7 +2140,9 @@ it. Transition tests are beside both machines.
 - [Desktop screens of others](../crates/clarity-desktop/src/group_screens.rs)
   give each subscription a [`Placement` and a `Volume`](#shared-screens-in-rooms-and-calls).
   Pause clears the texture but preserves both, and the shape of the last picture. The
-  subscription owns all of it and discards it on retirement.
+  subscription owns all of it and discards it on retirement. A four-screen
+  call can use a two-by-two layout. Each distinct viewport is keyed to the
+  subscription, so late close events cannot return a replacement screen.
 - [Browser screen control](../web/src/features/voice/screen-channel-machine.ts)
   starts Opening. One Welcome binds the voice identity and enters Ready.
   Updates replace the catalog and permission for this share. Close or an
@@ -2169,7 +2187,7 @@ it. Transition tests are beside both machines.
   stood on. Moving to another display looks again, unless the answer for it is
   known. Another source has a machine of its own.
 - [Viewing](../web/src/features/voice/share-view-machine.ts) starts empty.
-  Watch selects up to two current screen IDs and their display
+  Watch selects up to four current screen IDs and their display
   audio. They stay in the order they were chosen, so one more moves none, and
   one that is watched instead of another takes its place. Stop, departure and
   withdrawal remove selections. A browser offer keeps its ID while its
@@ -2183,11 +2201,15 @@ it. Transition tests are beside both machines.
   screen has no volume then.
   The selected video ID owns the volume across audio track replacement.
   Microphones and video stay subscribed throughout.
-  One player shows the screen on the stage, in full screen and in the
-  browser's floating window. The browser decides about both, and its events
-  say what it did. While the picture floats, its owner's tile stands on the
-  stage and brings it back. A pause or another track closes that window, and
-  losing the screen ends both.
+- [Browser screen windows](../web/src/features/groups/components/call/screen-window-machine.ts)
+  start inline. Each watched publication can be in the browser's native
+  picture-in-picture player, a separate popup, or inline with a temporary
+  blocked-popup notice. There is only one native player. Additional pictures
+  use separate windows. Each popup has a free corner and one muted video.
+  The call keeps its original audio sink. Pause and a new track on the
+  same publication keep its place. Close and Bring back restore just the
+  matching owner. An old close or blocked timer cannot act on a new window.
+  Stop, publication loss and exit close the affected windows.
   Returning to a visible page retries paused video and previously active
   audio. A rejected play exposes a gesture control. A late failure
   cannot change the controls of a replacement stream.
@@ -2269,6 +2291,12 @@ it. Transition tests are beside both machines.
   deafen, pause, retry and sink replacement invalidate it. A positive
   gain change preserves it. Late pause events affect only their own sink.
   The speaker's display sound has independent controls.
+  [Remote speech](../web/src/features/voice/voice-level-machine.ts) requires a
+  playing microphone sink with audible gain. A receiver starts quiet and uses
+  the most recent playout level, holding speech for 200 ms from the packet
+  timestamp. A missing level falls back to the speaker signal while playing.
+  Pausing, muting and changing outputs reset playback. Late reports from the
+  previous period and retired sinks cannot light the new one.
   A failed route or play requires an explicit retry. Wake resumes only
   previously playing elements that paused. Retry leaves healthy streams
   alone. Switching outputs detaches the old elements permanently. Tickets

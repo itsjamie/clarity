@@ -1,18 +1,57 @@
 # Windows desktop release
 
-## Build and sign the x64 MSIX
+## Build and sign the per-user x64 installer
 
-Run from the repository root with the Rust MSVC toolchain, Visual Studio C++ build tools, the Windows SDK and GStreamer 1.28.9 MSVC x64 development installation. Set `GSTREAMER_1_0_ROOT_MSVC_X86_64` to its root directory. The MSIX contains the launcher, GUI, CLI, notices and Visual C++ runtime. The build still uses the GStreamer SDK for linking and SVG rendering.
+Use the Rust MSVC toolchain, Visual Studio C++ build tools with their x64
+redistributable, the Windows SDK and GStreamer 1.28.9 MSVC x64 development
+installation. Set `GSTREAMER_1_0_ROOT_MSVC_X86_64` to its root directory.
+The first build caches the pinned, SHA-256-checked Inno Setup compiler under
+`target\installer-tools`. Use `-Compiler <path to ISCC.exe>` for an existing
+installation. Run these commands at the repository root in PowerShell.
 
 ```powershell
-.\deploy\windows\package.ps1 -SelfSign
+.\deploy\windows\package.ps1 -SelfSign -Revision 39
 ```
 
-The development package and public certificate are in `target\windows-package`. The script creates or reuses a non-exportable code-signing key in the current user's Personal store. It gives development packages a separate application identity. For a release signed by your publisher, use `-SigningThumbprint <thumbprint>` with a code-signing certificate in that same store. The release path timestamps and verifies the signature. CI signs with an ephemeral runner's development certificate and tests installation on a second, fresh VM.
+The EXE includes the launcher, GUI, CLI, notices and Visual C++ runtime.
+Setup runs as the current user. It installs under
+`%LOCALAPPDATA%\Programs\Clarity Share`, adds a Start shortcut, registers
+the app for notifications and handles `clarity-share:` links unless another
+installation already owns them. Starting at sign-in remains opt-in.
+Development and unsigned builds have separate directories and Start entries.
+Only run one copy at a time because they share the same account data.
 
-Both signing modes sign the MSIX only. The bundled executables and DLLs keep their original signature status. Trusting the development certificate for installation does not establish [Smart App Control trust](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/code-signing-for-smart-app-control) for those files.
+- `-SelfSign` creates or reuses a non-exportable development key in the current
+  user's Personal store. Setup needs no certificate import and does not change
+  any trust store. A self-signed build can still show an unknown publisher
+  warning or be blocked by Windows. Verify the signer independently.
+- `-SigningThumbprint <thumbprint>` selects a publisher certificate and private
+  key in the same store. The release path timestamps and verifies the signatures.
+- Both signing modes sign the three Clarity executables, Setup and the
+  uninstaller. Other vendors' DLLs keep their original signatures.
+  `-Unsigned` is for isolated build tests only.
 
-`package.ps1` keeps GStreamer outside the MSIX. Start and sign-in activation use
+### Moving from MSIX
+
+Quit the old app from the tray before installing. Keep it installed until you
+have verified the new app's identity, contacts, server and settings. On first
+install, Setup looks for one Clarity MSIX profile in
+`%LOCALAPPDATA%\Packages\<family>\LocalCache\Local\Clarity`. It copies
+`identity.json`, `contacts.json` and `settings.json` when present, verifies the
+bytes and keeps the original. It skips caches, lock files and media runtimes.
+Any existing native profile wins as a unit. If multiple packages have identities,
+choose one profile manually before retrying. A custom `CLARITY_CONFIG_DIR`
+or `XDG_CONFIG_HOME` disables this import. The old copy and the new copy
+do not synchronize subsequent changes. Removing the EXE leaves user data in
+`%LOCALAPPDATA%\Clarity`.
+
+This is a desktop application using native microphone capture. Windows
+[desktop microphone privacy controls](https://support.microsoft.com/en-us/windows/privacy/windows-camera-microphone-and-privacy),
+device permissions and application control still apply. Setup changes none of them.
+
+## GStreamer runtime
+
+`package.ps1` keeps GStreamer separate. Start and sign-in activation use
 the independent launcher. It checks a copy that the person chose, Clarity's own
 copies, the MSVC x64 environment and registry entries, then common install
 paths. The packaged CLI probes the version and loads every plugin that calls
@@ -34,11 +73,8 @@ The launcher:
 4. checks the installed media plugins and opens Clarity
 
 Portable mode needs no administrator and adds no registry entries, environment
-variables or uninstaller. For the installed MSIX the folder is
-%LOCALAPPDATA%\Packages\<package family>\LocalCache\Local\Clarity, which Windows
-removes together with the app. The launcher uses that full path because
-GStreamer's installer runs outside the package, where Windows does not redirect
-%LOCALAPPDATA%.
+variables or uninstaller. The private runtime stays under
+`%LOCALAPPDATA%\Clarity\gstreamer` across application upgrades.
 
 The download and the installer's temporary files are in `unfinished` too, so a
 stopped setup leaves nothing behind, and the next setup or start deletes what a
@@ -50,12 +86,11 @@ programs: 4551 means that a Windows policy such as Smart App Control refused one
 of GStreamer's files, which another download cannot solve. Any other code means
 a copy that doesn't work, or an app that stopped while starting.
 
-Windows never searches PATH for the libraries that a packaged program is linked
-to. Clarity's programs therefore load GStreamer on first use
-(`crates/clarity-media/windows-delay-load.rs`) and tell Windows where it is before
-anything else runs (`clarity_media::use_runtime`). `package.ps1` refuses programs
-that need any other library before they start. The unpacked files do not show such
-problems, so check the installed package as well:
+Clarity loads GStreamer on first use
+(`crates/clarity-media/windows-delay-load.rs`) and sets the selected DLL
+directory before media initialization (`clarity_media::use_runtime`).
+`package.ps1` checks the startup imports. Test from the installed directory
+with the helper below. It defaults to the development installation.
 
 ```powershell
 .\deploy\windows\start-app.ps1 '--install-runtime' -Seconds 480   # 0: installed and working
@@ -105,18 +140,18 @@ Look at every state of the setup window with
 launcher installs below `CLARITY_SETUP_FOLDER` and downloads from
 `CLARITY_SETUP_URL` when these are set, which is enough to try a slow, broken or
 missing connection against a local server. Test Smart App Control
-and the installed MSIX on a clean VM: GStreamer's files are not signed, so Smart
-App Control can block them wherever they are installed.
+and the installed EXE on a clean VM. [Smart App Control](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/code-signing-for-smart-app-control)
+can block external runtime files independently of Clarity's signature.
 The external runtime may include additional codecs. Clarity uses AV1 and VPx.
 Separate installation does not establish a patent or redistribution exemption.
 
 Use `-Revision 1` (or a higher fourth version component) when packaging an upgrade to an installed development build with the same workspace version and signer.
 
-Every successful build writes a SHA-256 file beside the final MSIX,
+Every successful build writes a SHA-256 file beside the final EXE,
 including the signature when present. The script stages packing and
 signing in a temporary directory. A previous build can still be present
 after a failed run. Stop on any error and use only the exact filenames
-from successful runs. Keep each `.msix.sha256` with its package.
+from successful runs. Keep each `.exe.sha256` with its package.
 
 For a private build, set `$env:CLARITY_ONBOARDING_SERVER` to the community's
 HTTPS address before packaging. The first window then asks for a name only, and
@@ -126,53 +161,26 @@ general distribution.
 
 ## Check an upgrade
 
-Run this offline check on a pair of packages before testing installation.
-Use the actual filenames and keep their checksum files in the same folder.
+Use two successful builds of the same channel and signer. The script
+checks the SHA-256 sidecars, PE version resources, exact x64 filenames and
+signing identities. It rejects a downgrade or a repeat version. Verify the
+publisher independently before running any downloaded installer. A digest
+downloaded alongside a file alone cannot establish its publisher.
 
 ```powershell
-.\deploy\windows\check-upgrade.ps1 -BasePackage .\ClarityShare-0.1.0-x64-development.msix -UpdatePackage .\ClarityShare-0.1.0.1-x64-development.msix
+$dir = '.\target\windows-package'
+.\deploy\windows\check-upgrade.ps1 "$dir\ClarityShare-0.1.0.38-x64-development-Setup.exe" "$dir\ClarityShare-0.1.0.39-x64-development-Setup.exe"
 ```
 
-The check compares the checksum and filename with each package, then
-requires matching x64 identity, publisher, package type and an increasing
-manifest version. It also accepts pairs of unsigned test builds. Matching
-checksums alone cannot establish publisher trust. Verify each signature
-and the intended publisher independently before installation.
-
-The Windows workflow builds revisions zero and one from one checkout.
-On a fresh VM it checks the development certificate against the build
-job's SHA-256, verifies each package signer, installs both in sequence
-and checks the registered version and Start entry after each step. This
-exercises an in-place development update. Still test the real previous
-release with a persisted profile and the publisher's update feed before
-distribution.
+On a fresh VM, the Windows workflow tests the signed development EXEs
+in order, checks installed files, shortcuts and link registration, rejects
+a downgrade, verifies media setup and exercises uninstall. It compares
+the hashes against the build job's outputs. Test the publisher-signed
+build separately with an existing user profile before distribution.
 
 ## Clean installation
 
-After unpacking a candidate with the SDK, check the voice runtime from a
-fresh PowerShell session. Set `$unpacked` to the absolute unpacked path and
-`GSTREAMER_1_0_ROOT_MSVC_X86_64` to a runtime. Use a fresh plugin list.
-
-```powershell
-$env:GST_REGISTRY_1_0 = Join-Path $env:TEMP "voice-$([guid]::NewGuid()).bin"
-$check = Start-Process "$unpacked\bin\clarity-launcher.exe" -ArgumentList '--check-runtime' -PassThru -Wait -WindowStyle Hidden
-if ($check.ExitCode) { throw 'Runtime discovery failed' }
-$env:PATH = "$env:GSTREAMER_1_0_ROOT_MSVC_X86_64\bin;$env:SystemRoot\System32;$env:SystemRoot"
-& "$unpacked\bin\clarity.exe" check-voice
-if ($LASTEXITCODE) { throw 'Packaged voice runtime failed' }
-```
-
-The Windows install job runs this [offline check](NATIVE.md#offline-voice-diagnostic)
-on the unpacked signed payload. Continue with installed GUI and physical
-device tests on the target operating system.
-
-On a fresh Windows x64 test machine, copy the MSIX and, for a self-signed build, the corresponding CER. Compare the certificate thumbprint to the builder's record. To trust that specific development signer, run the following in an elevated PowerShell on the test machine, using the actual output filenames.
-
-```powershell
-Import-Certificate -FilePath .\ClarityShare-0.1.0-x64-development.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
-```
-
-Open the MSIX, install it and launch **Clarity Share** from Start as the ordinary test user. Select the test signaling server, open an **Anyone with the link** room, click **Share screen**, choose a window with identifiable moving content, and click **Start sharing**. Join from Edge on a second machine. Verify the selected window, its movement and the chosen audio scope. Repeat with the per-room full-mix choice and a non-sensitive call test tone. Use a recent Windows build and an older supported build to check the filtered-audio and video-only picker messages.
+Run the verified EXE as the ordinary test user and launch **Clarity Share** from Start. Select the test signaling server, open an **Anyone with the link** room, click **Share screen**, choose a window with identifiable moving content, and click **Start sharing**. Join from Edge on a second machine. Verify the selected window, its movement and the chosen audio scope. Repeat with the per-room full-mix choice and a non-sensitive call test tone. Use a recent Windows build and an older supported build to check the filtered-audio and video-only picker messages.
 
 The package tells Windows that it opens `clarity-share:` links. Check that once while Clarity runs and once while it doesn't, with an invitation that leads nowhere:
 
@@ -182,10 +190,10 @@ Start-Process "clarity-share:https://friends.example/join#$('0' * 32)"
 
 Clarity comes to the front and says that this invitation is for friends.example. Nothing else changes, and there is still one window.
 
-For an automated package smoke test on a hardware AV1 machine, unpack the MSIX with the Windows SDK's `makeappx unpack /p <package> /d <directory>`. Build the web frontend and `clarity-server`, then run the following from `web` with its locked dependencies installed and Edge available. It starts a loopback-only server and a synthetic presenter from the unpacked package, opens independent Edge viewer contexts, checks AV1 and decoded dimensions, and records samples under `web/test-results/windows-viewers`.
+For an automated package smoke test on a hardware AV1 machine, install the EXE. Build the web frontend and `clarity-server`, then run the following from `web` with its locked dependencies installed and Edge available. It starts a loopback-only server and a synthetic presenter from the installed app, opens independent Edge viewer contexts, checks AV1 and decoded dimensions, and records samples under `web/test-results/windows-viewers`.
 
 ```powershell
-node scripts/windows-package-smoke.mjs <unpacked-directory> ..\target\release\clarity-server.exe
+node scripts/windows-package-smoke.mjs "$env:LOCALAPPDATA\Programs\Clarity Share (Development)" ..\target\release\clarity-server.exe
 ```
 
 Append `--audio` to sample the synthetic presenter's 440 Hz tone in muted, headless Edge viewers. The JSON report includes quiet and noisy windows, peak amplitude, packet loss, jitter and concealed samples.
@@ -220,8 +228,35 @@ Run `node scripts/windows-viewers.mjs` from `web` on the viewer machine with `CL
 
 Compare the same scene and viewer count with a software codec baseline before deciding whether to invest in GPU-resident scaling and capture. The automated AV1 check intentionally fails if a run negotiates a different codec.
 
-## GitHub Releases and automatic updates
+## GitHub Releases and in-place updates
 
-After production signing and signature verification, package.ps1 generates ClarityShare.appinstaller beside the MSIX. Publish just those two assets together as a stable GitHub Release tagged v followed by the full package version (for example v1.2.3.4). Keep prior releases available. Install via the [latest descriptor](https://github.com/itsjamie/clarity/releases/latest/download/ClarityShare.appinstaller) to subscribe. A direct MSIX installation does not subscribe. Development and unsigned builds do not generate a feed.
+See [Windows self-updates](WINDOWS-UPDATES.md) for tag names, the release channel, verification and the user-confirmed restart. Add `-VerifyUpdate` to the signed packaging command to test the actual Setup file against the staged launcher, GUI and CLI. The Windows workflow runs this check before it publishes test artifacts.
 
-The descriptor checks at launch at most every 12 hours and requests background updates. Each package URL is pinned to a release tag. Before announcing a release, verify anonymous downloads and an upgrade on a clean VM subscribed to an older release. Check redirects, range requests and content types if App Installer cannot read an asset. Keep the same trusted publisher identity. To roll back, build the known-good source with a higher version and publish its signed MSIX and descriptor together.
+The EXE replaces the old MSIX and `.appinstaller` distribution. Publish the
+signed Setup executable and its exact `.exe.sha256` sidecar together. The
+checksum covers the final signed bytes. Keep development releases separate
+from stable releases. The Windows workflow's short-lived test signer is
+unsuitable for distributing updates.
+
+| Channel | Filename for version 1.2.3.4 | Installed application ID |
+| --- | --- | --- |
+| Publisher | `ClarityShare-1.2.3.4-x64-Setup.exe` | `ClarityShare.Desktop` |
+| Development | `ClarityShare-1.2.3.4-x64-development-Setup.exe` | `ClarityShare.Desktop.Development` |
+| Unsigned test | `ClarityShare-1.2.3.4-x64-unsigned-Setup.exe` | `ClarityShare.Desktop.Unsigned` |
+
+For a zero revision the filename omits the fourth component. The installer's
+file version and installed version always have four components. Check
+`HKCU\Software\ClarityShare\Installations\<id>\Bin` against the running
+program's directory before using the installation. Read the installed version
+from `DisplayVersion` in
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\<id>_is1`.
+Compare the components as integers. A newer EXE for that same channel
+upgrades in place. For a rollback, build a corrected release with a higher
+version. Preserve a trusted copy of the previous release for comparison.
+
+For a coordinated update, authenticate the expected signer and release
+before running Setup. Wait for the user to finish the call and quit Clarity.
+The unattended switches used by the local upgrade test are
+`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS`.
+Treat any nonzero exit as a failed update. Confirm the installed version before
+reopening `bin\clarity-launcher.exe`. Silent Setup does not launch the GUI.

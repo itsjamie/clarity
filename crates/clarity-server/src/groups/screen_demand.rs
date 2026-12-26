@@ -4,13 +4,16 @@ mod legacy;
 #[cfg(test)]
 mod tests;
 
-use clarity_protocol::{CallScreen, ScreenEvent, ScreenOffer, ScreenRequest, ScreenUpload};
+use clarity_protocol::{
+    CallScreen, SCREEN_WATCH_LIMIT, ScreenEvent, ScreenOffer, ScreenRequest, ScreenUpload,
+};
 pub(super) use legacy::LegacyEvent;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Join fixes the control protocol for the lifetime of a seat. Current
-/// members may publish one screen and select up to two other offers.
+/// members may publish one screen and select up to four other offers.
+/// A request above the limit leaves the existing selection intact.
 /// Legacy members can select only advertised LiveKit video SIDs. Leave is
 /// terminal, revoking both offers and selections. Pause retains selections,
 /// while a change of share ID retires them, even if that ID is reused.
@@ -83,11 +86,11 @@ impl Demand {
                 true
             }
             ScreenRequest::Select { mut ids } => {
-                if ids.len() > 2 {
+                if ids.len() > SCREEN_WATCH_LIMIT {
                     return false;
                 }
                 // Filter stale members independently so a race with a withdrawal
-                // cannot strand a Stop for the other selection.
+                // cannot strand a Stop for another selection.
                 ids.retain(|key| {
                     let Some((publisher, share)) = key.split_once('/') else {
                         return false;
@@ -96,6 +99,8 @@ impl Demand {
                         && matches!(self.0.get(publisher),
                         Some(Member::Current { screen, .. }) if screen.id() == Some(share))
                 });
+                // Display order belongs to the viewer. Demand is a set.
+                ids.sort_unstable();
                 ids.dedup();
                 let Some(Member::Current { watching, .. }) = self.0.get_mut(id) else {
                     return false;

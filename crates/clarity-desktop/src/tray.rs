@@ -655,6 +655,18 @@ impl Attendance {
     }
 }
 
+/// Group our native windows and toasts with the installed Start shortcut.
+/// A standalone development executable keeps the system default.
+pub fn identify_app() {
+    if let Some((id, _)) = crate::startup::installed() {
+        let app = wide(id);
+        // SAFETY: the app ID is null-terminated and lives through the call.
+        unsafe {
+            windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(app.as_ptr());
+        }
+    }
+}
+
 fn live_toast(
     name: &str,
     code: String,
@@ -683,7 +695,11 @@ fn live_toast(
         ctx.request_repaint();
         Ok(())
     }))?;
-    ToastNotificationManager::CreateToastNotifier()?.Show(&toast)
+    let notifier = match crate::startup::installed() {
+        Some((id, _)) => ToastNotificationManager::CreateToastNotifierWithId(&id.into())?,
+        None => ToastNotificationManager::CreateToastNotifier()?,
+    };
+    notifier.Show(&toast)
 }
 
 impl Tray {

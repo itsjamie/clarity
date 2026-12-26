@@ -60,6 +60,7 @@ export const ICON_NAMES = [
   'person-add',
   'person-remove',
   'phone',
+  'picture-in-picture',
   'pin',
   'play',
   'plus',

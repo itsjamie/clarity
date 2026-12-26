@@ -228,6 +228,8 @@ export type ScreenOffer = { publisher: string, screen: CallScreen, };
 
 export type ScreenUpload = { "kind": "off" } | { "kind": "announced", id: string, paused: boolean, } | { "kind": "sending", id: string, };
 
+export const SCREEN_WATCH_LIMIT = 4;
+
 export type ScreenRequest = { "kind": "hello", ticket: string, } | { "kind": "publish", screen: CallScreen, } | { "kind": "select", ids: Array<string>, };
 
 export type ScreenEvent = { "kind": "welcome", identity: string, } | { "kind": "update", screens: Array<ScreenOffer>, upload: ScreenUpload, };
