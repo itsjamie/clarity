@@ -22,7 +22,11 @@ For a foreground launch with no usable runtime, choose **Download and install**.
 The launcher:
 
 1. fetches the official 1.28.9 installer over HTTPS from gstreamer.freedesktop.org.
-   A dropped connection continues where it stopped, for up to about half an hour
+   The launcher checks that the server supports byte ranges before requesting up
+   to four 8 MiB parts at once. It writes them directly to one file. If the
+   server is busy, the launcher retries one part at a time. If the server ignores
+   or rejects ranges, the launcher uses a single download. After a dropped
+   connection it retries the missing bytes for up to about half an hour
 2. checks the pinned size and SHA-256, and keeps the file locked until it has run
 3. runs it unmodified with `/CURRENTUSER /portable=1 /VERYSILENT /TYPE=runtime`,
    GStreamer's own portable mode, into an `unfinished` folder, then moves the
@@ -88,8 +92,12 @@ sizes and SHA-256 together with the Windows workflow. Run the test that uses the
 real installer. It writes only to a temporary folder:
 
 ```powershell
-cargo test --locked -p clarity-launcher the_official_installer -- --ignored
+cargo test --locked -p clarity-launcher the_official_installer -- --ignored --nocapture
 ```
+
+The test reports download time separately from verification and unpacking.
+Set `CLARITY_GSTREAMER_INSTALLER` to the path of the official installer to test
+just verification and unpacking without downloading another copy.
 
 Look at every state of the setup window with
 `cargo test --locked -p clarity-launcher pictures -- --ignored` and

@@ -1013,6 +1013,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "futures-util",
  "png 0.17.16",
  "reqwest",
  "sha2 0.10.9",
