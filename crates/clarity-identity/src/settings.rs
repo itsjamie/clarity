@@ -51,6 +51,75 @@ pub enum NotificationSounds {
     Normal,
 }
 
+/// Local overrides never change a channel's acknowledged notification mode.
+/// A group covers its text and voice channels. Voice mutes survive a group
+/// mute and take effect again when the group is unmuted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Muted {
+    server: String,
+    account: String,
+    group: String,
+    voice: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationRules {
+    /// Sound for an allowed message. The message subscription is separate.
+    pub message_sound: bool,
+    /// Include temporary room chat when New messages is on.
+    pub room_chat: bool,
+    pub audience: bool,
+    pub call_members: bool,
+    pub shared_screens: bool,
+    muted: Vec<Muted>,
+}
+
+impl Default for NotificationRules {
+    fn default() -> Self {
+        Self {
+            message_sound: true,
+            room_chat: true,
+            audience: true,
+            call_members: true,
+            shared_screens: true,
+            muted: Vec::new(),
+        }
+    }
+}
+
+impl NotificationRules {
+    /// The exact choice for a group (None) or one of its voice channels.
+    pub fn muted(&self, server: &str, account: &str, group: &str, voice: Option<&str>) -> bool {
+        self.muted.iter().any(|item| {
+            item.server == server
+                && item.account == account
+                && item.group == group
+                && item.voice.as_deref() == voice
+        })
+    }
+
+    pub fn set_muted(
+        &mut self,
+        server: &str,
+        account: &str,
+        group: &str,
+        voice: Option<&str>,
+        on: bool,
+    ) {
+        let target = Muted {
+            server: server.into(),
+            account: account.into(),
+            group: group.into(),
+            voice: voice.map(str::to_owned),
+        };
+        self.muted.retain(|old| old != &target);
+        if on {
+            self.muted.push(target);
+        }
+    }
+}
+
 /// The groups account this device uses when it is not its own: one that
 /// gave this device access, or one that was recovered here. It counts only
 /// for this server and this device. All three are public, and the server
@@ -155,6 +224,7 @@ pub struct Settings {
     /// Somebody asks to come into the user's room while its window is not in front of them.
     pub notify_requests: bool,
     pub notification_sounds: NotificationSounds,
+    pub notification_rules: NotificationRules,
     /// The emoji that stand beside a message, at most [`QUICK_REACTIONS`] of them.
     #[serde(deserialize_with = "quick_reactions")]
     pub quick_reactions: Vec<String>,
@@ -246,6 +316,7 @@ impl Default for Settings {
             notify_viewers: false,
             notify_requests: true,
             notification_sounds: NotificationSounds::default(),
+            notification_rules: NotificationRules::default(),
             quick_reactions: ["👍", "❤️", "😂"].map(str::to_owned).to_vec(),
             recent_emoji: Vec::new(),
             play_gifs: true,
@@ -446,6 +517,35 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
             assert_eq!(loaded.group_alerts, mode);
         }
+    }
+
+    #[test]
+    fn notification_rules_are_local_to_the_account_server_group_and_voice_channel() {
+        let mut prefs = Settings::default();
+        let rules = &mut prefs.notification_rules;
+        rules.set_muted("server", "account", "one", None, true);
+        rules.set_muted("server", "account", "one", Some("office"), true);
+        rules.message_sound = false;
+        rules.call_members = false;
+        let mut loaded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        let rules = &mut loaded.notification_rules;
+        assert_eq!(rules, &prefs.notification_rules);
+        assert!(rules.muted("server", "account", "one", None));
+        assert!(!rules.muted("other", "account", "one", None));
+        assert!(!rules.muted("server", "other", "one", None));
+        assert!(!rules.muted("server", "account", "two", None));
+        rules.set_muted("server", "account", "one", None, false);
+        assert!(!rules.muted("server", "account", "one", None));
+        assert!(rules.muted("server", "account", "one", Some("office")));
+        assert!(!rules.muted("server", "account", "one", Some("kitchen")));
+        let old: Settings =
+            serde_json::from_str(r#"{"notification_sounds":"Off","notify_viewers":false}"#)
+                .unwrap();
+        assert_eq!(old.notification_sounds, NotificationSounds::Off);
+        assert_eq!(old.notification_rules, NotificationRules::default());
+        assert!(!old.notify_viewers);
+        assert_eq!(old.group_alerts, GroupAlerts::Off);
     }
 
     #[test]

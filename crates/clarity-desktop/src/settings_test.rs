@@ -28,6 +28,8 @@ impl Bench<Window> {
     #[track_caller]
     fn focus_and_enter(&mut self, name: &str) {
         self.focus(name);
+        // The list of per-channel settings may scroll the control into view.
+        self.wait(0.4);
         self.settle();
         assert_eq!(self.focused(), name);
         self.key(Key::Enter);
@@ -1519,11 +1521,114 @@ fn the_zoom_says_when_the_window_has_no_room_for_it() {
 }
 
 #[test]
+fn the_channel_bell_can_silence_a_whole_group_locally_without_changing_channel_choices() {
+    let mut bench = window(NORMAL);
+    bench.scene("groups.general");
+    let channels = bench.groups().roster()[0].channels.clone();
+    for (label, description) in [
+        (
+            "Mute group on this device",
+            "This group is muted on this device",
+        ),
+        ("Unmute group on this device", "All messages"),
+    ] {
+        bench.click("Notifications");
+        bench.settle();
+        bench.click(label);
+        bench.settle();
+        assert_eq!(
+            bench.get("Notifications").description.as_deref(),
+            Some(description)
+        );
+        assert_eq!(bench.groups().roster()[0].channels, channels);
+        assert!(bench.groups().sent().is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn group_and_voice_mutes_apply_to_the_current_call_independently() {
+    use crate::notification_sound::CallEvent;
+    let mut bench = window(NORMAL);
+    bench.scene("groups.call-sharing.notifications");
+    let id = bench.groups().call_status().unwrap().id;
+    let audible = |bench: &mut Bench<Window>| {
+        let app = &bench.state.app;
+        app.groups
+            .call_alerts(id, CallEvent::Joined, &app.state.store.settings)
+    };
+    assert!(audible(&mut bench));
+    for (control, allowed) in [
+        ("Mute alerts in Lounge", false),
+        ("Mute Weekend crew", false),
+        ("Mute alerts in Lounge", false),
+        ("Mute Weekend crew", true),
+    ] {
+        bench.focus_and_enter(control);
+        assert_eq!(audible(&mut bench), allowed);
+        assert_eq!(bench.groups().call_status().unwrap().id, id);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn notification_rules_are_saved_without_affecting_chat_or_call_audio() {
+    use clarity_identity::GroupAlerts;
+    let mut bench = app_settings("Notifications");
+    let (tray, said) = crate::tray::Tray::overheard();
+    bench.state().tray = tray;
+    bench.state().set_group_alerts(GroupAlerts::Enabled);
+    bench.settle();
+    let before = bench.state().store.settings.audio.clone();
+    bench.focus_and_enter("Sound to preview");
+    bench.focus_and_enter("Viewer joined");
+    assert_eq!(
+        bench.state().settings.preview,
+        crate::notification_sound::Cue::Watch
+    );
+    assert!(!bench.state().tray.sounds.busy());
+    for label in [
+        "Play message sounds",
+        "Include room chat",
+        "Somebody joins or leaves my call",
+        "Shared screens in my call",
+        "Somebody starts or stops watching my screen",
+        "Mute Weekend crew",
+        "Mute alerts in Lounge",
+    ] {
+        let was = bench.get(label).on.unwrap();
+        bench.focus_and_enter(label);
+        assert_eq!(bench.get(label).on, Some(!was), "{label}");
+    }
+    let saved = Store::open_in(bench.state().store.dir()).unwrap().settings;
+    assert_eq!(
+        saved.notification_rules,
+        bench.state().store.settings.notification_rules
+    );
+    let rules = &saved.notification_rules;
+    assert!(!rules.message_sound && !rules.room_chat);
+    assert!(!rules.call_members && !rules.shared_screens && !rules.audience);
+    assert_eq!(saved.audio, before);
+    assert_eq!(saved.group_alerts, GroupAlerts::Enabled);
+    assert!(bench.groups().sent().is_empty());
+    for notice in [Notice::Messages, Notice::RoomChat] {
+        bench.state.app.tell(notice);
+        assert!(!bench.state().tray.sounds.busy());
+        assert_eq!(said(), [notice.words()]);
+    }
+    bench.focus_and_enter("Mute Weekend crew");
+    assert_eq!(bench.get("Mute alerts in Lounge").on, Some(true));
+    assert_eq!(bench.get("#general").value.as_deref(), Some("All messages"));
+}
+
+#[test]
 fn every_conversation_has_its_choice_of_notifications_in_the_settings() {
     let mut bench = app_settings("Notifications");
     // As the server has them, without requests and conversations that ended.
     let choices = |bench: &Bench<Window>| -> Vec<String> {
-        let boxes = bench.seen().filter(|seen| seen.role == Role::ComboBox);
+        let boxes = bench
+            .seen()
+            .filter(|seen| seen.role == Role::ComboBox && seen.name != "Sound to preview");
         let row = |seen: &Seen| format!("{}: {}", seen.name, seen.value.as_deref().unwrap());
         boxes.map(row).collect()
     };

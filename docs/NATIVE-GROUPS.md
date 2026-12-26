@@ -372,11 +372,28 @@ Choose **Pause** there to disconnect the alert subscription until you choose
 same with **Notify me of new messages**. Turning **New messages** off hides that
 menu item.
 
+In a group, the bell also offers **Mute group on this device**. This silences
+the group's text and call alerts. Your unread counts and individual channel
+choices stay intact. You can unmute the group from that same menu. In
+**Settings → Notifications**, you can also silence a single voice channel
+without turning down the voices in it.
+
+**New messages** also covers temporary rooms. Clear **Include room chat** to
+exclude them. A room's bell silences just that room until you leave or
+turn its alerts back on. Unmuting never announces the backlog.
+
 On Windows, **Notification sounds** sets the level on this device. Choose
-**Soft** (the default), **Normal** or **Off**. **Preview** plays the short
-message sound on your call speakers. **Off** keeps the visual notices.
-Changing the level leaves **New messages**, **Pause** and each conversation's
-bell alone. A burst of notices plays one sound.
+**Soft** (the default), **Normal** or **Off**. Choose a cue and use **Preview**
+to hear it on your call speakers. **Off** keeps visual notices. To keep
+sounds for calls and sharing while silencing messages, turn off **Play
+message sounds**. Clarity limits bursts of sounds.
+
+While sharing, open the eye button to see who's watching. A live room lists
+connected guests. A call lists people who chose your screen, even if it's in
+a separate window. On older servers, the list may be unavailable. Under
+**Call and sharing sounds**, choose whether to hear a viewer arrive or
+leave, a call member join or leave, or a screen start or end. Windows
+banners for viewers have separate switches.
 
 Clarity stays silent while you are deafened, a call connects, a room you
 watch is muted or turned down to zero, you record a message or you share

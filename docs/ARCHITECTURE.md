@@ -43,6 +43,16 @@ two-screen limit is a client resource policy. The SFU grant permits
 subscription to all media in that channel. Publishing a screen makes it
 available to every participant, including people who join later.
 
+Native publishers may request viewer reports with `audience=1` on the
+existing voice WebSocket. The proxy strips that option upstream. It learns
+room, participant and screen video IDs from the SFU and observes explicit
+subscription changes from native and browser viewers. Only the opted-in
+publisher gets [ScreenAudience](../crates/clarity-protocol/src/groups.rs)
+text frames. The binary signaling exchange stays intact. Viewer IDs live
+in memory for the call. The desktop resolves names from its current roster.
+The list describes subscriptions and makes no claim about decoded frames
+or attention. Older servers simply omit these reports.
+
 ## Group storage
 
 The [optional group service](GROUPS.md) uses a separate authenticated

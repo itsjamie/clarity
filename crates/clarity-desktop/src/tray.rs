@@ -1,8 +1,9 @@
 //! The hidden owner lives on its own message thread. Menu actions carry the room
 //! or group call that opened the menu so a late selection cannot stop a
 //! replacement.
+use crate::audience::AudienceChange;
 use crate::groups::{CallAction, CallStatus, Groups, Microphone};
-use crate::notification_sound::{Alert, Request, Sounds};
+use crate::notification_sound::{self, Alert, Request, Sounds};
 use crate::state::{AppState, Session};
 use clarity_identity::GroupAlerts;
 use clarity_protocol::SharingState;
@@ -619,19 +620,21 @@ impl Drop for Worker {
     }
 }
 
-/// A room starts Waiting. The first viewer makes it Occupied. Losing
-/// the last starts Grace only when automatic closing is enabled. A viewer
-/// cancels Grace. A different room or loss of authority resets to Waiting.
-/// Expiry requests close once and returns to Waiting. No terminal state.
+/// Waiting becomes Occupied on the first admission. Peer IDs distinguish
+/// a replacement from a rename, even if the count stays the same. Grace
+/// starts only on the last departure with auto-close enabled, and expires
+/// once. A new viewer, pending request, reconnect or different room retires
+/// the timer. Reconnecting takes a silent baseline on return. No terminal state.
 #[derive(Default, Clone, PartialEq, Debug)]
 enum Attendance {
     #[default]
     Waiting,
-    Occupied(String, usize),
+    Occupied(String, std::collections::HashSet<String>),
+    Reconnecting(String),
     Grace(String, std::time::Instant),
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Change {
     Joined,
     Left,
@@ -640,33 +643,46 @@ enum Change {
 }
 
 impl Attendance {
-    fn observe(&mut self, room: &str, count: usize, auto: bool, now: std::time::Instant) -> Change {
-        let before = match self {
-            Self::Occupied(id, n) if id == room => *n,
-            Self::Grace(id, deadline) if id == room && count == 0 && auto => {
+    fn disconnected(&mut self, room: Option<&str>) {
+        *self = room.map_or(Self::Waiting, |id| Self::Reconnecting(id.to_owned()));
+    }
+
+    fn observe<'a>(
+        &mut self,
+        room: &str,
+        viewers: impl ExactSizeIterator<Item = &'a str> + Clone,
+        auto: bool,
+        now: std::time::Instant,
+    ) -> Change {
+        let change = match self {
+            Self::Occupied(id, prior) if id == room => {
+                if viewers.clone().any(|id| !prior.contains(id)) {
+                    Change::Joined
+                } else if viewers.len() < prior.len() {
+                    Change::Left
+                } else {
+                    return Change::None;
+                }
+            }
+            Self::Reconnecting(id) if id == room => Change::None,
+            Self::Grace(id, deadline) if id == room && viewers.len() == 0 && auto => {
                 if now < *deadline {
                     return Change::None;
                 }
                 *self = Self::Waiting;
                 return Change::Close;
             }
-            _ => 0,
+            _ if viewers.len() > 0 => Change::Joined,
+            _ => Change::None,
         };
-        if count == before && count != 0 {
-            return Change::None;
-        }
-        *self = if count > 0 {
-            Self::Occupied(room.to_owned(), count)
-        } else if before > 0 && auto {
+        *self = if viewers.len() > 0 {
+            Self::Occupied(room.to_owned(), viewers.map(str::to_owned).collect())
+        } else if change == Change::Left && auto {
             Self::Grace(room.to_owned(), now + std::time::Duration::from_secs(300))
         } else {
             Self::Waiting
         };
-        match count.cmp(&before) {
-            std::cmp::Ordering::Greater => Change::Joined,
-            std::cmp::Ordering::Less => Change::Left,
-            _ => Change::None,
-        }
+        change
     }
 }
 
@@ -777,6 +793,7 @@ pub fn show(ctx: &egui::Context) {
 }
 
 pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
+    notification_sound::sync(state, groups);
     let about = state
         .session
         .hosting()
@@ -812,26 +829,60 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
         && open.reconnecting.is_none()
     {
         let auto = state.store.settings.close_when_empty && open.requests.is_empty();
-        let change = tray
-            .attendance
-            .observe(&open.room_id, view.viewers.len(), auto, now);
+        let change = tray.attendance.observe(
+            &open.room_id,
+            view.viewers.keys().map(String::as_str),
+            auto,
+            now,
+        );
         if let Attendance::Grace(_, deadline) = tray.attendance {
             ctx.request_repaint_after(deadline.saturating_duration_since(now));
         }
         if change == Change::Close {
-            tray.notify("Your room closed after five minutes without viewers.".into());
+            if !state.room.alerts.muted() {
+                tray.notify("Your room closed after five minutes without viewers.".into());
+            }
             state.close_room();
             return;
         }
-        if state.store.settings.notify_viewers {
-            match change {
-                Change::Joined => tray.alert("A viewer joined your room.".into(), Alert::Joined),
-                Change::Left => tray.alert("A viewer left your room.".into(), Alert::Left),
-                _ => {}
+        let event = match change {
+            Change::Joined => Some((
+                "A viewer joined your room.",
+                Alert::Joined,
+                AudienceChange::Started,
+            )),
+            Change::Left => Some((
+                "A viewer left your room.",
+                Alert::Left,
+                AudienceChange::Stopped,
+            )),
+            _ => None,
+        };
+        if let Some((words, alert, change)) = event
+            && !state.room.alerts.muted()
+        {
+            let prefs = &state.store.settings;
+            if open.share.sharing() == SharingState::Live {
+                // The audience indicator is already in the window. Sound does
+                // not require opt-in to extra Windows balloons.
+                if prefs.notify_viewers {
+                    tray.notify(words.into());
+                }
+                if prefs.notification_rules.audience
+                    && let Some(request) = tray.sounds.request(Alert::RoomViewer(change), now)
+                {
+                    request.delivered(true, ctx);
+                }
+            } else if prefs.notify_viewers {
+                tray.alert(words.into(), alert);
             }
         }
+    } else if let Some(open) = state.session.hosting().and_then(|view| view.open())
+        && !open.closing
+    {
+        tray.attendance.disconnected(Some(&open.room_id));
     } else {
-        tray.attendance = Attendance::Waiting;
+        tray.attendance.disconnected(None);
     }
     let Some(worker) = &tray.worker else { return };
     if tray.alerts != state.store.settings.group_alerts {
@@ -841,7 +892,12 @@ pub fn pump(state: &mut AppState, groups: &mut Groups, ctx: &egui::Context) {
     if let Session::Hosting { link, .. } = &mut state.session
         && let Some((alert, msg)) = link.feedback.take()
     {
-        worker.send(Update::Notify(msg, tray.sounds.request(alert, now)));
+        let sound = if alert.wanted(&state.store.settings) {
+            tray.sounds.request(alert, now)
+        } else {
+            None
+        };
+        worker.send(Update::Notify(msg, sound));
     }
     let (shown, id) = match worker.actions.try_recv() {
         Ok(Action::Unavailable) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -944,25 +1000,42 @@ fn cleanup_only_fires_once_after_the_last_viewer_of_this_room_leaves() {
     let now = Instant::now();
     let later = now + Duration::from_secs(300);
     let mut state = Attendance::Waiting;
-    assert_eq!(state.observe("a", 0, true, now), Change::None);
-    assert_eq!(state.observe("a", 2, true, now), Change::Joined);
-    assert_eq!(state.observe("a", 1, true, now), Change::Left);
-    assert_eq!(state.observe("a", 1, true, later), Change::None);
-    assert_eq!(state.observe("a", 0, true, later), Change::Left);
-    assert_eq!(state.observe("a", 0, true, later), Change::None);
-    assert_eq!(state.observe("a", 1, true, later), Change::Joined);
-    assert_eq!(state.observe("a", 0, false, later), Change::Left);
+    let ids = |count| ["one", "two"].into_iter().take(count);
+    assert_eq!(state.observe("a", ids(0), true, now), Change::None);
+    assert_eq!(state.observe("a", ids(2), true, now), Change::Joined);
+    assert_eq!(state.observe("a", ids(1), true, now), Change::Left);
+    assert_eq!(state.observe("a", ids(1), true, later), Change::None);
+    assert_eq!(state.observe("a", ids(0), true, later), Change::Left);
+    assert_eq!(state.observe("a", ids(0), true, later), Change::None);
+    assert_eq!(state.observe("a", ids(1), true, later), Change::Joined);
+    assert_eq!(state.observe("a", ids(0), false, later), Change::Left);
     assert_eq!(state, Attendance::Waiting);
     for (room, auto, expected) in [
         ("b", true, Change::None),
         ("a", false, Change::None),
         ("a", true, Change::Close),
     ] {
-        state.observe("a", 1, true, now);
-        state.observe("a", 0, true, now);
-        assert_eq!(state.observe(room, 0, auto, later), expected);
-        assert_eq!(state.observe(room, 0, true, later), Change::None);
+        state.observe("a", ids(1), true, now);
+        state.observe("a", ids(0), true, now);
+        assert_eq!(state.observe(room, ids(0), auto, later), expected);
+        assert_eq!(state.observe(room, ids(0), true, later), Change::None);
     }
+}
+
+#[test]
+fn swapping_viewers_at_the_same_count_is_a_join_but_reconnecting_is_silent() {
+    let mut state = Attendance::Waiting;
+    let now = std::time::Instant::now();
+    let one = |id| std::iter::once(id);
+    assert_eq!(state.observe("room", one("a"), false, now), Change::Joined);
+    assert_eq!(state.observe("room", one("b"), false, now), Change::Joined);
+    assert_eq!(state.observe("room", one("b"), false, now), Change::None);
+    state.disconnected(Some("room"));
+    assert_eq!(state.observe("room", one("b"), false, now), Change::None);
+    assert_eq!(state.observe("room", one("c"), false, now), Change::Joined);
+    assert_eq!(state.observe("other", one("c"), false, now), Change::Joined);
+    state.disconnected(None);
+    assert_eq!(state, Attendance::Waiting);
 }
 
 #[test]

@@ -10,14 +10,18 @@ fn a_burst_plays_once_and_has_no_delayed_tail() {
         ..Settings::default()
     };
     let mut sounds = Sounds::<()>::default();
-    assert!(sounds.request(Alert::Preview, now).is_none());
+    assert!(sounds.request(Alert::Preview(Cue::Message), now).is_none());
     sounds.follow(false, &settings, now);
     let _first = sounds.request(Alert::Joined, now).unwrap();
     assert!(sounds.request(Alert::FirstFrame, now).is_none());
     sounds.follow(false, &settings, now);
     assert!(sounds.busy());
     sounds.answered(Some(()), &settings, now);
-    for alert in [Alert::Copied, Alert::Preview, Alert::FirstFrame] {
+    for alert in [
+        Alert::Copied,
+        Alert::Preview(Cue::Message),
+        Alert::FirstFrame,
+    ] {
         assert!(sounds.request(alert, now).is_none());
     }
     sounds.follow(false, &settings, now + BETWEEN - Duration::from_millis(1));
@@ -25,6 +29,78 @@ fn a_burst_plays_once_and_has_no_delayed_tail() {
     sounds.follow(false, &settings, now + BETWEEN);
     assert!(matches!(sounds, Sounds::Ready));
     assert!(sounds.request(Alert::FirstFrame, now + BETWEEN).is_some());
+}
+
+#[test]
+fn a_confirmation_or_call_join_cannot_hide_the_first_viewer() {
+    let now = Instant::now();
+    let settings = Settings::default();
+    let id = uuid::Uuid::new_v4();
+    for (before, watch) in [
+        (Alert::Copied, Alert::RoomViewer(AudienceChange::Started)),
+        (
+            Alert::Call(id, CallEvent::Joined),
+            Alert::Call(id, CallEvent::Viewer(AudienceChange::Started)),
+        ),
+    ] {
+        let mut sounds = Sounds::<()>::Ready;
+        let original = sounds.request(before, now).unwrap();
+        let _viewer = sounds.request(watch, now).unwrap();
+        assert!(original.reply.is_closed());
+        sounds.answered(Some(()), &settings, now);
+        assert!(sounds.request(watch, now + SEPARATION).is_none());
+        let _confirmation = sounds.request(before, now + BETWEEN).unwrap();
+        sounds.answered(Some(()), &settings, now + BETWEEN);
+        let earliest = now + BETWEEN + SEPARATION;
+        assert!(
+            sounds
+                .request(watch, earliest - Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(sounds.request(watch, earliest).is_some());
+        assert!(!watch.takes_priority_over(Alert::Preview(Cue::Message)));
+        assert!(!Alert::Preview(Cue::Watch).takes_priority_over(before));
+    }
+}
+
+#[test]
+fn each_category_is_independent_and_can_cancel_its_own_pending_sound() {
+    let now = Instant::now();
+    let id = uuid::Uuid::new_v4();
+    let mut settings = Settings {
+        group_alerts: GroupAlerts::Enabled,
+        ..Default::default()
+    };
+    let messages = Alert::Notice(Notice::Messages);
+    let chat = Alert::Notice(Notice::RoomChat);
+    let room = Alert::RoomViewer(AudienceChange::Started);
+    let viewer = Alert::Call(id, CallEvent::Viewer(AudienceChange::Stopped));
+    let caller = Alert::Call(id, CallEvent::Joined);
+    let share = Alert::Call(id, CallEvent::Sharing);
+    let mut sounds = Sounds::<()>::Ready;
+    for event in [messages, chat, room, viewer, caller, share] {
+        assert!(event.wanted(&settings));
+    }
+    let pending = sounds.request(chat, now).unwrap();
+    settings.notification_rules.room_chat = false;
+    sounds.follow(false, &settings, now);
+    assert!(pending.reply.is_closed());
+    assert!(messages.wanted(&settings));
+    settings.notification_rules.message_sound = false;
+    assert!(!messages.wanted(&settings));
+    assert!(room.wanted(&settings));
+    let pending = sounds.request(room, now).unwrap();
+    settings.notification_rules.audience = false;
+    sounds.follow(false, &settings, now);
+    assert!(pending.reply.is_closed());
+    assert!(!viewer.wanted(&settings));
+    assert!(caller.wanted(&settings));
+    settings.notification_rules.call_members = false;
+    assert!(!caller.wanted(&settings));
+    assert!(share.wanted(&settings));
+    settings.notification_rules.shared_screens = false;
+    assert!(!share.wanted(&settings));
+    assert!(Alert::Notice(Notice::Request).wanted(&settings));
 }
 
 #[test]
@@ -85,6 +161,8 @@ fn replacing_a_room_cancels_its_doorbell_but_keeps_an_unrelated_message() {
         .unwrap();
     sounds.room_changed();
     assert!(!unrelated.reply.is_closed());
+    sounds.messages_changed();
+    assert!(unrelated.reply.is_closed());
 }
 
 #[test]
@@ -93,7 +171,7 @@ fn muting_retires_a_pending_or_playing_sound_and_resuming_never_replays_it() {
     let settings = Settings::default();
     let mut sounds = Sounds::<()>::Ready;
     for playing in [false, true] {
-        let pending = sounds.request(Alert::Preview, now).unwrap();
+        let pending = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
         if playing {
             sounds.answered(Some(()), &settings, now);
         }
@@ -157,20 +235,20 @@ fn only_an_explicit_preview_reports_a_problem_and_always_allows_retry() {
     let now = Instant::now();
     let settings = Settings::default();
     let mut sounds = Sounds::<()>::Ready;
-    let _pending = sounds.request(Alert::Preview, now).unwrap();
+    let _pending = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
     sounds.follow(false, &settings, now + FRESH);
     assert!(matches!(sounds, Sounds::PreviewFailed));
     let now = now + FRESH;
-    let _missing = sounds.request(Alert::Preview, now).unwrap();
+    let _missing = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
     sounds.answered(None, &settings, now);
     assert!(matches!(sounds, Sounds::PreviewFailed));
-    let _unplugged = sounds.request(Alert::Preview, now).unwrap();
+    let _unplugged = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
     sounds.answered(Some(()), &settings, now);
     sounds.preview_result(PlayerState::Playing);
     assert!(sounds.busy());
     sounds.preview_result(PlayerState::Failed(PlayerProblem::NoSpeakers));
     assert!(matches!(sounds, Sounds::PreviewFailed));
-    let _retry = sounds.request(Alert::Preview, now).unwrap();
+    let _retry = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
     sounds.answered(Some(()), &settings, now);
     sounds.follow(false, &settings, now + BETWEEN);
     assert!(matches!(sounds, Sounds::PreviewFailed));
@@ -187,7 +265,7 @@ fn the_app_can_preview_again_as_soon_as_playback_finishes() {
     let groups = Groups::default();
     let ctx = egui::Context::default();
     assert!(Groups::notification_output(&state.store.settings.audio) == VoiceOutput::Test);
-    preview(&mut state, &groups, &ctx);
+    play(&mut state, &groups, &ctx, Alert::Preview(Cue::Message));
     assert!(matches!(state.tray.sounds, Sounds::Waiting { .. }));
     let start = Instant::now();
     while state.tray.sounds.busy() {
@@ -196,7 +274,7 @@ fn the_app_can_preview_again_as_soon_as_playback_finishes() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(state.tray.sounds, Sounds::Ready));
-    preview(&mut state, &groups, &ctx);
+    play(&mut state, &groups, &ctx, Alert::Preview(Cue::Message));
     assert!(state.tray.sounds.busy());
     state.store.settings.notification_sounds = NotificationSounds::Off;
     drive(&mut state, &groups, &ctx);
@@ -248,20 +326,36 @@ fn windows_quiet_time_do_not_disturb_and_notification_blocks_stay_silent() {
 fn arrivals_and_departures_are_distinct_from_a_message_or_a_request() {
     use crate::notice::Notice as N;
     use Alert::*;
+    let id = uuid::Uuid::new_v4();
     for (alert, cue) in [
+        (Notice(N::RoomChat), Cue::Message),
+        (RoomViewer(AudienceChange::Started), Cue::Watch),
+        (RoomViewer(AudienceChange::Stopped), Cue::Unwatch),
+        (Call(id, CallEvent::Joined), Cue::Arrival),
+        (Call(id, CallEvent::Left), Cue::Departure),
+        (Call(id, CallEvent::Sharing), Cue::Live),
+        (Call(id, CallEvent::ScreenEnded), Cue::Unwatch),
+        (
+            Call(id, CallEvent::Viewer(AudienceChange::Started)),
+            Cue::Watch,
+        ),
+        (
+            Call(id, CallEvent::Viewer(AudienceChange::Stopped)),
+            Cue::Unwatch,
+        ),
         (Notice(N::Messages), Cue::Message),
-        (Preview, Cue::Message),
+        (Preview(Cue::Message), Cue::Message),
         (Notice(N::Request), Cue::Request),
         (Joined, Cue::Arrival),
-        (FriendLive, Cue::Arrival),
-        (FirstFrame, Cue::Arrival),
-        (Copied, Cue::Arrival),
-        (Notice(N::Recorded), Cue::Arrival),
+        (FriendLive, Cue::Live),
+        (FirstFrame, Cue::Watch),
+        (Copied, Cue::Ready),
+        (Notice(N::Recorded), Cue::Ready),
         (Left, Cue::Departure),
-        (Failed, Cue::Departure),
-        (Notice(N::SourceGone), Cue::Departure),
-        (Notice(N::ShareEnded), Cue::Departure),
-        (Notice(N::NotRecorded), Cue::Departure),
+        (Failed, Cue::Attention),
+        (Notice(N::SourceGone), Cue::Attention),
+        (Notice(N::ShareEnded), Cue::Attention),
+        (Notice(N::NotRecorded), Cue::Attention),
     ] {
         assert_eq!(alert.cue(), cue);
     }
@@ -271,7 +365,7 @@ fn arrivals_and_departures_are_distinct_from_a_message_or_a_request() {
 fn every_embedded_sound_plays_to_the_end_on_the_silent_test_output() {
     let output = Groups::notification_output(&Default::default());
     assert!(output == VoiceOutput::Test);
-    for cue in [Cue::Message, Cue::Request, Cue::Arrival, Cue::Departure] {
+    for (cue, _) in Cue::CHOICES {
         let clip = cue.read().expect("a playable WebM");
         assert!(clip.has_sound() && clip.size().is_none());
         assert!((200..500).contains(&clip.length().as_millis()));

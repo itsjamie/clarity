@@ -377,6 +377,27 @@ impl<T, S> Share<T, S> {
         }
     }
 
+    // The first audience can arrive after video publication but before
+    // the audio track or SDP answer. A cancelled offer is already obsolete.
+    pub(super) fn audience_video(&self) -> Option<&str> {
+        match self {
+            Self::Live(sid, _)
+            | Self::Paused(sid, _)
+            | Self::Changing { sid, .. }
+            | Self::Offered {
+                sid,
+                track: Intent::Publish(_) | Intent::AddSound(_),
+                ..
+            } => Some(&sid.video),
+            Self::Announcing {
+                pending: Pending::Sound { video, .. },
+                track: Intent::Publish(_) | Intent::AddSound(_),
+                ..
+            } => Some(video),
+            _ => None,
+        }
+    }
+
     pub(super) fn owns(&self, id: &str) -> bool {
         match self {
             Self::Live(sid, _)
@@ -1069,6 +1090,7 @@ mod tests {
                 until,
             };
             assert!(share.published("a", "early".into()).is_err());
+            assert_eq!(share.audience_video(), None);
             let Out::AddTrack(sound) = share.published("v", "video".into()).unwrap() else {
                 panic!("sound must be announced before SDP");
             };
@@ -1076,6 +1098,7 @@ mod tests {
             assert_eq!(sound.source(), lk::TrackSource::ScreenShareAudio);
             assert_eq!(sound.r#type(), lk::TrackType::Audio);
             assert!(share.owns("video"));
+            assert_eq!(share.audience_video(), Some("video"));
             assert!(share.expired(until));
             assert!(share.published("v", "video".into()).is_err());
             assert!(share.published("a", "video".into()).is_err());
@@ -1086,6 +1109,7 @@ mod tests {
                 matches!(share.published("a", "audio".into()).unwrap(), Out::Offer(packet) if packet.sdp == "combined")
             );
             assert!(share.owns("audio"));
+            assert_eq!(share.audience_video(), (!cancel).then_some("video"));
             if cancel {
                 assert_eq!(share.status(), ShareStatus::Stopping);
                 assert_eq!(share.answered().unwrap(), Some(7));
@@ -1097,6 +1121,7 @@ mod tests {
                     tracks.mutes(true),
                     [mute("video", true), mute("audio", true)]
                 );
+                assert_eq!(share.audience_video(), Some("video"));
                 let (tracks, _) = share.pause(false).unwrap();
                 assert_eq!(
                     tracks.mutes(false),

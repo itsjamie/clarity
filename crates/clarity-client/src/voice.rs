@@ -237,6 +237,8 @@ async fn subscriptions(
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
+    /// Subscriptions to our current screen video, keyed by participant SID.
+    Audience(clarity_protocol::ScreenAudience),
     Sharing(ShareStatus),
     ShareNotice(ShareNotice),
     /// A relay-only candidate was signaled. This does not imply ICE success.
@@ -801,7 +803,8 @@ async fn run(
     url.query_pairs_mut()
         .append_pair("access_token", &token)
         .append_pair("protocol", "12")
-        .append_pair("auto_subscribe", "0");
+        .append_pair("auto_subscribe", "0")
+        .append_pair("audience", "1");
     let mut req = url.as_str().into_client_request().map_err(|_| INVALID)?;
     req.headers_mut()
         .insert(ORIGIN, origin.parse().map_err(|_| INVALID)?);
@@ -817,10 +820,13 @@ async fn run(
                 }
                 _ => LOST,
             })?;
-        let In::Join(join) = timeout(WAIT, receive(&mut socket))
+        let Input::Signal(first) = timeout(WAIT, receive(&mut socket))
             .await
             .map_err(|_| LOST)??
         else {
+            return Err(INVALID);
+        };
+        let In::Join(join) = *first else {
             return Err(Failure::Stop("voice join rejected"));
         };
         if !join.subscriber_primary || join.participant.is_none() {
@@ -871,14 +877,36 @@ async fn explained(groups: &GroupSession, failure: Failure) -> Failure {
     }
 }
 
-async fn receive(socket: &mut Socket) -> Result<In> {
+// The proxy sends one small snapshot at a time. An unavailable or
+// unrecognised extension must never interrupt audio or the screen.
+fn audience(text: &str) -> Option<clarity_protocol::ScreenAudience> {
+    if text.len() > 32 * 1024 {
+        return None;
+    }
+    let mut update: clarity_protocol::ScreenAudience = serde_json::from_str(text).ok()?;
+    let valid = |id: &str| !id.is_empty() && id.len() <= 128;
+    if !valid(&update.video) || !update.viewers.iter().all(|id| valid(id)) {
+        return None;
+    }
+    update.viewers.sort_unstable();
+    update.viewers.dedup();
+    Some(update)
+}
+
+async fn receive(socket: &mut Socket) -> Result<Input> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Binary(data))) => {
                 return lk::SignalResponse::decode(data)
                     .ok()
                     .and_then(|s| s.message)
+                    .map(|message| Input::Signal(Box::new(message)))
                     .ok_or(INVALID);
+            }
+            Some(Ok(Message::Text(text))) => {
+                if let Some(update) = audience(&text) {
+                    return Ok(Input::Audience(update));
+                }
             }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             _ => return Err(LOST),
@@ -1266,6 +1294,7 @@ enum Input {
     Publisher(VoiceTxEvent),
     Subscriber(VoiceRxEvent),
     Signal(Box<In>),
+    Audience(clarity_protocol::ScreenAudience),
 }
 
 /// Follow the person's choice and what is connected, in the speakers and in the
@@ -1368,7 +1397,7 @@ async fn drive(
             event = devices.next() => Input::Devices(event),
             opened = share.opened() => Input::Opened(Box::new(opened)),
             event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
-            signal = receive(socket) => Input::Signal(Box::new(signal?)),
+            signal = receive(socket) => signal?,
         };
         woke = Instant::now();
         match input {
@@ -1766,6 +1795,11 @@ async fn drive(
                 VoiceRxEvent::TransportLost => return Err(LOST),
                 VoiceRxEvent::Failed => return Err(Failure::Audio),
             },
+            Input::Audience(update) => {
+                if share.audience_video() == Some(&update.video) {
+                    events.emit(VoiceEvent::Audience(update));
+                }
+            }
             Input::Signal(signal) => match *signal {
                 In::PongResp(response) => {
                     heartbeat.pong(Instant::now(), response.last_ping_timestamp)
@@ -1860,6 +1894,24 @@ mod worker_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_audience_snapshot_is_bounded_deduplicated_and_scoped_to_a_video() {
+        for invalid in [
+            "{}",
+            r#"{"video":"","viewers":[]}"#,
+            r#"{"video":"v","viewers":[""]}"#,
+        ] {
+            assert!(audience(invalid).is_none());
+        }
+        assert!(audience(&" ".repeat(33_000)).is_none());
+        let update = audience(r#"{"video":"track1","viewers":["bob","ada","bob"]}"#).unwrap();
+        assert_eq!(update.video, "track1");
+        assert_eq!(update.viewers, ["ada", "bob"]);
+        let debug = format!("{update:?}");
+        assert!(!debug.contains("bob") && !debug.contains("track1"));
+    }
+
     #[tokio::test]
     async fn immediate_rejoin_waits_even_when_only_the_teardown_worker_owns_the_lease() {
         let mut line = VoiceLine::default();

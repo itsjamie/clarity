@@ -522,6 +522,8 @@ pub enum Intent {
     AddFriend(String),
     /// Remember this about emoji on this device.
     Emoji(channel_chat::Keep),
+    /// Mute a whole group locally while keeping each channel's server choice.
+    MuteGroup { group: String, muted: bool },
     /// Say this outside the window.
     Tell(Notice),
     /// Show the groups. The right place in them is open already.
@@ -529,6 +531,8 @@ pub enum Intent {
     /// The call no longer sees this screen, although nobody stopped it. Tell
     /// whoever isn't looking.
     ShareOver(Notice),
+    #[cfg(windows)]
+    CallSound(uuid::Uuid, crate::notification_sound::CallEvent),
 }
 
 /// Names being typed. They hold nothing secret, so they survive navigation
@@ -844,7 +848,16 @@ impl Groups {
             .then(|| self.chats.reading(ctx.cumulative_frame_nr()))
             .flatten();
         let primary = self.account.primary();
-        self.alerts.poll(ctx, store, rt, primary, reading)
+        let settings = &store.settings;
+        self.alerts.poll(ctx, store, rt, primary, |group, channel| {
+            reading != Some((group, channel))
+                && !settings.notification_rules.muted(
+                    &settings.signaling_server,
+                    &self.me,
+                    group,
+                    None,
+                )
+        })
     }
 
     /// The server answered on another connection, so waiting any longer to
@@ -1601,7 +1614,8 @@ impl Groups {
                 ..
             } => {
                 if let Some(channel) = group.channels.iter().find(|c| c.id == channel) {
-                    self.conversation_page(ui, pal, names, group, channel);
+                    let muted = self.group_muted(&store.settings, &group.id);
+                    self.conversation_page(ui, pal, names, group, channel, muted);
                 }
             }
             Place::Group {
@@ -1844,6 +1858,28 @@ impl Groups {
         self.voice.status()
     }
 
+    pub fn call_muted(&self, settings: &Settings) -> bool {
+        self.voice.place().is_some_and(|(group, channel)| {
+            self.group_muted(settings, group)
+                || settings.notification_rules.muted(
+                    &settings.signaling_server,
+                    &self.me,
+                    group,
+                    Some(channel),
+                )
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn call_alerts(
+        &self,
+        id: uuid::Uuid,
+        event: crate::notification_sound::CallEvent,
+        settings: &Settings,
+    ) -> bool {
+        self.voice.accepts_sound(id, event) && !self.call_muted(settings)
+    }
+
     /// A call can come back deafened. Wait until its worker has told us.
     #[cfg(windows)]
     pub fn quiet_for_notifications(&self) -> Option<&'static str> {
@@ -1886,7 +1922,7 @@ impl Groups {
             self.voice.hush();
         }
         let keys = keys && !recording && !sheet_open(ctx);
-        let over = self.voice.drive(ctx, keys);
+        let over = self.voice.drive(ctx, keys, &mut self.intents);
         self.intents.extend(over.map(Intent::ShareOver));
         // The page of a call closes with the call, whoever ended it.
         if let Some(Place::Group {

@@ -110,6 +110,7 @@ impl Seat {
 pub(crate) struct Voice(Arc<Inner>);
 struct Inner {
     changes: super::Changes,
+    audiences: super::voice_proxy::Audiences,
     addr: SocketAddr,
     key: String,
     secret: SecretString,
@@ -173,6 +174,7 @@ impl Voice {
         );
         Ok(Self(Arc::new(Inner {
             changes: Default::default(),
+            audiences: Default::default(),
             addr,
             key,
             secret: secret.into(),
@@ -192,6 +194,9 @@ impl Voice {
     }
     pub(super) fn address(&self) -> SocketAddr {
         self.0.addr
+    }
+    pub(super) fn audiences(&self) -> &super::voice_proxy::Audiences {
+        &self.0.audiences
     }
     fn sign(&self, mut claims: Value) -> String {
         claims["iss"] = json!(self.0.key);

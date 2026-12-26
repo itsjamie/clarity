@@ -2659,6 +2659,17 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     const frames = () => video.evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);
     await expect(video).toBeVisible();
     await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
+    // A real subscription to this screen, independent of call membership.
+    await wait('Audience(ScreenAudience { count: 1 })', mark);
+    if (command === 'share') {
+      const stop = read().length;
+      await (await screenTool(page, account, 'Stop watching')).click();
+      await wait('Audience(ScreenAudience { count: 0 })', stop);
+      const again = read().length;
+      expect(await watchNewShare(page)).toBe(account);
+      await wait('Audience(ScreenAudience { count: 1 })', again);
+      await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
+    }
     await expect.poll(() => video.evaluate(async (v: HTMLVideoElement) => {
       const stream = v.srcObject;
       if (!(stream instanceof MediaStream)) return;

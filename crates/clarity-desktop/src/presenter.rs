@@ -164,6 +164,10 @@ enum Event {
         name: Option<String>,
         friend_code: Option<String>,
     },
+    ViewerName {
+        peer_id: String,
+        name: Option<String>,
+    },
     ViewerLeft {
         peer_id: String,
     },
@@ -514,17 +518,25 @@ impl PresenterLink {
                     let card = view.viewers.entry(peer_id).or_default();
                     card.name = name.unwrap_or_else(|| "Guest".to_owned());
                     card.friend_code = friend_code;
-                    card.connected = true;
+                }
+                Event::ViewerName { peer_id, name } => {
+                    if let Some(card) = view.viewers.get_mut(&peer_id) {
+                        card.name = name.unwrap_or_else(|| "Guest".to_owned());
+                    }
                 }
                 Event::ViewerLeft { peer_id } => {
                     view.on(HostEvent::RequestGone(peer_id.clone()));
                     view.viewers.remove(&peer_id);
                 }
                 Event::ViewerConnection { peer_id, connected } => {
-                    view.viewers.entry(peer_id).or_default().connected = connected;
+                    if let Some(card) = view.viewers.get_mut(&peer_id) {
+                        card.connected = connected;
+                    }
                 }
                 Event::ViewerStats(peer_id, stats) => {
-                    let card = view.viewers.entry(peer_id).or_default();
+                    let Some(card) = view.viewers.get_mut(&peer_id) else {
+                        continue;
+                    };
                     let name = std::mem::take(&mut card.name);
                     let connected = card.connected;
                     *card = ViewerCard {
@@ -549,7 +561,7 @@ impl PresenterLink {
                     if view.sharing() != Some(SharingState::Live) {
                         continue;
                     }
-                    let Some(viewer) = view.viewers.get(&peer_id) else {
+                    let Some(viewer) = view.viewers.get_mut(&peer_id) else {
                         continue;
                     };
                     let name = viewer.name.clone();
@@ -565,14 +577,21 @@ impl PresenterLink {
                             }));
                             ctx.request_repaint_after(Duration::from_secs(2));
                         }
-                        StageSignal::FirstFrame if view.receipt.confirm(&name, now) => {
+                        StageSignal::FirstFrame => {
+                            viewer.connected = true;
+                            if !view.receipt.confirm(&peer_id, now) {
+                                continue;
+                            }
                             // The header says it for a while, and then goes back.
                             ctx.request_repaint_after(Receipt::NEWS);
                             #[cfg(windows)]
                             {
                                 self.feedback = self.feedback.take().or_else(|| {
                                     self.notify_first_frame.then(|| {
-                                        (Alert::FirstFrame, format!("{name} can see your screen"))
+                                        (
+                                            Alert::FirstFrame,
+                                            "A viewer can see your screen.".to_owned(),
+                                        )
                                     })
                                 });
                             }
@@ -824,6 +843,13 @@ fn forward_update(update: PresenterUpdate, emit: &impl Fn(Event)) {
             peer_id,
             name: display_name,
             friend_code,
+        }),
+        PresenterUpdate::ViewerName {
+            peer_id,
+            display_name,
+        } => emit(Event::ViewerName {
+            peer_id,
+            name: display_name,
         }),
         PresenterUpdate::ViewerLeft { peer_id } => emit(Event::ViewerLeft { peer_id }),
         PresenterUpdate::ViewerConnection { peer_id, state } => emit(Event::ViewerConnection {
@@ -1504,10 +1530,55 @@ mod tests {
                 });
                 link.pump(&ctx, &mut view);
                 let expected = (enabled && first)
-                    .then(|| (Alert::FirstFrame, "Mara can see your screen".into()));
+                    .then(|| (Alert::FirstFrame, "A viewer can see your screen.".into()));
                 assert_eq!(link.feedback.take(), expected);
             }
         }
+    }
+
+    #[test]
+    fn a_departed_viewer_cannot_return_through_a_late_name_connection_or_measurement() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let (mut link, _told) =
+            PresenterLink::channels(runtime.handle(), &ctx, CaptureProfile::Text);
+        let mut view = PresenterView::creating(12_000);
+        link.receive(opened());
+        link.receive(Event::ViewerJoined {
+            peer_id: "p".into(),
+            name: None,
+            friend_code: None,
+        });
+        link.pump(&ctx, &mut view);
+        assert!(!view.viewers["p"].connected);
+        let rename = || Event::ViewerName {
+            peer_id: "p".into(),
+            name: Some("New name".into()),
+        };
+        let connection = |connected| Event::ViewerConnection {
+            peer_id: "p".into(),
+            connected,
+        };
+        link.receive(rename());
+        link.receive(connection(true));
+        link.pump(&ctx, &mut view);
+        assert!(view.viewers["p"].connected);
+        assert_eq!(view.viewers["p"].name, "New name");
+        link.receive(connection(false));
+        link.pump(&ctx, &mut view);
+        assert!(!view.viewers["p"].connected);
+        link.receive(Event::ViewerLeft {
+            peer_id: "p".into(),
+        });
+        link.receive(connection(true));
+        link.receive(rename());
+        link.receive(Event::ViewerStats("p".into(), ViewerCard::default()));
+        link.receive(Event::Stage {
+            peer_id: "p".into(),
+            signal: clarity_protocol::StageSignal::FirstFrame,
+        });
+        link.pump(&ctx, &mut view);
+        assert!(view.viewers.is_empty());
     }
 
     #[test]
@@ -1522,6 +1593,10 @@ mod tests {
             peer_id: "p1".into(),
             name: Some("Mara".into()),
             friend_code: code.clone(),
+        });
+        link.receive(Event::ViewerConnection {
+            peer_id: "p1".into(),
+            connected: true,
         });
         let sample = ViewerCard {
             bitrate_kbps: Some(2_000),

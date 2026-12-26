@@ -13,7 +13,7 @@
 
 /// Friend-code derivation and parsing, shared with the wire protocol.
 pub use clarity_protocol::code;
-pub use settings::NotificationSounds;
+pub use settings::{NotificationRules, NotificationSounds};
 
 mod contacts;
 mod identity;

@@ -127,6 +127,82 @@ impl Pair {
 
 #[test]
 #[ignore = "requires a built clarity-server beside the test dependencies"]
+fn linked_desktops_group_and_channel_mutes_do_not_replay_unread_posts() {
+    use clarity_protocol::NotificationMode;
+    if run_in_disposable_profile() {
+        return;
+    }
+    let mut pair = Pair {
+        fixture: Fixture::new(),
+        contexts: Default::default(),
+        alerts: vec![],
+    };
+    for ctx in &pair.contexts {
+        crate::theme::install_fonts(ctx);
+    }
+    pair.fixture.readers[1].1.settings.group_alerts = GroupAlerts::Quiet;
+    let group_id = pair.fixture.group_id.clone();
+    let channel_id = pair.fixture.channel_id.clone();
+    let key = (group_id.clone(), channel_id.clone());
+    let count = |primary: &Groups| match &primary.alerts {
+        Monitor::Following(_, counts) => counts.get(&key).map(|a| a.count),
+        _ => None,
+    };
+    pair.wait("initial empty channel", false, |a, b, _| {
+        a.loaded() && b.loaded() && count(a) == Some(0)
+    });
+    let local = |pair: &mut Pair, muted| {
+        let (groups, store) = &mut pair.fixture.readers[0];
+        groups.mute_group(&mut store.settings, &group_id, muted);
+    };
+    local(&mut pair, true);
+    pair.post("muted on this computer");
+    pair.wait("quiet baseline", false, |a, _, _| count(a) == Some(1));
+    assert!(pair.alerts.is_empty());
+    local(&mut pair, false);
+    pair.post("audible again");
+    pair.wait("group unmuted", false, |a, _, _| count(a) == Some(2));
+    assert_eq!(pair.alerts, [0]);
+
+    let mode = |pair: &Pair, mode| {
+        let (_, owner) = &pair.fixture.readers[0];
+        pair.fixture
+            .runtime
+            .block_on(group_command(
+                group_config(owner).unwrap(),
+                GroupCommand::SetNotifications {
+                    group_id: group_id.clone(),
+                    channel_id: channel_id.clone(),
+                    mode,
+                },
+            ))
+            .unwrap();
+    };
+    mode(&pair, NotificationMode::Muted);
+    pair.wait("channel muted", false, |a, _, _| {
+        matches!(a.alerts, Monitor::Following(..)) && count(a).is_none()
+    });
+    pair.post("channel muted");
+    pair.wait("unread retained", false, |a, _, _| {
+        a.roster().group(&group_id).is_some_and(|group| {
+            group
+                .channels
+                .iter()
+                .any(|ch| ch.id == channel_id && ch.unread == Some(3))
+        })
+    });
+    mode(&pair, NotificationMode::All);
+    pair.wait("channel resumes silently", false, |a, _, _| {
+        count(a) == Some(3)
+    });
+    assert_eq!(pair.alerts, [0]);
+    pair.post("new post");
+    pair.wait("fresh alert", false, |a, _, _| count(a) == Some(4));
+    assert_eq!(pair.alerts, [0, 0]);
+}
+
+#[test]
+#[ignore = "requires a built clarity-server beside the test dependencies"]
 fn linked_desktops_sync_chat_and_hand_off_alerts_before_revocation() {
     if run_in_disposable_profile() {
         return;

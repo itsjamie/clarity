@@ -77,7 +77,27 @@ impl Groups {
             ui,
             pal,
             |ui| header(ui, pal, call),
-            |ui| side_buttons(ui, pal, side, chat.is_some()),
+            |ui| {
+                if call.on_air == OnAir::Live {
+                    let viewers = call.audience.as_ref().map(|ids| {
+                        let mut viewers: Vec<_> = ids
+                            .iter()
+                            .map(|id| {
+                                // The media subscription can arrive one roster early.
+                                call.people
+                                    .iter()
+                                    .find(|who| &who.id == id)
+                                    .map_or("Joining…", |who| names.of(&who.code))
+                            })
+                            .collect();
+                        viewers.sort_unstable();
+                        viewers
+                    });
+                    let budget = (ui.ctx().content_rect().width() - 840.0).clamp(52.0, 310.0);
+                    crate::audience::show(ui, pal, viewers.as_deref(), budget);
+                }
+                side_buttons(ui, pal, side, chat.is_some())
+            },
         );
         if chosen.is_some() {
             self.panels.call = chosen;

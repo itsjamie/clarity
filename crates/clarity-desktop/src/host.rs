@@ -1413,7 +1413,8 @@ impl Receipt {
         first
     }
 
-    /// Who has just seen the screen.
+    /// Peer ID of whoever has just seen the screen. Resolve it against
+    /// the live roster before displaying a name after a rename or departure.
     pub fn news(&self, now: std::time::Instant) -> Option<&str> {
         match self {
             Self::Confirmed { by, at } if now.duration_since(*at) < Self::NEWS => Some(by),

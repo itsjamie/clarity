@@ -129,7 +129,16 @@ In **Settings → Quick Share**, turn on **Use Quick Share** (the shortcut start
 
 Other settings on Windows help to share without the window. **Startup and window** starts Clarity in the tray when you sign in. **Notifications** tells you when somebody asks to join your room, joins or leaves it, or starts watching. **Screen sharing** closes a room five minutes after the last person leaves and adjusts the colors of HDR displays. With Quick Share enabled, **Ctrl+Alt+Shift+F10** stops an active share and keeps the room open. The tray menu can show floating controls during a share. Before opening a room you can select one application's audio and run a two-second local sound check.
 
-On Windows, **Settings → Notifications → Notification sounds** starts at **Soft**. Choose **Normal** for a louder cue or **Off** to keep visual alerts only. **Preview** plays the message sound through the speakers selected under **Voice and audio**. The same setting covers Quick Share. Each type of notification keeps its own switch. **New messages** still starts off.
+### Who is watching and what you hear
+
+While sharing on the desktop, open the eye button in the header to see viewer names. A room counts connected viewers. In a group call, the list shows people subscribed to your screen, even if they have the video in another window. Joining a call alone doesn't count. A server without viewer reports shows **Viewers** with an explanation. This list can't tell you whether somebody is looking at their display.
+
+On Windows, **Settings → Notifications → Notification sounds** starts at **Soft**. Pick a sound to preview on your call speakers, choose **Normal** for more volume or **Off** to silence every cue, including Quick Share. Under **Call and sharing sounds**, choose whether to hear viewers come and go, people join or leave a call, and screens start or end. You can hear a viewer join your live room without enabling extra Windows banners. Clarity stays quiet during Do Not Disturb, while deafened or recording, and when sharing all computer sound.
+
+- **New messages** starts off. Turn it on for group messages, direct messages and temporary rooms. Turn off **Include room chat** to exclude temporary rooms or **Play message sounds** to keep visual alerts only. **Pause** silences message alerts until you resume.
+- Use the bell in a conversation for **All messages**, **Mentions only** or **Muted**. In a group you can also **Mute group on this device**. Settings lists these choices and individual voice channels. Unmuting a group keeps each channel's choice.
+- Use the bell in a temporary room to mute its alerts until you leave. You can still listen, chat and see the audience.
+- Alerts skip the conversation you're reading at the latest message. You keep your unread counts. Resuming alerts doesn't replay old posts.
 
 Right-click a friend in the sidebar of Home to pin them, or to copy a share request that you paste into your chat. You can opt in to notifications when pinned friends go live.
 

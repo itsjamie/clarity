@@ -1,6 +1,7 @@
-//! A sound belongs to one Windows notice. Only the app, which knows whether
-//! we still want it, starts the player.
+//! Sounds for Windows notices and in-app activity. Only the app, which knows
+//! whether the room, call and preferences still match, starts the player.
 use crate::{
+    audience::AudienceChange,
     groups::Groups,
     host::{RoomSound, Share},
     notice::Notice,
@@ -32,56 +33,122 @@ pub(crate) enum Alert {
     FirstFrame,
     Copied,
     Failed,
-    Preview,
+    RoomViewer(AudienceChange),
+    Call(uuid::Uuid, CallEvent),
+    Preview(Cue),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cue {
+pub(crate) enum CallEvent {
+    Joined,
+    Left,
+    Sharing,
+    ScreenEnded,
+    Viewer(AudienceChange),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Cue {
+    #[default]
     Message,
     Request,
     Arrival,
     Departure,
+    Watch,
+    Unwatch,
+    Live,
+    Ready,
+    Attention,
 }
 
 impl Alert {
     fn cue(self) -> Cue {
         match self {
-            Self::Notice(Notice::Messages) | Self::Preview => Cue::Message,
+            Self::Notice(Notice::Messages | Notice::RoomChat) => Cue::Message,
             Self::Notice(Notice::Request) => Cue::Request,
-            Self::FriendLive
-            | Self::Joined
-            | Self::FirstFrame
-            | Self::Copied
-            | Self::Notice(Notice::Recorded) => Cue::Arrival,
-            Self::Left
-            | Self::Failed
+            Self::Joined | Self::Call(_, CallEvent::Joined) => Cue::Arrival,
+            Self::Left | Self::Call(_, CallEvent::Left) => Cue::Departure,
+            Self::FriendLive | Self::Call(_, CallEvent::Sharing) => Cue::Live,
+            Self::FirstFrame => Cue::Watch,
+            Self::RoomViewer(change) | Self::Call(_, CallEvent::Viewer(change)) => match change {
+                AudienceChange::Started => Cue::Watch,
+                AudienceChange::Stopped => Cue::Unwatch,
+            },
+            Self::Call(_, CallEvent::ScreenEnded) => Cue::Unwatch,
+            Self::Copied | Self::Notice(Notice::Recorded) => Cue::Ready,
+            Self::Failed
             | Self::Notice(Notice::SourceGone | Notice::ShareEnded | Notice::NotRecorded) => {
-                Cue::Departure
+                Cue::Attention
             }
+            Self::Preview(cue) => cue,
         }
     }
 
-    /// The notice already passed its own filter. Its switch can change
-    /// while the tray is busy, including a Pause from the tray menu.
-    fn wanted(self, settings: &Settings) -> bool {
+    fn preview(self) -> bool {
+        matches!(self, Self::Preview(_))
+    }
+
+    /// A confirmation or a call arrival should not mask a viewer clicking
+    /// Watch, a request to join or a lost share. Never replace a preview.
+    fn takes_priority_over(self, earlier: Self) -> bool {
+        !self.preview()
+            && !earlier.preview()
+            && matches!(
+                self.cue(),
+                Cue::Watch | Cue::Unwatch | Cue::Request | Cue::Attention
+            )
+            && matches!(
+                earlier.cue(),
+                Cue::Message | Cue::Ready | Cue::Live | Cue::Arrival | Cue::Departure
+            )
+            && !matches!((earlier, self), (Self::Joined, Self::FirstFrame))
+    }
+
+    /// Recheck the category while Windows or the clip reader is busy.
+    pub(crate) fn wanted(self, settings: &Settings) -> bool {
+        let rules = &settings.notification_rules;
         match self {
-            Self::Notice(Notice::Messages) => settings.group_alerts == GroupAlerts::Enabled,
+            Self::Notice(Notice::Messages | Notice::RoomChat) => {
+                settings.group_alerts == GroupAlerts::Enabled
+                    && rules.message_sound
+                    && (self != Self::Notice(Notice::RoomChat) || rules.room_chat)
+            }
             Self::Notice(Notice::Request) => settings.notify_requests,
             Self::FriendLive => settings.notify_favorites,
             Self::Joined | Self::Left => settings.notify_viewers,
-            Self::FirstFrame => settings.notify_first_frame,
-            Self::Notice(_) | Self::Copied | Self::Failed | Self::Preview => true,
+            Self::FirstFrame => settings.notify_first_frame && rules.audience,
+            Self::RoomViewer(_) | Self::Call(_, CallEvent::Viewer(_)) => rules.audience,
+            Self::Call(_, CallEvent::Joined | CallEvent::Left) => rules.call_members,
+            Self::Call(_, CallEvent::Sharing | CallEvent::ScreenEnded) => rules.shared_screens,
+            Self::Notice(_) | Self::Copied | Self::Failed | Self::Preview(_) => true,
         }
     }
 }
 
 impl Cue {
+    pub const CHOICES: [(Self, &'static str); 9] = [
+        (Self::Message, "Message"),
+        (Self::Request, "Room request"),
+        (Self::Arrival, "Join"),
+        (Self::Departure, "Leave"),
+        (Self::Watch, "Viewer joined"),
+        (Self::Unwatch, "Viewer left"),
+        (Self::Live, "Sharing started"),
+        (Self::Ready, "Confirmation"),
+        (Self::Attention, "Interruption"),
+    ];
+
     fn read(self) -> Option<Clip> {
         let bytes: &[u8] = match self {
             Self::Message => include_bytes!("../assets/sounds/message.webm"),
             Self::Request => include_bytes!("../assets/sounds/request.webm"),
             Self::Arrival => include_bytes!("../assets/sounds/arrival.webm"),
             Self::Departure => include_bytes!("../assets/sounds/departure.webm"),
+            Self::Watch => include_bytes!("../assets/sounds/watch.webm"),
+            Self::Unwatch => include_bytes!("../assets/sounds/unwatch.webm"),
+            Self::Live => include_bytes!("../assets/sounds/live.webm"),
+            Self::Ready => include_bytes!("../assets/sounds/ready.webm"),
+            Self::Attention => include_bytes!("../assets/sounds/attention.webm"),
         };
         Clip::read(bytes.to_vec()).ok()
     }
@@ -90,6 +157,8 @@ impl Cue {
 /// The tray may have a menu open. A sound that late would be misleading.
 const FRESH: Duration = Duration::from_secs(1);
 const BETWEEN: Duration = Duration::from_secs(2);
+// Longer than the longest cue, with time for the audio sink to start.
+const SEPARATION: Duration = Duration::from_millis(650);
 
 /// A ticket is private to the notice that asked for it. Losing the receiver
 /// retires it, even if a later notice asks for the very same sound.
@@ -105,7 +174,7 @@ impl Request {
         if self.reply.is_closed() {
             return;
         }
-        if !accepted || (self.alert != Alert::Preview && !windows_allows_sound()) {
+        if !accepted {
             drop(self);
             ctx.request_repaint();
             return;
@@ -117,7 +186,10 @@ impl Request {
         if worker
             .spawn(move || {
                 let Request { reply, alert } = self;
-                if let Some(clip) = alert.cue().read() {
+                if (alert.preview() || windows_allows_sound())
+                    && !reply.is_closed()
+                    && let Some(clip) = alert.cue().read()
+                {
                     let _ = reply.send(clip);
                 } else {
                     drop(reply);
@@ -199,7 +271,8 @@ pub(crate) fn quiet(state: &AppState, groups: &Groups) -> Option<&'static str> {
 /// * Waiting accepts only that reply within FRESH. A clip starts Playing,
 ///   a refusal, timeout or cancellation returns to Ready.
 /// * Playing keeps the player through the quiet interval, then returns to Ready.
-///   Extra alerts in either occupied state are discarded, never deferred.
+///   An important alert can replace a lower priority request before it
+///   plays or after SEPARATION. All other bursts are dropped, never queued.
 /// * A preview returns to Ready as soon as it ends. A timeout, missing clip
 ///   or failed preview leads to PreviewFailed, which accepts a retry or any
 ///   other alert just like Ready. Automatic alerts never show errors.
@@ -232,7 +305,7 @@ impl<P> Sounds<P> {
 
     fn failed(alert: Alert) -> Self {
         match alert {
-            Alert::Preview => Self::PreviewFailed,
+            Alert::Preview(_) => Self::PreviewFailed,
             _ => Self::Ready,
         }
     }
@@ -245,16 +318,36 @@ impl<P> Sounds<P> {
         }
     }
 
+    /// A message ticket is intentionally anonymous. A change of scope
+    /// invalidates a pending ticket without retaining channel identifiers.
+    pub fn messages_changed(&mut self) {
+        if matches!(
+            self,
+            Self::Waiting {
+                alert: Alert::Notice(Notice::Messages),
+                ..
+            }
+        ) {
+            *self = Self::Ready;
+        }
+    }
+
     pub fn room_changed(&mut self) {
         if let Self::Waiting { alert, .. } | Self::Playing { alert, .. } = self
             && matches!(
                 alert,
-                Alert::Joined
+                Alert::RoomViewer(_)
+                    | Alert::Joined
                     | Alert::Left
                     | Alert::FirstFrame
                     | Alert::Copied
                     | Alert::Failed
-                    | Alert::Notice(Notice::Request | Notice::SourceGone | Notice::ShareEnded)
+                    | Alert::Notice(
+                        Notice::Request
+                            | Notice::RoomChat
+                            | Notice::SourceGone
+                            | Notice::ShareEnded
+                    )
             )
         {
             *self = Self::Ready;
@@ -280,8 +373,15 @@ impl<P> Sounds<P> {
 
     pub fn request(&mut self, alert: Alert, now: Instant) -> Option<Request> {
         self.expire(now);
-        if !matches!(self, Self::Ready | Self::PreviewFailed) {
-            return None;
+        match self {
+            Self::Ready | Self::PreviewFailed => {}
+            Self::Waiting { alert: earlier, .. } if alert.takes_priority_over(*earlier) => {}
+            Self::Playing {
+                alert: earlier,
+                until,
+                ..
+            } if now + (BETWEEN - SEPARATION) >= *until && alert.takes_priority_over(*earlier) => {}
+            _ => return None,
         }
         let (reply, answer) = oneshot::channel();
         *self = Self::Waiting {
@@ -308,7 +408,7 @@ impl<P> Sounds<P> {
 
     fn preview_result(&mut self, result: PlayerState) {
         if let Self::Playing {
-            alert: Alert::Preview,
+            alert: Alert::Preview(_),
             ..
         } = self
         {
@@ -328,7 +428,7 @@ pub(crate) fn sync(state: &mut AppState, groups: &Groups) {
     let silent = quiet(state, groups).is_some();
     let sounds = &mut state.tray.sounds;
     if let Sounds::Playing {
-        alert: Alert::Preview,
+        alert: Alert::Preview(_),
         player,
         ..
     } = sounds
@@ -336,12 +436,36 @@ pub(crate) fn sync(state: &mut AppState, groups: &Groups) {
         let result = player.state();
         sounds.preview_result(result);
     }
-    sounds.follow(silent, &state.store.settings, now);
+    let settings = &state.store.settings;
+    sounds.follow(silent, settings, now);
+    if let Sounds::Playing {
+        alert: Alert::Call(id, event),
+        ..
+    }
+    | Sounds::Waiting {
+        alert: Alert::Call(id, event),
+        ..
+    } = sounds
+        && !groups.call_alerts(*id, *event, settings)
+    {
+        *sounds = Sounds::Ready;
+    }
 }
 
 pub(crate) fn preview(state: &mut AppState, groups: &Groups, ctx: &egui::Context) {
+    play(state, groups, ctx, Alert::Preview(state.settings.preview));
+}
+
+/// An in-app change is visible in the room or the call itself. It needs no
+/// tray balloon and still observes Windows quiet time.
+pub(crate) fn play(state: &mut AppState, groups: &Groups, ctx: &egui::Context, alert: Alert) {
     sync(state, groups);
-    if let Some(request) = state.tray.sounds.request(Alert::Preview, Instant::now()) {
+    if !alert.wanted(&state.store.settings)
+        || matches!(alert, Alert::Call(id, change) if !groups.call_alerts(id, change, &state.store.settings))
+    {
+        return;
+    }
+    if let Some(request) = state.tray.sounds.request(alert, Instant::now()) {
         request.delivered(true, ctx);
     }
 }
@@ -362,7 +486,7 @@ pub(crate) fn drive(state: &mut AppState, groups: &Groups, ctx: &egui::Context) 
         let result = match answer.try_recv() {
             Ok(clip) => {
                 let output = Groups::notification_output(&settings.audio);
-                let wake = (*alert == Alert::Preview).then(|| ctx.clone());
+                let wake = alert.preview().then(|| ctx.clone());
                 let player = Player::new(clip, output, FrameSink::default(), move || {
                     if let Some(ctx) = &wake {
                         ctx.request_repaint();

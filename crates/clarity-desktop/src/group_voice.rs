@@ -78,6 +78,7 @@ pub(super) struct Session {
     port: Port,
     speakers: Speakers,
     peers: Vec<Peer>,
+    audience: crate::audience::Subscribers,
     /// Your own, and Quiet unless your microphone is on.
     activity: Activity,
     share: share::Controls,
@@ -284,6 +285,42 @@ fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
             }
         })
         .collect()
+}
+
+/// Compare confirmed media rosters only after connection. The initial and
+/// recovery rosters arrive before Connected and establish a silent baseline.
+/// A watch toggle, pause, volume or codec statistics never add a screen.
+#[cfg(windows)]
+fn call_change(
+    previous: &[Peer],
+    next: &[VoicePeer],
+) -> Option<crate::notification_sound::CallEvent> {
+    use crate::notification_sound::CallEvent;
+    fn video(peer: &VoicePeer) -> Option<&str> {
+        match &peer.screen {
+            RemoteScreen::None => None,
+            RemoteScreen::Available { sid, .. } | RemoteScreen::Watching { sid, .. } => Some(sid),
+        }
+    }
+    let prior = |who: &VoicePeer| previous.iter().find(|p| p.member.same_participant(who));
+    if previous.iter().any(|p| {
+        matches!(p.member.screen, RemoteScreen::Watching { .. })
+            && !next
+                .iter()
+                .any(|n| n.same_participant(&p.member) && video(n) == video(&p.member))
+    }) {
+        return Some(CallEvent::ScreenEnded);
+    }
+    if next
+        .iter()
+        .any(|n| video(n).is_some() && prior(n).is_some_and(|p| video(&p.member) != video(n)))
+    {
+        return Some(CallEvent::Sharing);
+    }
+    if next.iter().any(|n| prior(n).is_none()) {
+        return Some(CallEvent::Joined);
+    }
+    (next.len() < previous.len()).then_some(CallEvent::Left)
 }
 
 impl Peer {
@@ -563,6 +600,21 @@ impl<T> Call<T> {
 
 impl Panel {
     #[cfg(windows)]
+    pub(super) fn accepts_sound(
+        &self,
+        id: uuid::Uuid,
+        event: crate::notification_sound::CallEvent,
+    ) -> bool {
+        self.active().is_some_and(|(phase, session)| {
+            session.id == id
+                && phase.connected()
+                && !phase.deafened()
+                && (!matches!(event, crate::notification_sound::CallEvent::Viewer(_))
+                    || session.share.on_air() == OnAir::Live)
+        })
+    }
+
+    #[cfg(windows)]
     pub(super) fn status(&self) -> Option<CallStatus> {
         let (_, session) = self.active()?;
         Some(CallStatus {
@@ -627,6 +679,7 @@ impl Panel {
             port,
             speakers: Speakers::default(),
             peers: Vec::new(),
+            audience: Default::default(),
             activity: Activity::Quiet,
             share: share::Controls::default(),
             talk,
@@ -692,7 +745,12 @@ impl Panel {
     /// Applies what the worker and the pickers sent, and the talk key.
     /// Without `keys` a key press counts as released. Says how the share
     /// ended, if nobody here stopped it.
-    pub(super) fn drive(&mut self, ctx: &egui::Context, keys: bool) -> Option<Notice> {
+    pub(super) fn drive(
+        &mut self,
+        ctx: &egui::Context,
+        keys: bool,
+        _intents: &mut Vec<super::Intent>,
+    ) -> Option<Notice> {
         let mut over = None;
         while let Some(session) = self.session() {
             let event = match session.port.next() {
@@ -700,7 +758,31 @@ impl Panel {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => VoiceEvent::Ended(VoiceEnd::Lost),
             };
+            let _audience = session.audience.observe(&event);
+            #[cfg(windows)]
+            let sound = {
+                use crate::notification_sound::CallEvent;
+                let change = match &event {
+                    VoiceEvent::Roster(next) => call_change(&session.peers, next),
+                    VoiceEvent::Audience(_) => _audience.map(CallEvent::Viewer),
+                    // A viewer can subscribe before the SDP answer finishes startup.
+                    VoiceEvent::Sharing(clarity_client::voice::ShareStatus::Live(_))
+                        if session.share.state() == Share::Starting
+                            && session.audience.ids().is_some_and(|ids| !ids.is_empty()) =>
+                    {
+                        Some(CallEvent::Viewer(crate::audience::AudienceChange::Started))
+                    }
+                    _ => None,
+                };
+                change.map(|change| (session.id, change))
+            };
             over = self.hear(event).or(over);
+            #[cfg(windows)]
+            if let Some((id, change)) = sound
+                && self.accepts_sound(id, change)
+            {
+                _intents.push(super::Intent::CallSound(id, change));
+            }
         }
         let Self::In(phase, session) = self else {
             return over;
@@ -751,6 +833,7 @@ impl Panel {
             return;
         };
         match event {
+            VoiceEvent::Audience(_) => {} // Observed together with the connection events in drive.
             VoiceEvent::Sharing(status) => session.share.update(status),
             VoiceEvent::ShareNotice(notice) => session.share.notice(notice),
             VoiceEvent::SpeakersGone => session.speakers = Speakers::Gone,
@@ -951,7 +1034,7 @@ impl Panel {
     /// What the worker says, in this order, and what follows from it.
     pub(super) fn says(&mut self, ctx: &egui::Context, events: Vec<VoiceEvent>) {
         self.queue(events);
-        self.drive(ctx, false);
+        self.drive(ctx, false, &mut Vec::new());
     }
 
     /// The same, for the next time that the call is driven.
@@ -1451,7 +1534,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }));
             let mut output = ctx.run_ui(input, |ui| {
-                call.drive(ui.ctx(), true);
+                call.drive(ui.ctx(), true, &mut Vec::new());
             });
             output.textures_delta.clear();
             call.sent()
@@ -1520,15 +1603,18 @@ mod tests {
         ] {
             let (ctx, mut call) = sharing();
             call.queue(events);
-            assert_eq!(call.drive(&ctx, false), how);
-            assert_eq!(call.drive(&ctx, false), None, "once");
+            assert_eq!(call.drive(&ctx, false, &mut Vec::new()), how);
+            assert_eq!(call.drive(&ctx, false, &mut Vec::new()), None, "once");
         }
 
         // Behind the picker, and with the channel.
         let (ctx, mut call) = sharing();
         call.pose_share(Posed::Empty);
         call.queue(vec![E::ShareNotice(SourceGone)]);
-        assert_eq!(call.drive(&ctx, false), Some(Notice::SourceGone));
+        assert_eq!(
+            call.drive(&ctx, false, &mut Vec::new()),
+            Some(Notice::SourceGone)
+        );
         let (_, mut call) = sharing();
         assert_eq!(call.reconcile(&[]), Some(Notice::ShareEnded));
         assert_eq!(call.reconcile(&[]), None);
@@ -1538,11 +1624,11 @@ mod tests {
             let (ctx, mut call) = sharing();
             call.act(act);
             call.queue(vec![E::Sharing(ShareStatus::Idle), E::Recovering]);
-            assert_eq!(call.drive(&ctx, false), None);
+            assert_eq!(call.drive(&ctx, false, &mut Vec::new()), None);
         }
         let (ctx, mut call) = talking();
         call.queue(vec![E::ShareNotice(SourceGone), E::Recovering]);
-        assert_eq!(call.drive(&ctx, false), None);
+        assert_eq!(call.drive(&ctx, false, &mut Vec::new()), None);
     }
 
     #[test]
@@ -1677,6 +1763,112 @@ mod tests {
         rows = roster(&rows, vec![peer]);
         assert_eq!(rows[0].mic(true, now), Mic::On);
         assert_eq!(rows[0].volume, Volume::Playing(45));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn call_notification_sounds_follow_live_changes_only() {
+        use crate::{audience::AudienceChange::*, notification_sound::CallEvent::*};
+        let ctx = egui::Context::default();
+        let mut call = Panel::default();
+        call.join(("friends", "lounge"), |_| Port::demo());
+        let id = call.status().unwrap().id;
+        let peer = |who: &str, screen| VoicePeer {
+            screen,
+            sid: who.into(),
+            code: who.into(),
+            microphone: RemoteMic::Open,
+        };
+        let member = |who| E::Roster(vec![peer(who, RemoteScreen::None)]);
+        let shares = |paused| {
+            E::Roster(vec![peer(
+                "b",
+                RemoteScreen::Available {
+                    sid: "screen".into(),
+                    paused,
+                    audio: None,
+                },
+            )])
+        };
+        let watch = |viewers| {
+            E::Audience(clarity_protocol::ScreenAudience {
+                video: "mine".into(),
+                viewers,
+            })
+        };
+        let drive = |call: &mut Panel, events, expected| {
+            let mut intents = Vec::new();
+            call.queue(events);
+            call.drive(&ctx, false, &mut intents);
+            let changes: Vec<_> = intents
+                .into_iter()
+                .map(|intent| {
+                    let super::super::Intent::CallSound(active, change) = intent else {
+                        panic!()
+                    };
+                    assert_eq!(active, id);
+                    change
+                })
+                .collect();
+            assert_eq!(changes, expected);
+        };
+        drive(
+            &mut call,
+            vec![member("a"), E::Connected, member("a")],
+            vec![],
+        );
+        drive(&mut call, vec![member("b")], vec![Joined]);
+        drive(
+            &mut call,
+            vec![shares(false), shares(true), shares(false)],
+            vec![Sharing],
+        );
+        // The proxy can know our first viewer before the SDP answer.
+        let Posed::Live(label, _, picture) = super::super::demo::shared() else {
+            unreachable!()
+        };
+        call.pose_share(Posed::Picking(vec![]));
+        call.pose_share(Posed::Opening(label, Some(picture)));
+        drive(&mut call, vec![], vec![]);
+        assert!(!call.accepts_sound(id, Viewer(Started)));
+        let live = || {
+            E::Sharing(clarity_client::voice::ShareStatus::Live(
+                clarity_client::VideoCodecId::Vp8,
+            ))
+        };
+        // A stale answer cannot announce the new share ahead of Starting.
+        drive(&mut call, vec![watch(vec!["a".into()]), live()], vec![]);
+        drive(
+            &mut call,
+            vec![
+                E::Sharing(clarity_client::voice::ShareStatus::Starting),
+                watch(vec!["a".into()]),
+            ],
+            vec![],
+        );
+        drive(&mut call, vec![live(), live()], vec![Viewer(Started)]);
+        assert!(call.accepts_sound(id, Viewer(Started)));
+        assert!(!call.accepts_sound(uuid::Uuid::new_v4(), Viewer(Started)));
+        drive(&mut call, vec![watch(vec![])], vec![Viewer(Stopped)]);
+        drive(
+            &mut call,
+            vec![
+                watch(vec![]),
+                watch(vec!["b".into()]),
+                watch(vec!["b".into()]),
+            ],
+            vec![Viewer(Started)],
+        );
+        drive(
+            &mut call,
+            vec![watch(vec![]), E::Roster(vec![])],
+            vec![Viewer(Stopped), Left],
+        );
+        drive(
+            &mut call,
+            vec![E::Recovering, member("c"), E::Connected, member("c")],
+            vec![],
+        );
     }
 
     #[test]

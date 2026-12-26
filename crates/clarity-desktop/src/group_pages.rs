@@ -204,7 +204,7 @@ impl Groups {
         let Some(direct) = &group.direct else { return };
         let history = direct::channel(group).or_else(|| direct::archive(group));
         if let Some(channel) = history {
-            return self.conversation_page(ui, pal, names, group, channel);
+            return self.conversation_page(ui, pal, names, group, channel, false);
         }
         let name = names.of(&direct.peer);
         page_header(
