@@ -878,7 +878,38 @@ impl Groups {
             self.owner = key.map(|key| (server.clone(), key));
             self.retire(self.remembered(&store.settings).unwrap_or_default());
         }
+        if !self.loaded()
+            && self.places.choices().is_empty()
+            && let Some(choices) = store.settings.group_preferences.get(&*self.me)
+            && let Some(channels) = choices.channels.get(server)
+        {
+            self.places.restore(channels);
+        }
         key.is_some()
+    }
+
+    /// Only a confirmed roster may update the choices in the local profile.
+    pub fn remember_preferences(&self, settings: &mut Settings) -> bool {
+        let Some((server, _)) = &self.owner else {
+            return false;
+        };
+        if !self.loaded() {
+            return false;
+        }
+        let channels = self.places.choices();
+        let saved = settings.group_preferences.get(&*self.me);
+        let same_channels = saved
+            .and_then(|p| p.channels.get(server))
+            .map_or(channels.is_empty(), |saved| saved == channels);
+        if same_channels {
+            return false;
+        }
+        let prefs = settings
+            .group_preferences
+            .entry(self.me.to_string())
+            .or_default();
+        prefs.channels.insert(server.clone(), channels.clone());
+        true
     }
 
     /// The account of another device that this one used here when the app last
@@ -1241,11 +1272,13 @@ impl Groups {
             // Beside the call is the group's own conversation.
             Some(Place::Group {
                 group,
-                pane: Pane::Call,
-            }) => match find(group).map(|g| self.places.landing(g)) {
-                Some(Pane::Conversation(channel)) => (group.clone(), channel),
-                _ => return,
-            },
+                pane: Pane::Voice(id),
+            }) if self.voice.place() == Some((group, id)) => {
+                match find(group).and_then(|g| self.places.chat(g)) {
+                    Some(channel) => (group.clone(), channel.id.clone()),
+                    _ => return,
+                }
+            }
             Some(Place::Direct { group }) => match find(group).and_then(direct::channel) {
                 Some(channel) => (group.clone(), channel.id.clone()),
                 None => return,
@@ -1405,7 +1438,7 @@ impl Groups {
         self.forms.focus = Focus::Into(Field::Invitation);
     }
 
-    /// A group, on the text channel last open there or its first.
+    /// A group, on its last selected channel if still available.
     pub fn open_group(&mut self, id: &str) {
         let roster = self.roster();
         let pane = roster
@@ -1479,9 +1512,9 @@ impl Groups {
 
     /// From a group's settings or the call back to where they were opened.
     pub fn back(&mut self) -> bool {
-        let moved = self.places.back();
-        if moved && let Some(place) = self.places.get().cloned() {
-            self.arrive(place);
+        let moved = self.places.back(&self.roster());
+        if moved {
+            self.arrived();
         }
         moved
     }
@@ -1515,9 +1548,13 @@ impl Groups {
 
     /// The user chose this place. Before the first list, that opens it.
     fn arrive(&mut self, place: Place) {
+        self.places.open(place);
+        self.arrived();
+    }
+
+    fn arrived(&mut self) {
         self.new_channel = NewChannel::Closed;
         self.forms.arrived();
-        self.places.open(place);
         if let Some(roster) = self.roster.clone() {
             self.places.reconcile(&roster, &roster, &self.me, None);
             self.enter(&roster);
@@ -1608,8 +1645,15 @@ impl Groups {
                 pane: Pane::Empty, ..
             } => self.empty_page(ui, pal, group),
             Place::Group {
-                pane: Pane::Call, ..
-            } => self.call_page(ui, pal, names, group),
+                pane: Pane::Voice(channel),
+                ..
+            } => {
+                if self.call_target() == Some((&group.id, &channel)) {
+                    self.call_page(ui, pal, names, group);
+                } else if let Some(channel) = group.channels.iter().find(|c| c.id == channel) {
+                    self.voice_page(ui, pal, group, channel);
+                }
+            }
             Place::Group {
                 pane: Pane::Settings { section, .. },
                 ..
@@ -1705,10 +1749,8 @@ impl Groups {
     pub fn fills_window(&mut self, shown: bool) -> bool {
         let page = matches!(
             self.places.get(),
-            Some(Place::Group {
-                pane: Pane::Call,
-                ..
-            })
+            Some(Place::Group { group, pane: Pane::Voice(channel) })
+                if self.voice.place() == Some((group, channel))
         );
         if !(shown && page) {
             self.voice.leave_full_screen();
@@ -1805,25 +1847,25 @@ impl Groups {
 
     /// Shows the call, or how the last one ended. False without either.
     pub fn open_call(&mut self) -> bool {
-        let Some(group) = self.call_group() else {
+        let Some((group, channel)) = self.call_target() else {
             return false;
         };
         self.arrive(Place::Group {
-            group,
-            pane: Pane::Call,
+            group: group.to_owned(),
+            pane: Pane::Voice(channel.to_owned()),
         });
         true
     }
 
-    /// The group the call page belongs to.
-    fn call_group(&self) -> Option<String> {
-        match self.voice.place() {
-            Some((group, _)) => Some(group.to_owned()),
-            None => {
-                self.call_end()?;
-                self.called.as_ref().map(|(group, _)| group.clone())
-            }
+    /// Only this exact voice channel shows the live call or its ending.
+    fn call_target(&self) -> Option<(&str, &str)> {
+        if let Some(target) = self.voice.place() {
+            return Some(target);
         }
+        self.call_end()?;
+        self.called
+            .as_ref()
+            .map(|(group, channel)| (group.as_str(), channel.as_str()))
     }
 
     /// What `state::decide` needs to know about the call.
@@ -1869,11 +1911,14 @@ impl Groups {
         let over = self.voice.drive(ctx, keys);
         self.intents.extend(over.map(Intent::ShareOver));
         // The page of a call closes with the call, whoever ended it.
-        if let Some(Place::Group {
-            group,
-            pane: Pane::Call,
-        }) = self.places.get()
-            && self.call_group().as_ref() != Some(group)
+        if matches!(self.voice, group_voice::Call::Idle)
+            && let Some((called, id)) = self.called.take()
+            && let Some(Place::Group {
+                group,
+                pane: Pane::Voice(channel),
+            }) = self.places.get()
+            && *group == called
+            && *channel == id
         {
             self.back();
         }

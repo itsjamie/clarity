@@ -96,19 +96,18 @@ function TextRow({ group, channel }: { group: GroupSnapshot; channel: GroupChann
  * and it is green while the sound flows. Others show whom the server says agreed
  * to be seen, and nobody once the server says nothing. */
 function VoiceRow({ group, channel }: { group: GroupSnapshot; channel: GroupChannel }) {
-  const { call, again, code, place, nameOf } = useGroups();
+  const { call, code, place, nameOf } = useGroups();
   const status = useCallStatus();
   const told = !!useLive().roster;
   const enterCall = useEnterCall();
   const { pathname } = useLocation();
   const target = { groupId: group.id, channelId: channel.id };
   const joined = inCall(call, target);
-  // The page of a call that was lost stays, to say why.
-  const shown = joined || sameConversation(again, target);
+  const shown = place.kind === 'voice' && sameConversation(place, target);
   return <>
     <NavRow label={channel.name} icon="speaker" dimmed={!group.voiceEnabled} live={joined && status === 'Connected'}
       status={joined && <span className="sr-only">Your call</span>}
-      selected={shown && pathname === '/groups' && place.kind === 'call'}
+      selected={shown && pathname === '/groups'}
       onClick={group.voiceEnabled ? () => enterCall(target) : undefined} />
     {joined && call.kind === 'connected' ? <JoinedPeople group={group} /> : (joined || told) && peopleIn(group, channel, code).map(member =>
       <PersonCard key={member.code} group={group} code={member.code} side="right" trigger={props =>

@@ -43,6 +43,24 @@ it('joins muted in one click, shows the call, and has every control', async () =
   expect(screen.getByRole('textbox', { name: 'Message #general' })).toBeVisible();
 });
 
+it('reopens the selected voice channel after a reload without joining the call', async () => {
+  const app = await inCall();
+  press(sidebar().getByRole('button', { name: 'Games' }));
+  app.socket.ok(grant('d'));
+  await panel().findByText('Connected');
+  app.unmount();
+  audio.start.mockClear();
+
+  const { socket } = await openGroups(crew);
+  expect(sidebar().getByRole('button', { current: true })).toHaveAccessibleName('Games');
+  expect(screen.getByRole('heading', { name: 'Games' })).toBeVisible();
+  expect(screen.queryByRole('region', { name: 'Current call' })).toBeNull();
+  expect(socket.commands.some(command => command.type === 'joinVoice')).toBe(false);
+  expect(audio.start).not.toHaveBeenCalled();
+  press(button('Join call'));
+  expect(socket.request.command).toEqual({ type: 'joinVoice', groupId: crew.id, channelId: 'd' });
+});
+
 it('shows someone of the call as here on their card, also when they hide from the group', async () => {
   await inCall();
   tell({ participants: [person(you), person(mara)] });

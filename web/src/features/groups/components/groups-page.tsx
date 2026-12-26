@@ -8,7 +8,7 @@ import { useBack } from '@/hooks/use-back';
 import { usePhone } from '@/hooks/use-media';
 import { conversationKey } from '../session/channel-machine';
 import { lacksGroups } from '../session/connection-machine';
-import { entryOf, useGroups, useGroupsSession } from '../session/groups-context';
+import { entryOf, useEnterCall, useGroups, useGroupsSession } from '../session/groups-context';
 import { addsFirstGroup, type Label } from '../session/place-machine';
 import { ConversationPane } from './conversation/conversation-pane';
 import { DirectPane } from './conversation/direct-pane';
@@ -53,7 +53,8 @@ export function GroupsPage() {
 }
 
 function Pane() {
-  const { known, unavailable, connection, roster, place, places, group, go } = useGroups();
+  const { known, unavailable, connection, roster, place, places, group, go, atCall } = useGroups();
+  const enterCall = useEnterCall();
   const navigate = useNavigate();
   const phone = usePhone();
   // Direct messages are listed on Home.
@@ -66,9 +67,20 @@ function Pane() {
   if (place.kind === 'none') return places.loss ? <Gone loss={places.loss} onBack={onBack} /> : null;
   if (place.kind === 'add') return <AddGroup onBack={addsFirstGroup(place, roster) ? undefined : onBack} />;
   if (place.kind === 'invitation') return <ReviewInvitation key={place.code} code={place.code} />;
-  if (place.kind === 'call' || !group) return null;
+  if (atCall || place.kind === 'call' || !group) return null;
   switch (place.kind) {
     case 'group': return <GroupPane key={group.id} group={group} onBack={onBack} />;
+    case 'voice': {
+      const channel = group.channels.find(item => item.id === place.channelId);
+      if (!channel) return null;
+      const join = () => enterCall({ groupId: group.id, channelId: channel.id });
+      return <Page key={channel.id} title={channel.name} context={group.name} icon="speaker" onBack={onBack}>
+        <EmptyState icon="speaker" title="Voice channel" actions={group.voiceEnabled &&
+          <Button size="lg" variant="primary" onClick={join}>Join call</Button>}>
+          {group.voiceEnabled ? 'You’ll join with your microphone muted.' : 'Calls aren’t available on this server.'}
+        </EmptyState>
+      </Page>;
+    }
     case 'direct': return <DirectPane group={group} onBack={onBack} />;
     case 'group-settings': return <GroupSettings key={group.id + place.section} group={group} section={place.section} onBack={back} />;
     case 'conversation': {

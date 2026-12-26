@@ -156,7 +156,10 @@ Your personal playback volume and mute controls remain separate. Leaving
 returns you to the group-wide list. No speech updates go over Groups.
 
 In the browser, the bar at the left holds **Home** and your groups. Choosing a
-group opens the text channel you last used, with the other channels beside it.
+group reopens the text or voice channel you last selected in this browser.
+If it's gone, the group opens its first text channel or, when there are none,
+its first voice channel. Returning to a voice channel shows the call you're
+already in or offers **Join call**.
 Your direct messages are on Home. While you are elsewhere, Home gets a green
 mark when a friend has a room open that you could join. A number for messages and
 requests takes its place. **Members** beside a channel shows who is

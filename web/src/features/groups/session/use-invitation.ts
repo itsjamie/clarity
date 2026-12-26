@@ -26,7 +26,8 @@ export function useOpenGroup() {
   const { go } = useGroups();
   const phone = usePhone();
   return (groupId?: string) => {
-    const group = session.getSnapshot().roster.find(item => item.id === groupId);
-    go(group && entrance(group), { replace: true, list: phone && 'under' });
+    const { roster, places } = session.getSnapshot();
+    const group = roster.find(item => item.id === groupId);
+    go(group && entrance(group, places.channels[group.id]), { replace: true, list: phone && 'under' });
   };
 }

@@ -287,12 +287,7 @@ impl Groups {
         Some(match pane {
             Pane::Conversation(id) => (Icon::Hash, name(id)?),
             Pane::Empty => (Icon::People, group.name.clone()),
-            Pane::Call => {
-                let called = self.called.as_ref().map(|(_, channel)| channel.as_str());
-                let called = self.voice.place().map(|(_, channel)| channel).or(called);
-                let name = called.and_then(name);
-                (Icon::Speaker, name.unwrap_or_else(|| "Call".into()))
-            }
+            Pane::Voice(id) => (Icon::Speaker, name(id)?),
             Pane::Settings { .. } => (Icon::Settings, "Group settings".into()),
         })
     }

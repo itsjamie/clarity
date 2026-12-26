@@ -389,6 +389,7 @@ fn the_title_bar_names_the_place_and_ends_before_the_search() {
         ("groups.add", "Add a group"),
         ("groups.settings-members", "Group settings"),
         ("groups.no-channels", "Weekend crew"),
+        ("groups.voice-only", "Lounge"),
         ("room.empty", "Room"),
     ] {
         let mut bench = window(NORMAL);
@@ -560,7 +561,7 @@ fn the_call_stands_above_your_name_on_every_screen_and_its_words_lead_back() {
         assert!(bench.state().on_screen(Screen::Groups));
         let call = Place::Group {
             group: "crew".into(),
-            pane: Pane::Call,
+            pane: Pane::Voice("lounge".into()),
         };
         assert_eq!(bench.groups().place(), Some(&call), "from {scene}");
     }

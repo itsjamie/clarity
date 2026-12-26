@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureProfile {
@@ -77,6 +78,21 @@ pub struct UsedInvitation {
     pub digest: String,
     /// The id of the group.
     pub group: String,
+}
+
+/// The channel selected in a group. A voice choice never grants call access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelChoice {
+    Text(String),
+    Voice(String),
+}
+
+/// Device-local choices for one groups account.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupPreferences {
+    /// Server address, then group ID. Channel IDs are local to one server.
+    pub channels: BTreeMap<String, BTreeMap<String, ChannelChoice>>,
 }
 
 /// What this version understands of saved values. One that it can't read, such
@@ -160,6 +176,8 @@ pub struct Settings {
     pub first_run: bool,
     /// None is the account of this device.
     pub linked_account: Option<LinkedAccount>,
+    /// The active groups account's friend code selects its own preferences.
+    pub group_preferences: BTreeMap<String, GroupPreferences>,
     /// The latest first.
     pub used_invitations: Vec<UsedInvitation>,
     pub close_when_empty: bool,
@@ -244,6 +262,7 @@ impl Default for Settings {
             group_alerts: GroupAlerts::Off,
             first_run: false,
             linked_account: None,
+            group_preferences: BTreeMap::new(),
             used_invitations: Vec::new(),
             close_when_empty: false,
             keep_running: true,

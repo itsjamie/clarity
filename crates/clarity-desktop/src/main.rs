@@ -578,7 +578,10 @@ impl ClarityApp {
     fn remember_account(&mut self) {
         let store = &mut self.state.store;
         let linked = self.groups.linked_account();
-        if store.identity.is_some() && store.settings.linked_account != linked {
+        if store.identity.is_some()
+            && (self.groups.remember_preferences(&mut store.settings)
+                || store.settings.linked_account != linked)
+        {
             store.settings.linked_account = linked;
             self.state.save_settings();
         }

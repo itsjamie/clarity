@@ -18,7 +18,9 @@ use crate::{
     },
 };
 use clarity_identity::Store;
-use clarity_protocol::{DirectConversation, DirectState, GroupCommand, GroupSnapshot};
+use clarity_protocol::{
+    DirectConversation, DirectState, GroupChannel, GroupCommand, GroupSnapshot,
+};
 use egui::Ui;
 
 const NAME_LIMIT: usize = 48;
@@ -175,7 +177,32 @@ impl Groups {
         self.task(same).error().map(explanation)
     }
 
-    /// A group whose text channels are gone, or that never had one. The
+    /// Restoring a selection never starts audio or switches an existing call.
+    pub(super) fn voice_page(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        group: &GroupSnapshot,
+        channel: &GroupChannel,
+    ) {
+        let available = self.can_join_call(&group.id, &channel.id);
+        let body = if available {
+            "You'll join with your microphone muted."
+        } else {
+            "Calls aren't available on this server."
+        };
+        let join = empty_state(ui, pal, Icon::Speaker, &channel.name, body, |ui| {
+            available && Button::primary("Join call").show(ui, pal).clicked()
+        });
+        if join {
+            self.intents.push(Intent::JoinCall {
+                group: group.id.clone(),
+                channel: channel.id.clone(),
+            });
+        }
+    }
+
+    /// A group whose channels are gone, or that never had one. The
     /// sidebar says which group it is.
     pub(super) fn empty_page(&mut self, ui: &mut Ui, pal: &Palette, group: &GroupSnapshot) {
         let manages = Section::Channels.open_to(role(group, &self.me));

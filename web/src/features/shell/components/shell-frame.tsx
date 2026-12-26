@@ -30,7 +30,7 @@ interface FrameProps { onSearch: () => void; onAddFriend: () => void }
 export function ShellFrame({ children, ...open }: FrameProps & { children: ReactNode }) {
   const location = useLocation();
   const { pathname } = location;
-  const { unavailable, place, roster, go } = useGroups();
+  const { unavailable, place, roster, go, atCall: callSelected } = useGroups();
   const phone = usePhone();
   const guest = useSessionState(identityStore).status === 'unsupported';
   useKeptFocus();
@@ -38,7 +38,7 @@ export function ShellFrame({ children, ...open }: FrameProps & { children: React
   const level = levelOf(pathname, entryOf(location.state), unavailable || addsFirstGroup(place, roster));
   const listOnly = phone && level === 'list';
   const contentOnly = phone && level === 'content';
-  const atCall = pathname === '/groups' && place.kind === 'call' && !listOnly;
+  const atCall = pathname === '/groups' && callSelected && !listOnly;
   const back = useBack(() => go(place, { list: true, replace: true }));
   const notices = <div className="shell__notices"><ShellNotices /></div>;
   return (

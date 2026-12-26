@@ -37,6 +37,15 @@ describe('app settings', () => {
     });
   });
 
+  it('starts with defaults when a read is blocked and leaves saved choices untouched', () => {
+    const storage = new FakeStorage();
+    saveAppSettings({ forceRelay: true, viewerVolume: 30 }, storage);
+    const blocked = { getItem: () => { throw new Error('No storage'); }, setItem: storage.setItem };
+    expect(loadAppSettings(blocked).voice).toEqual(voice);
+    expect(() => saveAppSettings({ playGifs: false }, blocked)).toThrow('No storage');
+    expect(loadAppSettings(storage)).toMatchObject({ forceRelay: true, viewerVolume: 30, playGifs: true });
+  });
+
   it('round-trips a partial patch on top of the stored settings', () => {
     const storage = new FakeStorage();
     saveAppSettings({ captureMode: 'motion', forceRelay: true }, storage);

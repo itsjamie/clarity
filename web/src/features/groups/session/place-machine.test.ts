@@ -1,5 +1,5 @@
 import type { GroupRole, GroupSnapshot } from '@/generated/protocol';
-import { addsFirstGroup, arrival, entrance, nowhere, placeTransition, samePlace, sectionsFor, type Place, type Places } from './place-machine';
+import { addsFirstGroup, alreadySelected, arrival, entrance, nowhere, placeTransition, samePlace, sectionsFor, type Place, type Places } from './place-machine';
 
 const me = 'clr-me';
 const channel = (id: string, kind: 'text' | 'voice' = 'text') => ({ id, kind, name: id + ' name' });
@@ -10,6 +10,7 @@ const group = (id: string, channels = [channel('general'), channel('plans')], ro
 const direct: GroupSnapshot = { ...group('dm'), direct: { peer: 'clr-mara', state: 'active' } };
 const roster = [group('crew'), group('work', [channel('lobby', 'voice')]), direct];
 const conversation = (channelId: string, groupId = 'crew'): Place => ({ kind: 'conversation', groupId, channelId });
+const voice = (channelId: string, groupId = 'crew') => ({ kind: 'voice', groupId, channelId } as const);
 
 let last = 0;
 const go = (places: Places, place: Place, groups = roster) =>
@@ -20,14 +21,61 @@ const update = (places: Places, groups: GroupSnapshot[], shown = true) =>
   placeTransition(places, { kind: 'roster', groups, code: me, shown });
 
 describe('where the user is in groups', () => {
-  it('opens a group at its last open text channel, else its first', () => {
+  it('opens the last valid selection, then the first text channel, then the first voice channel', () => {
     expect(entrance(roster[0]!)).toEqual(conversation('general'));
-    expect(entrance(roster[0]!, 'plans')).toEqual(conversation('plans'));
-    expect(entrance(roster[0]!, 'deleted')).toEqual(conversation('general'));
-    expect(entrance(roster[1]!)).toEqual({ kind: 'group', groupId: 'work' });
+    expect(entrance(roster[0]!, channel('plans'))).toEqual(conversation('plans'));
+    expect(entrance(roster[0]!, channel('deleted'))).toEqual(conversation('general'));
+    expect(entrance(roster[1]!)).toEqual(voice('lobby', 'work'));
+    expect(entrance(group('crew', []))).toEqual({ kind: 'group', groupId: 'crew' });
     expect(entrance(direct)).toEqual({ kind: 'direct', groupId: 'dm' });
     const places = go(go(nowhere, conversation('plans')), { kind: 'add' });
-    expect(places.channels).toEqual({ crew: 'plans' });
+    expect(places.channels).toEqual({ crew: { id: 'plans', kind: 'text' } });
+  });
+
+  it('restores independent channel choices without reviving private pages or history', () => {
+    const groups = [group('crew', [channel('a', 'voice'), channel('news'), channel('b', 'voice')]), roster[1]!];
+    const first = go(go(nowhere, voice('b'), groups), voice('lobby', 'work'), groups);
+    const saved = go(first, { kind: 'invitation', code: 'secret' }, groups);
+    const restored = placeTransition(saved, { kind: 'restore', channels: saved.channels });
+    expect(restored).toEqual({ ...nowhere, channels: first.channels });
+    expect(arrival(restored, groups)).toEqual(voice('b'));
+    expect(samePlace(voice('a'), voice('b'))).toBe(false);
+    expect(samePlace(voice('a'), conversation('a'))).toBe(false);
+    // The group can be left and rejoined. A channel that changed kind is gone.
+    const back = update(update(restored, []), groups);
+    expect(back.channels).toEqual(first.channels);
+    const changed = update(back, [group('crew', [channel('a', 'voice'), channel('news'), channel('b')])]);
+    expect(changed.channels.crew).toBeUndefined();
+    expect(arrival(changed, groups)).toEqual(conversation('news'));
+    expect(entrance(groups[0]!, channel('b', 'text'))).toEqual(conversation('news'));
+    expect(entrance(groups[0]!, channel('b', 'voice'))).toEqual(voice('b'));
+  });
+
+  it('keeps the selected voice channel when a call ends, and ignores a different call ending', () => {
+    const groups = [group('crew', [channel('general'), channel('plans'), channel('a', 'voice'), channel('b', 'voice')])];
+    const talking = go(go(nowhere, conversation('plans'), groups), voice('b'), groups);
+    const over = (channelId: string) => placeTransition(talking, { kind: 'callOver', groupId: 'crew', channelId, groups, code: me });
+    expect(over('a')).toBe(talking);
+    expect(over('b').place).toEqual(conversation('plans'));
+    expect(arrival(over('b'), groups)).toEqual(voice('b'));
+    expect(alreadySelected(talking, voice('b'))).toBe(true);
+    expect(alreadySelected(talking, conversation('plans'))).toBe(false);
+    expect(alreadySelected(over('b'), conversation('plans'))).toBe(false);
+    expect(alreadySelected(go(over('b'), conversation('plans'), groups), conversation('plans'))).toBe(true);
+    const tried = go(talking, voice('b'), groups);
+    expect(placeTransition(tried, { kind: 'callOver', groupId: 'crew', channelId: 'b', groups, code: me }).place).toEqual(conversation('plans'));
+    expect(go(over('b'), conversation('general'), groups).channels.crew).toEqual({ kind: 'text', id: 'general' });
+    const lost = update(talking, [group('crew', [channel('a', 'voice'), channel('general')])]);
+    expect(lost).toMatchObject({ place: conversation('general'), loss: { kind: 'channel', name: 'b name' } });
+    const onlyVoice = update(talking, [group('crew', [channel('a', 'voice')])]);
+    expect(onlyVoice.place).toEqual(voice('a'));
+    expect(update(onlyVoice, [group('crew', [])]).place).toEqual({ kind: 'group', groupId: 'crew' });
+    const removed = (channelId: string) => placeTransition(talking, {
+      kind: 'roster', groups: [], code: me, shown: true, call: { groupId: 'crew', channelId },
+    });
+    expect(removed('b').place).toEqual({ kind: 'call' });
+    expect(removed('b').loss).toBeUndefined();
+    expect(removed('a').place).toEqual({ kind: 'none' });
   });
 
   it('arrives at the last conversation, the first group or the page that adds one', () => {
@@ -39,7 +87,21 @@ describe('where the user is in groups', () => {
     expect(addsFirstGroup({ kind: 'direct', groupId: 'dm' }, [direct])).toBe(false);
     const places = go(go(nowhere, conversation('plans')), { kind: 'direct', groupId: 'dm' });
     expect(arrival(places, roster)).toEqual(conversation('plans'));
-    expect(arrival(places, [roster[1]!])).toEqual({ kind: 'group', groupId: 'work' });
+    expect(arrival(places, [roster[1]!])).toEqual(voice('lobby', 'work'));
+  });
+
+  it('keeps the chat beside a call after it drops out of recent conversations', () => {
+    const groups = [group('crew', [channel('a'), channel('b'), channel('lounge', 'voice')]),
+      ...Array.from({ length: 6 }, (_, i) => group(String(i)))];
+    let places = placeTransition(nowhere, { kind: 'restore', channels: { crew: { kind: 'text', id: 'b' } } });
+    places = go(places, voice('lounge'), groups);
+    expect(places.chats.crew).toBe('b');
+    places = go(go(places, conversation('b'), groups), voice('lounge'), groups);
+    for (const other of groups.slice(1)) places = go(places, conversation('general', other.id), groups);
+    expect(places.recent).not.toContainEqual(conversation('b'));
+    expect(places.chats.crew).toBe('b');
+    expect(places.channels.crew).toEqual({ kind: 'voice', id: 'lounge' });
+    expect(update(places, roster).chats.crew).toBeUndefined();
   });
 
   it('keeps recent conversations, the last one first', () => {
@@ -87,7 +149,7 @@ describe('where the user is in groups', () => {
   });
 
   it('does not report a loss when a move takes nothing away', () => {
-    const empty = go(nowhere, { kind: 'group', groupId: 'work' });
+    const empty = go(nowhere, { kind: 'group', groupId: 'work' }, [group('work', [])]);
     const first = update(empty, [group('work', [channel('news')])]);
     expect(first.place).toEqual(conversation('news', 'work'));
     expect(first).not.toHaveProperty('loss');
@@ -114,7 +176,7 @@ describe('where the user is in groups', () => {
     const talking = go(go(nowhere, conversation('plans')), { kind: 'call' });
     expect(over(talking)).toMatchObject({ place: conversation('plans'), visit: talking.visit });
     // With nowhere to return to, the group of the call will do.
-    expect(over(go(nowhere, { kind: 'call' })).place).toEqual({ kind: 'group', groupId: 'work' });
+    expect(over(go(nowhere, { kind: 'call' })).place).toEqual(voice('lobby', 'work'));
     expect(over(go(nowhere, { kind: 'call' }), [direct]).place).toEqual({ kind: 'none' });
     const elsewhere = go(talking, conversation('general'));
     expect(over(elsewhere)).toBe(elsewhere);

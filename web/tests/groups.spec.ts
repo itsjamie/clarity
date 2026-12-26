@@ -217,6 +217,59 @@ test('touch search opens the right general and keeps Send above a visual keyboar
   }
 });
 
+test('each group reopens its own channel after reload and falls back when that channel is deleted', async ({ page }) => {
+  await openCreator(page);
+  const first = randomUUID();
+  const second = randomUUID();
+  await createGroup(page, first);
+  await addChannel(page, first, 'plans');
+  await expect(messages(page, 'plans')).toBeVisible();
+  await createGroup(page, second);
+  await addChannel(page, second, 'photos');
+  await expect(messages(page, 'photos')).toBeVisible();
+  await page.reload();
+  for (const [group, channel] of [[first, 'plans'], [second, 'photos'], [first, 'plans']] as const) {
+    await groupTile(page, group).click();
+    await expect(channelRow(page, group, channel)).toHaveAttribute('aria-current', 'true');
+    await expect(messages(page, channel)).toBeVisible();
+  }
+  const remove = async (channel: string) => {
+    await groupSettings(page, first, 'Channels');
+    await page.getByRole('button', { name: 'Options for ' + channel, exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Delete channel' }).click();
+    await confirm(page, 'Delete channel');
+    await groupTile(page, first).click();
+  };
+  await remove('plans');
+  await expect(messages(page, 'general')).toBeVisible();
+  await remove('general');
+  // On servers where calls are disabled the sidebar row is plain text.
+  await expect(page.getByRole('heading', { name: 'Lounge', level: 1, exact: true })).toBeVisible();
+  await expect(callPanel(page)).toHaveCount(0);
+});
+
+test('leaving and rejoining a group reopens the channel selected on this device', async ({ page, browser, baseURL }) => {
+  await openCreator(page);
+  const group = randomUUID();
+  await createGroup(page, group);
+  await addChannel(page, group, 'plans');
+  const friend = await browser.newPage({ baseURL });
+  try {
+    await start(friend, 'Mara');
+    await joinGroup(friend, await invite(page, group));
+    await channelRow(friend, group, 'plans').click();
+    await expect(messages(friend, 'plans')).toBeVisible();
+    await groupMenu(friend, group, 'Leave group');
+    await confirm(friend, 'Leave group');
+    await expect(groupTile(friend, group)).toHaveCount(0);
+    await friend.reload();
+    await joinGroup(friend, await invite(page, group), { channel: 'plans' });
+    await expect(channelRow(friend, group, 'plans')).toHaveAttribute('aria-current', 'true');
+  } finally {
+    await friend.close();
+  }
+});
+
 test('channel workspace keeps the composer in view and restores drafts across switches', async ({ page }) => {
   await openCreator(page);
   const name = randomUUID();
@@ -1667,7 +1720,7 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect(page.getByRole('button', { name: 'Unban Mara' })).toBeVisible();
     await expect.poll(() => liveMics(friend)).toBe(0);
     await expect(inCall(friend)).toHaveCount(0);
-    await expect(callView(friend).getByRole('alert')).toContainText('you no longer have access');
+    await expect(friend.getByRole('alert').filter({ hasText: 'you no longer have access' })).toBeVisible();
     await expect(groupTile(friend, name)).toHaveCount(0);
     await expect(inCall(page)).toBeVisible();
     await leaveCall(page);
@@ -1756,7 +1809,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
     expect(await voiceMetrics()).toEqual({ failures: 0, idle: false });
     const start = performance.now();
     await remove();
-    await expect(callView(banned).getByRole('alert')).toContainText('you no longer have access');
+    await expect(banned.getByRole('alert').filter({ hasText: 'you no longer have access' })).toBeVisible();
     await expect.poll(() => liveMics(banned)).toBe(0);
     const revoked = performance.now();
     await expect.poll(() => liveMics(page), { intervals: [25, 50, 100], timeout: 8000 }).toBe(0);
@@ -1997,6 +2050,7 @@ test('voice reauthorizes after signaling loss, stays muted and lets the caller c
     await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 2300)));
     await expect.poll(async () => (await recoveryCounts(page)).sockets, { timeout: 12_000 }).toBeGreaterThan(cancelled.sockets);
     await groupTile(page, name).click();
+    await channelRow(page, name, 'general').click();
     await say(messages(page), 'Back without a call');
     await expect(messageWith(messages(page), 'Back without a call')).toBeVisible({ timeout: 12_000 });
     expect(await recoveryCounts(page)).toMatchObject({ peers: cancelled.peers, captures: cancelled.captures });
