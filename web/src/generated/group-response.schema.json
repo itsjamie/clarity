@@ -493,6 +493,12 @@
                 }
               ]
             },
+            "screenTicket": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "serverTimestamp": {
               "type": [
                 "string",

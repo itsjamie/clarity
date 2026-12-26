@@ -107,6 +107,7 @@ impl Call {
                 wake: || {},
             };
             let roster = Roster {
+                catalog: Default::default(),
                 local: "me".into(),
                 peers: Default::default(),
             };
@@ -118,7 +119,7 @@ impl Call {
                 no_ice(),
                 media,
                 &events,
-                roster,
+                (roster, None),
                 &groups,
                 false,
             );

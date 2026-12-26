@@ -19,7 +19,7 @@ const clock = () => ({ wall: Date.now(), monotonic: performance.now() });
 
 interface VoiceMedia {
   /** `back` tells a call that goes on after a lost connection from a new one. */
-  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean): void;
+  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean, screenTicket?: string): void;
   refreshIce(ice: IceConfiguration): boolean;
   stop(): void;
 }
@@ -573,7 +573,7 @@ export class GroupsClient {
       const { ice, serverTimestamp, token } = result.reply;
       if (ice) this.#ice.schedule(ice.expiresAt, serverTimestamp ?? '');
       const back = this.#recovery.kind !== 'inactive';
-      if (this.options.media) this.options.media.start(new URL('/api/v1/voice', url).href, token, update, ice, back);
+      if (this.options.media) this.options.media.start(new URL('/api/v1/voice', url).href, token, update, ice, back, result.reply.screenTicket);
       else update('failure');
     }
   }

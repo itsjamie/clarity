@@ -29,10 +29,10 @@ export class GroupMedia {
     return () => this.#listeners.delete(listener);
   }
 
-  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean) {
+  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean, screenTicket?: string) {
     const ticket = Symbol();
     this.#apply({ kind: 'start', ticket });
-    void this.#load(ticket, update, engine => engine.join(url, token, ice, back)).catch(() => {
+    void this.#load(ticket, update, engine => engine.join(url, token, ice, back, screenTicket)).catch(() => {
       if (this.#state.kind !== 'idle' && this.#state.ticket === ticket) update('failure');
     });
   }

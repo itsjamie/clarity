@@ -26,10 +26,10 @@ function newConfig(): RTCConfiguration {
 vi.mock('livekit-client', async (importOriginal) => ({
   ...await importOriginal<typeof LiveKit>(),
   Room: class {
-    engine = Object.assign(sdk.transport, { pcManager: { publisher: sdk.publisher, subscriber: sdk.subscriber } });
+    engine = Object.assign(sdk.transport, { on: vi.fn(), pcManager: { publisher: sdk.publisher, subscriber: sdk.subscriber } });
     connect = sdk.connect;
     disconnect = sdk.disconnect;
-    localParticipant = { ...sdk, identity: 'me' };
+    localParticipant = { ...sdk, identity: 'me', on: vi.fn(), off: vi.fn() };
     remoteParticipants = sdk.peers;
     on(name: string, listener: (...args: unknown[]) => void) {
       sdk.events.set(name, listener);

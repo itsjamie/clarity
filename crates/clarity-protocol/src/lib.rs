@@ -8,9 +8,11 @@ pub mod links;
 mod media;
 pub mod profile;
 pub mod qr;
+mod screens;
 pub use gifs::*;
 pub use groups::*;
 pub use media::*;
+pub use screens::*;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

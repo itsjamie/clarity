@@ -216,11 +216,21 @@ export type DeviceName = { publicKey: string, name: string, };
 
 export type DeviceLink = { id: string, usedBy?: string, };
 
-export type GroupReply = { "type": "messages", groupId: string, channelId: string, messages: Array<ChannelMessage>, hasOlder: boolean, activity?: number, ack?: string, } | { "type": "voiceRefreshed", serverTimestamp: string, ice: IceConfiguration, } | { "type": "voiceJoined", serverTimestamp?: string, ice?: IceConfiguration, token: string, channelId: string, groupId: string, } | { "type": "blocks", codes: Array<string>, names?: Array<SharedName>, } | { "type": "recoveryIssued", token: string, } | { "type": "recovered", publicKey: string, } | { "type": "devices", publicKeys: Array<string>, names?: Array<DeviceName>, link?: DeviceLink, } | { "type": "deviceLinkIssued", id: string, code: string, seconds: number, } | { "type": "deviceLinked", publicKey: string, name?: string, } | { "type": "snapshot", groups: Array<GroupSnapshot>, } | { "type": "inviteCreated", groups: Array<GroupSnapshot>, inviteId: string, token: string, };
+export type GroupReply = { "type": "messages", groupId: string, channelId: string, messages: Array<ChannelMessage>, hasOlder: boolean, activity?: number, ack?: string, } | { "type": "voiceRefreshed", serverTimestamp: string, ice: IceConfiguration, } | { "type": "voiceJoined", screenTicket?: string, serverTimestamp?: string, ice?: IceConfiguration, token: string, channelId: string, groupId: string, } | { "type": "blocks", codes: Array<string>, names?: Array<SharedName>, } | { "type": "recoveryIssued", token: string, } | { "type": "recovered", publicKey: string, } | { "type": "devices", publicKeys: Array<string>, names?: Array<DeviceName>, link?: DeviceLink, } | { "type": "deviceLinkIssued", id: string, code: string, seconds: number, } | { "type": "deviceLinked", publicKey: string, name?: string, } | { "type": "snapshot", groups: Array<GroupSnapshot>, } | { "type": "inviteCreated", groups: Array<GroupSnapshot>, inviteId: string, token: string, };
 
 export type GroupResult = { "type": "ok", reply: GroupReply, } | { "type": "error", error: GroupError, };
 
 export type GroupResponse = { canCreateGroup?: boolean, links?: boolean, requestId: number, result: GroupResult, };
+
+export type CallScreen = { "kind": "off" } | { "kind": "live", id: string, sound: boolean, } | { "kind": "paused", id: string, sound: boolean, };
+
+export type ScreenOffer = { publisher: string, screen: CallScreen, };
+
+export type ScreenUpload = { "kind": "off" } | { "kind": "announced", id: string, paused: boolean, } | { "kind": "sending", id: string, };
+
+export type ScreenRequest = { "kind": "hello", ticket: string, } | { "kind": "publish", screen: CallScreen, } | { "kind": "select", ids: Array<string>, };
+
+export type ScreenEvent = { "kind": "welcome", identity: string, } | { "kind": "update", screens: Array<ScreenOffer>, upload: ScreenUpload, };
 
 export type GifSearch = { pass: string, query: string, page: number, };
 

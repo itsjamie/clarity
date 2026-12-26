@@ -725,6 +725,14 @@ pub enum GroupReply {
         ice: crate::IceConfiguration,
     },
     VoiceJoined {
+        // Separate one-use credential for the screen control socket. Missing on older servers.
+        #[serde(
+            rename = "screenTicket",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[ts(optional)]
+        screen_ticket: Option<String>,
         #[serde(
             rename = "serverTimestamp",
             default,

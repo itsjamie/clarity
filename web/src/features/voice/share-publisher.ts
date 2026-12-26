@@ -1,7 +1,10 @@
-import { Track, VideoPreset, type LocalTrackPublication, type Room, type TrackPublishOptions } from 'livekit-client';
+import { Track, VideoPreset, type LocalTrack, type LocalTrackPublication, type Room, type TrackPublishOptions } from 'livekit-client';
 import { captureProblem } from '@/lib/media/capture-problem';
 import { onSoundEnded } from '@/lib/media/sound-ended';
-import { afterLoss, transition, wants, type NotSharing, type ShareEvent, type ShareState } from './share-publisher-machine';
+import { afterLoss, audience, transition, wants, type Audience, type NotSharing, type ShareEvent,
+  type ShareState, type Subscription } from './share-publisher-machine';
+import type { ScreenChannel } from './screen-channel';
+import { publishScreenTrack, replaceScreenTrack, sendScreenTrack } from './server-feed';
 
 type Profile = 'text' | 'motion';
 
@@ -32,12 +35,15 @@ interface Capture {
 }
 
 export class SharePublisher {
+  screens?: ScreenChannel;
+  #screenId?: string;
   readonly #room: Room;
   readonly #changed: () => void;
   #state: ShareState;
   readonly #captures = new Map<symbol, Capture>();
   /** Whether sound goes out, of every source that has some. */
   #audible = false;
+  #audience: Audience = { kind: 'unwatched' };
   #published: { picture?: LocalTrackPublication; sound?: LocalTrackPublication } = {};
   // Serialize SFU mutations, never the picker, a pause or stopping browser capture.
   #queue = Promise.resolve();
@@ -81,6 +87,10 @@ export class SharePublisher {
     if (next === this.#state) return false;
     this.#state = next;
     for (const capture of this.#captures.values()) if (!wants(next, capture.ticket)) this.#release(capture);
+    if (!this.#onAir() && this.#screenId) {
+      this.#screenId = undefined;
+      this.screens?.share();
+    }
     if (!this.#onAir()) void this.#enqueue(() => this.#withdraw());
     if (next.kind !== 'disposed') this.#changed();
     return true;
@@ -101,6 +111,13 @@ export class SharePublisher {
 
   stop() { this.#send({ kind: 'stop' }); }
   dispose() { this.#send({ kind: 'dispose' }); }
+
+  /** Only calls with no peer socket use LiveKit subscription feedback. */
+  subscription(update?: Subscription) {
+    if (this.screens || (!this.#onAir() && this.#state.kind !== 'starting')) return;
+    this.#audience = audience(this.#audience, this.#published.picture?.trackSid, update);
+    this.#upload();
+  }
 
   /** Puts away what was said about the share, and else that its sound is missing. */
   dismiss() {
@@ -151,6 +168,7 @@ export class SharePublisher {
     video.addEventListener('ended', () => this.#send({ kind: 'ended', ticket }), { once: true });
     onSoundEnded(stream, () => {
       capture.sound = 'missing';
+      if (this.#wants(ticket)) void this.#align();
       this.#changed();
     });
     // People can take as long as they like in the browser's picker, the server cannot.
@@ -164,6 +182,13 @@ export class SharePublisher {
   async #deliver(capture: Capture) {
     const { ticket, options } = capture;
     if (!this.#wants(ticket)) return;
+    if (this.screens) {
+      if (!this.#send({ kind: 'published', ticket })) return;
+      clearTimeout(capture.timeout);
+      this.#screenId ??= crypto.randomUUID();
+      await this.#align();
+      return;
+    }
     const failed = () => this.#send({ kind: 'failed', ticket, reason: 'failed' });
     const carried = this.#onAir() && await this.#carry(capture).then(() => true, () => false);
     if (!carried && this.#onAir()) {
@@ -175,7 +200,7 @@ export class SharePublisher {
       // There is nothing to put it into, or that closed along with the old source.
       await this.#withdraw();
       try {
-        this.#published.picture = await this.#room.localParticipant.publishTrack(capture.video, options);
+        this.#published.picture = await this.#announce(capture.video, options, ticket);
       } catch {
         failed();
       }
@@ -192,9 +217,9 @@ export class SharePublisher {
     const track = picture?.videoTrack;
     if (!track) throw new Error('Nothing is published');
     // LiveKit works out the layers from these when the size of the picture changes.
-    track.publishOptions = options;
+    track.publishOptions = { ...options, simulcast: false };
     track.lastEncodedDimensions = undefined;
-    await track.replaceTrack(video, true);
+    await this.#replace(track, video);
     if (!picture.track) throw new Error('The publication ended');
     if (options.degradationPreference) await track.setDegradationPreference(options.degradationPreference);
   }
@@ -215,14 +240,52 @@ export class SharePublisher {
     if (typeof sound === 'string') return;
     try {
       const before = this.#published.sound?.audioTrack;
-      if (before) await before.replaceTrack(sound, true);
-      else this.#published.sound = await this.#room.localParticipant.publishTrack(sound, { source: Track.Source.ScreenShareAudio });
+      if (before) await this.#replace(before, sound);
+      else this.#published.sound = await this.#announce(sound, { source: Track.Source.ScreenShareAudio }, capture.ticket);
     } catch {
       // The picture is worth more than nothing. Say that it comes without sound.
       sound.stop();
       capture.sound = 'missing';
       this.#changed();
     }
+  }
+
+  /** Single-encoding tracks can be discovered from SDP alone. LiveKit's
+   * upstream pause advertises a muted screen, which nobody could select. */
+  #announce(track: MediaStreamTrack, options: TrackPublishOptions, ticket: symbol) {
+    return publishScreenTrack(this.#room, track, { ...options, simulcast: false }, sender => {
+      void sender.replaceTrack(null).catch(() => {
+        track.stop();
+        this.#send({ kind: 'failed', ticket, reason: 'failed' });
+      });
+    });
+  }
+
+  async #replace(track: LocalTrack, next: MediaStreamTrack) {
+    try {
+      await replaceScreenTrack(track, next);
+    } finally {
+      this.#upload();
+    }
+  }
+
+  #upload() {
+    const state = this.#state;
+    if (state.kind !== 'live' && state.kind !== 'paused') return;
+    const { picture, sound } = this.#published;
+    const watched = state.kind === 'live' && this.#audience.kind === 'watching'
+      && this.#audience.id === picture?.trackSid;
+    const send = (track: LocalTrack | undefined, enabled: boolean) => {
+      if (!track?.sender) return;
+      const audience = this.#audience;
+      void sendScreenTrack(track.sender, enabled ? track.mediaStreamTrack : null).catch(() => {
+        if (audience === this.#audience && this.#state === state) {
+          this.#send({ kind: 'failed', ticket: state.ticket, reason: 'failed' });
+        }
+      });
+    };
+    send(picture?.videoTrack, watched);
+    send(sound?.audioTrack, watched && this.#source(state.ticket).sound === 'on');
   }
 
   /** Opens and closes what is captured to match the state, at once. LiveKit cannot do
@@ -238,7 +301,14 @@ export class SharePublisher {
       open(stream.getVideoTracks(), kind === 'live');
       open(stream.getAudioTracks(), kind === 'live' && this.#audible);
     }
+    if (this.screens && this.#screenId) {
+      const capture = this.#captures.get(ticket)!;
+      this.screens.share({ id: this.#screenId, video: capture.video, settings: capture.options, paused: kind === 'paused',
+        audio: this.#audible && typeof capture.sound !== 'string' ? capture.sound : undefined });
+      return;
+    }
     const { picture, sound } = this.#published;
+    this.#upload();
     try {
       if (kind === 'paused') return void await Promise.all([picture?.mute(), sound?.mute()]);
       await (this.#source(ticket).sound === 'on' ? sound?.unmute() : sound?.mute());
@@ -252,6 +322,7 @@ export class SharePublisher {
     if (this.#onAir()) return;
     const { picture, sound } = this.#published;
     this.#published = {};
+    this.#audience = audience(this.#audience);
     for (const publication of [picture, sound]) {
       // The captures stop on their own. This one may be on its way into another publication.
       if (publication?.track) await this.#room.localParticipant.unpublishTrack(publication.track, false).catch(() => {});

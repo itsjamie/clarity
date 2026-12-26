@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { resolve } from 'node:path';
-import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, replaceRoutes, voicePath } from './voice-helper';
+import { dropSignaling, liveMics, observeSignaling, observeVoice, receivedEnergy, recoveryCounts, replaceRoutes, screenUpload, voicePath, withoutScreenTicket } from './voice-helper';
 import {
   addChannel, arriving, askToBan, audioSettings, ban, callPanel, callView, changeShare, channelRow, chooseQuality, closeDialog, closePopups, codeOf, comeBack, composer, confirm, conversationMenu,
   createGroup, deafen, directRows,
@@ -1459,6 +1459,111 @@ test('link a second signing key, reconnect and revoke it', async ({ page, browse
     await expect(group).toHaveCount(0);
   } finally {
     await other.close();
+  }
+});
+
+for (const mode of ['current clients', 'older viewer', 'older server'] as const) {
+  test('private voice routes a screen only while watched (' + mode + ')', async ({ page, browser, baseURL }) => {
+    test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+    test.setTimeout(90_000);
+    const friend = await browser.newPage({ baseURL });
+    try {
+      await observeVoice(page);
+      if (mode === 'older server') await withoutScreenTicket(page);
+      if (mode !== 'current clients') await withoutScreenTicket(friend);
+      await openCreator(page);
+      const name = randomUUID();
+      await createGroup(page, name);
+      const inviteLink = await invite(page, name);
+      await joinCall(page, name);
+      await installDisplay(page, 'red');
+      await share(page, { sound: true });
+      await expect.poll(() => liveDisplayTracks(page)).toBe(2);
+      const silent = { video: 0, audio: 0, senders: 0 };
+      expect(await screenUpload(page)).toEqual(silent);
+      await start(friend, 'Mara');
+      await joinGroup(friend, inviteLink);
+      await joinCall(friend, name);
+      await expect(watchButtons(friend)).toHaveCount(1, { timeout: 12_000 });
+      // Wait across several synthetic frames and audio packets.
+      await page.waitForTimeout(800);
+      expect(await screenUpload(page)).toEqual(silent);
+      // Replacing an idle source must not let the SDK reattach a sender.
+      await changeShare(page, { sound: true });
+      await expect.poll(() => page.evaluate(() => (window as unknown as DisplayWindow).displays
+        .map(track => track.readyState))).toEqual(['ended', 'ended', 'live', 'live']);
+      await expect(watchButtons(friend)).toHaveCount(1);
+      await page.waitForTimeout(800);
+      expect(await screenUpload(page)).toEqual(silent);
+      for (const end of ['stop', 'leave']) {
+        const account = await watchNewShare(friend);
+        await expect.poll(async () => (await screenUpload(page)).senders, {
+          timeout: 12_000, message: 'Expected new picture and sound bytes on the ' + (end === 'stop' ? 'first watch' : 'rewatch'),
+        }).toBe(2);
+        await decodedScreen(friend, account, 2);
+        await expect.poll(async () => (await screenUpload(page)).audio).toBeGreaterThan(0);
+        expect((await screenUpload(page)).video).toBeGreaterThan(0);
+        if (end === 'stop') await (await screenTool(friend, account, 'Stop watching')).click();
+        else await leaveCall(friend);
+        await expect.poll(async () => (await screenUpload(page)).senders, { timeout: 10_000 }).toBe(0);
+        const stopped = await screenUpload(page);
+        await page.waitForTimeout(800);
+        const later = await screenUpload(page);
+        expect(later.video).toBeLessThanOrEqual(stopped.video);
+        expect(later.audio).toBeLessThanOrEqual(stopped.audio);
+        expect(later.senders).toBe(0);
+        expect(await liveDisplayTracks(page)).toBe(2);
+      }
+      await stopShare(page);
+      await expect.poll(() => liveDisplayTracks(page)).toBe(0);
+    } finally {
+      await friend.close();
+    }
+  });
+}
+
+test('private voice shares one upload until the last viewer stops', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(90_000);
+  const first = await browser.newPage({ baseURL });
+  const second = await browser.newPage({ baseURL });
+  try {
+    await observeVoice(page);
+    await openCreator(page);
+    const name = randomUUID();
+    await createGroup(page, name);
+    await withoutScreenTicket(first);
+    for (const [viewer, alias] of [[first, 'Leo'], [second, 'Mara']] as const) {
+      const invitation = await invite(page, name);
+      await start(viewer, alias);
+      await joinGroup(viewer, invitation);
+      await joinCall(viewer, name);
+    }
+    await joinCall(page, name);
+    await installDisplay(page, 'red');
+    await share(page, { sound: true });
+    const a = await watchNewShare(second);
+    const b = await watchNewShare(first);
+    const watching = async (color: 0 | 2) => {
+      await Promise.all([decodedScreen(second, a, color), decodedScreen(first, b, color)]);
+      await expect.poll(async () => (await screenUpload(page)).senders).toBe(2);
+    };
+    await watching(0);
+    await pauseShare(page);
+    await expect.poll(async () => (await screenUpload(page)).senders).toBe(0);
+    await resumeShare(page);
+    await watching(0);
+    await changeShare(page, { sound: true });
+    await watching(2);
+    await (await screenTool(second, a, 'Stop watching')).click();
+    await decodedScreen(first, b, 2);
+    expect((await screenUpload(page)).senders).toBe(2);
+    await leaveCall(first);
+    await expect.poll(async () => (await screenUpload(page)).senders).toBe(0);
+    expect(await liveDisplayTracks(page)).toBe(2);
+    await stopShare(page);
+  } finally {
+    await Promise.all([first.close(), second.close()]);
   }
 });
 

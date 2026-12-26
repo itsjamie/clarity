@@ -117,6 +117,7 @@ if (probe !== undefined && (remote || restart || process.env.CLARITY_VOICE_LINK 
 if (!remote && process.env.CLARITY_VOICE_LINK === '1') console.log('Local viewer probe mode', probe ?? 'media');
 const config = {
   port, bind_addresses: ['127.0.0.1'], keys: { localtest: secret },
+  video: { dynacast_pause_delay: '100ms' },
   rtc: {
     // Match the optional voice overlay's congestion control.
     congestion_control: {

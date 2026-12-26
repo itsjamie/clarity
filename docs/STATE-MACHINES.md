@@ -27,6 +27,7 @@ The same concept appears in several layers. A change to one machine usually mean
 | Place in groups | — | — | `Places`, `RoomReturn` | — | `Place`, `Places` |
 | Conversation | — | — | `Chats`, `State`, `Delivery` | — | `ChannelState` |
 | GIFs | `Slot` | — | `At`, `Load`, `Shown` | — | `GifSearchState`, `GifState` |
+| Screen upload in a call | `Access`, `Member`, `Selection` | `Audience`, `Catalog` | — | `ScreenSender` | `Channel`, `Audience`, `Viewing` |
 | Group call | groups `Admission` | `Recovery`, `Share` | `Call`, `Phase` | `CaptureGate` | `VoiceSession`, `VoiceState` |
 | Recording a voice message or the screen | — | — | `Phase` | `Take`, `Film` | `Recording`, `ScreenRecording` |
 | Playing a voice message or video | — | — | — | `State`, `Hearing`, `Device` | `Player`, `VideoState` |
@@ -1779,9 +1780,21 @@ it. Transition tests are beside both machines.
   Announcing sends Pending Video and waits for a matching acknowledgement. With sound,
   Pending Sound retains the video ID while registering a second track. Both use the same
   deadline. The final acknowledgement sends a single offer and enters Offered.
-  On entering Live, the sender releases the first RTP packets. A cancelled offer instead
-  unlinks the capture before discarding the held packets. Each new share gets a fresh
-  track ID derived from its SSRC.
+  [Audience](../crates/clarity-client/src/voice/audience.rs) starts Unwatched.
+  An enabled quality for this video SID enters Watching, including during
+  negotiation. A sender goes out only while both Live and Watching. The
+  negotiation barrier precedes the output gate so an idle start discards
+  even the first held packets. Pause closes picture and sound together and
+  keeps the Watch. All qualities off, an empty call, withdrawal or a new
+  SID clear it. A cancelled offer unlinks capture before releasing the barrier.
+  The local preview stays available without a viewer.
+- [Native screen catalog](../crates/clarity-client/src/voice/screen_channel.rs)
+  starts in Legacy with earlier servers. With a screen grant it joins the
+  latest browser offers and LiveKit publications in either arrival order.
+  Watch reserves a slot against publisher and share ID. A matching track
+  supplies the actual SID used for subscriptions, stats and quality. A
+  withdrawal or departure discards the choice. Ending the call discards
+  both snapshots.
   - Sharing something else enters Changing. The running source goes on until the next one
     delivers, and then hands its tracks over, so people who watch go on watching. A source
     that does not open leaves everything as it was, and the desktop is told NotChanged.
@@ -1972,6 +1985,19 @@ it. Transition tests are beside both machines.
   RefreshVoice leaves Connected unchanged and issues fresh ICE settings
   only after checking the socket, grant, signing key and membership again.
   An unused ticket or retired session cannot renew.
+- [Screen access](../crates/clarity-server/src/groups/screen_socket.rs)
+  starts Offered. A separate one-use ticket attaches a control socket before
+  RTC admission. Entering consumes either state. A lost attached socket
+  revokes the seat, including when its output queue cannot accept a Stop.
+  A seat that entered without the socket uses LiveKit subscriptions.
+- [Screen demand](../crates/clarity-server/src/groups/screen_demand.rs)
+  belongs to a single call. Each current member can offer one screen and
+  select up to two others by publisher and share ID. A live offer with any
+  selection is Sending. Without a viewer it is Off. An older viewer needs
+  Announced, a discoverable video sender with its track detached. Only an
+  explicit subscription to that video SID counts as Watch. A paused share
+  keeps its selections and sends nothing. Stop, replacement or departure
+  removes stale selections. Losing the last viewer closes both media paths.
 - [Browser session](../web/src/features/groups/session/voice-session-machine.ts)
   moves from idle through requesting and connecting to connected. A matching
   group request ID ties the grant to one media instance. Cancellation or
@@ -2099,10 +2125,19 @@ it. Transition tests are beside both machines.
   give each subscription a [`Placement` and a `Volume`](#shared-screens-in-rooms-and-calls).
   Pause clears the texture but preserves both, and the shape of the last picture. The
   subscription owns all of it and discards it on retirement.
+- [Browser screen control](../web/src/features/voice/screen-channel-machine.ts)
+  starts Opening. One Welcome binds the voice identity and enters Ready.
+  Updates replace the catalog and permission for this share. Close or an
+  invalid sequence is terminal. A local pause, withdrawal or replacement
+  takes priority over earlier permission. The capture feeds the preview.
+  Only a matching Sending decision puts picture and sound on LiveKit.
+  Stopping an upload stops its copies even during a pending publication.
+  On older servers the browser's Audience follows enabled LiveKit video
+  qualities for the current SID, just as the native sender does.
 - [Browser share](../web/src/features/voice/share-publisher-machine.ts)
   starts idle. A press opens the browser's picker, which has no time limit.
   Cancelling it goes back to what was there before, without a word. A chosen
-  source is starting until it is published, and then live. Pause and resume
+  source is starting until it is announced, and then live. Pause and resume
   keep the source. A running share stays as it is while its owner chooses
   another source. That one takes over the published tracks, so viewers go on
   watching, and it is live even if the share was paused. If it cannot take
@@ -2134,12 +2169,12 @@ it. Transition tests are beside both machines.
   stood on. Moving to another display looks again, unless the answer for it is
   known. Another source has a machine of its own.
 - [Viewing](../web/src/features/voice/share-view-machine.ts) starts empty.
-  Watch selects up to two current video publication IDs and their display
+  Watch selects up to two current screen IDs and their display
   audio. They stay in the order they were chosen, so one more moves none, and
   one that is watched instead of another takes its place. Stop, departure and
-  publication loss remove selections. A new
-  publication requires a fresh choice. Another source of a running share
-  arrives in the same publication. Leaving closes the viewer permanently.
+  withdrawal remove selections. A browser offer keeps its ID while its
+  media starts, pauses or changes source. A native screen uses its video SID.
+  A new share requires a fresh choice. Leaving closes the viewer permanently.
   Zero screen volume mutes the local sink and requests a forwarding pause
   for only its display audio. A video pause immediately detaches its
   audio sink even if the separate audio mute arrives later. Forwarding

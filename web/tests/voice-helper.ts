@@ -115,6 +115,25 @@ export function replaceRoutes(page: Page, ports: number[]) {
   return page.evaluate(routes => { (window as unknown as TestWindow).routes = routes; }, ports);
 }
 
+/** Use only on a muted publisher. Count RTP payload, including any display
+ * audio or black frames. ICE, DTLS and an idle SDP sender don't count. */
+export function screenUpload(page: Page) {
+  return page.evaluate(async () => {
+    const totals = { video: 0, audio: 0, senders: 0 };
+    for (const pc of (window as unknown as TestWindow).peers) {
+      if (pc.connectionState === 'closed') continue;
+      totals.senders += pc.getSenders().filter(s => s.track?.readyState === 'live').length;
+      const stats: ReadonlyMap<string, RTCOutboundRtpStreamStats> = await pc.getStats();
+      for (const row of stats.values()) {
+        if (row.type !== 'outbound-rtp') continue;
+        if (row.kind === 'video') totals.video += row.bytesSent ?? 0;
+        if (row.kind === 'audio') totals.audio += row.bytesSent ?? 0;
+      }
+    }
+    return totals;
+  });
+}
+
 // Use selected pairs, not the set of gathered candidates. Keep all TURN
 // secrets, SDP and addresses inside the synthetic browser context.
 export function voicePath(page: Page, transport: 'udp' | 'tcp' | 'tls') {
@@ -165,5 +184,19 @@ export function receivedEnergy(page: Page) {
       });
     }
     return energy;
+  });
+}
+
+// Exercise the installed-client path with a real LiveKit connection. An
+// older viewer never claims the separate screen ticket on the group grant.
+export async function withoutScreenTicket(page: Page) {
+  await page.routeWebSocket('**/api/v1/groups*', socket => {
+    const server = socket.connectToServer();
+    server.onMessage(data => {
+      if (typeof data !== 'string' || !data.includes('"screenTicket"')) return socket.send(data);
+      const frame = JSON.parse(data) as { result?: { reply?: { type: string; screenTicket?: string } } };
+      if (frame.result?.reply?.type === 'voiceJoined') delete frame.result.reply.screenTicket;
+      socket.send(JSON.stringify(frame));
+    });
   });
 }

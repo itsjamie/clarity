@@ -1,6 +1,29 @@
 /** The computer keeps the browser from its screens, or it just did not work. */
 export type ShareProblem = 'blocked' | 'failed';
 
+/** The first enabled video quality moves Unwatched
+ * to Watching. All layers disabled, an empty room or withdrawal clears it.
+ * A quality update may precede publication, so the remembered SID must
+ * also match at delivery. Disposal discards the whole session. */
+export type Audience = { kind: 'unwatched' } | { kind: 'watching'; id: string };
+
+type Quality = { enabled: boolean };
+export type Subscription = {
+  trackSid: string;
+  subscribedCodecs: { qualities: Quality[] }[];
+  subscribedQualities: Quality[];
+};
+
+export function audience(state: Audience, video?: string, update?: Subscription): Audience {
+  if (!update) return { kind: 'unwatched' };
+  if (video && video !== update.trackSid) return state;
+  const { subscribedCodecs, subscribedQualities, trackSid } = update;
+  const enabled = subscribedCodecs.length
+    ? subscribedCodecs.some(c => c.qualities.some(q => q.enabled))
+    : subscribedQualities.some(q => q.enabled);
+  return enabled ? { kind: 'watching', id: trackSid } : { kind: 'unwatched' };
+}
+
 /** Nothing is shared. All but idle say why it ended or never began, until that was read. */
 export type NotSharing = { kind: 'idle' | 'closed' | 'lost' } | { kind: 'failed'; reason: ShareProblem };
 
