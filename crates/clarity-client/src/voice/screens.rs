@@ -79,7 +79,9 @@ impl FirstFrame {
     }
 }
 
-/// A participant starts with None. A screen publication becomes Available.
+/// A participant starts with None. An offer or a native publication becomes Available.
+/// The SID of a browser offer is its stable publisher/share ID. Its media
+/// can come and go without losing the selection or the latest-frame slot.
 /// A matching Watch allocates one latest-frame slot. Participant updates
 /// retain it across SFU mute changes only for the same account and track.
 /// Pause still occupies a watch slot but suspends frame delivery and
@@ -184,6 +186,16 @@ impl RemoteScreen {
                     && (track.muted || !t.muted)
             })
             .map(|t| t.sid.clone());
+        Self::advertised(previous, code, &track.sid, track.muted, audio)
+    }
+
+    pub(super) fn advertised(
+        previous: Option<&VoicePeer>,
+        code: &str,
+        id: &str,
+        paused: bool,
+        audio: Option<String>,
+    ) -> Self {
         if let Some(peer) = previous
             && peer.code == code
             && let Self::Watching {
@@ -195,31 +207,27 @@ impl RemoteScreen {
                 stats,
                 ..
             } = &peer.screen
-            && sid == &track.sid
+            && sid == id
         {
             return Self::Watching {
-                startup: if track.muted {
+                startup: if paused {
                     FirstFrame::Waiting
                 } else {
                     *startup
                 },
                 sid: sid.clone(),
-                paused: track.muted,
+                paused,
                 frames: frames.clone(),
                 audio,
                 volume: *volume,
-                quality: if track.muted {
-                    quality.paused()
-                } else {
-                    *quality
-                },
-                stats: if track.muted { None } else { *stats },
+                quality: if paused { quality.paused() } else { *quality },
+                stats: if paused { None } else { *stats },
             };
         }
         Self::Available {
-            sid: track.sid.clone(),
+            sid: id.into(),
             audio,
-            paused: track.muted,
+            paused,
         }
     }
 }
@@ -268,8 +276,11 @@ impl Roster {
             {
                 // A fresh SFU subscription supplies a keyframe when the
                 // decoder rejoins a screen already in progress.
-                if !paused && !startup.refreshing() {
-                    tracks.push(sid.clone());
+                if !paused
+                    && !startup.refreshing()
+                    && let Some(video) = self.catalog.video(sid)
+                {
+                    tracks.push(video.to_owned());
                 }
                 tracks.extend(audio.iter().cloned());
             }
@@ -336,7 +347,10 @@ impl Roster {
                     startup,
                     paused: false,
                     ..
-                } if !startup.refreshing() => Some((peer.sid.clone(), sid.clone(), frames.clone())),
+                } if !startup.refreshing() => self
+                    .catalog
+                    .video(sid)
+                    .map(|video| (peer.sid.clone(), video.to_owned(), frames.clone())),
                 _ => None,
             })
             .collect()
@@ -494,6 +508,7 @@ mod tests {
     #[test]
     fn replacing_a_watch_cancels_its_timer_without_advancing_the_other_screen() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -531,6 +546,7 @@ mod tests {
     #[test]
     fn stalled_start_refreshes_only_video_and_pause_cancels_the_pending_return() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -604,6 +620,7 @@ mod tests {
     #[test]
     fn brief_pause_keeps_the_watch_slot_but_restarts_quality_recovery() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -661,6 +678,7 @@ mod tests {
     #[test]
     fn a_stalled_decoder_cannot_upgrade_on_lossless_packets_alone() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -689,6 +707,7 @@ mod tests {
     fn automatic_layer_requests_are_scoped_to_each_current_publication() {
         use super::super::Out;
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -754,6 +773,7 @@ mod tests {
     #[test]
     fn late_display_audio_follows_only_the_watched_video_and_keeps_its_level() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -805,6 +825,7 @@ mod tests {
     #[test]
     fn a_source_without_sound_leaves_a_muted_track_that_viewers_take_for_none() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -836,6 +857,7 @@ mod tests {
     #[test]
     fn two_view_limit_and_late_stop_cannot_retire_a_reopened_screen() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };

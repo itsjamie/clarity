@@ -1,5 +1,6 @@
 import type { Room } from 'livekit-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ScreenChannel } from './screen-channel';
 import { SharePublisher } from './share-publisher';
 
 afterEach(() => {
@@ -55,7 +56,8 @@ function setup(width = 1920, height = 1080) {
     return Promise.resolve(made);
   });
   const unpublishTrack = vi.fn().mockResolvedValue(undefined);
-  const publisher = new SharePublisher({ localParticipant: { publishTrack, unpublishTrack } } as unknown as Room, vi.fn());
+  const localParticipant = { publishTrack, unpublishTrack, on: vi.fn(), off: vi.fn() };
+  const publisher = new SharePublisher({ localParticipant } as unknown as Room, vi.fn());
   /** Opens the picker and decides later. */
   const pick = (audio = false) => {
     let choose!: (chosen?: ReturnType<typeof source>) => void;
@@ -71,6 +73,72 @@ function setup(width = 1920, height = 1080) {
 }
 
 describe('sharing a screen', () => {
+  it('announces only metadata, preserves quality options and retires the ID on Stop', async () => {
+    const { publisher, pick, video, sound, publishTrack } = setup();
+    const share = vi.fn<ScreenChannel['share']>();
+    publisher.screens = { share } as unknown as ScreenChannel;
+    const first = pick(true);
+    first.choose(source(video, sound));
+    await first.done;
+    const screen = share.mock.calls[0]![0]!;
+    expect(screen).toMatchObject({ paused: false, video, audio: sound, settings: { simulcast: true } });
+    publisher.pause(true);
+    expect(share).toHaveBeenLastCalledWith(expect.objectContaining({ id: screen.id, paused: true }));
+    const next = pick();
+    next.choose();
+    await next.done;
+    expect(share).toHaveBeenLastCalledWith(expect.objectContaining({ id: screen.id, paused: false }));
+    publisher.stop();
+    expect(share).toHaveBeenLastCalledWith();
+    const restart = pick();
+    restart.choose();
+    await restart.done;
+    expect(share.mock.calls.at(-1)?.[0]?.id).not.toBe(screen.id);
+    expect(publishTrack).not.toHaveBeenCalled();
+    publisher.dispose();
+  });
+
+  it('a screen needs a watch for both picture and sound, even after unpausing', async () => {
+    const { publisher, publishTrack, video, sound } = setup();
+    const publish = publishTrack.getMockImplementation()!;
+    const sender = () => ({ replaceTrack: vi.fn().mockResolvedValue(undefined), getParameters: () => ({ encodings: [] }) });
+    const picture = sender();
+    const audio = sender();
+    publishTrack.mockImplementation(async raw => {
+      const publication = await publish(raw);
+      Object.assign(publication.track, { sender: raw === video ? picture : audio });
+      return { ...publication, trackSid: raw === video ? 'screen' : 'sound' };
+    });
+    const watch = (trackSid: string, enabled: boolean) => publisher.subscription({
+      trackSid, subscribedCodecs: [{ qualities: [{ enabled }] }], subscribedQualities: [],
+    });
+    const sent = (visible: boolean, audible: boolean) => {
+      expect(picture.replaceTrack).toHaveBeenLastCalledWith(visible ? video : null);
+      expect(audio.replaceTrack).toHaveBeenLastCalledWith(audible ? sound : null);
+    };
+
+    await publisher.start('text', true);
+    sent(false, false);
+    watch('sound', true);
+    sent(false, false);
+    watch('screen', true);
+    sent(true, true);
+    publisher.shareSound(false);
+    sent(true, false);
+    publisher.pause(true);
+    sent(false, false);
+    watch('screen', false);
+    publisher.pause(false);
+    publisher.shareSound(true);
+    sent(false, false);
+    watch('screen', true);
+    sent(true, true);
+    publisher.subscription(); // The last other participant left.
+    sent(false, false);
+    expect(video.stop).not.toHaveBeenCalled();
+    expect(sound.stop).not.toHaveBeenCalled();
+  });
+
   it('retires a late display grant before it can publish', async () => {
     const { publisher, video, sound, publishTrack } = setup();
     const pending = publisher.start('text', true);
@@ -498,12 +566,12 @@ describe('the layers of a shared screen', () => {
 
   it.each([
     ['motion', 640, 360], ['text', 640, 360],
-  ] as const)('keeps the default smaller layer for %s at %ix%i', async (profile, width, height) => {
+  ] as const)('announces %s at %ix%i on older servers without sending a first frame', async (profile, width, height) => {
     const fake = setup(width, height);
     const video = await published(fake, profile);
     expect(video.contentHint).toBe(profile);
     expect(fake.publishTrack).toHaveBeenCalledWith(video, expect.objectContaining({
-      simulcast: true, screenShareSimulcastLayers: undefined,
+      simulcast: false, screenShareSimulcastLayers: undefined,
     }));
   });
 });

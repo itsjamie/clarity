@@ -1,5 +1,6 @@
 import { Track, VideoQuality, type Room, type RemoteTrack, type RemoteTrackPublication } from 'livekit-client';
 import { isExcludedVideoCodec } from '@/lib/webrtc/codec-capability-service';
+import type { ScreenChannel } from './screen-channel';
 import { adapt, interval, type Counters, type ShareQuality } from './share-quality-machine';
 import { viewing, type Viewing } from './share-view-machine';
 import { VoicePlayback } from './voice-playback';
@@ -10,13 +11,20 @@ type Monitor = {
   stats?: ReturnType<typeof interval> & { width?: number; height?: number };
 };
 
-function screens(room: Room) {
+function screens(room: Room, channel?: ScreenChannel) {
   return [...room.remoteParticipants.values()].flatMap(person => {
+    const { identity } = person;
+    const offer = channel?.offer(identity);
     const publications = [...person.trackPublications.values()];
     const video = publications.find(p => p.kind === Track.Kind.Video &&
-      p.source === Track.Source.ScreenShare && !isExcludedVideoCodec(p.mimeType));
+      p.source === Track.Source.ScreenShare && !isExcludedVideoCodec(p.mimeType) &&
+      (offer ? p.trackName === 'clarity-screen-' + offer.id : !channel || !p.trackName?.startsWith('clarity-screen-')));
     const audio = publications.find(p => p.kind === Track.Kind.Audio && p.source === Track.Source.ScreenShareAudio);
-    return video ? [{ id: video.trackSid, identity: person.identity, video, audio }] : [];
+    if (!offer && !video) return [];
+    const id = offer ? identity + '/' + offer.id : video!.trackSid;
+    const paused = offer ? offer.kind === 'paused' : video!.isMuted;
+    const hasAudio = offer ? offer.sound : !!audio && (!audio.isMuted || paused);
+    return [{ id, identity, video, audio: hasAudio ? audio : undefined, paused, hasAudio }];
   });
 }
 
@@ -24,6 +32,8 @@ function screens(room: Room) {
  * display audio publication with each explicitly selected video. */
 export class ShareViewer {
   readonly audio: VoicePlayback;
+  screens?: ScreenChannel;
+  readonly #ids = new Map<RemoteTrackPublication, string>();
   readonly #room: Room;
   readonly #monitors = new Map<RemoteTrackPublication, Monitor>();
   #microphones = new Map<MediaStreamTrack, { period: symbol; counters: Counters }>();
@@ -40,30 +50,29 @@ export class ShareViewer {
   get snapshot() {
     const ids = this.#state.kind === 'watching' ? this.#state.ids : [];
     const place = ({ id }: { id: string }) => ids.includes(id) ? ids.indexOf(id) : ids.length;
-    return screens(this.#room).sort((a, b) => place(a) - place(b)).map(({ id, identity, video, audio }) => {
-      const watching = this.#requested.has(video);
+    return screens(this.#room, this.screens).sort((a, b) => place(a) - place(b)).map(({ id, identity, video, paused, hasAudio }) => {
+      const watching = ids.includes(id);
+      const monitor = video && this.#monitors.get(video);
       return {
-        id, identity, watching, paused: video.isMuted,
-        // After a change to a source without sound, only the sound stays muted.
-        hasAudio: !!audio && (!audio.isMuted || video.isMuted),
-        track: watching ? video.videoTrack?.mediaStreamTrack : undefined,
+        id, identity, watching, paused, hasAudio,
+        track: watching ? video?.videoTrack?.mediaStreamTrack : undefined,
         volume: this.audio.settings(id).volume,
-        quality: this.#monitors.get(video)?.quality ?? { kind: 'auto' as const },
-        stats: video.isMuted ? undefined : this.#monitors.get(video)?.stats,
+        quality: monitor?.quality ?? { kind: 'auto' as const },
+        stats: paused ? undefined : monitor?.stats,
       };
     });
   }
 
   quality(id: string, choice: 'auto' | 'saving') {
     for (const [publication, monitor] of this.#monitors) {
-      if (publication.trackSid === id) this.#apply(publication, monitor, { kind: choice });
+      if (this.#ids.get(publication) === id) this.#apply(publication, monitor, { kind: choice });
     }
   }
 
   volume(id: string, volume: number, deafened: boolean) {
     this.audio.update(id, { volume }, deafened);
     for (const [publication, video] of this.#requested) {
-      if (video.trackSid === id) this.#routeSound(publication, video);
+      if (this.#ids.get(video) === id) this.#routeSound(publication, video);
     }
   }
 
@@ -73,10 +82,11 @@ export class ShareViewer {
     if (publication.source !== Track.Source.ScreenShareAudio) return;
     // Video and sound mute events may arrive separately. Retire the
     // local sink before asking the relay to stop forwarding sound.
+    const id = this.#ids.get(video)!;
     if (video.isMuted && publication.track) this.audio.detach(publication.track);
-    const enabled = !video.isMuted && this.audio.settings(video.trackSid).volume > 0;
+    const enabled = !video.isMuted && this.audio.settings(id).volume > 0;
     if (publication.isEnabled !== enabled) publication.setEnabled(enabled);
-    if (!video.isMuted && publication.track) this.audio.attach(publication.track, video.trackSid);
+    if (!video.isMuted && publication.track) this.audio.attach(publication.track, id);
   }
 
   #apply(publication: RemoteTrackPublication, monitor: Monitor, event: Parameters<typeof adapt>[1]) {
@@ -147,18 +157,21 @@ export class ShareViewer {
   }
 
   watch(id: string, enable: boolean, instead?: string) {
+    const before = this.#state;
     this.#state = viewing(this.#state, enable
-      ? { kind: 'watch', id, instead, available: screens(this.#room).map(s => s.id) }
+      ? { kind: 'watch', id, instead, available: screens(this.#room, this.screens).map(s => s.id) }
       : { kind: 'stop', id });
-    this.sync();
+    this.sync(before);
   }
 
-  sync() {
-    const roster = screens(this.#room);
+  sync(before = this.#state) {
+    const roster = screens(this.#room, this.screens);
     this.#state = viewing(this.#state, { kind: 'roster', available: roster.map(s => s.id) });
+    if (before !== this.#state) this.screens?.select(this.#state.kind === 'watching' ? this.#state.ids : []);
     const next = new Map<RemoteTrackPublication, RemoteTrackPublication>();
     for (const { video, audio, id } of roster) {
-      if (this.#state.kind !== 'watching' || !this.#state.ids.includes(id)) continue;
+      if (!video || this.#state.kind !== 'watching' || !this.#state.ids.includes(id)) continue;
+      this.#ids.set(video, id);
       next.set(video, video);
       if (audio) next.set(audio, video);
       const monitor = this.#monitors.get(video);
@@ -174,6 +187,7 @@ export class ShareViewer {
     for (const [publication, video] of previous) {
       if (next.get(publication) === video) continue;
       this.#monitors.delete(publication);
+      this.#ids.delete(publication);
       if (publication.track) this.audio.detach(publication.track);
       if (!next.has(publication)) publication.setSubscribed(false);
     }
@@ -193,6 +207,7 @@ export class ShareViewer {
     this.#state = viewing(this.#state, { kind: 'leave' });
     this.#requested.clear();
     this.#monitors.clear();
+    this.#ids.clear();
     this.#microphones.clear();
     this.audio.clear();
   }

@@ -7,6 +7,8 @@ pub(crate) mod invitation;
 mod media_socket;
 mod metadata;
 mod roster;
+mod screen_demand;
+pub(crate) mod screen_socket;
 pub mod snapshot;
 mod store;
 mod voice;

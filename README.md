@@ -68,7 +68,7 @@ System audio is included only when the browser and selected source provide it. G
 A server can also host private groups of up to 32 friends, in the browser and in the desktop app:
 
 - **Text channels and direct messages** with replies, mentions, reactions, GIFs, pictures, voice messages, videos and recordings of your screen.
-- **Voice channels** in which several people can share their screens at once. Everybody joins muted. They need a [LiveKit server](docs/VOICE-LAB.md#opt-in-clarity-integration) of your own.
+- **Voice channels** in which several people can share their screens at once. Everybody joins muted. A screen and its sound start uploading when someone chooses **Watch** and stop when the last viewer stops or leaves. The presenter can still see the local preview. Voice channels need a [LiveKit server](docs/VOICE-LAB.md#opt-in-clarity-integration) of your own.
 - **Getting in with a link.** An invitation works once, for one person. A QR code links your other devices.
 
 Groups are off until the operator [turns them on](docs/GROUPS.md#first-group). The operator can read what is written there and open the files.

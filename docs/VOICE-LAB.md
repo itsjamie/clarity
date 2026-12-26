@@ -128,6 +128,21 @@ scenario each get their own server so earlier loopback connections
 cannot exhaust their connection allowance.
 The benchmark's standalone SDK download is unnecessary for this test.
 
+### Screen uploads
+
+The private voice cases count outbound RTP bytes and live senders with
+the microphone muted. They check an idle share, an idle window change,
+Watch, Stop, rewatch, departure and two viewers sharing one upload.
+The tests also omit the screen ticket for a viewer or both clients to
+exercise compatibility with earlier versions. Current clients can choose
+a browser screen on the authenticated `/api/v1/voice/screens` socket before
+its first video publication. The video and its sound still use LiveKit.
+An older viewer needs a single video encoding to discover the screen
+through SDP without a first frame. Multiple quality layers are available
+when the share starts with current clients. The voice overlay and the lab
+set `video.dynacast_pause_delay` to 100 ms so native publishers receive
+the final unsubscribe promptly.
+
 ### Relay process restart
 
 From `web/`, run `node scripts/test-voice.mjs --restart` without other

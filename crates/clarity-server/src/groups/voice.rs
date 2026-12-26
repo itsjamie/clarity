@@ -1,5 +1,6 @@
 //! Private LiveKit admission. Only the SQLite worker grants or changes
 //! membership. The proxy consumes an issued ticket exactly once.
+use super::screen_socket::{Access, Connection, LegacyViewer, ScreenRoom};
 use super::store::Store;
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -61,6 +62,8 @@ pub(super) struct Location {
 
 struct Seat {
     ticket: Admission,
+    access: Access,
+    media: ScreenRoom,
     session: Session,
     stop: CancellationToken,
     signer: [u8; 32],
@@ -241,16 +244,39 @@ impl Voice {
             .is_ok_and(|v| v == json!({"rooms":[]}) || v == json!({}))
     }
 
-    pub(super) fn authorize(&self, token: &str) -> Option<CancellationToken> {
+    pub(super) fn attach(&self, ticket: &str) -> Option<Connection> {
+        let digest = Sha256::digest(ticket).into();
+        let mut seats = self.0.seats.lock().expect("voice seats");
+        seats.iter_mut().find_map(|(id, seat)| {
+            if !seat.active()
+                || !matches!(seat.ticket, Admission::Issued { until, .. } if Instant::now() < until)
+            {
+                return None;
+            }
+            let rx = seat.access.claim(&digest, &seat.stop)?;
+            Some(Connection {
+                id: id.to_string(),
+                room: seat.media.clone(),
+                stop: seat.stop.clone(),
+                rx,
+            })
+        })
+    }
+
+    pub(super) fn authorize(
+        &self,
+        token: &str,
+    ) -> Option<(CancellationToken, Option<LegacyViewer>)> {
         let hash = Sha256::digest(token).into();
         let mut seats = self.0.seats.lock().expect("voice seats");
-        seats.values_mut().find_map(|s| {
+        seats.iter_mut().find_map(|(id, s)| {
             (!s.session.end.is_cancelled()
                 && !s.stop.is_cancelled()
                 && s.ticket.claim(&hash, Instant::now()))
             .then(|| {
+                let legacy = s.media.enter(*id, &mut s.access);
                 self.0.changes.notify();
-                s.stop.clone()
+                (s.stop.clone(), legacy)
             })
         })
     }
@@ -350,14 +376,14 @@ impl Voice {
         // the lock through insertion so an eviction cannot finish and erase
         // the last evidence of a retired room while signing the ticket.
         let mut seats = self.0.seats.lock().expect("voice seats");
-        let room = {
+        let (room, media) = {
             let live = seats.values().find(|s| s.active() && s.command == command);
             match live {
                 Some(s) if seats.values().any(|x| x.room == s.room && !x.active()) => {
                     return Err(GroupError::Unavailable);
                 }
-                Some(s) => s.room.clone(),
-                None => Uuid::new_v4().to_string(),
+                Some(s) => (s.room.clone(), s.media.clone()),
+                None => (Uuid::new_v4().to_string(), ScreenRoom::default()),
             }
         };
         let token = self.sign(json!({
@@ -368,7 +394,9 @@ impl Voice {
                 "canPublishData": false, "canUpdateOwnMetadata": false
             }
         }));
+        let screen_ticket = Uuid::new_v4().to_string();
         let reply = GroupReply::VoiceJoined {
+            screen_ticket: Some(screen_ticket.clone()),
             ice: Some(ice),
             server_timestamp: Some(crate::presence_ws::now_string()),
             group_id: group_id.clone(),
@@ -378,6 +406,8 @@ impl Voice {
         let stop = CancellationToken::new();
         let until = Instant::now() + Duration::from_secs(30);
         let seat = Seat {
+            access: Access::new(&screen_ticket),
+            media: media.clone(),
             ticket: Admission::Issued {
                 digest: Sha256::digest(token).into(),
                 until,
@@ -442,6 +472,7 @@ impl Voice {
                 .get(&id)
                 .is_some_and(|s| matches!(s.ticket, Admission::Connected));
             if claimed {
+                media.leave(id);
                 voice.0.changes.notify();
             }
             let removed = !claimed || voice.remove(&room, id).await;

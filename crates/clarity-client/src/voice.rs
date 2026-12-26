@@ -30,11 +30,14 @@ use tokio_tungstenite::{
 use tracing::instrument::WithSubscriber;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+mod audience;
 mod audio;
 mod recovery;
+mod screen_channel;
 use crate::session_guard::Sample;
 pub use recovery::VoiceEnd;
 use recovery::{Failure, Recovery};
+use screen_channel::{Catalog, Control};
 type Result<T> = std::result::Result<T, Failure>;
 const LOST: Failure = Failure::Transport;
 const INVALID: Failure = Failure::Stop("unexpected voice signal");
@@ -132,6 +135,7 @@ impl std::fmt::Debug for VoicePeer {
 }
 
 struct Roster {
+    catalog: Catalog,
     local: String,
     peers: std::collections::BTreeMap<String, (VoicePeer, Vec<String>)>,
 }
@@ -152,6 +156,7 @@ impl Roster {
                 continue;
             }
             if participant.state() == lk::participant_info::State::Disconnected {
+                self.catalog.leave(sid);
                 self.peers.remove(sid);
             } else if let Some(code) = clarity_protocol::code::normalize(&participant.name)
                 && (self.peers.len() < 128 || self.peers.contains_key(sid))
@@ -171,7 +176,11 @@ impl Roster {
                         subscribe.push(track.clone());
                     }
                 }
-                let screen = RemoteScreen::update(self.peer(sid), &code, &participant.tracks);
+                let screen = self.catalog.update(
+                    &participant,
+                    self.peers.get(sid).map(|(peer, _)| peer),
+                    &code,
+                );
                 self.peers.insert(
                     sid.clone(),
                     (
@@ -785,6 +794,7 @@ async fn run(
     };
     let GroupReply::VoiceJoined {
         token,
+        screen_ticket,
         ice: Some(ice),
         group_id: g,
         channel_id: c,
@@ -796,6 +806,7 @@ async fn run(
     if g != group_id || c != channel_id {
         return Err(INVALID);
     }
+    let screen_url = url.clone();
     url.set_path("/api/v1/voice/rtc");
     url.set_query(None);
     url.query_pairs_mut()
@@ -806,6 +817,10 @@ async fn run(
     req.headers_mut()
         .insert(ORIGIN, origin.parse().map_err(|_| INVALID)?);
     let connected = async {
+        let control = match screen_ticket {
+            Some(ticket) => Some(Control::open(screen_url, &origin, ticket).await?),
+            None => None,
+        };
         let (mut socket, _) = timeout(WAIT, tokio_tungstenite::connect_async(req))
             .await
             .map_err(|_| LOST)?
@@ -831,8 +846,20 @@ async fn run(
             .client_configuration
             .is_some_and(|c| c.force_relay() == lk::ClientConfigSetting::Enabled)
             || (output == VoiceOutput::Test && std::env::var_os("CLARITY_VOICE_RELAY").is_some());
+        let local = join.participant.ok_or(INVALID)?;
+        if control
+            .as_ref()
+            .is_some_and(|c| c.identity != local.identity)
+        {
+            return Err(INVALID);
+        }
         let mut roster = Roster {
-            local: join.participant.ok_or(INVALID)?.sid,
+            catalog: if control.is_some() {
+                Catalog::current()
+            } else {
+                Catalog::Legacy
+            },
+            local: local.sid,
             peers: Default::default(),
         };
         subscriptions(&mut socket, roster.update(join.other_participants), true).await?;
@@ -842,7 +869,7 @@ async fn run(
             ice,
             (devices, output, lease),
             events,
-            roster,
+            (roster, control),
             &groups,
             force_relay,
         )
@@ -1266,6 +1293,7 @@ enum Input {
     Publisher(VoiceTxEvent),
     Subscriber(VoiceRxEvent),
     Signal(Box<In>),
+    Offers(Vec<clarity_protocol::ScreenOffer>),
 }
 
 /// Follow the person's choice and what is connected, in the speakers and in the
@@ -1331,7 +1359,7 @@ async fn drive(
         tokio::sync::OwnedMutexGuard<()>,
     ),
     events: &Events<impl Fn() + Sync>,
-    mut roster: Roster,
+    (mut roster, mut control): (Roster, Option<Control>),
     groups: &GroupSession,
     force_relay: bool,
 ) -> Result<()> {
@@ -1344,6 +1372,7 @@ async fn drive(
     let (port, mut commands) = mpsc::unbounded_channel();
     let mut call = Call::<Box<Sender>>::Joining(Instant::now() + WAIT);
     let mut share = Share::Idle;
+    let mut audience = audience::Audience::default();
     let mut heartbeat = Heartbeat::default();
     let mut feedback = tokio::time::interval(Duration::from_secs(2));
     feedback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1351,6 +1380,7 @@ async fn drive(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut woke = Instant::now();
     loop {
+        audience.reconcile(share.video_sid(), !roster.peers.is_empty());
         heartbeat.extend(woke.elapsed());
         let input = tokio::select! {
             _ = ping.tick() => Input::Tick,
@@ -1369,9 +1399,16 @@ async fn drive(
             opened = share.opened() => Input::Opened(Box::new(opened)),
             event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
             signal = receive(socket) => Input::Signal(Box::new(signal?)),
+            screens = Control::update(&mut control) => Input::Offers(screens?),
         };
         woke = Instant::now();
         match input {
+            Input::Offers(screens) => {
+                let prior = roster.screen_tracks();
+                roster.offers(screens);
+                roster.reconcile_screens(socket, &receiver, prior).await?;
+                events.emit(VoiceEvent::Roster(roster.snapshot()));
+            }
             Input::Opened(opened) => match *opened {
                 share::Opened::First(result) => {
                     let status = share.announce(socket, result).await?;
@@ -1379,7 +1416,8 @@ async fn drive(
                 }
                 share::Opened::Next(source) => {
                     let media = &call.sender()?.media;
-                    if !share.change(socket, media, source).await? {
+                    let watched = audience.watching(share.video_sid());
+                    if !share.change(socket, media, source, watched).await? {
                         events.emit(VoiceEvent::ShareNotice(ShareNotice::NotChanged));
                     }
                     events.emit(VoiceEvent::Sharing(share.status()));
@@ -1431,8 +1469,9 @@ async fn drive(
                     events.emit(VoiceEvent::Sharing(share.status()));
                 }
                 VoiceCommand::PauseShare(paused) => {
+                    let watched = audience.watching(share.video_sid());
                     if let Some((tracks, track)) = share.pause(paused) {
-                        track.pause(paused);
+                        track.pause(paused || !watched);
                         for request in tracks.mutes(paused) {
                             send(socket, request).await?;
                         }
@@ -1586,10 +1625,13 @@ async fn drive(
                 VoiceCommand::Watch { peer, enable } => {
                     let prior = roster.screen_tracks();
                     if let Some(sid) = roster.watch(&peer, enable) {
+                        if let Some(control) = &mut control {
+                            control.select(&roster).await?;
+                        }
                         roster.reconcile_screens(socket, &receiver, prior).await?;
-                        if enable {
+                        if enable && let Some(video) = roster.catalog.video(&sid) {
                             // The SFU can remember a cap after unsubscribing.
-                            send(socket, ScreenQuality::Auto.request(sid)).await?;
+                            send(socket, ScreenQuality::Auto.request(video.into())).await?;
                         }
                         events.emit(VoiceEvent::Roster(roster.snapshot()));
                     }
@@ -1770,6 +1812,12 @@ async fn drive(
                 In::PongResp(response) => {
                     heartbeat.pong(Instant::now(), response.last_ping_timestamp)
                 }
+                In::SubscribedQualityUpdate(update) => {
+                    if !roster.peers.is_empty() {
+                        audience.feedback(share.video_sid(), &update);
+                        audience.apply(&share);
+                    }
+                }
                 In::Update(update) => {
                     for p in &update.participants {
                         if p.state() == lk::participant_info::State::Disconnected {
@@ -1778,6 +1826,10 @@ async fn drive(
                     }
                     let prior = roster.screen_tracks();
                     let microphones = roster.update(update.participants);
+                    if roster.peers.is_empty() {
+                        audience.reconcile(share.video_sid(), false);
+                        audience.apply(&share);
+                    }
                     roster.reconcile_screens(socket, &receiver, prior).await?;
                     subscriptions(socket, microphones, true).await?;
                     let peers = roster.snapshot();
@@ -1821,9 +1873,11 @@ async fn drive(
                     }
                     sender.media.answer(&answer.sdp).await.map_err(|_| "publisher answer rejected")?;
                     if screen {
+                        let watched = audience.watching(share.video_sid());
                         if let Some(tx) = share.answered()? {
                             share.remove(socket, &sender.media, tx, None).await?;
                         } else if let Share::Live(_, tx) = &mut share {
+                            tx.pause(!watched);
                             tx.begin();
                         } else if matches!(share, Share::Waiting(_)) {
                             share.start(&sender.media)?;
@@ -2044,6 +2098,7 @@ mod tests {
         use lk::TrackSource::{Microphone, ScreenShare, ScreenShareAudio};
         use lk::TrackType::{Audio, Video};
         let fresh = || Roster {
+            catalog: Default::default(),
             local: "me".into(),
             peers: Default::default(),
         };
@@ -2123,6 +2178,7 @@ mod tests {
         }
         playback.remember(&VoiceCommand::Deafen(true));
         let roster = Roster {
+            catalog: Default::default(),
             local: "me".into(),
             peers: [alice, peer("b", "dan"), peer("d", "cara")]
                 .into_iter()

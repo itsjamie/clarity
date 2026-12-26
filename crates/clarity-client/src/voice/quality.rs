@@ -82,9 +82,10 @@ impl Roster {
                     ..
                 } if !startup.refreshing()
                     && *quality != ScreenQuality::Auto
-                    && !prior.contains(sid) =>
+                    && let Some(video) = self.catalog.video(sid)
+                    && !prior.iter().any(|id| id == video) =>
                 {
-                    Some(quality.request(sid.clone()))
+                    Some(quality.request(video.into()))
                 }
                 _ => None,
             })
@@ -109,7 +110,10 @@ impl Roster {
             } else {
                 ScreenQuality::Auto
             };
-            return Some(quality.request(sid.clone()));
+            return self
+                .catalog
+                .video(sid)
+                .map(|video| quality.request(video.into()));
         }
         None
     }
@@ -134,15 +138,18 @@ impl Roster {
             else {
                 continue;
             };
+            let Some(video) = self.catalog.video(sid) else {
+                continue;
+            };
             let next = readings
                 .iter()
-                .find_map(|(id, sample)| (!*paused && id == sid).then_some(*sample));
+                .find_map(|(id, sample)| (!*paused && id == video).then_some(*sample));
             let decision = quality.sample(speech, next);
             let progress = startup.sample(next, now);
             changed |= progress != *startup;
             *startup = progress;
             if decision.layer() != quality.layer() {
-                requests.push(decision.request(sid.clone()));
+                requests.push(decision.request(video.into()));
             }
             changed |= next != *stats || decision != *quality;
             *stats = next;

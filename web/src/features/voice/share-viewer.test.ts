@@ -1,5 +1,6 @@
 import { Track, VideoQuality, type Room } from 'livekit-client';
 import { expect, it, vi } from 'vitest';
+import type { ScreenChannel } from './screen-channel';
 import { ShareViewer } from './share-viewer';
 
 function screen(id: string) {
@@ -252,4 +253,36 @@ it.each([true, false])('ignores speech loss across a playback change (initially 
   for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
   viewer.sampler(audiblePeriod)!(report(4, [0, 0, 30]));
   for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+});
+
+it('watches an offer before media exists, ignores stale publications and withdraws both selections', () => {
+  const tracks = new Map<string, unknown>();
+  const room = { remoteParticipants: new Map([['alice', { identity: 'alice', trackPublications: tracks }]]) } as unknown as Room;
+  const viewer = new ShareViewer(room, vi.fn());
+  const offer = vi.fn<ScreenChannel['offer']>(() => ({ kind: 'live', id: 'one', sound: true }));
+  const select = vi.fn();
+  viewer.screens = { offer, select } as unknown as ScreenChannel;
+  viewer.watch('alice/one', true);
+  expect(select).toHaveBeenCalledWith(['alice/one']);
+  expect(viewer.snapshot[0]).toMatchObject({ id: 'alice/one', watching: true, hasAudio: true, track: undefined });
+  const old = { ...screen('old'), trackName: 'clarity-screen-ended' };
+  tracks.set('old', old);
+  viewer.sync();
+  expect(old.setSubscribed).not.toHaveBeenCalled();
+  const video = { ...screen('video'), trackName: 'clarity-screen-one' };
+  tracks.set('video', video);
+  viewer.sync();
+  expect(video.setSubscribed).toHaveBeenCalledWith(true);
+  viewer.quality('alice/one', 'saving');
+  expect(video.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+  viewer.volume('alice/one', 25, false);
+  offer.mockReturnValue({ kind: 'paused', id: 'one', sound: true });
+  viewer.sync();
+  expect(viewer.snapshot[0]).toMatchObject({ watching: true, volume: 25, paused: true });
+  expect(select).toHaveBeenCalledOnce();
+  offer.mockReturnValue(undefined);
+  viewer.sync();
+  expect(video.setSubscribed).toHaveBeenLastCalledWith(false);
+  expect(select).toHaveBeenLastCalledWith([]);
+  expect(viewer.snapshot).toEqual([]);
 });

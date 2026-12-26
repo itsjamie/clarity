@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ScreenEvent",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "const": "welcome"
+        }
+      },
+      "required": [
+        "kind",
+        "identity"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "update"
+        },
+        "screens": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScreenOffer"
+          }
+        },
+        "upload": {
+          "$ref": "#/$defs/ScreenUpload"
+        }
+      },
+      "required": [
+        "kind",
+        "screens",
+        "upload"
+      ]
+    }
+  ],
+  "$defs": {
+    "CallScreen": {
+      "description": "A screen ID survives a pause and an in-place source change. Stopping\nretires the ID and all its viewers. Only live screens carry media.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "off"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "live"
+            },
+            "sound": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "sound"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "paused"
+            },
+            "sound": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "sound"
+          ]
+        }
+      ]
+    },
+    "ScreenOffer": {
+      "type": "object",
+      "properties": {
+        "publisher": {
+          "type": "string"
+        },
+        "screen": {
+          "$ref": "#/$defs/CallScreen"
+        }
+      },
+      "required": [
+        "publisher",
+        "screen"
+      ]
+    },
+    "ScreenUpload": {
+      "description": "Sending requires a live share and at least one viewer. Announced keeps a\ndiscoverable, detached video sender for viewers using LiveKit only.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "off"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "announced"
+            },
+            "paused": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "paused"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "sending"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        }
+      ]
+    }
+  }
+}

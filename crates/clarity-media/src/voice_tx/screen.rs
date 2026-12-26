@@ -277,8 +277,8 @@ struct Track {
 impl ScreenSender {
     /// Release the first RTP packets only once the SFU accepts this share.
     pub fn begin(&mut self) {
-        // The first packet is already downstream of the valve. Keep it
-        // blocked until unlink if the publisher retired during negotiation.
+        // The first packet is held before the valve. If the caller
+        // paused an unwatched share, the valve discards it too.
         let gate = self.publisher.gate.lock().expect("microphone gate");
         if *gate == CaptureGate::Failed {
             return;
@@ -302,7 +302,7 @@ impl ScreenSender {
 
     /// Send this source instead. None when its sound came with a new track,
     /// which still has to be offered.
-    fn change(&mut self, next: ScreenSource) -> Option<SoundChange> {
+    fn change(&mut self, next: ScreenSource, watched: bool) -> Option<SoundChange> {
         if let Some(encoder) = self.video.branch.bin.by_name("encoder") {
             self.publisher.rate_screen(self.codec, &encoder, next.kbps);
         }
@@ -325,7 +325,7 @@ impl ScreenSender {
         // The grant of a source outlives its capture.
         self._grant = next.grant;
         self.loss = Mutex::new(next.loss);
-        self.pause(false);
+        self.pause(!watched);
         change
     }
 
@@ -355,7 +355,11 @@ impl Drop for ScreenSender {
 impl Track {
     fn begin(&mut self) {
         if let Some(id) = self.block.take() {
-            self.branch.bin.static_pad("src").unwrap().remove_probe(id);
+            self.branch
+                .gate
+                .static_pad("sink")
+                .unwrap()
+                .remove_probe(id);
         }
     }
 
@@ -773,7 +777,12 @@ impl VoicePublisher {
             .ok_or(ERROR)?;
         // On a reused pad webrtcbin can forward the new SSRC immediately.
         // Keep caps flowing for SDP but hold media until the remote answer.
-        let block = output
+        // Hold the startup packet upstream of the valve, so an idle
+        // negotiation can finish without releasing even one packet.
+        let block = branch
+            .gate
+            .static_pad("sink")
+            .ok_or(ERROR)?
             .add_probe(
                 gst::PadProbeType::BLOCK
                     | gst::PadProbeType::BUFFER
@@ -812,13 +821,14 @@ impl VoicePublisher {
 
     /// Show another source to the people who watch, on the tracks they have.
     /// The one before it has stopped when this returns, and a paused share
-    /// goes on. `next` was opened for the tracks of this share.
+    /// goes on only if watched. `next` was opened for these tracks.
     pub async fn change_screen(
         &self,
         screen: &mut ScreenSender,
         next: ScreenSource,
+        watched: bool,
     ) -> Result<SoundChange, String> {
-        match screen.change(next) {
+        match screen.change(next, watched) {
             Some(change) => Ok(change),
             None => Ok(SoundChange::Added(self.offer().await?)),
         }
@@ -1007,7 +1017,10 @@ mod tests {
                 .unwrap();
             shows(&sink, (320, 180)).await;
             let before = capture(&screen.video);
-            let change = publisher.change_screen(&mut screen, next).await.unwrap();
+            let change = publisher
+                .change_screen(&mut screen, next, true)
+                .await
+                .unwrap();
             assert_eq!(change, SoundChange::None);
             assert_eq!(before.current_state(), gst::State::Null);
             shows(&sink, (640, 360)).await;
@@ -1024,7 +1037,10 @@ mod tests {
                 .await
                 .unwrap();
             assert!(screen.video.branch.gate.property::<bool>("drop"));
-            let change = publisher.change_screen(&mut screen, next).await.unwrap();
+            let change = publisher
+                .change_screen(&mut screen, next, true)
+                .await
+                .unwrap();
             assert_eq!(change, SoundChange::None);
             assert!(!screen.video.branch.gate.property::<bool>("drop"));
             shows(&sink, (320, 180)).await;
@@ -1142,7 +1158,10 @@ mod tests {
         assert!(!screen.lost());
 
         let source = next(&screen, true).await;
-        let change = publisher.change_screen(&mut screen, source).await.unwrap();
+        let change = publisher
+            .change_screen(&mut screen, source, true)
+            .await
+            .unwrap();
         let SoundChange::Added(offer) = change else {
             panic!("the first sound needs a track");
         };
@@ -1175,14 +1194,20 @@ mod tests {
         assert!(packets().await > 5);
 
         let source = next(&screen, false).await;
-        let change = publisher.change_screen(&mut screen, source).await.unwrap();
+        let change = publisher
+            .change_screen(&mut screen, source, true)
+            .await
+            .unwrap();
         assert_eq!(change, SoundChange::Silent);
         assert_eq!(first.current_state(), gst::State::Null);
         assert_eq!(packets().await, 0);
         assert!(!screen.lost());
 
         let source = next(&screen, true).await;
-        let change = publisher.change_screen(&mut screen, source).await.unwrap();
+        let change = publisher
+            .change_screen(&mut screen, source, true)
+            .await
+            .unwrap();
         assert_eq!(change, SoundChange::Heard);
         assert!(packets().await > 5);
         assert!(!screen.lost());
@@ -1315,6 +1340,78 @@ mod tests {
         .await
         .unwrap();
         (publisher, viewer)
+    }
+
+    /// Count RTP at the input to the server
+    /// transport. A negotiated track and a running capture alone say
+    /// nothing about how many packets leave the publisher.
+    #[tokio::test]
+    async fn unwatched_screen_and_its_sound_send_no_rtp_to_the_server() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn packets(track: &Track) -> Arc<AtomicUsize> {
+            let count = Arc::new(AtomicUsize::new(0));
+            let sent = count.clone();
+            track
+                .pad
+                .add_probe(
+                    gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                    move |_, _| {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        gst::PadProbeReturn::Ok
+                    },
+                )
+                .unwrap();
+            count
+        }
+
+        let (publisher, viewer) = connected_pair().await;
+        let encoder = ScreenEncoding::Vp8.prepare(false).await.unwrap();
+        let (mut screen, offer) = publisher
+            .start_screen(pattern(320, 180), Some("test-tone".into()), encoder)
+            .await
+            .unwrap();
+        let video = packets(&screen.video);
+        let sound = packets(screen.sound.as_ref().unwrap());
+        let sent = || (video.load(Ordering::Relaxed), sound.load(Ordering::Relaxed));
+        exchange(&publisher, &viewer, &offer).await;
+        screen.pause(true);
+        screen.begin();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(sent(), (0, 0));
+        let next = publisher
+            .next_screen(
+                pattern(640, 360),
+                Some("test-tone".into()),
+                false,
+                screen.tracks(),
+            )
+            .await
+            .unwrap();
+        let changed = publisher
+            .change_screen(&mut screen, next, false)
+            .await
+            .unwrap();
+        assert_eq!(changed, SoundChange::Heard);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(sent(), (0, 0));
+        for _ in 0..2 {
+            let before = sent();
+            screen.pause(false);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while sent().0 == before.0 || sent().1 == before.1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            screen.pause(true);
+            // Let a packet already inside a streaming callback finish.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let stopped = sent();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(sent(), stopped);
+        }
     }
 
     #[tokio::test]

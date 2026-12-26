@@ -102,6 +102,11 @@ fn export_protocol() -> Result<()> {
         GroupReply::decl(),
         GroupResult::decl(),
         GroupResponse::decl(),
+        clarity_protocol::CallScreen::decl(),
+        clarity_protocol::ScreenOffer::decl(),
+        clarity_protocol::ScreenUpload::decl(),
+        clarity_protocol::ScreenRequest::decl(),
+        clarity_protocol::ScreenEvent::decl(),
         clarity_protocol::GifSearch::decl(),
         clarity_protocol::Gif::decl(),
         clarity_protocol::GifPage::decl(),
@@ -125,6 +130,7 @@ fn export_protocol() -> Result<()> {
     write_schema::<clarity_protocol::FileResponse>(&root, "file-response.schema.json")?;
     write_schema::<GroupRequest>(&root, "group-request.schema.json")?;
     write_schema::<GroupResponse>(&root, "group-response.schema.json")?;
+    write_schema::<clarity_protocol::ScreenEvent>(&root, "screen-event.schema.json")?;
     write_schema::<clarity_protocol::GifSearch>(&root, "gif-search.schema.json")?;
     write_schema::<clarity_protocol::GifPage>(&root, "gif-page.schema.json")?;
     write_schema::<clarity_protocol::InvitationRequest>(&root, "invitation-request.schema.json")?;

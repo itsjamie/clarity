@@ -1479,10 +1479,10 @@ mod tests {
             Ok((claims["video"]["room"].as_str().unwrap().to_owned(), token))
         };
         let (old, owner) = join(&db, 1).unwrap();
-        let lease = hub.authorize(&owner).unwrap();
+        let (lease, _) = hub.authorize(&owner).unwrap();
         let (room, guest) = join(&db, 2).unwrap();
         assert_eq!(room, old);
-        let revoked = hub.authorize(&guest).unwrap();
+        let (revoked, _) = hub.authorize(&guest).unwrap();
         db.act(
             1,
             Ban {
@@ -1562,7 +1562,7 @@ mod tests {
         assert_eq!(renew(&db, &session), Err(GroupError::Forbidden));
         assert!(hub.authorize("unexpected").is_none());
         assert!(hub.roster().is_empty(), "unclaimed seats stay private");
-        let lease = hub.authorize(&token).unwrap();
+        let (lease, _) = hub.authorize(&token).unwrap();
         assert_eq!(hub.roster()[&identity(2)].signer, [3; 32]);
         assert_eq!(renew(&db, &Session::new()), Err(GroupError::Forbidden));
         assert_eq!(

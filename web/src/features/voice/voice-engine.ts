@@ -1,6 +1,6 @@
 import { ClientConfigSetting } from '@livekit/protocol';
 import {
-  LogLevel, Room, RoomEvent, Track, isRemoteTrack, setLogLevel,
+  EngineEvent, LogLevel, Room, RoomEvent, Track, isRemoteTrack, setLogLevel,
   type LocalTrackPublication, type Participant, type RemoteParticipant, type RemoteTrackPublication,
 } from 'livekit-client';
 import type { IceConfiguration } from '@/generated/protocol';
@@ -11,6 +11,7 @@ import { voicePath, type VoicePath } from './voice-path';
 import { VoicePlayback, type Settings } from './voice-playback';
 import { VoicePreferences } from './voice-preferences';
 
+import { ScreenChannel } from './screen-channel';
 import { SharePublisher, type ShareSnapshot } from './share-publisher';
 import { ShareViewer } from './share-viewer';
 
@@ -40,7 +41,7 @@ export type VoiceSnapshot = {
 };
 
 type Session = {
-  publisher: SharePublisher; viewer: ShareViewer;
+  publisher: SharePublisher; viewer: ShareViewer; screens?: ScreenChannel;
   id: symbol; path: VoicePath; room: Room; cancel: AbortController;
   // A single SFU publication belongs to this grant. Capture tracks are
   // disposable and always stop synchronously when permission is withdrawn.
@@ -141,7 +142,7 @@ export class VoiceEngine {
   }
 
   /** `back` says that this continues a call after a lost connection. */
-  async join(url: string, token: string, ice?: IceConfiguration, back = false): Promise<void> {
+  async join(url: string, token: string, ice?: IceConfiguration, back = false, screenTicket?: string): Promise<void> {
     if (this.#session) void this.leave();
     setLogLevel(LogLevel.silent);
     const room = new Room({ reconnectPolicy: { nextRetryDelayInMs: () => null } });
@@ -161,6 +162,16 @@ export class VoiceEngine {
       const cancelled = new Promise<void>((resolve) => {
         session.cancel.signal.addEventListener('abort', () => resolve(), { once: true });
       });
+      if (screenTicket) {
+        const screens = new ScreenChannel(url, screenTicket, room, () => {
+          if (this.#session !== session) return;
+          viewer.sync();
+          changed();
+        }, () => this.#fail(session));
+        session.screens = publisher.screens = viewer.screens = screens;
+        await Promise.race([screens.ready, cancelled]);
+        if (this.#session !== session) return;
+      }
       const connect = room.connect(url, token, {
         autoSubscribe: false, maxRetries: 0,
         ...(ice && { rtcConfig: { iceServers: toRtcIceServers(ice) } }),
@@ -170,6 +181,10 @@ export class VoiceEngine {
         });
       await Promise.race([connect, cancelled]);
       if (this.#session !== session) return;
+      if (session.screens && room.localParticipant.identity !== session.screens.identity) return this.#fail(session);
+      if (!session.screens) room.engine.on(EngineEvent.SubscribedQualityUpdate, update => {
+        if (this.#session === session && room.remoteParticipants.size) publisher.subscription(update);
+      });
       const { initial } = this.#preferences;
       this.#state = transition(this.#state, { kind: 'connected', session: session.id,
         initial: initial.kind === 'reconnected' && !back ? { kind: 'muted', mode: initial.mode } : initial });
@@ -246,7 +261,10 @@ export class VoiceEngine {
         participant.trackPublications.forEach(subscribe);
         changed();
       })
-      .on(RoomEvent.ParticipantDisconnected, changed)
+      .on(RoomEvent.ParticipantDisconnected, () => {
+        if (this.#session === session && !room.remoteParticipants.size) session.publisher.subscription();
+        changed();
+      })
       .on(RoomEvent.TrackPublished, (publication) => {
         if (this.#session === session) subscribe(publication);
         changed();
@@ -301,6 +319,7 @@ export class VoiceEngine {
     session?.cancel.abort();
     session?.publisher.dispose();
     session?.viewer.dispose();
+    session?.screens?.close();
     this.#stop(session);
     this.#playback.clear();
     this.#emit();

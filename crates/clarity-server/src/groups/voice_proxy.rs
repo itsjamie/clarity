@@ -1,6 +1,7 @@
 //! The public voice endpoint terminates both WebSockets. Never forward
 //! client headers, log handshake errors (they may contain a JWT), or expose
 //! the SFU's RPC routes. The group lease controls the entire socket lifetime.
+use super::{screen_demand::LegacyEvent, screen_socket::LegacyViewer};
 use crate::{
     AppConfig, AppState,
     app::{AppError, validate_origin},
@@ -121,7 +122,7 @@ pub(crate) async fn upgrade(
     let (token, url) = destination(&uri, voice.address()).ok_or_else(denied)?;
     let handshake = state.sockets.reserve(false)?;
     let admission = state.lifecycle.admit().await.ok_or_else(denied)?;
-    let revoked = voice.authorize(&token).ok_or_else(denied)?;
+    let (revoked, legacy) = voice.authorize(&token).ok_or_else(denied)?;
     let revoke_on_drop = revoked.clone().drop_guard();
     drop(admission);
     let size = state.config.websocket_max_message_bytes.min(262_144);
@@ -133,8 +134,8 @@ pub(crate) async fn upgrade(
             let _permit = handshake.authenticated();
             // Tungstenite traces the complete client handshake and payloads.
             // Suppress those records even when the operator enables trace.
-            let forward =
-                relay(socket, url, size, &state.config).with_subscriber(tracing::Dispatch::none());
+            let forward = relay(socket, url, size, &state.config, legacy)
+                .with_subscriber(tracing::Dispatch::none());
             tokio::select! {
                 biased;
                 _ = revoked.cancelled() => {},
@@ -144,7 +145,13 @@ pub(crate) async fn upgrade(
         }))
 }
 
-async fn relay(mut client: WebSocket, url: Url, size: usize, config: &AppConfig) -> Option<()> {
+async fn relay(
+    mut client: WebSocket,
+    url: Url,
+    size: usize,
+    config: &AppConfig,
+    legacy: Option<LegacyViewer>,
+) -> Option<()> {
     let limits = WebSocketConfig::default()
         .max_message_size(Some(size))
         .max_frame_size(Some(size));
@@ -174,7 +181,12 @@ async fn relay(mut client: WebSocket, url: Url, size: usize, config: &AppConfig)
                     return None;
                 }
                 match incoming?.ok()? {
-                    Message::Binary(data) => timeout(wait, server.send(Signal::Binary(data))).await.ok()?.ok()?,
+                    Message::Binary(data) => {
+                        if let Some(viewer) = &legacy && let Some(event) = LegacyEvent::from_viewer(&data) {
+                            viewer.observe(event);
+                        }
+                        timeout(wait, server.send(Signal::Binary(data))).await.ok()?.ok()?;
+                    }
                     Message::Ping(_) | Message::Pong(_) => {},
                     _ => return None,
                 }
@@ -182,7 +194,12 @@ async fn relay(mut client: WebSocket, url: Url, size: usize, config: &AppConfig)
             incoming = server.next() => {
                 server_deadline = Instant::now() + idle;
                 match incoming?.ok()? {
-                    Signal::Binary(data) => timeout(wait, client.send(Message::Binary(data))).await.ok()?.ok()?,
+                    Signal::Binary(data) => {
+                        if let Some(viewer) = &legacy && let Some(event) = LegacyEvent::from_server(&data) {
+                            viewer.observe(event);
+                        }
+                        timeout(wait, client.send(Message::Binary(data))).await.ok()?.ok()?;
+                    }
                     Signal::Ping(_) | Signal::Pong(_) => {},
                     _ => return None,
                 }
@@ -209,7 +226,14 @@ mod tests {
             "/rtc",
             axum::routing::get(move |ws: WebSocketUpgrade| async move {
                 ws.on_upgrade(move |socket| async move {
-                    relay(socket, upstream, 1024, &AppConfig::from_env().unwrap()).await;
+                    relay(
+                        socket,
+                        upstream,
+                        1024,
+                        &AppConfig::from_env().unwrap(),
+                        None,
+                    )
+                    .await;
                 })
             }),
         );

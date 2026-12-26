@@ -1,5 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import { afterLoss, notSharing, transition, wants, type ShareEvent, type ShareState } from './share-publisher-machine';
+import { afterLoss, audience, notSharing, transition, wants, type ShareEvent, type ShareState } from './share-publisher-machine';
+
+describe('screen demand', () => {
+  const waiting = { kind: 'unwatched' } as const;
+  const watching = { kind: 'watching', id: 'screen' } as const;
+  const update = (enabled: boolean) => ({
+    trackSid: 'screen', subscribedCodecs: [{ qualities: [{ enabled: false }] }, { qualities: [{ enabled }] }],
+    subscribedQualities: [{ enabled: false }],
+  });
+
+  it('opens for any subscribed layer and stops on the last layer or an empty room', () => {
+    expect(audience(waiting, 'screen', update(false))).toEqual(waiting);
+    expect(audience(waiting, 'screen', update(true))).toEqual(watching);
+    expect(audience(watching, 'screen', update(false))).toEqual(waiting);
+    expect(audience(watching)).toEqual(waiting);
+  });
+
+  it('remembers early legacy feedback and ignores stale and audio SIDs', () => {
+    const old = { ...update(false), subscribedCodecs: [], subscribedQualities: [{ enabled: true }] };
+    expect(audience(waiting, undefined, old)).toEqual(watching);
+    expect(audience(waiting, 'another', old)).toBe(waiting);
+    expect(audience(watching, 'screen', { ...update(false), trackSid: 'audio' })).toBe(watching);
+  });
+});
 
 describe('share publisher machine', () => {
   const ticket = Symbol();
