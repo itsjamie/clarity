@@ -42,8 +42,8 @@ check() {
   grep -Fq 'test result: ok. 1 passed;' "$root/result"
 }
 check "$media" voice_devices::tests::enumerated_endpoints_round_trip_without_starting_capture
-check "$client" voice::audio::tests::named_voice_routes_survive_preflight_and_repeat_scans
-check "$client" voice::audio::tests::losing_a_named_pulse_route_stops_the_call_and_blocks_stale_rejoin
+check "$client" voice::audio::tests::named_voice_routes_are_found_by_repeat_looks
+check "$client" voice::audio::tests::losing_a_named_pulse_route_never_uses_another_and_finds_it_again
 
 # Neither selected endpoint is the default. Only the named source has a tone.
 # Feed a paced signal. PulseAudio's sine source can deliver multi-second bursts.
@@ -55,4 +55,4 @@ pactl load-module module-null-sink sink_name=clarity_selected_out rate=48000 >/d
 pactl set-default-source clarity_default_in
 pactl set-default-sink clarity_default_out
 check "$media" voice_devices::pulse::named_voice_reaches_only_the_selected_sink_and_respects_mute
-check "$media" voice_devices::pulse::echo_reference_mix_reaches_only_the_selected_sink_and_respects_mute
+check "$media" voice_devices::pulse::a_running_call_moves_to_the_devices_that_are_chosen_next

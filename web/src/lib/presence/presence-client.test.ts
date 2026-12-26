@@ -1,4 +1,4 @@
-import type { FriendPresence, HostedRoom, PresenceServerMessage } from '@/generated/protocol';
+import type { FriendPresence, HostedRoom, PresenceServerMessage, SharedName } from '@/generated/protocol';
 import { PROTOCOL_VERSION } from '@/config/environment';
 import { PresenceClient, type PresenceIdentity } from './presence-client';
 
@@ -50,10 +50,12 @@ describe('presence client', () => {
     expect(client.getSnapshot().friends).toEqual([friend('clr-JOYG-7DSO', false, 120)]);
 
     // Incoming friend requests arrive as a replace-set message.
-    socket.receive(requests(['clr-RQGM-C6QE']));
-    expect(client.getSnapshot().requests).toEqual(['clr-RQGM-C6QE']);
+    const names = [{ code: 'clr-RQGM-C6QE', name: 'Dan' }];
+    socket.receive(requests(['clr-RQGM-C6QE'], names));
+    expect(client.getSnapshot()).toMatchObject({ requests: ['clr-RQGM-C6QE'], names });
     socket.receive(requests([]));
     expect(client.getSnapshot().requests).toEqual([]);
+    expect(client.getSnapshot().names).toBeUndefined();
   });
 
   it('reconnects with backoff and replays subscription and announcement', async () => {
@@ -85,6 +87,43 @@ describe('presence client', () => {
       const types = socket.sent.map((raw) => (JSON.parse(raw) as { type: string }).type);
       expect(types).toEqual(['presence:hello', 'presence:subscribe']);
       expect(client.getSnapshot().status).toBe('ready');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tells friends a name at once, again after a reconnect, and never twice', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const client = new PresenceClient({
+        url: 'ws://example.test/api/v1/presence',
+        identity: fakeIdentity(),
+        webSocketFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket as unknown as WebSocket;
+        },
+      });
+      const told = (socket: FakeWebSocket) => socket.sent.map((raw) => JSON.parse(raw) as { type: string; codes: string[]; name?: string })
+        .filter(({ type }) => type === 'presence:subscribe').map(({ codes, name }) => [codes.length, name]);
+      client.connect();
+      sockets[0]!.open();
+      sockets[0]!.receive(ready('clr-SELF-CODE'));
+      // Nobody asked for a name yet, so the server keeps the one it has.
+      expect(told(sockets[0]!)).toEqual([[0, undefined]]);
+      client.setName('Mara');
+      client.setName('Mara');
+      client.setContacts(['clr-JOYG-7DSO']);
+      client.setName('');
+      expect(told(sockets[0]!).slice(1)).toEqual([[0, 'Mara'], [1, 'Mara'], [1, '']]);
+
+      sockets[0]!.finishClose();
+      client.setName('Mara K');
+      await vi.advanceTimersByTimeAsync(20_000);
+      sockets[1]!.open();
+      sockets[1]!.receive(ready('clr-SELF-CODE'));
+      expect(told(sockets[1]!)).toEqual([[1, 'Mara K']]);
     } finally {
       vi.useRealTimers();
     }
@@ -236,12 +275,13 @@ function update(friend: FriendPresence): PresenceServerMessage {
   };
 }
 
-function requests(codes: string[]): PresenceServerMessage {
+function requests(codes: string[], names?: SharedName[]): PresenceServerMessage {
   return {
     type: 'presence:requests',
     protocolVersion: PROTOCOL_VERSION,
     serverTimestamp: 'now',
     codes,
+    names,
   };
 }
 

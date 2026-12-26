@@ -95,6 +95,10 @@ def history_limit(env):
     return int(limit)
 
 proposed = history_limit(app["environment"])
+# Lowering this removes nothing, so there is no need to compare it.
+media = app["environment"].get("GROUPS_MEDIA_MB", "1024")
+if not isinstance(media, str) or not re.fullmatch(r"[0-9]{1,5}", media) or int(media) > 16384:
+    sys.exit("Expected 0 to 16384 MB for voice messages and videos")
 if sys.argv[2]:
     if app.get("network_mode") != "none" or app.get("restart") != "no":
         sys.exit("Recovery requires disabled networking and automatic restarts")

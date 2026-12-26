@@ -1,3 +1,4 @@
+use clarity_protocol::links::only_link;
 use secrecy::SecretString;
 use url::Url;
 
@@ -62,6 +63,22 @@ pub fn parse_invitation(input: &str) -> Result<Invitation, InvitationError> {
     })
 }
 
+/// The link of a room in what somebody pasted, by the rules of [`only_link`]. A
+/// message can go on right behind the secret, which the server makes of letters,
+/// digits, `-` and `_`.
+pub fn find_invitation(text: &str) -> Option<(String, Invitation)> {
+    let link = only_link(text, |scheme, address| {
+        let (page, rest) = address.split_once('#')?;
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')));
+        let (secret, behind) = rest.split_at(end.unwrap_or(rest.len()));
+        let link = format!("{scheme}://{page}#{secret}");
+        let whole = !page.contains(char::is_whitespace) && parse_invitation(&link).is_ok();
+        whole.then_some((link, behind))
+    })?;
+    let invitation = parse_invitation(&link).ok()?;
+    Some((link, invitation))
+}
+
 #[cfg(test)]
 mod tests {
     use secrecy::ExposeSecret;
@@ -86,6 +103,37 @@ mod tests {
         let invitation = parse_invitation("http://127.0.0.1:5173/r/room#secret").unwrap();
         assert_eq!(invitation.signaling_url, "ws://127.0.0.1:5173/api/v1/ws");
         assert_eq!(invitation.origin, "http://127.0.0.1:5173");
+    }
+
+    #[test]
+    fn finds_the_invitation_in_a_whole_message() {
+        const LINK: &str = "https://share.example.com/r/a-1_b?access=public#S3cr-3t_";
+        for text in [
+            LINK.to_owned(),
+            format!(" {LINK}\r\n"),
+            format!("Come and watch: {LINK} See you #soon!"),
+            format!("Movie night ({LINK})."),
+            format!("[Movie night]({LINK})"),
+            format!("[{LINK}]({LINK})"),
+            format!("{LINK}?utm_source=chat"),
+            format!("Our page is https://example.org/r/one and here you get in:\n{LINK}"),
+            LINK.replace("https://", ""),
+        ] {
+            let (link, invitation) = find_invitation(&text).expect(&text);
+            assert_eq!(link, LINK, "{text}");
+            assert_eq!(invitation.room_id, "a-1_b");
+            assert_eq!(invitation.secret.expose_secret(), "S3cr-3t_");
+        }
+        for text in [
+            "".to_owned(),
+            "Come and watch".to_owned(),
+            // The secret is missing, and belongs to something else.
+            "https://share.example.com/r/one and then #general".to_owned(),
+            format!("{LINK} {}", LINK.replace("a-1_b", "other")),
+            format!("https://example.org/login?next={LINK}"),
+        ] {
+            assert!(find_invitation(&text).is_none(), "{text}");
+        }
     }
 
     #[test]

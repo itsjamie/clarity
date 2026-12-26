@@ -121,4 +121,9 @@ impl CaptureStream {
     pub fn restore_token(&self) -> Option<&str> {
         self.restore_token.as_deref()
     }
+
+    /// Always true: the compositor itself ends the stream of what is gone.
+    pub(crate) fn is_live(&self) -> bool {
+        true
+    }
 }

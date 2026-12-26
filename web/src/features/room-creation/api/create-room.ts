@@ -8,23 +8,23 @@ export interface CreateRoomInput {
   allowedFriendCodes?: string[];
 }
 
-export async function createRoom(input: CreateRoomInput): Promise<CreateRoomResponse> {
-  const response = await fetch('/api/v1/rooms', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    credentials: 'same-origin',
-    cache: 'no-store',
-    body: JSON.stringify(input),
-  });
-  if (!response.ok) {
-    const fallback = 'The room could not be created.';
-    try {
-      const error = (await response.json()) as ApiError;
-      throw new Error(error.message || fallback);
-    } catch (error) {
-      if (error instanceof Error && error.message !== fallback) throw error;
-      throw new Error(fallback);
-    }
+/** Throws an error whose message can be shown, also when the signal ends it. */
+export async function createRoom(input: CreateRoomInput, signal: AbortSignal): Promise<CreateRoomResponse> {
+  let response: Response;
+  try {
+    response = await fetch('/api/v1/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal,
+      body: JSON.stringify(input),
+    });
+  } catch {
+    throw new Error('Can’t reach the server. Check your connection and try again.');
   }
-  return (await response.json()) as CreateRoomResponse;
+  // A proxy in front of the server may answer with a page of its own.
+  const body: unknown = await response.json().catch(() => undefined);
+  if (response.ok && body) return body as CreateRoomResponse;
+  throw new Error((body as Partial<ApiError> | undefined)?.message || 'The room could not be created. Try again.');
 }

@@ -90,7 +90,8 @@ webrtcbin, separate Opus publisher and subscriber transports and the
 same Clarity proxy as the browser. This avoids an additional native
 WebRTC runtime. Native calls require a subscriber-primary SFU.
 If the SFU mandates relay-only transport, both GStreamer peers use TURN.
-Joining a desktop room and joining voice are mutually exclusive pending call exclusion tests.
+Joining a desktop room and joining voice are mutually exclusive. The desktop
+asks before one ends the other.
 
 Clarity must authorize each join and reconnect for a specific voice
 channel, account, signing key and current membership. Keep SFU credentials
@@ -119,11 +120,12 @@ roster while the real relay still admits the caller. It requires capture
 to stop within five seconds, before releasing the delayed request.
 Restoring the actual roster must send exactly one leave and keep the
 microphone closed. A separate ban test exercises real server eviction.
-It disables traces and video recordings. The default lab uses separate
-Playwright invocations for group management and chat, direct messages,
-voice calls and the ten-profile scenario. Each run launches a fresh
-Clarity server, so earlier loopback connections cannot consume the
-allowance needed for repeated DM reloads or the ten callers.
+It disables traces and video recordings. The default lab splits group
+management and chat across eight sequential Playwright runs. Each gets
+a fresh database so the shared creator stays within the 16-group limit
+even when tests retry. Direct messages, voice calls and the ten-profile
+scenario each get their own server so earlier loopback connections
+cannot exhaust their connection allowance.
 The benchmark's standalone SDK download is unnecessary for this test.
 
 ### Relay process restart
@@ -186,7 +188,7 @@ chat, audio and moving video. The test pauses the viewer's JavaScript
 during a post. After resuming it zooms to 160% and checks that a message
 below the visible screen stays unread until zooming out reveals it.
 It then searches, checks screen pixels and frame
-progress, and verifies expanded playback and return to the call.
+progress, and verifies full screen and return to the call.
 
 Install full Chromium with `pnpm exec playwright install chromium` in
 `web/`. The viewer uses a synthetic microphone without the fake permission
@@ -204,7 +206,7 @@ and screen audio playing, the test pauses one element and rejects its
 first restart. A tap must restore both streams without calling play on
 the healthy element. The test also removes the selected microphone from
 the device list and checks that choosing the system default stays muted
-until explicit unmute. It disconnects media while expanded and checks
+until explicit unmute. It disconnects media in full screen and checks
 muted recovery and touch cancellation. The viewer checks for live
 microphone tracks when focus moves to a text field, a control consumes
 key-up, Space drives the talk button, and touch is cancelled with V held.
@@ -220,7 +222,7 @@ recording friend codes, URLs, screenshots of private chat or raw audio.
    Switch between speaker and headphones. Check that mute and deafen
    remain effective across the switch.
 2. Search chat and preview an image. Watch a desktop share in both
-   orientations, expand it and return. Check on-screen keyboard overlap
+   orientations, open it in full screen and return. Check on-screen keyboard overlap
    and that the leave button remains reachable.
 3. Hold to talk and switch apps. Confirm the other participant hears no
    further speech. Return, lock the device briefly and reopen. Repeat
@@ -240,7 +242,7 @@ second keeps playing, exits and checks both videos and voice. It opens
 the replacement again and verifies automatic closure when the presenter
 leaves. At 640 by 360 one viewer requests the lower layer on the first
 screen, checks decoded dimensions and statistics, checks full size on the
-second screen, then restores Auto.
+second screen, then turns **Save bandwidth** off again.
 
 The ordinary local run also selects a Chromium audio output and checks
 nine voices and one screen audio track on that device. It hides outputs
@@ -262,13 +264,13 @@ uses browser frame callbacks and scrolls the video into view to avoid
 background rendering suppression. These thresholds describe this synthetic
 check only. Manual saving on HD Text requests a 225 kbps, 5 fps layer
 at up to 1080p. The test checks the readout, repeats the glyph comparison
-and restores Auto. It then requests 540p on Motion and verifies that
+and turns **Save bandwidth** off. It then requests 540p on Motion and verifies that
 Text stays at 1080p. HD Motion budgets 200 kbps and up to 24 fps at
 half width and height. These encoder limits exclude audio, retransmits
 and transport overhead. Real desktop legibility, sustained gaming load and
 WAN loss still need separate measurements.
 
-The standalone quality run also alternates Save bandwidth and Auto
+The standalone quality run also turns **Save bandwidth** on and off
 four times on the original connection. Each switch has 15 seconds to
 reach 1–6 fps or 8–12 fps respectively at 1080p with glyph fidelity
 above 0.80. These ranges apply to the moving 10 fps Text fixture.
@@ -863,7 +865,8 @@ For a local manual test, enable [groups](GROUPS.md) and set
 `127.0.0.1:17880`), `VOICE_API_KEY` to the issuer and
 `VOICE_API_SECRET` to its matching random secret of at least 32 bytes.
 Keep these out of frontend builds. Leave the address unset to disable
-voice and deny microphone use through Permissions-Policy. Use localhost
+voice. With `GROUPS_MEDIA_MB=0` as well, Permissions-Policy denies the
+microphone. Use localhost
 or HTTPS. The browser requires explicit microphone permission to speak.
 
 Keep the LiveKit HTTP, WebSocket and admin API listener on loopback
@@ -913,13 +916,16 @@ measure generated noise and tone levels. The signal tests skip when the
 plugin is absent. Check for both printed RMS measurements before claiming
 processing coverage. These tests cannot assess real speech quality.
 
-When the live mixer and WebRTC echo probe are available, the native peer
+When the WebRTC echo probe is available, the native peer
 also enables echo cancellation. The production graph uses one 48 kHz
-mono playback mix and a named probe in the same pipeline as the gated
+stereo playback mix and a named probe in the same pipeline as the gated
 microphone bin, following the [GStreamer webrtcdsp requirements](https://gstreamer.freedesktop.org/documentation/webrtcdsp/webrtcdsp.html).
-Run `cargo test -p clarity-media --lib echo_` for the synthetic
-Opus loopback, final sink silence, capture error routing and retry. The
+Run `cargo test -p clarity-media --lib voice_rx::tests` for the synthetic
+Opus loopback, final sink silence and speakers that change or fail. The
 ten-source test checks ten tones on one local mixer and pad removal.
+`voice_tx::tests` covers a microphone that fails to start or is lost, and
+`cargo test -p clarity-client --lib voice::worker_test` runs a whole call
+against a stand-in media server on 127.0.0.1 while devices come and go.
 The full gaming trial still requires ten separate clients.
 
 For a separate real-time signal measurement run
@@ -967,7 +973,8 @@ it requests fresh TURN credentials for a screen-first publisher.
 The lab starts with Motion on Auto, forces VP8 for Text, then returns
 to Auto with zero microphone energy. It repeats Motion with an active
 microphone, then starts and stops two shares with a separate 880 Hz Opus
-track. Each stop must remove the viewer and the Watch button.
+track. That tone plays on the left only, and the browser must hear it at least
+20 dB louder there. Each stop must remove the viewer and the Watch button.
 Chromium matches the live video track to its inbound RTP
 statistics and checks the actual decoded codec for each share.
 Set `CLARITY_EXPECT_AV1=1` on a hardware runner to require AV1
@@ -1028,6 +1035,8 @@ pointer events to the desktop share controls in an offscreen egui
 context. It verifies that both apps are playing, the simulated call
 is excluded and the music app is offered. Before clicking, it filters
 the lists to the test app and its own window, identified by process ID.
+Opening the picker also makes small still pictures of what is on the desktop.
+They stay in the memory of the peer until the picker closes.
 The normal capture and admission checks run again before publication.
 Chromium checks for 880 Hz music above -55 dB and at least 24 dB above
 the excluded 1520 Hz tone before pause and after resume. Muting the
@@ -1222,14 +1231,14 @@ bash scripts/test-linux-voice-devices.sh "$media" "$client"
 The script starts a server with only virtual devices on a private Unix
 socket. It verifies the monitor is excluded, then removes and restores
 an explicitly selected input and output in turn. A different default
-remains available throughout. The test substitutes a pending future for
-the call so the real device guard can cancel it without dialing or
-capturing sound.
+remains available throughout. The devices of a call must say that the
+selected one is gone, never use the default instead, and find it again.
+Nothing dials or captures sound.
 
 The next two tests send a paced 400 Hz tone from a named virtual input
 through the native publisher, WebRTC, Opus decoder and named PulseAudio
-output. One uses direct playback and the other uses the echo reference
-mixer. Independent `parec` readers measure both sink monitors at 16 kHz
+output. One keeps its devices and the other changes both while the call
+runs. Independent `parec` readers measure both sink monitors at 16 kHz
 without saving samples. The selected output must produce 50 consecutive
 20 ms frames at the expected level for each phase. The absolute peak in
 signed 16-bit PCM must exceed 1,000 after unmute and each restore, and
@@ -1240,10 +1249,12 @@ do not measure intelligibility, acoustic echo suppression or WAN latency.
 
 For a hardware check, select a headset by name, join a private test
 channel and have a consenting peer verify speech and silence. Unplug
-the headset during a held push-to-talk press and verify silence, release
-of the shortcut and the device warning. Reconnect it, refresh the picker
-and rejoin. Confirm the remote peer hears nothing before a new unmute.
-Repeat with the output removed while listening and with input removed
+the headset during a held push-to-talk press. The call must go on, the peer
+must hear nothing more, and the page must say that neither the speakers nor
+the microphone work. Reconnect it. The speakers must play again by
+themselves within a few seconds, and the peer must hear nothing before a new
+unmute or key press. Repeat with the output removed while listening, with
+another device chosen while the first is gone, and with input removed
 during network recovery. Record the OS, driver, observed delay and
 whether any other microphone or speaker became active. System default
 routing is controlled by the OS and needs separate testing.

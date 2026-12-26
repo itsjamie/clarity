@@ -57,6 +57,33 @@
       ]
     },
     {
+      "description": "The answer for a message with media. Its chunks follow. Access is\nchecked on the way, and an Error takes the place of the next chunk\nwhen it has ended.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/MediaKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "media"
+        }
+      },
+      "required": [
+        "type",
+        "kind",
+        "name",
+        "size"
+      ]
+    },
+    {
       "type": "object",
       "properties": {
         "error": {
@@ -92,7 +119,17 @@
         "limitReached",
         "invalidInvite",
         "unavailable",
-        "rateLimited"
+        "rateLimited",
+        "busy",
+        "accountFull",
+        "serverFull"
+      ]
+    },
+    "MediaKind": {
+      "type": "string",
+      "enum": [
+        "voice",
+        "video"
       ]
     }
   }

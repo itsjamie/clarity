@@ -119,6 +119,8 @@ deliberate pruning, verify the snapshot first, then prefix only the
 `CLARITY_CONFIRM_HISTORY_REDUCTION=3000:1000`, substituting the exact
 current and proposed limits. Keep this confirmation out of the saved
 environment. Raising the limit later cannot recover pruned history.
+It also stops at a `GROUPS_MEDIA_MB` that is not a number from 0 to 16384,
+because the new server would not start with it. A lower one removes nothing.
 
 ```bash
 stack=(--env-file .env -f deploy/compose.yaml -f deploy/release.yaml)

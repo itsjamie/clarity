@@ -1,6 +1,7 @@
 use super::{tests::peer, *};
 use crate::groups::group_voice::roster;
-use std::time::Instant;
+use clarity_identity::Contacts;
+use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
@@ -14,8 +15,12 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::EventLoopBuilderExtX11;
 
+/// Of the window that this test opens for the screen of "orange".
+const TITLE: &str = "orange's screen";
+
 #[cfg(target_os = "linux")]
 mod x11 {
+    use super::TITLE;
     use x11rb::{
         connection::Connection,
         protocol::xproto::{
@@ -56,7 +61,7 @@ mod x11 {
                 .unwrap()
                 .reply()
                 .unwrap();
-            if title.value == b"Clarity | Shared screen"
+            if title.value == TITLE.as_bytes()
                 && conn
                     .get_window_attributes(window)
                     .unwrap()
@@ -110,7 +115,7 @@ fn visible_screen() -> Option<HWND> {
         unsafe {
             let n = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32);
             if IsWindowVisible(window) != 0
-                && String::from_utf16_lossy(&title[..n as usize]) == "Clarity | Shared screen"
+                && String::from_utf16_lossy(&title[..n as usize]) == TITLE
             {
                 *(output as *mut HWND) = window;
                 return 0;
@@ -137,10 +142,16 @@ fn request_close(window: HWND) {
     assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
 }
 
+#[derive(Debug, PartialEq)]
+enum Shown {
+    InWindow,
+    OnStage,
+}
+
 struct Gallery {
     rows: Vec<Peer>,
     start: Instant,
-    events: std::sync::mpsc::Sender<(Placement, [egui::TextureId; 2])>,
+    events: std::sync::mpsc::Sender<(Shown, [egui::TextureId; 2])>,
     close_at: Option<Instant>,
 }
 
@@ -150,7 +161,7 @@ impl eframe::App for Gallery {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        let inline = self.rows[0].display.placement == Placement::Inline;
+        let on_stage = self.rows[0].display.placement == Placement::Stage;
         for (i, row) in self.rows.iter().enumerate() {
             let RemoteScreen::Watching { frames, .. } = &row.member.screen else {
                 unreachable!()
@@ -160,37 +171,35 @@ impl eframe::App for Gallery {
             } else {
                 [32, 128, 255, 255]
             };
-            *frames.lock().unwrap() = Some(clarity_client::VideoFrame {
+            frames.put(clarity_client::VideoFrame {
                 width: 16,
                 height: 9,
-                data: color.repeat(16 * 9),
+                data: color.repeat(16 * 9).into(),
             });
         }
-        assert_eq!(
-            gallery(ui, &mut self.rows, |_| panic!("unexpected command")),
-            Some(2)
-        );
+        take_pictures(ui.ctx(), &mut self.rows);
+        let contacts = Contacts::default();
+        let names = Names::new(&contacts, &[]);
+        let act = show_windows(ui.ctx(), &Palette::clarity(), names, &mut self.rows, &[]);
+        assert_eq!(act, None, "nobody clicked anything");
         let textures = [0, 1].map(|index| {
             let row = &self.rows[index];
             let RemoteScreen::Watching { frames, .. } = &row.member.screen else {
                 unreachable!()
             };
-            assert!(
-                frames.lock().unwrap().is_none(),
-                "new frame was not consumed"
-            );
-            row.display.texture.as_ref().unwrap().id()
+            assert!(!frames.is_unread(), "new frame was not consumed");
+            row.display.picture.texture().unwrap().id()
         });
         assert_ne!(textures[0], textures[1]);
         let window = visible_screen();
-        if inline && window.is_none() {
-            self.events.send((Placement::Inline, textures)).unwrap();
+        if on_stage && window.is_none() {
+            self.events.send((Shown::OnStage, textures)).unwrap();
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         } else if let Some(window) = window
             && self.close_at.is_some_and(|at| Instant::now() >= at)
         {
             self.close_at = None;
-            self.events.send((Placement::Window, textures)).unwrap();
+            self.events.send((Shown::InWindow, textures)).unwrap();
             request_close(window);
         }
     }
@@ -201,7 +210,7 @@ impl eframe::App for Gallery {
 fn native_window_close_restores_inline_playback_with_two_screens() {
     let (events, result) = std::sync::mpsc::channel();
     let mut rows = roster(&[], vec![peer("orange"), peer("blue")]);
-    rows[0].display.placement = Placement::Window;
+    rows[0].pop_out();
     let options = eframe::NativeOptions {
         persist_window: false,
         event_loop_builder: Some(Box::new(|builder| {
@@ -214,7 +223,8 @@ fn native_window_close_restores_inline_playback_with_two_screens() {
     eframe::run_native(
         "Clarity pop-out test",
         options,
-        Box::new(move |_| {
+        Box::new(move |cc| {
+            crate::prepare(&cc.egui_ctx);
             Ok(Box::new(Gallery {
                 rows,
                 start: Instant::now(),
@@ -224,11 +234,11 @@ fn native_window_close_restores_inline_playback_with_two_screens() {
         }),
     )
     .unwrap();
-    let Ok((Placement::Window, before)) = result.try_recv() else {
+    let Ok((Shown::InWindow, before)) = result.try_recv() else {
         panic!("no visible pop-out");
     };
-    let Ok((Placement::Inline, after)) = result.try_recv() else {
-        panic!("the gallery did not return inline");
+    let Ok((Shown::OnStage, after)) = result.try_recv() else {
+        panic!("the screen did not come back");
     };
     assert_eq!(before, after);
 }

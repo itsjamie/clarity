@@ -2,6 +2,7 @@ import type { ClientMessage, PeerRole, ServerMessage } from '@/generated/protoco
 import { PROTOCOL_VERSION } from '@/config/environment';
 import { identityChallengePayload } from '@/lib/identity/identity-challenge';
 import { parseServerMessage } from '@/lib/protocol/validate-message';
+import { browserStorage, type BrowserStorage } from '@/lib/storage/browser-storage';
 import { storageKeys } from '@/lib/storage/session-storage';
 import { advanceWatch, checkWatch, type LinkWatch } from './link-watch-machine';
 import { advanceDeadline, beginSession, nextCheck, type DeadlineEvent, type DeadlineReason, type SessionDeadline } from './session-deadline-machine';
@@ -15,6 +16,7 @@ function sampleClock() {
  *
  *   idle ──connect()──▶ connecting ──open──▶ authenticating ──auth:succeeded──▶ connected
  *   connecting | authenticating | connected ──socket closed or protocol error──▶ reconnecting
+ *   connected ──resumeNow()──▶ reconnecting (new socket at once)
  *   reconnecting ──backoff elapsed──▶ reconnecting (new socket) ──open──▶ authenticating
  *   authenticating ──resume rejected──▶ reconnecting (fresh authentication next)
  *   authenticating ──auth:failed (fresh authentication)──▶ failed
@@ -54,13 +56,13 @@ interface SignalingClientOptions {
   onDeadline: (reason: DeadlineReason) => void;
   identity?: SignalingIdentityProvider;
   needsViewerOffer?: () => boolean;
-  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+  storage?: BrowserStorage;
   webSocketFactory?: (url: string) => WebSocket;
 }
 
 export class SignalingClient {
   readonly #options: SignalingClientOptions;
-  readonly #storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+  readonly #storage: BrowserStorage;
   readonly #webSocketFactory: (url: string) => WebSocket;
   #socket: WebSocket | null = null;
   #stopped = true;
@@ -73,7 +75,7 @@ export class SignalingClient {
 
   public constructor(options: SignalingClientOptions) {
     this.#options = options;
-    this.#storage = options.storage ?? window.sessionStorage;
+    this.#storage = options.storage ?? browserStorage('sessionStorage');
     this.#webSocketFactory = options.webSocketFactory ?? ((url) => new WebSocket(url));
   }
 
@@ -142,6 +144,18 @@ export class SignalingClient {
     window.removeEventListener('pageshow', this.#checkDeadline);
     window.removeEventListener('focus', this.#checkDeadline);
     document.removeEventListener('visibilitychange', this.#checkDeadline);
+  }
+
+  /**
+   * Replaces a working socket at once. Only a resume can tell the server that
+   * a viewer needs a new offer; without a working socket the next one does.
+   */
+  public resumeNow(): void {
+    const socket = this.#socket;
+    if (!socket || this.#state !== 'connected' || !this.#advance({ type: 'lost' })) return;
+    this.#socket = null;
+    socket.close(1000, 'new offer needed');
+    this.#open(true);
   }
 
   public send(message: ClientMessage): void {

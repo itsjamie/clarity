@@ -1,0 +1,132 @@
+[
+  [
+    "voice",
+    1,
+    "Voice message (0:01)"
+  ],
+  [
+    "voice",
+    499,
+    "Voice message (0:01)"
+  ],
+  [
+    "voice",
+    1499,
+    "Voice message (0:01)"
+  ],
+  [
+    "voice",
+    1500,
+    "Voice message (0:02)"
+  ],
+  [
+    "voice",
+    12000,
+    "Voice message (0:12)"
+  ],
+  [
+    "voice",
+    59499,
+    "Voice message (0:59)"
+  ],
+  [
+    "voice",
+    59500,
+    "Voice message (1:00)"
+  ],
+  [
+    "voice",
+    65000,
+    "Voice message (1:05)"
+  ],
+  [
+    "voice",
+    600000,
+    "Voice message (10:00)"
+  ],
+  [
+    "voice",
+    3599499,
+    "Voice message (59:59)"
+  ],
+  [
+    "voice",
+    3599500,
+    "Voice message (1:00:00)"
+  ],
+  [
+    "voice",
+    3725000,
+    "Voice message (1:02:05)"
+  ],
+  [
+    "voice",
+    21600000,
+    "Voice message (6:00:00)"
+  ],
+  [
+    "video",
+    1,
+    "Video (0:01)"
+  ],
+  [
+    "video",
+    499,
+    "Video (0:01)"
+  ],
+  [
+    "video",
+    1499,
+    "Video (0:01)"
+  ],
+  [
+    "video",
+    1500,
+    "Video (0:02)"
+  ],
+  [
+    "video",
+    12000,
+    "Video (0:12)"
+  ],
+  [
+    "video",
+    59499,
+    "Video (0:59)"
+  ],
+  [
+    "video",
+    59500,
+    "Video (1:00)"
+  ],
+  [
+    "video",
+    65000,
+    "Video (1:05)"
+  ],
+  [
+    "video",
+    600000,
+    "Video (10:00)"
+  ],
+  [
+    "video",
+    3599499,
+    "Video (59:59)"
+  ],
+  [
+    "video",
+    3599500,
+    "Video (1:00:00)"
+  ],
+  [
+    "video",
+    3725000,
+    "Video (1:02:05)"
+  ],
+  [
+    "video",
+    21600000,
+    "Video (6:00:00)"
+  ]
+]

@@ -8,16 +8,18 @@ import type { CaptureSettings } from '../media/screen-capture-manager';
  *   idle       --START(op)-->              acquiring(op, from idle)
  *   paused     --START(op)-->              acquiring(op, from paused)
  *   acquiring  --PICKED(op) with live video--> live (ended video follows FAILED)
- *   acquiring  --FAILED(op)-->             from (idle or paused)
+ *   acquiring  --FAILED(op)-->             from (idle or paused, as it was)
  *   live       --CHANGE_SOURCE(op)-->      live (source change op in flight)
  *   live       --SOURCE_CHANGED(op)-->     live (new stream)
  *   live       --SOURCE_CHANGE_FAILED(op)--> live (previous stream)
- *   live       --PAUSE(op) | TRACK_ENDED(op)--> suspending(op, paused)
+ *   live       --SOUND_ENDED(its stream)-->  live (from now on without sound)
+ *   live       --PAUSE(op)-->              suspending(op, paused by you)
+ *   live       --TRACK_ENDED(op)-->        suspending(op, paused by the source)
  *   live       --STOP(op)-->               suspending(op, idle)
  *   paused     --STOP-->                   idle
  *   suspending --SUSPENDED(op)-->          target (paused or idle)
  *   any but ended --RELEASED-->            idle    (leave or unmount released it)
- *   any        --ROOM_ENDED-->             ended   (terminal)
+ *   any        --ROOM_ENDED(reason)-->     ended   (terminal, with the first reason)
  *
  * Invariants:
  * - Only `live` holds a stream; a preview or a sender never shows a stream
@@ -28,8 +30,8 @@ import type { CaptureSettings } from '../media/screen-capture-manager';
  *   server sync below is deferred.
  */
 export type Capture =
-  | { kind: 'idle' }
-  | { kind: 'acquiring'; op: number; from: 'idle' | 'paused' }
+  | Resting
+  | { kind: 'acquiring'; op: number; from: Resting }
   | {
       kind: 'live';
       stream: MediaStream;
@@ -37,9 +39,17 @@ export type Capture =
       /** The op of a Change Source in flight, or `null`. */
       sourceChange: number | null;
     }
-  | { kind: 'suspending'; op: number; target: 'paused' | 'idle' }
-  | { kind: 'paused' }
-  | { kind: 'ended' };
+  | { kind: 'suspending'; op: number; target: Resting }
+  | { kind: 'ended'; reason: EndReason };
+
+/** Somebody closed the room, or its time ran out. */
+export type EndReason = 'closed' | 'expired';
+
+/**
+ * Nothing is captured. `by` says who paused: you, or the source, when its window closed or the
+ * browser's own Stop button ended it.
+ */
+export type Resting = { kind: 'idle' } | { kind: 'paused'; by: 'you' | 'source' };
 
 /**
  * The room's sharing state as the server knows it, converging on the one the
@@ -79,12 +89,13 @@ export type CaptureEvent =
   | { type: 'CHANGE_SOURCE'; op: number }
   | { type: 'SOURCE_CHANGED'; op: number; stream: MediaStream; settings: CaptureSettings }
   | { type: 'SOURCE_CHANGE_FAILED'; op: number }
+  | { type: 'SOUND_ENDED'; stream: MediaStream }
   | { type: 'PAUSE'; op: number }
   | { type: 'STOP'; op: number }
   | { type: 'TRACK_ENDED'; op: number }
   | { type: 'SUSPENDED'; op: number }
   | { type: 'RELEASED' }
-  | { type: 'ROOM_ENDED' }
+  | { type: 'ROOM_ENDED'; reason: EndReason }
   | { type: 'SERVER_STATE'; sharingState: SharingState }
   | { type: 'AUTH_SUCCEEDED'; sharingState: SharingState };
 
@@ -109,9 +120,10 @@ export function transition(
     case 'AUTH_SUCCEEDED':
       return announce(state.capture, event.sharingState);
     case 'ROOM_ENDED':
+      if (state.capture.kind === 'ended') return { state, send: null };
       return {
         state: {
-          capture: { kind: 'ended' },
+          capture: { kind: 'ended', reason: event.reason },
           sharing: { confirmed: state.sharing.confirmed, desired: null },
         },
         send: null,
@@ -132,9 +144,9 @@ export function impliedSharingState(capture: Capture): SharingState {
     case 'paused':
       return 'paused';
     case 'acquiring':
-      return capture.from;
+      return capture.from.kind;
     case 'suspending':
-      return capture.target;
+      return capture.target.kind;
     case 'idle':
     case 'ended':
       return 'idle';
@@ -158,16 +170,14 @@ function nextCapture(capture: Capture, event: CaptureEvent): Capture {
   switch (event.type) {
     case 'START':
       return capture.kind === 'idle' || capture.kind === 'paused'
-        ? { kind: 'acquiring', op: event.op, from: capture.kind }
+        ? { kind: 'acquiring', op: event.op, from: capture }
         : capture;
     case 'PICKED':
       return capture.kind === 'acquiring' && capture.op === event.op
         ? { kind: 'live', stream: event.stream, settings: event.settings, sourceChange: null }
         : capture;
     case 'FAILED':
-      return capture.kind === 'acquiring' && capture.op === event.op
-        ? { kind: capture.from }
-        : capture;
+      return capture.kind === 'acquiring' && capture.op === event.op ? capture.from : capture;
     case 'CHANGE_SOURCE':
       return capture.kind === 'live' && capture.sourceChange === null
         ? { ...capture, sourceChange: event.op }
@@ -180,18 +190,22 @@ function nextCapture(capture: Capture, event: CaptureEvent): Capture {
       return capture.kind === 'live' && capture.sourceChange === event.op
         ? { ...capture, sourceChange: null }
         : capture;
-    case 'PAUSE':
-    case 'TRACK_ENDED':
-      return capture.kind === 'live'
-        ? { kind: 'suspending', op: event.op, target: 'paused' }
+    case 'SOUND_ENDED':
+      return capture.kind === 'live' && capture.stream === event.stream && capture.settings.hasAudio
+        ? { ...capture, settings: { ...capture.settings, hasAudio: false } }
         : capture;
+    case 'PAUSE':
+    case 'TRACK_ENDED': {
+      const by = event.type === 'PAUSE' ? 'you' : 'source';
+      return capture.kind === 'live'
+        ? { kind: 'suspending', op: event.op, target: { kind: 'paused', by } }
+        : capture;
+    }
     case 'STOP':
-      if (capture.kind === 'live') return { kind: 'suspending', op: event.op, target: 'idle' };
+      if (capture.kind === 'live') return { kind: 'suspending', op: event.op, target: { kind: 'idle' } };
       return capture.kind === 'paused' ? { kind: 'idle' } : capture;
     case 'SUSPENDED':
-      return capture.kind === 'suspending' && capture.op === event.op
-        ? { kind: capture.target }
-        : capture;
+      return capture.kind === 'suspending' && capture.op === event.op ? capture.target : capture;
     case 'RELEASED':
       return capture.kind === 'ended' || capture.kind === 'idle' ? capture : { kind: 'idle' };
     default:

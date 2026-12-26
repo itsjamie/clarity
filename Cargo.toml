@@ -31,7 +31,7 @@ data-encoding = "2.6"
 futures-util = "0.3"
 gstreamer = "0.25"
 gstreamer-sdp = "0.25"
-gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
+gstreamer-webrtc = { version = "0.25", features = ["v1_20"] }
 percent-encoding = "2.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -67,3 +67,8 @@ wayland-client = { version = "0.31", features = ["system"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# These draw emoji. Without this a debug build takes 20 ms for each new one, and stutters.
+[profile.dev.package]
+vello_common.opt-level = 3
+vello_cpu.opt-level = 3

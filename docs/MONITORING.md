@@ -193,18 +193,32 @@ the intended instance is serving groups before interpreting a quiet graph.
   latency, CPU and transaction contention before increasing limits.
 - `clarity_group_unavailable_total` counts unavailable replies observed
   after successful submission, including lost replies and disabled voice.
-  Five in five minutes or any attachment cleanup failure
+  Five in five minutes or any failure to remove expired files
   (`clarity_group_expiry_errors_total`) triggers the storage alert after
   one minute. Check disk space, permissions and voice configuration.
   Preserve the database and WAL together when investigating failed writes.
 - `clarity_group_rate_limited_total` counts group commands refused by
-  the socket, shared source or recovery budget. Check for synchronized
-  polling behind one address and repeated recovery attempts. Consult
+  the socket or shared source budget, or the one for recovery and device
+  codes. Check for synchronized polling behind one address and repeated
+  attempts with such codes. Consult
   [shared address sizing](CAPACITY.md#shared-address-workload) before
   changing the source allowance.
 - `clarity_group_file_transfers` counts occupied slots out of four.
   `clarity_group_file_busy_total` counts attempts denied a slot. Check for
   slow transfers and retry with backoff.
+  `clarity_group_media_transfers` and `clarity_group_media_busy_total` say
+  the same about voice messages and videos, which have four slots of their
+  own. One of 50 MB can take half an hour on a slow line.
+- `clarity_group_gif_requests_total` counts requests to
+  [GifSnap](GROUPS.md#gifs). `clarity_group_gif_errors_total` counts
+  searches and pictures that failed. Either GifSnap did not answer or sent
+  nothing usable, or too many requests were waiting. A GIF that no longer
+  exists or is above 8 MB is no error, and neither are words that GifSnap
+  refuses. If errors keep rising, check DNS and outgoing HTTPS. If both work,
+  GifSnap may have changed its service. The log says at most once a minute
+  that the provider cannot be reached. `clarity_group_gif_cache_bytes` is
+  the memory for cached pictures, up to 64 MB. All three stay zero while GIFs
+  are off.
 - `clarity_group_voice_enabled` reports configuration.
   When enabled, `clarity_voice_control_up` checks an authenticated
   loopback request at scrape time. A minute of failures triggers
@@ -255,9 +269,10 @@ repository root to check firing and recovery without sending notifications.
   are successful replies queued for delivery. Heartbeat timeouts count
   connections whose pong deadline passed. Full queues and command depth are
   instantaneous samples. A short spike between scrapes can be missed.
-- HTTP 503 includes draining readiness probes. Check lifecycle logs before
-  interpreting these responses as capacity exhaustion. HTTP 429 includes
-  rejected playback reports. Watch process uptime for restarts.
+- HTTP 503 includes draining readiness probes and GIFs that GifSnap did not
+  deliver. Check lifecycle logs and the GIF errors before interpreting these
+  responses as capacity exhaustion. HTTP 429 includes rejected playback
+  reports and GIF requests. Watch process uptime for restarts.
 - Use docker stats for container memory, CPU and network traffic and monitor
   the Linux host separately for file descriptor, disk and interface pressure.
   Coturn has separate allocation and bandwidth limits. Inspect its local

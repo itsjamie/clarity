@@ -194,7 +194,8 @@ pub(super) fn end(db: &Connection, actor: &str, signer: &str, id: &str, now: i64
     db.execute("UPDATE groups SET owner=?1 WHERE id=?2", [&keeper, id])?;
     require_found(db.execute("DELETE FROM direct_pairs WHERE id=?1", [id])?)?;
     db.execute(
-        "INSERT INTO direct_archives(id,keeper,peer,ended_at) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO direct_archives(id,keeper,peer,ended_at,name)
+         VALUES(?1,?2,?3,?4,(SELECT name FROM profiles WHERE account=?3))",
         params![id, keeper, actor, now],
     )?;
     require_found(db.execute(
@@ -238,6 +239,7 @@ pub(super) fn authorize_history(
 fn entry(
     id: String,
     peer: String,
+    name: String,
     state: DirectState,
     channels: Vec<GroupChannel>,
 ) -> GroupSnapshot {
@@ -246,16 +248,20 @@ fn entry(
         name: "Direct messages".into(),
         direct: Some(DirectConversation {
             peer,
+            name: Some(name),
             state,
             ended_at: None,
         }),
         voice_enabled: None,
+        media: None,
         show_presence: false,
         show_voice: None,
         channels,
         members: vec![],
         invites: vec![],
+        gifs: None,
         bans: vec![],
+        ban_names: None,
     }
 }
 
@@ -285,7 +291,8 @@ fn visible_requests(
             (DirectState::Incoming, sender, hidden)
         };
         if !hidden {
-            out.push(entry(row.get(0)?, peer, state, vec![]));
+            let name = profile::current(db, &peer)?;
+            out.push(entry(row.get(0)?, peer, name, state, vec![]));
         }
     }
     Ok(out)
@@ -299,10 +306,11 @@ pub(super) fn append(
     mut latest: Option<&mut messages::Latest>,
 ) -> DbResult<()> {
     out.extend(visible_requests(db, actor, signer, None)?);
+    let mut conversations = Vec::new();
     let mut active = db.prepare_cached(
         "SELECT d.id,CASE WHEN first_code=?1 THEN second_code ELSE first_code END,c.id
         FROM direct_pairs d JOIN channels c ON c.group_id=d.id
-        WHERE first_code=?1 OR second_code=?1 ORDER BY d.rowid",
+        WHERE first_code=?1 OR second_code=?1 ORDER BY d.rowid DESC",
     )?;
     let mut rows = active.query([actor])?;
     while let Some(row) = rows.next()? {
@@ -319,13 +327,21 @@ pub(super) fn append(
             unread: None,
             mentions: None,
             alert_revision: None,
+            activity: None,
             notification_mode: None,
         };
         messages::decorate(db, &mut channel, actor, signer, latest.as_deref_mut())?;
-        out.push(entry(id, peer, DirectState::Active, vec![channel]));
+        let last = messages::last_visible_post(db, &channel.id, actor, signer)?;
+        let name = profile::current(db, &peer)?;
+        conversations.push((
+            std::cmp::Reverse(last),
+            entry(id, peer, name, DirectState::Active, vec![channel]),
+        ));
     }
+    conversations.sort_by_key(|(last, _)| *last);
+    out.extend(conversations.into_iter().map(|(_, group)| group));
     let mut archives = db.prepare_cached(
-        "SELECT a.id,a.peer,a.ended_at,c.id FROM direct_archives a
+        "SELECT a.id,a.peer,a.ended_at,c.id,coalesce(a.name,'') FROM direct_archives a
          JOIN channels c ON c.group_id=a.id WHERE a.keeper=?1 ORDER BY a.rowid DESC",
     )?;
     let mut rows = archives.query([actor])?;
@@ -341,9 +357,11 @@ pub(super) fn append(
             unread: None,
             mentions: None,
             alert_revision: None,
+            activity: None,
             notification_mode: None,
         };
-        let mut archive = entry(row.get(0)?, peer, DirectState::Archived, vec![channel]);
+        let state = DirectState::Archived;
+        let mut archive = entry(row.get(0)?, peer, row.get(4)?, state, vec![channel]);
         if let Some(dm) = &mut archive.direct {
             dm.ended_at = Some(row.get(2)?);
         }

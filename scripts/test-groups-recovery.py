@@ -83,7 +83,7 @@ def verify_contents(binary, archive, digest):
         ("UPDATE attachments SET kind='png'", b"attachment type mismatch"),
         ("UPDATE attachments SET preview=x'00'", b"attachment preview mismatch"),
         ("UPDATE channels SET kind='voice'", b"attachment on deleted or non-text post"),
-        ("INSERT INTO bans SELECT group_id,code FROM members", b"conflicting membership and ban"),
+        ("INSERT INTO bans(group_id,code) SELECT group_id,code FROM members", b"conflicting membership and ban"),
         ("UPDATE attachments SET payload=NULL,name=NULL,kind=NULL", None),
     ):
         copy.write_bytes(archive.read_bytes())

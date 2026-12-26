@@ -1,22 +1,57 @@
-//! Clarity desktop — a native egui client shell for the Clarity Share design.
+//! Clarity desktop, the native client.
 //!
-//! This renders the design's window chrome, sidebar, and screens. Screen
-//! content is presentational for now; the Room view is the seam where the real
-//! `clarity-client` sessions and live video will attach.
+//! This file owns the app loop. `ClarityApp::logic` runs every frame, also
+//! while the window is hidden. It drives presence, the groups and the room,
+//! and starts what the interface asked for. `ClarityApp::ui` draws the title
+//! bar, the sidebar, the current screen and what lies above it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod again;
 mod capture;
 mod chrome;
+mod closing;
+mod color_emoji;
+mod dates;
+#[cfg(any(test, debug_assertions))]
+mod demo_pictures;
+mod dialogs;
 mod downloads;
-mod group_notice;
+mod film;
+mod friends;
+#[cfg(any(test, debug_assertions))]
+mod friends_demo;
+mod gifs;
 mod groups;
+mod home;
+mod home_sidebar;
 mod host;
+mod icons;
+#[cfg(not(windows))]
+mod instance;
+#[cfg(windows)]
+#[path = "instance_windows.rs"]
+mod instance;
+mod left_room;
+mod live;
+mod main_window;
+mod message_parts;
+mod names;
+mod notice;
+mod onboarding;
+mod page;
+mod palette;
+mod pasted;
+mod placement;
 mod presence;
 mod presenter;
 #[cfg(windows)]
 mod quick_share;
 mod room;
-mod screens;
+mod screen_tools;
+mod settings;
+mod share_check;
+mod share_picker;
+mod share_sound;
 #[cfg(windows)]
 mod sound_check;
 #[cfg(windows)]
@@ -24,24 +59,38 @@ mod source_picker;
 #[cfg(windows)]
 mod startup;
 mod state;
+mod system_fonts;
 #[cfg(windows)]
 mod talk_windows;
 mod theme;
 #[cfg(windows)]
 mod tray;
 mod ui;
+mod video_file;
 mod viewer;
+mod volume;
 mod watch;
 
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 
 use clarity_client::signaling::SessionIdentity;
 use clarity_protocol::RoomAccessPolicy;
+use clarity_protocol::links::AppLink;
+use closing::{Close, Exit};
 use eframe::egui;
+use notice::Notice;
 use state::{
-    AppState, Mode, Overlay, PresenceLinkState, RoomAccess, Screen, Session, SessionStart,
+    AppState, Leaving, Mode, Overlay, PresenceLinkState, RoomAccess, Screen, Session, SessionStart,
+    SettingsSection, Step,
 };
 use theme::Palette;
+
+/// What the product is called wherever it names itself: in window titles, the
+/// tray and notifications.
+const APP: &str = "Clarity Share";
+/// How Linux desktops tell its windows from those of other apps.
+const APP_ID: &str = "Clarity";
 
 /// Screenshot controls, sample identities and automatic session startup
 /// belong only to debug builds. Normal desktop and CLI options are separate.
@@ -57,6 +106,12 @@ fn development_env(name: &str) -> Option<std::ffi::OsString> {
     }
 }
 
+/// Whether this is a debug build that someone only tries out. It must not show or play anything
+/// real to anyone, so it has a tone and silence for devices, and shares test patterns.
+fn trial() -> bool {
+    development_env("CLARITY_TEST_DEVICES").is_some()
+}
+
 #[test]
 fn development_env_is_disabled_without_debug_assertions() {
     assert_eq!(
@@ -65,128 +120,242 @@ fn development_env_is_disabled_without_debug_assertions() {
     );
 }
 
-struct StartupError(String);
+#[cfg(test)]
+#[path = "app_test.rs"]
+mod tests;
 
-impl eframe::App for StartupError {
+/// What there is instead of the app when the profile on this computer can't be opened.
+struct NoProfile {
+    pal: Palette,
+    why: String,
+}
+
+impl NoProfile {
+    const SIZE: egui::Vec2 = egui::vec2(560.0, 360.0);
+
+    fn new(error: &clarity_identity::StoreError) -> Self {
+        let why = error.to_string();
+        Self {
+            pal: Palette::clarity(),
+            why: format!(
+                "{}. Start {APP} again once that is fixed. Keep the identity file, because it is \
+                 your account.",
+                why.trim_end_matches('.')
+            ),
+        }
+    }
+
+    /// True when the user has read it.
+    fn show(&self, ui: &mut egui::Ui) -> bool {
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, self.pal.window);
+        let (pal, title) = (&self.pal, "Your profile can't be opened");
+        ui::empty_state(ui, pal, icons::Icon::Warning, title, &self.why, |ui| {
+            let close = ui::Button::primary("Close").size(ui::Size::Large);
+            close.show(ui, pal).clicked()
+        })
+    }
+}
+
+impl eframe::App for NoProfile {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.heading("Clarity could not open your local profile");
-        ui.label(&self.0);
-        ui.label("Check the account and folder permissions before reopening Clarity. Keep the original identity file.");
-        if ui.button("Close").clicked() {
+        if self.show(ui) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
 
+/// The icon of every window.
+fn logo() -> egui::IconData {
+    let svg = include_bytes!("../assets/clarity-logo.svg");
+    let icon =
+        egui_extras::image::load_svg_bytes(svg, &Default::default()).expect("bundled Clarity logo");
+    let pixels = icon.pixels.iter();
+    egui::IconData {
+        width: icon.width() as u32,
+        height: icon.height() as u32,
+        rgba: pixels.flat_map(|c| c.to_srgba_unmultiplied()).collect(),
+    }
+}
+
+/// Before the first frame of any window.
+fn prepare(ctx: &egui::Context) {
+    ui::install(ctx);
+    theme::install_fonts(ctx);
+    system_fonts::install(ctx);
+    egui_extras::install_image_loaders(ctx);
+    configure_style(ctx, &Palette::clarity());
+    color_emoji::install(ctx);
+    // `MainWindow` has the keys for that.
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
+    #[cfg(windows)]
+    ctx.add_plugin(ui::PressableTriggers);
+}
+
 fn main() -> eframe::Result<()> {
+    if let Err(problem) = clarity_client::use_runtime() {
+        // The launcher reads the code and says what to do.
+        eprintln!("clarity: {problem}");
+        std::process::exit(problem.exit_code());
+    }
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))] // Only a demo changes it here.
     let mut store = match clarity_identity::Store::open() {
         Ok(store) => store,
         Err(error) => {
             eprintln!("clarity: {error}");
+            let viewport = egui::ViewportBuilder::default()
+                .with_title(APP)
+                .with_icon(logo())
+                .with_inner_size(NoProfile::SIZE);
             return eframe::run_native(
-                "Clarity",
-                eframe::NativeOptions::default(),
-                Box::new(move |_| Ok(Box::new(StartupError(error.to_string())))),
+                APP_ID,
+                eframe::NativeOptions {
+                    viewport,
+                    ..Default::default()
+                },
+                Box::new(move |cc| {
+                    prepare(&cc.egui_ctx);
+                    Ok(Box::new(NoProfile::new(&error)))
+                }),
             );
         }
     };
+    #[cfg(debug_assertions)]
     if crate::development_env("CLARITY_SEED_DEMO").is_some() {
         seed_demo(&mut store);
     }
+    let link = pasted::opened_with(std::env::args_os());
+    let faults = again::Faults::told(std::env::args_os());
+    let run = again::Run::new(faults);
     let background = cfg!(windows)
         && store.identity.is_some()
+        && link.is_none()
         && std::env::args_os().any(|arg| arg == "--background");
-    let icon = egui_extras::image::load_svg_bytes(
-        include_bytes!("../assets/clarity-logo.svg"),
-        &Default::default(),
-    )
-    .expect("bundled Clarity logo");
+    // Another copy of this profile is running. It has the link, and has shown its
+    // window.
+    let Some(mut running) = instance::claim(store.dir(), background, link.as_ref()) else {
+        return Ok(());
+    };
+    let (links, opened) = channel();
+    if let Some(link) = link {
+        let _ = links.send(link);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_icon(egui::IconData {
-                width: icon.width() as u32,
-                height: icon.height() as u32,
-                rgba: icon
-                    .pixels
-                    .iter()
-                    .flat_map(|c| c.to_srgba_unmultiplied())
-                    .collect(),
-            })
-            .with_inner_size([1360.0, 872.0])
-            .with_min_inner_size([1040.0, 680.0])
+            .with_icon(logo())
+            .with_inner_size(capture::window_size())
+            .with_min_inner_size(main_window::LEAST)
             .with_decorations(false)
             .with_transparent(true)
-            .with_active(!background)
-            .with_title("Clarity"),
+            // Nobody asked for one that opens after a fault.
+            .with_active(!background && !faults.any())
+            .with_title(APP),
+        wgpu_options: graphics(),
         ..Default::default()
     };
-    let result = eframe::run_native(
-        "Clarity",
-        options,
-        Box::new(move |cc| {
-            theme::install_fonts(&cc.egui_ctx);
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            configure_style(&cc.egui_ctx, &Palette::clarity());
-            let mut state = AppState::new(store);
-            if crate::development_env("CLARITY_SEED_DEMO").is_some() {
-                seed_demo_presence(&mut state);
-            }
-            // Dev/screenshot aid: auto-join a room by URL on launch.
-            if let Some(url) = crate::development_env("CLARITY_VIEW_URL") {
-                state.join_room(url.to_string_lossy().into_owned());
-            }
-            // Dev/screenshot aid: open a room sharing a synthetic source on
-            // launch (the link reads the same env to pick the source).
-            if crate::development_env("CLARITY_PRESENT_SYNTHETIC").is_some()
-                && state.store.identity.is_some()
-            {
-                state.open_room();
-            }
-            let mut app = ClarityApp::new(state);
-            #[cfg(windows)]
-            if background {
-                tray::pump(&mut app.state, &mut app.groups, &cc.egui_ctx);
-                if app.state.tray.available() {
-                    cc.egui_ctx
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    let window = || {
+        eframe::run_native(
+            APP_ID,
+            options,
+            Box::new(|cc| {
+                prepare(&cc.egui_ctx);
+                let mut state = AppState::new(store);
+                state.came_back = faults.any();
+                #[cfg(debug_assertions)]
+                if crate::development_env("CLARITY_SEED_DEMO").is_some() {
+                    seed_demo_presence(&mut state);
                 }
-            }
-            if let Some(scene) = crate::development_env("CLARITY_SEED_PRESENT") {
-                app.seed_demo_presenter(&cc.egui_ctx, &scene.to_string_lossy());
-            }
-            if let Some(scene) = crate::development_env("CLARITY_SEED_WATCH") {
-                seed_demo_viewer(&mut app.state, &scene.to_string_lossy());
-            }
-            // Last, so a scene can place overlays and tabs over seeded state.
-            if let Some(scene) = crate::development_env("CLARITY_SCENE") {
-                let spec = scene.to_string_lossy();
-                app.state.apply_scene(if spec == "groups.empty" {
-                    "groups"
-                } else {
-                    &spec
-                });
-                if app.offline_mode()
-                    && crate::development_env("CLARITY_SEED_DEMO").is_some()
-                    && let Some(identity) = &app.state.store.identity
-                    && (scene == "groups" || scene == "groups.empty")
+                // Dev/screenshot aid: auto-join a room by URL on launch.
+                if let Some(url) = crate::development_env("CLARITY_VIEW_URL") {
+                    state.join_room(url.to_string_lossy().into_owned());
+                }
+                // Dev/screenshot aid: open a room sharing a synthetic source on
+                // launch (the link reads the same env to pick the source).
+                if crate::development_env("CLARITY_PRESENT_SYNTHETIC").is_some()
+                    && state.store.identity.is_some()
                 {
-                    app.groups
-                        .seed_preview(identity.friend_code(), scene == "groups");
+                    state.open_room();
                 }
-            }
-            Ok(Box::new(app))
-        }),
-    );
+                let mut app = ClarityApp::new(state);
+                app.links = opened;
+                #[cfg(debug_assertions)]
+                if app.offline && crate::development_env("CLARITY_SEED_DEMO").is_some() {
+                    app.groups.seed_demo(&cc.egui_ctx, &app.state.store);
+                }
+                // A background start waits in the tray, if it has an icon there.
+                #[cfg(windows)]
+                let hidden = background && {
+                    tray::pump(&mut app.state, &mut app.groups, &cc.egui_ctx);
+                    app.state.tray.available()
+                };
+                #[cfg(not(windows))]
+                let hidden = false;
+                if !app.capture.is_on() {
+                    let last = app.state.store.settings.window;
+                    app.window = main_window::MainWindow::open(cc, last, hidden);
+                }
+                running.show_on_request(&cc.egui_ctx, hidden, links);
+                #[cfg(debug_assertions)]
+                if let Some(scene) = crate::development_env("CLARITY_SEED_PRESENT") {
+                    app.seed_demo_presenter(&cc.egui_ctx, &scene.to_string_lossy());
+                }
+                #[cfg(debug_assertions)]
+                if let Some(scene) = crate::development_env("CLARITY_SEED_WATCH") {
+                    let scene = scene.to_string_lossy();
+                    room::demo::seed_viewer(&cc.egui_ctx, &mut app.state, &scene);
+                }
+                // Last, so a scene can place overlays and tabs over seeded state.
+                #[cfg(debug_assertions)]
+                if let Some(scene) = crate::development_env("CLARITY_SCENE") {
+                    let spec = scene.to_string_lossy();
+                    if let Some(gallery) = ui::gallery::Gallery::from_scene(&spec) {
+                        app.gallery = Some(gallery);
+                        return Ok(Box::new(app));
+                    }
+                    app.show_scene(&cc.egui_ctx, &spec);
+                }
+                Ok(Box::new(app))
+            }),
+        )
+    };
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(window));
+    // The window is gone, so the next copy may open while this one ends.
+    running.leave();
+    let (result, end) = match ended {
+        Ok(Ok(())) => (Ok(()), again::End::Quit),
+        Ok(error) => (error, again::End::NoWindow),
+        Err(_) => (Ok(()), again::End::Fault),
+    };
+    run.over(end);
     // Once the app and its runtime are gone, no call can start new media.
     if !clarity_client::drain_teardowns(std::time::Duration::from_secs(10)) {
-        eprintln!("Clarity timed out waiting for media shutdown");
+        eprintln!("Clarity Share timed out waiting for media shutdown");
     }
     result
+}
+
+/// How the window is drawn: on Windows with Direct3D or Vulkan. The library
+/// would also get OpenGL ready, in case there is neither. That takes 60 MB,
+/// and a hidden window that never answers when Windows asks all windows
+/// something, such as whether the user may sign out.
+fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::{egui_wgpu::WgpuSetup, wgpu::Backends};
+    let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        let wanted = &mut setup.instance_descriptor.backends;
+        // `WGPU_BACKEND` can still ask for it alone.
+        if cfg!(windows) && *wanted != Backends::GL {
+            wanted.remove(Backends::GL);
+        }
+    }
+    options
 }
 
 struct ClarityApp {
     pal: Palette,
     state: AppState,
+    /// Nothing connects to a server: for a screenshot, or in a test.
+    offline: bool,
     capture: capture::Capture,
     /// One runtime shared by the presence and session connections, created on
     /// first async need.
@@ -194,6 +363,14 @@ struct ClarityApp {
     presence: Option<presence::PresenceLink>,
     presence_binding: presence::Binding,
     groups: groups::Groups,
+    /// Those that were opened outside of the app.
+    links: Receiver<AppLink>,
+    /// What the window system was last told: that the app fills the display.
+    full: bool,
+    window: main_window::MainWindow,
+    /// Shows the UI kit in place of the app.
+    #[cfg(debug_assertions)]
+    gallery: Option<ui::gallery::Gallery>,
 }
 
 impl ClarityApp {
@@ -201,11 +378,17 @@ impl ClarityApp {
         Self {
             pal: Palette::clarity(),
             state,
+            offline: crate::development_env("CLARITY_SHOT").is_some(),
             capture: capture::Capture::from_env(),
             runtime: None,
             presence: None,
             presence_binding: presence::Binding::default(),
             groups: groups::Groups::default(),
+            links: channel().1,
+            full: false,
+            window: Default::default(),
+            #[cfg(debug_assertions)]
+            gallery: None,
         }
     }
 
@@ -222,17 +405,11 @@ impl ClarityApp {
         self.runtime.as_ref().map(|rt| rt.handle().clone())
     }
 
-    /// Screenshot mode renders a static frame, so it must not open network
-    /// connections.
-    fn offline_mode(&self) -> bool {
-        crate::development_env("CLARITY_SHOT").is_some()
-    }
-
     /// Starts the presence connection once an identity exists — and again
     /// whenever the server address or identity changes — and keeps its subscription and
     /// the presence view current.
     fn drive_presence(&mut self, ctx: &egui::Context) {
-        if self.offline_mode() {
+        if self.offline {
             return;
         }
         let server = &self.state.store.settings.signaling_server;
@@ -241,7 +418,7 @@ impl ClarityApp {
             .update(server, self.state.store.identity.as_ref())
         {
             self.presence = None;
-            self.groups = groups::Groups::default();
+            // The groups notice by themselves, see `Groups::drive`.
             self.state.presence_view = state::PresenceView::default();
             if self.state.store.identity.is_some()
                 && let Some(handle) = self.runtime()
@@ -256,48 +433,31 @@ impl ClarityApp {
             }
         }
         if let Some(link) = &mut self.presence {
-            link.pump(&mut self.state.presence_view, |_code, _room| {
+            if std::mem::take(&mut self.state.presence_view.hurry) {
+                link.hurry();
+            }
+            let back = link.pump(ctx, &mut self.state.presence_view, |_code, _room| {
                 #[cfg(windows)]
-                if self.state.store.settings.notify_favorites
-                    && self
-                        .state
-                        .store
-                        .settings
-                        .favorites
-                        .iter()
-                        .any(|p| p == _code)
-                    && let Some(name) = self.state.store.contacts.name_of(_code)
                 {
-                    self.state.tray.friend_live(name, _code, _room);
+                    let store = &self.state.store;
+                    let roster = self.groups.roster();
+                    if let Some(name) = presence::live_notice(store, roster.names(store), _code) {
+                        self.state.tray.friend_live(name, _code, _room);
+                    }
                 }
             });
-            link.sync(presence::contact_codes(&self.state.store));
-        }
-        self.confirm_seen_contacts();
-        self.expire_invites();
-    }
-
-    /// Marks pending contacts confirmed once presence reveals them. The server
-    /// only reveals a friend when the pair is mutual, so a sighting is the
-    /// confirmation the contact file is waiting for (the web client does the
-    /// same in `confirmSeenContacts`).
-    fn confirm_seen_contacts(&mut self) {
-        let mut confirmed_any = false;
-        for code in self.state.presence_view.friends.keys() {
-            let pending = self
-                .state
-                .store
-                .contacts
-                .iter()
-                .any(|contact| contact.code == *code && contact.pending);
-            if pending {
-                self.state.store.contacts.confirm(code);
-                confirmed_any = true;
+            let you = self.state.store.identity.as_ref();
+            let name = you.map_or("", |identity| identity.display_name());
+            link.sync(presence::contact_codes(&self.state.store), name);
+            if back {
+                self.groups.server_is_back();
             }
         }
-        if confirmed_any {
-            let _ = self.state.store.persist_contacts();
+        let state = &mut self.state;
+        if presence::learn(&mut state.store.contacts, &state.presence_view) {
+            state.save_contacts();
         }
+        self.expire_invites();
     }
 
     /// Drops pending invites that have aged out. The next frame's
@@ -306,84 +466,265 @@ impl ClarityApp {
     /// sweeps on the same TTL.
     fn expire_invites(&mut self) {
         if self.state.store.contacts.expire_invites() {
-            let _ = self.state.store.persist_contacts();
+            self.state.save_contacts();
         }
     }
 
-    /// Starts the session the UI asked for, pumps the live one, keeps the
+    /// Keeps the groups going, whatever is on screen, and carries out what
+    /// their pages asked of the app.
+    fn drive_groups(&mut self, ctx: &egui::Context) {
+        let online = !self.offline && self.state.store.identity.is_some();
+        let runtime = online.then(|| self.runtime()).flatten();
+        let drive = groups::Drive {
+            store: &self.state.store,
+            runtime: runtime.as_ref(),
+            shown: self.state.groups_shown(),
+            keys: self.state.overlay.is_none(),
+        };
+        let lost = self.groups.connection() == groups::Connection::Retrying;
+        self.groups.drive(ctx, drive);
+        if lost
+            && self.groups.connection() == groups::Connection::Ready
+            && let Some(link) = &self.presence
+        {
+            // Friends have a connection of their own to the same server.
+            link.hurry();
+        }
+        self.remember_account();
+        for intent in self.groups.take_intents() {
+            match intent {
+                groups::Intent::JoinCall { group, channel } => self.state.join_call(group, channel),
+                groups::Intent::Follow(found) => found.follow(&mut self.state, &mut self.groups),
+                // The clipboard belongs to whoever uses this computer.
+                groups::Intent::Copy(_) if trial() => {}
+                groups::Intent::Copy(link) => ctx.copy_text(self.groups.passed_on(&link)),
+                groups::Intent::UsedInvitation(used) => {
+                    self.state.store.settings.remember_invitation(used);
+                    self.state.save_settings();
+                }
+                groups::Intent::GoTo(link) => self.state.go_to(link),
+                groups::Intent::TakeName(name) => self.state.go_by(&name),
+                groups::Intent::LinkedDevices => {
+                    self.state.open_settings(SettingsSection::Devices);
+                }
+                groups::Intent::EnterCode => self.state.open_join(),
+                groups::Intent::ShareOver(how) => self.share_over(ctx, how),
+                groups::Intent::AudioSettings => {
+                    self.state.open_settings(SettingsSection::VoiceAudio);
+                }
+                groups::Intent::UseAudio(audio) => {
+                    self.state.store.settings.audio = audio;
+                    self.state.save_settings();
+                }
+                groups::Intent::AddFriend(code) => self.state.add_friend(&code),
+                groups::Intent::Tell(notice) => self.tell(notice),
+                groups::Intent::Emoji(keep) => {
+                    keep.save(&mut self.state.store.settings);
+                    self.state.save_settings();
+                }
+                groups::Intent::Show => self.state.go(Screen::Groups),
+            }
+        }
+        // The last one is where they want to go.
+        let opened = self.links.try_iter().last();
+        let opened = opened.and_then(|link| self.state.opened(link));
+        if let Some(link) = opened.or_else(|| self.state.link_to_follow()) {
+            link.follow(&mut self.state, &mut self.groups);
+        }
+        if self.groups.place().is_none() {
+            // The server took it away, or this is another account. Home says
+            // why, and a room can't return there any more.
+            self.state.room_return = state::RoomReturn::Home;
+            if self.state.on_screen(Screen::Groups) && self.state.overlay.is_none() {
+                self.state.go(Screen::Home);
+            }
+        }
+    }
+
+    /// A name is saved when its field is left, and quitting leaves it too.
+    fn save_before_quitting(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.state.commit_names();
+            if self.window.moved(self.state.store.settings.window) {
+                self.state.save_settings();
+            }
+        }
+    }
+
+    /// A linked device goes on with the same account after a restart. Without
+    /// an identity nobody knows yet whose choice it was.
+    fn remember_account(&mut self) {
+        let store = &mut self.state.store;
+        let linked = self.groups.linked_account();
+        if store.identity.is_some() && store.settings.linked_account != linked {
+            store.settings.linked_account = linked;
+            self.state.save_settings();
+        }
+    }
+
+    /// Takes the next step of what the interface asked to start.
+    fn drive_starting(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let state = &mut self.state;
+        let recording = self.groups.has_recording();
+        let role = state.session.role();
+        let step = state
+            .starting
+            .step(role, self.groups.call_role(), recording);
+        match step {
+            Step::Nothing => {}
+            Step::Start(start) => self.start(ctx, frame, start),
+            Step::Show(SessionStart::Call { .. }) => {
+                self.groups.open_call();
+                self.state.go(Screen::Groups);
+            }
+            Step::Show(_) => self.state.go(Screen::Room),
+            Step::Refuse(attempt) => {
+                self.state.set_overlay(Overlay::Busy(attempt));
+                show_window(ctx);
+            }
+            Step::Ask(leaving, start) => {
+                self.state.ask_to_leave(leaving, start);
+                show_window(ctx);
+            }
+            Step::Leave(leaving) => {
+                match leaving {
+                    Leaving::Call | Leaving::Share => self.groups.call_act(groups::CallAct::Leave),
+                    // It says when it has closed, which wakes the app.
+                    Leaving::HostedRoom if self.state.waits_for_room() => {
+                        return self.state.close_room();
+                    }
+                    Leaving::HostedRoom | Leaving::WatchedRoom => {
+                        self.state.set_session(Session::None);
+                    }
+                    Leaving::Recording => self.groups.discard_recording(),
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Starts a room or a call, once nothing stands in its way. Screenshot
+    /// mode must not open network connections, except to join a room
+    /// explicitly named for a live capture.
+    fn start(&mut self, ctx: &egui::Context, frame: &eframe::Frame, start: SessionStart) {
+        if start == SessionStart::Quit {
+            self.state.exit = Exit::Leaves;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let named = matches!(start, SessionStart::Join(_))
+            && crate::development_env("CLARITY_VIEW_URL").is_some();
+        if self.offline && !named {
+            return;
+        }
+        match start {
+            SessionStart::Join(url) => self.join_room(ctx, frame, &url),
+            SessionStart::Open => self.open_room(ctx, None),
+            SessionStart::Back(room) => {
+                self.state.left_rooms.forget(&room);
+                let silenced = room.silenced;
+                let settings = &self.state.store.settings;
+                self.host(ctx, presenter::PresenterConfig::going_back(settings, room));
+                if silenced {
+                    self.state.switch_sound();
+                }
+            }
+            #[cfg(windows)]
+            SessionStart::Quick { target, label } => {
+                let tone_map = self.state.store.settings.hdr_tone_mapping;
+                self.open_room(ctx, Some(presenter::Source::Target { target, tone_map }));
+                if let Session::Hosting { link, .. } = &mut self.state.session {
+                    link.source_label = label;
+                    link.awaits = quick_share::Awaits::Share;
+                }
+            }
+            SessionStart::Call { group, channel } => {
+                // Only a room that ended can still be here.
+                self.state.set_session(Session::None);
+                let runtime = self.runtime();
+                let store = &self.state.store;
+                let to = (group.as_str(), channel.as_str());
+                self.groups.join_call(ctx, store, runtime.as_ref(), to);
+                self.state.go(Screen::Groups);
+            }
+            SessionStart::Quit => unreachable!("it needs no connection"),
+        }
+    }
+
+    /// Answers a request to close the window, see [`Exit`].
+    fn drive_closing(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        #[cfg(windows)]
+        let goes_on = matches!(self.state.mode, Mode::Main { .. })
+            && self.state.store.settings.keep_running
+            && self.state.tray.available();
+        #[cfg(not(windows))]
+        let goes_on = false;
+        self.groups.out_of_sight();
+        match self.state.exit.close(goes_on) {
+            Close::Go => return,
+            Close::Hide => {
+                #[cfg(windows)]
+                self.state.hide_in_tray(ctx);
+            }
+            Close::AskToQuit => self.state.quit(),
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    }
+
+    /// Starts what the interface asked for, pumps the live room, keeps the
     /// overlay consistent with it, and announces a hosted room to friends.
     fn drive_session(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let offline = self.offline_mode();
-        match self.state.pending_start.take() {
-            // Screenshot mode must not open network connections, except to
-            // join a room explicitly named for a live capture.
-            Some(SessionStart::Open) if !offline => self.open_room(ctx, None),
-            Some(SessionStart::Join(url))
-                if !offline || crate::development_env("CLARITY_VIEW_URL").is_some() =>
-            {
-                self.join_room(ctx, frame, &url);
-            }
-            _ => {}
-        }
+        self.drive_starting(ctx, frame);
         match &mut self.state.session {
             Session::Hosting { link, view } => {
                 #[cfg(windows)]
                 {
                     link.notify_first_frame = self.state.store.settings.notify_first_frame;
                 }
-                link.pump(ctx, view);
+                if let Some(how) = link.pump(ctx, view) {
+                    self.share_over(ctx, how);
+                }
             }
             Session::Watching { link, view } => link.pump(ctx, view),
             Session::None => {}
         }
-        if !offline {
-            self.state.reconcile_overlay();
+        if !self.offline {
+            for room in self.state.left_rooms.take_closing() {
+                if let Some(handle) = self.runtime() {
+                    handle.spawn(room.close());
+                }
+            }
+            let recording = self.groups.has_recording();
+            self.state
+                .reconcile_overlay(self.groups.call_role(), recording);
             self.announce_hosting();
+            if self.state.session.hosting().is_some() {
+                self.state.room.check.poll(ctx, &self.state.store.settings);
+            }
         }
     }
 
     /// Manual rooms use the create dialog. Quick Share starts its chosen source
     /// immediately with the link access advertised in Settings.
     fn open_room(&mut self, ctx: &egui::Context, initial: Option<presenter::Source>) {
-        if state::decide(self.state.session.role(), state::Start::Open) == state::Decision::Refuse {
-            return;
-        }
-        let Some(handle) = self.runtime() else {
-            return;
-        };
         let mut config = presenter::PresenterConfig::from_settings(&self.state.store.settings);
         #[cfg(windows)]
         if initial.is_none() {
             config.audio_scope = self.state.room_audio.clone();
         }
         config.expires_in_seconds = self.state.new_room_expiry.seconds();
-        config.display_name = self
-            .state
-            .store
-            .identity
-            .as_ref()
-            .map(|identity| identity.display_name().to_owned());
-        let access = if initial.is_some() {
-            RoomAccess::AnyoneWithLink
-        } else {
-            if self.state.store.settings.room_access != self.state.new_room_access {
-                self.state.store.settings.room_access = self.state.new_room_access;
-                let _ = self.state.store.persist_settings();
-            }
-            self.state.new_room_access
+        let access = match initial {
+            Some(_) => RoomAccess::AnyoneWithLink,
+            None => self.state.new_room_access,
         };
         match access {
-            RoomAccess::AnyoneWithLink => {
-                config.access_policy = RoomAccessPolicy::Public;
-                config.auto_approve = true;
-            }
-            RoomAccess::AskFirst => {
-                config.access_policy = RoomAccessPolicy::ApprovalRequired;
-                config.auto_approve = false;
-            }
+            RoomAccess::AnyoneWithLink => config.access_policy = RoomAccessPolicy::Public,
+            RoomAccess::AskFirst => config.access_policy = RoomAccessPolicy::ApprovalRequired,
             RoomAccess::FriendsOnly => {
                 config.access_policy = RoomAccessPolicy::FriendsOnly;
-                config.auto_approve = true;
                 config.allowed_friend_codes = self
                     .state
                     .store
@@ -395,46 +736,92 @@ impl ClarityApp {
         }
         config.initial_source = initial;
         if crate::development_env("CLARITY_PRESENT_SYNTHETIC").is_some() {
-            config.initial_source = Some(presenter::Source::Synthetic);
+            config.initial_source = Some(presenter::Source::Pattern(presenter::TEST_PATTERN));
         }
-        self.groups.hide();
+        self.host(ctx, config);
+    }
+
+    /// Hosts the room that `config` describes, and shows it.
+    fn host(&mut self, ctx: &egui::Context, mut config: presenter::PresenterConfig) {
+        let Some(handle) = self.runtime() else {
+            return;
+        };
+        let own = self.state.store.identity.as_ref();
+        config.display_name = own.map(|identity| identity.display_name().to_owned());
         self.state.set_session(Session::None);
         let view = host::PresenterView::creating(presenter::bitrate_for(config.profile));
         let link = presenter::PresenterLink::start(&handle, ctx, config);
-        #[cfg(windows)]
-        let link = {
-            let mut link = link;
-            link.copy_on_live = initial.is_some();
-            link
-        };
         self.state.set_session(Session::Hosting { link, view });
+        self.state.go(Screen::Room);
     }
 
     /// Joins the room at `url`, leaving any room being watched first.
     fn join_room(&mut self, ctx: &egui::Context, frame: &eframe::Frame, url: &str) {
-        if state::decide(self.state.session.role(), state::Start::Join(url))
-            != state::Decision::Proceed
-        {
-            return;
-        }
         let Some(handle) = self.runtime() else {
             return;
         };
+        let mut view = watch::ViewerView::joining(url);
+        let name = self.state.return_to(&mut view);
+        let own = self.state.store.identity.as_ref();
         let config = viewer::ViewerConfig {
-            display_name: self
-                .state
-                .store
-                .identity
-                .as_ref()
-                .map(|identity| identity.display_name().to_owned()),
+            display_name: name
+                .clone()
+                .or_else(|| own.map(|identity| identity.display_name().to_owned())),
             identity: session_identity(&self.state.store),
             force_relay: self.state.store.settings.always_relay,
         };
-        self.groups.hide();
         self.state.set_session(Session::None);
-        let view = watch::ViewerView::joining(url);
         let link = viewer::ViewerLink::start(&handle, ctx, url, config, native_handle(frame));
+        if view.volume != volume::Volume::default() {
+            let level = view.volume.level();
+            link.command(clarity_client::viewer::ViewerCommand::SetVolume(level));
+        }
         self.state.set_session(Session::Watching { link, view });
+        self.state.room.name = name;
+        self.state.go(Screen::Room);
+    }
+
+    /// Does what a press of the Quick Share shortcut asks for.
+    #[cfg(windows)]
+    fn quick_share(&mut self, ctx: &egui::Context, foreground: u64) {
+        use quick_share::Press;
+        match Press::now(&self.state) {
+            Press::Wait => {}
+            Press::Refuse(why) => {
+                quick_share::sound(false);
+                self.state.tray.notify(why.into());
+            }
+            Press::Copy => {
+                if let Session::Hosting { link, view } = &mut self.state.session {
+                    link.copy(view);
+                }
+            }
+            Press::Share => {
+                let wanted = &self.state.store.settings.quick_source;
+                let why = match self.state.room.check.gap() {
+                    Some(gap) => {
+                        let [why, help] = gap.words();
+                        // The next press asks this computer again.
+                        self.state.room.check.check_again();
+                        format!("{}. {why} {help}", share_check::UNAVAILABLE)
+                    }
+                    None => match quick_share::resolve(wanted, foreground) {
+                        Some((target, label)) => return self.state.quick_share(target, label),
+                        None => quick_share::not_found(wanted).to_owned(),
+                    },
+                };
+                self.refuse_quick_share(ctx, why);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Opens the settings of Quick Share, which then say why nothing is shared.
+    #[cfg(windows)]
+    fn refuse_quick_share(&mut self, ctx: &egui::Context, why: String) {
+        self.state.open_settings(SettingsSection::QuickShare);
+        self.state.quick_error = Some(why);
+        tray::show(ctx);
     }
 
     /// Announces the hosted room to presence once it opens (and withdraws it
@@ -470,20 +857,88 @@ impl ClarityApp {
         }));
     }
 
+    /// Nobody sees the screen of whoever shared it in a room or a call. The window says so, too.
+    fn share_over(&self, ctx: &egui::Context, how: Notice) {
+        if !notice::in_front(ctx) {
+            self.tell(how);
+        }
+    }
+
+    /// Says something outside the window.
+    fn tell(&self, notice: Notice) {
+        #[cfg(windows)]
+        self.state.tray.notify(notice.words().into());
+        #[cfg(target_os = "linux")]
+        if let Some(rt) = &self.runtime {
+            rt.spawn(notice.send());
+        }
+    }
+
+    /// Shows what `CLARITY_SCENE` names: words between dots, each known to
+    /// `AppState::apply_scene` or `Groups::demo_scene`, such as
+    /// `groups.call.palette`. The second kind needs the demo's groups.
+    #[cfg(any(test, debug_assertions))]
+    fn show_scene(&mut self, ctx: &egui::Context, spec: &str) {
+        let demo = self.groups.in_demo();
+        for token in spec.split('.') {
+            let screen = self.state.apply_scene(token);
+            let group = demo && self.groups.demo_scene(ctx, &self.state.store, token);
+            if !screen && !group {
+                eprintln!("clarity: no scene is called {token}");
+            }
+            if token.ends_with("own-window") {
+                // Inside the picture, or it would open a second window.
+                ctx.set_embed_viewports(true);
+            }
+        }
+        // Nobody pressed anything, so nothing is copied or saved.
+        self.groups.take_intents();
+    }
+
     /// Injects a presenter session for demo screenshots of the Room
     /// (`CLARITY_SEED_PRESENT`), without a running server. The value picks
-    /// the phase: `idle`, `picking`, `closing`, `ended`, `failed`, or
-    /// anything else for a live share.
+    /// the state, see [`room::demo::presenter_view`].
+    #[cfg(debug_assertions)]
     fn seed_demo_presenter(&mut self, ctx: &egui::Context, scene: &str) {
         let Some(handle) = self.runtime() else {
             return;
         };
         let profile = self.state.store.settings.capture_profile;
-        let link = presenter::PresenterLink::detached(&handle, ctx, profile);
-        let view = demo_presenter_view(scene);
+        let mut link = presenter::PresenterLink::detached(&handle, ctx, profile);
+        let mut view = room::demo::presenter_view(scene);
+        // Of a server that nobody can reach.
+        link.server = Some(String::new());
+        link.access_policy = RoomAccessPolicy::ApprovalRequired;
+        link.audio_scope = presenter::AudioScope::Filtered;
+        if view.takes_frames() {
+            link.source_label = "Display 1".to_owned();
+            if scene != "first" {
+                view.picture = room::demo::picture(ctx);
+            }
+        }
         self.state.set_session(Session::Hosting { link, view });
         self.state.go(Screen::Room);
     }
+}
+
+/// A minimized window is still laid out while a screen has a window of its own. Without its frame
+/// it is as large as an icon then, so the page keeps the size it had, and its scroll positions.
+fn keep_size_while_minimized(input: &mut egui::RawInput) {
+    if input.viewport().minimized == Some(true) {
+        input.screen_rect = None;
+    }
+}
+
+/// Egui knows a minimized window, but takes one in the tray for visible.
+fn hide_in_the_tray(ctx: &egui::Context, visible: Option<bool>) {
+    if visible != Some(false) {
+        return;
+    }
+    ctx.input_mut(|input| {
+        if let Some(window) = input.raw.viewports.get_mut(&input.raw.viewport_id) {
+            window.occluded = Some(true);
+        }
+    });
 }
 
 impl eframe::App for ClarityApp {
@@ -492,60 +947,56 @@ impl eframe::App for ClarityApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        keep_size_while_minimized(input);
+        self.capture.point(input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        if self.gallery.is_some() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        self.capture.lose_graphics(ctx, frame);
+        #[cfg(windows)]
+        placement::wake_restored(ctx, placement::is_open);
+        let window = frame.winit_window();
+        hide_in_the_tray(ctx, window.and_then(|window| window.is_visible()));
+        if !self.capture.is_on() {
+            self.window
+                .follow(frame, &mut self.state.store.settings.window);
+        }
+        self.save_before_quitting(ctx);
+        self.drive_closing(ctx);
         self.drive_presence(ctx);
-        if !self.offline_mode()
-            && let Some(rt) = self.runtime.as_ref()
-        {
-            self.groups.load_icons(
-                ctx,
-                &self.state.store,
-                rt.handle(),
-                self.state.on_screen(Screen::Home),
-            );
-        }
-        if !matches!(
-            self.state.mode,
-            Mode::Main {
-                screen: Screen::Groups
-            }
-        ) {
-            self.groups.hide();
-        } else {
-            self.groups.logic(
-                ctx,
-                matches!(self.state.overlay, Overlay::None)
-                    && matches!(self.state.session, Session::None)
-                    && !self.offline_mode(),
-            );
-        }
+        self.drive_groups(ctx);
         self.drive_session(ctx, frame);
         // Apply a queued Pause before polling unread changes on this frame.
         #[cfg(windows)]
         tray::pump(&mut self.state, &mut self.groups, ctx);
-        if !self.offline_mode()
+        if !self.offline
             && let Some(rt) = self.runtime.as_ref()
             && self
                 .groups
                 .check_alerts(ctx, &self.state.store, rt.handle())
         {
-            #[cfg(windows)]
-            self.state.tray.notify(group_notice::MESSAGE.into());
-            #[cfg(target_os = "linux")]
-            rt.spawn(group_notice::send());
+            self.tell(Notice::Messages);
+        }
+        if !self.offline
+            && self
+                .state
+                .door_rings(notice::in_front(ctx), std::time::Instant::now())
+        {
+            self.tell(Notice::Request);
         }
         #[cfg(windows)]
-        {
+        if !self.offline {
             let enabled = self.state.store.settings.quick_share
-                && !self.offline_mode()
                 && matches!(self.state.mode, Mode::Main { .. });
             if enabled {
-                static WARM: std::sync::Once = std::sync::Once::new();
-                WARM.call_once(|| {
-                    let _ = std::thread::Builder::new()
-                        .name("clarity-warmup".into())
-                        .spawn(clarity_client::ensure_gstreamer);
-                });
+                // This also loads the media engine, so that the first press starts sooner.
+                self.state.room.check.poll(ctx, &self.state.store.settings);
             }
             let active = self
                 .state
@@ -566,54 +1017,37 @@ impl eframe::App for ClarityApp {
                 self.state
                     .quick_hotkey
                     .poll(enabled, &self.state.store.settings, ctx)
-                && matches!(self.state.overlay, Overlay::None)
             {
-                match &mut self.state.session {
-                    Session::Hosting { view, link } if view.running() => {
-                        if !link.copy_on_live
-                            && let Some(open) = view.open()
-                            && !open.closing
-                        {
-                            link.copy(&open.viewer_url, view.sharing());
-                            ctx.request_repaint();
-                        }
-                    }
-                    Session::Watching { view, .. } if !view.ended() => {}
-                    _ => {
-                        self.state.go(Screen::Room);
-                        match quick_share::resolve(
-                            &self.state.store.settings.quick_source,
-                            foreground,
-                        ) {
-                            Some((target, label)) => {
-                                self.open_room(
-                                    ctx,
-                                    Some(presenter::Source::Target {
-                                        target,
-                                        tone_map: self.state.store.settings.hdr_tone_mapping,
-                                    }),
-                                );
-                                if let Session::Hosting { link, .. } = &mut self.state.session {
-                                    link.source_label = label;
-                                }
-                            }
-                            None => {
-                                self.state.go(Screen::Settings);
-                                self.state.quick_error = Some(
-                                    "Source unavailable. Choose a Quick Share source before sharing.".into()
-                                );
-                                tray::show(ctx);
-                            }
-                        }
-                    }
-                }
+                self.quick_share(ctx, foreground);
             }
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        handle_shortcuts(&ctx, &mut self.state);
+        #[cfg(debug_assertions)]
+        if let Some(gallery) = &mut self.gallery {
+            gallery.show(ui, &self.pal);
+            self.capture.tick(&ctx);
+            return;
+        }
+        room::before(&ctx, &mut self.state, &self.groups);
+        let zoom = &mut self.state.store.settings.zoom;
+        let changed = self.window.keys(&ctx, zoom);
+        if !self.capture.is_on() {
+            main_window::zoom(&ctx, *zoom);
+        }
+        if changed {
+            self.state.save_settings();
+        }
+        handle_shortcuts(&ctx, &mut self.state, &mut self.groups);
+        let shown = self.state.on_screen(Screen::Groups);
+        let alone = self.groups.fills_window(shown);
+        let full = alone || room::fills_display(&self.state) || ui::window_filled(&ctx);
+        // The window of a screenshot stays as large as it is.
+        if full != std::mem::replace(&mut self.full, full) && !self.capture.is_on() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(full));
+        }
 
         // While native video plays, the viewer stage is a transparent hole the
         // subsurface below shows through; everything opaque must paint around
@@ -625,38 +1059,39 @@ impl eframe::App for ClarityApp {
             .filter(|view| view.native_video && self.state.on_screen(Screen::Room))
             .and_then(|view| view.stage_rect);
 
-        // Rounded window body painted behind the panels.
+        // Rounded window body painted behind the panels. The fill goes under the translucent border,
+        // or the desktop shines through where no panel covers it, such as below a separator.
         let painter = ctx.layer_painter(egui::LayerId::background());
+        let corners = egui::CornerRadius::same(12);
         match hole {
             Some(hole) => {
                 // Four rects can't round corners, so the body loses its corner
                 // rounding while a native room is on screen — acceptable.
                 crate::ui::fill_around(&painter, ui.max_rect(), hole, self.pal.window);
-                painter.rect_stroke(
-                    ui.max_rect(),
-                    egui::CornerRadius::same(12),
-                    egui::Stroke::new(1.0_f32, self.pal.border),
-                    egui::StrokeKind::Inside,
-                );
             }
             None => {
-                painter.rect(
-                    ui.max_rect(),
-                    egui::CornerRadius::same(12),
-                    self.pal.window,
-                    egui::Stroke::new(1.0_f32, self.pal.border),
-                    egui::StrokeKind::Inside,
-                );
+                painter.rect_filled(ui.max_rect(), corners, self.pal.window);
             }
         }
+        let border = egui::Stroke::new(1.0_f32, self.pal.border);
+        painter.rect_stroke(ui.max_rect(), corners, border, egui::StrokeKind::Inside);
 
-        chrome::title_bar(ui, &self.pal, &mut self.state);
-
-        let jump = if self.state.shows_sidebar() {
-            chrome::sidebar(ui, &self.pal, &mut self.state, &mut self.groups)
-        } else {
-            None
-        };
+        let window = ui.max_rect();
+        let title_bar = room::title_bar(&ctx, &self.state);
+        if !alone {
+            if title_bar == room::TitleBar::Above {
+                chrome::title_bar(ui, &self.pal, &mut self.state, &mut self.groups);
+            }
+            if !full {
+                self.groups.recording_bar(ui, &self.pal);
+            }
+            if self.state.shows_sidebar() {
+                chrome::sidebar(ui, &self.pal, &mut self.state, &mut self.groups);
+            }
+        }
+        let elsewhere = !full
+            && matches!(self.state.mode, Mode::Main { .. })
+            && self.groups.playing_bar(ui, &self.pal, &self.state.store);
 
         // With a hole, nothing opaque may cover the stage: the room's own
         // panels fill themselves, and `viewer_stage` covers the rest.
@@ -668,58 +1103,79 @@ impl eframe::App for ClarityApp {
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ui, |ui| match self.state.mode {
-                Mode::FirstRun { .. } => screens::onboarding(ui, &self.pal, &mut self.state),
+                Mode::FirstRun(_) => onboarding::onboarding(ui, &self.pal, &mut self.state),
                 Mode::Main { screen } => match screen {
-                    Screen::Home => screens::home(ui, &self.pal, &mut self.state),
-                    Screen::Room => room::view(ui, &self.pal, &mut self.state),
-                    Screen::Friends => screens::friends(ui, &self.pal, &mut self.state),
-                    Screen::Groups => {
-                        let runtime = self
-                            .runtime
-                            .as_ref()
-                            .filter(|_| !self.offline_mode())
-                            .map(|rt| rt.handle());
-                        let key = egui::Id::new("quick-reactions");
-                        let prefs = self.state.store.settings.quick_reactions;
-                        ui.data_mut(|d| d.insert_temp(key, prefs));
-                        self.groups.show(
-                            ui,
-                            &self.pal,
-                            &self.state.store,
-                            runtime,
-                            matches!(self.state.session, Session::None),
-                            jump.as_ref(),
-                        );
-                        if let Some(next) = ui.data(|d| d.get_temp::<[bool; 5]>(key))
-                            && next != prefs
-                        {
-                            self.state.store.settings.quick_reactions = next;
-                            if self.state.store.persist_settings().is_err() {
-                                ui.label("Could not save quick reactions.");
-                            }
-                        }
+                    Screen::Home => home::home(ui, &self.pal, &mut self.state, &mut self.groups),
+                    Screen::Room => room::view(ui, &self.pal, &mut self.state, &mut self.groups),
+                    Screen::Friends => {
+                        friends::friends(ui, &self.pal, &mut self.state, &mut self.groups);
                     }
-                    Screen::Settings => screens::settings(ui, &self.pal, &mut self.state),
+                    Screen::Groups => self.groups.page(ui, &self.pal, &self.state.store),
+                    Screen::Settings => {
+                        settings::settings(ui, &self.pal, &mut self.state, &mut self.groups);
+                    }
                 },
             });
+        if !full {
+            self.groups.check_playing_bar(&ctx, elsewhere);
+        }
+        // Windows of watched screens, and questions, on every main screen.
+        if matches!(self.state.mode, Mode::Main { .. }) {
+            // Windows of watched screens, and questions, on every main screen.
+            room::window(&ctx, &self.pal, &mut self.state, &mut self.groups);
+            let state = &mut self.state;
+            self.groups
+                .layers(&ctx, &self.pal, &state.store, &mut state.recent);
+        } else {
+            // The link of another device can be all that somebody came with.
+            self.groups.linking_sheet(&ctx, &self.pal);
+        }
 
         if let Session::Watching { link, .. } = &self.state.session {
             link.sync_stage(hole);
         }
+        if let room::TitleBar::Over(shown) = title_bar {
+            let id = ui.id().with("title bar over the stage");
+            let mut over = ui.new_child(egui::UiBuilder::new().id(id).max_rect(window));
+            over.multiply_opacity(shown);
+            chrome::title_bar(&mut over, &self.pal, &mut self.state, &mut self.groups);
+        }
 
         match &self.state.overlay {
             Overlay::None => {}
-            Overlay::Palette { .. } => screens::command_palette(&ctx, &self.pal, &mut self.state),
-            Overlay::Create { .. } => screens::create_room_modal(&ctx, &self.pal, &mut self.state),
-            Overlay::Join { .. } => screens::join_room_modal(&ctx, &self.pal, &mut self.state),
-            Overlay::Busy(_) => screens::busy_modal(&ctx, &self.pal, &mut self.state),
+            Overlay::Palette { .. } => {
+                palette::command_palette(&ctx, &self.pal, &mut self.state, &mut self.groups)
+            }
+            Overlay::Create => dialogs::create_room_modal(&ctx, &self.pal, &mut self.state),
+            Overlay::Join { .. } => {
+                dialogs::join_modal(&ctx, &self.pal, &mut self.state, &mut self.groups)
+            }
+            Overlay::Elsewhere(_) => dialogs::elsewhere_modal(&ctx, &self.pal, &mut self.state),
+            Overlay::Busy(_) => dialogs::busy_modal(&ctx, &self.pal, &mut self.state),
+            Overlay::Leave { .. } => {
+                dialogs::leave_question(&ctx, &self.pal, &mut self.state, &self.groups);
+            }
+            Overlay::ReplaceIdentity { .. } => {
+                dialogs::replace_identity_modal(&ctx, &self.pal, &mut self.state)
+            }
+            Overlay::RenameFriend { .. } => {
+                dialogs::rename_friend_modal(&ctx, &self.pal, &mut self.state, &self.groups);
+            }
+            Overlay::RemoveFriend { .. } => {
+                dialogs::remove_friend_modal(&ctx, &self.pal, &mut self.state, &self.groups);
+            }
             #[cfg(windows)]
             Overlay::SourcePicker(_) => {
-                source_picker::source_picker_modal(&ctx, &self.pal, &mut self.state);
+                let runtime = self.runtime.as_ref().filter(|_| !self.offline);
+                let helper = runtime.map(|rt| (rt.handle(), &ctx));
+                source_picker::source_picker_modal(&ctx, &self.pal, &mut self.state, helper);
             }
         }
 
-        self.capture.tick(&ctx);
+        self.window.show(&ctx, &self.pal);
+        if self.capture.tick(&ctx) {
+            self.state.exit = Exit::Leaves;
+        }
     }
 }
 
@@ -734,9 +1190,10 @@ fn session_identity(store: &clarity_identity::Store) -> Option<SessionIdentity> 
     })
 }
 
-/// Populates an empty store with a demo identity and a couple of pending
-/// contacts, for screenshots and manual testing (`CLARITY_SEED_DEMO=1`). A
-/// no-op once an identity exists.
+/// Populates an empty store with a demo identity and a few friends, the same
+/// people as in the demo groups, for screenshots and manual testing
+/// (`CLARITY_SEED_DEMO=1`). A no-op once an identity exists.
+#[cfg(debug_assertions)]
 fn seed_demo(store: &mut clarity_identity::Store) {
     if store.identity.is_some() {
         return;
@@ -745,211 +1202,55 @@ fn seed_demo(store: &mut clarity_identity::Store) {
         return;
     };
     let own = identity.friend_code();
-    for name in ["Mara Kovács", "Dan Reyes"] {
-        if let Ok(friend) = clarity_identity::Identity::create(name, "device") {
-            let _ = store.contacts.add(&friend.friend_code(), name, &own);
+    use groups::demo::Person;
+    for person in [Person::Mara, Person::Priya, Person::Ade, Person::Dan] {
+        let code = person.code();
+        let _ = store.contacts.add(&code, person.name(), &own);
+        // Dan has not answered yet.
+        if person != Person::Dan {
+            store.contacts.confirm(&code);
         }
     }
-    // Confirm the first contact so the demo shows an active friend alongside a
-    // pending one.
-    let first = store.contacts.iter().next().map(|c| c.code.clone());
-    if let Some(first) = first {
-        store.contacts.confirm(&first);
-    }
+    store.contacts.mark_sent();
+    store.settings.told_name_shows = true;
     if let Err(error) = store
         .save_identity(identity)
         .and_then(|()| store.persist_contacts())
+        .and_then(|()| store.persist_settings())
     {
         eprintln!("clarity: could not save demo data: {error}");
     }
 }
 
-/// A demo presenter view for screenshots, in the phase `scene` names (see
-/// [`ClarityApp::seed_demo_presenter`]).
-fn demo_presenter_view(scene: &str) -> host::PresenterView {
-    use clarity_protocol::SharingState;
-    use host::{HostEnd, HostEvent};
-
-    let mut view = host::PresenterView::creating(6_000);
-    if scene == "failed" {
-        view.on(HostEvent::Ended(HostEnd::Failed(
-            "Could not create the room: connection refused".to_owned(),
-        )));
-        return view;
-    }
-    view.on(HostEvent::Opened {
-        room_id: "YCIUG6X8".to_owned(),
-        viewer_url: "https://clarity.example/r/YCIUG6X8#secret".to_owned(),
-        presenter_secret: secrecy::SecretString::from("demo".to_owned()),
-    });
-    view.countdown = Some(state::RoomCountdown {
-        seconds: 3 * 60 * 60 + 12 * 60,
-        at: std::time::Instant::now(),
-    });
-    view.messages = vec![
-        state::ChatMessage {
-            from: "June Tan".to_owned(),
-            text: "the left column is dropping frames on scroll".to_owned(),
-            own: false,
-        },
-        state::ChatMessage {
-            from: "You".to_owned(),
-            text: "switching to text mode — better?".to_owned(),
-            own: true,
-        },
-        state::ChatMessage {
-            from: "Ade Okafor".to_owned(),
-            text: "much clearer now, keep it there".to_owned(),
-            own: false,
-        },
-    ];
-    if scene == "idle" || scene == "picking" {
-        if scene == "picking" {
-            view.on(HostEvent::Share);
-        }
-        return view;
-    }
-    view.viewers.insert(
-        "v1".to_owned(),
-        state::ViewerCard {
-            name: "June Tan".to_owned(),
-            connected: true,
-            bitrate_kbps: Some(2_100),
-            round_trip_ms: Some(12.0),
-            packets_lost: Some(0),
-            packets_sent: Some(184_000),
-            audio_target_kbps: Some(128),
-            target_kbps: 6_000,
-            codec: Some("AV1".to_owned()),
-        },
-    );
-    view.viewers.insert(
-        "v2".to_owned(),
-        state::ViewerCard {
-            name: "Ade Okafor".to_owned(),
-            connected: true,
-            bitrate_kbps: Some(1_450),
-            round_trip_ms: Some(96.0),
-            packets_lost: Some(1_400),
-            packets_sent: Some(100_000),
-            audio_target_kbps: Some(128),
-            target_kbps: 2_500,
-            codec: Some("VP8".to_owned()),
-        },
-    );
-    // A minute of samples so the diagnostics sparkline has a shape.
-    let now = std::time::Instant::now();
-    for i in 0..60u32 {
-        let age = std::time::Duration::from_secs((60 - i).into());
-        if let Some(at) = now.checked_sub(age) {
-            let wave = ((i as f32 / 6.0).sin() * 800.0) as i32;
-            view.bitrate_history
-                .record_at(at, (3_400 + wave).max(0) as u32);
-        }
-    }
-    view.on(HostEvent::JoinRequested(state::JoinRequest {
-        peer_id: "p1".to_owned(),
-        name: Some("Priya".to_owned()),
-        friend_code: Some("clr-9QF2-X1LM".to_owned()),
-    }));
-    view.on(HostEvent::Sharing(SharingState::Live));
-    match scene {
-        "closing" => {
-            view.on(HostEvent::Close);
-        }
-        "ended" => {
-            view.on(HostEvent::Ended(HostEnd::CloseUnconfirmed));
-        }
-        _ => {}
-    }
-    view
-}
-
-/// Injects a viewing session for demo screenshots of the watching Room
-/// (`CLARITY_SEED_WATCH`), without a running server. The value picks the
-/// phase: `connecting`, `awaiting`, `idle` (admitted to an idle room),
-/// `away` (the presenter disconnected), `signaling` (this viewer's link
-/// dropped), `recovering`, `rejected`, or `ended`.
-fn seed_demo_viewer(state: &mut AppState, scene: &str) {
-    use clarity_client::viewer::{EndReason, ViewerPhase};
-    use clarity_protocol::SharingState;
-    use watch::{WatchEnd, WatchEvent};
-
-    let mut view = watch::ViewerView::joining("https://clarity.example/r/DEMOROOM#secret");
-    let sharing = |view: &mut watch::ViewerView, sharing| view.on(WatchEvent::Sharing(sharing));
-    match scene {
-        "connecting" => {}
-        "awaiting" => {
-            view.on(WatchEvent::Phase(ViewerPhase::AwaitingApproval));
-            sharing(&mut view, SharingState::Idle);
-        }
-        "idle" => {
-            view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
-            sharing(&mut view, SharingState::Idle);
-        }
-        "away" => {
-            view.on(WatchEvent::Phase(ViewerPhase::Negotiating));
-            sharing(&mut view, SharingState::Live);
-            view.on(WatchEvent::PresenterConnected(false));
-        }
-        "signaling" => {
-            view.on(WatchEvent::Phase(ViewerPhase::Live));
-            sharing(&mut view, SharingState::Live);
-            view.on(WatchEvent::Signaling(
-                clarity_client::signaling::SignalingState::Reconnecting,
-            ));
-        }
-        "recovering" => {
-            view.on(WatchEvent::Phase(ViewerPhase::Live));
-            sharing(&mut view, SharingState::Live);
-            view.on(WatchEvent::Connection(
-                clarity_client::ConnectionState::Failed,
-            ));
-        }
-        "rejected" => {
-            sharing(&mut view, SharingState::Idle);
-            view.on(WatchEvent::Ended(WatchEnd::Room(EndReason::Rejected)));
-        }
-        _ => {
-            sharing(&mut view, SharingState::Idle);
-            view.on(WatchEvent::Ended(WatchEnd::Room(EndReason::RoomClosed)));
-        }
-    }
-    state.set_session(Session::Watching {
-        link: viewer::ViewerLink::detached(),
-        view,
-    });
-    state.go(Screen::Room);
-}
-
-/// Injects a live friend into the presence view for demo screenshots, so the
-/// populated "Live now"/room UI is exercised without a running server.
+/// Puts the demo's friends into the presence view for screenshots: one hosts
+/// a room, one is online, one was here before, and somebody new asks.
+#[cfg(any(test, debug_assertions))]
 fn seed_demo_presence(state: &mut AppState) {
+    use groups::demo::Person;
     state.presence_view.link =
         PresenceLinkState::Running(clarity_client::presence::PresenceState::Connected);
-    let Some(code) = state
-        .store
-        .contacts
-        .active()
-        .next()
-        .map(|contact| contact.code.clone())
-    else {
-        return;
+    let room = clarity_protocol::HostedRoom {
+        room_id: "demo-room".to_owned(),
+        viewer_url: "https://clarity.example/r/demo-room#secret".to_owned(),
+        viewer_count: 4,
+        sharing_state: clarity_protocol::SharingState::Live,
     };
-    state.presence_view.friends.insert(
-        code.clone(),
-        clarity_protocol::FriendPresence {
-            code,
-            online: true,
-            hosting: Some(clarity_protocol::HostedRoom {
-                room_id: "demo-room".to_owned(),
-                viewer_url: "https://clarity.example/r/demo-room#secret".to_owned(),
-                viewer_count: 4,
-                sharing_state: clarity_protocol::SharingState::Live,
-            }),
-            last_seen_seconds_ago: None,
-        },
-    );
+    for (person, hosting, seen) in [
+        (Person::Mara, Some(room), None),
+        (Person::Priya, None, None),
+        (Person::Ade, None, Some(3 * 60 * 60)),
+    ] {
+        let code = person.code();
+        let friend = clarity_protocol::FriendPresence {
+            code: code.clone(),
+            name: Some(person.name().to_owned()),
+            online: seen.is_none(),
+            hosting,
+            last_seen_seconds_ago: seen,
+        };
+        state.presence_view.friends.insert(code, friend);
+    }
+    state.presence_view.requests = vec![Person::Jules.code()];
 }
 
 /// Window handles for the native video path, behind `CLARITY_NATIVE_VIDEO=1`.
@@ -973,51 +1274,119 @@ fn native_handle(frame: &eframe::Frame) -> Option<clarity_client::NativeHandle> 
     }
 }
 
-fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
-    // Read focus first: `memory()` takes the same context lock that `input_mut()`
-    // holds, so reading it inside the closure would deadlock.
-    let typing = ctx.memory(|m| m.focused().is_some());
-    // Global shortcuts are inert during the first run and under a modal.
-    let global = state::shortcuts_allowed(&state.mode, &state.overlay);
-    ctx.input_mut(|i| {
-        if global && i.consume_key(egui::Modifiers::COMMAND, egui::Key::K) {
+/// Brings the window back from the tray or from behind other windows, for a
+/// question the user has to answer.
+fn show_window(ctx: &egui::Context) {
+    #[cfg(windows)]
+    tray::show(ctx);
+    #[cfg(not(windows))]
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+/// The app's shortcuts. Menus and sheets of the UI kit take the keys that
+/// belong to them before this runs.
+fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState, groups: &mut groups::Groups) {
+    use egui::{Key, Modifiers};
+    const SHIFTED: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+    // The search is a sheet too, but one that other shortcuts may replace.
+    let searching = matches!(state.overlay, Overlay::Palette { .. });
+    // Inert during the first run and while something modal is open.
+    if state::shortcuts_allowed(&state.mode, &state.overlay) && (searching || !ui::sheet_open(ctx))
+    {
+        if pressed(Modifiers::COMMAND, Key::K) {
             state.open_palette();
         }
-        // ⌘N opens the create-room modal, unless typing in a field.
-        if global && !typing && i.consume_key(egui::Modifiers::COMMAND, egui::Key::N) {
+        if pressed(Modifiers::COMMAND, Key::N) {
             state.open_create();
         }
-        // The palette's advertised shortcuts: ⌘⇧A → Friends, ⌘, → Settings.
-        if global
-            && i.consume_key(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::A,
-            )
-        {
-            state.go(Screen::Friends);
+        if pressed(SHIFTED, Key::A) {
+            state.open_friend_form();
         }
-        if global && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma) {
+        if pressed(Modifiers::COMMAND, Key::Comma) {
             state.go(Screen::Settings);
         }
-        // Esc closes the topmost layer only: an overlay before theatre.
-        if i.key_pressed(egui::Key::Escape) {
-            state.escape();
+        if pressed(Modifiers::COMMAND, Key::Q) {
+            state.quit();
         }
+        if let Some(call) = groups.call() {
+            let mute = pressed(SHIFTED, Key::M).then(|| call.mic());
+            let deafen = pressed(SHIFTED, Key::D).then(|| call.deafen());
+            for act in [mute, deafen].into_iter().flatten().flatten() {
+                groups.call_act(act);
+            }
+        }
+        // These are about what the search covers.
+        let uncovered = state.overlay.is_none();
+        let on_groups = uncovered && state.on_screen(Screen::Groups);
+        if on_groups && pressed(Modifiers::COMMAND, Key::F) {
+            groups.find(ctx);
+        }
+        let in_group = on_groups && groups.open_group_id().is_some();
+        for (key, down) in [(Key::ArrowUp, false), (Key::ArrowDown, true)] {
+            if uncovered
+                && matches!(
+                    state.screen(),
+                    Some(Screen::Home | Screen::Friends | Screen::Groups)
+                )
+                && pressed(Modifiers::ALT, key)
+                && groups.open_neighbor(in_group, down)
+            {
+                state.go(Screen::Groups);
+            }
+        }
+        let in_room = state.on_screen(Screen::Room) && state.overlay.is_none();
         // `T` toggles theatre in the room, when not typing in a field.
-        if state.on_screen(Screen::Room)
-            && state.overlay.is_none()
-            && !typing
-            && i.consume_key(egui::Modifiers::NONE, egui::Key::T)
-        {
-            state.theatre = !state.theatre;
+        if in_room && !ctx.text_edit_focused() && pressed(Modifiers::NONE, Key::T) {
+            room::toggle_theatre(state);
         }
-    });
+        if in_room && pressed(Modifiers::NONE, Key::F11) {
+            room::toggle_full_screen(state);
+        }
+    }
+    // Esc closes the topmost thing only.
+    if !ui::layer_open(ctx)
+        && ctx.input(|i| i.key_pressed(Key::Escape))
+        && !state.escape()
+        && state.on_screen(Screen::Groups)
+    {
+        groups.escape();
+    }
+}
+
+/// How long hovers, switches and dialogs take to change, in seconds. Nothing moves when the system
+/// asks for less motion, or in a screenshot, which must not catch something halfway.
+fn motion() -> f32 {
+    if system_animations() && crate::development_env("CLARITY_SHOT").is_none() {
+        0.14
+    } else {
+        0.0
+    }
+}
+
+#[cfg(windows)]
+fn system_animations() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: windows_sys::core::BOOL = 1;
+    // SAFETY: for this action Windows writes one BOOL to the pointer.
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    on != 0
+}
+
+/// Linux desktops publish this setting through a portal that the app does not read.
+#[cfg(not(windows))]
+fn system_animations() -> bool {
+    true
 }
 
 /// Baseline egui styling: dark, tight spacing, the design's text sizes. Most
 /// surfaces are drawn explicitly, so this only sets shared defaults.
 fn configure_style(ctx: &egui::Context, pal: &Palette) {
     use egui::{FontFamily, FontId, TextStyle};
+    // Title bars follow Windows otherwise, so a popped out screen would get a light one.
+    ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
         style.visuals = egui::Visuals::dark();
         let widgets = &mut style.visuals.widgets;
@@ -1044,8 +1413,14 @@ fn configure_style(ctx: &egui::Context, pal: &Palette) {
         style.visuals.window_fill = pal.window;
         style.visuals.panel_fill = pal.window;
         style.visuals.extreme_bg_color = pal.input;
+        style.visuals.weak_text_color = Some(pal.text_dim);
+        style.visuals.text_cursor.stroke = egui::Stroke::new(1.5, pal.accent);
         style.visuals.selection.bg_fill = pal.accent_dim;
         style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, pal.accent);
+        style.animation_time = motion();
+        if style.animation_time == 0.0 {
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        }
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.text_styles = [

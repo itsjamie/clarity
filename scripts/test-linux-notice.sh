@@ -38,7 +38,7 @@ import dbus, sys
 service = dbus.SessionBus().get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")
 [notice] = dbus.Interface(service, "org.dunstproject.cmd0").NotificationListHistory()
 if (notice["summary"], notice["body"]) != (
-    "Clarity Share", "New activity in Groups. Open Clarity to read it."
+    "Clarity Share", "You have new messages. Open Clarity Share to read them."
 ):
     sys.exit("Unexpected group notice content")
 print("Dunst displayed one private group notice")

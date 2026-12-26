@@ -4,7 +4,8 @@
 //! *identity*, not by a room secret. The server issues a random challenge, the
 //! client signs it with its Ed25519 key, and the derived friend code becomes the
 //! connection's identity in the presence registry. From there the client
-//! subscribes to its contacts and announces what it is sharing.
+//! subscribes to its contacts, says what its friends call it and announces
+//! what it is sharing.
 
 use std::net::SocketAddr;
 
@@ -16,10 +17,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use clarity_core::{PresenceHandle, RoomCommand, new_challenge, verify_identity_for_hosts};
+use clarity_core::{
+    Hosting, PresenceHandle, RoomCommand, new_challenge, verify_identity_for_hosts,
+};
 use clarity_protocol::{
     ErrorCode, HostedRoom, IDENTITY_CONTEXT_PRESENCE, PROTOCOL_VERSION, PresenceClientMessage,
-    PresenceServerMessage, RoomLifecycle,
+    PresenceServerMessage, RoomLifecycle, profile,
 };
 use futures_util::{SinkExt, StreamExt};
 use secrecy::SecretString;
@@ -198,10 +201,12 @@ async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::l
             continue;
         }
         match parsed {
-            PresenceClientMessage::Subscribe { codes, .. } => {
+            PresenceClientMessage::Subscribe { codes, name, .. } => {
+                // A name nobody may use in a group is none here either.
+                let name = name.map(|name| profile::parse(&name).unwrap_or_default());
                 if state
                     .presence
-                    .subscribe(session_id, sanitize_subscriptions(codes))
+                    .subscribe(session_id, sanitize_subscriptions(codes), name)
                     .await
                     .is_err()
                 {
@@ -249,12 +254,13 @@ async fn handle_presence(socket: WebSocket, state: AppState, handshake: crate::l
 /// announcer must prove presenter-ship with the room's presenter secret, the
 /// viewer URL must point at this deployment, and the client-asserted viewer
 /// count and sharing state are replaced with the room actor's authoritative
-/// values. Returns `None` when any check fails, so the claim is ignored.
+/// values. The room also decides which friends are told. Returns `None` when
+/// any check fails, so the claim is ignored.
 async fn authoritative_hosting(
     state: &AppState,
     room: HostedRoom,
     presenter_secret: Option<String>,
-) -> Option<HostedRoom> {
+) -> Option<Hosting> {
     if !viewer_url_is_local(&state.config, &room.viewer_url) {
         debug!("dropping an announcement with a foreign viewer URL");
         return None;
@@ -272,10 +278,10 @@ async fn authoritative_hosting(
         )
         .await
         .ok()?;
-    if !verify_rx.await.ok()? {
+    let Some(audience) = verify_rx.await.ok()? else {
         debug!("dropping an announcement that failed the presenter proof");
         return None;
-    }
+    };
     let (reply_tx, reply_rx) = oneshot::channel();
     state
         .registry
@@ -286,10 +292,13 @@ async fn authoritative_hosting(
     if snapshot.lifecycle != RoomLifecycle::Open {
         return None;
     }
-    Some(HostedRoom {
-        viewer_count: u32::try_from(snapshot.approved_viewers.len()).unwrap_or(u32::MAX),
-        sharing_state: snapshot.sharing_state,
-        ..room
+    Some(Hosting {
+        room: HostedRoom {
+            viewer_count: u32::try_from(snapshot.approved_viewers.len()).unwrap_or(u32::MAX),
+            sharing_state: snapshot.sharing_state,
+            ..room
+        },
+        audience,
     })
 }
 

@@ -798,6 +798,7 @@
         "room_closed",
         "viewer_not_found",
         "viewer_not_approved",
+        "invitation_not_found",
         "pending_viewer_limit_reached",
         "invalid_destination",
         "invalid_capacity",

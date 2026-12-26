@@ -104,6 +104,13 @@ const LOSS_DECREASE_THRESHOLD: f64 = 0.1;
 const LOSS_INCREASE_THRESHOLD: f64 = 0.02;
 const LOSS_INCREASE_FACTOR: f64 = 1.05;
 
+// Time constant of the moving average of the loss. The vendored element
+// smoothed over a single millisecond, so that every feedback counted alone: one
+// lost packet of the ten in a picture was a tenth, and random losses of 5 %,
+// which are all sent again in time, took the target down to its minimum. A link
+// that really drops a tenth is still recognized within a second.
+const LOSS_AVERAGE_TIME: Duration = Duration::milliseconds(500);
+
 // Minimal duration between 2 updates on the lost based rate controller
 const DELAY_UPDATE_INTERVAL: Duration = Duration::milliseconds(100);
 
@@ -641,12 +648,9 @@ impl Detector {
         let now = now();
 
         if let Some(ref last_update) = self.last_loss_update {
+            let elapsed = Duration::try_from(now - *last_update).unwrap();
             self.loss_average = loss_fraction
-                + (-Duration::try_from(now - *last_update)
-                    .unwrap()
-                    .whole_milliseconds() as f64)
-                    .exp()
-                    * (self.loss_average - loss_fraction);
+                + (-elapsed / LOSS_AVERAGE_TIME).exp() * (self.loss_average - loss_fraction);
         }
 
         self.last_loss_update = Some(now);
@@ -1278,7 +1282,9 @@ impl State {
         bitrate: Bitrate,
         controller_type: ControllerType,
     ) -> bool {
-        let prev_bitrate = Bitrate::min(self.target_bitrate_on_delay, self.target_bitrate_on_loss);
+        // Not the smaller target: an adopted rate can have raised the one on
+        // loss already, and the estimate would never follow.
+        let prev_bitrate = self.estimated_bitrate;
 
         // Ensure min_bitrate <= max_bitrate to avoid panic in clamp()
         let (min_bitrate, max_bitrate) = if self.min_bitrate <= self.max_bitrate {

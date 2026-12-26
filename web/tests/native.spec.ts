@@ -5,14 +5,17 @@ import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 
 import { monitorRelay } from './relay-probe';
+import {
+  closeRoom, enableSyntheticCapture, openRoom, openTab, roomState, shareScreen, statValue, viewerInvite,
+} from './rooms';
 
 const server = 'http://127.0.0.1:' + (process.env.CLARITY_TEST_SERVER_PORT ?? '3000');
 
-function native(binary: string, args: string[]) {
+function native(binary: string, args: string[], extra: NodeJS.ProcessEnv = {}) {
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const child = spawn(resolve('../target/debug', binary + suffix), args, {
     windowsHide: true,
-    env: { ...process.env, CLARITY_MEDIA_HEADLESS: '1' },
+    env: { ...process.env, CLARITY_MEDIA_HEADLESS: '1', ...extra },
   });
   let output = '';
   let failure: Error | undefined;
@@ -56,14 +59,13 @@ test.describe('Native interoperability', () => {
         localStorage.setItem('clarity:settings', JSON.stringify({ viewerMuted: true }));
       });
       await page.goto(url.href);
-      const video = page.locator('.shared-video');
+      const video = page.getByRole('group', { name: 'Shared screen' }).locator('video');
       await expect(video).toBeVisible({ timeout: 15_000 });
       await expect.poll(() => video.evaluate((element: HTMLVideoElement) =>
         element.videoWidth === 640 && element.videoHeight === 360 &&
         element.getVideoPlaybackQuality().totalVideoFrames > 5,
       ), { timeout: 15_000 }).toBe(true);
-      await page.getByRole('tab', { name: 'Diagnostics' }).click();
-      await expect(page.getByText(/Audio ·/u)).toBeVisible({ timeout: 10_000 });
+      await expect(statValue(await openTab(page, 'Stats'), 'Sound packets lost')).toHaveText(/^\d+$/u, { timeout: 10_000 });
       // A muted HTML element can leave the browser energy counter at
       // zero. Measure the decoded track directly through a silent graph.
       const rms = await video.evaluate(async (element: HTMLVideoElement) => {
@@ -89,7 +91,7 @@ test.describe('Native interoperability', () => {
       });
       expect(rms).toBeGreaterThan(0.01);
       const download = page.waitForEvent('download');
-      await page.getByRole('button', { name: 'Export redacted report' }).click();
+      await page.getByRole('button', { name: 'Export report' }).click();
       const report = JSON.parse(await readFile(await (await download).path(), 'utf8')) as {
         context: { media: { audio: { packetsLost?: number } } };
       };
@@ -105,35 +107,58 @@ test.describe('Native interoperability', () => {
       test.setTimeout(90_000);
       await page.addInitScript(monitorRelay, true);
     }
-    await page.addInitScript(() => {
-      sessionStorage.setItem('clarity:test:synthetic-capture', 'enabled');
-      sessionStorage.setItem('clarity:test:synthetic-tone', 'enabled');
-    });
-    await page.goto('/welcome');
-    await page.getByRole('button', { name: 'Open room' }).click();
-    await page.getByLabel('Codec').selectOption('VP8');
-    await page.getByRole('button', { name: 'Share my screen' }).click();
-    await expect(page.getByRole('button', { name: 'Stop sharing' })).toBeVisible();
-    const invite = await page.evaluate(() =>
-      sessionStorage.getItem('clarity:room:' + location.pathname.split('/').at(-1) + ':viewer-url'));
-    if (!invite || new URL(invite).origin !== server) throw new Error('Expected a local invitation');
+    await enableSyntheticCapture(page);
+    await page.addInitScript(() => sessionStorage.setItem('clarity:test:synthetic-tone', 'enabled'));
+    await openRoom(page);
+    const stats = await openTab(page, 'Stats');
+    await stats.getByLabel('Preferred codec').selectOption('VP8');
+    await shareScreen(page);
+    const invite = await viewerInvite(page, server);
     const viewer = native('examples/browser_viewer', []);
     try {
       viewer.input.end(invite + '\n');
       const samples = () => viewer.read().match(/decoded motion and audio/gu)?.length ?? 0;
       await expect.poll(samples, { timeout: 32_000 }).toBeGreaterThan(0);
       if (rotate) {
-        await page.getByRole('tab', { name: 'Room', exact: true }).click();
-        const card = page.locator('.peer-card').first();
-        await card.getByText('Connection details', { exact: true }).click();
-        const path = card.getByText('TURN relay', { exact: true });
-        await expect(path).toBeVisible();
+        const path = statValue(stats, 'Connection');
+        await expect(path).toHaveText('Through the server');
         await expect.poll(() => page.evaluate(() => window.relayProbe().renewed), { timeout: 30_000 }).toBe(true);
-        await card.getByRole('button', { name: 'Restart ICE' }).click();
+        await stats.getByRole('button', { name: 'Restart connection' }).click();
         await expect.poll(() => page.evaluate(() => window.relayProbe().restarted), { timeout: 20_000 }).toBe(true);
         await expect.poll(samples, { timeout: 10_000 }).toBeGreaterThan(samples() + 2);
-        await expect(path).toBeVisible();
+        await expect(path).toHaveText('Through the server');
       }
+    } finally {
+      await viewer.stop();
+    }
+  });
+
+  // The page closes its connections when it goes. That once ended the session of
+  // everyone who watched with the desktop app.
+  test('native viewer waits while the presenter loads the page again', async ({ page }) => {
+    test.setTimeout(80_000);
+    await enableSyntheticCapture(page);
+    await page.addInitScript(() => sessionStorage.setItem('clarity:test:synthetic-tone', 'enabled'));
+    const share = async () => {
+      await (await openTab(page, 'Stats')).getByLabel('Preferred codec').selectOption('VP8');
+      await shareScreen(page);
+    };
+    await openRoom(page);
+    await share();
+    const viewer = native('examples/browser_viewer', [], { CLARITY_TEST_NATIVE_STAYS: '1' });
+    try {
+      viewer.input.end(await viewerInvite(page, server) + '\n');
+      const samples = () => viewer.read().match(/decoded motion and audio/gu)?.length ?? 0;
+      await expect.poll(samples, { timeout: 32_000 }).toBeGreaterThan(0);
+
+      await page.reload();
+      await expect(roomState(page)).toHaveText('Not sharing');
+      const before = samples();
+      await share();
+      await expect.poll(samples, { timeout: 20_000 }).toBeGreaterThan(before + 1);
+
+      await closeRoom(page);
+      await expect.poll(() => viewer.read()).toContain('the session ended: Ok(RoomClosed)');
     } finally {
       await viewer.stop();
     }

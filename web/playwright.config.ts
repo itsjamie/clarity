@@ -22,6 +22,9 @@ const isolated = groupTest || process.env.CLARITY_FORCE_RELAY === '1' || process
 if (groupTest && !process.env.CLARITY_TEST_GROUP_KEY) {
   process.env.CLARITY_TEST_GROUP_KEY = JSON.stringify(generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' }));
 }
+// Where the server of the group tests looks for GIFs. A test that needs some
+// starts a stand-in there.
+if (groupTest) process.env.CLARITY_TEST_GIFS ??= `http://127.0.0.1:${Number(testServerPort) + 2}`;
 const crossBrowser = process.env.CLARITY_CROSS_BROWSER === '1';
 
 export default defineConfig({
@@ -68,6 +71,8 @@ export default defineConfig({
         VOICE_API_KEY: 'localtest',
         VOICE_API_SECRET: voiceTest ? process.env.CLARITY_LAB_SECRET! : '',
         GROUPS_DB_PATH: soak ? 'target/voice-lab/mixed-' + process.env.CLARITY_SOAK_ID + '/groups.db' : `target/groups-test-${randomUUID()}.sqlite3`,
+        // Tests never contact the GIF service itself.
+        GROUPS_GIFS: process.env.CLARITY_TEST_GIFS ?? 'off',
         GROUPS_CREATOR_KEY: groupTest ? Buffer.from((JSON.parse(process.env.CLARITY_TEST_GROUP_KEY!) as { x: string }).x, 'base64url').toString('base64') : '',
       },
     },

@@ -7,9 +7,13 @@ export type ChatEntry =
 
 export interface ChatLogState {
   entries: readonly ChatEntry[];
+  draft: string;
 }
 
 const MAXIMUM_ENTRIES = 200;
+
+/** What everyone calls a person who joined without giving a name. */
+export const GUEST_NAME = 'Guest';
 
 /**
  * The in-memory, ephemeral chat transcript for one room session. Messages
@@ -18,7 +22,7 @@ const MAXIMUM_ENTRIES = 200;
 export class ChatLog implements ExternalStateStore<ChatLogState> {
   readonly #listeners = new Set<() => void>();
   #nextId = 1;
-  #state: ChatLogState = { entries: [] };
+  #state: ChatLogState = { entries: [], draft: '' };
 
   public getSnapshot = (): ChatLogState => this.#state;
 
@@ -26,6 +30,11 @@ export class ChatLog implements ExternalStateStore<ChatLogState> {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   };
+
+  public editDraft(draft: string): void {
+    this.#state = { ...this.#state, draft };
+    this.#listeners.forEach((listener) => listener());
+  }
 
   public addMessage(sender: string, text: string, self = false): void {
     this.#append({
@@ -47,7 +56,7 @@ export class ChatLog implements ExternalStateStore<ChatLogState> {
   #append(entry: ChatEntry): void {
     const entries = [...this.#state.entries, entry];
     if (entries.length > MAXIMUM_ENTRIES) entries.splice(0, entries.length - MAXIMUM_ENTRIES);
-    this.#state = { entries };
+    this.#state = { ...this.#state, entries };
     this.#listeners.forEach((listener) => listener());
   }
 }

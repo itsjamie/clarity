@@ -14,7 +14,8 @@ pub fn ran_in_child(name: &str, settings: &[(&str, &str)]) -> bool {
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .env("CLARITY_MEDIA_HEADLESS", "1")
         .envs(settings.iter().copied())
-        .args(["--exact", name, "--nocapture", "--color=never"])
+        .args(["--exact", name, "--include-ignored"])
+        .args(["--nocapture", "--color=never"])
         .output()
         .expect("start isolated media test");
     let stdout = String::from_utf8_lossy(&output.stdout);

@@ -1,39 +1,38 @@
-import { useLayoutEffect, useRef } from 'react';
-
+import { useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { Dialog } from '@/components/ui/dialog';
+import { callTarget } from '@/features/groups/session/call-state';
+import { useGroupsSession, useNames } from '@/features/groups/session/groups-context';
 import { CreateRoomForm } from '@/features/room-creation/components/create-room-form';
+import { LeaveCall } from './room-guard';
 
-export function CreateRoomDialog({
-  onClose,
-  onCreated,
-}: {
+export function CreateRoomDialog({ onClose, onCreated }: {
+  /** Nothing is created after this, also when the server was already asked. */
   onClose: () => void;
   /** The room was created and the app has moved to it. */
   onCreated: () => void;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => dialog?.close();
-  }, []);
-
-  return (
-    <dialog
-      ref={ref}
-      className="shell-overlay shell-overlay--create"
-      aria-label="Create a room"
-      onCancel={onClose}
-      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
-    >
-      <div className="shell-dialog">
-        <div className="shell-dialog__header">
-          <span className="shell-dialog__eyebrow">Create a room</span>
-          <button type="button" className="shell-dialog__close" aria-label="Close" onClick={onClose}>
-            ×
-          </button>
-        </div>
-        <CreateRoomForm onCreated={onCreated} />
-      </div>
-    </dialog>
-  );
+  const session = useGroupsSession();
+  const { nameOf } = useNames();
+  // What creates the room, while it waits for an answer about the call. Asking
+  // before the room exists leaves none behind when the user stays.
+  const [waiting, setWaiting] = useState<() => void>();
+  return <>
+    <CreateRoomForm nameOf={nameOf} onCreated={onCreated} onSubmit={create => {
+      if (callTarget(session.getSnapshot().call)) setWaiting(() => create);
+      else create();
+    }}>
+      {({ fields, create }) => (
+        <Dialog title="Create a room" subtitle={create && 'You choose what to share once it is open.'} onClose={onClose}
+          footer={create && <><Button size="lg" onClick={onClose}>Cancel</Button>{create}</>}>
+          {fields}
+        </Dialog>
+      )}
+    </CreateRoomForm>
+    {waiting && <LeaveCall reason="open" onStay={() => setWaiting(undefined)} onLeave={() => {
+      setWaiting(undefined);
+      session.leaveCall();
+      waiting();
+    }} />}
+  </>;
 }

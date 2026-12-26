@@ -26,12 +26,20 @@ pub struct Contact {
     pub code: String,
     /// The local, private label for this friend.
     pub name: String,
+    /// What they call themselves, as the server last told. Saved, so that
+    /// they have a name while they are away. Empty when they chose none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shared_name: String,
     /// Unix seconds when this contact was added. Defaults to 0 so contact
     /// files written before the field existed still load.
     #[serde(default)]
     pub added_at: u64,
     /// True until the friend confirms the trade; presence support will clear it.
     pub pending: bool,
+    /// Your request waits for a connection to go out with. Never set for
+    /// somebody who confirmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
 }
 
 impl Contact {
@@ -51,7 +59,8 @@ pub struct Contacts {
 
 impl Contacts {
     /// Adds a friend by code. The code is normalized first; `own_code` is
-    /// rejected so a user cannot add themselves. New contacts start `pending`.
+    /// rejected so a user cannot add themselves. New contacts start `pending`
+    /// and `unsent`.
     pub fn add(&mut self, code: &str, name: &str, own_code: &str) -> Result<(), ContactError> {
         let code = crate::code::normalize(code).ok_or(ContactError::InvalidCode)?;
         if code == own_code {
@@ -63,10 +72,39 @@ impl Contacts {
         self.contacts.push(Contact {
             code,
             name: name.trim().to_owned(),
+            shared_name: String::new(),
             added_at: now_unix(),
             pending: true,
+            unsent: true,
         });
         Ok(())
+    }
+
+    /// The server has the whole list by now, and with it every request.
+    /// `true` when that is news.
+    pub fn mark_sent(&mut self) -> bool {
+        let mut news = false;
+        for contact in &mut self.contacts {
+            news |= std::mem::take(&mut contact.unsent);
+        }
+        news
+    }
+
+    /// Remembers what a friend calls themselves. `true` when that is news.
+    pub fn learn_name(&mut self, code: &str, name: &str) -> bool {
+        let known = self.contacts.iter_mut().find(|c| c.code == code);
+        let Some(contact) = known.filter(|contact| contact.shared_name != name) else {
+            return false;
+        };
+        contact.shared_name = name.to_owned();
+        true
+    }
+
+    /// Changes the private label of a friend.
+    pub fn rename(&mut self, code: &str, name: &str) {
+        if let Some(contact) = self.contacts.iter_mut().find(|c| c.code == code) {
+            contact.name = name.trim().to_owned();
+        }
     }
 
     pub fn remove(&mut self, code: &str) {
@@ -76,7 +114,7 @@ impl Contacts {
     /// Marks a contact as confirmed (no longer pending).
     pub fn confirm(&mut self, code: &str) {
         if let Some(contact) = self.contacts.iter_mut().find(|c| c.code == code) {
-            contact.pending = false;
+            (contact.pending, contact.unsent) = (false, false);
         }
     }
 
@@ -108,6 +146,12 @@ impl Contacts {
             .iter()
             .find(|c| c.code == code)
             .map(|c| c.name.as_str())
+    }
+
+    /// What a contact calls themselves. `None` when no name is known.
+    pub fn shared_name_of(&self, code: &str) -> Option<&str> {
+        let contact = self.contacts.iter().find(|c| c.code == code)?;
+        (!contact.shared_name.is_empty()).then_some(contact.shared_name.as_str())
     }
 
     /// Contacts still awaiting confirmation ("Waiting on them").
@@ -150,29 +194,37 @@ mod tests {
             Contact {
                 code: "clr-OLD1-OLD1".into(),
                 name: "Aged".into(),
+                shared_name: String::new(),
                 added_at: aged,
                 pending: true,
+                unsent: false,
             },
             // A confirmed friend, however old: kept.
             Contact {
                 code: "clr-OLD2-OLD2".into(),
                 name: "Friend".into(),
+                shared_name: String::new(),
                 added_at: aged,
                 pending: false,
+                unsent: false,
             },
             // A fresh invite: kept.
             Contact {
                 code: "clr-NEW1-NEW1".into(),
                 name: "Fresh".into(),
+                shared_name: String::new(),
                 added_at: now_unix(),
                 pending: true,
+                unsent: false,
             },
             // Pending with no recorded age (pre-`added_at` data): kept.
             Contact {
                 code: "clr-NOAG-NOAG".into(),
                 name: "Legacy".into(),
+                shared_name: String::new(),
                 added_at: 0,
                 pending: true,
+                unsent: false,
             },
         ];
         assert!(contacts.expire_invites());
@@ -228,6 +280,58 @@ mod tests {
             .and_then(|c| c.added_seconds_ago())
             .expect("known age");
         assert!(ago < 60, "a just-added contact should read as seconds old");
+    }
+
+    #[test]
+    fn a_new_name_changes_nothing_else() {
+        let mut contacts = Contacts::default();
+        let code = a_code();
+        contacts.add(&code, "Mara", OWN).expect("add");
+        contacts.confirm(&code);
+        contacts.rename(&code, "  Mara K. ");
+        contacts.rename("clr-AAAA-CCCC", "Nobody");
+        assert_eq!(contacts.name_of(&code), Some("Mara K."));
+        assert_eq!((contacts.len(), contacts.active().count()), (1, 1));
+    }
+
+    #[test]
+    fn what_a_friend_calls_themselves_is_kept_beside_your_name_for_them() {
+        let mut contacts = Contacts::default();
+        let code = a_code();
+        contacts.add(&code, "Mara", OWN).expect("add");
+        assert_eq!(contacts.shared_name_of(&code), None);
+        assert!(contacts.learn_name(&code, "Captain"));
+        assert!(!contacts.learn_name(&code, "Captain"), "no news");
+        assert!(!contacts.learn_name("clr-AAAA-CCCC", "Nobody"));
+        let saved = serde_json::to_string(&contacts).expect("serialize");
+        let mut contacts: Contacts = serde_json::from_str(&saved).expect("deserialize");
+        assert_eq!(contacts.shared_name_of(&code), Some("Captain"));
+        assert_eq!(contacts.name_of(&code), Some("Mara"));
+        // They took their name back.
+        assert!(contacts.learn_name(&code, ""));
+        assert_eq!(contacts.shared_name_of(&code), None);
+        assert!(!serde_json::to_string(&contacts).unwrap().contains("shared"));
+    }
+
+    #[test]
+    fn a_request_is_unsent_until_the_server_has_the_list_also_after_a_restart() {
+        let restart = |contacts: &Contacts| -> Contacts {
+            let saved = serde_json::to_string(contacts).expect("serialize");
+            serde_json::from_str(&saved).expect("deserialize")
+        };
+        let unsent = |contacts: &Contacts| contacts.iter().filter(|c| c.unsent).count();
+        let mut contacts = Contacts::default();
+        contacts.add(&a_code(), "Mara", OWN).expect("add");
+        let mut contacts = restart(&contacts);
+        assert_eq!(unsent(&contacts), 1);
+        assert!(contacts.mark_sent());
+        assert!(!contacts.mark_sent(), "no news");
+        assert_eq!(unsent(&restart(&contacts)), 0);
+        // Whoever answered must have got it.
+        let dan = crate::code::encode(&[6u8; 32]);
+        contacts.add(&dan, "Dan", OWN).expect("add");
+        contacts.confirm(&dan);
+        assert_eq!(unsent(&contacts), 0);
     }
 
     #[test]

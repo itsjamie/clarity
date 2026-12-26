@@ -1,6 +1,6 @@
 import type { GroupSnapshot, GroupChannel } from '@/generated/protocol';
-import { anchor, attention, countLabel, mentionToken, recipients } from './notifications';
-import { transition, type GroupsState } from './groups-machine';
+import { attention, directRows, groupActivity, groupsActivity, homeCount, markOf, recipients } from './notifications';
+import { transition, type GroupsState } from './session/groups-machine';
 
 const channel: GroupChannel = { id: 'chat', name: 'chat', kind: 'text', notificationMode: 'all', unread: 3, mentions: 1 };
 const group: GroupSnapshot = {
@@ -11,7 +11,7 @@ const group: GroupSnapshot = {
 const dm: GroupSnapshot = { ...group, members: [], direct: { peer: 'friend', state: 'active' } };
 
 describe('conversation notifications', () => {
-  it('projects at most one item per eligible conversation without exposing IDs in link targets', () => {
+  it('projects at most one item per eligible conversation', () => {
     const mixed: GroupSnapshot = { ...group, channels: [
       channel, { ...channel, notificationMode: 'mentions', mentions: 0 },
       { ...channel, notificationMode: 'muted' }, { ...channel, kind: 'voice' },
@@ -19,22 +19,64 @@ describe('conversation notifications', () => {
     ] };
     const groups = [mixed, { ...dm, channels: [{ ...channel, notificationMode: 'mentions' as const }] }];
     const expected = [
-      { anchor: anchor(0, 0), label: 'Games / chat', badge: '3 unread' },
-      { anchor: anchor(1, 0), label: 'DM with friend', badge: '1 mention' },
+      { group: mixed, channel, count: 3, kind: 'unread' },
+      { group: groups[1], channel: { ...channel, notificationMode: 'mentions' }, count: 1, kind: 'mention' },
     ];
     expect(attention(groups)).toEqual(expected);
     expect(attention(groups)).toEqual(expected);
     expect(attention([{ ...dm, direct: { peer: 'friend', state: 'incoming' } }])).toEqual([]);
-    expect(countLabel(100, 'mention')).toBe('99+ mentions');
   });
 
-  it('only offers unblocked peers on supported channels and inserts full tokens at the selection', () => {
+  it('leaves muted channels out of the tile of their group', () => {
+    const muted = { ...channel, notificationMode: 'muted' as const };
+    expect(groupActivity({ ...group, channels: [muted] })).toEqual({ unread: false, mentions: 0 });
+    expect(groupActivity({ ...group, channels: [muted, channel] })).toEqual({ unread: true, mentions: 1 });
+    // Only mentions were asked for, and there is none.
+    expect(groupActivity({ ...group, channels: [{ ...channel, notificationMode: 'mentions', mentions: 0 }] }))
+      .toEqual({ unread: false, mentions: 0 });
+  });
+
+  it('adds up the groups, without the direct messages, for the one tab of a phone', () => {
+    const quiet: GroupSnapshot = { ...group, channels: [{ ...channel, unread: 0, mentions: 0 }] };
+    const news: GroupSnapshot = { ...group, channels: [{ ...channel, mentions: 0 }] };
+    expect(groupsActivity([quiet, dm])).toEqual({ unread: false, mentions: 0 });
+    expect(groupsActivity([quiet, news])).toEqual({ unread: true, mentions: 0 });
+    expect(groupsActivity([group, news, group])).toEqual({ unread: true, mentions: 2 });
+  });
+
+  it('marks what is for you apart from what is only new', () => {
+    expect(markOf({ ...channel, mentions: 0 })).toEqual({ count: 3, kind: 'unread' });
+    expect(markOf(channel)).toEqual({ count: 1, kind: 'mention' });
+    expect(markOf({ ...channel, mentions: 0 }, true)).toEqual({ count: 3, kind: 'direct' });
+    // Only mentions were asked for, also in a direct message.
+    expect(markOf({ ...channel, notificationMode: 'mentions', mentions: 0 }, true)).toEqual({ count: 3, kind: 'unread' });
+    expect(markOf({ ...channel, notificationMode: 'mentions' }, true)).toEqual({ count: 1, kind: 'mention' });
+  });
+
+  it('gives a muted conversation no mark, whatever is in it', () => {
+    for (const direct of [false, true]) expect(markOf({ ...channel, notificationMode: 'muted' }, direct).count).toBe(0);
+  });
+
+  it('counts unread DMs and requests under Home, but nobody who is blocked', () => {
+    const active = { ...dm, id: 'a' };
+    const request: GroupSnapshot = { ...dm, id: 'r', channels: [], direct: { peer: 'new', state: 'incoming' } };
+    const blocked = { ...dm, id: 'b', members: group.members };
+    expect(homeCount([group, active, request, blocked], 2)).toBe(3 + 1 + 2);
+    expect(homeCount([group], 0)).toBe(0);
+  });
+
+  it('lists requests first, then conversations as the server sorts them, then the rest', () => {
+    const direct = (id: string, state: 'incoming' | 'active' | 'outgoing' | 'archived'): GroupSnapshot =>
+      ({ ...dm, id, direct: { peer: id, state } });
+    const groups = [direct('ended', 'archived'), direct('asked', 'outgoing'), direct('newest', 'active'), group,
+      direct('older', 'active'), { ...direct('gone', 'active'), members: group.members }, direct('new', 'incoming')];
+    expect(directRows(groups).map(row => row.id)).toEqual(['new', 'newest', 'older', 'asked', 'ended']);
+  });
+
+  it('only offers unblocked peers on supported channels', () => {
     expect(recipients(group, channel, 'me')).toEqual(['peer']);
     expect(recipients(dm, channel, 'me')).toEqual(['friend']);
     expect(recipients(group, { ...channel, notificationMode: undefined }, 'me')).toEqual([]);
-    expect(mentionToken('hi there', 2, 2, 'peer')).toBe(' @peer');
-    expect(mentionToken('hi there', 3, 8, 'peer')).toBe('@peer ');
-    expect(mentionToken('hi!', 2, 2, 'peer')).toBe(' @peer ');
   });
 
   it('waits for a matching snapshot and rejects stale or unsupported requests', () => {

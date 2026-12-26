@@ -9,8 +9,14 @@ rust-version.workspace = true
 anyhow.workspace = true
 dirs = "6"
 eframe = "0.36"
+egui = "0.36"
+egui_extras = { version = "0.36", features = ["svg"] }
 reqwest.workspace = true
 sha2.workspace = true
-tempfile = "3"
 tokio.workspace = true
-windows-sys = { version = "0.61", features = ["Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+png = "0.17"
+tempfile = "3"
+winit = "0.30"

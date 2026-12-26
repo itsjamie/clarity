@@ -4,20 +4,21 @@ use std::time::Duration;
 
 use clarity_media::{
     AudioCapture, Broadcast, BroadcastConfig, BroadcastError, BroadcastEvent, ConnectionState,
-    EncoderSettings, FrameSink, SenderStats, SourceConfig, VideoCodecId,
+    EncoderSettings, FrameSink, OutgoingAudio, SenderStats, SourceConfig, VideoCodecId,
 };
 use clarity_protocol::{
     CHAT_MAX_QUEUED_MESSAGES, ChatMessage, ClientMessage, ErrorCode, IceConfiguration,
     PROTOCOL_VERSION, PeerSnapshot, RoomSnapshot, ServerMessage, SharingState,
 };
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::rooms::ServerEndpoints;
 use crate::session_guard::{End, SessionGuard};
 use crate::signaling::{
-    SignalingClient, SignalingConfig, SignalingEvent, SignalingState, ice_refresh_delay,
-    ice_refresh_retry, new_request_id,
+    SignalingClient, SignalingEvent, SignalingState, ice_refresh_delay, ice_refresh_retry,
+    new_request_id, server_time_between,
 };
 
 /// How long an ICE restart is given to recover a viewer's connection before it
@@ -91,13 +92,12 @@ pub enum PresenterCommand {
     Marker(clarity_protocol::StageSignal),
     /// Send a chat message to the room as the presenter.
     Chat(String),
-    /// Begin sharing this capture. Connections are untouched; the capture
-    /// head is swapped in and the room goes `Live`.
+    /// Share this capture, for the first time or instead of the one before.
+    /// Connections are untouched; the capture head is swapped in and the room
+    /// goes `Live`, also from a pause.
     StartShare(SourceConfig),
-    /// Swap the shared capture mid-stream without renegotiating viewers. A
-    /// paused share stays paused; with nothing shared yet, this starts
-    /// sharing like [`PresenterCommand::StartShare`].
-    SwitchSource(SourceConfig),
+    /// As StartShare, with a local picker label echoed only after the swap succeeds.
+    StartReviewedShare(SourceConfig, SecretString),
     PauseShare,
     ResumeShare,
     /// Return the room to idle: the capture ends and its grant is released,
@@ -117,11 +117,20 @@ pub enum PresenterCommand {
     RestartIce(String),
     /// Rename the presenter as chat sees it.
     SetDisplayName(String),
+    /// Send every viewer a smaller picture, or lift that again.
+    LimitVideo {
+        reduced: bool,
+    },
+    /// Keep the sound of every share back, or let it go along again. Changes nothing in a room
+    /// that opened without sound.
+    HoldAudio(bool),
 }
 
 /// Progress reports for whatever front end hosts the session.
 #[derive(Debug)]
 pub enum PresenterUpdate {
+    /// In-process only. Never send window titles to peers or diagnostics.
+    SourceApplied(SecretString),
     Stage {
         peer_id: String,
         signal: clarity_protocol::StageSignal,
@@ -135,6 +144,9 @@ pub enum PresenterUpdate {
     RoomExpiry {
         expires_in_seconds: u64,
     },
+    /// How long the server keeps the room open once this session is gone
+    /// without closing it.
+    Grace(Duration),
     /// A viewer asked to join. With `auto_approve` off, the request waits for
     /// [`PresenterCommand::ApproveViewer`] or
     /// [`PresenterCommand::RejectViewer`]. A request whose approval the server
@@ -149,6 +161,7 @@ pub enum PresenterUpdate {
     ViewerJoined {
         peer_id: String,
         display_name: Option<String>,
+        friend_code: Option<String>,
     },
     /// A viewer is gone: its connection was removed, or its join request was
     /// withdrawn before an answer (the viewer left, or the request expired).
@@ -557,10 +570,6 @@ impl Viewers {
         *connection = ConnectionState::New;
         true
     }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
 }
 
 fn trace_viewer(peer_id: &str, from: &str, to: &str) {
@@ -602,8 +611,9 @@ enum Media {
 /// Closing --deadline | Leave--> ends as CloseUnconfirmed
 /// ```
 ///
-/// While closing, share and admission commands are ignored and nobody is
-/// auto-approved.
+/// Closing stops the share at once, because the server may take a while to
+/// answer. Until it does, share and admission commands are ignored and nobody
+/// is auto-approved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Room {
     Open,
@@ -630,7 +640,8 @@ enum AudioPlan {
         tick: tokio::time::Interval,
         probe: Option<tokio::task::JoinHandle<crate::audio_apps::DefaultAudioDecision>>,
         labels: HashMap<String, String>,
-        inspection_error: Option<String>,
+        /// Why the last look at what plays failed, if it did. None before the first.
+        look: Option<Result<(), String>>,
     },
 }
 
@@ -654,7 +665,7 @@ impl AudioPlan {
                     tick,
                     probe: None,
                     labels: HashMap::new(),
-                    inspection_error: None,
+                    look: None,
                 }
             }
             (audio, Some(_)) => {
@@ -676,6 +687,29 @@ impl AudioPlan {
                 targets: initial.clone(),
             },
         }
+    }
+
+    /// What the others hear of this `mix`, by the names of the apps. Nobody
+    /// knows that before the first look at what plays.
+    fn reading(&self, mut mix: OutgoingAudio) -> Option<OutgoingAudio> {
+        if let Self::Watched { labels, look, .. } = self
+            && let OutgoingAudio::Applications { sources, .. } = &mut mix
+        {
+            let look = look.as_ref()?;
+            for id in sources.iter_mut() {
+                if let Some(label) = labels.get(id) {
+                    id.clone_from(label);
+                }
+            }
+            sources.sort();
+            sources.dedup();
+            if sources.is_empty()
+                && let Err(reason) = look
+            {
+                mix = OutgoingAudio::Unavailable(reason.clone());
+            }
+        }
+        Some(mix)
     }
 
     /// The watchdog's next event: a finished poll, or else the next tick.
@@ -720,6 +754,10 @@ pub struct PresenterSession {
     capture_ceiling: Option<(u32, u32)>,
     bitrate_kbps: u32,
     adaptive: bool,
+    /// Whether every viewer gets the smaller picture.
+    reduced_video: bool,
+    /// Whether nobody hears what is shared.
+    held_audio: bool,
     force_relay: bool,
     display_name: String,
     auto_approve: bool,
@@ -741,19 +779,12 @@ impl PresenterSession {
         updates: mpsc::UnboundedSender<PresenterUpdate>,
         commands: mpsc::UnboundedReceiver<PresenterCommand>,
     ) -> Self {
-        let authentication = ClientMessage::AuthPresenter {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: new_request_id(),
-            room_id: config.room_id.clone(),
-            presenter_secret: config.presenter_secret.expose_secret().to_owned(),
-        };
-        let (signaling, signaling_events) = SignalingClient::connect(SignalingConfig {
-            url: config.signaling_url,
+        let server = ServerEndpoints {
+            signaling_url: config.signaling_url,
             origin: config.origin,
-            room_id: config.room_id,
-            authentication,
-            identity: None,
-        });
+        };
+        let (signaling, signaling_events) =
+            SignalingClient::connect_presenter(server, config.room_id, &config.presenter_secret);
         let sharing = if config.source.is_some() {
             SharingState::Live
         } else {
@@ -770,6 +801,8 @@ impl PresenterSession {
             capture_ceiling: config.capture_ceiling,
             bitrate_kbps: config.bitrate_kbps,
             adaptive: config.adaptive,
+            reduced_video: false,
+            held_audio: false,
             force_relay: config.force_relay,
             display_name: config
                 .display_name
@@ -789,25 +822,27 @@ impl PresenterSession {
         }
     }
 
-    fn guard_ended(&mut self, end: End) -> Result<PresenterEnd, PresenterError> {
-        match end {
-            End::Expired => Ok(self.finish(PresenterEnd::RoomExpired)),
-            End::Unreachable => {
-                self.finish_broadcast();
-                self.signaling.disconnect(false);
-                Err(PresenterError::SignalingEnded)
-            }
+    /// Runs until the session ends. However it does, whoever stays in the room
+    /// hears that nothing is shared any more. Otherwise they would wait for the
+    /// picture until the server gives up on this session.
+    pub async fn run(mut self) -> Result<PresenterEnd, PresenterError> {
+        let end = self.serve().await;
+        if self.sharing != SharingState::Idle {
+            self.announce_sharing(SharingState::Idle);
         }
+        self.media = Media::Ended;
+        self.signaling.disconnect(false);
+        end
     }
 
-    pub async fn run(mut self) -> Result<PresenterEnd, PresenterError> {
+    async fn serve(&mut self) -> Result<PresenterEnd, PresenterError> {
         let mut guard = SessionGuard::new();
         let mut meter_tick = tokio::time::interval(Duration::from_millis(200));
         meter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let delay = match guard.check() {
                 Ok(delay) => delay,
-                Err(end) => return self.guard_ended(end),
+                Err(end) => return guard_ended(end),
             };
             let broadcast_event = async {
                 match &mut self.media {
@@ -844,7 +879,7 @@ impl PresenterSession {
                     // A dropped command handle leaves the room open; closing
                     // is always an explicit CloseRoom.
                     let Some(command) = command else {
-                        return Ok(self.leave());
+                        return Ok(self.left());
                     };
                     if let Some(end) = self.handle_command(command) {
                         return Ok(end);
@@ -852,7 +887,7 @@ impl PresenterSession {
                 }
                 () = close_timeout => {
                     tracing::warn!("the room close was not confirmed in time; finishing anyway");
-                    return Ok(self.finish(PresenterEnd::CloseUnconfirmed));
+                    return Ok(PresenterEnd::CloseUnconfirmed);
                 }
                 () = ice_refresh_due => {
                     self.signaling.send(ClientMessage::IceRefresh {
@@ -871,10 +906,10 @@ impl PresenterSession {
                 }
                 event = self.signaling_events.recv() => {
                     let Some(event) = event else {
-                        return self.guard_ended(End::Unreachable);
+                        return guard_ended(End::Unreachable);
                     };
                     if let Err(end) = guard.observe(&event) {
-                        return self.guard_ended(end);
+                        return guard_ended(end);
                     }
                     match event {
                         SignalingEvent::State(state) => {
@@ -892,33 +927,13 @@ impl PresenterSession {
     }
 
     fn report_audio(&self) {
-        use clarity_media::OutgoingAudio;
         let Some(broadcast) = self.broadcast() else {
             return;
         };
         broadcast.recover_audio(std::time::Instant::now());
-        let mut reading = broadcast.outgoing_audio();
-        if let OutgoingAudio::Applications { sources, .. } = &mut reading
-            && let AudioPlan::Watched {
-                labels,
-                inspection_error,
-                ..
-            } = &self.audio
-        {
-            for id in sources.iter_mut() {
-                if let Some(label) = labels.get(id) {
-                    id.clone_from(label);
-                }
-            }
-            sources.sort();
-            sources.dedup();
-            if sources.is_empty()
-                && let Some(reason) = inspection_error
-            {
-                reading = OutgoingAudio::Unavailable(reason.clone());
-            }
+        if let Some(reading) = self.audio.reading(broadcast.outgoing_audio()) {
+            let _ = self.updates.send(PresenterUpdate::Audio(reading));
         }
-        let _ = self.updates.send(PresenterUpdate::Audio(reading));
     }
 
     fn handle_audio_watch(&mut self, watch: AudioWatch) {
@@ -926,7 +941,7 @@ impl PresenterSession {
             filter,
             probe,
             labels,
-            inspection_error,
+            look,
             ..
         } = &mut self.audio
         else {
@@ -947,13 +962,13 @@ impl PresenterSession {
                 let apps = match decision {
                     Some(DefaultAudioDecision::Share(apps)) => apps,
                     Some(DefaultAudioDecision::NoAudio(NoAudioReason::GraphUnreadable(reason))) => {
-                        *inspection_error = Some(reason);
+                        *look = Some(Err(reason));
                         return;
                     }
                     Some(DefaultAudioDecision::NoAudio(_)) => Vec::new(),
                     None => return,
                 };
-                *inspection_error = None;
+                *look = Some(Ok(()));
                 *labels = apps
                     .iter()
                     .map(|app| (app.serial.to_string(), app.display_name()))
@@ -972,10 +987,11 @@ impl PresenterSession {
     fn handle_command(&mut self, command: PresenterCommand) -> Option<PresenterEnd> {
         if let Room::Closing { .. } = self.room {
             match command {
-                PresenterCommand::Leave => return Some(self.leave()),
+                PresenterCommand::Leave => return Some(self.left()),
                 PresenterCommand::Chat(_)
                 | PresenterCommand::RestartIce(_)
-                | PresenterCommand::SetDisplayName(_) => {}
+                | PresenterCommand::SetDisplayName(_)
+                | PresenterCommand::LimitVideo { .. } => {}
                 ignored => {
                     tracing::debug!(command = ?ignored, "ignoring a command while the room closes");
                     return None;
@@ -1001,8 +1017,8 @@ impl PresenterSession {
                     tracing::warn!("dropping an oversized outbound chat message");
                 }
             }
-            PresenterCommand::StartShare(source) => self.share(source),
-            PresenterCommand::SwitchSource(source) => self.switch_source(source),
+            PresenterCommand::StartShare(source) => self.share(source, None),
+            PresenterCommand::StartReviewedShare(source, label) => self.share(source, Some(label)),
             PresenterCommand::PauseShare => {
                 if self.sharing == SharingState::Live {
                     self.apply_sharing(SharingState::Paused);
@@ -1023,8 +1039,11 @@ impl PresenterSession {
                 self.room = Room::Closing {
                     deadline: Instant::now() + CLOSE_TIMEOUT,
                 };
+                if self.sharing != SharingState::Idle {
+                    self.stop_share();
+                }
             }
-            PresenterCommand::Leave => return Some(self.leave()),
+            PresenterCommand::Leave => return Some(self.left()),
             PresenterCommand::ApproveViewer(peer_id) => {
                 if let Some(request_id) = self.viewers.approve(&peer_id) {
                     self.signaling.send(ClientMessage::ViewerApprove {
@@ -1055,42 +1074,40 @@ impl PresenterSession {
                 // server tracks display names for viewers alone.
                 self.display_name = name;
             }
+            PresenterCommand::LimitVideo { reduced } => {
+                self.reduced_video = reduced;
+                if let Some(broadcast) = self.broadcast() {
+                    broadcast.limit_video(reduced);
+                }
+            }
+            PresenterCommand::HoldAudio(held) => {
+                self.held_audio = held;
+                if let Some(broadcast) = self.broadcast() {
+                    broadcast.hold_audio(held);
+                }
+            }
         }
         None
     }
 
     /// Starts or switches the shared capture; replacing the capture head
     /// covers both, without touching viewer connections. The room goes live.
-    fn share(&mut self, source: SourceConfig) {
+    fn share(&mut self, source: SourceConfig, label: Option<SecretString>) {
         match &mut self.media {
             Media::Running { broadcast, .. } => match broadcast.replace_source(source) {
-                Ok(()) => self.apply_sharing(SharingState::Live),
-                Err(error) => self.share_failed(&error),
+                Ok(()) => {}
+                Err(error) => return self.share_failed(&error),
             },
             // Not authenticated yet: hold the capture for the broadcast start.
             Media::Starting { source: held, .. } => {
                 *held = Some(source);
-                self.apply_sharing(SharingState::Live);
             }
-            Media::Ended => {}
+            Media::Ended => return,
         }
-    }
-
-    /// Swaps the shared capture, keeping the room live or paused as it was.
-    fn switch_source(&mut self, source: SourceConfig) {
-        if self.sharing == SharingState::Idle {
-            self.share(source);
-            return;
+        if let Some(label) = label {
+            let _ = self.updates.send(PresenterUpdate::SourceApplied(label));
         }
-        let sharing = self.sharing;
-        match &mut self.media {
-            Media::Running { broadcast, .. } => match broadcast.replace_source(source) {
-                Ok(()) => self.apply_sharing(sharing),
-                Err(error) => self.share_failed(&error),
-            },
-            Media::Starting { source: held, .. } => *held = Some(source),
-            Media::Ended => {}
-        }
+        self.apply_sharing(SharingState::Live);
     }
 
     fn stop_share(&mut self) {
@@ -1134,10 +1151,15 @@ impl PresenterSession {
             ServerMessage::AuthSucceeded {
                 server_timestamp,
                 peer_id,
+                resume_expires_at,
                 snapshot,
                 ice_configuration,
                 ..
             } => {
+                let grace = server_time_between(&server_timestamp, &resume_expires_at);
+                if let Some(grace) = grace.and_then(|grace| Duration::try_from(grace).ok()) {
+                    let _ = self.updates.send(PresenterUpdate::Grace(grace));
+                }
                 let fresh_identity = self
                     .self_peer_id
                     .as_deref()
@@ -1168,7 +1190,7 @@ impl PresenterSession {
                 };
                 // Converge the server on this session's sharing state, then
                 // report it so a GUI has the initial value.
-                self.announce_sharing();
+                self.announce_sharing(self.sharing);
                 let _ = self
                     .updates
                     .send(PresenterUpdate::SharingState(self.sharing));
@@ -1243,14 +1265,9 @@ impl PresenterSession {
                     broadcast.set_ice(&configuration);
                 }
             }
-            ServerMessage::RoomClosed { .. } => {
-                return Ok(Some(self.finish(PresenterEnd::RoomClosed)));
-            }
-            ServerMessage::RoomExpired { .. } => {
-                return Ok(Some(self.finish(PresenterEnd::RoomExpired)));
-            }
+            ServerMessage::RoomClosed { .. } => return Ok(Some(PresenterEnd::RoomClosed)),
+            ServerMessage::RoomExpired { .. } => return Ok(Some(PresenterEnd::RoomExpired)),
             ServerMessage::AuthFailed { message, .. } => {
-                self.finish_broadcast();
                 return Err(PresenterError::AuthenticationFailed(message));
             }
             ServerMessage::Error {
@@ -1259,12 +1276,8 @@ impl PresenterSession {
                 request_id,
                 ..
             } => match code {
-                ErrorCode::RoomClosed => {
-                    return Ok(Some(self.finish(PresenterEnd::RoomClosed)));
-                }
-                ErrorCode::RoomExpired => {
-                    return Ok(Some(self.finish(PresenterEnd::RoomExpired)));
-                }
+                ErrorCode::RoomClosed => return Ok(Some(PresenterEnd::RoomClosed)),
+                ErrorCode::RoomExpired => return Ok(Some(PresenterEnd::RoomExpired)),
                 // A rejected message (a kick for a viewer that already left,
                 // a replayed approval, a rate limit) must not end the room. A
                 // refused approval (the room is full) leaves the viewer
@@ -1314,6 +1327,8 @@ impl PresenterSession {
             preview_frames: preview,
             capture_ceiling: self.capture_ceiling,
         })?;
+        broadcast.limit_video(self.reduced_video);
+        broadcast.hold_audio(self.held_audio);
         for envelope in chat {
             broadcast.send_chat(&envelope);
         }
@@ -1321,6 +1336,10 @@ impl PresenterSession {
         // A pause made before authentication holds: no viewer exists yet, and
         // viewers added while paused start paused.
         self.sync_pause();
+        if let AudioPlan::Watched { tick, .. } = &mut self.audio {
+            // So that the sound comes with the picture, and not up to half a second later.
+            tick.reset_immediately();
+        }
         Ok(snapshot)
     }
 
@@ -1395,11 +1414,7 @@ impl PresenterSession {
                     let _ = self.updates.send(PresenterUpdate::CaptureLost { message });
                 }
             }
-            BroadcastEvent::Ended { reason } => {
-                self.finish_broadcast();
-                self.signaling.disconnect(false);
-                return Err(PresenterError::Broadcast(reason));
-            }
+            BroadcastEvent::Ended { reason } => return Err(PresenterError::Broadcast(reason)),
         }
         Ok(())
     }
@@ -1508,6 +1523,7 @@ impl PresenterSession {
                     let _ = self.updates.send(PresenterUpdate::ViewerJoined {
                         peer_id: peer_id.clone(),
                         display_name: viewer.display_name.clone(),
+                        friend_code: viewer.friend_code.clone(),
                     });
                 }
                 Err(error) => {
@@ -1576,7 +1592,7 @@ impl PresenterSession {
         }
         self.sharing = target;
         self.sync_pause();
-        self.announce_sharing();
+        self.announce_sharing(target);
         let _ = self.updates.send(PresenterUpdate::SharingState(target));
     }
 
@@ -1594,38 +1610,28 @@ impl PresenterSession {
         }
     }
 
-    fn announce_sharing(&self) {
+    fn announce_sharing(&self, sharing_state: SharingState) {
         self.signaling.send(ClientMessage::RoomUpdateSharingState {
             protocol_version: PROTOCOL_VERSION,
             request_id: new_request_id(),
-            sharing_state: self.sharing,
+            sharing_state,
         });
     }
 
-    /// Disconnects without closing the room, or, while a close is pending,
-    /// stops waiting for its confirmation.
-    fn leave(&mut self) -> PresenterEnd {
-        let end = match self.room {
+    /// The end of a session that goes without closing the room, or, while a
+    /// close is pending, without waiting for its confirmation.
+    fn left(&self) -> PresenterEnd {
+        match self.room {
             Room::Open => PresenterEnd::Left,
             Room::Closing { .. } => PresenterEnd::CloseUnconfirmed,
-        };
-        self.finish(end)
-    }
-
-    fn finish(&mut self, end: PresenterEnd) -> PresenterEnd {
-        self.finish_broadcast();
-        self.signaling.disconnect(false);
-        end
-    }
-
-    fn finish_broadcast(&mut self) {
-        if let Media::Running { broadcast, events } =
-            std::mem::replace(&mut self.media, Media::Ended)
-        {
-            drop(events);
-            broadcast.close();
         }
-        self.viewers.clear();
+    }
+}
+
+fn guard_ended(end: End) -> Result<PresenterEnd, PresenterError> {
+    match end {
+        End::Expired => Ok(PresenterEnd::RoomExpired),
+        End::Unreachable => Err(PresenterError::SignalingEnded),
     }
 }
 
@@ -1913,5 +1919,32 @@ mod tests {
             ),
             AudioPlan::Fixed(AudioCapture::Streams { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn what_apps_play_is_reported_only_after_a_look_at_them() {
+        let quiet = || OutgoingAudio::Applications {
+            sources: vec![],
+            missing: 0,
+            dbfs: -96,
+        };
+        let everyone = Some(crate::audio_apps::AudioFilter::Except(vec![]));
+        let mut plan = AudioPlan::new(AudioCapture::Streams { targets: vec![] }, everyone);
+        assert_eq!(plan.reading(quiet()), None, "nobody has looked yet");
+        let AudioPlan::Watched { look, .. } = &mut plan else {
+            panic!("a filter is watched")
+        };
+        *look = Some(Ok(()));
+        assert_eq!(plan.reading(quiet()), Some(quiet()));
+        let AudioPlan::Watched { look, .. } = &mut plan else {
+            panic!("a filter is watched")
+        };
+        *look = Some(Err("no sound device".to_owned()));
+        let none = OutgoingAudio::Unavailable("no sound device".to_owned());
+        assert_eq!(plan.reading(quiet()), Some(none));
+        // Everything that plays needs no look.
+        let everything = OutgoingAudio::System { dbfs: -20 };
+        let plan = AudioPlan::new(AudioCapture::SystemMix, None);
+        assert_eq!(plan.reading(everything.clone()), Some(everything));
     }
 }

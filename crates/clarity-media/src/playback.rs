@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,22 +14,166 @@ use tokio::sync::mpsc;
 use crate::broadcast::CandidateQueue;
 use crate::ice::{RelayRotation, ice_endpoints};
 use crate::overlay::{NativeHandle, NativeVideoSurface};
+use crate::repair::{self, Pictures};
 use crate::stats::{self, StatsBaseline, StreamStats};
+use crate::timers::OnTime;
 
 const STATS_INTERVAL: Duration = Duration::from_secs(2);
 
-/// One decoded video frame in tightly-packed RGBA (`width * height * 4` bytes).
+/// One decoded video frame in tightly-packed RGBA.
 #[derive(Clone)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>,
+    pub data: Pixels,
 }
 
-/// A shared slot holding the most recent decoded frame. When a
+/// The `width * height * 4` bytes of a [`VideoFrame`]. They stay in the memory
+/// of the pipeline, since copying a 4K picture takes most of the time there is
+/// to show it.
+#[derive(Clone)]
+pub struct Pixels(Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+impl std::ops::Deref for Pixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+}
+
+impl From<Vec<u8>> for Pixels {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+}
+
+/// Holds the newest decoded frame until its reader takes it. When a
 /// [`PlaybackConfig`] carries one, video is decoded into it (as RGBA) instead
 /// of opening a window, so a GUI can upload it as a texture.
-pub type FrameSink = Arc<Mutex<Option<VideoFrame>>>;
+#[derive(Default)]
+pub struct FrameSlot {
+    look: Mutex<Look>,
+    wake: Mutex<Option<Wake>>,
+}
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Whether the reader of a [`FrameSlot`] looks at the picture.
+///
+/// - Read: it has seen everything. The next frame wakes it.
+/// - Unread: a frame waits since then. Newer ones take its place.
+/// - Unseen: one has waited for [`Self::PATIENCE`], so nobody looks: the
+///   window is hidden, or another page is open. The engine decodes nothing,
+///   and what it left here runs as soon as somebody does.
+///
+/// A frame, a look and [`FrameSlot::clear`] move it. No state is terminal.
+#[derive(Default)]
+enum Look {
+    #[default]
+    Read,
+    Unread(VideoFrame, Instant),
+    Unseen(VideoFrame, Option<Back>),
+}
+
+type Back = Box<dyn FnOnce() + Send>;
+
+impl Look {
+    /// More than the second between two frames of a window that the system
+    /// hardly draws, so that it doesn't stop and start all the time.
+    const PATIENCE: Duration = Duration::from_secs(2);
+
+    /// Whether the reader has to be woken.
+    fn frame(&mut self, frame: VideoFrame, now: Instant) -> bool {
+        let before = std::mem::take(self);
+        let wakes = matches!(before, Self::Read);
+        *self = match before {
+            Self::Read => Self::Unread(frame, now),
+            Self::Unread(_, since) if now.duration_since(since) < Self::PATIENCE => {
+                Self::Unread(frame, since)
+            }
+            Self::Unread(..) => Self::Unseen(frame, None),
+            Self::Unseen(_, back) => Self::Unseen(frame, back),
+        };
+        wakes
+    }
+
+    fn look(&mut self) -> (Option<VideoFrame>, Option<Back>) {
+        match std::mem::take(self) {
+            Self::Read => (None, None),
+            Self::Unread(frame, _) => (Some(frame), None),
+            Self::Unseen(frame, back) => (Some(frame), back),
+        }
+    }
+}
+
+/// Without the picture, which is nobody's business in a log.
+impl std::fmt::Debug for FrameSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameSlot").finish_non_exhaustive()
+    }
+}
+
+pub type FrameSink = Arc<FrameSlot>;
+
+impl FrameSlot {
+    fn state(&self) -> MutexGuard<'_, Look> {
+        self.look.lock().expect("frame lock")
+    }
+
+    /// Takes the frame that came since the last look. Call it only while
+    /// somebody sees the picture: it is what keeps the engine decoding.
+    pub fn take(&self) -> Option<VideoFrame> {
+        let (frame, back) = self.state().look();
+        if let Some(back) = back {
+            back();
+        }
+        frame
+    }
+
+    /// Drops a frame that must not be shown any more. That is no look.
+    pub fn clear(&self) {
+        *self.state() = Look::Read;
+    }
+
+    /// Whether a frame waits for the reader.
+    pub fn is_unread(&self) -> bool {
+        !matches!(*self.state(), Look::Read)
+    }
+
+    /// Whether to leave the next frames undecoded.
+    pub(crate) fn is_unseen(&self) -> bool {
+        matches!(*self.state(), Look::Unseen(..))
+    }
+
+    /// Runs `back` when somebody looks again, which can be right now.
+    pub(crate) fn when_seen(&self, back: impl FnOnce() + Send + 'static) {
+        if let Look::Unseen(_, waiting) = &mut *self.state() {
+            *waiting = Some(Box::new(back));
+            return;
+        }
+        back();
+    }
+
+    /// Replaces the frame, and wakes the reader if it had taken the last one. A
+    /// reader that looks away is therefore not woken for every frame.
+    pub fn put(&self, frame: VideoFrame) {
+        if !self.state().frame(frame, Instant::now()) {
+            return;
+        }
+        let wake = self.wake.lock().expect("wake lock").clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// Runs `wake` on a media thread when there is a frame to take. Call it
+    /// before you look, or a frame can come in between. Only the last `wake`
+    /// counts, so the picture can move to another window.
+    pub fn wake_with(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *self.wake.lock().expect("wake lock") = Some(Arc::new(wake));
+    }
+}
 
 #[derive(Clone)]
 pub struct PlaybackConfig {
@@ -62,6 +206,8 @@ pub enum ConnectionState {
     Connected,
     Disconnected,
     Failed,
+    /// Over for good. For a [`Playback`] that means that the presenter closed
+    /// it, or that something inside it broke; another one needs a new offer.
     Closed,
 }
 
@@ -102,7 +248,8 @@ pub enum PlaybackEvent {
         text: String,
     },
     /// Playback stopped and will not recover on its own: the pipeline failed,
-    /// a decoder was unavailable, or the viewer closed the video window.
+    /// a decoder was unavailable, or the viewer closed the video window. A
+    /// presenter who goes away is `ConnectionState::Closed` instead.
     Ended {
         reason: String,
     },
@@ -138,6 +285,7 @@ pub struct Playback {
     shared: Arc<Shared>,
     shutdown: Arc<AtomicBool>,
     bus_thread: Option<JoinHandle<()>>,
+    _on_time: OnTime,
 }
 
 struct Shared {
@@ -169,10 +317,44 @@ struct Shared {
     native: Option<Arc<NativeVideoSurface>>,
     /// The chat link to the presenter; see [`ChatLink`].
     chat: Mutex<ChatLink<gst_webrtc::WebRTCDataChannel>>,
-    ended: AtomicBool,
+    life: Mutex<Life>,
 }
 
-/// The viewer's chat link to the presenter's data channel.
+/// How far a [`Playback`] has come.
+///
+/// ```text
+/// Open          --the connection is over-->  Closed   reported as `ConnectionState::Closed`
+/// Open | Closed --playback fails-->          Ended    reported as `Ended`; terminal
+/// ```
+///
+/// Each is reported once, although several elements tell of the same end. What a
+/// connection says of its state after it closed is not reported any more.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Life {
+    #[default]
+    Open,
+    Closed,
+    Ended,
+}
+
+impl Life {
+    /// The connection is in `state` now. Returns whether to report that.
+    fn connection(&mut self, state: ConnectionState) -> bool {
+        let open = *self == Self::Open;
+        if open && state == ConnectionState::Closed {
+            *self = Self::Closed;
+        }
+        open
+    }
+
+    /// Playback failed. Returns whether to report that.
+    fn end(&mut self) -> bool {
+        std::mem::replace(self, Self::Ended) != Self::Ended
+    }
+}
+
+/// One side of the chat over the presenter's data channel. A viewer has one, and the presenter has
+/// one for each viewer.
 ///
 /// ```text
 /// Pending(queue) --send-->              Pending(queue + text)   (bounded; the oldest goes first)
@@ -183,12 +365,12 @@ struct Shared {
 /// Open | Closed  --a channel opens-->   Open(channel)            (a renegotiated channel takes over)
 /// ```
 ///
-/// Mirrors the web viewer's queue-until-open behaviour so nothing typed
+/// Mirrors the queue-until-open behaviour of the web app so nothing typed
 /// during negotiation is lost. Every transition happens under one lock, so a
 /// message sent while the channel opens is either flushed with the queue or
 /// sent on the open channel, never stranded in a queue nothing drains.
 #[derive(Debug, PartialEq)]
-enum ChatLink<C> {
+pub(crate) enum ChatLink<C> {
     Pending(VecDeque<String>),
     Open(C),
     Closed,
@@ -202,7 +384,7 @@ impl<C> Default for ChatLink<C> {
 
 impl<C: Clone + PartialEq> ChatLink<C> {
     /// Queues `text`, or returns the open channel to send it on now.
-    fn send(&mut self, text: &str) -> Option<C> {
+    pub(crate) fn send(&mut self, text: &str) -> Option<C> {
         match self {
             Self::Pending(queue) => {
                 if queue.len() >= CHAT_MAX_QUEUED_MESSAGES {
@@ -217,7 +399,7 @@ impl<C: Clone + PartialEq> ChatLink<C> {
     }
 
     /// `channel` opened; returns what queued for it, oldest first.
-    fn opened(&mut self, channel: C) -> Vec<String> {
+    pub(crate) fn opened(&mut self, channel: C) -> Vec<String> {
         match std::mem::replace(self, Self::Open(channel)) {
             Self::Pending(queue) => queue.into(),
             Self::Open(_) | Self::Closed => Vec::new(),
@@ -225,7 +407,7 @@ impl<C: Clone + PartialEq> ChatLink<C> {
     }
 
     /// `channel` closed; only the open channel's closing ends the link.
-    fn closed(&mut self, channel: &C) {
+    pub(crate) fn closed(&mut self, channel: &C) {
         if matches!(self, Self::Open(open) if open == channel) {
             *self = Self::Closed;
         }
@@ -308,7 +490,7 @@ impl Playback {
             audio_samples: config.audio_samples.clone(),
             native,
             chat: Mutex::new(ChatLink::default()),
-            ended: AtomicBool::new(false),
+            life: Mutex::default(),
         });
 
         let pipeline = gst::Pipeline::new();
@@ -320,9 +502,11 @@ impl Playback {
         if config.force_relay {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
+        repair::ask_presenter(&webrtc);
         let endpoints = ice_endpoints(&config.ice);
-        #[cfg(test)]
-        endpoints.bind_local_fixture(&webrtc);
+        endpoints
+            .bind_local(&webrtc)
+            .map_err(PlaybackError::Start)?;
         if let Some(stun) = &endpoints.stun_server {
             webrtc.set_property("stun-server", stun);
         }
@@ -354,6 +538,7 @@ impl Playback {
                 shared,
                 shutdown,
                 bus_thread: Some(bus_thread),
+                _on_time: OnTime::new(),
             },
             receiver,
         ))
@@ -498,7 +683,7 @@ impl Playback {
                 }
             });
             let open_shared = Arc::clone(&shared);
-            channel.connect_on_open(move |channel| chat_opened(&open_shared, channel));
+            channel.connect_on_open(move |channel| chat_opened(&open_shared.chat, channel));
             let close_shared = Arc::clone(&shared);
             channel.connect_on_close(move |channel| {
                 let mut chat = close_shared.chat.lock().expect("chat lock");
@@ -513,7 +698,7 @@ impl Playback {
             // already happened. A second flush for the same open finds the
             // queue already drained.
             if channel.ready_state() == gst_webrtc::WebRTCDataChannelState::Open {
-                chat_opened(&shared, &channel);
+                chat_opened(&shared.chat, &channel);
             }
             None
         });
@@ -609,9 +794,7 @@ impl Playback {
                 S::Closed => ConnectionState::Closed,
                 _ => return,
             };
-            let _ = connection_shared
-                .events
-                .send(PlaybackEvent::ConnectionState(state));
+            report_connection(&connection_shared, state);
         });
         let ice_shared = Arc::clone(shared);
         webrtc.connect_notify(Some("ice-connection-state"), move |element, _| {
@@ -677,14 +860,16 @@ impl Playback {
             let Some(pipeline) = pipeline_weak.upgrade() else {
                 return;
             };
-            if let Some(caps) = pad.current_caps()
-                && let Some(rtp) = caps.structure(0)
-                && rtp.get::<&str>("media") == Ok("video")
-                && let Ok(encoding) = rtp.get::<&str>("encoding-name")
-            {
-                *shared.codec.lock().expect("codec lock") = Some(encoding.to_owned());
+            let codec = pad.current_caps().and_then(|caps| {
+                let rtp = caps.structure(0)?;
+                let video = rtp.get::<&str>("media") == Ok("video");
+                rtp.get::<String>("encoding-name").ok().filter(|_| video)
+            });
+            let video = codec.is_some();
+            if video {
+                *shared.codec.lock().expect("codec lock") = codec;
             }
-            if let Err(reason) = attach_stream(&pipeline, pad, &shared) {
+            if let Err(reason) = attach_stream(&pipeline, pad, video, &shared) {
                 end(&shared, &reason);
             }
         });
@@ -700,9 +885,12 @@ impl Drop for Playback {
 /// Moves the chat link onto `channel` and flushes what queued for it, in
 /// order. Sends happen outside the lock: nothing is held while calling into
 /// the data channel.
-fn chat_opened(shared: &Shared, channel: &gst_webrtc::WebRTCDataChannel) {
+pub(crate) fn chat_opened(
+    chat: &Mutex<ChatLink<gst_webrtc::WebRTCDataChannel>>,
+    channel: &gst_webrtc::WebRTCDataChannel,
+) {
     let queued = {
-        let mut chat = shared.chat.lock().expect("chat lock");
+        let mut chat = chat.lock().expect("chat lock");
         let from = chat.label();
         let queued = chat.opened(channel.clone());
         if from != "open" {
@@ -719,25 +907,41 @@ fn chat_opened(shared: &Shared, channel: &gst_webrtc::WebRTCDataChannel) {
 fn attach_stream(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
+    video: bool,
     shared: &Arc<Shared>,
 ) -> Result<(), String> {
     let decode = gst::ElementFactory::make("decodebin")
         .build()
         .map_err(|error| error.to_string())?;
+    // A presenter begins with a whole picture by itself.
+    let pictures = Pictures::new(repair::PATIENCE);
     {
         let pipeline_weak = pipeline.downgrade();
         let shared = Arc::clone(shared);
         let weak = Arc::downgrade(&shared);
+        let colors = crate::colors::Assumed::in_a_room(pad);
+
+        let pictures = pictures.clone();
         decode
             .downcast_ref::<gst::Bin>()
             .expect("decodebin")
             .connect_deep_element_added(move |_, _, child| {
-                if child.factory().is_some_and(|f| f.name() == "opusdec") {
+                colors.prepare(child);
+                let Some(factory) = child.factory() else {
+                    return;
+                };
+                if factory.name() == "opusdec" {
                     child.set_property("plc", true);
                     child.set_property("use-inband-fec", true);
                     if let Some(shared) = weak.upgrade() {
                         *shared.opus.lock().expect("opus lock") = child.downgrade();
                     }
+                }
+                let video = gst::ElementFactoryType::DECODER | gst::ElementFactoryType::MEDIA_VIDEO;
+                if factory.has_type(video)
+                    && let Some(input) = child.static_pad("sink")
+                {
+                    pictures.guard(&input);
                 }
             });
         decode.connect_pad_added(move |_, decoded_pad| {
@@ -756,6 +960,11 @@ fn attach_stream(
     let sink = decode
         .static_pad("sink")
         .ok_or("the decoder is missing its input")?;
+    if video {
+        // The native overlay shows frames by itself, so nobody takes them.
+        let frames = shared.frames.clone().filter(|_| shared.native.is_none());
+        pictures.watch(&sink, frames);
+    }
     pad.link(&sink)
         .map_err(|_| "the incoming stream could not reach the decoder".to_owned())?;
     Ok(())
@@ -946,9 +1155,7 @@ fn audio_sample_appsink(sink: AudioSampleSink) -> Result<gst::Element, String> {
 }
 
 pub(crate) fn frame_appsink(sink: FrameSink) -> Result<gst::Element, String> {
-    frame_callback(move |frame| {
-        *sink.lock().expect("frame lock") = Some(frame);
-    })
+    frame_callback(move |frame| sink.put(frame))
 }
 
 pub(crate) fn frame_callback(
@@ -976,17 +1183,15 @@ pub(crate) fn frame_callback(
     Ok(appsink)
 }
 
-/// Copies a raw RGBA sample into an owned [`VideoFrame`].
-fn frame_from_sample(sample: &gst::Sample) -> Option<VideoFrame> {
-    let buffer = sample.buffer()?;
+/// A raw RGBA sample as a [`VideoFrame`] that keeps the buffer alive.
+pub(crate) fn frame_from_sample(sample: &gst::Sample) -> Option<VideoFrame> {
     let structure = sample.caps()?.structure(0)?;
-    let width = u32::try_from(structure.get::<i32>("width").ok()?).ok()?;
-    let height = u32::try_from(structure.get::<i32>("height").ok()?).ok()?;
-    let map = buffer.map_readable().ok()?;
+    let side = |name| u32::try_from(structure.get::<i32>(name).ok()?).ok();
+    let bytes = sample.buffer_owned()?.into_mapped_buffer_readable().ok()?;
     Some(VideoFrame {
-        width,
-        height,
-        data: map.as_slice().to_vec(),
+        width: side("width")?,
+        height: side("height")?,
+        data: Pixels(Arc::new(bytes)),
     })
 }
 
@@ -1055,18 +1260,16 @@ fn renderable_encodings() -> std::collections::HashSet<&'static str> {
 pub(crate) const TWCC_EXTENSION_URI: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 
-/// The transport-wide congestion control extension id offered on this m-line,
-/// if the local RTP stack can serve it. Browsers only send transport-wide
-/// feedback — the input to their fast bandwidth ramp — when the answer
-/// negotiates this extension; `a=rtcp-fb transport-cc` alone is not enough.
-fn offered_twcc_extension(media: &gst_sdp::SDPMediaRef) -> Option<String> {
-    gst::ElementFactory::find("rtphdrexttwcc")?;
+/// The id under which this m-line offers an extension of the RTP header, if
+/// the local RTP stack has the element that serves it.
+fn offered_extension(media: &gst_sdp::SDPMediaRef, element: &str, wanted: &str) -> Option<String> {
+    gst::ElementFactory::find(element)?;
     media.attributes().find_map(|attribute| {
         if attribute.key() != "extmap" {
             return None;
         }
         let (id, uri) = attribute.value()?.split_once(' ')?;
-        if uri.trim() != TWCC_EXTENSION_URI {
+        if uri.trim() != wanted {
             return None;
         }
         // Strip an RFC 8285 direction suffix such as "2/recvonly".
@@ -1083,7 +1286,18 @@ fn preferences_from_offer(
         .medias()
         .map(|media| {
             let media_kind = media.media()?.to_owned();
-            let twcc_extension = offered_twcc_extension(media);
+            // Browsers only send transport-wide feedback — the input to their fast
+            // bandwidth ramp — when the answer negotiates its extension;
+            // `a=rtcp-fb transport-cc` alone is not enough. The other one says
+            // which colors a picture has.
+            let extensions = [
+                ("rtphdrexttwcc", TWCC_EXTENSION_URI),
+                (crate::colors::NOTE, crate::colors::NOTE_URI),
+            ];
+            let extensions: Vec<_> = extensions
+                .into_iter()
+                .filter_map(|(element, uri)| Some((offered_extension(media, element, uri)?, uri)))
+                .collect();
             let mut seen: Vec<String> = Vec::new();
             let mut codecs: Vec<gst::Structure> = Vec::new();
             let mut auxiliaries: Vec<gst::Structure> = Vec::new();
@@ -1113,10 +1327,8 @@ fn preferences_from_offer(
                 if let Ok(clock_rate) = rtp.get::<i32>("clock-rate") {
                     structure = structure.field("clock-rate", clock_rate);
                 }
-                if let Some(id) = &twcc_extension
-                    && !auxiliary
-                {
-                    structure = structure.field(format!("extmap-{id}"), TWCC_EXTENSION_URI);
+                for (id, uri) in extensions.iter().filter(|_| !auxiliary) {
+                    structure = structure.field(format!("extmap-{id}"), *uri);
                 }
                 if auxiliary {
                     auxiliaries.push(structure.build());
@@ -1201,6 +1413,16 @@ fn spawn_bus_thread(
                                 missing_plugins.push(description);
                             }
                         }
+                        // The presenter's goodbye arrives as an error of the
+                        // data channel, and so does a connection that broke.
+                        MessageView::Error(error) if is_within(message.src(), &webrtc) => {
+                            tracing::info!(
+                                error = %error.error(),
+                                debug = ?error.debug(),
+                                "the connection to the presenter is over"
+                            );
+                            report_connection(&shared, ConnectionState::Closed);
+                        }
                         MessageView::Error(error) => {
                             let mut reason = format!("media pipeline error: {}", error.error());
                             if !missing_plugins.is_empty() {
@@ -1214,9 +1436,10 @@ fn spawn_bus_thread(
                             end(&shared, &reason);
                             return;
                         }
+                        // Everything played here comes from the connection, so
+                        // nothing but its end can end the streams.
                         MessageView::Eos(_) => {
-                            end(&shared, "the media stream ended");
-                            return;
+                            report_connection(&shared, ConnectionState::Closed);
                         }
                         _ => {}
                     }
@@ -1232,11 +1455,12 @@ fn spawn_bus_thread(
 
 fn request_stats(webrtc: &gst::Element, shared: &Arc<Shared>) {
     let shared = Arc::clone(shared);
+    let queues = stats::queues(webrtc);
     let promise = gst::Promise::with_change_func(move |reply| {
         let Ok(Some(report)) = reply else {
             return;
         };
-        let mut parsed = stats::parse_report(report);
+        let mut parsed = stats::parse_report(report, &queues);
         if let Some(decoder) = shared.opus.lock().expect("opus lock").upgrade() {
             parsed.audio.gaps = Some(shared.audio_gaps.load(Ordering::Relaxed));
             parsed.audio.decoded_buffers =
@@ -1256,7 +1480,9 @@ fn request_stats(webrtc: &gst::Element, shared: &Arc<Shared>) {
         let size = *shared.video_size.lock().expect("format lock");
         // The measured frame rate: decoded frames since the previous report,
         // over the elapsed time. Honest by construction — a paused or stalled
-        // stream reports zero rather than the negotiated nominal rate.
+        // stream reports zero rather than the negotiated nominal rate, and one
+        // that nobody looks at reports none.
+        let unseen = shared.frames.as_ref().is_some_and(|f| f.is_unseen());
         let frames = shared.frames_decoded.load(Ordering::Relaxed);
         let frames_per_second = {
             let mut baseline = shared.fps_baseline.lock().expect("fps lock");
@@ -1268,7 +1494,7 @@ fn request_stats(webrtc: &gst::Element, shared: &Arc<Shared>) {
                 at: Instant::now(),
                 frames,
             });
-            fps
+            fps.filter(|_| !unseen)
         };
         let _ = shared.events.send(PlaybackEvent::Stats(StreamStats {
             audio: parsed.audio,
@@ -1285,8 +1511,21 @@ fn request_stats(webrtc: &gst::Element, shared: &Arc<Shared>) {
     webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
 }
 
+/// Whether `object` is `element` or inside it. What fails outside of the
+/// connection is what decodes and plays on this computer.
+fn is_within(object: Option<&gst::Object>, element: &gst::Element) -> bool {
+    std::iter::successors(object.cloned(), |object| object.parent())
+        .any(|object| &object == element.upcast_ref::<gst::Object>())
+}
+
+fn report_connection(shared: &Shared, state: ConnectionState) {
+    if shared.life.lock().expect("life lock").connection(state) {
+        let _ = shared.events.send(PlaybackEvent::ConnectionState(state));
+    }
+}
+
 fn end(shared: &Shared, reason: &str) {
-    if !shared.ended.swap(true, Ordering::SeqCst) {
+    if shared.life.lock().expect("life lock").end() {
         let _ = shared.events.send(PlaybackEvent::Ended {
             reason: reason.to_owned(),
         });
@@ -1296,6 +1535,7 @@ fn end(shared: &Shared, reason: &str) {
 /// Initialize plugins once without opening a capture device or a room.
 pub fn ensure_gstreamer() -> Result<(), PlaybackError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    crate::plugins::settled();
     INIT.get_or_init(|| {
         gst::init().map_err(|error| error.to_string())?;
         // Registered once, here, rather than as part of a plugin: the
@@ -1305,6 +1545,15 @@ pub fn ensure_gstreamer() -> Result<(), PlaybackError> {
     })
     .clone()
     .map_err(PlaybackError::Init)
+}
+
+/// What a new session of this peer expects, in bit/s.
+#[cfg(test)]
+pub(crate) fn expected_bandwidth(webrtc: &gst::Element) -> f64 {
+    let session = gst::ElementFactory::make("rtpsession").build().unwrap();
+    let peer = webrtc.downcast_ref::<gst::Bin>().unwrap();
+    peer.add(&session).unwrap();
+    session.property("bandwidth")
 }
 
 #[cfg(test)]
@@ -1327,6 +1576,292 @@ mod tests {
         caps.iter()
             .map(|s| s.get::<&str>("encoding-name").expect("has encoding").into())
             .collect()
+    }
+
+    #[test]
+    fn a_life_reports_its_connection_until_that_closes_and_each_end_once() {
+        let mut life = Life::default();
+        assert!(life.connection(ConnectionState::Connected));
+        assert!(life.connection(ConnectionState::Failed));
+        assert!(life.connection(ConnectionState::Closed));
+        assert_eq!(life, Life::Closed);
+        assert!(!life.connection(ConnectionState::Closed), "the same end");
+        assert!(!life.connection(ConnectionState::Failed), "an echo of it");
+        assert!(life.end(), "what plays here can still fail");
+        assert!(!life.end());
+        assert!(!life.connection(ConnectionState::Closed));
+        assert_eq!(life, Life::Ended);
+
+        let mut life = Life::Open;
+        assert!(life.end());
+        assert_eq!(life, Life::Ended);
+    }
+
+    /// Before, a browser that closed its side ended the session here with
+    /// "the video stopped working on this computer".
+    #[tokio::test]
+    async fn a_connection_that_breaks_is_closed_and_only_a_broken_player_ends() {
+        let Ok((playback, mut events)) = Playback::start(PlaybackConfig {
+            ice: IceConfiguration {
+                expires_at: "2026-01-01T00:00:00Z".into(),
+                ice_servers: vec![],
+            },
+            force_relay: false,
+            frames: None,
+            native: None,
+            audio_samples: None,
+        }) else {
+            // A machine without the media runtime cannot run this test.
+            return;
+        };
+        let mut next = async || {
+            let event = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let event = events.recv().await.expect("playback stays");
+                    if matches!(
+                        event,
+                        PlaybackEvent::ConnectionState(_) | PlaybackEvent::Ended { .. }
+                    ) {
+                        break event;
+                    }
+                }
+            });
+            event.await.expect("the end is reported")
+        };
+        let inside = playback
+            .webrtc
+            .downcast_ref::<gst::Bin>()
+            .and_then(|bin| bin.children().into_iter().next())
+            .expect("the connection has parts");
+        gst::element_error!(
+            inside,
+            gst::ResourceError::Write,
+            ("simulated: SCTP association went into error state")
+        );
+        let closed = PlaybackEvent::ConnectionState(ConnectionState::Closed);
+        assert_eq!(next().await, closed);
+
+        // The streams end with it, which is no news. A window that is closed is.
+        let bus = playback.pipeline.bus().expect("a bus");
+        let _ = bus.post(gst::message::Eos::builder().src(&playback.pipeline).build());
+        let sink = gst::ElementFactory::make("fakesink").build().expect("sink");
+        playback.pipeline.add(&sink).expect("the sink is added");
+        gst::element_error!(
+            sink,
+            gst::ResourceError::NotFound,
+            ("the window was closed")
+        );
+        let PlaybackEvent::Ended { reason } = next().await else {
+            panic!("the end of the streams was reported again");
+        };
+        assert!(reason.contains("the window was closed"), "{reason}");
+        playback.close();
+    }
+
+    #[test]
+    fn a_room_holds_no_request_for_a_picture_back() {
+        let (playback, _events) = Playback::start(PlaybackConfig {
+            ice: IceConfiguration {
+                expires_at: "2026-01-01T00:00:00Z".into(),
+                ice_servers: vec![],
+            },
+            force_relay: false,
+            frames: Some(FrameSink::default()),
+            native: None,
+            audio_samples: None,
+        })
+        .unwrap();
+        assert!(expected_bandwidth(&playback.webrtc) > 1e7);
+        playback.close();
+    }
+
+    fn frame(value: u8) -> VideoFrame {
+        VideoFrame {
+            width: 1,
+            height: 1,
+            data: vec![value; 4].into(),
+        }
+    }
+
+    #[test]
+    fn a_frame_wakes_its_reader_once_until_the_reader_takes_it() {
+        let slot = FrameSink::default();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let count = || wakes.load(Ordering::Relaxed);
+        slot.put(frame(1));
+        let counter = wakes.clone();
+        slot.wake_with(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        // The first look comes after this and finds the frame that is there.
+        slot.put(frame(2));
+        assert_eq!(count(), 0);
+        assert_eq!(*slot.take().unwrap().data, [2; 4]);
+        for value in 3..6 {
+            slot.put(frame(value));
+        }
+        assert_eq!(count(), 1, "nobody took the frame in between");
+        assert_eq!(*slot.take().unwrap().data, [5; 4]);
+        slot.put(frame(6));
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn a_picture_that_nobody_took_for_two_seconds_is_unseen_until_somebody_looks() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut look = Look::default();
+        assert!(look.frame(frame(1), at(0)));
+        assert!(!look.frame(frame(2), at(1999)));
+        let (seen, _) = look.look();
+        assert_eq!(*seen.unwrap().data, [2; 4], "just in time");
+        assert!(look.frame(frame(3), at(2000)));
+        assert!(!look.frame(frame(4), at(3999)));
+        assert!(matches!(look, Look::Unread(..)));
+        assert!(!look.frame(frame(5), at(4000)));
+        let Look::Unseen(_, back) = &mut look else {
+            panic!("nobody looks any more");
+        };
+        *back = Some(Box::new(|| {}));
+        // One that was in the decoder until now.
+        assert!(!look.frame(frame(6), at(4001)));
+        let (seen, back) = look.look();
+        assert_eq!(*seen.unwrap().data, [6; 4]);
+        assert!(back.is_some());
+        assert!(matches!(look.look(), (None, None)));
+        assert!(look.frame(frame(7), at(9000)), "it wakes the reader again");
+    }
+
+    #[test]
+    fn what_the_engine_left_runs_once_when_somebody_looks_and_not_for_a_discarded_picture() {
+        let slot = FrameSink::default();
+        let runs = Arc::new(AtomicU64::new(0));
+        let count = || runs.load(Ordering::Relaxed);
+        let leave = || {
+            let runs = runs.clone();
+            slot.when_seen(move || {
+                runs.fetch_add(1, Ordering::Relaxed);
+            });
+        };
+        let hide = || *slot.state() = Look::Unseen(frame(1), None);
+        leave();
+        assert_eq!(count(), 1, "somebody looks already");
+        hide();
+        leave();
+        assert!(slot.is_unseen());
+        slot.clear();
+        assert!(!slot.is_unseen() && !slot.is_unread());
+        assert_eq!(count(), 1);
+        hide();
+        leave();
+        assert!(slot.take().is_some());
+        assert_eq!(count(), 2);
+        assert!(slot.take().is_none());
+        assert_eq!(count(), 2);
+    }
+
+    /// A look asks at once, because a still screen sends hardly anything. After a pause nothing is
+    /// left of what a look would do, and the next packet asks.
+    #[test]
+    fn a_room_asks_for_a_whole_frame_after_a_look_and_after_a_pause() {
+        ensure_gstreamer().unwrap();
+        let counter = || Arc::new(AtomicU64::new(0));
+        let (decoded, asked) = (counter(), counter());
+        let count = decoded.clone();
+        let input = gst::Pad::builder(gst::PadDirection::Sink)
+            .chain_function(move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build();
+        let count = asked.clone();
+        let output = gst::Pad::builder(gst::PadDirection::Src)
+            .event_function(move |_, _, event| {
+                if event
+                    .structure()
+                    .is_some_and(|s| s.name() == "GstForceKeyUnit")
+                {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            })
+            .build();
+        output.link(&input).unwrap();
+        input.set_active(true).unwrap();
+        output.set_active(true).unwrap();
+        output.push_event(gst::event::StreamStart::new("video"));
+        let caps = gst::Caps::new_empty_simple("video/x-vp8");
+        output.push_event(gst::event::Caps::new(&caps));
+        let time = gst::FormattedSegment::<gst::ClockTime>::new();
+        output.push_event(gst::event::Segment::new(&time));
+
+        // Each packet holds a frame here, so one pad stands for both ends of the depayloader.
+        let frames = FrameSink::default();
+        let pictures = Pictures::new(repair::PATIENCE);
+        pictures.watch(&input, Some(frames.clone()));
+        pictures.guard(&input);
+        let requests = || asked.swap(0, Ordering::Relaxed);
+        let decodes = |whole: bool| {
+            // A single buffer must pass both the RTP probe and VP8 header check.
+            // The sequence and timestamp bytes encode the sync word and 320x240.
+            let mut frame =
+                gst::Buffer::from_slice([128u8, 96, 0, 0x9d, 1, 0x2a, 64, 1, 240, 0, 0, 1]);
+            if !whole {
+                let frame = frame.get_mut().unwrap();
+                frame.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+            output.push(frame).unwrap();
+            decoded.swap(0, Ordering::Relaxed) == 1
+        };
+        assert!(decodes(true) && decodes(false));
+        for pause in [false, true] {
+            *frames.state() = Look::Unseen(frame(1), None);
+            assert!(!decodes(true));
+            if pause {
+                frames.clear();
+                assert_eq!(requests(), 0);
+                assert!(!decodes(false));
+            } else {
+                assert_eq!(requests(), 0);
+                frames.take();
+            }
+            assert_eq!(requests(), 1);
+            assert!(!decodes(false));
+            assert!(decodes(true) && decodes(false));
+        }
+    }
+
+    /// A look asks at once, because a still screen sends hardly anything. After a pause nothing is
+    /// left of what a look would do.
+    #[test]
+    fn a_picture_that_moved_wakes_only_its_new_reader() {
+        let slot = FrameSink::default();
+        let wakes: Arc<Mutex<Vec<&str>>> = Arc::default();
+        for reader in ["app", "own window", "app again"] {
+            let seen = wakes.clone();
+            slot.wake_with(move || seen.lock().unwrap().push(reader));
+            slot.take();
+            slot.put(frame(0));
+        }
+        assert_eq!(*wakes.lock().unwrap(), ["app", "own window", "app again"]);
+    }
+
+    #[test]
+    fn a_frame_stays_in_the_memory_of_the_pipeline() {
+        ensure_gstreamer().unwrap();
+        let buffer = gst::Buffer::from_slice(vec![7_u8; 2 * 3 * 4]);
+        let place = buffer.map_readable().unwrap().as_ptr();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "RGBA")
+            .field("width", 2)
+            .field("height", 3)
+            .build();
+        let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+        let frame = frame_from_sample(&sample).unwrap();
+        drop((sample, buffer));
+        assert_eq!((frame.width, frame.height), (2, 3));
+        assert_eq!(frame.data.as_ptr(), place);
+        assert_eq!(*frame.data, [7; 24]);
     }
 
     #[test]

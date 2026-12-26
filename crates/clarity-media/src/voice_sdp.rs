@@ -1,9 +1,64 @@
 //! GStreamer 1.22 can retire a transceiver but cannot reactivate it.
 //! Keep the direction stable inside webrtcbin only. The publisher has
 //! already unlinked the source, and the receiver routes the wire offer.
-use gstreamer_sdp::{SDPAttribute, SDPMessage, SDPMessageRef};
+use gstreamer_sdp::{SDPAttribute, SDPMediaRef, SDPMessage, SDPMessageRef};
 
 const PARKED: &str = "x-clarity-parked";
+
+/// The codecs of a shared screen, each with the number of its format and with
+/// the one of what is sent again of it.
+pub const SCREENS: [(&str, &str, &str); 2] = [("VP8", "96", "97"), ("AV1", "102", "103")];
+
+/// webrtcbin looks for a free number for what is sent again in every offer,
+/// and draws a new source for it. But a server keeps the numbers of the first
+/// video line, and the packets keep the first source. So the numbers are
+/// fixed, and the source stays the one that the offer `before` named.
+pub fn keep_repairs(
+    offer: &mut SDPMessage,
+    before: Option<&SDPMessageRef>,
+) -> Result<(), &'static str> {
+    for (index, media) in offer.medias_mut().enumerate() {
+        let number = media.attributes().find_map(|attribute| {
+            let (again, format) = attribute.value()?.split_once(" apt=")?;
+            let (.., fixed) = SCREENS.iter().find(|(_, number, _)| *number == format)?;
+            Some((again.to_owned(), (*fixed).to_owned()))
+        });
+        let source = repair(media).and_then(|(source, again)| {
+            let (known, first) = repair(before?.media(index as u32)?)?;
+            (known == source).then_some((again, first))
+        });
+        for (from, to) in number.into_iter().chain(source) {
+            rename(media, &from, &to).map_err(|_| "Invalid repair format")?;
+        }
+    }
+    Ok(())
+}
+
+/// The source of a line, and the one that sends its lost packets again.
+fn repair(media: &SDPMediaRef) -> Option<(String, String)> {
+    let group = media.attribute_val("ssrc-group")?.strip_prefix("FID ")?;
+    let (source, again) = group.split_once(' ')?;
+    Some((source.to_owned(), again.to_owned()))
+}
+
+fn rename(media: &mut SDPMediaRef, from: &str, to: &str) -> Result<(), gstreamer::glib::BoolError> {
+    if let Some(i) = media.formats().position(|format| format == from) {
+        media.replace_format(i as u32, to)?;
+    }
+    for i in 0..media.attributes_len() {
+        let renamed = media.attribute(i).and_then(|attribute| {
+            let words = attribute.value()?.split(' ');
+            let words: Vec<_> = words
+                .map(|word| if word == from { to } else { word })
+                .collect();
+            Some(SDPAttribute::new(attribute.key(), Some(&words.join(" "))))
+        });
+        if let Some(renamed) = renamed {
+            media.replace_attribute(i, renamed)?;
+        }
+    }
+    Ok(())
+}
 
 pub fn legacy() -> bool {
     gstreamer::version() < (1, 24, 0, 0)
@@ -91,6 +146,30 @@ mod tests {
             format!("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n{lines}").as_bytes(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn what_is_sent_again_keeps_its_number_and_its_source_in_every_offer() {
+        let screen = |number, source, again| {
+            message(&format!(
+                "m=video 9 UDP/TLS/RTP/SAVPF 102 {number}\r\na=rtpmap:102 AV1/90000\r\n\
+                 a=rtcp-fb:102 nack\r\na=rtpmap:{number} rtx/90000\r\na=fmtp:{number} apt=102\r\n\
+                 a=ssrc-group:FID {source} {again}\r\na=ssrc:{source} cname:me\r\n\
+                 a=ssrc:{again} cname:me\r\n"
+            ))
+        };
+        let kept = |mut offer: SDPMessage, before| {
+            keep_repairs(&mut offer, before).unwrap();
+            offer
+        };
+        let text = |offer: &SDPMessage| offer.as_text().unwrap();
+        let first = kept(screen(96, 1, 7), None);
+        assert_eq!(text(&first), text(&screen(103, 1, 7)));
+        let second = kept(screen(98, 1, 8), Some(&first));
+        assert_eq!(text(&second), text(&first));
+        // The next share on this line has sources of its own.
+        let next = kept(screen(98, 2, 9), Some(&second));
+        assert_eq!(text(&next), text(&screen(103, 2, 9)));
     }
 
     #[test]

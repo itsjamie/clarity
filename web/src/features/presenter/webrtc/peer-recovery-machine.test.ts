@@ -68,6 +68,16 @@ describe('peer recovery machine', () => {
       .toEqual({ kind: 'healthy' });
   });
 
+  it.each<PeerRecovery>([
+    { kind: 'healthy' },
+    { kind: 'restarting', attempt: 1 },
+    { kind: 'stalled', attempt: 2 },
+    { kind: 'rebuilding' },
+  ])('rebuilds a connection the browser closed while $kind', (state) => {
+    expect(recoveryTransition(state, { type: 'CLOSED' }))
+      .toEqual({ state: { kind: 'rebuilding' }, effects: ['cancel-grace', 'rebuild'] });
+  });
+
   it('ignores events that do not apply to a healthy peer', () => {
     const healthy: PeerRecovery = { kind: 'healthy' };
     const events: PeerRecoveryEvent[] = [

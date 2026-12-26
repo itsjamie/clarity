@@ -1,14 +1,38 @@
 //! The caller holds the same transaction from principal verification through
 //! commit. Never expose sequence numbers, physical signers or other nonces.
-use super::{DbResult, direct, exists, rows};
+use super::{DbResult, Update, direct, exists, files, media, rows};
 use clarity_protocol::{
-    ChannelMessage, GroupChannel, GroupCommand, GroupError, GroupReply, NotificationMode, Reaction,
-    ReactionCount, ReplyPreview, ReplyTarget, code,
+    ChannelMessage, EmojiReaction, GroupChannel, GroupCommand, GroupError, GroupReply,
+    NotificationMode, Reaction, ReactionCount, ReplyPreview, ReplyTarget, code, emoji,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 const PAGE: usize = 30;
+/// Different emoji under one message.
+const MAX_EMOJI: usize = 20;
+
+// No block, in either direction, between the reader and the other codes.
+macro_rules! unblocked {
+    ($reader:literal, $others:literal) => {
+        concat!(
+            "
+           AND NOT EXISTS (SELECT 1 FROM blocks
+               WHERE account IN (",
+            $reader,
+            ") AND target IN (",
+            $others,
+            "))
+           AND NOT EXISTS (SELECT 1 FROM blocks
+               WHERE account IN (",
+            $others,
+            ") AND target IN (",
+            $reader,
+            ")) "
+        )
+    };
+}
 
 // Keep cursor validation, badges and page visibility identical. All queries
 // bind channel, range/cursor, selected account and physical signer in order.
@@ -16,14 +40,26 @@ macro_rules! visible {
     ($query:literal, $tail:literal) => {
         concat!(
             $query,
-            "
-           AND NOT EXISTS (SELECT 1 FROM blocks
-               WHERE account IN (?3,?4) AND target IN (m.author,m.signer,m.editor))
-           AND NOT EXISTS (SELECT 1 FROM blocks
-               WHERE account IN (m.author,m.signer,m.editor) AND target IN (?3,?4)) ",
+            unblocked!("?3,?4", "m.author,m.signer,m.editor"),
             $tail
         )
     };
+}
+
+/// Order DMs by the newest retained post this account and device can see.
+/// Include read and own messages, independent of badge preferences.
+pub(super) fn last_visible_post(
+    db: &Connection,
+    channel: &str,
+    actor: &str,
+    signer: &str,
+) -> rusqlite::Result<i64> {
+    db.prepare_cached(visible!(
+        "SELECT coalesce(max(m.sequence),0) FROM channel_messages m
+         WHERE channel=?1 AND m.sequence>?2 AND deleted=0",
+        ""
+    ))?
+    .query_row(params![channel, 0, actor, signer], |row| row.get(0))
 }
 
 fn reader(
@@ -72,20 +108,6 @@ pub(super) fn set_notifications(
     Ok(())
 }
 
-// Restrict syntax to a full standalone friend code. Normalizing arbitrary
-// fragments could turn URLs, email addresses or prose into notifications.
-fn targets(body: &str) -> impl Iterator<Item = String> + '_ {
-    body.split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '@' | '-' | '_' | '/' | '#'))
-        .filter_map(|token| {
-            let raw = token.strip_prefix('@')?;
-            if raw.len() != 13 {
-                return None;
-            }
-            let normalized = code::normalize(raw)?;
-            raw.eq_ignore_ascii_case(&normalized).then_some(normalized)
-        })
-}
-
 fn index_mentions(db: &Connection, sequence: i64, body: &str) -> rusqlite::Result<()> {
     let mut insert = db.prepare_cached(
         "INSERT INTO mentions(sequence,account,group_id,channel)
@@ -94,7 +116,7 @@ fn index_mentions(db: &Connection, sequence: i64, body: &str) -> rusqlite::Resul
         WHERE m.sequence=?1 AND p.code=?2 AND p.code<>m.author
         ON CONFLICT(sequence,account) DO NOTHING",
     )?;
-    for target in targets(body) {
+    for (_, target) in code::mentions(body) {
         insert.execute(params![sequence, target])?;
     }
     Ok(())
@@ -174,6 +196,19 @@ fn position(db: &Connection, channel: &str, id: &str, actor: &str, signer: &str)
         .ok_or(GroupError::NotFound)?)
 }
 
+/// A client's own number for one message, so that it can send again after a
+/// lost answer.
+pub(super) fn validate_nonce(nonce: &str) -> DbResult<()> {
+    if !Uuid::parse_str(nonce).is_ok_and(|id| {
+        id.get_version_num() == 4
+            && id.get_variant() == uuid::Variant::RFC4122
+            && id.to_string() == nonce
+    }) {
+        return Err(GroupError::Invalid.into());
+    }
+    Ok(())
+}
+
 pub(super) fn validate_body(body: &str) -> DbResult<()> {
     if body.len() > 3072
         || body.trim().is_empty()
@@ -184,6 +219,27 @@ pub(super) fn validate_body(body: &str) -> DbResult<()> {
         return Err(GroupError::Invalid.into());
     }
     Ok(())
+}
+
+/// Everybody with a block between them and this message as it is now, or this
+/// account or device.
+fn hidden_from(
+    db: &Connection,
+    sequence: i64,
+    account: &str,
+    device: &str,
+) -> rusqlite::Result<HashSet<String>> {
+    db.prepare_cached(
+        "WITH shown(code) AS (
+             SELECT author FROM channel_messages WHERE sequence=?1
+             UNION SELECT signer FROM channel_messages WHERE sequence=?1
+             UNION SELECT editor FROM channel_messages WHERE sequence=?1
+             UNION VALUES (?2),(?3))
+         SELECT target FROM blocks WHERE account IN shown
+         UNION SELECT account FROM blocks WHERE target IN shown",
+    )?
+    .query_map(params![sequence, account, device], |row| row.get(0))?
+    .collect()
 }
 
 enum Change {
@@ -201,7 +257,7 @@ fn change_message(
     id: &str,
     revision: u32,
     change: &Change,
-) -> DbResult<()> {
+) -> DbResult<Vec<HashSet<String>>> {
     let (sequence, current, prior, deleted) = db
         .prepare_cached(visible!(
             "SELECT sequence,revision,body,deleted FROM channel_messages m
@@ -221,29 +277,34 @@ fn change_message(
     let replay = revision.checked_add(1) == Some(current);
     if deleted {
         return if replay && matches!(change, Change::Delete) {
-            Ok(())
+            Ok(vec![])
         } else {
             Err(GroupError::NotFound.into())
         };
     }
+    let mut hidden = vec![hidden_from(db, sequence, actor, actor)?];
     match change {
         Change::Edit(body) => {
             validate_body(body)?;
             if replay && body == &prior {
-                return Ok(());
+                return Ok(vec![]);
             }
             if current != revision || current >= u32::MAX - 1 {
                 return Err(GroupError::Conflict.into());
             }
-            if body != &prior {
-                db.execute(
-                    "UPDATE channel_messages SET body=?1,editor=?2,revision=revision+1
-                            WHERE sequence=?3",
-                    params![body, signer, sequence],
-                )?;
-                db.execute("DELETE FROM mentions WHERE sequence=?1", [sequence])?;
-                index_mentions(db, sequence, body)?;
+            if body == &prior {
+                return Ok(vec![]);
             }
+            db.execute(
+                "UPDATE channel_messages SET body=?1,editor=?2,revision=revision+1
+                        WHERE sequence=?3",
+                params![body, signer, sequence],
+            )?;
+            db.execute("DELETE FROM mentions WHERE sequence=?1", [sequence])?;
+            index_mentions(db, sequence, body)?;
+            // Somebody can hide from the device that edits, or from the one
+            // that did before.
+            hidden.push(hidden_from(db, sequence, actor, actor)?);
         }
         Change::Delete => {
             if current != revision {
@@ -257,7 +318,7 @@ fn change_message(
             db.execute("DELETE FROM mentions WHERE sequence=?1", [sequence])?;
         }
     }
-    Ok(())
+    Ok(hidden)
 }
 
 // One indexed lookup per reply, at most PAGE + 1. Never recurse into replies.
@@ -290,6 +351,25 @@ fn preview(
     Ok(result.unwrap_or(ReplyPreview::Unavailable))
 }
 
+/// A new message can only answer one that its sender sees in that version.
+pub(super) fn validate_reply(
+    db: &Connection,
+    channel: &str,
+    actor: &str,
+    signer: &str,
+    target: Option<&ReplyTarget>,
+) -> DbResult<()> {
+    if let Some(target) = target
+        && matches!(
+            preview(db, channel, actor, signer, &target.id, target.revision)?,
+            ReplyPreview::Unavailable
+        )
+    {
+        return Err(GroupError::NotFound.into());
+    }
+    Ok(())
+}
+
 fn search_term(query: String) -> DbResult<String> {
     let term = query.trim();
     if term.is_empty()
@@ -303,19 +383,21 @@ fn search_term(query: String) -> DbResult<String> {
     Ok(term.to_owned())
 }
 
-const CHOICES: [(Reaction, &str); 5] = [
-    (Reaction::Like, "like"),
-    (Reaction::Love, "love"),
-    (Reaction::Laugh, "laugh"),
-    (Reaction::Celebrate, "celebrate"),
-    (Reaction::Surprised, "surprised"),
+/// In the order installed clients have always received them.
+const CHOICES: [Reaction; 5] = [
+    Reaction::Celebrate,
+    Reaction::Laugh,
+    Reaction::Like,
+    Reaction::Love,
+    Reaction::Surprised,
 ];
 
 struct ReactionWrite {
     id: String,
-    revision: u32,
-    reaction: Reaction,
+    emoji: &'static str,
     active: bool,
+    /// What the account takes back when it adds this one.
+    replaces: Vec<&'static str>,
     before: Option<String>,
     query: Option<String>,
 }
@@ -328,63 +410,129 @@ impl ReactionWrite {
         channel: &str,
         actor: &str,
         signer: &str,
-    ) -> DbResult<()> {
-        let mut lookup = db.prepare_cached(visible!(
-            "SELECT sequence FROM channel_messages m WHERE channel=?1 AND id=?2 AND deleted=0 AND revision=?5",
-            ""
-        ))?;
-        let sequence: i64 = lookup
-            .query_row(
-                params![channel, self.id, actor, signer, self.revision],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(GroupError::NotFound)?;
-        let choice = CHOICES
-            .iter()
-            .find(|(r, _)| *r == self.reaction)
-            .ok_or(GroupError::Invalid)?
-            .1;
+    ) -> DbResult<Vec<HashSet<String>>> {
+        let sequence = cursor(db, channel, &self.id, actor, signer)?;
+        // The devices of the reactions that go or come. Any device can take
+        // back what another one of the account added.
+        let mut devices = Vec::<String>::new();
+        let mut take_back = db.prepare_cached(
+            "DELETE FROM reactions WHERE sequence=?1 AND account=?2 AND emoji=?3 RETURNING signer",
+        )?;
+        let mut take_back = |emoji| {
+            let gone = params![sequence, actor, emoji];
+            take_back.query_row(gone, |row| row.get(0)).optional()
+        };
         if self.active {
-            db.execute(
-                "INSERT INTO reactions(sequence,group_id,account,signer,choice)
-                VALUES(?1,?2,?3,?4,?5) ON CONFLICT(sequence,account) DO UPDATE
-                SET choice=excluded.choice, signer=excluded.signer WHERE choice<>excluded.choice",
-                params![sequence, group, actor, signer, choice],
+            for emoji in &self.replaces {
+                devices.extend(take_back(emoji)?);
+            }
+            // Count what this person sees. A hidden reaction must neither use
+            // up the room nor show itself by a refusal.
+            let present = reactions(db, sequence, actor, signer)?;
+            if present.len() >= MAX_EMOJI && present.iter().all(|r| r.emoji != self.emoji) {
+                return Err(GroupError::LimitReached.into());
+            }
+            let added = db.execute(
+                "INSERT INTO reactions(sequence,group_id,account,signer,emoji)
+                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+                params![sequence, group, actor, signer, self.emoji],
             )?;
+            if added > 0 {
+                devices.push(signer.to_owned());
+            }
         } else {
-            db.execute(
-                "DELETE FROM reactions WHERE sequence=?1 AND account=?2 AND choice=?3",
-                params![sequence, actor, choice],
-            )?;
+            devices.extend(take_back(&self.emoji)?);
         }
-        Ok(())
+        let mut hidden = Vec::new();
+        for device in &devices {
+            hidden.push(hidden_from(db, sequence, actor, device)?);
+        }
+        Ok(hidden)
     }
 }
 
+/// The emoji this reader can see under a message, in the order of the oldest
+/// reaction that still stands.
 fn reactions(
     db: &Connection,
     sequence: i64,
     actor: &str,
     signer: &str,
-) -> rusqlite::Result<Vec<ReactionCount>> {
-    let sql = "SELECT choice,count(*),max(r.account=?2) FROM reactions r WHERE sequence=?1
-        AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.account IN (?2,?3) AND b.target IN (r.account,r.signer))
-        AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.account IN (r.account,r.signer) AND b.target IN (?2,?3))
-        GROUP BY choice ORDER BY choice";
-    rows(db, sql, params![sequence, actor, signer], |row| {
-        let name: String = row.get(0)?;
-        let reaction = CHOICES
-            .iter()
-            .find(|(_, key)| *key == name)
-            .ok_or(rusqlite::Error::InvalidQuery)?
-            .0;
-        Ok(ReactionCount {
+) -> rusqlite::Result<Vec<EmojiReaction>> {
+    let mut query = db.prepare_cached(concat!(
+        "SELECT emoji,account FROM reactions r WHERE sequence=?1 AND (r.account=?2 OR (TRUE",
+        unblocked!("?2,?3", "r.account,r.signer"),
+        ")) ORDER BY id"
+    ))?;
+    let mut rows = query.query(params![sequence, actor, signer])?;
+    let mut found = Vec::<EmojiReaction>::new();
+    while let Some(row) = rows.next()? {
+        let (emoji, account) = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+        match found.iter_mut().find(|r| r.emoji == emoji) {
+            Some(reaction) => reaction.by.push(account),
+            None => found.push(EmojiReaction {
+                emoji,
+                by: vec![account],
+            }),
+        }
+    }
+    // People who hide from each other can fill the room twice. A reader gets
+    // no more than fits, and always their own.
+    let late = found.split_off(found.len().min(MAX_EMOJI));
+    let own = |reaction: &EmojiReaction| reaction.by.iter().any(|by| by == actor);
+    found.extend(late.into_iter().filter(own));
+    Ok(found)
+}
+
+/// The same reactions for clients that only know the five old choices.
+fn choice_counts(reactions: &[EmojiReaction], actor: &str) -> Vec<ReactionCount> {
+    let count = |reaction: Reaction| {
+        let by = &reactions.iter().find(|r| r.emoji == reaction.emoji())?.by;
+        Some(ReactionCount {
             reaction,
-            count: row.get(1)?,
-            mine: row.get(2)?,
+            count: by.len() as u32,
+            mine: by.iter().any(|account| account == actor),
         })
-    })
+    };
+    CHOICES.into_iter().filter_map(count).collect()
+}
+
+/// What a post brings along besides its text.
+#[derive(Clone, Copy)]
+pub(super) enum Carried<'a> {
+    Nothing,
+    File(&'a files::Upload),
+    Media(&'a media::Arrived),
+}
+
+impl Carried<'_> {
+    /// Stores it with a new post. A repeated send must bring the same again.
+    fn attach(
+        self,
+        db: &Connection,
+        sequence: i64,
+        actor: &str,
+        now: i64,
+        inserted: bool,
+    ) -> DbResult<()> {
+        match self {
+            Self::File(file) => files::attach(db, sequence, actor, now, file, inserted),
+            Self::Media(arrived) => media::attach(db, sequence, now, arrived, inserted),
+            Self::Nothing => {
+                if !inserted
+                    && exists(
+                        db,
+                        "SELECT 1 FROM attachments WHERE sequence=?1
+                         UNION ALL SELECT 1 FROM media WHERE sequence=?1",
+                        [sequence],
+                    )?
+                {
+                    return Err(GroupError::Conflict.into());
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 enum Action {
@@ -433,8 +581,8 @@ pub(super) fn execute(
     command: GroupCommand,
     now: i64,
     keep: usize,
-    file: Option<&super::files::Upload>,
-) -> DbResult<GroupReply> {
+    carried: Carried<'_>,
+) -> DbResult<(GroupReply, Option<Update>)> {
     let (group_id, channel_id, action) = match command {
         GroupCommand::EditMessage {
             group_id,
@@ -467,11 +615,32 @@ pub(super) fn execute(
             channel_id,
             before,
         } => (group_id, channel_id, Action::Read(before)),
+        GroupCommand::React {
+            group_id,
+            channel_id,
+            message_id,
+            emoji,
+            active,
+            before,
+            query,
+        } => (
+            group_id,
+            channel_id,
+            Action::React(ReactionWrite {
+                id: message_id,
+                emoji: emoji::find(&emoji).ok_or(GroupError::Invalid)?.text,
+                active,
+                replaces: vec![],
+                before,
+                query: query.map(search_term).transpose()?,
+            }),
+        ),
+        // An installed client believes in one choice per person.
         GroupCommand::SetReaction {
             group_id,
             channel_id,
             message_id,
-            revision,
+            revision: _,
             reaction,
             active,
             before,
@@ -481,9 +650,13 @@ pub(super) fn execute(
             channel_id,
             Action::React(ReactionWrite {
                 id: message_id,
-                revision,
-                reaction,
+                emoji: reaction.emoji(),
                 active,
+                replaces: CHOICES
+                    .into_iter()
+                    .filter(|other| *other != reaction)
+                    .map(Reaction::emoji)
+                    .collect(),
                 before,
                 query: query.map(search_term).transpose()?,
             }),
@@ -512,10 +685,11 @@ pub(super) fn execute(
         _ => direct::Access::Write,
     };
     authorize(db, &group_id, &channel_id, actor, signer, access)?;
+    let mut hidden = Vec::new();
     let mut reacted_from = None;
     let action = match action {
         Action::React(write) => {
-            write.apply(db, &group_id, &channel_id, actor, signer)?;
+            hidden = write.apply(db, &group_id, &channel_id, actor, signer)?;
             // Someone else deleting that message must not undo the reaction.
             if let Some(id) = &write.before {
                 reacted_from = Some(position(db, &channel_id, id, actor, signer)?);
@@ -529,7 +703,7 @@ pub(super) fn execute(
     };
     let upper = match &action {
         Action::Change(id, revision, change) => {
-            change_message(db, &channel_id, actor, signer, id, *revision, change)?;
+            hidden = change_message(db, &channel_id, actor, signer, id, *revision, change)?;
             i64::MAX
         }
         Action::Read(Some(id)) | Action::Search(Some(id), _) => match reacted_from {
@@ -554,13 +728,7 @@ pub(super) fn execute(
         _ => None,
     };
     let ack = if let Action::Post(nonce, body, reply_to) = action {
-        if !Uuid::parse_str(&nonce).is_ok_and(|id| {
-            id.get_version_num() == 4
-                && id.get_variant() == uuid::Variant::RFC4122
-                && id.to_string() == nonce
-        }) {
-            return Err(GroupError::Invalid.into());
-        }
+        validate_nonce(&nonce)?;
         validate_body(&body)?;
         let parent = reply_to.as_ref().map(|t| t.id.as_str());
         let revision = reply_to.as_ref().map(|t| t.revision);
@@ -599,22 +767,20 @@ pub(super) fn execute(
                 params![channel_id, actor, nonce],
                 |row| row.get(0),
             )?;
-            super::files::attach(db, sequence, actor, now, file, false)?;
+            carried.attach(db, sequence, actor, now, false)?;
         } else {
             // Validate only new sends. A lost acknowledgement remains replayable
             // after the target disappears. Failure rolls back the entire write.
-            if let Some(target) = reply_to
-                && matches!(
-                    preview(db, &channel_id, actor, signer, &target.id, target.revision)?,
-                    ReplyPreview::Unavailable
-                )
-            {
-                return Err(GroupError::NotFound.into());
+            // Media was checked before its first byte. An edit of the target since
+            // then is no reason to throw away what took minutes to send.
+            if !matches!(carried, Carried::Media(_)) {
+                validate_reply(db, &channel_id, actor, signer, reply_to.as_ref())?;
             }
             index_mentions(db, inserted_id, &body)?;
             // Files of the history this post pushes out no longer count.
             prune(db, &channel_id, keep)?;
-            super::files::attach(db, inserted_id, actor, now, file, true)?;
+            carried.attach(db, inserted_id, actor, now, true)?;
+            hidden = vec![hidden_from(db, inserted_id, actor, actor)?];
         }
         Some(nonce)
     } else {
@@ -633,9 +799,12 @@ pub(super) fn execute(
         ),
         params![channel_id, upper, actor, signer, PAGE + 1, through, term],
         |row| {
+            let reactions = reactions(db, row.get(9)?, actor, signer)?;
             Ok(ChannelMessage {
-                attachment:super::files::metadata(db,row.get(9)?,now)?,
-                reactions: Some(reactions(db, row.get(9)?, actor, signer)?),
+                attachment: files::metadata(db, row.get(9)?, now)?,
+                media: media::metadata(db, row.get(9)?, now)?,
+                reactions: Some(choice_counts(&reactions, actor)),
+                emoji_reactions: Some(reactions),
                 reply:row.get::<_,Option<String>>(7)?.map(|id|preview(db,&channel_id,actor,signer,&id,row.get(8)?)).transpose()?,
                 id: row.get(0)?,
                 author: row.get(1)?,
@@ -650,11 +819,18 @@ pub(super) fn execute(
     let has_older = messages.len() > PAGE;
     messages.truncate(PAGE);
     messages.reverse();
-    Ok(GroupReply::Messages {
+    let update = (!hidden.is_empty()).then(|| Update {
+        channels: vec![channel_id.clone()],
+        by: actor.to_owned(),
+        hidden_from: hidden,
+    });
+    let page = GroupReply::Messages {
         group_id,
         channel_id,
         messages,
         has_older,
+        activity: None,
         ack,
-    })
+    };
+    Ok((page, update))
 }

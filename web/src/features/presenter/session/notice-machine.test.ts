@@ -105,8 +105,8 @@ describe('notice machine', () => {
   });
 
   it('keeps capture errors until a capture settles or the presenter dismisses them', () => {
-    const failed = run(initialNoticeState, { type: 'CAPTURE_FAILED', message: 'Permission denied' });
-    expect(failed.notice).toEqual({ kind: 'capture-error', message: 'Permission denied' });
+    const failed = run(initialNoticeState, { type: 'CAPTURE_FAILED', problem: 'blocked', changing: true });
+    expect(failed.notice).toEqual({ kind: 'capture-error', problem: 'blocked', changing: true });
     expect(run(failed, { type: 'SNAPSHOT', snapshot: room({}) }).notice).toEqual(failed.notice);
     expect(run(failed, { type: 'CAPTURE_SETTLED' }).notice).toBeNull();
     expect(run(failed, { type: 'DISMISSED' }).notice).toBeNull();

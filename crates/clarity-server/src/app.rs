@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, sync::Arc};
 
+use anyhow::Context;
 use axum::{
     Json, Router,
     body::Body,
@@ -20,6 +21,10 @@ use serde_json::json;
 use time::Duration;
 use tower_http::{
     catch_panic::CatchPanicLayer,
+    classify::{
+        ClassifiedResponse, ClassifyResponse, NeverClassifyEos, ServerErrorsAsFailures,
+        ServerErrorsFailureClass, SharedClassifier,
+    },
     compression::CompressionLayer,
     limit::RequestBodyLimitLayer,
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
@@ -69,6 +74,13 @@ impl AppState {
             self.presence.clone(),
             None,
         )?);
+        Ok(self)
+    }
+
+    /// Let the groups search and show GIFs. `setting` is what GROUPS_GIFS holds.
+    pub fn with_gifs(mut self, setting: &str) -> anyhow::Result<Self> {
+        let groups = self.groups.as_mut().context("GIFs need groups")?;
+        groups.gifs = crate::gifs::Gifs::new(setting.as_ref())?;
         Ok(self)
     }
 
@@ -168,6 +180,7 @@ struct FrontendAssets;
 
 pub fn build_router(state: AppState) -> Router {
     let voice_enabled = state.groups.as_ref().is_some_and(|g| g.voice.is_some());
+    let records = voice_enabled || state.groups.as_ref().is_some_and(|g| g.takes_media());
     let maximum_body = state.config.websocket_max_message_bytes;
     let production = state.config.environment == Environment::Production;
     let metrics = state.metrics.clone();
@@ -178,7 +191,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/ws", get(ws::upgrade))
         .route("/api/v1/presence", get(crate::presence_ws::upgrade));
     if state.groups.is_some() {
-        router = router.route("/api/v1/groups", get(crate::groups::upgrade));
+        use crate::groups::invitation;
+        router = router
+            .route("/api/v1/groups", get(crate::groups::upgrade))
+            .route(
+                "/api/v1/groups/invitation",
+                post(invitation::preview).layer(axum::extract::DefaultBodyLimit::max(
+                    invitation::MAX_BODY_BYTES,
+                )),
+            );
+        if let Some(gifs) = state.groups.as_ref().and_then(|g| g.gifs.clone()) {
+            router = router.merge(crate::gifs::routes(gifs));
+        }
         if voice_enabled {
             router = router
                 .route(
@@ -209,7 +233,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(RequestBodyLimitLayer::new(maximum_body))
         .layer(CompressionLayer::new())
         .layer(CatchPanicLayer::new())
-        .layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
+        .layer(TraceLayer::new(SharedClassifier::new(Unreported)).make_span_with(|request: &Request| {
             tracing::debug_span!("http", method = %request.method())
         }))
         .layer(SetResponseHeaderLayer::if_not_present(
@@ -222,7 +246,7 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::HeaderName::from_static("permissions-policy"),
-            HeaderValue::from_static(if voice_enabled { "camera=(), microphone=(self), display-capture=(self)" }else{ "camera=(), microphone=(), display-capture=(self)" }),
+            HeaderValue::from_static(if records { "camera=(), microphone=(self), display-capture=(self)" }else{ "camera=(), microphone=(), display-capture=(self)" }),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
@@ -235,6 +259,33 @@ pub fn build_router(state: AppState) -> Router {
         ));
     }
     router
+}
+
+/// On a response, says that its route tells the operator about failures.
+#[derive(Clone)]
+pub(crate) struct Reported;
+
+/// Every other server error is a line in the log.
+#[derive(Clone)]
+struct Unreported;
+
+impl ClassifyResponse for Unreported {
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn classify_response<B>(
+        self,
+        response: &http::Response<B>,
+    ) -> ClassifiedResponse<Self::FailureClass, Self::ClassifyEos> {
+        if response.extensions().get::<Reported>().is_some() {
+            return ClassifiedResponse::Ready(Ok(()));
+        }
+        ServerErrorsAsFailures::new().classify_response(response)
+    }
+
+    fn classify_error<E: std::fmt::Display + 'static>(self, error: &E) -> Self::FailureClass {
+        ServerErrorsAsFailures::new().classify_error(error)
+    }
 }
 
 async fn health() -> impl IntoResponse {
@@ -421,9 +472,10 @@ async fn spa_fallback(State(_state): State<AppState>, uri: Uri, request: Request
     // Keep direct navigation in sync with web/src/app/router.tsx.
     let valid_spa_path = matches!(
         path.trim_end_matches('/'),
-        "" | "welcome" | "onboarding" | "friends" | "settings" | "groups"
-    ) || path.starts_with("present/")
-        || path.starts_with("r/");
+        "" | "welcome" | "onboarding" | "friends" | "settings" | "groups" | "join" | "link"
+    ) || ["settings/", "present/", "r/"]
+        .iter()
+        .any(|parent| path.starts_with(parent));
     if !valid_spa_path {
         return StatusCode::NOT_FOUND.into_response();
     }

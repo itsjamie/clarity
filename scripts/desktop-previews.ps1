@@ -12,8 +12,7 @@ try {
     cargo build --locked -p clarity-desktop
     if ($LASTEXITCODE) { throw 'Desktop build failed' }
     $out = New-Item -ItemType Directory -Path "target\previews-$([guid]::NewGuid())"
-    $sections = @{'settings.sharing'='Screen sharing'; 'settings.quick'='Quick Share'; 'settings.network'='Network'}
-    foreach ($scene in 'onboarding','home','friends','groups.empty','groups','settings','settings.sharing','settings.quick','settings.network','home.create','home.join','room') {
+    foreach ($scene in 'onboarding','home','friends','groups.empty','groups.add','groups.general','groups.dm','groups.call','groups.settings-members','settings','settings.screen-sharing','settings.quick-share','settings.privacy','settings.server-and-network','home.create','home.join','home.palette','room') {
         $info = New-Object System.Diagnostics.ProcessStartInfo
         $info.FileName = (Resolve-Path 'target\debug\clarity-gui.exe').Path
         $info.UseShellExecute = $false
@@ -24,10 +23,7 @@ try {
         }
         $vars['CLARITY_CONFIG_DIR'] = Join-Path $out.FullName "$scene-profile"
         $vars['CLARITY_SCENE'] = $scene
-        if ($sections.ContainsKey($scene)) {
-            $vars['CLARITY_SCENE'] = 'settings'
-            $vars['CLARITY_SETTINGS_SECTION'] = $sections[$scene]
-        }
+        if ($scene -eq 'room') { $vars['CLARITY_SEED_PRESENT'] = 'live' }
         $vars['CLARITY_SHOT'] = Join-Path $out.FullName "$scene.png"
         if ($scene -ne 'onboarding') { $vars['CLARITY_SEED_DEMO'] = '1' }
         $process = [Diagnostics.Process]::Start($info)

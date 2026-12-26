@@ -2,6 +2,8 @@ import { isSyntheticCaptureEnabled } from '@/config/environment';
 import { storageKeys } from '@/lib/storage/session-storage';
 import type { CaptureMode } from '@/lib/webrtc/profiles';
 import { captureDimensions, type CaptureResolution } from '@/lib/media/capture-resolution';
+import { CaptureUnsupportedError } from '@/lib/media/capture-problem';
+import { onSoundEnded } from '@/lib/media/sound-ended';
 
 export interface CaptureSettings {
   width?: number;
@@ -10,12 +12,24 @@ export interface CaptureSettings {
   displaySurface?: string;
   contentHint: string;
   hasAudio: boolean;
+  /** What the browser was asked for. A change to it waits for the next source. */
+  requested: { mode: CaptureMode; resolution: CaptureResolution };
 }
 
 export interface CaptureResult {
   stream: MediaStream;
   settings: CaptureSettings;
-  audioWarning?: string;
+}
+
+/** Whether this browser can share a screen at all. Phones cannot. */
+export function canCaptureScreen(): boolean {
+  return usesSyntheticCapture() ||
+    (window.isSecureContext && typeof navigator.mediaDevices?.getDisplayMedia === 'function');
+}
+
+function usesSyntheticCapture(): boolean {
+  return isSyntheticCaptureEnabled() &&
+    window.sessionStorage.getItem(storageKeys.syntheticCapture) === 'enabled';
 }
 
 interface ExtendedDisplayMediaOptions {
@@ -28,13 +42,19 @@ interface ExtendedDisplayMediaOptions {
 
 export class ScreenCaptureManager {
   #stream: MediaStream | null = null;
+  /** The sound of every source that still runs, also of one that is only on its way in. */
+  #sounds: MediaStreamTrack[] = [];
+  /** Whether that goes out: what the browser was last asked for, or the switch after that. */
+  #audible = false;
   // stop() invalidates both outstanding pickers and uncommitted sender swaps.
   #lifetime = new AbortController();
   #intentionalStop = false;
   readonly #onCaptureEnded: () => void;
+  readonly #onSoundEnded: (stream: MediaStream) => void;
 
-  public constructor(onCaptureEnded: () => void) {
+  public constructor(onCaptureEnded: () => void, onSoundEnded: (stream: MediaStream) => void) {
     this.#onCaptureEnded = onCaptureEnded;
+    this.#onSoundEnded = onSoundEnded;
   }
 
   public get stream(): MediaStream | null {
@@ -102,17 +122,24 @@ export class ScreenCaptureManager {
     this.#intentionalStop = false;
   }
 
+  /**
+   * Holds the sound back or lets it out, at once and for everyone, whenever they came. The browser
+   * goes on capturing it, so it comes back without another question.
+   */
+  public shareSound(audible: boolean): void {
+    this.#audible = audible;
+    for (const track of this.#sounds) track.enabled = audible;
+  }
+
   async #acquire(
     mode: CaptureMode,
     includeAudio: boolean,
     resolution: CaptureResolution,
   ): Promise<CaptureResult> {
+    this.#audible = includeAudio;
     let stream: MediaStream;
     const dimensions = captureDimensions(resolution);
-    if (
-      isSyntheticCaptureEnabled() &&
-      window.sessionStorage.getItem(storageKeys.syntheticCapture) === 'enabled'
-    ) {
+    if (usesSyntheticCapture()) {
       const { createSyntheticCapture } = await import('@/testing/synthetic-capture');
       stream = createSyntheticCapture({
         audio: includeAudio,
@@ -121,9 +148,7 @@ export class ScreenCaptureManager {
         framesPerSecond: mode === 'motion' ? 60 : 30,
       });
     } else {
-      if (!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia) {
-        throw new Error('Screen capture requires a supported desktop browser in a secure context.');
-      }
+      if (!canCaptureScreen()) throw new CaptureUnsupportedError();
       const frameRate = mode === 'motion' ? 60 : 30;
       const options: ExtendedDisplayMediaOptions = {
         video: {
@@ -146,6 +171,9 @@ export class ScreenCaptureManager {
       stream.getTracks().forEach((track) => track.stop());
       throw new Error('The selected source did not provide a video track.');
     }
+    // The switch may have moved while the picker was open, and can until the source is in place.
+    this.#sounds = [...this.#sounds.filter((track) => track.readyState === 'live'), ...stream.getAudioTracks()];
+    this.shareSound(this.#audible);
     applyContentHint(videoTrack, mode);
     const trackSettings = videoTrack.getSettings();
     return {
@@ -157,20 +185,17 @@ export class ScreenCaptureManager {
         displaySurface: trackSettings.displaySurface,
         contentHint: videoTrack.contentHint,
         hasAudio: stream.getAudioTracks().length > 0,
+        requested: { mode, resolution },
       },
-      audioWarning:
-        includeAudio && stream.getAudioTracks().length === 0
-          ? 'The browser did not provide shared audio. Video sharing will continue.'
-          : undefined,
     };
   }
 
   #adopt(stream: MediaStream): void {
     this.#stream = stream;
-    const videoTrack = stream.getVideoTracks()[0];
-    videoTrack?.addEventListener('ended', () => {
+    stream.getVideoTracks()[0]?.addEventListener('ended', () => {
       if (!this.#intentionalStop && this.#stream === stream) this.#onCaptureEnded();
     }, { once: true });
+    onSoundEnded(stream, () => this.#onSoundEnded(stream));
   }
 }
 

@@ -1,27 +1,27 @@
+import { useState } from 'react';
 import { useParams } from 'react-router-dom';
 
-import { FatalError } from '@/components/feedback/fatal-error';
-import { PresenterWorkspace } from '@/features/presenter/components/presenter-workspace';
+import { RoomNotice } from '@/components/room/room-notice';
+import { PresenterRoom } from '@/features/presenter/components/presenter-room';
 import { loadPresenterCredentials } from '@/lib/storage/session-storage';
 
+import { useRoomReturn } from './use-room-return';
+
 export function PresenterRoute() {
-  const { roomId } = useParams();
-  if (!roomId) return <FatalError title="Room path is invalid" message="Create a new room to begin sharing." />;
-  const credentials = loadPresenterCredentials(roomId);
+  const { roomId = '' } = useParams();
+  return <PresenterForRoom key={roomId} roomId={roomId} />;
+}
+
+function PresenterForRoom({ roomId }: { roomId: string }) {
+  const destination = useRoomReturn();
+  // Kept for the visit. They are forgotten when the room ends, and the page then says so.
+  const [credentials] = useState(() => loadPresenterCredentials(roomId));
   if (!credentials) {
     return (
-      <FatalError
-        title="Presenter credentials are unavailable"
-        message="Presenter credentials live on the device that created the room. Create a new room if this browser's storage was cleared."
-      />
+      <RoomNotice icon="leave" title="This room isn’t open here" action={destination}>
+        A room can only be run from the browser that opened it, until it ends.
+      </RoomNotice>
     );
   }
-  return (
-    <PresenterWorkspace
-      key={roomId}
-      roomId={roomId}
-      presenterSecret={credentials.presenterSecret}
-      viewerUrl={credentials.viewerUrl}
-    />
-  );
+  return <PresenterRoom roomId={roomId} {...credentials} destination={destination} />;
 }

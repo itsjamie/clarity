@@ -1,0 +1,58 @@
+/* Voice messages */
+
+/* Plays one. In a message the time stands below the bars. */
+.voice { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 12px; }
+.voice__play { grid-row: span 2; width: var(--ui-lg); height: var(--ui-lg); border-radius: 50%; }
+.voice__play > .ui-icon { color: inherit; }
+.voice__play[aria-busy]::after { content: ""; position: absolute; inset: -1px; border: 2px solid transparent; border-top-color: var(--clarity-accent); border-radius: 50%; animation: ui-spin 900ms linear infinite; }
+
+/* Each bar has five pixels, or less where there is no room for that. */
+.voice__seek { position: relative; width: max(96px, var(--bars) * 5px); max-width: 100%; height: 32px; container-type: inline-size; }
+.voice__seek:has(:focus-visible) { border-radius: 4px; outline: 2px solid var(--clarity-accent); outline-offset: 2px; }
+.voice__bars { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; stroke: var(--clarity-text-faint); stroke-linecap: round; stroke-width: 3px; }
+.voice__bars > path { vector-effect: non-scaling-stroke; }
+.voice__seek > .voice__bars { stroke-width: clamp(1px, 60cqw / var(--bars), 3px); }
+.voice__bars + .voice__bars { stroke: var(--clarity-accent); clip-path: inset(0 calc(100% - 100% * var(--played)) 0 0); }
+
+/* The slider lies over them. Its thumb is thin, so a press lands where it is. */
+.voice__seek > .ui-slider { position: absolute; inset: 0; min-width: 0; }
+.voice__seek > .ui-slider > input { --thumb: 1px; --track: none; height: 100%; margin: 0; }
+.voice__seek > .ui-slider > input::-webkit-slider-thumb { opacity: 0; }
+.voice__seek > .ui-slider > input::-moz-range-thumb { opacity: 0; }
+
+.voice__about { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--clarity-text-muted); font-size: var(--ui-text-secondary); }
+.voice__time { flex: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.voice__speed { min-width: 2.75rem; font-variant-numeric: tabular-nums; }
+.attachment:has(> .voice) { width: fit-content; max-width: min(100%, 400px); }
+
+/* The message box while someone records in it */
+
+.recorder { display: flex; flex: 1; align-items: center; gap: 4px; min-width: 0; outline: none; }
+.ui-message-box:has(> * > .recorder:focus-visible) { border-color: var(--clarity-accent); }
+.recorder__time { display: flex; align-items: center; gap: 8px; min-width: 3.75rem; padding-left: 4px; color: var(--clarity-text-bright); font-variant-numeric: tabular-nums; }
+.recorder__bars { position: relative; flex: 1; height: 32px; overflow: hidden; mask-image: linear-gradient(to right, transparent, black 32px); }
+.recorder__bars > .voice__bars { left: auto; width: calc(var(--bars) * 5px); stroke: var(--clarity-text-muted); }
+.recorder__wait { flex: 1; padding-left: 4px; color: var(--clarity-text-muted); }
+.recorder__note { color: var(--clarity-text); }
+
+.recorder > .voice { display: flex; flex: 1; column-gap: 8px; min-width: 0; }
+.recorder .voice__about { flex: none; padding-right: 4px; }
+.recorder .voice__play { flex: none; width: var(--ui-md); height: var(--ui-md); }
+
+/* One that goes on while its card is not on the page */
+
+.elsewhere { display: flex; align-items: center; gap: 4px; min-width: 0; min-height: 40px; padding: 4px 8px; border-radius: var(--clarity-control-radius); background: var(--ui-hover); color: var(--clarity-text-muted); }
+.elsewhere__place { flex: 0 1 auto; margin-right: auto; }
+.elsewhere > .voice__time { flex: none; }
+
+@container (max-width: 480px) {
+  .recorder .voice__of { display: none; }
+}
+
+@media (forced-colors: active) {
+  .voice__bars,
+  .recorder__bars > .voice__bars { stroke: CanvasText; }
+  .voice__bars + .voice__bars { stroke: Highlight; }
+  .voice__seek > .ui-slider > input::-webkit-slider-runnable-track { background: none; }
+  .voice__seek > .ui-slider > input::-moz-range-track { background: none; }
+}

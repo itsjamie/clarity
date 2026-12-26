@@ -12,6 +12,8 @@ services:
     environment:
       APP_ENV: "${APP_ENV:-production}"
       GROUPS_HISTORY_LIMIT: "${GROUPS_HISTORY_LIMIT:-1000}"
+      GROUPS_GIFS: "${GROUPS_GIFS:-on}"
+      GROUPS_MEDIA_MB: "${GROUPS_MEDIA_MB:-1024}"
       GROUPS_DB_PATH: /data/groups.sqlite3
       GROUPS_CREATOR_KEY: "${GROUPS_CREATOR_KEY:-}"
       # Caddy and the internal readiness probes use this container port.

@@ -17,7 +17,7 @@ clarity-protocol = { path = "../clarity-protocol" }
 futures-util.workspace = true
 http.workspace = true
 hmac.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest.workspace = true
 tokio-tungstenite = "0.27"
 mime_guess.workspace = true
 rust-embed.workspace = true

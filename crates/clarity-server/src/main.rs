@@ -5,9 +5,12 @@ mod probe;
 use anyhow::{Context, Result, ensure};
 use clarity_server::{AppConfig, AppState, build_router};
 use std::{net::SocketAddr, time::Duration};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, task::JoinHandle};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+
+/// For what is still being sent when the server stops.
+const LAST_ANSWERS: Duration = Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -84,7 +87,7 @@ async fn main() -> Result<()> {
         // Let socket writers flush room:closed before ending presence and orphaned links.
         tokio::time::sleep(Duration::from_millis(250)).await;
         state.lifecycle.stop();
-        serving.await?.context("stop HTTP server")?;
+        last_answers(&mut serving).await?;
         while state.sockets.active() != 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -103,6 +106,40 @@ async fn main() -> Result<()> {
     }
     info!("clarity-server stopped");
     Ok(())
+}
+
+/// Waits for the last answers, but not for somebody who reads one slowly or
+/// not at all. Everybody else is offline until the server is back.
+async fn last_answers(serving: &mut JoinHandle<std::io::Result<()>>) -> Result<()> {
+    match tokio::time::timeout(LAST_ANSWERS, serving).await {
+        Ok(served) => served?.context("stop HTTP server"),
+        Err(_) => Ok(()),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_nobody_reads_does_not_hold_up_a_stop() {
+    use axum::{Router, body::Body, routing::get};
+    use tokio::{io::AsyncWriteExt, net::TcpStream, sync::oneshot};
+    let endless = || async {
+        let pieces = futures_util::stream::repeat_with(|| Ok::<_, std::io::Error>(vec![0; 65536]));
+        Body::from_stream(pieces)
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopping) = oneshot::channel::<()>();
+    let server = axum::serve(listener, Router::new().route("/", get(endless)))
+        .with_graceful_shutdown(async { stopping.await.unwrap() });
+    let mut serving = tokio::spawn(async { server.await });
+    let mut reader = TcpStream::connect(address).await.unwrap();
+    let request = b"GET / HTTP/1.1\r\nhost: a\r\n\r\n";
+    reader.write_all(request).await.unwrap();
+    reader.readable().await.unwrap();
+    stop.send(()).unwrap();
+    let limit = LAST_ANSWERS + Duration::from_secs(5);
+    let stopped = tokio::time::timeout(limit, last_answers(&mut serving)).await;
+    stopped.unwrap().unwrap();
+    assert!(!serving.is_finished());
 }
 
 fn drain_duration(raw: &str) -> Result<Duration> {
@@ -124,7 +161,10 @@ fn drain_deadline_allows_immediate_shutdown_and_rejects_invalid_values() {
 }
 
 fn init_tracing(config: &AppConfig) {
-    let filter = EnvFilter::try_new(&config.log_level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_new(&config.log_level)
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        // On `trace` it prints whole frames, with every message and code.
+        .add_directive("tungstenite=info".parse().expect("valid directive"));
     if config.environment == clarity_server::config::Environment::Production {
         tracing_subscriber::fmt()
             .with_env_filter(filter)

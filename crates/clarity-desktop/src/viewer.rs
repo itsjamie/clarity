@@ -3,10 +3,11 @@
 //!
 //! [`ViewerLink`] runs a [`ViewerSession`] whose decoded frames land in a shared
 //! [`FrameSink`]. Each frame the render loop calls [`pump`](ViewerLink::pump),
-//! which uploads the newest frame to an egui texture and drains session events
-//! into [`ViewerView`], through the machine in `crate::watch`. Session
-//! commands (volume, rename, manual ICE restart) go the other way through
-//! [`command`](ViewerLink::command). Dropping the link leaves the room.
+//! which drains session events into [`ViewerView`], through the machine in
+//! `crate::watch`. A stage that is on the screen takes the newest frame with
+//! [`refresh`](ViewerLink::refresh). Session commands (volume, rename, manual
+//! ICE restart) go the other way through [`command`](ViewerLink::command).
+//! Dropping the link leaves the room.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -14,13 +15,15 @@ use std::sync::mpsc::{Receiver, channel};
 use clarity_client::invite::parse_invitation;
 use clarity_client::signaling::{SessionIdentity, SignalingState};
 use clarity_client::viewer::{
-    ViewerCommand as SessionCommand, ViewerPhase, ViewerSession, ViewerSessionConfig, ViewerUpdate,
+    ViewerCommand as SessionCommand, ViewerError, ViewerPhase, ViewerSession, ViewerSessionConfig,
+    ViewerUpdate,
 };
 use clarity_client::{ConnectionState, FrameSink, NativeHandle, NativeVideoSurface};
 use clarity_protocol::SharingState;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use crate::state::{ChatMessage, RoomCountdown, push_chat_message};
+use crate::state::{ChatOrigin, RoomCountdown, push_chat_message};
+use crate::ui::Motion;
 use crate::watch::{ViewerView, WatchEnd, WatchEvent};
 
 enum Event {
@@ -121,18 +124,18 @@ impl ViewerLink {
                     }
                     let end = match run.await {
                         Ok(Ok(end)) => WatchEnd::Room(end),
-                        Ok(Err(error)) => WatchEnd::Failed(format!("The stream ended: {error}")),
+                        Ok(Err(error)) => explain(&error),
                         Err(_) => {
-                            WatchEnd::Failed("The viewing task ended unexpectedly.".to_owned())
+                            WatchEnd::Failed("Something went wrong in Clarity Share.".to_owned())
                         }
                     };
                     emit(Event::Ended(end));
                 });
             }
-            Err(error) => {
-                emit(Event::Ended(WatchEnd::Failed(format!(
-                    "That room link is not valid: {error}"
-                ))));
+            Err(_) => {
+                emit(Event::Ended(WatchEnd::Refused(
+                    "This link doesn't lead to a room. Ask for a new one.".to_owned(),
+                )));
             }
         }
 
@@ -146,6 +149,7 @@ impl ViewerLink {
 
     /// A link to no session, for demo screenshots: commands go nowhere and
     /// no events arrive.
+    #[cfg(any(test, debug_assertions))]
     pub fn detached() -> Self {
         let (_, incoming) = channel();
         let (commands, _) = unbounded_channel();
@@ -155,6 +159,17 @@ impl ViewerLink {
             frames: FrameSink::default(),
             surface: None,
         }
+    }
+
+    /// The same, with what it would send.
+    #[cfg(test)]
+    pub(crate) fn test_channels() -> (Self, tokio::sync::mpsc::UnboundedReceiver<SessionCommand>) {
+        let (commands, sent) = unbounded_channel();
+        let link = Self {
+            commands,
+            ..Self::detached()
+        };
+        (link, sent)
     }
 
     /// Sends a command to the running session. Silently dropped once the
@@ -167,15 +182,26 @@ impl ViewerLink {
         self.command(SessionCommand::Chat(text));
     }
 
-    /// Drains events into `view` and uploads the newest decoded frame as a
-    /// texture. Cheap to call every frame.
+    /// Takes the newest frame, and the next one draws the app again. Call it
+    /// when the picture is drawn: while nobody looks at it, nothing has to be.
+    pub fn refresh(&self, ctx: &egui::Context, picture: &mut Motion) {
+        picture.refresh(ctx, &self.frames);
+    }
+
+    /// Drains events into `view`. Cheap to call every frame.
     pub fn pump(&mut self, ctx: &egui::Context, view: &mut ViewerView) {
         while let Ok(event) = self.incoming.try_recv() {
             match event {
                 Event::Phase(phase) => view.on(WatchEvent::Phase(phase)),
                 Event::Connection(state) => view.on(WatchEvent::Connection(state)),
                 Event::Signaling(state) => view.on(WatchEvent::Signaling(state)),
-                Event::Sharing(sharing) => view.on(WatchEvent::Sharing(sharing)),
+                Event::Sharing(sharing) => {
+                    if sharing == SharingState::Idle {
+                        // A frame of what just ended must not start the next share.
+                        self.frames.clear();
+                    }
+                    view.on(WatchEvent::Sharing(sharing));
+                }
                 Event::PresenterConnected(connected) => {
                     view.on(WatchEvent::PresenterConnected(connected));
                 }
@@ -212,28 +238,21 @@ impl ViewerLink {
                     view.fps = fps;
                     view.codec = codec;
                     view.bitrate_history.record(bitrate_kbps.unwrap_or(0));
-                    // On the native path no decoded frames cross the app, so the
-                    // stream dimensions (which size the transparent hole) come
-                    // from stats rather than the texture upload below.
                     if let (Some(w), Some(h)) = (width, height)
                         && w > 0
                         && h > 0
+                        && view.takes_frames()
                     {
-                        view.frame_size = Some((w, h));
+                        view.native_size = Some((w, h));
                     }
                 }
                 Event::Marker { x, y, name } => {
                     view.pointer.point(std::time::Instant::now(), name, x, y);
                     ctx.request_repaint_after(std::time::Duration::from_secs(2));
                 }
-                Event::Chat { sender, text } => push_chat_message(
-                    &mut view.messages,
-                    ChatMessage {
-                        from: sender,
-                        text,
-                        own: false,
-                    },
-                ),
+                Event::Chat { sender, text } => {
+                    push_chat_message(&mut view.messages, sender, text, ChatOrigin::Unread);
+                }
                 Event::NativeSurface(surface) => {
                     self.surface = Some(surface);
                     view.native_video = true;
@@ -242,22 +261,11 @@ impl ViewerLink {
             }
         }
 
-        crate::ui::upload_frame(
-            ctx,
-            "viewer-video",
-            &self.frames,
-            &mut view.texture,
-            &mut view.frame_size,
-        );
-
-        // Frames arrive off the pipeline without touching egui, so keep the
-        // render loop running while video plays; otherwise the view only
-        // refreshes on the occasional stats event and looks choppy. The loop
-        // self-sustains at the display's refresh and stops when playback ends.
-        // On the native path the compositor presents frames itself, so egui
-        // must not repaint per frame — that independence is the point.
-        if view.is_live() && !view.native_video {
-            ctx.request_repaint();
+        if !view.takes_frames() {
+            self.frames.clear();
+        } else if view.pixels().is_none() {
+            // The room is live from the first frame on, whatever page is open.
+            self.refresh(ctx, &mut view.picture);
         }
     }
 
@@ -275,6 +283,31 @@ impl ViewerLink {
             rect.width().round() as i32,
             rect.height().round() as i32,
         );
+    }
+}
+
+/// Says in a sentence why a session failed. The log has the technical reason.
+fn explain(error: &ViewerError) -> WatchEnd {
+    eprintln!("clarity: watching a room failed: {error}");
+    match error {
+        // The server does not say which: a wrong key and a room for friends
+        // look the same from outside.
+        ViewerError::AuthenticationFailed(answer) if answer == "Authentication failed." => {
+            WatchEnd::Refused(
+                "The link may be old, or the room is only for friends. Ask for a new one."
+                    .to_owned(),
+            )
+        }
+        ViewerError::AuthenticationFailed(answer) => WatchEnd::Refused(answer.clone()),
+        ViewerError::PlaybackStart(error) => {
+            WatchEnd::Failed(format!("Video can't play on this computer: {error}."))
+        }
+        ViewerError::Playback(_) => {
+            WatchEnd::Failed("The video stopped working on this computer.".to_owned())
+        }
+        ViewerError::SignalingEnded => {
+            WatchEnd::Failed("The connection to the server was lost and didn't come back.".into())
+        }
     }
 }
 
@@ -307,5 +340,112 @@ fn forward_update(update: ViewerUpdate, emit: &impl Fn(Event)) {
         }
         ViewerUpdate::Signaling(state) => emit(Event::Signaling(state)),
         ViewerUpdate::Ice(_) => {}
+    }
+}
+
+/// A gray square.
+#[cfg(test)]
+pub(crate) fn test_frame(size: u32) -> clarity_client::VideoFrame {
+    clarity_client::VideoFrame {
+        width: size,
+        height: size,
+        data: vec![128; (size * size * 4) as usize].into(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_picture(size: u32) -> Motion {
+    let (frames, mut picture) = (FrameSink::default(), Motion::default());
+    frames.put(test_frame(size));
+    picture.refresh(&egui::Context::default(), &frames);
+    picture
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_from_before_the_stop_never_starts_the_next_share() {
+        let ctx = egui::Context::default();
+        let (forward, incoming) = channel();
+        let mut link = ViewerLink {
+            incoming,
+            ..ViewerLink::detached()
+        };
+        let mut view = ViewerView::joining("https://clarity.example/r/ROOM1234#k");
+        let receive = |event| forward.send(event).expect("the link listens");
+        let frames = link.frames.clone();
+        let show = |size| frames.put(test_frame(size));
+        receive(Event::Phase(ViewerPhase::Live));
+        receive(Event::Sharing(SharingState::Live));
+        show(2);
+        link.pump(&ctx, &mut view);
+        assert_eq!(view.pixels(), Some((2, 2)));
+        receive(Event::Sharing(SharingState::Idle));
+        link.pump(&ctx, &mut view);
+        // One that was still on its way.
+        show(2);
+        link.pump(&ctx, &mut view);
+        assert_eq!(view.pixels(), None);
+        // A window in the background handles all of it at once.
+        receive(Event::Sharing(SharingState::Live));
+        receive(Event::Sharing(SharingState::Idle));
+        show(2);
+        receive(Event::Sharing(SharingState::Live));
+        link.pump(&ctx, &mut view);
+        assert_eq!(view.pixels(), None);
+        show(4);
+        link.pump(&ctx, &mut view);
+        assert_eq!(view.pixels(), Some((4, 4)));
+    }
+
+    #[test]
+    fn a_picture_that_nobody_looks_at_lets_the_app_rest() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ctx = egui::Context::default();
+        let (forward, incoming) = channel();
+        let mut link = ViewerLink {
+            incoming,
+            ..ViewerLink::detached()
+        };
+        let frames = link.frames.clone();
+        let mut view = ViewerView::joining("https://clarity.example/r/ROOM1234#k");
+        for event in [
+            Event::Phase(ViewerPhase::Live),
+            Event::Sharing(SharingState::Live),
+        ] {
+            forward.send(event).expect("the link listens");
+        }
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = woken.clone();
+        ctx.set_request_repaint_callback(move |_| wake.store(true, Ordering::Relaxed));
+        // How large the picture is after the app was drawn, until it rests.
+        let mut draw = |looks: bool| {
+            for _ in 0..4 {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    link.pump(ui.ctx(), &mut view);
+                    if looks {
+                        link.refresh(ui.ctx(), &mut view.picture);
+                    }
+                });
+                output.textures_delta.clear();
+            }
+            woken.store(false, Ordering::Relaxed);
+            view.pixels()
+        };
+        let wakes = |size| {
+            frames.put(test_frame(size));
+            woken.swap(false, Ordering::Relaxed)
+        };
+        assert_eq!(draw(false), None);
+        assert!(wakes(2), "the first one says that the room is live");
+        assert_eq!(draw(false), Some((2, 2)));
+        wakes(4);
+        assert_eq!(draw(false), Some((2, 2)));
+        assert!(!wakes(4) && !wakes(6), "the last one still waits");
+        assert_eq!(draw(true), Some((6, 6)), "back on the page");
+        assert!(wakes(6));
     }
 }

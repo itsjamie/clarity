@@ -52,9 +52,13 @@ impl RateLimitService {
     }
 
     pub fn check(&self, scope: &str, key: &str, limit: u32) -> bool {
+        self.charge(scope, key, limit, 1)
+    }
+
+    /// Counts this many events at once, or none of them if that is too much.
+    pub fn charge(&self, scope: &str, key: &str, limit: u32, events: u32) -> bool {
         let bucket_key = format!("{scope}:{key}");
-        let shard = self.shard_hash.hash_one(&bucket_key) as usize % SHARDS;
-        let Ok(mut entries) = self.entries[shard].lock() else {
+        let Ok(mut entries) = self.shard(&bucket_key).lock() else {
             return false;
         };
         if limit == 0 {
@@ -72,7 +76,21 @@ impl RateLimitService {
                 entry.insert(VecDeque::new())
             }
         };
-        admit(bucket, limit, Instant::now(), self.window)
+        admit(bucket, limit, events, Instant::now(), self.window)
+    }
+
+    /// Forgets the latest events of somebody who was charged for too many.
+    pub fn give_back(&self, scope: &str, key: &str, events: u32) {
+        let bucket_key = format!("{scope}:{key}");
+        if let Ok(mut entries) = self.shard(&bucket_key).lock()
+            && let Some(bucket) = entries.get_mut(&bucket_key)
+        {
+            bucket.truncate(bucket.len().saturating_sub(events as usize));
+        }
+    }
+
+    fn shard(&self, bucket_key: &str) -> &Mutex<Buckets> {
+        &self.entries[self.shard_hash.hash_one(bucket_key) as usize % SHARDS]
     }
 }
 
@@ -102,23 +120,30 @@ impl SessionRateLimiter {
     }
 
     pub fn check(&mut self) -> bool {
-        admit(&mut self.events, self.limit, Instant::now(), self.window)
+        admit(&mut self.events, self.limit, 1, Instant::now(), self.window)
     }
 }
 
 // Use elapsed time so an instant near the clock origin cannot underflow
 // when the process starts within one window of boot.
-fn admit(events: &mut VecDeque<Instant>, limit: u32, now: Instant, window: Duration) -> bool {
+fn admit(
+    events: &mut VecDeque<Instant>,
+    limit: u32,
+    more: u32,
+    now: Instant,
+    window: Duration,
+) -> bool {
     while events
         .front()
         .is_some_and(|at| now.duration_since(*at) >= window)
     {
         events.pop_front();
     }
-    if events.len() >= limit as usize {
+    let more = more as usize;
+    if events.len() + more > limit as usize {
         return false;
     }
-    events.push_back(now);
+    events.extend(std::iter::repeat_n(now, more));
     true
 }
 
@@ -142,10 +167,28 @@ mod tests {
         let start = Instant::now();
         let window = Duration::from_secs(60);
         let mut events = VecDeque::new();
-        assert!(admit(&mut events, 1, start, window));
-        assert!(!admit(&mut events, 1, start + window / 2, window));
-        assert!(admit(&mut events, 1, start + window, window));
-        assert!(!admit(&mut events, 0, start + window * 2, window));
+        assert!(admit(&mut events, 1, 1, start, window));
+        assert!(!admit(&mut events, 1, 1, start + window / 2, window));
+        assert!(admit(&mut events, 1, 1, start + window, window));
+        assert!(!admit(&mut events, 0, 1, start + window * 2, window));
+    }
+
+    #[test]
+    fn several_events_count_together_or_not_at_all() {
+        let limiter = RateLimitService::per_minute();
+        assert!(!limiter.charge("bytes", "source", 10, 11));
+        assert!(limiter.charge("bytes", "source", 10, 8));
+        assert!(!limiter.charge("bytes", "source", 10, 3));
+        limiter.give_back("bytes", "source", 5);
+        assert!(limiter.charge("bytes", "source", 10, 7));
+        assert!(!limiter.check("bytes", "source", 10));
+        // Nobody gets more than they were charged for.
+        limiter.give_back("bytes", "source", 99);
+        limiter.give_back("bytes", "other", 1);
+        for source in ["source", "other"] {
+            assert!(limiter.charge("bytes", source, 10, 10));
+            assert!(!limiter.check("bytes", source, 10));
+        }
     }
 
     #[test]

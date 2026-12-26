@@ -36,6 +36,29 @@ impl PartialEq for AudioDevice {
 }
 
 impl AudioDevice {
+    /// A microphone from an earlier choice. It need not be connected.
+    pub fn microphone(id: String, name: String) -> Self {
+        Self {
+            id,
+            name,
+            factory: SOURCE,
+        }
+    }
+
+    /// Speakers from an earlier choice. They need not be connected.
+    pub fn speakers(id: String, name: String) -> Self {
+        Self {
+            id,
+            name,
+            factory: SINK,
+        }
+    }
+
+    /// The system's own name for it, which stays on this computer.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -43,11 +66,7 @@ impl AudioDevice {
     /// A device that was unplugged after it was chosen.
     #[cfg(test)]
     pub(crate) fn missing() -> Self {
-        Self {
-            id: "clarity-missing-device".into(),
-            name: "Missing".into(),
-            factory: SOURCE,
-        }
+        Self::microphone("clarity-missing-device".into(), "Missing".into())
     }
 
     pub(crate) fn apply(&self, element: &gst::Element) -> Result<(), ()> {
@@ -72,12 +91,22 @@ fn usable(id: &str, loopback: bool) -> bool {
     !loopback && !id.trim().is_empty() && !id.ends_with(".monitor")
 }
 
+/// On Windows GStreamer lists the default of the system once more, as if it
+/// were a device of its own. It would follow the system under another name.
+/// PulseAudio's `is-default` is about a real device, so that one stays.
+fn follows_system(properties: Option<&gst::StructureRef>) -> bool {
+    properties.is_some_and(|all| all.get("device.default") == Ok(true))
+}
+
 impl VoiceDevices {
     pub fn discover() -> Result<Self, String> {
         crate::ensure_gstreamer().map_err(|_| "Audio system unavailable")?;
         let provider = gst::DeviceProviderFactory::by_name(PROVIDER).ok_or("No audio provider")?;
         let mut result = Self::default();
         for device in provider.devices() {
+            if follows_system(device.properties().as_deref()) {
+                continue;
+            }
             let Ok(element) = device.create_element(None) else {
                 continue;
             };
@@ -120,6 +149,19 @@ mod tests {
     }
 
     #[test]
+    fn the_default_of_the_system_is_not_offered_as_a_device_of_its_own() {
+        crate::ensure_gstreamer().unwrap();
+        let marked = |name: &str, value: bool| {
+            let properties = gst::Structure::builder("device").field(name, value);
+            follows_system(Some(&properties.build()))
+        };
+        assert!(marked("device.default", true));
+        assert!(!marked("device.default", false));
+        assert!(!marked("is-default", true));
+        assert!(!follows_system(None));
+    }
+
+    #[test]
     fn a_renamed_device_is_still_the_same_device() {
         let device = AudioDevice::missing();
         let mut renamed = device.clone();
@@ -140,6 +182,7 @@ mod tests {
         );
         assert!(!devices.inputs.is_empty() && !devices.outputs.is_empty());
         for device in devices.inputs.iter().chain(&devices.outputs) {
+            assert!(!device.name.starts_with("Default Audio "));
             let element = gst::ElementFactory::make(device.factory).build().unwrap();
             device.apply(&element).unwrap();
             assert_eq!(element.current_state(), gst::State::Null);

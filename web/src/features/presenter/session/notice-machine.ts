@@ -1,4 +1,5 @@
 import type { ErrorCode, RoomSnapshot } from '@/generated/protocol';
+import type { CaptureProblem } from '@/lib/media/capture-problem';
 
 /** A presenter decision about one viewer, sent to the server. */
 export interface ViewerAction {
@@ -9,9 +10,10 @@ export interface ViewerAction {
 /** Why a request did not take effect: the server's code, or a send while offline. */
 export type RequestFailureReason = ErrorCode | 'not-connected';
 
-/** The stage's single notice slot. */
+/** The one notice above the stage. */
 export type PresenterNotice =
-  | { kind: 'capture-error'; message: string }
+  /** `changing`: a new source was asked for, and the old one is still shared. */
+  | { kind: 'capture-error'; problem: CaptureProblem; changing: boolean }
   | {
       kind: 'request-failed';
       requestId: string;
@@ -29,7 +31,7 @@ export type PresenterNotice =
  *                             unless the snapshot already settled the action
  *   SNAPSHOT              --> pending -= settled; a settled request-failed clears
  *   AUTH_SUCCEEDED        --> pending = {} (acknowledgements may have been lost)
- *   CAPTURE_FAILED(msg)   --> notice capture-error
+ *   CAPTURE_FAILED        --> notice capture-error
  *   CAPTURE_SETTLED       --> a capture-error notice clears
  *   DISMISSED             --> notice cleared
  *
@@ -50,7 +52,7 @@ export type NoticeEvent =
   | { type: 'FAILED'; requestId: string; code: ErrorCode; snapshot: RoomSnapshot | null }
   | { type: 'SNAPSHOT'; snapshot: RoomSnapshot }
   | { type: 'AUTH_SUCCEEDED' }
-  | { type: 'CAPTURE_FAILED'; message: string }
+  | { type: 'CAPTURE_FAILED'; problem: CaptureProblem; changing: boolean }
   | { type: 'CAPTURE_SETTLED' }
   | { type: 'DISMISSED' };
 
@@ -94,7 +96,7 @@ export function noticeTransition(state: NoticeState, event: NoticeEvent): Notice
     case 'AUTH_SUCCEEDED':
       return Object.keys(state.pending).length === 0 ? state : { ...state, pending: {} };
     case 'CAPTURE_FAILED':
-      return { ...state, notice: { kind: 'capture-error', message: event.message } };
+      return { ...state, notice: { kind: 'capture-error', problem: event.problem, changing: event.changing } };
     case 'CAPTURE_SETTLED':
       return state.notice?.kind === 'capture-error' ? { ...state, notice: null } : state;
     case 'DISMISSED':

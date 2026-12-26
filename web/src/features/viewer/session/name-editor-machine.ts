@@ -31,8 +31,7 @@ export type NameEditorEvent =
 
 export const CLOSED_NAME_EDITOR: NameEditor = { kind: 'closed' };
 
-export const NAME_NOT_SAVED =
-  'The connection dropped before the name was saved. Try again.';
+export const NAME_NOT_SAVED = 'Your name wasn’t saved. Try again.';
 
 /** The display name a draft saves as: trimmed, and `null` when empty. */
 export function draftDisplayName(draft: string): string | null {

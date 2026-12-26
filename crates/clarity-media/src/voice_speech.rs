@@ -1,13 +1,13 @@
-//! Per-track local speech classification on a bounded copy of post-gain PCM.
-//! No audio leaves the streaming callback, and this never gates playback.
-use crate::VoiceRxEvent;
+//! Speech classification on this computer, of a bounded copy of what each
+//! voice sounds like after its gain. That goes for the others as for your own
+//! microphone, so it counts only while it can be heard. No audio leaves the
+//! streaming callback, and this never gates anything.
 use earshot::{Detector, FRAME_SIZE};
 use gstreamer::{self as gst, prelude::*};
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::UnboundedSender;
 
 /// Quiet needs two consecutive voiced frames (Confirming, then Reported)
 /// to notify the UI. A miss before confirmation returns to Quiet. Reported
@@ -69,14 +69,14 @@ impl Speech {
     }
 }
 
-// A slow classifier may lose old frames but must never back up the mixer.
+// A slow classifier may lose old frames but must never back up the sound.
 pub(crate) const BRANCH: &str = "queue max-size-time=80000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,channels=1,rate=16000,layout=interleaved ! fakesink name=speech sync=false async=false enable-last-sample=false";
 
 /// The branch can pass to another speaker, or to nobody whose speech counts.
-pub(crate) fn monitor(
+pub(crate) fn monitor<T>(
     bin: &gst::Bin,
-    owner: impl Fn() -> Option<String> + Send + Sync + 'static,
-    events: UnboundedSender<VoiceRxEvent>,
+    owner: impl Fn() -> Option<T> + Send + Sync + 'static,
+    speaks: impl Fn(T, Instant) + Send + Sync + 'static,
 ) -> Result<(), ()> {
     let speech = Mutex::new(Speech::default());
     bin.by_name("speech")
@@ -86,7 +86,7 @@ pub(crate) fn monitor(
             if let Some(buffer) = info.buffer() {
                 let now = Instant::now();
                 let mut detector = speech.lock().expect("speech detector");
-                let Some(track) = owner() else {
+                let Some(owner) = owner() else {
                     detector.reset();
                     return gst::PadProbeReturn::Ok;
                 };
@@ -100,7 +100,7 @@ pub(crate) fn monitor(
                     && let Ok(map) = buffer.map_readable()
                     && detector.push(map.as_slice(), now)
                 {
-                    let _ = events.send(VoiceRxEvent::Speech { track, at: now });
+                    speaks(owner, now);
                 }
             }
             gst::PadProbeReturn::Ok
@@ -110,8 +110,66 @@ pub(crate) fn monitor(
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use std::f64::consts::{PI, TAU};
+
+    /// Two seconds of a made-up voice at this many samples a second: vowels
+    /// one after the other, with a pitch that moves.
+    pub fn voice(rate: u32) -> Vec<i16> {
+        const VOWELS: [[f64; 3]; 5] = [
+            [730.0, 1090.0, 2440.0],
+            [270.0, 2290.0, 3010.0],
+            [570.0, 840.0, 2410.0],
+            [530.0, 1840.0, 2480.0],
+            [300.0, 870.0, 2240.0],
+        ];
+        const WIDTHS: [f64; 3] = [90.0, 110.0, 170.0];
+        let rate = f64::from(rate);
+        let mut throat = 0.0;
+        let mut mouth = [[0.0; 2]; 3];
+        let sample = |n: u32| {
+            let time = f64::from(n) / rate;
+            throat += (125.0 + 25.0 * (time * 4.1).sin()) / rate;
+            let pulse = if throat >= 1.0 { 1.0 } else { 0.0 };
+            throat -= pulse;
+            let syllable = time / 0.18;
+            let vowel = VOWELS[syllable as usize % VOWELS.len()];
+            let mut sound = 0.0;
+            for ((pitch, width), [last, before]) in vowel.iter().zip(WIDTHS).zip(&mut mouth) {
+                let decay = (-PI * width / rate).exp();
+                let rings = 2.0 * decay * (TAU * pitch / rate).cos() * *last;
+                let next = pulse + rings - decay * decay * *before;
+                (*last, *before) = (next, *last);
+                sound += next;
+            }
+            let loud = (PI * syllable.fract()).sin().sqrt();
+            (sound * loud * 3_000.0) as i16
+        };
+        (0..2 * rate as u32).map(sample).collect()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_voice_is_speech_from_its_first_word_on() {
+        let mut speech = Speech::default();
+        let start = Instant::now();
+        let mut first = None;
+        for (index, frame) in testing::voice(16_000).chunks(FRAME_SIZE).enumerate() {
+            let pcm: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let at = Duration::from_millis(index as u64 * 16);
+            if speech.push(&pcm, start + at) {
+                first.get_or_insert(at);
+            }
+        }
+        assert!(
+            first.is_some_and(|at| at < Duration::from_millis(500)),
+            "{first:?}"
+        );
+    }
 
     #[test]
     fn confirmation_requires_adjacent_frames_and_limits_refreshes() {

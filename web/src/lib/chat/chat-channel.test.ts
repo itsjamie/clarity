@@ -6,6 +6,7 @@ import {
   chatPayloadBytes,
   decodeChatMessage,
   encodeChatMessage,
+  fitsChat,
   relayChatPayload,
   trySendChatPayload,
   type ChatChannelLike,
@@ -41,6 +42,21 @@ describe('chat envelope', () => {
     expect(() => encodeChatMessage({ sender: 'June', text: oversizedText })).toThrow(RangeError);
     expect(decodeChatMessage(JSON.stringify({ sender: 'June', text: oversizedText }))).toBeNull();
     expect(decodeChatMessage('x'.repeat(CHAT_MAX_PAYLOAD_BYTES + 1))).toBeNull();
+  });
+
+  it('says beforehand whether a text fits, whatever the sender is called', () => {
+    const longest = 'x'.repeat(CHAT_MAX_TEXT_CHARACTERS);
+    // The widest name JSON can write: every character becomes six bytes.
+    const sender = '\u0001'.repeat(48);
+    expect(fitsChat(longest)).toBe(true);
+    expect(() => encodeChatMessage({ sender, text: longest })).not.toThrow();
+    expect(fitsChat(`${longest}x`)).toBe(false);
+
+    // Few enough characters, but too many bytes for the channel.
+    const wide = '\u{1F600}'.repeat(CHAT_MAX_TEXT_CHARACTERS);
+    expect(fitsChat(wide)).toBe(false);
+    expect(() => encodeChatMessage({ sender: 'June', text: wide })).not.toThrow();
+    expect(() => encodeChatMessage({ sender, text: wide })).toThrow(RangeError);
   });
 });
 

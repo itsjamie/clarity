@@ -4,12 +4,20 @@ use ashpd::desktop::{
 };
 use std::path::PathBuf;
 
-pub(super) async fn pick() -> Result<Option<PathBuf>, ()> {
+pub(super) async fn pick(videos: bool) -> Result<Option<PathBuf>, ()> {
+    let filter = match videos {
+        true => FileFilter::new("Images, videos and text")
+            .mimetype("video/mp4")
+            .mimetype("video/x-m4v")
+            .mimetype("video/quicktime")
+            .mimetype("video/webm"),
+        false => FileFilter::new("Images and text"),
+    };
     let request = SelectedFiles::open_file()
         .title("Attach a file")
         .multiple(false)
         .filter(
-            FileFilter::new("Images and text")
+            filter
                 .mimetype("image/png")
                 .mimetype("image/jpeg")
                 .mimetype("text/plain"),
@@ -62,10 +70,10 @@ async fn linux_attachment_picker_selects_and_cancels() {
     let bytes = b"Clarity portal test";
     let saved = save(Export::Attachment(FileKind::Text), bytes).unwrap();
     assert_eq!(saved.parent(), Some(root.join("My Downloads").as_path()));
-    let selected = pick().await.unwrap().expect("selection");
+    let selected = pick(false).await.unwrap().expect("selection");
     assert_eq!(selected, saved);
     assert_eq!(std::fs::read(selected).unwrap(), bytes);
-    assert_eq!(pick().await, Ok(None));
-    assert_eq!(pick().await, Ok(None));
+    assert_eq!(pick(false).await, Ok(None));
+    assert_eq!(pick(false).await, Ok(None));
     std::fs::remove_file(saved).unwrap();
 }

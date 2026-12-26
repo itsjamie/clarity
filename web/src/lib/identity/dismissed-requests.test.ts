@@ -23,6 +23,20 @@ describe('dismissed requests store', () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
+  it('follows what was dismissed in another tab', () => {
+    const storage = window.localStorage;
+    onTestFinished(() => storage.clear());
+    const [here, elsewhere] = [new DismissedRequestsStore(storage), new DismissedRequestsStore(storage)];
+    const listener = vi.fn();
+    here.subscribe(listener);
+    elsewhere.dismiss('clr-JOYG-7DSO');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'clarity:dismissed-requests', storageArea: storage }));
+    expect(here.has('clr-JOYG-7DSO')).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    here.dismiss('clr-RQGM-C6QE');
+    expect(new DismissedRequestsStore(storage).getSnapshot().codes).toEqual(['clr-JOYG-7DSO', 'clr-RQGM-C6QE']);
+  });
+
   it('ignores corrupt persisted state', () => {
     const storage = memoryStorage();
     storage.setItem('clarity:dismissed-requests', '{nonsense');

@@ -1,11 +1,17 @@
 //! Membership is checked inside each transaction. A socket proves a key once
 //! but carries no role or cached group grants across requests.
+mod activity;
+mod device_codes;
 mod file_socket;
+pub(crate) mod invitation;
+mod media_socket;
+mod metadata;
 mod roster;
 pub mod snapshot;
 mod store;
 mod voice;
 pub(crate) mod voice_proxy;
+use device_codes::{DeviceCodes, Signer};
 use roster::{Changes, Watch};
 use voice::{Session, Voice};
 
@@ -13,6 +19,7 @@ use crate::{
     AppState,
     app::{AppError, validate_origin},
     client_ip::client_ip,
+    gifs::Gifs,
     presence_ws::{authenticate, now_string},
     ws::{Heartbeat, HeartbeatTick},
 };
@@ -28,7 +35,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clarity_protocol::{
     ErrorCode, GroupCommand, GroupError, GroupReply, GroupRequest, GroupResponse, GroupResult,
-    IDENTITY_CONTEXT_GROUPS, PROTOCOL_VERSION, PresenceServerMessage,
+    IDENTITY_CONTEXT_GROUPS, InvitationPreview, PROTOCOL_VERSION, PresenceServerMessage,
 };
 use std::{
     collections::HashMap,
@@ -87,10 +94,13 @@ pub(crate) struct Groups {
     creator: [u8; 32],
     counters: Arc<Counters>,
     queue: mpsc::Sender<Job>,
+    looks: Arc<tokio::sync::Semaphore>,
     transfers: Arc<tokio::sync::Semaphore>,
     transferring: file_socket::Accounts,
+    media: media_socket::Transfers,
     online: Online,
     pub(crate) voice: Option<Voice>,
+    pub(crate) gifs: Option<Gifs>,
 }
 
 /// Live presence sockets by verified signing key. Concurrent tabs hold
@@ -153,18 +163,41 @@ fn online_status_ends_when_the_last_matching_socket_drops() {
     assert!(!online.contains(&[1; 32]));
 }
 
-#[tokio::test]
-async fn group_metrics_remain_available_when_the_worker_stalls_or_stops() {
-    let (queue, mut jobs) = mpsc::channel(1);
+/// Groups whose jobs wait here for the test.
+#[cfg(test)]
+fn stalled(limit: usize) -> (Groups, mpsc::Receiver<Job>) {
+    let (queue, jobs) = mpsc::channel(limit);
     let groups = Groups {
         creator: [0; 32],
         queue,
         counters: Arc::default(),
+        looks: Arc::new(tokio::sync::Semaphore::new(roster::LOOKS)),
         transfers: Arc::new(tokio::sync::Semaphore::new(TRANSFERS)),
         transferring: Default::default(),
+        media: media_socket::Transfers::new(0),
         online: Online::default(),
         voice: None,
+        gifs: None,
     };
+    (groups, jobs)
+}
+
+#[tokio::test]
+async fn a_change_that_many_follow_leaves_room_in_the_queue() {
+    let (groups, _jobs) = stalled(64);
+    let session = Session::new();
+    let look = |_| groups.look(&session, "private", [1; 32], None, None);
+    tokio::select! {
+        biased;
+        _ = futures_util::future::join_all((0..100).map(look)) => panic!("nobody answers"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(64 - groups.queue.capacity(), roster::LOOKS);
+}
+
+#[tokio::test]
+async fn group_metrics_remain_available_when_the_worker_stalls_or_stops() {
+    let (groups, mut jobs) = stalled(1);
     let session = Session::new();
     let list = || groups.execute(&session, "private", [1; 32], None, GroupCommand::List, None);
     let read = |name| {
@@ -207,6 +240,11 @@ enum Job {
         response: oneshot::Sender<Result<store::files::ResultFrame, GroupError>>,
     },
     ExpireFiles,
+    Preview {
+        code: String,
+        response: oneshot::Sender<Result<InvitationPreview, GroupError>>,
+    },
+    Media(media_socket::Step),
     Execute {
         session: Session,
         ticket: Option<Arc<roster::Ticket>>,
@@ -221,8 +259,10 @@ enum Job {
 
 impl Groups {
     // Never enqueue a database read to diagnose a blocked worker.
-    pub(crate) fn metrics(&self) -> [(&'static str, u64); 12] {
+    pub(crate) fn metrics(&self) -> [(&'static str, u64); 17] {
         let limit = self.queue.max_capacity();
+        let [gif_requests, gif_errors, gif_bytes] =
+            self.gifs.as_ref().map_or([0; 3], Gifs::metrics);
         [
             (
                 "group_rate_limited_total",
@@ -251,6 +291,8 @@ impl Groups {
                 "group_file_busy_total",
                 self.counters.transfers_full.load(Relaxed),
             ),
+            ("group_media_transfers", self.media.running()),
+            ("group_media_busy_total", self.media.busy()),
             ("group_voice_enabled", u64::from(self.voice.is_some())),
             (
                 "group_voice_unconfirmed_evictions_total",
@@ -260,6 +302,9 @@ impl Groups {
                 "group_voice_tasks",
                 self.voice.as_ref().map_or(0, Voice::tasks),
             ),
+            ("group_gif_requests_total", gif_requests),
+            ("group_gif_errors_total", gif_errors),
+            ("group_gif_cache_bytes", gif_bytes),
         ]
     }
 
@@ -277,6 +322,21 @@ impl Groups {
             self.counters.unavailable.fetch_add(1, Relaxed);
         }
         reply
+    }
+
+    /// The list for a socket that follows it. A change makes that due for all of
+    /// them at once, so they take turns and leave room for what people do.
+    async fn look(
+        &self,
+        session: &Session,
+        code: &str,
+        key: [u8; 32],
+        acting_for: Option<String>,
+        ticket: Option<&Arc<roster::Ticket>>,
+    ) -> Result<GroupReply, GroupError> {
+        let _turn = self.looks.acquire().await;
+        self.execute(session, code, key, acting_for, GroupCommand::List, ticket)
+            .await
     }
 
     pub(crate) fn connected(&self, public_key: &str) -> Option<impl Drop + use<>> {
@@ -306,16 +366,20 @@ impl Groups {
         let path = std::env::var_os("GROUPS_DB_PATH")
             .filter(|s| !s.is_empty())
             .context("Set GROUPS_DB_PATH to a persistent SQLite file")?;
-        let key = STANDARD
-            .decode(key.to_str().context("Invalid GROUPS_CREATOR_KEY")?)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Expected a 32-byte Ed25519 public key"))?;
+        let key = creator_key(&key.to_string_lossy())?;
         let path = Path::new(&path);
         anyhow::ensure!(
             durable_path(path),
             "GROUPS_DB_PATH must be a persistent filesystem path"
         );
-        Self::open(path, key, presence, Voice::from_env(turn)?).map(Some)
+        let gifs = Gifs::new(&std::env::var_os("GROUPS_GIFS").unwrap_or_default())?;
+        let groups = Self::open(path, key, presence, Voice::from_env(turn)?)?;
+        Ok(Some(Self { gifs, ..groups }))
+    }
+
+    /// Whether people can send voice messages, which their browser records.
+    pub(crate) fn takes_media(&self) -> bool {
+        self.media.limits().is_some()
     }
 
     pub(crate) fn open(
@@ -325,9 +389,11 @@ impl Groups {
         voice: Option<Voice>,
     ) -> anyhow::Result<Self> {
         let hub = voice.clone();
+        let media = media_socket::total(std::env::var_os("GROUPS_MEDIA_MB"))?;
         let mut store = store::Store::open(path)?;
         store.configure_history(history_limit(std::env::var_os("GROUPS_HISTORY_LIMIT"))?)?;
         store.expire_files(time::OffsetDateTime::now_utc().unix_timestamp())?;
+        store.drop_uploads()?;
         presence
             .initialize_blocks(store.blocks()?)
             .map_err(|_| anyhow::anyhow!("Cannot initialize presence blocks"))?;
@@ -356,7 +422,9 @@ impl Groups {
             .name("groups-sqlite".into())
             .spawn(move || {
                 let mut owners = roster::AlertOwners::default();
-                while let Some(job) = jobs.blocking_recv() {
+                let mut readers = activity::Readers::default();
+                let mut codes = DeviceCodes::default();
+                while let Some(job) = next_job(&mut jobs, &mut store, &worker) {
                     let (session, code, acting_for, key, command, response, ticket) = match job {
                         Job::Shutdown => break,
                         Job::ExpireFiles => {
@@ -369,19 +437,30 @@ impl Groups {
                             }
                             continue;
                         }
+                        Job::Preview { code, response } => {
+                            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                            let _ = response.send(store.preview(&code, now));
+                            continue;
+                        }
+                        Job::Media(step) => {
+                            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                            if let Some(update) = step(&mut store, now) {
+                                readers.tell(&update);
+                                active.changes.notify();
+                            }
+                            continue;
+                        }
                         Job::Transfer { job, response } => {
                             if !response.is_closed() {
-                                let result = store.transfer(
-                                    *job,
-                                    time::OffsetDateTime::now_utc().unix_timestamp(),
-                                );
-                                if matches!(
-                                    result,
-                                    Ok((clarity_protocol::FileResponse::Stored { .. }, _))
-                                ) {
-                                    active.changes.notify();
-                                }
-                                let _ = response.send(result);
+                                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                                let result = store.transfer(*job, now);
+                                let _ = response.send(result.map(|(reply, bytes, update)| {
+                                    if let Some(update) = update {
+                                        readers.tell(&update);
+                                        active.changes.notify();
+                                    }
+                                    (reply, bytes)
+                                }));
                             }
                             continue;
                         }
@@ -413,6 +492,15 @@ impl Groups {
                             let _ = response.send(result);
                             continue;
                         }
+                        let signer = Signer { key, acting_for };
+                        if matches!(
+                            command,
+                            GroupCommand::IssueDeviceLink | GroupCommand::RedeemDeviceLink { .. }
+                        ) {
+                            let now = std::time::Instant::now();
+                            let _ = response.send(codes.execute(&mut store, signer, command, now));
+                            continue;
+                        }
                         let command = if matches!(command, GroupCommand::LeaveVoice) {
                             if let Some(v) = &hub {
                                 v.leave(&session)
@@ -426,6 +514,7 @@ impl Groups {
                             GroupCommand::List
                                 | GroupCommand::History { .. }
                                 | GroupCommand::SearchMessages { .. }
+                                | GroupCommand::React { .. }
                                 | GroupCommand::SetReaction { .. }
                                 | GroupCommand::EditMessage { .. }
                                 | GroupCommand::DeleteMessage { .. }
@@ -433,24 +522,23 @@ impl Groups {
                                 | GroupCommand::PostMessage { .. }
                                 | GroupCommand::ListDevices
                                 | GroupCommand::ListBlocks
+                                | GroupCommand::SetProfile { .. }
                                 | GroupCommand::SetNotifications { .. }
                                 | GroupCommand::SetPresence { .. }
                         );
                         let notify = check
                             || matches!(
                                 command,
-                                GroupCommand::SetNotifications { .. }
+                                GroupCommand::SetProfile { .. }
+                                    | GroupCommand::SetNotifications { .. }
                                     | GroupCommand::SetPresence { .. }
-                                    | GroupCommand::PostMessage { .. }
-                                    | GroupCommand::EditMessage { .. }
-                                    | GroupCommand::DeleteMessage { .. }
                                     | GroupCommand::MarkRead { .. }
                             );
                         let now = time::OffsetDateTime::now_utc().unix_timestamp();
                         let result = store.execute_as(
                             &code,
-                            &key,
-                            acting_for.as_deref(),
+                            &signer.key,
+                            signer.acting_for.as_deref(),
                             command,
                             now,
                             &Online {
@@ -463,22 +551,29 @@ impl Groups {
                         // Serialize policy changes with writes. A successful response
                         // means live sessions have also had their visibility updated.
                         let result = result.and_then(|mut commit| {
+                            let account: [u8; 32] = match &signer.acting_for {
+                                Some(root) => STANDARD
+                                    .decode(root)
+                                    .ok()
+                                    .and_then(|bytes| bytes.try_into().ok())
+                                    .ok_or(GroupError::Invalid)?,
+                                None => signer.key,
+                            };
+                            if let Some(update) = &commit.update {
+                                readers.tell(update);
+                            }
                             // Only a successful, authorized List can claim the
                             // selected account. Use the full key for linked devices.
                             if let Some(ticket) = ticket {
-                                let account = match acting_for {
-                                    Some(root) => STANDARD
-                                        .decode(root)
-                                        .ok()
-                                        .and_then(|bytes| bytes.try_into().ok())
-                                        .ok_or(GroupError::Invalid)?,
-                                    None => key,
-                                };
                                 if !owners.claim(account, &ticket, &active.changes) {
                                     return Err(GroupError::Conflict);
                                 }
+                            } else {
+                                // A number would wake an alert socket, which reads no pages.
+                                let codes = [clarity_protocol::code::encode(&account), code];
+                                readers.number(&session, codes, &mut commit.reply);
                             }
-                            if notify {
+                            if notify || commit.update.is_some() {
                                 active.changes.notify();
                             }
                             if hub.is_some()
@@ -488,6 +583,12 @@ impl Groups {
                                 for group in groups.iter_mut().filter(|g| g.direct.is_none()) {
                                     group.voice_enabled = Some(true);
                                 }
+                            }
+                            if check {
+                                codes.revalidate(&store);
+                            }
+                            if let GroupReply::Devices { link, .. } = &mut commit.reply {
+                                *link = codes.shown(&signer.account(), std::time::Instant::now());
                             }
                             if check && let Some(v) = &hub {
                                 v.revalidate(&store);
@@ -508,10 +609,13 @@ impl Groups {
             creator,
             queue,
             counters,
+            looks: Arc::new(tokio::sync::Semaphore::new(roster::LOOKS)),
             transfers: Arc::new(tokio::sync::Semaphore::new(TRANSFERS)),
             transferring: Default::default(),
+            media: media_socket::Transfers::new(media),
             online,
             voice,
+            gifs: None,
         })
     }
 
@@ -536,19 +640,137 @@ impl Groups {
             return Err(GroupError::Forbidden);
         }
         let (response, result) = oneshot::channel();
-        self.submit(
-            Job::Execute {
-                session: session.clone(),
-                ticket: ticket.cloned(),
-                code: code.to_owned(),
-                acting_for,
-                key,
-                command: Box::new(command),
-                response,
+        let mut reply = self
+            .submit(
+                Job::Execute {
+                    session: session.clone(),
+                    ticket: ticket.cloned(),
+                    code: code.to_owned(),
+                    acting_for,
+                    key,
+                    command: Box::new(command),
+                    response,
+                },
+                result,
+            )
+            .await?;
+        if let GroupReply::Snapshot { groups } | GroupReply::InviteCreated { groups, .. } =
+            &mut reply
+        {
+            // Archives too. Their messages can hold GIFs like any others.
+            for group in groups {
+                group.gifs = self.gifs.as_ref().map(|gifs| gifs.pass().to_owned());
+                group.media = self.media.limits();
+            }
+        }
+        Ok(reply)
+    }
+}
+
+/// Every socket that follows its roster lists it again after a wake-up.
+#[tokio::test]
+async fn reading_and_repeating_wakes_nobody() {
+    let (key, session) = ([1; 32], Session::new());
+    let code = clarity_protocol::code::encode(&key);
+    let presence = clarity_core::PresenceRegistry::new(Arc::new(clarity_core::SystemClock));
+    let groups = Groups::open(Path::new(":memory:"), key, presence, None).unwrap();
+    let run = async |command| {
+        let before = groups.online.changes.revision();
+        let reply = groups.execute(&session, &code, key, None, command, None);
+        let reply = reply.await.unwrap();
+        (reply, groups.online.changes.revision() != before)
+    };
+    let name = "Friends".into();
+    let created = run(GroupCommand::Create { name }).await;
+    let (GroupReply::Snapshot { groups: created }, true) = created else {
+        panic!("a new group is news")
+    };
+    let mut channels = created[0].channels.iter();
+    let text = channels.find(|c| c.unread.is_some()).unwrap();
+    let (group_id, channel_id) = (created[0].id.clone(), text.id.clone());
+    let post = GroupCommand::PostMessage {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        nonce: uuid::Uuid::new_v4().to_string(),
+        body: "Friday".into(),
+        reply_to: None,
+    };
+    let (GroupReply::Messages { messages, .. }, true) = run(post.clone()).await else {
+        panic!("a new message is news")
+    };
+    let react = GroupCommand::React {
+        group_id: group_id.clone(),
+        channel_id: channel_id.clone(),
+        message_id: messages[0].id.clone(),
+        emoji: "\u{1f44d}".into(),
+        active: true,
+        before: None,
+        query: None,
+    };
+    let history = GroupCommand::History {
+        group_id,
+        channel_id,
+        before: None,
+    };
+    for (step, (command, wakes)) in [
+        (GroupCommand::List, false),
+        (post, false),
+        (react.clone(), true),
+        (react, false),
+        (history, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(run(command).await.1, wakes, "step {step}");
+    }
+    groups.shutdown().await;
+}
+
+/// The device that may create groups. Whoever sets up the server copies this
+/// by hand, so an error names the setting and says what belongs there.
+fn creator_key(value: &str) -> anyhow::Result<[u8; 32]> {
+    let key = STANDARD.decode(value.trim()).ok();
+    key.and_then(|key| key.try_into().ok()).context(
+        "GROUPS_CREATOR_KEY is not a public key. Copy it again from Clarity with \
+         \"Copy public key\": 44 characters, the last one is \"=\"",
+    )
+}
+
+#[test]
+fn a_wrongly_copied_creator_key_names_the_setting() {
+    let key = STANDARD.encode([7; 32]);
+    assert_eq!(creator_key(&key).unwrap(), [7; 32]);
+    assert_eq!(creator_key(&format!(" {key}\r\n")).unwrap(), [7; 32]);
+    for wrong in [key.trim_end_matches('='), &key[1..], "", "my key", "AAAA"] {
+        let error = creator_key(wrong).unwrap_err().to_string();
+        assert!(error.contains("GROUPS_CREATOR_KEY"), "{error}");
+        assert!(error.contains("44 characters"), "{error}");
+        assert!(wrong.is_empty() || !error.contains(wrong), "{error}");
+    }
+}
+
+/// Before every job, one step of taking away media that has to go. Further
+/// steps only while nobody waits, so a large deletion costs a chat message no
+/// more than one step.
+fn next_job(
+    jobs: &mut mpsc::Receiver<Job>,
+    store: &mut store::Store,
+    counters: &Counters,
+) -> Option<Job> {
+    loop {
+        match store.sweep_media(time::OffsetDateTime::now_utc().unix_timestamp()) {
+            Ok(true) => match jobs.try_recv() {
+                Err(mpsc::error::TryRecvError::Empty) => continue,
+                job => return job.ok(),
             },
-            result,
-        )
-        .await
+            Ok(false) => {}
+            // Not logged, because this would repeat with every job.
+            Err(_) => {
+                counters.expiry_errors.fetch_add(1, Relaxed);
+            }
+        }
+        return jobs.blocking_recv();
     }
 }
 
@@ -699,8 +921,8 @@ async fn serve(
     let mut heartbeat = Heartbeat::Idle;
     let mut commands = crate::rate_limit::SessionRateLimiter::per_minute(config.signal_rate_limit);
     let changes = &groups.online.changes;
-    let mut refresh = tokio::time::interval(std::time::Duration::from_secs(1));
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut news = changes.news();
+    let mut rested = tokio::time::Instant::now();
     loop {
         let deadline = match &heartbeat {
             Heartbeat::Idle => None,
@@ -738,27 +960,28 @@ async fn serve(
                 continue;
             },
             next = socket.recv() => next?.ok()?,
-            _ = refresh.tick(), if matches!(watch, Watch::Following{..}) => {
+            _ = watch.outdated(&mut news, rested) => {
+                rested = tokio::time::Instant::now() + roster::REST;
                 let current = changes.revision();
-                let Watch::Following { ref account, revision, .. } = watch else { continue };
-                if revision == current { continue }
+                let Watch::Following { ref account, .. } = watch else { continue };
                 let until = deadline.map(tokio::time::Instant::from_std)
                     .unwrap_or_else(|| tokio::time::Instant::now() + timeout);
-                let read = groups.execute(&session, &code, key, account.clone(), GroupCommand::List, ticket.as_ref());
+                let read = groups.look(&session, &code, key, account.clone(), ticket.as_ref());
                 let reply = tokio::time::timeout_at(until, read).await.ok()?;
                 match reply {
                     Ok(GroupReply::Snapshot { mut groups }) => {
                         project_archives(&mut groups, archives);
-                        if watch.changed(&groups, current) && !session.end.is_cancelled() {
+                        let now = std::time::Instant::now();
+                        if watch.changed(&groups, current, now) && !session.end.is_cancelled() {
                             let result = GroupResult::Ok { reply: GroupReply::Snapshot { groups } };
-                            let frame = GroupResponse { request_id: 0, result };
+                            let frame = GroupResponse { request_id: 0, result, can_create_group: None, links: None };
                             tokio::time::timeout_at(until, send(&mut socket, frame, timeout)).await.ok()??;
                         }
                     }
                     Err(GroupError::Conflict) if ticket.is_some() => {
                         watch.standby(account.clone(), current);
                     }
-                    Err(GroupError::Unavailable) => {} // retry on the next tick
+                    Err(GroupError::Unavailable) => {} // retry after the rest
                     _ => session.end.cancel(),
                 }
                 continue;
@@ -793,15 +1016,18 @@ async fn serve(
         let respond = async {
             let revision = changes.revision();
             let selected = request.acting_for.clone();
+            let can_create_group = Some(selected.is_none() && key == groups.creator);
             let marking = matches!(request.command, GroupCommand::MarkRead { .. });
             let mut result = if commands.check()
                 && state
                     .rate_limits
                     .check("group-commands", &ip, config.group_command_rate_limit)
-                && (!matches!(request.command, GroupCommand::Recover { .. })
-                    || state
-                        .rate_limits
-                        .check("group-recovery", &ip, config.auth_rate_limit))
+                && (!matches!(
+                    request.command,
+                    GroupCommand::Recover { .. } | GroupCommand::RedeemDeviceLink { .. }
+                ) || state
+                    .rate_limits
+                    .check("group-recovery", &ip, config.auth_rate_limit))
             {
                 groups
                     .execute(
@@ -838,6 +1064,8 @@ async fn serve(
                 &mut socket,
                 GroupResponse {
                     request_id: request.request_id,
+                    can_create_group,
+                    links: Some(true),
                     result,
                 },
                 timeout,

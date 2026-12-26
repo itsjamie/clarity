@@ -49,10 +49,15 @@ async fn direct_browser_routes_serve_the_same_shell_as_home() {
     for path in [
         "welcome",
         "groups",
+        "join",
+        "join/",
+        "link",
+        "link/",
         "onboarding",
         "friends",
         "settings",
         "settings/",
+        "settings/notifications",
         "present/test",
         "r/test",
     ] {
@@ -69,6 +74,8 @@ async fn direct_browser_routes_serve_the_same_shell_as_home() {
     }
     for path in [
         "welcome/unknown",
+        "join/unknown",
+        "link/unknown",
         "api/missing",
         "assets/missing.js",
         "unknown",

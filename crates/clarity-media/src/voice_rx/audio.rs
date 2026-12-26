@@ -14,11 +14,12 @@ pub(super) enum Routing {
 }
 
 /// A pad binds to its media line's publication at attachment. Missing,
-/// replaced and removed identities are silent. The SFU can give the line to
-/// another publication without a new pad. Only a packet from a source which
-/// the current offer lists for that line can then move the binding. It is
-/// checked after the RTP queue, so a changed offer cannot relabel buffered
-/// speech as screen audio or vice versa. Pad removal retires the binding.
+/// replaced and removed identities are silent. A new source on the line gets a
+/// pad of its own. If one goes on for another publication instead, only its
+/// packets can move the binding, once the current offer lists it for that line.
+/// They are checked after the RTP queue, so a changed offer cannot relabel
+/// buffered speech as screen audio or vice versa. Pad removal retires the
+/// binding.
 #[derive(PartialEq, Eq)]
 pub(super) enum Binding {
     Direct(String),

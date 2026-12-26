@@ -16,6 +16,8 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 COPY web ./
 COPY crates/clarity-desktop/assets/fonts /workspace/crates/clarity-desktop/assets/fonts
+COPY crates/clarity-desktop/assets/icons /workspace/crates/clarity-desktop/assets/icons
+COPY crates/clarity-desktop/assets/coast.svg /workspace/crates/clarity-desktop/assets/coast.svg
 COPY --from=protocol-builder /workspace/web/src/generated ./src/generated
 ARG VITE_PLAYBACK_METRICS=false
 RUN pnpm lint && pnpm typecheck && pnpm test && pnpm build
@@ -39,6 +41,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 RUN mkdir -m 0700 /data
 FROM scratch AS runtime
 COPY --from=rust-builder --chown=10001:10001 /data /data
+# The server needs these to ask for GIFs over HTTPS.
+COPY --from=rust-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=rust-builder /tmp/clarity-server /usr/local/bin/clarity-server
 USER 10001:10001
 EXPOSE 8080

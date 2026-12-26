@@ -1,5 +1,6 @@
 import type { SharingState } from '@/generated/protocol';
 import {
+  describeViewerPhase,
   INITIAL_VIEWER_PHASE,
   viewerTransition,
   type ViewerEvent,
@@ -42,10 +43,12 @@ function pending(sharing: SharingState = 'live'): ViewerPhase {
   return { kind: 'pending', sharing, reconnecting: false };
 }
 
+const JOINING: ViewerPhase = { kind: 'joining', retrying: false, friendsOnly: false };
+
 describe('viewer machine: admission', () => {
   it('joins from idle and ignores a second join', () => {
     const joining = viewerTransition(INITIAL_VIEWER_PHASE, { type: 'join' });
-    expect(joining).toEqual({ kind: 'joining', retrying: false });
+    expect(joining).toEqual(JOINING);
     expect(viewerTransition(joining, { type: 'join' })).toBe(joining);
   });
 
@@ -79,13 +82,50 @@ describe('viewer machine: admission', () => {
       .toEqual({ kind: 'ended', reason: 'request-expired' });
   });
 
-  it('ends on removal, room closure, room expiry, and authentication failure', () => {
+  it('ends on removal, room closure, room expiry, and a refusal', () => {
     const live = admitted('connected');
     expect(viewerTransition(live, { type: 'kicked' })).toEqual({ kind: 'ended', reason: 'kicked' });
     expect(viewerTransition(live, { type: 'room-closed' })).toEqual({ kind: 'ended', reason: 'room-ended' });
     expect(viewerTransition(live, { type: 'room-expired' })).toEqual({ kind: 'ended', reason: 'room-expired' });
-    expect(viewerTransition({ kind: 'joining', retrying: false }, { type: 'auth-failed', error: 'No.' }))
-      .toEqual({ kind: 'ended', reason: 'failed', error: 'No.' });
+    expect(viewerTransition(JOINING, { type: 'failed', failure: 'room_full' }))
+      .toEqual({ kind: 'ended', reason: 'failed', failure: 'room_full' });
+    expect(viewerTransition(live, { type: 'failed', failure: 'lost' }))
+      .toEqual({ kind: 'ended', reason: 'failed', failure: 'lost' });
+    expect(viewerTransition(INITIAL_VIEWER_PHASE, { type: 'failed', failure: 'lost' })).toBe(INITIAL_VIEWER_PHASE);
+  });
+
+  it('ends the same way whether the room event or a refusal reports the end', () => {
+    expect(viewerTransition(JOINING, { type: 'failed', failure: 'room_closed' }))
+      .toEqual({ kind: 'ended', reason: 'room-ended' });
+    expect(viewerTransition(JOINING, { type: 'failed', failure: 'room_expired' }))
+      .toEqual({ kind: 'ended', reason: 'room-expired' });
+  });
+
+  it('calls a room friends-only because it asked who the viewer is, never because a link failed', () => {
+    const refused: ViewerEvent = { type: 'failed', failure: 'authentication_failed' };
+    expect(viewerTransition(JOINING, refused))
+      .toEqual({ kind: 'ended', reason: 'failed', failure: 'authentication_failed' });
+
+    const asked = viewerTransition(JOINING, { type: 'identity-asked', known: true });
+    expect(asked).toEqual({ kind: 'joining', retrying: false, friendsOnly: true });
+    expect(viewerTransition(asked, refused)).toEqual({ kind: 'ended', reason: 'failed', failure: 'not-on-list' });
+    expect(viewerTransition(asked, { type: 'failed', failure: 'room_full' }))
+      .toEqual({ kind: 'ended', reason: 'failed', failure: 'room_full' });
+    expect(viewerTransition(asked, authenticated())).toEqual(admitted('awaiting-offer'));
+  });
+
+  it('ends at once when a friends-only room asks a browser without an identity', () => {
+    expect(viewerTransition(JOINING, { type: 'identity-asked', known: false }))
+      .toEqual({ kind: 'ended', reason: 'failed', failure: 'friends-only' });
+    const live = admitted('connected', { reconnecting: true });
+    expect(viewerTransition(live, { type: 'identity-asked', known: true })).toBe(live);
+    expect(viewerTransition(live, { type: 'identity-asked', known: false }))
+      .toEqual({ kind: 'ended', reason: 'failed', failure: 'friends-only' });
+  });
+
+  it('names a failure in diagnostics', () => {
+    expect(describeViewerPhase({ kind: 'ended', reason: 'failed', failure: 'lost' })).toBe('ended, failed: lost');
+    expect(describeViewerPhase({ kind: 'ended', reason: 'kicked' })).toBe('ended, kicked');
   });
 
   it('keeps ended final whatever arrives afterwards', () => {
@@ -99,7 +139,8 @@ describe('viewer machine: admission', () => {
       { type: 'offer' },
       { type: 'connection', state: 'connected' },
       { type: 'room-closed' },
-      { type: 'auth-failed', error: 'late' },
+      { type: 'identity-asked', known: false },
+      { type: 'failed', failure: 'lost' },
     );
     expect(after).toBe(ended);
   });
@@ -107,17 +148,15 @@ describe('viewer machine: admission', () => {
   it('returns to idle on leave so a remount can join again', () => {
     expect(viewerTransition(admitted('connected'), { type: 'leave' })).toBe(INITIAL_VIEWER_PHASE);
     expect(run(INITIAL_VIEWER_PHASE, { type: 'join' }, { type: 'leave' }, { type: 'join' }))
-      .toEqual({ kind: 'joining', retrying: false });
+      .toEqual(JOINING);
   });
 });
 
 describe('viewer machine: signaling', () => {
   it('shows a retry while signaling backs off before the first authentication', () => {
-    const joining: ViewerPhase = { kind: 'joining', retrying: false };
-    const retrying = viewerTransition(joining, { type: 'signaling', state: 'reconnecting' });
-    expect(retrying).toEqual({ kind: 'joining', retrying: true });
-    expect(viewerTransition(retrying, { type: 'signaling', state: 'authenticating' }))
-      .toEqual({ kind: 'joining', retrying: false });
+    const retrying = viewerTransition(JOINING, { type: 'signaling', state: 'reconnecting' });
+    expect(retrying).toEqual({ ...JOINING, retrying: true });
+    expect(viewerTransition(retrying, { type: 'signaling', state: 'authenticating' })).toEqual(JOINING);
   });
 
   it('marks an admitted viewer reconnecting until it authenticates again, keeping media', () => {
@@ -135,7 +174,7 @@ describe('viewer machine: signaling', () => {
       .toEqual({ kind: 'pending', sharing: 'live', reconnecting: true });
   });
 
-  it('ignores its own teardown and the failure that precedes auth:failed', () => {
+  it('ignores its own teardown and the failure the server explains next', () => {
     const live = admitted('connected');
     expect(viewerTransition(live, { type: 'signaling', state: 'closed' })).toBe(live);
     expect(viewerTransition(live, { type: 'signaling', state: 'failed' })).toBe(live);
@@ -207,9 +246,11 @@ describe('viewer machine: media', () => {
       .toEqual(admitted('recovering'));
   });
 
-  it('ignores its own connection close', () => {
-    const live = admitted('connected');
-    expect(viewerTransition(live, { type: 'connection', state: 'closed' })).toBe(live);
+  it('recovers a connection that the browser closed', () => {
+    const closed = { type: 'connection', state: 'closed' } as const;
+    expect(viewerTransition(admitted('connected'), closed)).toEqual(admitted('recovering'));
+    const negotiating = admitted('negotiating');
+    expect(viewerTransition(negotiating, closed)).toBe(negotiating);
   });
 
   it('ignores media and presenter events before admission', () => {

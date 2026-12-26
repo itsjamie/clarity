@@ -1,4 +1,5 @@
 import type { ClientMessage, IceConfiguration } from '@/generated/protocol';
+import { CHAT_MAX_QUEUED_MESSAGES } from '@/lib/chat/chat-channel';
 import { DiagnosticsCollector } from '@/lib/diagnostics/diagnostics-collector';
 
 import { PresenterConnectionManager } from './presenter-connection-manager';
@@ -194,6 +195,43 @@ describe('presenter connection manager reconfiguration', () => {
     manager.stopAll();
   });
 
+  it('calls a connection weak from the third limited measurement on, until the quality no longer depends on it', async () => {
+    vi.useFakeTimers();
+    try {
+      const manager = createManager();
+      await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
+      await manager.setSource(streamWith(videoTrack('text')));
+      await manager.addApprovedViewer('viewer-1');
+      await manager.addApprovedViewer('viewer-2');
+      const second = FakePeerConnection.instances[1]!;
+      vi.spyOn(activeConnection(), 'getStats').mockResolvedValue(new Map([
+        ['video', { id: 'video', type: 'outbound-rtp', kind: 'video', qualityLimitationReason: 'bandwidth' }],
+      ]));
+      const weak = () => manager.statuses.map((status) => status.weak);
+      const measure = () => vi.advanceTimersByTimeAsync(2_000);
+
+      await measure();
+      await measure();
+      expect(weak()).toEqual([false, false]);
+      await measure();
+      expect(weak()).toEqual([true, false]);
+      expect(manager.statuses[0]?.profile.id).toBe('text-medium');
+
+      // The other viewer refuses the next picture, so everybody keeps this one.
+      await manager.configure(iceConfiguration, 'motion', 'adaptive', 'auto');
+      second.videoSender.replaceTrack.mockRejectedValueOnce(new Error('replacement failed'));
+      await expect(manager.setSource(streamWith(videoTrack('motion')))).resolves.toEqual(['viewer-2']);
+      expect(manager.statuses[0]?.profile.id).toBe('text-medium');
+      expect(weak()).toEqual([true, false]);
+
+      await manager.configure(iceConfiguration, 'motion', 'fixed', 'auto');
+      expect(weak()).toEqual([false, false]);
+      manager.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('pauses senders without closing peers and connects late viewers after resume', async () => {
     const manager = createManager();
     const resumedTrack = videoTrack('resumed');
@@ -352,13 +390,48 @@ describe('presenter connection manager reconfiguration', () => {
     expect(first!.chatChannel.sent).toEqual([]);
     expect(onChat).toHaveBeenCalledWith('viewer-1', { sender: 'June', text: 'hello' });
 
-    // A viewer with no known name falls back to "Viewer".
+    // A viewer with no known name falls back to "Guest".
     second!.chatChannel.receive(JSON.stringify({ sender: 'June', text: 'hey' }));
-    expect(onChat).toHaveBeenLastCalledWith('viewer-2', { sender: 'Viewer', text: 'hey' });
+    expect(onChat).toHaveBeenLastCalledWith('viewer-2', { sender: 'Guest', text: 'hey' });
 
     first!.chatChannel.receive('not an envelope');
     expect(second!.chatChannel.sent).toEqual([stamped]);
     expect(onChat).toHaveBeenCalledTimes(2);
+    manager.stopAll();
+  });
+
+  it('gives a viewer whose channel opens later what was written before, in order', async () => {
+    const line = (sender: string, text: string) => JSON.stringify({ sender, text });
+    const manager = createManager();
+    await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
+    manager.setViewerDisplayName('viewer-1', 'June');
+    await manager.addApprovedViewer('viewer-1');
+    await manager.addApprovedViewer('viewer-2');
+    const [first, second] = FakePeerConnection.instances;
+    second!.chatChannel.readyState = 'connecting';
+
+    manager.sendChat({ sender: 'Presenter', text: 'welcome' });
+    first!.chatChannel.receive(line('June', 'hello'));
+    manager.sendMarker({ kind: 'marker', name: 'June', x: 1, y: 1 });
+    expect(second!.chatChannel.sent).toEqual([]);
+
+    second!.chatChannel.open();
+    // A marker from before would point at nothing.
+    expect(second!.chatChannel.sent).toEqual([line('Presenter', 'welcome'), line('June', 'hello')]);
+    manager.sendChat({ sender: 'Presenter', text: 'ready?' });
+    expect(second!.chatChannel.sent).toHaveLength(3);
+    manager.stopAll();
+  });
+
+  it('keeps a bounded number of messages for a channel that never opens', async () => {
+    const manager = createManager();
+    await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
+    await manager.addApprovedViewer('viewer-1');
+    const { chatChannel } = activeConnection();
+    chatChannel.readyState = 'connecting';
+    for (let i = 0; i < CHAT_MAX_QUEUED_MESSAGES + 5; i += 1) manager.sendChat({ sender: 'Presenter', text: String(i) });
+    chatChannel.open();
+    expect(chatChannel.sent).toHaveLength(CHAT_MAX_QUEUED_MESSAGES);
     manager.stopAll();
   });
 
@@ -454,6 +527,14 @@ describe('presenter connection manager recovery', () => {
     manager.stopAll();
   });
 
+  it('leaves out a candidate found while the server is out of reach', async () => {
+    const { manager, setSignalingUp } = await connectedViewer();
+    const candidate = { toJSON: () => ({ candidate: 'candidate:1' }) } as RTCIceCandidate;
+    setSignalingUp(false);
+    expect(() => activeConnection().onicecandidate?.({ candidate } as RTCPeerConnectionIceEvent)).not.toThrow();
+    manager.stopAll();
+  });
+
   it('rebuilds a connection still failed after the grace window, keeping its viewer name', async () => {
     vi.useFakeTimers();
     const onChat = vi.fn();
@@ -476,6 +557,51 @@ describe('presenter connection manager recovery', () => {
     await vi.waitFor(() => expect(manager.statuses[0]?.recovery).toEqual({ kind: 'healthy' }));
     manager.stopAll();
   });
+
+  it('rebuilds a connection the browser closed, as it does when the computer sleeps', async () => {
+    const { manager, restartOffers, offers } = await connectedViewer();
+    const slept = activeConnection();
+    slept.transitionTo('connected');
+
+    slept.closeByBrowser();
+    await vi.waitFor(() => expect(offers()).toBe(2));
+
+    expect(FakePeerConnection.instances).toHaveLength(2);
+    expect(restartOffers()).toBe(0);
+    expect(manager.statuses).toHaveLength(1);
+    expect(manager.statuses[0]?.recovery).toEqual({ kind: 'rebuilding' });
+    FakePeerConnection.instances[1]!.transitionTo('connected');
+    expect(manager.statuses[0]?.recovery).toEqual({ kind: 'healthy' });
+    manager.stopAll();
+  });
+
+  it('rebuilds a closed connection when its viewer asks or the server is back', async () => {
+    const { manager, offers } = await connectedViewer();
+
+    activeConnection().closeByBrowser({ silently: true });
+    await manager.restartIce('viewer-1', 'viewer');
+    expect(offers()).toBe(2);
+
+    FakePeerConnection.instances[1]!.closeByBrowser({ silently: true });
+    await manager.resumeRecovery();
+    expect(offers()).toBe(3);
+    expect(FakePeerConnection.instances).toHaveLength(3);
+    manager.stopAll();
+  });
+
+  it('creates a viewer again whose connection closed while the server was out of reach', async () => {
+    const { manager, offers, setSignalingUp } = await connectedViewer();
+    setSignalingUp(false);
+    activeConnection().closeByBrowser();
+    await vi.waitFor(() => expect(manager.statuses).toHaveLength(0));
+
+    setSignalingUp(true);
+    await manager.addApprovedViewer('viewer-1');
+
+    expect(offers()).toBe(2);
+    expect(manager.statuses).toHaveLength(1);
+    manager.stopAll();
+  });
 });
 
 async function connectedViewer(
@@ -495,16 +621,14 @@ async function connectedViewer(
   await manager.configure(iceConfiguration, 'text', 'adaptive', 'auto');
   manager.setViewerDisplayName('viewer-1', 'June');
   await manager.addApprovedViewer('viewer-1');
+  const sentOffers = () => sendSignal.mock.calls.flatMap(([message], index) =>
+    message.type === 'signal:offer' && sendSignal.mock.results[index]?.type === 'return' ? [message] : []);
   return {
     manager,
-    /** ICE-restart offers that reached signaling. */
-    restartOffers: () =>
-      sendSignal.mock.calls.filter(
-        ([message], index) =>
-          message.type === 'signal:offer' &&
-          message.iceRestart &&
-          sendSignal.mock.results[index]?.type === 'return',
-      ).length,
+    /** Offers that reached signaling. */
+    offers: () => sentOffers().length,
+    /** The ones among them that restart ICE. */
+    restartOffers: () => sentOffers().filter((offer) => offer.iceRestart).length,
     setSignalingUp: (up: boolean) => {
       signalingUp = up;
     },
@@ -579,7 +703,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 class FakeDataChannel {
-  readonly readyState: RTCDataChannelState = 'open';
+  readyState: RTCDataChannelState = 'open';
   readonly bufferedAmount = 0;
   readonly sent: string[] = [];
   onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
@@ -589,6 +713,11 @@ class FakeDataChannel {
 
   public send(payload: string): void {
     this.sent.push(payload);
+  }
+
+  public open(): void {
+    this.readyState = 'open';
+    this.onopen?.();
   }
 
   public receive(payload: string): void {
@@ -610,6 +739,7 @@ class FakePeerConnection {
   onicecandidate: ((event: RTCPeerConnectionIceEvent) => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
   oniceconnectionstatechange: (() => void) | null = null;
+  onsignalingstatechange: (() => void) | null = null;
 
   public constructor() {
     FakePeerConnection.instances.push(this);
@@ -667,12 +797,19 @@ class FakePeerConnection {
     this.onconnectionstatechange?.();
   }
 
+  /** Chrome says so with this one event. `close()` says nothing at all. */
+  public closeByBrowser({ silently = false } = {}): void {
+    this.close();
+    if (!silently) this.onsignalingstatechange?.();
+  }
+
   public getStats(): Promise<RTCStatsReport> {
     return Promise.resolve(new Map() as unknown as RTCStatsReport);
   }
 
   public close(): void {
     this.connectionState = 'closed';
+    this.signalingState = 'closed';
   }
 }
 

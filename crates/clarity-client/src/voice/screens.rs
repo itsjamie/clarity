@@ -14,8 +14,9 @@ pub enum RefreshAttempt {
 /// with packets but no decoded frames move through Missing to Refreshing.
 /// Refreshing removes video for 500 ms and then enters RetryWaiting.
 /// Two more such samples move through RetryMissing to a last refresh,
-/// which restores video after two seconds and enters Done. Empty samples
-/// reset only the current streak. A decoded frame ends monitoring in
+/// which restores video after two seconds and enters Done. Empty samples,
+/// and those of a screen that nobody looks at, reset only the current
+/// streak. A decoded frame ends monitoring in
 /// Done. Only a new selection or pause can rearm the two attempts.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum FirstFrame {
@@ -36,10 +37,10 @@ impl FirstFrame {
         match (self, reading) {
             (Self::Refreshing { .. } | Self::Done, _) => self,
             (_, Some(s)) if s.decoded_frames > 0 => Self::Done,
-            (Self::RetryWaiting | Self::RetryMissing, None | Some(ScreenStats { kbps: 0, .. })) => {
-                Self::RetryWaiting
-            }
-            (_, None | Some(ScreenStats { kbps: 0, .. })) => Self::Waiting,
+            (_, sample) if sample.is_none_or(|s| s.kbps == 0 || s.unseen) => match self {
+                Self::RetryWaiting | Self::RetryMissing => Self::RetryWaiting,
+                _ => Self::Waiting,
+            },
             (Self::Waiting, _) => Self::Missing,
             // Separate the SFU unsubscribe and subscribe without waiting
             // for another full quality sample or blocking the call loop.
@@ -85,6 +86,8 @@ impl FirstFrame {
 /// resets the quality recovery streak. Resume starts fresh measurements.
 /// Late display audio follows only a watched video. Its independent
 /// volume survives audio changes and pause, and resets on a new Watch.
+/// Muted sound beside a picture that is not is no sound: the source changed
+/// to one that has none.
 /// Stop returns to Available. Replacement, removal and reconnect discard
 /// the selection. Old controls cannot affect a new publication or slot.
 #[derive(Clone, Default)]
@@ -178,6 +181,7 @@ impl RemoteScreen {
                     && t.r#type == i32::from(lk::TrackType::Audio)
                     && !t.sid.is_empty()
                     && t.sid.len() <= 128
+                    && (track.muted || !t.muted)
             })
             .map(|t| t.sid.clone());
         if let Some(peer) = previous
@@ -303,7 +307,7 @@ impl Roster {
                 ..
             } = &peer.screen
             {
-                frames.lock().expect("screen frames").take();
+                frames.clear();
             }
         }
     }
@@ -463,6 +467,28 @@ mod tests {
         assert_eq!(last, Done);
         assert!(!last.restore(deadline));
         assert_eq!(Done.sample(stalled, now), Done);
+    }
+
+    /// A share that pauses and goes on while the window is hidden isn't
+    /// decoded, and must not be subscribed to again for that.
+    #[test]
+    fn a_screen_that_nobody_looks_at_is_not_taken_for_a_broken_one() {
+        use FirstFrame::*;
+        let unseen = Some(ScreenStats {
+            kbps: 60,
+            unseen: true,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        for (state, next) in [
+            (Waiting, Waiting),
+            (Missing, Waiting),
+            (RetryWaiting, RetryWaiting),
+            (RetryMissing, RetryWaiting),
+            (Done, Done),
+        ] {
+            assert_eq!(state.sample(unseen, now), next);
+        }
     }
 
     #[test]
@@ -774,6 +800,37 @@ mod tests {
         let latest = roster.peer("alice").unwrap().clone();
         roster.watch(&latest, false).unwrap();
         assert!(roster.screen_tracks().is_empty());
+    }
+
+    #[test]
+    fn a_source_without_sound_leaves_a_muted_track_that_viewers_take_for_none() {
+        let mut roster = Roster {
+            local: "local".into(),
+            peers: Default::default(),
+        };
+        let mut member = participant("alice", "video");
+        member.tracks.push(lk::TrackInfo {
+            sid: "sound".into(),
+            source: lk::TrackSource::ScreenShareAudio.into(),
+            r#type: lk::TrackType::Audio.into(),
+            ..Default::default()
+        });
+        roster.update(vec![member.clone()]);
+        let available = roster.peer("alice").unwrap().clone();
+        roster.watch(&available, true).unwrap();
+        let mut heard = |picture: bool, sound: bool| {
+            member.tracks[0].muted = !picture;
+            member.tracks[1].muted = !sound;
+            roster.update(vec![member.clone()]);
+            let screen = &roster.peer("alice").unwrap().screen;
+            matches!(screen, RemoteScreen::Watching { audio: Some(_), .. })
+        };
+        assert!(heard(true, true));
+        assert!(!heard(true, false), "a source without sound");
+        assert!(heard(true, true), "the next one has sound again");
+        // A pause mutes both and must not take the volume away.
+        assert!(heard(false, true));
+        assert!(heard(false, false));
     }
 
     #[test]

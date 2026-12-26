@@ -1,0 +1,553 @@
+{
+  "deviceCodes": [
+    {
+      "code": "K7QM4RTX9P",
+      "text": "K7QM4-RTX9P"
+    },
+    {
+      "code": "K7QM4RTX9P",
+      "text": "K7QM4RTX9P"
+    },
+    {
+      "code": "K7QM4RTX9P",
+      "text": " k7qm4 rtx9p\r\n"
+    },
+    {
+      "code": "K7QM4RTX9P",
+      "text": "K7QM4–RTX9P"
+    },
+    {
+      "code": "23456789AB",
+      "text": "23456-789AB"
+    },
+    {
+      "code": "CDEFGHJKMN",
+      "text": "CDEFG-HJKMN"
+    },
+    {
+      "code": "PQRSTVWXYZ",
+      "text": "PQRST-VWXYZ"
+    },
+    {
+      "code": null,
+      "text": ""
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9PP"
+    },
+    {
+      "code": null,
+      "text": "Code: K7QM4-RTX9P"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX90"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX91"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9I"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9L"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9O"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9U"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9PO"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTXß"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9ſ"
+    },
+    {
+      "code": null,
+      "text": "K7QM4-RTX9P"
+    }
+  ],
+  "groupCodes": [
+    {
+      "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "text": "0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "text": " \t0F1E2D3C4B5A49788796A5B4C3D2E1F0\r\n"
+    },
+    {
+      "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "text": "\"0f1e2d3c4b5a49788796a5b4c3d2e1f0\"."
+    },
+    {
+      "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "text": "​0f1e2d3c4b5a49788796a5b4c3d2e1f0 "
+    },
+    {
+      "code": null,
+      "text": ""
+    },
+    {
+      "code": null,
+      "text": "0f1e2d3c4b5a49788796a5b4c3d2e1f00"
+    },
+    {
+      "code": null,
+      "text": "0f1e2d3c4b5a4978 8796a5b4c3d2e1f0"
+    },
+    {
+      "code": null,
+      "text": "of1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "code": null,
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    }
+  ],
+  "links": [
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "K7QM4RTX9P",
+        "kind": "device",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example/link#K7QM4RTX9P",
+      "written": "https://clarity.example/link#K7QM4RTX9P"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example/join/#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example/join#0F1E2D3C4B5A49788796A5B4C3D2E1F0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "K7QM4RTX9P",
+        "kind": "device",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example/link#k7qm4-rtx9p",
+      "written": "https://clarity.example/link#K7QM4RTX9P"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "HTTPS://Clarity.EXAMPLE/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example:443/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example:8443"
+      },
+      "text": "https://clarity.example:8443/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example:8443/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "K7QM4RTX9P",
+        "kind": "device",
+        "origin": "http://localhost:8787"
+      },
+      "text": "http://localhost:8787/link#K7QM4RTX9P",
+      "written": "http://localhost:8787/link#K7QM4RTX9P"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "http://[::1]:8787"
+      },
+      "text": "http://[::1]:8787/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "http://[::1]:8787/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "http://clarity.example"
+      },
+      "text": "http://clarity.example:80/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "http://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://xn--mnchen-3ya.example"
+      },
+      "text": "https://münchen.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://xn--mnchen-3ya.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://game-night_2.example"
+      },
+      "text": "https://game-night_2.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://game-night_2.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "Come in! https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0. See you there.",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "<https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0>",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "[Weekend crew](https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0)",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "[https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0](https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0)",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "入口https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0で1回だけ",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0_from_Mara",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "clarity-share:https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0%20",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0?utm_source=chat",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://example.org/join is our page, https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://example.org/map\thttps://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "https://example.org/map﻿https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": null,
+      "text": "https://example.org/maphttps://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "<https://example.org/map><https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0>",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": "[\"https://example.org/map\",\"https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0\"]",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "K7QM4RTX9P",
+        "kind": "device",
+        "origin": "https://clarity.example"
+      },
+      "text": "clarity.example/link#K7QM4-RTX9P",
+      "written": "https://clarity.example/link#K7QM4RTX9P"
+    },
+    {
+      "link": {
+        "code": "0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+        "kind": "group",
+        "origin": "https://clarity.example"
+      },
+      "text": " „clarity.example/join/#0f1e2d3c4b5a49788796a5b4c3d2e1f0“",
+      "written": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0"
+    },
+    {
+      "link": {
+        "code": "K7QM4RTX9P",
+        "kind": "device",
+        "origin": "https://xn--cole-9oa.example"
+      },
+      "text": "école.example/link#K7QM4-RTX9P",
+      "written": "https://xn--cole-9oa.example/link#K7QM4RTX9P"
+    },
+    {
+      "link": null,
+      "text": "Come in: clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0, or read https://example.org/map first",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0 https://friends.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0,https://clarity.example/link#K7QM4RTX9P",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example@friends.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example\\@friends.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://friends.example/join?from=%20https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://friends.example/a,https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "(https://friends.example/a)(https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0)",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity%2Eexample/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example:port/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https:///join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "steam://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "steam://openurl/https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "mailto:mara@clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/JOIN#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/LINK#K7QM4RTX9P",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join//#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/app/../join#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join?#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join%230f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/r/room#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join#",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join#%E0%A4%A",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join#0f1e2d3c4b5a49788796a5b4c3d2e1f00",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/join#K7QM4RTX9P",
+      "written": null
+    },
+    {
+      "link": null,
+      "text": "https://clarity.example/link#0f1e2d3c4b5a49788796a5b4c3d2e1f0",
+      "written": null
+    }
+  ]
+}

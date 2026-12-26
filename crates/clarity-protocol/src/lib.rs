@@ -1,8 +1,16 @@
 #![forbid(unsafe_code)]
 
 pub mod code;
+pub mod emoji;
+mod gifs;
 mod groups;
+pub mod links;
+mod media;
+pub mod profile;
+pub mod qr;
+pub use gifs::*;
 pub use groups::*;
+pub use media::*;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -98,6 +106,7 @@ pub enum ErrorCode {
     RoomClosed,
     ViewerNotFound,
     ViewerNotApproved,
+    InvitationNotFound,
     PendingViewerLimitReached,
     InvalidDestination,
     InvalidCapacity,
@@ -692,6 +701,11 @@ pub struct HostedRoom {
 pub struct FriendPresence {
     /// The friend's code (`clr-XXXX-XXXX`).
     pub code: String,
+    /// The name the friend chose, empty when there is none. Absent while the
+    /// server has not heard one, which is the case for older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
     pub online: bool,
     /// Present when the friend is sharing a room.
     pub hosting: Option<HostedRoom>,
@@ -725,6 +739,11 @@ pub enum PresenceClientMessage {
         protocol_version: u16,
         /// The full set of friend codes to watch; replaces any previous set.
         codes: Vec<String>,
+        /// The name this person chose, empty for none. Friends see it, and so
+        /// do people who are asked to be one. Absent leaves it as it was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        name: Option<String>,
     },
     #[serde(rename = "presence:announce")]
     Announce {
@@ -776,8 +795,14 @@ pub enum PresenceServerMessage {
         /// The full set of friend codes subscribed to this identity without
         /// reciprocation — people who added this identity and are waiting for
         /// it to add them back. Replaces any previous set. Presence itself
-        /// stays hidden until the pair is mutual; only the codes are shown.
+        /// stays hidden until the pair is mutual; only the codes and the
+        /// names below are shown.
         codes: Vec<String>,
+        /// The names they chose. Two people can choose the same one, so show
+        /// the code as well.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        names: Option<Vec<SharedName>>,
     },
     #[serde(rename = "error")]
     Error {
@@ -848,10 +873,50 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             server_timestamp: "now".into(),
             codes: vec!["clr-AAAA-AAAA".into()],
+            names: Some(vec![SharedName {
+                code: "clr-AAAA-AAAA".into(),
+                name: "Mara".into(),
+            }]),
         })
         .expect("serializes");
         assert_eq!(value["type"], "presence:requests");
         assert_eq!(value["codes"][0], "clr-AAAA-AAAA");
+        assert_eq!(value["names"][0]["name"], "Mara");
+    }
+
+    #[test]
+    fn presence_messages_without_names_still_read() {
+        let subscribe = serde_json::json!({
+            "type": "presence:subscribe", "protocolVersion": PROTOCOL_VERSION, "codes": [],
+        });
+        assert!(matches!(
+            serde_json::from_value(subscribe.clone()),
+            Ok(PresenceClientMessage::Subscribe { name: None, .. })
+        ));
+        let requests = serde_json::json!({
+            "type": "presence:requests", "protocolVersion": PROTOCOL_VERSION,
+            "serverTimestamp": "now", "codes": [],
+        });
+        assert!(matches!(
+            serde_json::from_value(requests),
+            Ok(PresenceServerMessage::Requests { names: None, .. })
+        ));
+        let friend = serde_json::json!({
+            "code": "clr-AAAA-AAAA", "online": true, "hosting": null, "lastSeenSecondsAgo": null,
+        });
+        let read: FriendPresence = serde_json::from_value(friend.clone()).expect("a friend");
+        assert_eq!(read.name, None);
+        // Nothing new is sent where there is nothing to say.
+        assert_eq!(serde_json::to_value(read).expect("serializes"), friend);
+        let message = PresenceClientMessage::Subscribe {
+            protocol_version: PROTOCOL_VERSION,
+            codes: vec![],
+            name: None,
+        };
+        assert_eq!(
+            serde_json::to_value(message).expect("serializes"),
+            subscribe
+        );
     }
 
     #[test]

@@ -17,13 +17,15 @@ use clarity_client::presenter::{
     PresenterCommand, PresenterEnd, PresenterError, PresenterSession, PresenterSessionConfig,
     PresenterUpdate,
 };
-use clarity_client::rooms::{RoomOptions, ServerEndpoints, create_room, server_endpoints};
+use clarity_client::rooms::{
+    RoomOptions, ServerEndpoints, close_room, create_room, server_endpoints,
+};
 use clarity_client::signaling::{SessionIdentity, SignalingState};
 use clarity_client::viewer::{
     EndReason, ViewerCommand, ViewerError, ViewerPhase, ViewerSession, ViewerSessionConfig,
     ViewerUpdate,
 };
-use clarity_client::{AudioCapture, SourceConfig, SyntheticSource, VideoCodecId};
+use clarity_client::{AudioCapture, OutgoingAudio, SourceConfig, SyntheticSource, VideoCodecId};
 use clarity_core::{RoomActorConfig, TurnConfig};
 use clarity_protocol::{CreateRoomResponse, RoomAccessPolicy, SharingState};
 use clarity_server::{AppConfig, AppState, build_router, config::Environment};
@@ -183,6 +185,22 @@ fn start_presenter(
     source: Option<SourceConfig>,
     auto_approve: bool,
 ) -> PresenterHandle {
+    start_presenter_with_audio(
+        room,
+        endpoints,
+        source,
+        auto_approve,
+        AudioCapture::Disabled,
+    )
+}
+
+fn start_presenter_with_audio(
+    room: &CreateRoomResponse,
+    endpoints: &ServerEndpoints,
+    source: Option<SourceConfig>,
+    auto_approve: bool,
+    audio: AudioCapture,
+) -> PresenterHandle {
     let (updates, update_receiver) = mpsc::unbounded_channel();
     let (commands, command_receiver) = mpsc::unbounded_channel();
     let session = PresenterSession::start(
@@ -192,7 +210,7 @@ fn start_presenter(
             signaling_url: endpoints.signaling_url.clone(),
             origin: endpoints.origin.clone(),
             source,
-            audio: AudioCapture::Disabled,
+            audio,
             audio_filter: None,
             video_codecs: vec![VideoCodecId::Vp8],
             frame_rate: 15,
@@ -401,7 +419,11 @@ async fn idle_room_shares_stops_and_reshares_without_closing() {
     assert!(idle_chat, "chat did not flow in the idle room");
 
     // Share, and the viewer sees the room go live.
-    let _ = presenter_commands.send(PresenterCommand::StartShare(synthetic_source()));
+    let _ = presenter_commands.send(PresenterCommand::StartReviewedShare(
+        synthetic_source(),
+        secrecy::SecretString::from("Test display"),
+    ));
+    assert!(wait_update(&mut presenter_rx,10,|update| matches!(update, PresenterUpdate::SourceApplied(label) if secrecy::ExposeSecret::expose_secret(label)=="Test display")).await);
     let went_live = wait_update(&mut viewer_rx, 10, |update| {
         matches!(update, ViewerUpdate::SharingState(SharingState::Live))
     })
@@ -440,6 +462,179 @@ async fn idle_room_shares_stops_and_reshares_without_closing() {
     assert_eq!(presenter_end, PresenterEnd::RoomClosed);
     let viewer_end = viewer_task.await.expect("viewer task").expect("viewer end");
     assert_eq!(viewer_end, EndReason::RoomClosed);
+}
+
+/// Whoever paused to hide something can pick something else. Viewers see that
+/// then, and never the old source again.
+#[tokio::test]
+async fn another_source_ends_a_pause_without_showing_the_old_one() {
+    const NAME: &str = "another_source_ends_a_pause_without_showing_the_old_one";
+    if headless::ran_in_child(NAME, &[]) {
+        return;
+    }
+
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let room = create_test_room(&base, public_room()).await;
+    let endpoints = server_endpoints(&base).expect("endpoints");
+    let (presenter, _updates, presenter_task) =
+        start_presenter(&room, &endpoints, Some(synthetic_source()), true);
+    let invitation = parse_invitation(&room.viewer_url).expect("parse invitation");
+    let frames = clarity_client::FrameSink::default();
+    let (_viewer, mut viewer_rx, viewer_task) =
+        start_viewer_with_sink(invitation, "Viewer", None, Some(frames.clone()));
+    // The size of the next picture, if one comes in time.
+    let next = async |milliseconds: u64| {
+        for _ in 0..milliseconds / 20 {
+            if let Some(frame) = frames.take() {
+                return Some((frame.width, frame.height));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        None
+    };
+    assert_eq!(next(20_000).await, Some((640, 360)));
+
+    let _ = presenter.send(PresenterCommand::PauseShare);
+    let paused = wait_update(&mut viewer_rx, 10, |update| {
+        matches!(update, ViewerUpdate::SharingState(SharingState::Paused))
+    })
+    .await;
+    assert!(paused, "the viewer never saw the pause");
+    // The last ones are still on their way.
+    while next(1_000).await.is_some() {}
+
+    let square = SyntheticSource {
+        width: 360,
+        height: 360,
+        frame_rate: 15,
+    };
+    let _ = presenter.send(PresenterCommand::StartReviewedShare(
+        SourceConfig::Synthetic(square),
+        SecretString::from("Square"),
+    ));
+    let live = wait_update(&mut viewer_rx, 10, |update| {
+        matches!(update, ViewerUpdate::SharingState(SharingState::Live))
+    })
+    .await;
+    assert!(live, "the viewer never saw the new source go live");
+    assert_eq!(next(20_000).await, Some((360, 360)));
+
+    let _ = presenter.send(PresenterCommand::CloseRoom);
+    let _ = presenter_task.await;
+    let _ = viewer_task.await;
+}
+
+/// Only a pause could end the sound of a share, and it ended the picture too.
+#[tokio::test]
+async fn the_sound_of_a_share_ends_and_comes_back_while_the_picture_goes_on() {
+    const NAME: &str = "the_sound_of_a_share_ends_and_comes_back_while_the_picture_goes_on";
+    if headless::ran_in_child(NAME, &[]) {
+        return;
+    }
+
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let room = create_test_room(&base, public_room()).await;
+    let endpoints = server_endpoints(&base).expect("endpoints");
+    // A synthetic source plays a soft tone for this. No device is opened.
+    let (presenter, mut updates, task) =
+        start_presenter_with_audio(&room, &endpoints, None, true, AudioCapture::SystemMix);
+    // Every change of the share and of its sound, until the one that is waited for.
+    let mut now = "";
+    let mut until = async |last: &str| {
+        let mut changes = Vec::new();
+        let came = wait_update(&mut updates, 20, |update| {
+            let next = match update {
+                PresenterUpdate::SharingState(SharingState::Live) => "live",
+                PresenterUpdate::SharingState(_) => "not live",
+                PresenterUpdate::Audio(OutgoingAudio::Off) => "silent",
+                PresenterUpdate::Audio(OutgoingAudio::TestTone { .. }) => "a tone",
+                PresenterUpdate::Audio(_) => "something else",
+                _ => return false,
+            };
+            if next != std::mem::replace(&mut now, next) {
+                changes.push(next);
+            }
+            next == last
+        });
+        assert!(came.await, "never {last}, only {changes:?}");
+        changes
+    };
+
+    // The switch counts before the server has answered, too.
+    let _ = presenter.send(PresenterCommand::HoldAudio(true));
+    let _ = presenter.send(PresenterCommand::StartShare(synthetic_source()));
+    assert_eq!(until("silent").await, ["live", "silent"]);
+    let _ = presenter.send(PresenterCommand::HoldAudio(false));
+    assert_eq!(until("a tone").await, ["a tone"]);
+    let _ = presenter.send(PresenterCommand::HoldAudio(true));
+    assert_eq!(until("silent").await, ["silent"]);
+    // Another source is held back like the one before.
+    let _ = presenter.send(PresenterCommand::StartShare(synthetic_source()));
+    assert_eq!(until("silent").await, ["live", "silent"]);
+    let _ = presenter.send(PresenterCommand::HoldAudio(false));
+    assert_eq!(until("a tone").await, ["a tone"]);
+
+    let _ = presenter.send(PresenterCommand::CloseRoom);
+    let _ = task.await;
+}
+
+/// It went nowhere: the channel of someone who had just been let in was not open yet.
+#[tokio::test]
+async fn chat_written_while_someone_connects_reaches_them_in_order_and_once() {
+    const NAME: &str = "chat_written_while_someone_connects_reaches_them_in_order_and_once";
+    if headless::ran_in_child(NAME, &[]) {
+        return;
+    }
+
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let room = create_test_room(&base, public_room()).await;
+    let endpoints = server_endpoints(&base).expect("endpoints");
+    let (presenter, mut presenter_rx, presenter_task) =
+        start_presenter(&room, &endpoints, None, true);
+    let joined = |update: &PresenterUpdate| matches!(update, PresenterUpdate::ViewerJoined { .. });
+    let enter = |name| start_viewer(parse_invitation(&room.viewer_url).unwrap(), name, None);
+    // What arrives until the last one does.
+    let read = async |updates: &mut mpsc::UnboundedReceiver<ViewerUpdate>, last: &str| {
+        let mut read = Vec::new();
+        let done = wait_update(updates, 20, |update| {
+            if let ViewerUpdate::Chat { sender, text, .. } = update {
+                read.push(format!("{sender}: {text}"));
+                return text == last;
+            }
+            false
+        });
+        assert!(done.await, "{last:?} never arrived, only {read:?}");
+        read
+    };
+
+    let (first, mut first_rx, first_task) = enter("Ann");
+    assert!(wait_update(&mut presenter_rx, 20, joined).await);
+    for text in ["welcome", "one moment"] {
+        let _ = presenter.send(PresenterCommand::Chat(text.to_owned()));
+    }
+    assert_eq!(
+        read(&mut first_rx, "one moment").await,
+        ["Host: welcome", "Host: one moment"]
+    );
+
+    // The same for what somebody else in the room writes.
+    let (_second, mut second_rx, second_task) = enter("Ben");
+    assert!(wait_update(&mut presenter_rx, 20, joined).await);
+    let _ = first.send(ViewerCommand::Chat("hi Ben".to_owned()));
+    let came = wait_update(&mut presenter_rx, 20, presenter_chat_containing("hi Ben"));
+    assert!(came.await, "the presenter never received it");
+    let _ = presenter.send(PresenterCommand::Chat("hi both".to_owned()));
+    assert_eq!(
+        read(&mut second_rx, "hi both").await,
+        ["Ann: hi Ben", "Host: hi both"]
+    );
+    assert_eq!(read(&mut first_rx, "hi both").await, ["Host: hi both"]);
+
+    let _ = presenter.send(PresenterCommand::CloseRoom);
+    let _ = tokio::join!(presenter_task, first_task, second_task);
 }
 
 #[tokio::test]
@@ -571,7 +766,7 @@ async fn synthetic_media_endurance() {
         tokio::select! {
             _ = tick.tick() => {
                 let elapsed = start.elapsed().as_secs();
-                if sink.lock().unwrap().take().is_some() {
+                if sink.take().is_some() {
                     samples += 1;
                     if samples == 1 || elapsed.is_multiple_of(60) {
                         eprintln!("pid={} elapsed={elapsed}s decoded_samples={samples}", std::process::id());
@@ -757,6 +952,145 @@ async fn viewer_resume_expiry_falls_back_to_fresh_authentication() {
     let _ = presenter_task.await;
 }
 
+/// A presenter whose app stopped without a word starts it again, with the same
+/// room. The browser's side of this is in `web/tests/native.spec.ts`: a page
+/// that is loaded again closes the connection first.
+#[tokio::test]
+async fn a_viewer_waits_for_a_presenter_who_goes_away_and_comes_back() {
+    const NAME: &str = "a_viewer_waits_for_a_presenter_who_goes_away_and_comes_back";
+    if headless::ran_in_child(NAME, &[]) {
+        return;
+    }
+
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let room = create_test_room(&base, public_room()).await;
+    let endpoints = server_endpoints(&base).expect("endpoints");
+    let invitation = parse_invitation(&room.viewer_url).expect("parse invitation");
+    let (_gone, _updates, first) =
+        start_presenter(&room, &endpoints, Some(synthetic_source()), true);
+    let (_viewer, mut viewer_rx, viewer_task) = start_viewer(invitation, "Viewer", None);
+    let live = |update: &ViewerUpdate| matches!(update, ViewerUpdate::Phase(ViewerPhase::Live));
+    assert!(
+        wait_update(&mut viewer_rx, 20, live).await,
+        "the viewer did not reach Live before the presenter went away"
+    );
+
+    first.abort();
+    let away = |update: &ViewerUpdate| matches!(update, ViewerUpdate::PresenterConnected(false));
+    assert!(
+        wait_update(&mut viewer_rx, 20, away).await,
+        "the viewer did not hear that the presenter is away"
+    );
+    let (presenter, _updates, second) =
+        start_presenter(&room, &endpoints, Some(synthetic_source()), true);
+    assert!(
+        wait_update(&mut viewer_rx, 20, live).await,
+        "the picture did not come back with the presenter"
+    );
+    let _ = presenter.send(PresenterCommand::CloseRoom);
+    let end = tokio::time::timeout(std::time::Duration::from_secs(20), viewer_task)
+        .await
+        .expect("viewer finished")
+        .expect("viewer task");
+    assert!(matches!(end, Ok(EndReason::RoomClosed)), "{end:?}");
+    let _ = second.await;
+}
+
+/// Before, whoever watched kept the last picture and waited for more of it
+/// until the server gave up on the presenter.
+#[tokio::test]
+async fn whoever_watches_hears_that_sharing_stopped_when_the_presenter_leaves() {
+    const NAME: &str = "whoever_watches_hears_that_sharing_stopped_when_the_presenter_leaves";
+    if headless::ran_in_child(NAME, &[]) {
+        return;
+    }
+
+    let server = spawn_server().await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let room = create_test_room(&base, public_room()).await;
+    let endpoints = server_endpoints(&base).expect("endpoints");
+    let invitation = parse_invitation(&room.viewer_url).expect("parse invitation");
+    let (presenter, _updates, session) =
+        start_presenter(&room, &endpoints, Some(synthetic_source()), true);
+    let (_viewer, mut viewer_rx, _viewer_task) = start_viewer(invitation, "Viewer", None);
+    let shares = |wanted| move |update: &ViewerUpdate| matches!(update, ViewerUpdate::SharingState(now) if *now == wanted);
+    assert!(
+        wait_update(&mut viewer_rx, 20, shares(SharingState::Live)).await,
+        "the viewer did not hear of the share"
+    );
+
+    let _ = presenter.send(PresenterCommand::Leave);
+    assert_eq!(session.await.unwrap().unwrap(), PresenterEnd::Left);
+    assert!(
+        wait_update(&mut viewer_rx, 5, shares(SharingState::Idle)).await,
+        "the viewer still waits for the picture"
+    );
+}
+
+/// Leaving closes nothing. Whoever watches stays for the time that the server
+/// gives. The presenter can come back to them, or close the room from outside.
+#[tokio::test]
+async fn a_room_that_was_left_can_be_run_again_or_closed_from_outside() {
+    const NAME: &str = "a_room_that_was_left_can_be_run_again_or_closed_from_outside";
+    if headless::ran_in_child(NAME, &[]) {
+        return;
+    }
+
+    let server = spawn_server_with(RoomActorConfig {
+        presenter_resume_grace: Duration::seconds(90),
+        ..RoomActorConfig::default()
+    })
+    .await;
+    let base = Url::parse(&server.http_base).expect("url");
+    let room = create_test_room(&base, public_room()).await;
+    let endpoints = server_endpoints(&base).expect("endpoints");
+    let invitation = parse_invitation(&room.viewer_url).expect("parse invitation");
+    let (presenter, mut updates, session) =
+        start_presenter(&room, &endpoints, Some(synthetic_source()), true);
+    // The answer took a moment.
+    let told = |update: &PresenterUpdate| matches!(update, PresenterUpdate::Grace(time) if time.as_secs_f32().round() == 90.0);
+    assert!(
+        wait_update(&mut updates, 10, told).await,
+        "the session did not hear how long the room stays open without it"
+    );
+    let (_viewer, mut viewer_rx, viewer_task) = start_viewer(invitation, "Viewer", None);
+    let live = |update: &ViewerUpdate| matches!(update, ViewerUpdate::Phase(ViewerPhase::Live));
+    assert!(
+        wait_update(&mut viewer_rx, 20, live).await,
+        "the viewer did not reach Live before the presenter left"
+    );
+
+    let _ = presenter.send(PresenterCommand::Leave);
+    assert_eq!(session.await.unwrap().unwrap(), PresenterEnd::Left);
+    let (presenter, mut updates, session) = start_presenter(&room, &endpoints, None, true);
+    let joined = |update: &PresenterUpdate| matches!(update, PresenterUpdate::ViewerJoined { display_name, .. } if display_name.as_deref() == Some("Viewer"));
+    assert!(
+        wait_update(&mut updates, 10, joined).await,
+        "the viewer was gone when the presenter came back"
+    );
+    let _ = presenter.send(PresenterCommand::StartShare(synthetic_source()));
+    assert!(
+        wait_update(&mut viewer_rx, 20, live).await,
+        "the picture did not come back with the presenter"
+    );
+
+    let _ = presenter.send(PresenterCommand::Leave);
+    assert_eq!(session.await.unwrap().unwrap(), PresenterEnd::Left);
+    let secret = SecretString::from(room.presenter_secret.clone());
+    // The second time the server doesn't know the room any more.
+    for _ in 0..2 {
+        let stays = std::time::Duration::from_secs(60);
+        let closed = close_room(&base, room.room_id.clone(), &secret, stays).await;
+        assert!(closed.is_ok(), "{closed:?}");
+    }
+    let end = tokio::time::timeout(std::time::Duration::from_secs(20), viewer_task)
+        .await
+        .expect("viewer finished")
+        .expect("viewer task");
+    assert!(matches!(end, Ok(EndReason::RoomClosed)), "{end:?}");
+}
+
 #[tokio::test]
 async fn friends_only_room_admits_a_proven_friend() {
     if headless::ran_in_child("friends_only_room_admits_a_proven_friend", &[]) {
@@ -865,6 +1199,25 @@ async fn a_close_the_server_never_confirms_is_reported_as_unconfirmed() {
             "a share started while the room was closing"
         );
     }
+}
+
+/// Nobody sees another picture of a closed room. Before, the screen stayed on
+/// for viewers until the server answered, or for ten seconds without it.
+#[tokio::test(start_paused = true)]
+async fn closing_a_room_stops_the_share_without_waiting_for_the_server() {
+    let (commands, mut updates, task) = unreachable_presenter();
+    let _ = commands.send(PresenterCommand::StartShare(synthetic_source()));
+    let _ = commands.send(PresenterCommand::CloseRoom);
+    for sharing in [SharingState::Live, SharingState::Idle] {
+        assert!(
+            wait_update(&mut updates, 5, |update| {
+                matches!(update, PresenterUpdate::SharingState(now) if *now == sharing)
+            })
+            .await,
+            "never became {sharing:?}"
+        );
+    }
+    assert!(!task.is_finished(), "still waits for the server");
 }
 
 /// End-to-end Windows capture loss, through the native presenter's normal

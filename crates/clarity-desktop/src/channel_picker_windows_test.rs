@@ -1,6 +1,6 @@
 //! Windows picker tests. The interactive smoke test addresses only the
 //! common dialog of this process. Never use global input, focus or the clipboard.
-use super::{detached, pick, read};
+use super::{Contents, detached, pick, read};
 use crate::downloads::{Export, save};
 use clarity_protocol::FileKind;
 use std::{
@@ -128,8 +128,8 @@ fn windows_attachment_picker_selects_and_cancels() {
         .unwrap();
     let result = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(20), async {
-            let (selected, ()) = tokio::join!(pick(), choose(Some(&file.0)));
-            let (cancelled, ()) = tokio::join!(pick(), choose(None));
+            let (selected, ()) = tokio::join!(pick(false), choose(Some(&file.0)));
+            let (cancelled, ()) = tokio::join!(pick(false), choose(None));
             (selected, cancelled)
         })
         .await
@@ -138,7 +138,10 @@ fn windows_attachment_picker_selects_and_cancels() {
     let (selected, cancelled) = result.expect("picker did not respond");
     let path = selected.unwrap().expect("selection");
     assert_eq!(path, file.0);
-    assert_eq!(&*read(&path).unwrap().bytes, bytes);
+    let Contents::File { bytes: read, .. } = read(&path).unwrap().contents else {
+        panic!("a picture or a text")
+    };
+    assert_eq!(&*read, bytes);
     assert_eq!(cancelled, Ok(None));
     assert_eq!(std::env::current_dir().unwrap(), cwd);
 }

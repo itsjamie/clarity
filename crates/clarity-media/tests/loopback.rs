@@ -110,6 +110,8 @@ async fn pump_until(
                 PlaybackEvent::IceCandidate { candidate, sdp_m_line_index } => {
                     broadcast.add_remote_candidate(viewer, sdp_m_line_index, &candidate);
                 }
+                PlaybackEvent::ConnectionState(state) => eprintln!("{what}: connection {state:?}"),
+                PlaybackEvent::IceState(state) => eprintln!("{what}: ICE {state:?}"),
                 PlaybackEvent::Ended { reason } => panic!("playback ended: {reason}"),
                 _ => {}
             },
@@ -127,11 +129,9 @@ fn drain() {
     );
 }
 
-/// Whether the most recent decoded frame in `sink` has the given size.
+/// Takes the most recent decoded frame. Whether it has the given size.
 fn frame_size_is(sink: &clarity_media::FrameSink, width: u32, height: u32) -> bool {
-    sink.lock()
-        .expect("frame lock")
-        .as_ref()
+    sink.take()
         .is_some_and(|frame| frame.width == width && frame.height == height)
 }
 
@@ -188,6 +188,83 @@ async fn exchange_chat(
             }
         }
     }
+}
+
+#[tokio::test]
+async fn what_the_host_says_while_a_viewer_connects_reaches_that_viewer_once_and_in_order() {
+    let name = "what_the_host_says_while_a_viewer_connects_reaches_that_viewer_once_and_in_order";
+    if headless::ran_in_child(name, &[]) {
+        return;
+    }
+    let Ok((broadcast, mut broadcast_events)) = Broadcast::start(BroadcastConfig {
+        source: synthetic(),
+        audio: AudioCapture::Disabled,
+        video_codecs: vec![],
+        frame_rate: 30,
+        ice: empty_ice(),
+        force_relay: false,
+        preview_frames: None,
+        capture_ceiling: None,
+    }) else {
+        // A machine without the media runtime cannot run this test.
+        return;
+    };
+    let settings = EncoderSettings {
+        bitrate_kbps: 500,
+        adaptive: false,
+    };
+    broadcast
+        .add_viewer(VIEWER, settings)
+        .expect("viewer branch builds");
+    let said = ["Hi!", "Can you see it?"].map(|text| envelope("Host", text));
+    for text in &said {
+        broadcast.send_chat(text);
+    }
+    let (playback, mut playback_events) = Playback::start(PlaybackConfig {
+        frames: None,
+        native: None,
+        audio_samples: None,
+        ice: empty_ice(),
+        force_relay: false,
+    })
+    .expect("playback starts");
+
+    let last = envelope("Host", "Good.");
+    let mut heard = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while heard.last() != Some(&last) {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => panic!("only heard {heard:?}"),
+            event = broadcast_events.recv() => match event.expect("broadcast stays alive") {
+                BroadcastEvent::Offer { sdp, .. } => {
+                    playback.accept_offer(&sdp).expect("offer applies");
+                }
+                BroadcastEvent::IceCandidate { candidate, sdp_m_line_index, .. } => {
+                    playback.add_remote_candidate(sdp_m_line_index, &candidate);
+                }
+                _ => {}
+            },
+            event = playback_events.recv() => match event.expect("playback stays alive") {
+                PlaybackEvent::Answer { sdp } => {
+                    broadcast.accept_answer(VIEWER, &sdp).expect("answer applies");
+                }
+                PlaybackEvent::IceCandidate { candidate, sdp_m_line_index } => {
+                    broadcast.add_remote_candidate(VIEWER, sdp_m_line_index, &candidate);
+                }
+                PlaybackEvent::Chat { text } => {
+                    heard.push(text);
+                    if heard.len() == said.len() {
+                        broadcast.send_chat(&last);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    assert_eq!(heard, [said[0].clone(), said[1].clone(), last]);
+    drop(playback);
+    drop(broadcast);
+    drain();
 }
 
 #[tokio::test]
@@ -478,7 +555,7 @@ async fn connected_viewer(
         VIEWER,
         stage,
         || {
-            if let Some(frame) = sink.lock().unwrap().take() {
+            if let Some(frame) = sink.take() {
                 assert_eq!((frame.width, frame.height), (320, 240));
                 frames += 1;
             }
@@ -495,14 +572,19 @@ async fn connected_viewer(
 /// exactly as the session layer does when an ICE restart fails to recover.
 #[tokio::test]
 async fn rebuilt_viewer_reconnects_and_flows() {
-    if headless::ran_in_child("rebuilt_viewer_reconnects_and_flows", &[]) {
+    // Exercise the rebuild with the same local transport and baseline decoder
+    // on both connections, independent of host interfaces and codec ranking.
+    if headless::ran_in_child(
+        "rebuilt_viewer_reconnects_and_flows",
+        &[("CLARITY_LOCAL_MEDIA", "1")],
+    ) {
         return;
     }
 
     let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
         audio: AudioCapture::Disabled,
-        video_codecs: vec![],
+        video_codecs: vec![VideoCodecId::Vp8],
         frame_rate: 30,
         ice: empty_ice(),
         force_relay: false,
@@ -585,7 +667,7 @@ async fn decoded_frames_reach_the_frame_sink() {
         )
         .expect("viewer branch builds");
 
-    let sink: clarity_media::FrameSink = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink: clarity_media::FrameSink = Default::default();
     let (playback, mut playback_events) = Playback::start(PlaybackConfig {
         frames: Some(sink.clone()),
         native: None,
@@ -607,7 +689,7 @@ async fn decoded_frames_reach_the_frame_sink() {
     // A decoded frame should land in the sink shortly after media flows.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let frame = loop {
-        if let Some(frame) = sink.lock().expect("frame lock").clone() {
+        if let Some(frame) = sink.take() {
             break frame;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -698,7 +780,7 @@ async fn presenter_preview_frames_reach_the_sink() {
         return;
     }
 
-    let preview: clarity_media::FrameSink = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let preview: clarity_media::FrameSink = Default::default();
     let (_broadcast, _events) = match Broadcast::start(BroadcastConfig {
         source: synthetic(),
         audio: AudioCapture::Disabled,
@@ -719,7 +801,7 @@ async fn presenter_preview_frames_reach_the_sink() {
     let mut frame = None;
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        frame = preview.lock().expect("preview lock").clone();
+        frame = preview.take();
         if frame.is_some() {
             break;
         }
@@ -738,6 +820,100 @@ async fn presenter_preview_frames_reach_the_sink() {
 
     drop(_broadcast);
     drain();
+}
+
+/// A viewer who looks away hears everything, and nothing is decoded that
+/// nobody sees. The picture is back at once when they look again.
+#[tokio::test]
+async fn a_room_that_nobody_looks_at_is_heard_but_not_decoded() {
+    if headless::ran_in_child("a_room_that_nobody_looks_at_is_heard_but_not_decoded", &[]) {
+        return;
+    }
+    let mut rooms = tokio::task::JoinSet::new();
+    let all = clarity_media::video_codec_inventory().into_iter();
+    for codec in all.filter(|codec| codec.available) {
+        rooms.spawn(looks_away_and_back(codec.codec));
+    }
+    rooms.join_all().await;
+    drain();
+}
+
+async fn looks_away_and_back(codec: clarity_media::VideoCodecId) {
+    let (broadcast, mut broadcast_events) = match Broadcast::start(BroadcastConfig {
+        source: synthetic(),
+        audio: AudioCapture::SystemMix,
+        video_codecs: vec![codec],
+        frame_rate: 15,
+        ice: empty_ice(),
+        force_relay: false,
+        preview_frames: None,
+        capture_ceiling: None,
+    }) {
+        Ok(started) => started,
+        Err(_) => return,
+    };
+    let settings = EncoderSettings {
+        bitrate_kbps: 500,
+        adaptive: false,
+    };
+    broadcast
+        .add_viewer(VIEWER, settings)
+        .expect("viewer branch builds");
+    let sink = clarity_media::FrameSink::default();
+    let (playback, mut playback_events) = Playback::start(PlaybackConfig {
+        frames: Some(sink.clone()),
+        native: None,
+        audio_samples: None,
+        ice: empty_ice(),
+        force_relay: false,
+    })
+    .expect("playback starts");
+    pump_until(
+        &broadcast,
+        &mut broadcast_events,
+        &playback,
+        &mut playback_events,
+        VIEWER,
+        "a picture",
+        || frame_size_is(&sink, 320, 240),
+    )
+    .await;
+
+    // Three reports of a stream that still comes and that nobody looks at.
+    let mut heard = Vec::new();
+    while heard.len() < 3 {
+        let event = tokio::time::timeout(Duration::from_secs(20), playback_events.recv());
+        match event.await.expect("reports go on").expect("playback") {
+            PlaybackEvent::Stats(stats)
+                if stats.frames_per_second.is_none()
+                    && stats.bitrate_kbps.is_some_and(|rate| rate > 0) =>
+            {
+                heard.push(stats.audio.decoded_buffers.expect("there is sound"));
+                // The decoder is empty by now. Another frame would take the place of this one.
+                if heard.len() == 2 {
+                    sink.put(clarity_media::VideoFrame {
+                        width: 1,
+                        height: 1,
+                        data: vec![0; 4].into(),
+                    });
+                }
+            }
+            PlaybackEvent::Ended { reason } => panic!("playback ended: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(heard.is_sorted_by(|a, b| a < b), "sound goes on: {heard:?}");
+    assert!(frame_size_is(&sink, 1, 1), "{codec:?} was decoded unseen");
+
+    let looked = std::time::Instant::now();
+    while !frame_size_is(&sink, 320, 240) {
+        assert!(looked.elapsed() < Duration::from_secs(5), "{codec:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    eprintln!("{codec:?} is back after {:?}", looked.elapsed());
+
+    broadcast.close();
+    playback.close();
 }
 
 /// A presenter-driven ICE restart renegotiates the transport in place: the
@@ -883,7 +1059,7 @@ async fn replace_source_swaps_mid_stream() {
             },
         )
         .expect("viewer branch builds");
-    let sink: clarity_media::FrameSink = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink: clarity_media::FrameSink = Default::default();
     let (playback, mut playback_events) = Playback::start(PlaybackConfig {
         frames: Some(sink.clone()),
         native: None,
@@ -970,7 +1146,7 @@ async fn idle_then_replace_source_resumes_on_the_same_connection() {
             },
         )
         .expect("viewer branch builds");
-    let sink: clarity_media::FrameSink = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink: clarity_media::FrameSink = Default::default();
     let (playback, mut playback_events) = Playback::start(PlaybackConfig {
         frames: Some(sink.clone()),
         native: None,
@@ -1063,7 +1239,7 @@ async fn audio_head_follows_the_source_out_of_idle() {
             },
         )
         .expect("viewer branch builds");
-    let sink: clarity_media::FrameSink = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink: clarity_media::FrameSink = Default::default();
     let (playback, mut playback_events) = Playback::start(PlaybackConfig {
         frames: Some(sink.clone()),
         native: None,

@@ -278,6 +278,11 @@
           "expr": "clarity_voice_control_up",
           "refId": "D",
           "legendFormat": "Voice control up (1 = healthy)"
+        },
+        {
+          "expr": "clarity_group_media_transfers",
+          "refId": "E",
+          "legendFormat": "Voice message and video transfers"
         }
       ]
     },
@@ -325,6 +330,11 @@
           "expr": "increase(clarity_group_voice_unconfirmed_evictions_total[5m])",
           "refId": "F",
           "legendFormat": "Unconfirmed voice removals"
+        },
+        {
+          "expr": "increase(clarity_group_media_busy_total[5m])",
+          "refId": "G",
+          "legendFormat": "Busy voice message and video transfers"
         }
       ]
     },

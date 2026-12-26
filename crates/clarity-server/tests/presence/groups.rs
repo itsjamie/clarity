@@ -1,8 +1,16 @@
 use super::*;
 #[path = "attachments.rs"]
 mod attachments;
+#[path = "gifs.rs"]
+mod gifs;
 #[path = "group_load.rs"]
 mod group_load;
+#[path = "links.rs"]
+mod links;
+#[path = "profiles.rs"]
+mod profiles;
+#[path = "reactions.rs"]
+mod reactions;
 use clarity_protocol::{
     GroupCommand as Cmd, GroupError, GroupReply, GroupRequest, GroupResponse, GroupResult,
     GroupSnapshot, IDENTITY_CONTEXT_GROUPS,
@@ -17,6 +25,15 @@ async fn start_configured(
     creator: &Identity,
     configure: impl FnOnce(&mut AppConfig),
 ) -> (TestServer, AppState) {
+    start_with_gifs(path, creator, configure, "off").await
+}
+
+async fn start_with_gifs(
+    path: &std::path::Path,
+    creator: &Identity,
+    configure: impl FnOnce(&mut AppConfig),
+    gifs: &str,
+) -> (TestServer, AppState) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let mut config = test_config(address);
@@ -26,6 +43,8 @@ async fn start_configured(
             path,
             creator.key_pair.public_key().as_ref().try_into().unwrap(),
         )
+        .unwrap()
+        .with_gifs(gifs)
         .unwrap();
     let app = build_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -48,12 +67,27 @@ async fn hello_with_query(
     context: &str,
     query: &str,
 ) -> ClientWebSocket {
+    hello_with(server, identity, context, query, false).await
+}
+
+async fn hello_with(
+    server: &TestServer,
+    identity: &Identity,
+    context: &str,
+    query: &str,
+    alerts: bool,
+) -> ClientWebSocket {
     let mut request = format!("ws://{}/api/v1/groups{query}", server.host())
         .into_client_request()
         .unwrap();
     request
         .headers_mut()
         .insert("origin", server.base_url.parse().unwrap());
+    if alerts {
+        request
+            .headers_mut()
+            .insert("x-clarity-alerts", "1".parse().unwrap());
+    }
     let mut socket = connect_async(request).await.unwrap().0;
     let PresenceServerMessage::Challenge { nonce, .. } = recv(&mut socket).await else {
         panic!()
@@ -122,6 +156,20 @@ async fn list(socket: &mut ClientWebSocket) -> Vec<GroupSnapshot> {
         panic!()
     };
     groups
+}
+
+/// A reply without the numbers that belong to one connection.
+fn unnumbered(mut reply: GroupReply) -> GroupReply {
+    match &mut reply {
+        GroupReply::Snapshot { groups } => {
+            for channel in groups.iter_mut().flat_map(|group| &mut group.channels) {
+                channel.activity = None;
+            }
+        }
+        GroupReply::Messages { activity, .. } => *activity = None,
+        _ => {}
+    }
+    reply
 }
 
 #[tokio::test]
@@ -318,6 +366,7 @@ async fn a_personal_block_hides_existing_sessions_and_survives_group_deletion_an
     wait_presence(&mut b, |f| f.online).await;
     let expected = GroupReply::Blocks {
         codes: vec![friend.code()],
+        names: Some(vec![]),
     };
     assert_eq!(
         run(
@@ -400,7 +449,7 @@ async fn device_grants_survive_restart_but_revocation_stops_open_and_new_connect
     )
     .await
     .unwrap();
-    let before = run(&mut primary, Cmd::List).await.unwrap();
+    let before = unnumbered(run(&mut primary, Cmd::List).await.unwrap());
     assert_eq!(
         run_as(&mut secondary, Cmd::List, acting_for.clone()).await,
         Err(GroupError::Forbidden)
@@ -413,12 +462,8 @@ async fn device_grants_survive_restart_but_revocation_stops_open_and_new_connect
     )
     .await
     .unwrap();
-    assert_eq!(
-        run_as(&mut secondary, Cmd::List, acting_for.clone())
-            .await
-            .unwrap(),
-        before
-    );
+    let linked = run_as(&mut secondary, Cmd::List, acting_for.clone()).await;
+    assert_eq!(unnumbered(linked.unwrap()), before);
     assert!(list(&mut secondary).await.is_empty());
     state.lifecycle.stop();
     state.shutdown_presence().await;
@@ -427,12 +472,8 @@ async fn device_grants_survive_restart_but_revocation_stops_open_and_new_connect
     let (server, state) = start(&db, &owner).await;
     let mut primary = login(&server, &owner).await;
     let mut secondary = login(&server, &laptop).await;
-    assert_eq!(
-        run_as(&mut secondary, Cmd::List, acting_for.clone())
-            .await
-            .unwrap(),
-        before
-    );
+    let linked = run_as(&mut secondary, Cmd::List, acting_for.clone()).await;
+    assert_eq!(unnumbered(linked.unwrap()), before);
     assert_eq!(
         run_as(&mut secondary, Cmd::ListDevices, acting_for.clone()).await,
         Err(GroupError::Forbidden)
@@ -454,7 +495,8 @@ async fn device_grants_survive_restart_but_revocation_stops_open_and_new_connect
         run_as(&mut login(&server, &laptop).await, Cmd::List, acting_for).await,
         Err(GroupError::Forbidden)
     );
-    assert_eq!(run(&mut primary, Cmd::List).await.unwrap(), before);
+    let after = run(&mut primary, Cmd::List).await.unwrap();
+    assert_eq!(unnumbered(after), before);
     state.lifecycle.stop();
     state.shutdown_presence().await;
     std::fs::remove_file(db).unwrap();
@@ -516,7 +558,7 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
         body: "offline delivery".into(),
         nonce: uuid::Uuid::new_v4().to_string(),
     };
-    let sent = run(&mut a, post.clone()).await.unwrap();
+    let sent = unnumbered(run(&mut a, post.clone()).await.unwrap());
     state.lifecycle.stop();
     state.shutdown_presence().await;
     drop((a, server, state));
@@ -531,14 +573,17 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
         .find(|c| c.id == channel_id)
         .unwrap()
         .unread = Some(1);
-    assert_eq!(list(&mut b).await, expected);
-    assert_eq!(run(&mut a, post).await.unwrap(), sent);
+    assert_eq!(
+        unnumbered(run(&mut b, Cmd::List).await.unwrap()),
+        unnumbered(GroupReply::Snapshot { groups: expected })
+    );
+    assert_eq!(unnumbered(run(&mut a, post).await.unwrap()), sent);
     let history = Cmd::History {
         group_id: group_id.clone(),
         channel_id: channel_id.clone(),
         before: None,
     };
-    let received = run(&mut b, history.clone()).await.unwrap();
+    let received = unnumbered(run(&mut b, history.clone()).await.unwrap());
     let mut c = login(&server, &linked).await;
     assert_eq!(
         run_as(&mut c, history.clone(), Some(member.public_key_b64()))
@@ -566,7 +611,10 @@ async fn restart_preserves_membership_and_live_socket_loses_access_after_ban() {
     run_as(&mut c, mark.clone(), Some(member.public_key_b64()))
         .await
         .unwrap();
-    assert_eq!(list(&mut b).await, before);
+    assert_eq!(
+        unnumbered(run(&mut b, Cmd::List).await.unwrap()),
+        unnumbered(GroupReply::Snapshot { groups: before })
+    );
     assert!(
         matches!(run(&mut b,history.clone()).await.unwrap(),GroupReply::Messages{messages,..} if messages[0].unread==Some(false))
     );

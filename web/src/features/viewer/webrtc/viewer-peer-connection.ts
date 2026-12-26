@@ -2,7 +2,9 @@ import type { StageSignal, ChatMessage, ClientMessage, IceConfiguration } from '
 import { PROTOCOL_VERSION } from '@/config/environment';
 import {
   CHAT_CHANNEL_LABEL,
+  CHAT_MAX_BUFFERED_BYTES,
   CHAT_MAX_QUEUED_MESSAGES,
+  chatPayloadBytes,
   decodeChatMessage,
   encodeChatMessage,
   trySendChatPayload,
@@ -21,6 +23,7 @@ interface ViewerPeerConnectionOptions {
   ) => void;
   onStream: (stream: MediaStream) => void;
   onMetrics: (metrics: WebRtcMetrics) => void;
+  /** `closed` only when the browser closed the connection, never for `close()`. */
   onState: (connection: RTCPeerConnectionState, ice: RTCIceConnectionState) => void;
   onMarker?: (marker: Extract<StageSignal, {kind: 'marker'}>) => void;
   onChat: (message: ChatMessage) => void;
@@ -37,6 +40,8 @@ export class ViewerPeerConnection {
   #stream = new MediaStream();
   #chat: RTCDataChannel | null = null;
   #queuedChat: string[] = [];
+  /** The presenter keeps this per connection, so each new one is asked again. */
+  #reducedVideo = false;
 
   public constructor(options: ViewerPeerConnectionOptions) {
     this.#options = options;
@@ -106,9 +111,18 @@ export class ViewerPeerConnection {
     }
   }
 
-  /** Sends a chat envelope; queued until the presenter's channel opens. */
-  public sendChat(message: ChatMessage): void {
-    this.#send(encodeChatMessage(message));
+  /**
+   * Sends a chat envelope, or queues it until the presenter's channel opens.
+   * Returns `false` when neither has room for it, so nothing is lost silently.
+   */
+  public sendChat(message: ChatMessage): boolean {
+    return this.#send(encodeChatMessage(message));
+  }
+
+  /** Asks the presenter for a smaller picture, or for the best one again. */
+  public limitVideo(reduced: boolean): void {
+    this.#reducedVideo = reduced;
+    this.signal({ kind: 'videoLimit', reduced });
   }
 
   public signal(signal: Exclude<StageSignal, { kind: 'marker' }>): void {
@@ -116,13 +130,18 @@ export class ViewerPeerConnection {
     this.#send(JSON.stringify(signal));
   }
 
-  #send(payload: string): void {
-    if (this.#chat?.readyState === 'open') {
-      trySendChatPayload(this.#chat, payload);
-    } else {
-      if (this.#queuedChat.length >= CHAT_MAX_QUEUED_MESSAGES) this.#queuedChat.shift();
-      this.#queuedChat.push(payload);
+  #send(payload: string): boolean {
+    if (this.#chat?.readyState === 'open') return trySendChatPayload(this.#chat, payload);
+    // The queue never outgrows what an open channel takes at once.
+    const queuedBytes = this.#queuedChat.reduce((sum, queued) => sum + chatPayloadBytes(queued), 0);
+    if (
+      this.#queuedChat.length >= CHAT_MAX_QUEUED_MESSAGES ||
+      queuedBytes + chatPayloadBytes(payload) > CHAT_MAX_BUFFERED_BYTES
+    ) {
+      return false;
     }
+    this.#queuedChat.push(payload);
+    return true;
   }
 
   public close(): void {
@@ -147,6 +166,7 @@ export class ViewerPeerConnection {
       connection.ondatachannel = null;
       connection.onconnectionstatechange = null;
       connection.oniceconnectionstatechange = null;
+      connection.onsignalingstatechange = null;
       connection.close();
     }
     this.#connection = null;
@@ -165,15 +185,20 @@ export class ViewerPeerConnection {
     connection.onicecandidate = ({ candidate }) => {
       if (!candidate) return;
       const value = candidate.toJSON();
-      this.#options.sendSignal({
-        type: 'signal:ice-candidate',
-        protocolVersion: PROTOCOL_VERSION,
-        requestId: crypto.randomUUID(),
-        destinationPeerId: presenterPeerId,
-        candidate: value.candidate ?? '',
-        sdpMid: value.sdpMid ?? null,
-        sdpMLineIndex: value.sdpMLineIndex ?? null,
-      });
+      try {
+        this.#options.sendSignal({
+          type: 'signal:ice-candidate',
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: crypto.randomUUID(),
+          destinationPeerId: presenterPeerId,
+          candidate: value.candidate ?? '',
+          sdpMid: value.sdpMid ?? null,
+          sdpMLineIndex: value.sdpMLineIndex ?? null,
+        });
+      } catch {
+        // The server is out of reach. If the connection needed this candidate it fails, and the
+        // presenter's side restarts it.
+      }
     };
     connection.ontrack = ({ track }) => this.#adoptTrack(track);
     connection.ondatachannel = ({ channel }) => {
@@ -184,6 +209,11 @@ export class ViewerPeerConnection {
       this.#options.onState(connection.connectionState, connection.iceConnectionState);
     connection.onconnectionstatechange = emitState;
     connection.oniceconnectionstatechange = emitState;
+    // The only event of a connection that the browser closes itself, which
+    // Chrome does when the computer goes to sleep.
+    connection.onsignalingstatechange = () => {
+      if (connection.signalingState === 'closed') emitState();
+    };
     this.#stats = new WebRtcStatsCollector(connection, 'inbound', this.#options.onMetrics);
     this.#stats.start();
     this.#connection = connection;
@@ -233,6 +263,7 @@ export class ViewerPeerConnection {
     };
     const flush = () => {
       for (const payload of this.#queuedChat.splice(0)) trySendChatPayload(channel, payload);
+      if (this.#reducedVideo) this.signal({ kind: 'videoLimit', reduced: true });
     };
     if (channel.readyState === 'open') {
       flush();

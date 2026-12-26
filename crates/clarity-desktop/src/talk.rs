@@ -1,5 +1,6 @@
-//! A shortcut belongs to the call which enabled it.
+//! Push to talk. The choice is a setting, and every call listens for its key itself.
 use clarity_client::voice::{VoicePress, VoiceRelease, voice_press};
+use clarity_identity::TalkKey;
 
 /// Idle accepts only a fresh F8 down while the app has focus. Holding
 /// owns the release guard until key-up, focus loss, a modal or shutdown.
@@ -39,6 +40,11 @@ impl<T> Key<T> {
             (_, Stroke::Cancel | Stroke::Press(_)) => false,
         }
     }
+
+    fn cancelled(mut self) -> Self {
+        self.transition(Stroke::Cancel);
+        self
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -49,12 +55,21 @@ use crate::talk_windows::GlobalTalk;
 #[cfg(target_os = "linux")]
 use portal::GlobalTalk;
 
-/// Manual is the default for each session. Enabling selects Window.
-/// Global requires opt-in and a Windows registration or Linux portal grant.
-/// A dialog cancels a global hold but keeps the shortcut.
-/// A lost global listener falls back to a focused binding with a warning
-/// and requires key-up because a global press may still be held.
-/// Leaving or turning off drops all guards and registrations.
+/// How the microphone of this call opens. It follows the setting, also while
+/// the call goes on.
+///
+/// - Manual: with a click.
+/// - Window: while F8 is held and Clarity has the focus.
+/// - Global: while the key is held, whatever has the focus. It has a Windows
+///   registration or a Linux portal grant.
+/// - Unavailable: like Window, for somebody who chose Global. The system
+///   refused the shortcut or took it back.
+///
+/// A dialog, a lost connection and deafening cancel a hold and keep the
+/// shortcut, so every press after that is a new one. Whoever leaves Global
+/// with the key down has to let go of it first: its repeats would look like a
+/// new press. Leaving the call or turning it off drops all guards and
+/// registrations. No terminal state.
 #[derive(Default)]
 pub(super) enum Talk {
     #[default]
@@ -66,41 +81,63 @@ pub(super) enum Talk {
     Unavailable(Key<VoiceRelease>),
 }
 
-/// Turning on starts Window. Turning off, from any state, returns to
-/// Manual. An interruption or giving up the global shortcut leaves Window
-/// waiting for a release. The rest applies only while enabled.
+/// What happens to [`Talk`]. `down` says that a shortcut may still hold the key
+/// down.
 enum Change {
-    On,
     Off,
-    Interrupt,
+    Window {
+        down: bool,
+    },
     #[cfg(any(windows, target_os = "linux"))]
     Started(GlobalTalk),
-    /// Registration failed, so no global press can be held.
+    /// There is no shortcut, or not any more.
     #[cfg(any(windows, target_os = "linux"))]
-    Refused,
-    /// The listener ended. A global press may still be held.
-    #[cfg(any(windows, target_os = "linux"))]
-    Lost,
+    Refused {
+        down: bool,
+    },
+    /// The connection is lost, and with it what was being said.
+    Interrupt,
 }
 
 impl Talk {
     fn transition(&mut self, change: Change) {
-        *self = match (&*self, change) {
-            (Self::Manual, Change::On) => Self::Window(Key::Idle),
+        *self = match (std::mem::take(self), change) {
             (_, Change::Off) => Self::Manual,
-            (Self::Manual, _) | (_, Change::On) => return,
-            (_, Change::Interrupt) => Self::Window(Key::AwaitRelease),
+            (now, Change::Window { down }) => Self::Window(now.key(down)),
             #[cfg(any(windows, target_os = "linux"))]
             (_, Change::Started(listener)) => Self::Global(listener),
             #[cfg(any(windows, target_os = "linux"))]
-            (_, Change::Refused) => Self::Unavailable(Key::Idle),
+            (now, Change::Refused { down }) => Self::Unavailable(now.key(down)),
+            (Self::Window(key), Change::Interrupt) => Self::Window(key.cancelled()),
             #[cfg(any(windows, target_os = "linux"))]
-            (_, Change::Lost) => Self::Unavailable(Key::AwaitRelease),
+            (Self::Unavailable(key), Change::Interrupt) => Self::Unavailable(key.cancelled()),
+            // The next poll ends the hold of a shortcut, because nothing is
+            // allowed while the connection is lost.
+            (now, Change::Interrupt) => now,
         };
     }
 
-    /// Release any live key, including queued global presses. Re-arming
-    /// after transport loss requires a focused release or explicit opt-in.
+    /// The key of the window as it goes on from here.
+    fn key(self, down: bool) -> Key<VoiceRelease> {
+        match self {
+            Self::Window(key) => key,
+            #[cfg(any(windows, target_os = "linux"))]
+            Self::Unavailable(key) => key,
+            _ if down => Key::AwaitRelease,
+            _ => Key::Idle,
+        }
+    }
+
+    /// Whether a shortcut may hold the key down.
+    fn down(&self) -> bool {
+        match self {
+            #[cfg(any(windows, target_os = "linux"))]
+            Self::Global(listener) => listener.is_down(),
+            _ => false,
+        }
+    }
+
+    /// Lets go of the key. The shortcut stays.
     pub(super) fn interrupt(&mut self) {
         self.transition(Change::Interrupt);
     }
@@ -120,7 +157,8 @@ impl Talk {
                 if let Ok(press) = listener.poll(ctx, allowed) {
                     return press;
                 }
-                self.transition(Change::Lost);
+                let down = listener.is_down();
+                self.transition(Change::Refused { down });
                 return None;
             }
         };
@@ -173,47 +211,98 @@ impl Talk {
         None
     }
 
-    pub(super) fn controls(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let _ = rt;
-        let mut enabled = self.enabled();
-        ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut enabled, "Push to talk").changed() {
-                self.transition(if enabled { Change::On } else { Change::Off });
-            }
-            if !enabled {
-                return;
-            }
+    /// Does what the setting says. Without `helper` there is nobody to ask for
+    /// a shortcut.
+    pub(super) fn choose(
+        &mut self,
+        choice: TalkKey,
+        helper: Option<(&tokio::runtime::Handle, &egui::Context)>,
+    ) {
+        let down = self.down();
+        self.transition(match choice {
+            TalkKey::Off => Change::Off,
             #[cfg(any(windows, target_os = "linux"))]
-            {
-                let mut global = matches!(self, Self::Global(_));
-                if ui.checkbox(&mut global, GlobalTalk::LABEL).changed() {
-                    self.transition(if global {
-                        GlobalTalk::start(ui.ctx().clone(), rt)
-                            .map_or(Change::Refused, Change::Started)
-                    } else {
-                        Change::Interrupt
-                    });
-                }
-                if let Self::Global(listener) = self {
-                    ui.small(listener.hint());
-                    return;
-                }
-                if matches!(self, Self::Unavailable(_)) {
-                    ui.small("Global shortcut unavailable. Check permissions or conflicts and try again.");
-                }
-            }
-            let key = match self {
-                Self::Window(key) => key,
-                #[cfg(any(windows, target_os = "linux"))]
-                Self::Unavailable(key) => key,
-                _ => return,
-            };
-            if matches!(key, Key::AwaitRelease) {
-                ui.small("Release F8 here before talking again.");
-            }
-            ui.small("Hold F8 while Clarity has focus.");
+            TalkKey::Anywhere => helper
+                .and_then(|(rt, ctx)| GlobalTalk::start(ctx.clone(), rt).ok())
+                .map_or(Change::Refused { down }, Change::Started),
+            _ => Change::Window { down },
         });
+    }
+
+    pub(super) fn state(&self) -> PushToTalk {
+        let stuck = |key: &Key<VoiceRelease>| matches!(key, Key::AwaitRelease);
+        match self {
+            Self::Manual => PushToTalk::Off,
+            Self::Window(key) => PushToTalk::InApp { stuck: stuck(key) },
+            #[cfg(any(windows, target_os = "linux"))]
+            Self::Global(listener) => PushToTalk::Anywhere(listener.hint()),
+            #[cfg(any(windows, target_os = "linux"))]
+            Self::Unavailable(key) => PushToTalk::Refused { stuck: stuck(key) },
+        }
+    }
+}
+
+/// Push to talk in a call, as pages show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PushToTalk {
+    #[default]
+    Off,
+    /// F8 works while Clarity is in front. Stuck until a key that went down
+    /// too early comes up again.
+    InApp { stuck: bool },
+    /// It works in every app. The system says with which key.
+    Anywhere(String),
+    /// The system said no, so it works like `InApp`.
+    Refused { stuck: bool },
+}
+
+impl PushToTalk {
+    /// What to do now, in a few words.
+    pub fn hint(&self) -> String {
+        match self {
+            Self::Off => "Hold a key to talk".into(),
+            Self::InApp { stuck: true } | Self::Refused { stuck: true } => {
+                "Let go of F8 first".into()
+            }
+            Self::InApp { .. } => "Hold F8 to talk".into(),
+            // They count on it in every app, and that is not so.
+            Self::Refused { .. } => "Hold F8 in Clarity Share to talk".into(),
+            Self::Anywhere(hint) => hint.clone(),
+        }
+    }
+
+    /// The two switches of the setting, each drawn by `row` with its title, a
+    /// sentence and whether it is on. `row` returns the new value of one that was
+    /// used. What the key does in a running call decides what the second one says.
+    pub fn switches(
+        &self,
+        choice: &mut TalkKey,
+        mut row: impl FnMut(&'static str, &'static str, bool) -> Option<bool>,
+    ) {
+        let on = *choice != TalkKey::Off;
+        let about = match *choice {
+            // The system says which one.
+            TalkKey::Anywhere if cfg!(target_os = "linux") => {
+                "Your microphone is open only while you hold the shortcut."
+            }
+            _ => "Your microphone is open only while you hold F8.",
+        };
+        if let Some(on) = row("Push to talk", about, on) {
+            *choice = if on { TalkKey::InApp } else { TalkKey::Off };
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if on {
+            let about = match self {
+                Self::Refused { .. } => GlobalTalk::REFUSED,
+                _ => GlobalTalk::ABOUT,
+            };
+            if let Some(on) = row(GlobalTalk::LABEL, about, *choice == TalkKey::Anywhere) {
+                *choice = match on {
+                    true => TalkKey::Anywhere,
+                    false => TalkKey::InApp,
+                };
+            }
+        }
     }
 }
 
@@ -301,9 +390,16 @@ mod tests {
         let (_next, press) = voice_press();
         tx.send(press).unwrap();
         assert!(talk.poll(&ctx, true).unwrap().is_held());
+        // Nor does it outlive a connection that is lost.
+        let (_third, press) = voice_press();
+        tx.send(press).unwrap();
+        talk.interrupt();
+        assert!(talk.poll(&ctx, false).is_none());
+        assert!(talk.poll(&ctx, true).is_none());
+        assert!(matches!(talk, Talk::Global(_)));
         drop(tx);
         assert!(talk.poll(&ctx, true).is_none());
-        assert!(matches!(talk, Talk::Unavailable(Key::AwaitRelease)));
+        assert!(matches!(talk, Talk::Unavailable(_)));
     }
 
     #[test]
@@ -370,14 +466,20 @@ mod tests {
     }
 
     #[test]
-    fn turning_on_and_off_or_interrupting_picks_the_key_state() {
+    fn after_a_lost_connection_the_next_press_counts_unless_the_key_was_down() {
         let mut talk = Talk::Manual;
         talk.transition(Change::Interrupt);
         assert!(matches!(talk, Talk::Manual));
-        talk.transition(Change::On);
-        assert!(matches!(talk, Talk::Window(Key::Idle)));
+        talk.transition(Change::Window { down: false });
         talk.transition(Change::Interrupt);
-        talk.transition(Change::On);
+        assert!(matches!(talk, Talk::Window(Key::Idle)));
+        assert_eq!(talk.state().hint(), "Hold F8 to talk");
+        talk = Talk::Window(Key::Holding(voice_press().0));
+        talk.transition(Change::Interrupt);
+        assert!(matches!(talk, Talk::Window(Key::AwaitRelease)));
+        assert_eq!(talk.state().hint(), "Let go of F8 first");
+        // The same choice once more forgets nothing.
+        talk.transition(Change::Window { down: false });
         assert!(matches!(talk, Talk::Window(Key::AwaitRelease)));
         talk.transition(Change::Off);
         assert!(matches!(talk, Talk::Manual));
@@ -385,33 +487,89 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    fn a_refused_global_shortcut_needs_no_release_but_a_lost_one_does() {
+    fn without_a_shortcut_the_key_goes_on_in_the_window() {
         let mut talk = Talk::Manual;
-        for change in [Change::Refused, Change::Lost] {
-            talk.transition(change);
-            assert!(matches!(talk, Talk::Manual));
-        }
-        talk.transition(Change::On);
-        talk.transition(Change::Refused);
+        talk.transition(Change::Refused { down: false });
         assert!(matches!(talk, Talk::Unavailable(Key::Idle)));
-        talk.transition(Change::Lost);
+        assert_eq!(talk.state().hint(), "Hold F8 in Clarity Share to talk");
+        talk = Talk::Window(Key::Holding(voice_press().0));
+        talk.transition(Change::Refused { down: false });
+        assert!(matches!(talk, Talk::Unavailable(Key::Holding(_))));
+        talk.transition(Change::Interrupt);
         assert!(matches!(talk, Talk::Unavailable(Key::AwaitRelease)));
-        talk.transition(Change::Off);
-        assert!(matches!(talk, Talk::Manual));
+        talk.transition(Change::Window { down: false });
+        assert!(matches!(talk, Talk::Window(Key::AwaitRelease)));
     }
 
     #[cfg(windows)]
     #[test]
-    fn a_started_global_shortcut_replaces_the_window_key_until_given_up() {
+    fn a_shortcut_stays_until_another_choice_and_its_key_has_to_come_up() {
         let listener = || GlobalTalk::with_presses(std::sync::mpsc::sync_channel(1).1);
+        for before in [Talk::Manual, Talk::Window(Key::AwaitRelease)] {
+            let mut talk = before;
+            talk.transition(Change::Started(listener()));
+            talk.transition(Change::Interrupt);
+            assert!(matches!(talk, Talk::Global(_)));
+        }
+        for (down, idle) in [(true, false), (false, true)] {
+            for change in [Change::Window { down }, Change::Refused { down }] {
+                let mut talk = Talk::Global(listener());
+                talk.transition(change);
+                let (Talk::Window(key) | Talk::Unavailable(key)) = talk else {
+                    panic!("the window listens now");
+                };
+                assert_eq!(matches!(key, Key::Idle), idle);
+                assert_eq!(matches!(key, Key::AwaitRelease), down);
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_listens_as_the_setting_says() {
         let mut talk = Talk::Manual;
-        talk.transition(Change::Started(listener()));
-        assert!(matches!(talk, Talk::Manual));
-        talk.transition(Change::On);
-        talk.transition(Change::Started(listener()));
-        assert!(matches!(talk, Talk::Global(_)));
-        talk.transition(Change::Interrupt);
-        assert!(matches!(talk, Talk::Window(Key::AwaitRelease)));
+        // Nobody can ask for a shortcut here, so none is registered.
+        for (choice, enabled) in [
+            (TalkKey::InApp, true),
+            (TalkKey::Anywhere, true),
+            (TalkKey::Off, false),
+        ] {
+            talk.choose(choice, None);
+            assert_eq!(talk.enabled(), enabled);
+        }
+        talk.choose(TalkKey::InApp, None);
+        assert!(talk.state() == PushToTalk::InApp { stuck: false });
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            talk.choose(TalkKey::Anywhere, None);
+            assert!(talk.state() == PushToTalk::Refused { stuck: false });
+        }
+    }
+
+    #[test]
+    fn the_second_switch_needs_the_first_and_says_when_the_system_refuses() {
+        let press = |now: PushToTalk, mut choice, title: &str| {
+            let mut rows = Vec::new();
+            now.switches(&mut choice, |row, about, on| {
+                rows.push((row, about, on));
+                (row == title).then_some(!on)
+            });
+            (rows, choice)
+        };
+        let (rows, choice) = press(PushToTalk::Off, TalkKey::Off, "Push to talk");
+        assert_eq!((rows.len(), rows[0].2, choice), (1, false, TalkKey::InApp));
+        let (rows, choice) = press(PushToTalk::Off, TalkKey::Anywhere, "Push to talk");
+        assert_eq!((rows[0].2, choice), (true, TalkKey::Off));
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let every = GlobalTalk::LABEL;
+            let (rows, choice) = press(PushToTalk::Off, TalkKey::InApp, every);
+            assert_eq!(rows[1], (every, GlobalTalk::ABOUT, false));
+            assert_eq!(choice, TalkKey::Anywhere);
+            let refused = PushToTalk::Refused { stuck: false };
+            let (rows, choice) = press(refused, TalkKey::Anywhere, every);
+            assert_eq!(rows[1], (every, GlobalTalk::REFUSED, true));
+            assert_eq!(choice, TalkKey::InApp);
+        }
     }
 
     #[test]

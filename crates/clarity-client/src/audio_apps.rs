@@ -39,6 +39,12 @@ pub struct AudioApplication {
 }
 
 impl AudioApplication {
+    /// Whether both are the same stream. Its label can change, for example
+    /// when a player starts the next song.
+    pub fn same_stream(&self, other: &Self) -> bool {
+        self.serial == other.serial && self.binary == other.binary
+    }
+
     /// Name to show a person, including the binary when it adds information
     /// (stream names like "WEBRTC VoiceEngine" rarely identify the app).
     pub fn display_name(&self) -> String {
