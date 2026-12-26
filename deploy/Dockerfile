@@ -11,7 +11,7 @@ FROM node:26-bookworm-slim AS web-builder
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 WORKDIR /workspace/web
-RUN corepack enable && corepack prepare pnpm@11.9.0 --activate
+RUN npm install --global --ignore-scripts pnpm@11.9.0
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 COPY web ./
