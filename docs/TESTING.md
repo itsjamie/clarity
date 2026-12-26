@@ -4,24 +4,33 @@
 
 Run `cargo test --locked -p clarity-server` for permission, restart, ban,
 expiry, migration and simultaneous redemption coverage. In `web/`, run
-both batches with the test ports free. Repeated direct-message reloads
-share a single IP with all other profiles and can otherwise exhaust
-the connection allowance in under a minute.
+the browser tests in batches with the test ports free. The shared creator
+can belong to 16 groups. Split the tests within each file and use one
+worker so only one test uses the ports at a time. Run direct messages
+separately because repeated reloads can exhaust the per-IP connection
+allowance.
 
 ```sh
-pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts links.spec.ts --grep-invert "direct chat needs consent"
-pnpm exec cross-env CLARITY_TEST_GROUPS=1 playwright test groups.spec.ts --grep "direct chat needs consent"
+(
+  set -e
+  export CLARITY_TEST_GROUPS=1
+  for shard in 1 2 3 4 5 6 7 8; do
+    pnpm exec playwright test groups.spec.ts links.spec.ts \
+      --fully-parallel --workers=1 --shard="$shard/8" --grep-invert "direct chat needs consent"
+  done
+  pnpm exec playwright test groups.spec.ts --grep "direct chat needs consent"
+)
 ```
 
 Each batch uses a fresh SQLite file in `target/`,
 a disposable owner and a second Chromium profile. No real user keys or
-invitations are needed. The first batch creates a channel, redeems a code,
-reloads and verifies that a removed member loses the group. It also covers
+invitations are needed. The group tests create a channel, redeem a code,
+reload and verify that a removed member loses the group. They also cover
 the search, the addresses of the settings, notification choices, drafts, files,
 reading back, a throttled server, a linked device, a recovered account and
 writing on a touch screen above its keyboard. `links.spec.ts` follows a new friend
 from an invitation into the group, and a phone from the code on a computer to its
-groups. The second batch asks for a direct
+groups. The last batch asks for a direct
 message, which needs an answer before anyone can write. It checks in a narrow
 window with large text that Home shows the whole request.
 

@@ -120,11 +120,12 @@ roster while the real relay still admits the caller. It requires capture
 to stop within five seconds, before releasing the delayed request.
 Restoring the actual roster must send exactly one leave and keep the
 microphone closed. A separate ban test exercises real server eviction.
-It disables traces and video recordings. The default lab uses separate
-Playwright invocations for group management and chat, direct messages,
-voice calls and the ten-profile scenario. Each run launches a fresh
-Clarity server, so earlier loopback connections cannot consume the
-allowance needed for repeated DM reloads or the ten callers.
+It disables traces and video recordings. The default lab splits group
+management and chat across eight sequential Playwright runs. Each gets
+a fresh database so the shared creator stays within the 16-group limit
+even when tests retry. Direct messages, voice calls and the ten-profile
+scenario each get their own server so earlier loopback connections
+cannot exhaust their connection allowance.
 The benchmark's standalone SDK download is unnecessary for this test.
 
 ### Relay process restart
