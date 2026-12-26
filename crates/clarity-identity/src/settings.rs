@@ -93,6 +93,8 @@ pub enum ChannelChoice {
 pub struct GroupPreferences {
     /// Server address, then group ID. Channel IDs are local to one server.
     pub channels: BTreeMap<String, BTreeMap<String, ChannelChoice>>,
+    /// Microphone playback percentages by friend code, across all calls.
+    pub volumes: BTreeMap<String, u16>,
 }
 
 /// What this version understands of saved values. One that it can't read, such

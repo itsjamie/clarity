@@ -1143,6 +1143,80 @@ fn a_direct_message_is_for_writing_only_while_both_agree() {
 }
 
 #[test]
+fn only_committed_voice_sliders_follow_a_friend_between_calls_and_restarts() {
+    use crate::volume::Volume;
+    use clarity_client::voice::{RemoteMic, RemoteScreen, VoicePeer};
+    let mut desk = desk();
+    desk.groups.call_demo(&desk.ctx);
+    let volume = |groups: &Groups, id: &str| {
+        groups
+            .call()
+            .unwrap()
+            .people
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .volume
+    };
+    let slider = |id: &str, percent, dragging| CallAct::Volume {
+        id: id.into(),
+        percent,
+        dragging,
+    };
+    let roster = |id: &str, code| {
+        VoiceEvent::Roster(vec![VoicePeer {
+            sid: id.into(),
+            code,
+            microphone: RemoteMic::Open,
+            screen: RemoteScreen::None,
+        }])
+    };
+    assert_eq!(volume(&desk.groups, "Dan"), Volume::Playing(100));
+    desk.groups.call_act(slider("Dan", 145, true));
+    desk.groups.call_act(slider("stale", 50, false));
+    assert!(!desk.groups.remember_preferences(&mut desk.profile.settings));
+    desk.groups.call_act(slider("Dan", 145, false));
+    desk.groups.call_act(CallAct::MutePerson("Dan".into()));
+    desk.groups.call_act(slider("Dan", 0, false));
+    assert_eq!(volume(&desk.groups, "Dan"), Volume::Muted(145));
+    assert!(desk.groups.remember_preferences(&mut desk.profile.settings));
+    desk.profile.persist_settings().unwrap();
+
+    desk.groups.call_says(
+        &desk.ctx,
+        vec![
+            VoiceEvent::Roster(Vec::new()),
+            roster("new", Person::Dan.code()),
+        ],
+    );
+    assert_eq!(volume(&desk.groups, "new"), Volume::Playing(145));
+    desk.groups
+        .call_says(&desk.ctx, vec![roster("new", Person::Mara.code())]);
+    assert_eq!(volume(&desk.groups, "new"), Volume::Playing(100));
+
+    let mut profile = Store::open_in(desk.profile.dir()).unwrap();
+    profile.identity.clone_from(&desk.profile.identity);
+    let mut later = Groups::connected(&profile, desk.roster());
+    later.call_demo(&desk.ctx);
+    assert_eq!(volume(&later, "Dan"), Volume::Playing(145));
+    assert_eq!(volume(&later, "Mara"), Volume::Playing(100));
+    later.use_account(Some([9; 32]));
+    later.bind(&profile);
+    later.push_roster(desk.roster());
+    later.call_demo(&desk.ctx);
+    assert_eq!(volume(&later, "Dan"), Volume::Playing(100));
+    desk.groups
+        .call_says(&desk.ctx, vec![roster("joined", Person::Dan.code())]);
+    desk.groups.call_act(slider("joined", 100, false));
+    assert!(desk.groups.remember_preferences(&mut desk.profile.settings));
+    assert!(
+        desk.profile.settings.group_preferences[&desk.profile.code()]
+            .volumes
+            .is_empty()
+    );
+}
+
+#[test]
 fn channel_choices_survive_a_restart_without_joining_or_crossing_accounts_or_servers() {
     let mut desk = desk();
     desk.groups.open_channel("studio", "design-review");

@@ -883,11 +883,14 @@ impl Groups {
             self.retire(self.remembered(&store.settings).unwrap_or_default());
         }
         if !self.loaded()
-            && self.places.choices().is_empty()
             && let Some(choices) = store.settings.group_preferences.get(&*self.me)
-            && let Some(channels) = choices.channels.get(server)
         {
-            self.places.restore(channels);
+            self.voice_line.volumes.restore(&choices.volumes);
+            if self.places.choices().is_empty()
+                && let Some(channels) = choices.channels.get(server)
+            {
+                self.places.restore(channels);
+            }
         }
         key.is_some()
     }
@@ -902,17 +905,23 @@ impl Groups {
         }
         let channels = self.places.choices();
         let saved = settings.group_preferences.get(&*self.me);
+        let volumes = self.voice_line.volumes.changes(saved.map(|p| &p.volumes));
         let same_channels = saved
             .and_then(|p| p.channels.get(server))
             .map_or(channels.is_empty(), |saved| saved == channels);
-        if same_channels {
+        if same_channels && volumes.is_none() {
             return false;
         }
         let prefs = settings
             .group_preferences
             .entry(self.me.to_string())
             .or_default();
-        prefs.channels.insert(server.clone(), channels.clone());
+        if !same_channels {
+            prefs.channels.insert(server.clone(), channels.clone());
+        }
+        if let Some(volumes) = volumes {
+            prefs.volumes = volumes;
+        }
         true
     }
 
@@ -946,6 +955,8 @@ impl Groups {
             ..Self::default()
         };
         self.me = self.code();
+        // The subscriber teardown barrier spans accounts. Their personal mixes don't.
+        self.voice_line.volumes = Default::default();
     }
 
     fn private_page(&self, shown: Shown) -> Page {
@@ -1789,7 +1800,11 @@ impl Groups {
     pub fn call_act(&mut self, act: CallAct) {
         match act {
             CallAct::AudioSettings => self.intents.push(Intent::AudioSettings),
-            act => self.voice.act(act),
+            act => {
+                if let Some((code, percent)) = self.voice.act(act) {
+                    self.voice_line.volumes.set(&code, percent);
+                }
+            }
         }
     }
 
