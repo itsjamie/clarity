@@ -493,6 +493,12 @@
                 }
               ]
             },
+            "peerTicket": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "screenTicket": {
               "type": [
                 "string",

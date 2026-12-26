@@ -6,12 +6,14 @@ mod gifs;
 mod groups;
 pub mod links;
 mod media;
+mod peer_media;
 pub mod profile;
 pub mod qr;
 mod screens;
 pub use gifs::*;
 pub use groups::*;
 pub use media::*;
+pub use peer_media::*;
 pub use screens::*;
 
 use schemars::JsonSchema;

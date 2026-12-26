@@ -1,7 +1,7 @@
 //! The public voice endpoint terminates both WebSockets. Never forward
 //! client headers, log handshake errors (they may contain a JWT), or expose
 //! the SFU's RPC routes. The group lease controls the entire socket lifetime.
-use super::{screen_demand::LegacyEvent, screen_socket::LegacyViewer};
+use super::{peer_socket::Viewer, screen_demand::LegacyEvent};
 use crate::{
     AppConfig, AppState,
     app::{AppError, validate_origin},
@@ -122,7 +122,7 @@ pub(crate) async fn upgrade(
     let (token, url) = destination(&uri, voice.address()).ok_or_else(denied)?;
     let handshake = state.sockets.reserve(false)?;
     let admission = state.lifecycle.admit().await.ok_or_else(denied)?;
-    let (revoked, legacy) = voice.authorize(&token).ok_or_else(denied)?;
+    let (revoked, viewer) = voice.authorize(&token).ok_or_else(denied)?;
     let revoke_on_drop = revoked.clone().drop_guard();
     drop(admission);
     let size = state.config.websocket_max_message_bytes.min(262_144);
@@ -134,7 +134,7 @@ pub(crate) async fn upgrade(
             let _permit = handshake.authenticated();
             // Tungstenite traces the complete client handshake and payloads.
             // Suppress those records even when the operator enables trace.
-            let forward = relay(socket, url, size, &state.config, legacy)
+            let forward = relay(socket, url, size, &state.config, viewer)
                 .with_subscriber(tracing::Dispatch::none());
             tokio::select! {
                 biased;
@@ -150,7 +150,7 @@ async fn relay(
     url: Url,
     size: usize,
     config: &AppConfig,
-    legacy: Option<LegacyViewer>,
+    viewer: Viewer,
 ) -> Option<()> {
     let limits = WebSocketConfig::default()
         .max_message_size(Some(size))
@@ -182,9 +182,7 @@ async fn relay(
                 }
                 match incoming?.ok()? {
                     Message::Binary(data) => {
-                        if let Some(viewer) = &legacy && let Some(event) = LegacyEvent::from_viewer(&data) {
-                            viewer.observe(event);
-                        }
+                        viewer.observe(&data, LegacyEvent::from_viewer);
                         timeout(wait, server.send(Signal::Binary(data))).await.ok()?.ok()?;
                     }
                     Message::Ping(_) | Message::Pong(_) => {},
@@ -195,9 +193,7 @@ async fn relay(
                 server_deadline = Instant::now() + idle;
                 match incoming?.ok()? {
                     Signal::Binary(data) => {
-                        if let Some(viewer) = &legacy && let Some(event) = LegacyEvent::from_server(&data) {
-                            viewer.observe(event);
-                        }
+                        viewer.observe(&data, LegacyEvent::from_server);
                         timeout(wait, client.send(Message::Binary(data))).await.ok()?.ok()?;
                     }
                     Signal::Ping(_) | Signal::Pong(_) => {},
@@ -231,7 +227,12 @@ mod tests {
                         upstream,
                         1024,
                         &AppConfig::from_env().unwrap(),
-                        None,
+                        crate::groups::peer_socket::MediaRoom::default()
+                            .enter(
+                                uuid::Uuid::new_v4(),
+                                &mut crate::groups::peer_socket::Access::new("test"),
+                            )
+                            .unwrap(),
                     )
                     .await;
                 })

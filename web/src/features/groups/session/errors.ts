@@ -28,6 +28,7 @@ export const callEnds: Record<CallEnd, { title: string; text: string; retry: 'Tr
   notConnected: { title: 'Couldn’t connect to the call', text: 'Your network may be blocking calls. Check your connection, then try again.', retry: 'Try again' },
   lost: { title: 'The call was lost', text: 'Check your connection, then join again.', retry: 'Join again' },
   removed: { title: 'The call ended', text: 'The channel is gone, or you no longer have access to it.', retry: 'Join again' },
+  forwardingRequired: { title: 'This server needs forwarding', text: 'Update the server for peer-to-peer calls or turn on Always relay through my server in Settings.', retry: 'Try again' },
   outdated: { title: 'This page is out of date', text: 'The server was updated. Reload the page to join.', retry: 'Reload page' },
 };
 

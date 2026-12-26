@@ -68,7 +68,7 @@ System audio is included only when the browser and selected source provide it. G
 A server can also host private groups of up to 32 friends, in the browser and in the desktop app:
 
 - **Text channels and direct messages** with replies, mentions, reactions, GIFs, pictures, voice messages, videos and recordings of your screen.
-- **Voice channels** in which several people can share their screens at once. Everybody joins muted. A screen and its sound start uploading when someone chooses **Watch** and stop when the last viewer stops or leaves. The presenter can still see the local preview. Voice channels need a [LiveKit server](docs/VOICE-LAB.md#opt-in-clarity-integration) of your own.
+- **Voice channels** in which several people can share their screens at once. Everybody joins muted. Your screen and its sound stay on your device until someone selects **Watch**. When the last viewer stops watching, the upload stops and your preview stays open. Microphones and watched screens start peer to peer. Your [LiveKit server](docs/VOICE-LAB.md#opt-in-clarity-integration) manages presence and forwards media on request or under upload pressure.
 - **Getting in with a link.** An invitation works once, for one person. A QR code links your other devices.
 
 Groups are off until the operator [turns them on](docs/GROUPS.md#first-group). The operator can read what is written there and open the files.
@@ -202,7 +202,7 @@ This design does not provide verified viewer identity or application-layer end-t
 - Relayed sessions consume VPS ingress and egress and add latency.
 - Presentation requires a supported desktop browser or the native Linux or Windows client. Mobile browsers may view, but are not part of the tested support matrix.
 - Resolution, frame rate, codecs, hardware encoding, and system audio depend on the browser, operating system, source, and network.
-- Optional [private groups](docs/GROUPS.md) keep memberships, the names of members and their devices, channels, messages and moderation data in SQLite, and files for up to seven days. Guest rooms still expire. Experimental browser group voice requires a [private LiveKit server](docs/VOICE-LAB.md). The SFU can access audio and shared screens. There is no recording of calls, no remote control and no server-side transcoding.
+- Optional [private groups](docs/GROUPS.md) keep memberships, the names of members and their devices, channels, messages and moderation data in SQLite, and files for up to seven days. Guest rooms still expire. Experimental browser group voice requires a [private LiveKit server](docs/VOICE-LAB.md). The SFU can access the audio and screens it forwards. There is no recording of calls, no remote control and no server-side transcoding.
 
 ## Development
 

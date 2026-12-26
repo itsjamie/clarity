@@ -22,10 +22,8 @@ export interface VoiceChoices {
 }
 
 export interface AppSettings {
-  /**
-   * Route all WebRTC media through the TURN relay (`iceTransportPolicy:
-   * 'relay'`), hiding this browser's IP from peers at the cost of latency.
-   */
+  /** Require TURN in guest rooms and select LiveKit forwarding by default
+   * for group calls. A caller can override the group choice during a call. */
   forceRelay: boolean;
   /** Capture profile new presenter sessions start with. */
   captureMode: CaptureMode;
@@ -162,9 +160,8 @@ export function saveAppSettings(
 }
 
 /**
- * Whether peer connections must use `iceTransportPolicy: 'relay'`. True when
- * the user setting is on, or when the Playwright force-relay test hook is
- * active in test builds.
+ * Whether new rooms and group calls should start with the server selected.
+ * Test builds also honor the Playwright force-relay hook.
  */
 export function forceRelayEnabled(): boolean {
   if (

@@ -87,6 +87,20 @@ pub(super) fn sources(message: &SDPMessage, kind: &str) -> std::collections::Has
 }
 
 impl Screens {
+    /// A direct transport belongs to exactly one sender and selection.
+    /// Its media-line owner comes from the grant, never the remote SDP.
+    pub(super) fn direct(&self, peer: &str, track: &str) {
+        self.0
+            .lock()
+            .expect("screen routes")
+            .video
+            .insert(0, Some((peer.into(), track.into())));
+    }
+
+    pub(super) fn direct_sources(&self, message: &SDPMessage) {
+        self.0.lock().expect("screen routes").sources = sources(message, "video");
+    }
+
     pub(super) fn select(&self, mut selected: Vec<Selection>) {
         selected.truncate(clarity_protocol::SCREEN_WATCH_LIMIT);
         let mut routes = self.0.lock().expect("screen routes");

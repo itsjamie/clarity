@@ -1,11 +1,13 @@
+import type { VoiceGrant } from '@/features/voice/voice-machine';
 import type { VoiceEngine, VoiceSnapshot } from '@/features/voice/voice-engine';
 import { VoicePreferences } from '@/features/voice/voice-preferences';
+import { forceRelayEnabled } from '@/lib/settings/app-settings';
 import type { IceConfiguration } from '@/generated/protocol';
 import { mediaTransition, type MediaState } from './media-machine';
 
 /** What becomes of a call's sound. Outdated: the server no longer has the code
  * that this page would load for it, so only a new page helps. */
-export type MediaReport = 'connected' | 'failure' | 'outdated';
+export type MediaReport = 'connected' | 'failure' | 'outdated' | 'forwardingRequired';
 
 /** A fresh engine for each grant. Dispose before starting the next one. */
 export class GroupMedia {
@@ -29,10 +31,14 @@ export class GroupMedia {
     return () => this.#listeners.delete(listener);
   }
 
-  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean, screenTicket?: string) {
+  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean, grant: VoiceGrant) {
     const ticket = Symbol();
     this.#apply({ kind: 'start', ticket });
-    void this.#load(ticket, update, engine => engine.join(url, token, ice, back, screenTicket)).catch(() => {
+    void this.#load(ticket, update, async engine => {
+      const server = back ? this.preferences.routing === 'server' : forceRelayEnabled();
+      if (grant.kind !== 'peers' && !server) return update('forwardingRequired');
+      await engine.join(url, token, ice, back, grant);
+    }).catch(() => {
       if (this.#state.kind !== 'idle' && this.#state.ticket === ticket) update('failure');
     });
   }

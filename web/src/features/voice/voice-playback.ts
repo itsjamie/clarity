@@ -3,6 +3,7 @@ import { observeVoice } from './voice-level';
 import { outputRoute, transition, type Playback } from './voice-playback-machine';
 
 export type Settings = { volume: number; locallyMuted: boolean };
+export type PlaybackTrack = Pick<RemoteTrack, 'mediaStreamTrack' | 'source' | 'kind'> & Partial<Pick<RemoteTrack, 'receiver'>>;
 // Groups hold at most 32 members. Keep spare room for membership churn.
 const MAX_SETTINGS = 64;
 type Sink = {
@@ -19,7 +20,7 @@ function playing(sink: Sink, track: MediaStreamTrack) {
 export class VoicePlayback {
   readonly #source: Track.Source;
   readonly #settings: Map<string, Settings>;
-  readonly #sinks = new Map<RemoteTrack, Sink>();
+  readonly #sinks = new Map<PlaybackTrack, Sink>();
   readonly #changed: () => void;
   #route = outputRoute('');
 
@@ -50,13 +51,13 @@ export class VoicePlayback {
 
   /** Identify uninterrupted playback even if a mute and resume both
    * happen between stats reads. A new sink always owns a new period. */
-  audiblePeriod(track: RemoteTrack) {
+  audiblePeriod(track: PlaybackTrack) {
     const sink = this.#sinks.get(track);
     return sink && !sink.audio.muted && !sink.audio.paused && this.settings(sink.identity).volume > 0
       ? sink.period : undefined;
   }
 
-  interrupt(track: RemoteTrack) {
+  interrupt(track: PlaybackTrack) {
     const sink = this.#sinks.get(track);
     if (sink) {
       sink.period = Symbol();
@@ -92,7 +93,7 @@ export class VoicePlayback {
     }
   }
 
-  attach(track: RemoteTrack, identity: string) {
+  attach(track: PlaybackTrack, identity: string) {
     if (track.kind !== Track.Kind.Audio || track.source !== this.#source ||
         this.#sinks.has(track)) return;
     const audio = new Audio();
@@ -120,7 +121,7 @@ export class VoicePlayback {
     void this.#play(sink, ticket);
   }
 
-  detach(track: RemoteTrack) {
+  detach(track: PlaybackTrack) {
     const sink = this.#sinks.get(track);
     if (!sink) return;
     sink.state = transition(sink.state, { kind: 'detach' });

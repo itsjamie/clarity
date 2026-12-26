@@ -206,6 +206,10 @@ pub fn build_router(state: AppState) -> Router {
         if voice_enabled {
             router = router
                 .route(
+                    "/api/v1/voice/peers",
+                    get(crate::groups::peer_socket::upgrade),
+                )
+                .route(
                     "/api/v1/voice/screens",
                     get(crate::groups::screen_socket::upgrade),
                 )

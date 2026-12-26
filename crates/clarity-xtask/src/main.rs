@@ -111,6 +111,15 @@ fn export_protocol() -> Result<()> {
         ),
         clarity_protocol::ScreenRequest::decl(),
         clarity_protocol::ScreenEvent::decl(),
+        clarity_protocol::MediaPreference::decl(),
+        clarity_protocol::PeerMedia::decl(),
+        clarity_protocol::PeerMember::decl(),
+        clarity_protocol::PeerSource::decl(),
+        clarity_protocol::MediaRoute::decl(),
+        clarity_protocol::PeerLink::decl(),
+        clarity_protocol::PeerSignal::decl(),
+        clarity_protocol::PeerRequest::decl(),
+        clarity_protocol::PeerEvent::decl(),
         clarity_protocol::GifSearch::decl(),
         clarity_protocol::Gif::decl(),
         clarity_protocol::GifPage::decl(),
@@ -134,6 +143,7 @@ fn export_protocol() -> Result<()> {
     write_schema::<clarity_protocol::FileResponse>(&root, "file-response.schema.json")?;
     write_schema::<GroupRequest>(&root, "group-request.schema.json")?;
     write_schema::<GroupResponse>(&root, "group-response.schema.json")?;
+    write_schema::<clarity_protocol::PeerEvent>(&root, "peer-event.schema.json")?;
     write_schema::<clarity_protocol::ScreenEvent>(&root, "screen-event.schema.json")?;
     write_schema::<clarity_protocol::GifSearch>(&root, "gif-search.schema.json")?;
     write_schema::<clarity_protocol::GifPage>(&root, "gif-page.schema.json")?;

@@ -110,7 +110,7 @@ export class ServerFeed {
       }
       // LiveKit discovers a single encoding from SDP. Multiple simulcast
       // RIDs require a media packet before a viewer can see the track.
-      const video = { ...options, name: 'clarity-screen-' + next.screen.id,
+      const video = { ...options, name: options?.name ?? 'clarity-screen-' + next.screen.id,
         simulcast: next.screen.kind === 'announced' ? false : options?.simulcast };
       next.publication = await publishScreenTrack(this.#room, next.clone, video, sender => {
         next.sender = sender;

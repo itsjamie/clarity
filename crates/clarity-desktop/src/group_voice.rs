@@ -605,6 +605,26 @@ impl Panel {
         Some((&session.group, &session.channel))
     }
 
+    pub(super) fn routing(&self) -> Option<(bool, clarity_client::voice::VoiceRouting)> {
+        let (phase, session) = self.active()?;
+        if !phase.connected() {
+            return None;
+        }
+        match &session.port {
+            Port::Live { call, .. } => Some(call.routing()),
+            Port::Demo { sent, .. } => Some((
+                sent.iter()
+                    .rev()
+                    .find_map(|command| match command {
+                        VoiceCommand::Server(server) => Some(*server),
+                        _ => None,
+                    })
+                    .unwrap_or(false),
+                clarity_client::voice::VoiceRouting::Idle,
+            )),
+        }
+    }
+
     /// This app captures a screen for the call, or is about to.
     pub(super) fn sharing(&self) -> bool {
         self.active().is_some_and(|(_, s)| s.share.active())
@@ -888,6 +908,9 @@ impl Session {
     fn act(&mut self, act: CallAct, phase: Phase) -> Option<VoiceCommand> {
         let peers = &mut self.peers;
         match act {
+            CallAct::Server(server) => {
+                return phase.connected().then_some(VoiceCommand::Server(server));
+            }
             CallAct::Volume {
                 id,
                 percent,

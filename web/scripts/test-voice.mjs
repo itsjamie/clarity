@@ -170,19 +170,32 @@ try {
     '--fully-parallel', '--workers=1', `--shard=${index + 1}/${shards}`,
     '--grep-invert', [ten, calls, direct].join('|'),
   ]);
-  const runs = switchOnly ? [['--grep', 'isolated native channel switches', '--retries=0']] :
+  const native = process.env.CLARITY_VOICE_NATIVE === '1';
+  const loss = (native ? 'native voice peer' : 'private voice') + ' reacts to packet loss';
+  const routing = (native ? 'native voice peer routes'
+    : 'private voice (routes|carries|shares|closes|plays four)|voice reauthorizes|switching channel') + '|' + loss;
+  const watched = 'private voice routes a screen only while watched';
+  const splitCalls = (pattern, ...options) => [
+    ['--grep', pattern, '--grep-invert', watched, ...options],
+    ['--grep', watched, ...options],
+  ];
+  const runs = process.argv.includes('--packet-loss') ? [['--grep', loss, '--retries=0']] :
+    process.argv.includes('--routing') ? (native
+      ? [['--grep', routing, '--retries=0']] : splitCalls(routing, '--retries=0')) :
+    switchOnly ? [['--grep', 'isolated native channel switches', '--retries=0']] :
     resumeOnly ? [['--grep', 'isolated native screen resume', '--retries=0']] :
     eviction ? [['--grep', 'voice eviction outage']] :
     restart ? [['--grep', 'voice relay process restart']] :
     process.env.CLARITY_VOICE_NATIVE === '1' ? [['--grep', 'native voice peer']] :
     process.env.CLARITY_VOICE_MOBILE === '1' ? [['--grep', 'touch viewer']] :
     relay ? [['--grep', 'private voice forced relay']] : process.env.CLARITY_VOICE_TEN === '1' ? [['--grep', ten]] :
-      [...groups, ['--grep', direct], ['--grep', calls], ['--grep', ten]];
+      [...groups, ['--grep', direct], ...splitCalls(calls), ['--grep', ten]];
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
         CLARITY_TEST_SWITCH_ONLY: switchOnly ? '1' : '',
         CLARITY_TEST_RESUME_ONLY: resumeOnly ? '1' : '',
+        ...(process.argv.includes('--routing') && !remote ? { METRICS_BIND_ADDRESS: '127.0.0.1:3189' } : {}),
         CLARITY_RESTART_CONFIG: restart ? JSON.stringify(config) : '',
         CLARITY_EVICTION_OUTAGE: eviction ? '1' : '0',
         CLARITY_TEST_GROUPS: '1', CLARITY_LAB_SECRET: secret, CLARITY_TEST_SERVER_PORT: duration && !remote ? '3190' : '3187',

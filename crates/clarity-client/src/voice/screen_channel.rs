@@ -35,11 +35,8 @@ impl Control {
         .map_err(|_| LOST)?
     }
 
-    pub(super) async fn update(control: &mut Option<Self>) -> Result<Vec<ScreenOffer>> {
-        let Some(control) = control else {
-            return std::future::pending().await;
-        };
-        match read(&mut control.socket).await? {
+    pub(super) async fn update(&mut self) -> Result<Vec<ScreenOffer>> {
+        match read(&mut self.socket).await? {
             ScreenEvent::Update { screens, .. } => Ok(screens),
             ScreenEvent::Welcome { .. } => Err(INVALID),
         }
@@ -79,16 +76,17 @@ async fn read(socket: &mut Socket) -> Result<ScreenEvent> {
     }
 }
 
-/// In older calls only LiveKit announces screens. With control, the
-/// catalog joins two snapshots in either order, by voice identity and
-/// share ID. The Watch slot follows this logical ID. Only the matching
-/// physical publication can receive a subscription or quality request.
-/// Withdrawal retires the slot, and leaving discards the catalog.
+/// Tracks uses each track ID as supplied by LiveKit or projected by the
+/// peer plan. The plan translates forwarded stats and subscriptions.
+/// Offers joins screen-only announcements to LiveKit publications in either
+/// order by voice identity and share ID. Only a matching publication can
+/// receive a subscription or quality request. Withdrawal retires the slot.
+/// The grant fixes the mode until the call ends.
 #[derive(Default)]
 pub(super) enum Catalog {
     #[default]
-    Legacy,
-    Current {
+    Tracks,
+    Offers {
         offers: Vec<ScreenOffer>,
         people: BTreeMap<String, Publications>,
     },
@@ -100,15 +98,15 @@ pub(super) struct Publications {
 }
 
 impl Catalog {
-    pub(super) fn current() -> Self {
-        Self::Current {
+    pub(super) fn with_offers() -> Self {
+        Self::Offers {
             offers: Vec::new(),
             people: BTreeMap::new(),
         }
     }
 
     pub(super) fn leave(&mut self, sid: &str) {
-        if let Self::Current { people, .. } = self {
+        if let Self::Offers { people, .. } = self {
             people.remove(sid);
         }
     }
@@ -119,7 +117,7 @@ impl Catalog {
         previous: Option<&VoicePeer>,
         code: &str,
     ) -> RemoteScreen {
-        let Self::Current { offers, people } = self else {
+        let Self::Offers { offers, people } = self else {
             return RemoteScreen::update(previous, code, &p.tracks);
         };
         let tracks = p
@@ -143,11 +141,11 @@ impl Catalog {
     }
 
     pub(super) fn video<'a>(&'a self, id: &'a str) -> Option<&'a str> {
-        let Some((publisher, source)) = id.split_once('/') else {
+        let Self::Offers { people, .. } = self else {
             return Some(id);
         };
-        let Self::Current { people, .. } = self else {
-            return None;
+        let Some((publisher, source)) = id.split_once('/') else {
+            return Some(id);
         };
         let person = people.values().find(|p| p.identity == publisher)?;
         person
@@ -205,7 +203,7 @@ impl Publications {
 
 impl Roster {
     pub(super) fn offers(&mut self, screens: Vec<ScreenOffer>) {
-        let Catalog::Current { people, offers } = &mut self.catalog else {
+        let Catalog::Offers { people, offers } = &mut self.catalog else {
             return;
         };
         *offers = screens;
@@ -263,7 +261,7 @@ mod tests {
     fn room() -> Roster {
         Roster {
             local: "self".into(),
-            catalog: Catalog::current(),
+            catalog: Catalog::with_offers(),
             peers: BTreeMap::new(),
         }
     }
