@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.96-bookworm AS protocol-builder
+FROM rust:1.100-bookworm AS protocol-builder
 WORKDIR /workspace
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -22,7 +22,7 @@ COPY --from=protocol-builder /workspace/web/src/generated ./src/generated
 ARG VITE_PLAYBACK_METRICS=false
 RUN pnpm lint && pnpm typecheck && pnpm test && pnpm build
 
-FROM rust:1.96-alpine AS rust-builder
+FROM rust:1.100-alpine AS rust-builder
 RUN apk add --no-cache build-base
 RUN cargo install cargo-auditable --locked --version 0.7.8
 WORKDIR /workspace
