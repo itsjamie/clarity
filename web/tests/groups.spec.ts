@@ -17,7 +17,7 @@ import {
   createGroup, deafen, directRows,
   goHome, goneGroup, groupMenu, groupSettings, groupTile, inCall, invitationLink, invitationReview, invite, joinCall, joinGroup, leaveCall, mention, messageMenu, messages, messageTools, messageWith,
   mic, micIn, muted, open, openAddGroup, openCreator, others, pauseShare, people, pushToTalk, react, reactions, resumeShare, say, screenFrom, screenStats, screenTool, screenVolume, sendButton, share,
-  showCall, showDeviceCode, showGroup, sidebar, soundOf, start, stopShare, tabs, unmute, useDeviceCode, watchButtons, watchNewShare,
+  showCall, showDeviceCode, showGroup, sidebar, soundOf, start, stopShare, tabs, unmute, useDeviceCode, watchButtons, watchedScreen, watchNewShare,
 } from './groups-helper';
 import { startGifService } from './gif-service';
 import { chromium, expect, test, type Locator, type Page } from '@playwright/test';
@@ -1605,9 +1605,14 @@ for (const mode of [
       expect(await screenUpload(page)).toEqual(silent);
       for (const end of ['stop', 'leave']) {
         const account = await watchNewShare(friend);
-        await expect.poll(() => mediaPaths(page), {
+        await expect(watchedScreen(friend, account)).toBeVisible();
+        // Show whether the publisher attached both tracks if the RTP check times out.
+        await expect.poll(async () => ({
+          ...await mediaPaths(page),
+          senders: (await screenUpload(page)).senders,
+        }), {
           timeout: 12_000, message: 'Expected new picture and sound bytes on the ' + (end === 'stop' ? 'first watch' : 'rewatch'),
-        }).toEqual({ direct: [], server: ['audio', 'video'] });
+        }).toEqual({ direct: [], server: ['audio', 'video'], senders: 2 });
         await decodedScreen(friend, account, 2);
         await expect.poll(async () => (await screenUpload(page)).audio).toBeGreaterThan(0);
         expect((await screenUpload(page)).video).toBeGreaterThan(0);

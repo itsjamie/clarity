@@ -105,14 +105,16 @@ fn system_directory() -> Option<PathBuf> {
 
 fn powershell() -> Option<Command> {
     let system = system_directory()?;
-    let shell = system.join(r"WindowsPowerShell\v1.0");
-    let mut command = Command::new(shell.join("powershell.exe"));
+    let mut command = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
     command
         .creation_flags(CREATE_NO_WINDOW)
+        // An inherited PowerShell 7 module path can hide Windows PowerShell's
+        // Get-FileHash. Use the system modules that ship with this executable.
+        .env(
+            "PSModulePath",
+            system.join(r"WindowsPowerShell\v1.0\Modules"),
+        )
         .current_dir(system)
-        // A parent running pwsh can put incompatible modules ahead of
-        // Windows PowerShell's own Get-FileHash and Start-Process.
-        .env("PSModulePath", shell.join("Modules"))
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
     Some(command)
 }
@@ -175,17 +177,16 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn helper_uses_the_modules_shipped_with_windows_powershell() {
+    fn helper_overrides_inherited_module_paths_with_windows_powershell_modules() {
         let helper = powershell().unwrap();
-        let modules = Path::new(helper.get_program())
-            .parent()
+        let expected = system_directory()
             .unwrap()
-            .join("Modules");
-        assert!(
-            helper.get_envs().any(|(key, value)| {
-                key == "PSModulePath" && value == Some(modules.as_os_str())
-            })
-        );
+            .join(r"WindowsPowerShell\v1.0\Modules");
+        let modules = helper
+            .get_envs()
+            .find(|(name, _)| *name == "PSModulePath")
+            .and_then(|(_, value)| value);
+        assert_eq!(modules, Some(expected.as_os_str()));
     }
 
     #[test]

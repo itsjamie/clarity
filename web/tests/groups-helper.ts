@@ -390,7 +390,7 @@ export async function watchNewShare(page: Page) {
   return label.slice('Watch '.length);
 }
 
-const watchedScreen = (page: Page, person: string) => callView(page).getByRole('figure', { name: 'Screen of ' + person, exact: true });
+export const watchedScreen = (page: Page, person: string) => callView(page).getByRole('figure', { name: 'Screen of ' + person, exact: true });
 
 /** A tool of a screen that you watch. They lie over the picture, and show while
  * the pointer moves over it. */
