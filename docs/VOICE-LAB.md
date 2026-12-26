@@ -303,8 +303,12 @@ recording friend codes, URLs, screenshots of private chat or raw audio.
 4. Repeat while changing from Wi-Fi to cellular. Check the selected
    route, resume playback and leave. Verify microphone release.
 
-Set `CLARITY_VOICE_TEN=1` to isolate the ten-profile test. Two synthetic
-640 × 360 canvas sources send changing frames directly to the viewer.
+Set `CLARITY_VOICE_TEN=1` to isolate the ten-profile test. The ten profiles
+can open 90 microphone links on one machine. For this scenario Vite uses
+the production React runtime to reduce CPU load and keeps `--mode test`
+for the lab controls.
+
+Two synthetic 640 × 360 canvas sources send changing frames directly to the viewer.
 The test checks decoded colors and advancing frames, independent volume controls,
 zero inbound video bytes for an unselected listener, source replacement,
 presenter departure and voice continuity. Picture-in-picture runs where
