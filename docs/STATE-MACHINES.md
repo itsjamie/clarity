@@ -1127,12 +1127,17 @@ it. Transition tests are beside both machines.
 ## Group file transfers
 
 - [Desktop `Upload`](../crates/clarity-desktop/src/channel_files.rs) is the
-  file that goes out with the next message: Idle, Picking, Reading, Recording,
-  Chosen, Sending, Failed or Refused. A file that somebody drops on the window
+  file that goes out with the next message: Idle, Picking, Reading, Pasting,
+  Recording, Voice, Chosen, Sending, Failed or Refused. A file dropped on the window
   enters Reading like one from the picker, but only from Idle or Refused, and
   not while a dialog is open or in an archive. Reading finds out what the file
-  is, and for a video its length and its still. Recording keeps the place for a
-  voice message or a recording of the screen
+  is, and for a video its length and its still. Only Idle or Refused can enter
+  Pasting in the focused message box. Pasting keeps the caption in place while
+  its worker turns clipboard pixels into a PNG or reads a copied image file.
+  A picture with its preview leads to Chosen, an empty clipboard to Idle and
+  an error to Refused. Removing the file or losing access drops the receiver.
+  Nothing goes out until Send.
+  Recording keeps the place for a voice message or a recording of the screen
   under a nonce, and takes nothing with another one. Chosen and Failed name who
   can open the file. Sending
   binds the file, its text and a nonce in one parcel, and a failed one stays
@@ -1145,6 +1150,11 @@ it. Transition tests are beside both machines.
   Transport errors and invalid selections enter Refused.
   Recording keeps the place for a file that something else records, under a nonce.
   A result with another nonce changes nothing.
+- [Desktop `Keys`](../crates/clarity-desktop/src/channel_paste.rs) recognizes
+  paste shortcuts in the message box. Ready waits for a shortcut, Modified
+  remembers its key if Ctrl or Shift comes up first, and Handled ignores the
+  release after a text paste or a press already handled. A release, loss of
+  focus or leaving the conversation returns to Ready.
 - Voice, a state of the same `Upload`, records a [voice
   message](../crates/clarity-desktop/src/voice_message.rs) and owns its recorder,
   so leaving the state closes the microphone. Its `Tape` is Due until the next
@@ -1216,7 +1226,9 @@ it. Transition tests are beside both machines.
     a message box or could not be sent. Quitting asks as long as it does.
 
 - [Browser Transfer, Selection and FileView](../web/src/features/groups/session/file-machine.ts).
-  Selection is a part of the [draft](#browser-groups). It keeps a file local
+  Selection is a part of the [draft](#browser-groups). Pasted pictures, including
+  clipboard items without a filename, follow the same selection and size checks
+  as picked files. Selection keeps a file local
   until submission, binds a send nonce and
   retries only on user action. Acknowledgement or cancellation releases
   it. Recording holds its place for a voice message or a screen in the making,

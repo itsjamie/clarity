@@ -346,6 +346,107 @@ fn a_picture_goes_out_with_its_text_and_a_refused_file_gives_its_text_back() {
 
 #[test]
 #[ignore = "requires a built clarity-server beside the test dependencies"]
+fn a_pasted_screenshot_reaches_the_other_person_only_after_send() {
+    if run_in_disposable_profile() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime.handle();
+    let [owner, _] = fixture.readers;
+    let friend = |command| {
+        runtime
+            .block_on(group_command(fixture.sender.clone(), command))
+            .unwrap()
+    };
+    friend(GroupCommand::RequestDirect {
+        group_id: fixture.group_id,
+        code: owner.1.identity.as_ref().unwrap().friend_code(),
+    });
+    let mut here = desktop(owner, runtime, Shown::Groups);
+    until(&mut here, "the request", |b| {
+        !b.state.groups.directs().is_empty()
+    });
+    let id = here.state.groups.directs()[0].group.clone();
+    here.state.groups.open_direct(&id);
+    wait(&mut here, "Accept");
+    here.click("Accept");
+    wait(&mut here, "Message Friend");
+    let channel = here
+        .state
+        .groups
+        .chats
+        .open
+        .as_ref()
+        .unwrap()
+        .channel
+        .clone();
+    let history = || {
+        let GroupReply::Messages { messages, .. } = friend(GroupCommand::History {
+            group_id: id.clone(),
+            channel_id: channel.clone(),
+            before: None,
+        }) else {
+            panic!("no history")
+        };
+        messages
+    };
+    let pixels = crate::demo_pictures::picture(640, 400);
+    files::Files::copy_picture(
+        &here.ctx,
+        arboard::ImageData {
+            width: 640,
+            height: 400,
+            bytes: pixels.clone().into(),
+        },
+    );
+    // egui-winit consumes the press and has no text to put in a Paste event.
+    here.step(vec![egui::Event::Key {
+        key: egui::Key::V,
+        physical_key: Some(egui::Key::V),
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }]);
+    until(&mut here, "the preview", |b| {
+        b.state
+            .groups
+            .chats
+            .open
+            .as_ref()
+            .unwrap()
+            .files
+            .chosen()
+            .is_some()
+    });
+    assert!(history().is_empty());
+    here.click("Send");
+    wait(&mut here, "Open Pasted image.png");
+    let messages = history();
+    let [message] = messages.as_slice() else {
+        panic!("expected a single picture")
+    };
+    assert!(files::wordless(message));
+    let reader = clarity_client::presence::FileClient {
+        config: fixture.sender,
+        primary: None,
+        group_id: id,
+        channel_id: channel,
+    };
+    let bytes = runtime
+        .block_on(reader.fetch(
+            &message.id,
+            message.attachment.as_ref().unwrap(),
+            false,
+            &|_| {},
+        ))
+        .unwrap();
+    let received = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    assert_eq!(received.dimensions(), (640, 400));
+    assert!(received.as_raw() == &pixels);
+}
+
+#[test]
+#[ignore = "requires a built clarity-server beside the test dependencies"]
 fn a_voice_message_is_recorded_on_one_desktop_and_heard_on_another() {
     use clarity_client::clip::PlayerState;
     if run_in_disposable_profile() {

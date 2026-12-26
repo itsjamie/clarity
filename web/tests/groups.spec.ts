@@ -402,19 +402,31 @@ test('attachment transfer checks content, preserves drafts and retires deleted p
     // and Send sends both.
     await composer(chat).fill('Look at this');
     await input.setInputFiles({ name: 'game.png', mimeType: 'image/png', buffer: png });
+    await expect(chat.getByRole('img', { name: 'game.png' })).toBeVisible();
+    await chat.getByRole('button', { name: 'Remove file' }).click();
+    await expect(composer(chat)).toHaveValue('Look at this');
+    // Use a real clipboard event without touching the system clipboard.
+    await composer(chat).evaluate((box, url) => {
+      const clipboardData = new DataTransfer();
+      const bytes = Uint8Array.from(atob(url.split(',')[1]!), char => char.charCodeAt(0));
+      clipboardData.items.add(new File([bytes], 'blob', { type: 'image/png' }));
+      box.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    }, data);
+    await expect(chat.getByRole('img', { name: 'Pasted image.png' })).toBeVisible();
+    await expect(recipient.getByRole('button', { name: 'Open Pasted image.png' })).toHaveCount(0);
     await addChannel(page, name, 'plans');
     const plans = messages(page, 'plans');
     await expect(composer(plans)).toHaveValue('');
-    await expect(plans.getByText('game.png')).toHaveCount(0);
+    await expect(plans.getByText('Pasted image.png')).toHaveCount(0);
     await general.click();
     await expect(composer(chat)).toHaveValue('Look at this');
-    await expect(chat.getByText('game.png')).toBeVisible();
+    await expect(chat.getByText('Pasted image.png')).toBeVisible();
     await sendButton(chat).click();
     await expect(chat.getByText('File shared.')).toBeVisible();
     await expect(composer(chat)).toHaveValue('');
     await expect(messageWith(recipient, 'Look at this')).toBeVisible({ timeout: 12_000 });
     // The picture comes from this server alone, so it loads without a question.
-    const picture = { name: 'Open game.png' };
+    const picture = { name: 'Open Pasted image.png' };
     const preview = recipient.getByRole('button', picture).locator('canvas');
     await expect(preview).toBeVisible({ timeout: 12_000 });
     await expect(preview).toHaveAttribute('width', '384');
@@ -422,12 +434,12 @@ test('attachment transfer checks content, preserves drafts and retires deleted p
     expect(await preview.evaluate(node => node.getBoundingClientRect().right)).toBeLessThanOrEqual(390);
     // Large, it is the original.
     await recipient.getByRole('button', picture).tap();
-    const viewer = friend.getByRole('dialog', { name: 'game.png' });
+    const viewer = friend.getByRole('dialog', { name: 'Pasted image.png' });
     await expect(viewer.locator('canvas')).toHaveAttribute('width', '640');
     const downloading = friend.waitForEvent('download');
-    await viewer.getByRole('button', { name: 'Download game.png' }).tap();
+    await viewer.getByRole('button', { name: 'Download Pasted image.png' }).tap();
     const download = await downloading;
-    expect(download.suggestedFilename()).toBe('game.png');
+    expect(download.suggestedFilename()).toBe('Pasted image.png');
     const stream = await download.createReadStream();
     const output: Buffer[] = [];
     for await (const chunk of stream) output.push(chunk as Buffer);

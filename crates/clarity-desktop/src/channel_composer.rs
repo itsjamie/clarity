@@ -219,6 +219,7 @@ impl Conversation {
         if written.response.gained_focus() {
             self.cursor = Cursor::Here;
         }
+        self.files.take_paste(ui, written.response.has_focus());
         let tall = place.min_rect().height().max(ROW);
         let row = egui::Rangef::new(tools, right - EDGE);
         let place = Rect::from_x_y_ranges(row, button(tools).y_range());

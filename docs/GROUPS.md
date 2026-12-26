@@ -348,8 +348,9 @@ told, and their view follows with the next refresh.
 
 In the browser, choose **+**, then **Attach a file**, check the selected name and
 send it. On a server that takes no voice messages, **+** opens the file dialog at
-once. You can also paste a file or drop it on the conversation, and you see a
-picture before you send it. The attachment gets its own message. Your text
+once. You can also paste a screenshot or a file into the message box or drop
+a file on the conversation. For a picture, check the preview, then choose
+**Send** or **Remove file**. The attachment gets its own message. Your text
 draft is separate. On the desktop the file
 [goes out with your text](NATIVE-GROUPS.md#files-in-chat). In both apps it can
 also be a [video](#videos), a [recording of your screen](#screen-recordings) or a

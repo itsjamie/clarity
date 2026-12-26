@@ -6,6 +6,15 @@ export const fileLimit = 4 * MB;
 /** The server wants words with every message, also with one that is a file. */
 export const fileBody = 'Shared a file';
 
+/** A name the server accepts. A screenshot or recording can have dots in its
+ * time, and Windows keeps a few names for devices. The ending includes its dot. */
+export function sharedFileName(base: string, ending: string, fallback: string) {
+  let stem = base.normalize('NFC').replace(/[^\p{Alphabetic}\p{N} _()-]+/gu, '-').trim();
+  while (new TextEncoder().encode(stem + ending).length > 120) stem = [...stem].slice(0, -1).join('').trimEnd();
+  if (/^(?:con|prn|aux|nul|(?:com|lpt)\p{N})$/iu.test(stem)) stem += '_';
+  return (stem || fallback) + ending;
+}
+
 /** The text of a message that is only a file. Nobody typed it, so it is not shown. */
 export function wordsOfFile({ attachment, media }: ChannelMessage) {
   return media?.type === 'available' ? mediaWords(media.kind, media.milliseconds) : attachment && fileBody;
