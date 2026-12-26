@@ -913,6 +913,7 @@ turned down.
 
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data. Socket identity guards retired signatures, responses and timers.
 - `pending` keeps the view while one request is in flight. Its ID guards the response. Commands given meanwhile wait in `held`, in the order they were given, so no control has to be disabled. The next `ready` checks each one again. Voice commands go first, then held commands, reads and the [shared name](#shared-names).
+- Listeners see the next request together with the commands still waiting. A queued join keeps the call view open while earlier commands finish. Leaving or losing the channel can still cancel it.
 - A roster comes every 30 seconds, when the network or the tab returns, and by itself as snapshot zero. That one updates groups and retires private replies they no longer allow. It never completes a command or extends its deadline.
 - Creating or joining a group carries the choice whether its members may see this device. The server gets that choice as a request of its own, once the answer has brought the group. The session sends it wherever the user is by then, and the shell says so if it fails.
 - A matching authenticated reply can supply `canCreateGroup`. `ready` and `pending` keep it through roster pushes and commands. Omission means that the own account may try. Replacing the socket discards it.
@@ -1886,11 +1887,13 @@ it. Transition tests are beside both machines.
   On older servers the publisher's
   [Audience](../crates/clarity-client/src/voice/audience.rs) starts Unwatched.
   An enabled quality for this video SID enters Watching, including during
-  negotiation. A sender goes out only while both Live and Watching. The
+  negotiation. If it precedes the first viewer's batched roster update,
+  it stays Waiting until a peer appears. Updates about the publisher
+  alone leave it Waiting. A sender goes out only while both Live and Watching. The
   negotiation barrier precedes the output gate so an idle start discards
   even the first held packets. Pause closes picture and sound together and
-  keeps the Watch. All qualities off, an empty call, withdrawal or a new
-  SID clear it. A cancelled offer unlinks capture before releasing the barrier.
+  keeps the Watch. All qualities off, the last departure, withdrawal or a new
+  SID clear either state. A cancelled offer unlinks capture before releasing the barrier.
   The local preview stays available without a viewer.
 - [Native screen catalog](../crates/clarity-client/src/voice/screen_channel.rs)
   uses Tracks for plain LiveKit IDs or logical IDs from the peer plan.
@@ -2243,8 +2246,12 @@ it. Transition tests are beside both machines.
   takes priority over earlier permission. The capture feeds the preview.
   Only a matching Sending decision puts picture and sound on LiveKit.
   Stopping an upload stops its copies even during a pending publication.
-  Without either ticket the browser's Audience follows enabled LiveKit video
-  qualities for the current SID, just as the native sender does.
+  Without either ticket the browser's [Audience](../web/src/features/voice/share-publisher-machine.ts)
+  starts Unwatched. LiveKit can send an enabled quality for a video SID
+  before its batched roster. That Watch stays Waiting with picture and
+  sound detached until someone appears. Only Watching for the current SID
+  can start an upload. All layers off, the last departure or withdrawal
+  clears pending and active watches.
 - [Browser share](../web/src/features/voice/share-publisher-machine.ts)
   starts idle. A press opens the browser's picker, which has no time limit.
   Cancelling it goes back to what was there before, without a word. A chosen

@@ -1598,7 +1598,7 @@ async fn drive(
                 )
                 .await?;
         } else if let Signaling::Forwarded { audience, .. } = &mut routing {
-            audience.reconcile(share.video_sid(), !roster.peers.is_empty());
+            audience.retain_video(share.video_sid());
         }
         // Direct ICE, level and speech events can be frequent in a busy
         // call. Only a new layout changes the playback routes.
@@ -2063,8 +2063,8 @@ async fn drive(
             },
             Input::Signal(signal) => match *signal {
                 In::SubscribedQualityUpdate(update) => {
-                    if let Signaling::Forwarded { audience, .. } = &mut routing && !roster.peers.is_empty() {
-                        audience.feedback(share.video_sid(), &update);
+                    if let Signaling::Forwarded { audience, .. } = &mut routing {
+                        audience.feedback(share.video_sid(), &update, !roster.peers.is_empty());
                         audience.apply(&share);
                     }
                 }
@@ -2084,9 +2084,10 @@ async fn drive(
                         }
                         Signaling::Forwarded { audience, .. } => {
                             let prior = roster.screen_tracks();
+                            // A local publication update says nothing about the next batch of viewers.
+                            let remote = update.participants.iter().any(|p| p.sid != roster.local);
                             let microphones = roster.update(update.participants);
-                            if roster.peers.is_empty() {
-                                audience.reconcile(share.video_sid(), false);
+                            if remote && audience.roster(!roster.peers.is_empty()) {
                                 audience.apply(&share);
                             }
                             Some((prior, microphones))

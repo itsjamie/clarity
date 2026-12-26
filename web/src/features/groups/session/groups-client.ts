@@ -74,6 +74,7 @@ export class GroupsClient {
   #poll?: number;
   readonly #waiting = new Map<LocalCommand, Waiting>();
   readonly #listeners = new Set<() => void>();
+  #updateDepth = 0;
   readonly #ice = new IceRefreshScheduler({
     retryMs: 3000,
     requestRefresh: () => {
@@ -106,7 +107,9 @@ export class GroupsClient {
     return () => this.#listeners.delete(listener);
   }
 
-  #notify() { this.#listeners.forEach(listener => listener()); }
+  #notify() {
+    if (this.#updateDepth === 0) this.#listeners.forEach(listener => listener());
+  }
 
   // Connection
 
@@ -454,6 +457,19 @@ export class GroupsClient {
   }
 
   #update(state: GroupsState, response?: GroupResponse) {
+    // Starting the next request can synchronously enter another step before
+    // the remaining commands are held again. A join must stay visible across
+    // that handoff, or the session will think the call ended.
+    this.#updateDepth++;
+    try {
+      this.#step(state, response);
+    } finally {
+      this.#updateDepth--;
+    }
+    this.#notify();
+  }
+
+  #step(state: GroupsState, response?: GroupResponse) {
     const prior = this.#state;
     const step: Step = { prior, next: state, response, before: this.roster?.groups ?? [] };
     this.#show(channelAfter(this.#chat, step));
@@ -475,7 +491,6 @@ export class GroupsClient {
     for (const command of held) this.#submit(command);
     this.#catchUp(prior, response);
     this.#shareName();
-    this.#notify();
   }
 
   /** Everything else that needs the socket goes first. */

@@ -85,8 +85,9 @@ export function sentCommand(command: LocalCommand): GroupCommand {
  * at a time. Refresh keeps the previous view and never replays a mutation.
  * Commands given during a request wait in held, in the order they were given.
  * The client requests the first of them from the next ready, which checks it
- * again. Withdraw takes back one that is still waiting. A lost socket drops
- * them all, and `settled` reports each one.
+ * again. Listeners see the next request and the remaining queue together,
+ * so a waiting join stays visible. Withdraw takes back one that is still
+ * waiting. A lost socket drops them all, and `settled` reports each one.
  * Only matching block, device and issuance commands reveal private lists or codes.
  * Socket-local snapshot zero updates ready or pending groups only. It never
  * resolves a request or reveals a new notice. A notice stays through other

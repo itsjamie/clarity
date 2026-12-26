@@ -2111,7 +2111,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
   // Keep ListRooms and signaling healthy while removal fails.
   // Never record headers, tokens or messages.
   let attempts = 0;
-  let rejectRemoval = true;
+  let rejectRemoval = false;
   const proxy = createServer((request, response) => {
     const removal = request.url === '/twirp/livekit.RoomService/RemoveParticipant';
     if (request.method === 'POST' &&
@@ -2167,6 +2167,14 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
   }
   try {
     await once(proxy.listen(17881, '127.0.0.1'), 'listening');
+    // Playwright retries share the server. Let it finish any removals from
+    // the previous call before failing and counting this call's removals.
+    let priorFailures = 0;
+    if (test.info().retry) {
+      await expect.poll(voiceMetrics, { timeout: 8000 }).toMatchObject({ idle: true });
+      priorFailures = (await voiceMetrics()).failures;
+    }
+    rejectRemoval = true;
     await observeVoice(page);
     await observeSignaling(page);
     await openCreator(page);
@@ -2181,7 +2189,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
     const remove = await askToBan(page, name, 'Mara');
     const before = await recoveryCounts(page);
     expect(attempts).toBe(0);
-    expect(await voiceMetrics()).toEqual({ failures: 0, idle: false });
+    expect(await voiceMetrics()).toEqual({ failures: priorFailures, idle: false });
     const start = performance.now();
     await remove();
     await expect(banned.getByRole('alert').filter({ hasText: 'you no longer have access' })).toBeVisible();
@@ -2192,7 +2200,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
     expect(attempts).toBeGreaterThanOrEqual(3);
     await expect(inCall(page)).toBeVisible({ timeout: 20_000 });
     const after = await recoveryCounts(page);
-    await expect.poll(voiceMetrics).toEqual({ failures: 2, idle: false });
+    await expect.poll(voiceMetrics).toEqual({ failures: priorFailures + 2, idle: false });
     expect(attempts).toBe(6);
     expect(after.sockets).toBe(before.sockets);
     expect(after.peers).toBeGreaterThan(before.peers);
@@ -2208,7 +2216,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
       await leaveCall(user);
       await expect(callPanel(user)).toHaveCount(0);
     }
-    await expect.poll(voiceMetrics, { timeout: 8000 }).toEqual({ failures: 2, idle: true });
+    await expect.poll(voiceMetrics, { timeout: 8000 }).toEqual({ failures: priorFailures + 2, idle: true });
   } finally {
     proxy.close();
     proxy.closeAllConnections();
