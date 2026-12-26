@@ -2,8 +2,9 @@
 //! takes that place away. Pure. `Groups` moves it and shows what it says.
 use super::direct;
 use crate::icons::Icon;
+use clarity_identity::ChannelChoice;
 use clarity_protocol::{ChannelKind, GroupChannel, GroupCommand, GroupRole, GroupSnapshot};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// What the groups screen shows. Home, Friends, Settings and rooms leave it
 /// alone, so coming back finds the same page.
@@ -27,10 +28,10 @@ pub enum Place {
 pub enum Pane {
     /// A text channel.
     Conversation(String),
-    /// The group has no text channel yet.
+    /// Show this channel's call if joined, or offer to join it.
+    Voice(String),
+    /// The group has no channels yet.
     Empty,
-    /// The current call, or how the last one ended.
-    Call,
     Settings {
         section: Section,
         /// Where leaving the settings goes. Never settings again.
@@ -91,19 +92,19 @@ impl Section {
 /// How many conversations the search offers to go back to, with the open one.
 const RECENT: usize = 7;
 
-/// The current place, the text channel last open in each group, and the
-/// conversations that were open before.
+/// The current place, the last channel selected in each group, and the
+/// conversations that were open before. Only the selections are persisted.
 ///
 /// ```text
 /// any       --the user opens a page-->        that page     a notice disappears
 /// Settings  --back-->                         the pane it was opened from
-/// Call      --back | the call is over-->      the text channel last open there
+/// Voice     --the call is over-->             the last text channel if any
 /// Group     --its channel is gone-->          the group's landing channel  *
 /// Settings  --the role no longer fits-->      Overview                     *
 /// Group     --the group is gone-->            nowhere                      *
 /// Direct    --the conversation is gone-->     nowhere                      *
 /// Direct    --the user blocks that person-->  nowhere
-/// Empty     --a text channel appears-->       that channel
+/// Empty     --a channel appears-->            the group's landing channel
 /// any       --server, identity or account-->  nowhere
 /// ```
 ///
@@ -111,7 +112,9 @@ const RECENT: usize = 7;
 ///   stays until the next page opens or it is dismissed.
 ///
 /// A place opened before the first roster waits for it. A group's landing
-/// channel is the one last open there, else its first, else `Pane::Empty`.
+/// channel is the last selection with matching ID and kind, then the first
+/// text channel, first voice channel or `Pane::Empty`. Opening a voice pane
+/// never joins. Settings and automatic returns leave the selection alone.
 /// Nowhere means Home. The app goes there when the groups screen has no
 /// place. No terminal state.
 ///
@@ -120,12 +123,27 @@ const RECENT: usize = 7;
 #[derive(Default)]
 pub(super) struct Places {
     place: Option<Place>,
-    last: HashMap<String, String>,
+    last: BTreeMap<String, ChannelChoice>,
+    /// The chat beside a call and the way back from it, in memory only.
+    chat: HashMap<String, String>,
     recent: Vec<Place>,
     notice: Option<String>,
 }
 
 impl Places {
+    pub(super) fn restore(&mut self, channels: &BTreeMap<String, ChannelChoice>) {
+        self.last.clone_from(channels);
+        for (group, choice) in channels {
+            if let ChannelChoice::Text(id) = choice {
+                self.chat.insert(group.clone(), id.clone());
+            }
+        }
+    }
+
+    pub(super) fn choices(&self) -> &BTreeMap<String, ChannelChoice> {
+        &self.last
+    }
+
     pub(super) fn get(&self) -> Option<&Place> {
         self.place.as_ref()
     }
@@ -166,12 +184,19 @@ impl Places {
 
     pub(super) fn open(&mut self, place: Place) {
         self.notice = None;
-        if let Place::Group {
-            group,
-            pane: Pane::Conversation(channel),
-        } = &place
-        {
-            self.last.insert(group.clone(), channel.clone());
+        if let Place::Group { group, pane } = &place {
+            match pane {
+                Pane::Conversation(id) => {
+                    self.chat.insert(group.clone(), id.clone());
+                    self.last
+                        .insert(group.clone(), ChannelChoice::Text(id.clone()));
+                }
+                Pane::Voice(id) => {
+                    self.last
+                        .insert(group.clone(), ChannelChoice::Voice(id.clone()));
+                }
+                Pane::Settings { .. } | Pane::Empty => {}
+            }
         }
         self.place = Some(place);
     }
@@ -193,32 +218,50 @@ impl Places {
 
     /// Goes back to the conversation from the call or the settings. False
     /// when there is nothing to go back from.
-    pub(super) fn back(&mut self) -> bool {
+    pub(super) fn back(&mut self, groups: &[GroupSnapshot]) -> bool {
         let Some(Place::Group { group, pane }) = &self.place else {
             return false;
         };
         let pane = match pane {
             Pane::Settings { back, .. } => (**back).clone(),
-            Pane::Call => self
-                .last
-                .get(group)
-                .map_or(Pane::Empty, |channel| Pane::Conversation(channel.clone())),
+            Pane::Voice(_) => {
+                let Some(channel) = groups
+                    .iter()
+                    .find(|g| g.id == *group)
+                    .and_then(|g| self.chat(g))
+                else {
+                    return false;
+                };
+                Pane::Conversation(channel.id.clone())
+            }
             Pane::Conversation(_) | Pane::Empty => return false,
         };
         let group = group.clone();
-        self.open(Place::Group { group, pane });
+        self.notice = None;
+        self.place = Some(Place::Group { group, pane });
         true
     }
 
     /// Where opening a group goes.
     pub(super) fn landing(&self, group: &GroupSnapshot) -> Pane {
-        let last = self.last.get(&group.id);
+        let channel = self
+            .last
+            .get(&group.id)
+            .and_then(|last| selected(group, last))
+            .or_else(|| texts(group).next())
+            .or_else(|| group.channels.first());
+        match channel {
+            Some(c) if c.kind == ChannelKind::Text => Pane::Conversation(c.id.clone()),
+            Some(c) => Pane::Voice(c.id.clone()),
+            None => Pane::Empty,
+        }
+    }
+
+    pub(super) fn chat<'a>(&self, group: &'a GroupSnapshot) -> Option<&'a GroupChannel> {
+        let last = self.chat.get(&group.id);
         texts(group)
             .find(|channel| last == Some(&channel.id))
             .or_else(|| texts(group).next())
-            .map_or(Pane::Empty, |channel| {
-                Pane::Conversation(channel.id.clone())
-            })
     }
 
     /// Checks the place against a confirmed roster. `own` is the user's
@@ -230,9 +273,16 @@ impl Places {
         me: &str,
         own: Option<&GroupCommand>,
     ) {
+        // A group may be rejoined. Only a roster containing it can tell us
+        // whether its saved channel still exists.
         self.last.retain(|id, channel| {
             new.iter()
-                .any(|g| g.id == *id && texts(g).any(|c| c.id == *channel))
+                .find(|g| g.id == *id)
+                .is_none_or(|g| g.direct.is_none() && selected(g, channel).is_some())
+        });
+        self.chat.retain(|id, channel| {
+            new.iter()
+                .any(|g| g.id == *id && g.direct.is_none() && texts(g).any(|c| c.id == *channel))
         });
         self.recent.retain(|place| exists(place, new));
         let Some(place) = self.place.take() else {
@@ -301,6 +351,17 @@ impl Places {
                 };
                 (self.landing(group), Some(lost))
             }
+            Pane::Voice(id)
+                if !group
+                    .channels
+                    .iter()
+                    .any(|c| c.kind == ChannelKind::Voice && c.id == id) =>
+            {
+                (
+                    self.landing(group),
+                    Some("That voice channel is no longer available.".into()),
+                )
+            }
             Pane::Empty => (self.landing(group), None),
             Pane::Settings { section, back } => {
                 // Nobody looks at the pane underneath, so it moves quietly.
@@ -340,7 +401,8 @@ impl Places {
                     texts(group)
                         .map(|c| place(Pane::Conversation(c.id.clone())))
                         .collect(),
-                    Some(place(self.landing(group))),
+                    self.chat(group)
+                        .map(|c| place(Pane::Conversation(c.id.clone()))),
                 )
             }
             None => (
@@ -370,6 +432,17 @@ impl Places {
         };
         rows.into_iter().nth(next)
     }
+}
+
+fn selected<'a>(group: &'a GroupSnapshot, choice: &ChannelChoice) -> Option<&'a GroupChannel> {
+    let (id, kind) = match choice {
+        ChannelChoice::Text(id) => (id, ChannelKind::Text),
+        ChannelChoice::Voice(id) => (id, ChannelKind::Voice),
+    };
+    group
+        .channels
+        .iter()
+        .find(|c| c.id == *id && c.kind == kind)
 }
 
 /// Whether this is a conversation, and in the roster.
@@ -475,6 +548,13 @@ mod tests {
         }
     }
 
+    fn voice(channel: &str) -> Place {
+        Place::Group {
+            group: "g".into(),
+            pane: Pane::Voice(channel.into()),
+        }
+    }
+
     fn settings(section: Section, back: Pane) -> Place {
         Place::Group {
             group: "g".into(),
@@ -504,6 +584,44 @@ mod tests {
         assert_eq!(places.landing(&smaller), Pane::Conversation("a".into()));
         assert_eq!(places.landing(&with(&[])), Pane::Empty);
         assert_eq!(places.notice(), None, "nobody was looking at it");
+    }
+
+    #[test]
+    fn a_saved_voice_channel_survives_leaving_and_is_checked_by_id_and_kind_on_return() {
+        let channel_list = |channels: &[(&str, ChannelKind)]| GroupSnapshot {
+            channels: channels
+                .iter()
+                .map(|(id, kind)| channel(id, *kind))
+                .collect(),
+            ..crew()
+        };
+        use ChannelKind::{Text, Voice};
+        let group = channel_list(&[("a", Voice), ("news", Text), ("b", Voice), ("other", Text)]);
+        let mut places = Places::default();
+        places.restore(at(conversation("other")).choices());
+        places.open(voice("b"));
+        assert_eq!(places.chat(&group).unwrap().id, "other");
+        assert!(places.back(std::slice::from_ref(&group)));
+        assert_eq!(places.get(), Some(&conversation("other")));
+        assert_eq!(places.landing(&group), Pane::Voice("b".into()));
+        places.reconcile(std::slice::from_ref(&group), &[], "me", None);
+        let mut later = Places::default();
+        later.restore(places.choices());
+        assert!(later.recent().is_empty());
+        assert!(later.get().is_none());
+        assert_eq!(later.landing(&group), Pane::Voice("b".into()));
+        let changed = channel_list(&[("a", Voice), ("news", Text), ("b", Text)]);
+        assert_eq!(later.landing(&changed), Pane::Conversation("news".into()));
+        later.open(voice("b"));
+        later.reconcile(&[group], &[changed], "me", None);
+        assert_eq!(later.get(), Some(&conversation("news")));
+        assert!(later.notice().is_some());
+        let voices = channel_list(&[("a", Voice), ("c", Voice)]);
+        later.reconcile(&[], std::slice::from_ref(&voices), "me", None);
+        assert_eq!(later.get(), Some(&voice("a")));
+        assert!(!later.back(&[voices]));
+        later.reconcile(&[], &[with(&[])], "me", None);
+        assert_eq!(later.landing(&with(&[])), Pane::Empty);
     }
 
     #[test]
@@ -654,6 +772,7 @@ mod tests {
     #[test]
     fn settings_return_to_the_pane_they_were_opened_from() {
         let mut group = with(&["a", "b"]);
+        group.channels.push(channel("lounge", ChannelKind::Voice));
         group.members[0].role = GroupRole::Moderator;
         let mut places = at(conversation("b"));
         places.open_settings(&group, Section::Overview);
@@ -663,24 +782,27 @@ mod tests {
             places.get(),
             Some(&settings(Section::Channels, back.clone()))
         );
-        assert!(places.back());
+        assert!(places.back(std::slice::from_ref(&group)));
         assert_eq!(places.get(), Some(&conversation("b")));
-        assert!(!places.back(), "a conversation is not on top of anything");
-        let call = Place::Group {
-            group: "g".into(),
-            pane: Pane::Call,
-        };
+        assert!(
+            !places.back(&[]),
+            "a conversation is not on top of anything"
+        );
+        let call = voice("lounge");
         places.open(call.clone());
         places.open_settings(&group, Section::Members);
-        assert!(places.back());
+        assert!(places.back(std::slice::from_ref(&group)));
         assert_eq!(places.get(), Some(&call));
-        assert!(places.back());
+        assert!(places.back(std::slice::from_ref(&group)));
         assert_eq!(places.get(), Some(&conversation("b")));
         // From elsewhere they sit on the group's own landing channel.
         places.open(Place::Add);
         places.open_settings(&group, Section::Overview);
-        assert_eq!(places.get(), Some(&settings(Section::Overview, back)));
-        assert!(!at(Place::Add).back());
+        assert_eq!(
+            places.get(),
+            Some(&settings(Section::Overview, Pane::Voice("lounge".into())))
+        );
+        assert!(!at(Place::Add).back(&[]));
     }
 
     #[test]
@@ -738,10 +860,7 @@ mod tests {
                 Some(conversation("b"))
             );
         }
-        places.open(Place::Group {
-            group: "g".into(),
-            pane: Pane::Call,
-        });
+        places.open(voice("lounge"));
         assert_eq!(
             places.neighbor(&roster, true, true),
             Some(conversation("a")),

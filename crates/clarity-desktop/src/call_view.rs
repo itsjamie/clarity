@@ -6,7 +6,7 @@ use super::{
     call_stage::Stage,
 };
 use crate::{
-    groups::{CallEnd, CallSide, EndReason, Groups, Intent, ROOMY, place::Pane},
+    groups::{CallEnd, CallSide, EndReason, Groups, Intent, ROOMY},
     icons::{self, Icon},
     names::Names,
     page::{page_header, side_panel},
@@ -67,10 +67,7 @@ impl Groups {
         group: &GroupSnapshot,
         call: &CallModel,
     ) -> Option<CallAct> {
-        let chat = match self.places.landing(group) {
-            Pane::Conversation(id) => group.channels.iter().find(|c| c.id == id),
-            _ => None,
-        };
+        let chat = self.places.chat(group);
         let wide = ui.ctx().content_rect().width() >= ROOMY;
         let side = side(self.panels.call, chat.is_some(), wide, on_stage(call));
         let (_, chosen) = page_header(

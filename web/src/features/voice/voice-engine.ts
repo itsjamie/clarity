@@ -211,7 +211,9 @@ export class VoiceEngine {
       if (session.control && session.control.identity !== room.localParticipant.identity) return this.#fail(session);
       if (!session.control) {
         room.engine.on(EngineEvent.SubscribedQualityUpdate, update => {
-          if (this.#session === session && room.remoteParticipants.size) publisher.subscription(update);
+          if (this.#session !== session) return;
+          // LiveKit batches subscriber-only roster updates separately from Watch.
+          publisher.subscription({ kind: 'quality', update, occupied: room.remoteParticipants.size > 0 });
         });
       }
       const { initial } = this.#preferences;
@@ -296,11 +298,12 @@ export class VoiceEngine {
       .on(RoomEvent.Reconnecting, fail)
       .on(RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
         if (this.#session !== session) return;
+        if (room.remoteParticipants.size) session.publisher.subscription({ kind: 'joined' });
         if (!session.peers) participant.trackPublications.forEach(subscribe);
         changed();
       })
       .on(RoomEvent.ParticipantDisconnected, () => {
-        if (this.#session === session && !room.remoteParticipants.size) session.publisher.subscription();
+        if (this.#session === session && !room.remoteParticipants.size) session.publisher.subscription({ kind: 'clear' });
         changed();
       })
       .on(RoomEvent.TrackPublished, publication => {

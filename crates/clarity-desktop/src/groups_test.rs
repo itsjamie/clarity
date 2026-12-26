@@ -1143,10 +1143,61 @@ fn a_direct_message_is_for_writing_only_while_both_agree() {
 }
 
 #[test]
+fn channel_choices_survive_a_restart_without_joining_or_crossing_accounts_or_servers() {
+    let mut desk = desk();
+    desk.groups.open_channel("studio", "design-review");
+    desk.groups.open_channel(CREW, "photos");
+    desk.groups.call_demo(&desk.ctx);
+    assert!(desk.groups.open_call());
+    desk.groups.open_group("studio");
+    assert_eq!(
+        desk.groups.place(),
+        Some(&conversation("studio", "design-review"))
+    );
+    desk.groups.open_group(CREW);
+    let lounge = Place::Group {
+        group: CREW.into(),
+        pane: Pane::Voice("lounge".into()),
+    };
+    assert_eq!(desk.groups.place(), Some(&lounge));
+    assert!(desk.groups.chats.showing(CREW, "photos"));
+    desk.groups.call_act(CallAct::Leave);
+    desk.frame(Shown::Groups);
+    assert_eq!(desk.groups.place(), Some(&conversation(CREW, "photos")));
+    desk.groups.open_direct("dm-mara");
+    assert!(desk.groups.remember_preferences(&mut desk.profile.settings));
+    assert!(!desk.groups.remember_preferences(&mut desk.profile.settings));
+    desk.profile.persist_settings().unwrap();
+    let mut profile = Store::open_in(desk.profile.dir()).unwrap();
+    profile.identity.clone_from(&desk.profile.identity);
+    let mut later = Groups::connected(&profile, desk.roster());
+    assert!(later.place().is_none());
+    assert!(later.recent().is_empty());
+    later.open_group("studio");
+    assert_eq!(
+        later.place(),
+        Some(&conversation("studio", "design-review"))
+    );
+    later.open_group(CREW);
+    assert_eq!(later.place(), Some(&lounge));
+    assert!(later.call().is_none());
+    assert!(later.take_intents().is_empty());
+    later.use_account(Some([9; 32]));
+    later.bind(&profile);
+    later.push_roster(desk.roster());
+    later.open_group(CREW);
+    assert_eq!(later.place(), Some(&conversation(CREW, "general")));
+    profile.settings.signaling_server = "https://other.example".into();
+    let mut other = Groups::connected(&profile, desk.roster());
+    other.open_group(CREW);
+    assert_eq!(other.place(), Some(&conversation(CREW, "general")));
+}
+
+#[test]
 fn the_page_of_a_call_closes_with_the_call() {
     let call = Place::Group {
         group: CREW.into(),
-        pane: Pane::Call,
+        pane: Pane::Voice("lounge".into()),
     };
     for on_screen in [Shown::Groups, Shown::Elsewhere] {
         let mut desk = desk();
@@ -1185,7 +1236,7 @@ fn a_call_that_ended_by_itself_stays_until_it_is_closed_or_joined_again() {
         Some(Place::Group { pane, .. }) => pane.clone(),
         _ => panic!("in a group"),
     };
-    assert_eq!(pane(&desk), Pane::Call);
+    assert_eq!(pane(&desk), Pane::Voice("lounge".into()));
     let mut silent = desk.roster();
     silent[0].voice_enabled = Some(false);
     desk.groups.push_roster(silent);

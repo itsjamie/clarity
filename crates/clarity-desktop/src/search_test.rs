@@ -292,7 +292,7 @@ fn it_joins_calls_and_the_rooms_of_friends() {
     bench.settle();
     let call = Place::Group {
         group: "crew".into(),
-        pane: Pane::Call,
+        pane: Pane::Voice("lounge".into()),
     };
     assert_eq!(bench.groups().place(), Some(&call));
 }

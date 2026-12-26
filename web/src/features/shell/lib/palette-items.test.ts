@@ -117,10 +117,10 @@ describe('Places', () => {
   });
 
   it('say which group they belong to, and a group opens where you were in it', () => {
-    expect(typed('weekend', { ...everything, channels: { g: 'p' } }).map(({ label, context }) => [label, context])).toEqual([
+    expect(typed('weekend', { ...everything, channels: { g: { kind: 'text', id: 'p' } } }).map(({ label, context }) => [label, context])).toEqual([
       ['Weekend crew', 'Group'], ['Weekend crew settings', 'Group'], ['plans', 'Weekend crew'], ['general', 'Weekend crew'], ['Join Lounge', 'Weekend crew, 1 here'],
     ]);
-    expect(typed('weekend crew', { ...everything, channels: { g: 'p' } })[0]!.action).toEqual({ kind: 'place', place: { kind: 'conversation', groupId: 'g', channelId: 'p' } });
+    expect(typed('weekend crew', { ...everything, channels: { g: { kind: 'text', id: 'p' } } })[0]!.action).toEqual({ kind: 'place', place: { kind: 'conversation', groupId: 'g', channelId: 'p' } });
     expect(labels('no such thing')).toEqual([]);
   });
 

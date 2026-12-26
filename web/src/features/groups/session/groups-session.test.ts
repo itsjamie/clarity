@@ -1,7 +1,7 @@
 import { webcrypto } from 'node:crypto';
 import type { GroupSnapshot, Media } from '@/generated/protocol';
 import { identityStore } from '@/lib/presence/presence-service';
-import { dan, direct, group, GroupsSocket, identity, mara, member, message, playProfile, stubServer, text, you } from '@/testing/groups-server';
+import { dan, direct, group, GroupsSocket, identity, mara, member, message, playProfile, stubServer, text, voice, you } from '@/testing/groups-server';
 import { stubSpeakers } from '@/testing/recorder';
 import type { Conversation } from './channel-machine';
 import { draftOf } from './drafts-machine';
@@ -45,6 +45,77 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('remembers only the selected channels after a reload, without joining or opening a private page', async () => {
+  const mixed = { ...crew, voiceEnabled: true, channels: [...crew.channels, voice('a', 'Lounge'), voice('b', 'Study')] };
+  const other = { ...crew, id: 'other' };
+  const session = await enter(mixed, other);
+  session.go({ kind: 'conversation', groupId: 'other', channelId: 'n' });
+  const target = { groupId: 'g', channelId: 'b' };
+  session.join(target);
+  session.go({ kind: 'call' });
+  expect(session.getSnapshot()).toMatchObject({ atCall: true, places: { place: { kind: 'voice', ...target } } });
+  session.go({ kind: 'invitation', code: 'private-link' });
+  expect(JSON.stringify(localStorage)).not.toContain('private-link');
+  leave();
+  await Promise.resolve();
+  const later = await enter(mixed, other);
+  expect(later.getSnapshot().places).toMatchObject({ place: { kind: 'none' }, visits: {}, recent: [] });
+  later.go();
+  expect(later.getSnapshot()).toMatchObject({ atCall: false, call: { kind: 'none' }, places: { place: { kind: 'voice', ...target } } });
+  expect(GroupsSocket.last.commands).toEqual([{ type: 'list' }]);
+  later.go({ kind: 'group', groupId: 'other' });
+  expect(later.getSnapshot().places.place).toEqual({ kind: 'conversation', groupId: 'other', channelId: 'n' });
+  GroupsSocket.last.push(crew, other);
+  later.go({ kind: 'group', groupId: 'g' });
+  expect(later.getSnapshot().places.place).toEqual({ kind: 'conversation', ...at });
+});
+
+it('stays on the selected voice channel while commands ahead of the join finish', async () => {
+  const mixed = { ...crew, voiceEnabled: true, channels: [...crew.channels, voice('a', 'Lounge')] };
+  const session = await enter(mixed);
+  session.go({ kind: 'conversation', ...at });
+  void session.send({ type: 'setProfile', name: 'Mara' });
+  void session.send({ type: 'setPresence', groupId: 'g', visible: true, includeVoice: true });
+  const target = { groupId: 'g', channelId: 'a' };
+  session.join(target);
+  session.go({ kind: 'call' });
+  const joining = { atCall: true, call: { kind: 'joining', ...target }, places: { place: { kind: 'voice', ...target } } };
+  expect(session.getSnapshot()).toMatchObject(joining);
+  GroupsSocket.last.roster(mixed);
+  expect(GroupsSocket.last.request.command.type).toBe('setPresence');
+  expect(session.getSnapshot()).toMatchObject(joining);
+  GroupsSocket.last.roster(mixed);
+  expect(GroupsSocket.last.request.command).toEqual({ type: 'joinVoice', ...target });
+  expect(session.getSnapshot()).toMatchObject(joining);
+});
+
+it('isolates channel selections by groups account and keeps working when storage is blocked', async () => {
+  const session = await enter(crew);
+  session.go({ kind: 'conversation', groupId: 'g', channelId: 'n' });
+  session.select('linked', primary);
+  await vi.waitFor(() => expect(session.getSnapshot().account.kind).toBe('linked'));
+  await GroupsSocket.last.signIn();
+  GroupsSocket.last.roster(crew);
+  session.go();
+  expect(session.getSnapshot().places.place).toEqual({ kind: 'conversation', ...at });
+  session.selectOwn();
+  await GroupsSocket.last.signIn();
+  GroupsSocket.last.roster(crew);
+  session.go();
+  expect(session.getSnapshot().places.place).toMatchObject({ channelId: 'n' });
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('No storage'); });
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('No storage'); });
+  leave();
+  await Promise.resolve();
+  const blocked = await enter(crew);
+  blocked.go();
+  expect(blocked.getSnapshot().places.place).toEqual({ kind: 'conversation', ...at });
+  blocked.go({ kind: 'conversation', groupId: 'g', channelId: 'n' });
+  blocked.go({ kind: 'add' });
+  blocked.go({ kind: 'group', groupId: 'g' });
+  expect(blocked.getSnapshot().places.place).toEqual({ kind: 'conversation', groupId: 'g', channelId: 'n' });
 });
 
 it('starts over once as the account it recovered, with nothing of the last one', async () => {

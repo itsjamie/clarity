@@ -34,6 +34,10 @@ Your friends and the requests that you ignored are there too. All tabs of a
 browser share them, so a change in one tab shows in the others. A browser that
 blocks site data keeps nothing. It has no identity, so only rooms work there.
 
+Each groups account has its own channel choices on this device. The desktop
+settings file and the browser's local storage keep group and channel IDs and
+the channel kind. Leaving a group keeps its choice for a later visit.
+
 ## Multiple processes
 
 Several processes can open the same desktop profile. Each store remembers
