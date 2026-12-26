@@ -75,6 +75,19 @@ mod x11 {
         None
     }
 
+    pub(super) fn check_windows(windows: &[Option<Screen>; 4]) {
+        let mut positions = std::collections::HashSet::new();
+        for Screen(conn, window) in windows.iter().flatten() {
+            let rect = conn.get_geometry(*window).unwrap().reply().unwrap();
+            positions.insert((rect.x, rect.y));
+        }
+        assert_eq!(
+            positions.len(),
+            4,
+            "windows opened on top of each other: {positions:?}"
+        );
+    }
+
     pub(super) fn request_close(Screen(conn, window): Screen) {
         let protocols = conn
             .intern_atom(false, b"WM_PROTOCOLS")
@@ -102,7 +115,7 @@ mod x11 {
 }
 
 #[cfg(target_os = "linux")]
-use x11::{request_close, visible_screen};
+use x11::{check_windows, request_close, visible_screen};
 
 // Only consider windows created by this test's UI thread.
 #[cfg(windows)]
@@ -192,6 +205,14 @@ impl eframe::App for Gallery {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        // eframe shows and raises the main window after its first paint. Without
+        // a window manager on Xvfb that would cover every pop-out opened during
+        // that paint, so Motion would correctly leave their next frames unread.
+        let frame = ui.ctx().cumulative_frame_nr();
+        if frame == 0 {
+            ui.ctx().request_repaint();
+            return;
+        }
         let on_stage = self.rows[0].display.placement == Placement::Stage;
         for (i, row) in self.rows.iter().enumerate() {
             let RemoteScreen::Watching { frames, .. } = &row.member.screen else {
@@ -219,7 +240,12 @@ impl eframe::App for Gallery {
             let RemoteScreen::Watching { frames, .. } = &row.member.screen else {
                 unreachable!()
             };
-            assert!(!frames.is_unread(), "new frame was not consumed");
+            assert!(
+                !frames.is_unread(),
+                "{} did not consume its picture on frame {frame} at {:?}",
+                NAMES[index],
+                row.display.placement
+            );
             row.display.picture.texture().unwrap().id()
         });
         assert_eq!(std::collections::HashSet::from(textures).len(), 4);
@@ -228,10 +254,10 @@ impl eframe::App for Gallery {
             assert!(windows[1..].iter().all(Option::is_some));
             self.events.send((Shown::OnStage, textures)).unwrap();
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if windows.iter().all(Option::is_some)
+        } else if frame >= 2
+            && windows.iter().all(Option::is_some)
             && self.close_at.is_some_and(|at| Instant::now() >= at)
         {
-            #[cfg(windows)]
             check_windows(&windows);
             self.close_at = None;
             self.events.send((Shown::InWindow, textures)).unwrap();
