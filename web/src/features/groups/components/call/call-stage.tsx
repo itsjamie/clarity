@@ -3,6 +3,7 @@ import type { GroupSnapshot } from '@/generated/protocol';
 import { OwnShare } from './own-share';
 import { runningShare } from './own-share-words';
 import { PersonBadge, PersonTile } from './person-tile';
+import { floating, type WindowEvent } from './screen-window-machine';
 import { placed } from './stage-layout';
 import type { Scene } from './use-scene';
 import { WatchedScreen } from './watched-screen';
@@ -11,14 +12,14 @@ import { WatchedScreen } from './watched-screen';
  * sight only the pictures stay, because one of them may play in its own window. */
 export function CallStage({ engine, snapshot, group, shown, scene, onPopped, onShape }: {
   engine: VoiceEngine; snapshot: VoiceSnapshot; group: GroupSnapshot | undefined; shown: boolean; scene: Scene;
-  onPopped: (id: string, popped: boolean) => void; onShape: (id: string, ratio: number) => void;
+  onPopped: (event: WindowEvent) => void; onShape: (id: string, ratio: number) => void;
 }) {
   const { plan, people, popped } = scene;
   const watched = snapshot.screens.filter(screen => screen.watching);
-  const places = watched.filter(screen => screen.id !== popped).map(screen => screen.id);
+  const places = watched.filter(screen => !floating(popped.get(screen.id))).map(screen => screen.id);
   const sharing = plan.own && runningShare(snapshot.sharing);
   return <>
-    {watched.map(screen => <WatchedScreen key={screen.id} engine={engine} snapshot={snapshot} screen={screen} popped={screen.id === popped}
+    {watched.map(screen => <WatchedScreen key={screen.id} engine={engine} snapshot={snapshot} screen={screen} windows={popped}
       box={plan.screens[places.indexOf(screen.id)]} onPopped={onPopped} onShape={onShape} />)}
     {shown && plan.own && sharing && <div className="call__own" style={placed(plan.own)}>
       <OwnShare engine={engine} sharing={sharing} form={plan.own.form} picture={plan.own.picture} />

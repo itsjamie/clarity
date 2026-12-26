@@ -150,6 +150,8 @@ pub enum CallAct {
     FullScreen(String),
     /// Move a watched screen to a window of its own.
     PopOut(String),
+    /// Open a compact, initially pinned window for just this person.
+    PictureInPicture(String),
     /// And back to the stage.
     BringBack(String),
     /// Keep that window above all others, or stop doing so.
@@ -261,7 +263,7 @@ impl Panel {
         let now = Instant::now();
         let people = session.peers.iter();
         let mut people: Vec<_> = people
-            .map(|peer| peer.model(!phase.deafened(), now))
+            .map(|peer| peer.model(session.listening(phase), now))
             .collect();
         let members = group.map_or(&[][..], |g| &g.members);
         // Somebody the list does not know yet comes last.

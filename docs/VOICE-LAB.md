@@ -1368,12 +1368,16 @@ should be gone after exit. Check the host after interrupted runs.
 
 ## Native speech detection
 
-Each incoming track sends a bounded copy of post-volume audio to a local
-Earshot detector. The playback path retains its own format. The detector
-uses 16 kHz mono PCM and requires two consecutive 16 ms frames with a
-score of at least 0.95 and an absolute peak above 128 in signed 16-bit
-samples. The threshold favors fewer false positives. The indicator does
-not gate the call or send speech activity to the service.
+Each incoming microphone sends a bounded copy of post-volume audio to a
+local Earshot detector after the receiver decides when to play or drop it.
+The meter waits for the same clock and cannot delay the playback branch.
+Two consecutive 16 ms frames at 16 kHz mono must peak above 128 in signed
+16-bit samples and score at least 0.95, or 0.75 with a crest factor over
+2.5. Reports can refresh after 80 ms. The ring lasts 200 ms from the
+latest report. Detection has no effect on transmitted or received audio.
+
+Run `cargo test --locked -p clarity-media --lib the_speaker_highlight`
+for the delayed Opus playout and discard regression.
 
 Run `cargo test --locked -p clarity-media --lib voice_speech` for the
 frame tests. To check the complete Opus path, set

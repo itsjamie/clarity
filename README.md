@@ -109,7 +109,11 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Vite proxies API and WebSoc
 
 ### Native client on Windows
 
-Install the x64 MSIX and launch **Clarity Share** from Start. The package includes the Visual C++ runtime. Clarity uses a GStreamer 1.28 or newer (MSVC x64) installation when it finds one. Otherwise choose **Download and install**: Clarity downloads the official package (541 MB), verifies it and keeps a private copy for your account (352 MB), without an administrator password and without changing anything else on the PC. A development MSIX requires trust in its accompanying public signing certificate on the test machine. See [Windows packaging and release tests](docs/WINDOWS-RELEASE.md).
+Run the x64 `Setup.exe` as your usual Windows user and open **Clarity Share** from Start. For an upgrade from MSIX, quit the old app and leave it installed until you verify your identity, contacts and settings in the new copy. Setup imports a single old profile when no native profile exists. It does not require an administrator or a certificate import. Windows privacy controls and application security checks still apply.
+
+The installer includes the Visual C++ runtime. Clarity looks for GStreamer 1.28 or newer (MSVC x64). If needed, choose **Download and install**. Clarity verifies the official download and keeps a private runtime for your account. See [Windows packaging and release tests](docs/WINDOWS-RELEASE.md).
+
+In **Settings → About**, choose **Check for updates**, **Download update** and then **Restart and update**. Preview installs stay on the preview channel. **Download updates automatically** is optional. You decide when Clarity restarts. See [Windows self-updates](docs/WINDOWS-UPDATES.md) for the release format, verification steps and troubleshooting.
 
 To build the native desktop client (`clarity-gui`) and CLI from source on Windows 10 1903 or newer, use the MSVC Rust toolchain.
 
@@ -131,7 +135,7 @@ Other settings on Windows help to share without the window. **Startup and window
 
 Right-click a friend in the sidebar of Home to pin them, or to copy a share request that you paste into your chat. You can opt in to notifications when pinned friends go live.
 
-Click the shared video in the desktop or web viewer to inspect a detail at its actual size. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds or **Shift-drag** to draw a temporary trail. In the desktop app **F11** fills the display and **Open in a window** gives the video a window of its own. Turn on **Save bandwidth** under **Picture quality** there, or in the Stats of the web viewer, to request lower video quality just for your connection. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can turn this notification off under **Settings → Notifications**. **Settings → Video** shows which formats this computer can send and lets you put the best one first. After you installed a graphics driver or a codec, **Check again** finds it without a restart.
+Click the shared video in the desktop or web viewer to inspect a detail at its actual size. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds or **Shift-drag** to draw a temporary trail. In the desktop app **F11** fills the display and **Open in a window** gives the video a window of its own. In a call, use **Picture in picture** on each of up to four watched screens for independent windows that start on top. Drag the title bar to move the app and any edge or corner to resize it. Turn on **Save bandwidth** under **Picture quality** there, or in the Stats of the web viewer, to request lower video quality just for your connection. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can turn this notification off under **Settings → Notifications**. **Settings → Video** shows which formats this computer can send and lets you put the best one first. After you installed a graphics driver or a codec, **Check again** finds it without a restart.
 
 How Windows differs from Linux:
 

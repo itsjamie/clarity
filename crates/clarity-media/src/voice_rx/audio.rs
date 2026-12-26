@@ -1,4 +1,64 @@
 use super::{Mix, OutputMode, SDPMessage, screens};
+use gstreamer::{self as gst, prelude::*};
+use std::sync::{Arc, Mutex};
+
+/// A pad starts Current. When RTP changes owner, its speech reports wait
+/// for a serialized marker behind the old, already decoded audio. Only the
+/// latest marker makes the route Current again. The pad owns its lifetime.
+#[derive(Default, Debug, PartialEq)]
+enum Route {
+    #[default]
+    Current,
+    Waiting(gst::Seqnum),
+}
+
+impl Route {
+    fn arrive(&mut self, marker: gst::Seqnum) {
+        if *self == Self::Waiting(marker) {
+            *self = Self::Current;
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct MonitorRoute(Arc<Mutex<Route>>);
+
+impl MonitorRoute {
+    const MARKER: &str = "clarity-audio-owner";
+
+    pub(super) fn install(branch: &gst::Bin) -> Result<Self, ()> {
+        let route = Self::default();
+        let hearing = route.clone();
+        branch
+            .by_name("speech")
+            .and_then(|e| e.static_pad("sink"))
+            .ok_or(())?
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(event) = info.event()
+                    && event.has_name(Self::MARKER)
+                {
+                    hearing
+                        .0
+                        .lock()
+                        .expect("audio route")
+                        .arrive(event.seqnum());
+                }
+                gst::PadProbeReturn::Ok
+            })
+            .ok_or(())?;
+        Ok(route)
+    }
+
+    pub(super) fn changed(&self) -> gst::Event {
+        let event = gst::event::CustomDownstream::new(gst::Structure::new_empty(Self::MARKER));
+        *self.0.lock().expect("audio route") = Route::Waiting(event.seqnum());
+        event
+    }
+
+    pub(super) fn current(&self) -> bool {
+        *self.0.lock().expect("audio route") == Route::Current
+    }
+}
 
 /// Standalone loopback starts Direct. Installing the group roster permanently
 /// replaces that fallback with the exact allowed publications. Each new
@@ -145,6 +205,22 @@ impl Mix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_speech_cannot_light_up_the_next_owner_even_after_two_changes() {
+        crate::ensure_gstreamer().unwrap();
+        let route = MonitorRoute::default();
+        assert!(route.current());
+        let old = route.changed();
+        let new = route.changed();
+        assert!(!route.current());
+        route.0.lock().unwrap().arrive(old.seqnum());
+        assert!(!route.current());
+        route.0.lock().unwrap().arrive(new.seqnum());
+        assert!(route.current());
+        route.0.lock().unwrap().arrive(old.seqnum());
+        assert!(route.current());
+    }
 
     fn offer(mix: &mut Mix, display: &str) {
         crate::ensure_gstreamer().unwrap();

@@ -1032,14 +1032,17 @@ question from the browser. If that cannot be shared,
 the old one stays. When the window you share closes, sharing ends and the call
 says so.
 
-Use **Watch** beside a presenter to select up to two screens. With two on the
-stage, **Watch** asks which of them makes room, and the new one takes its place.
+Use **Watch** beside a presenter to select up to four screens. A fifth asks
+which one to replace. Screens in their own windows still count.
 The controls of a screen lie over its picture while the pointer or the keyboard is
 there, or after a tap. They stay while there is no picture, for example because the
 screen is paused. Its **Volume** is separate from the voice of the person. Deafen
-silences both incoming mixes. **Open in a window** uses browser picture-in-picture
-where available. That window stays open while the screen is paused or its connection
-is lost, and says so. Closing it, or **Bring back**, returns to inline playback.
+silences both incoming mixes. **Picture in picture** uses the browser's
+floating player when available. **Open in a window** gives each picture its
+own resizable window. Allow pop-ups for Clarity to open up to four windows.
+If the browser's floating player is occupied, another picture opens in a
+separate window too. A pause keeps the window open. Closing it or choosing
+**Bring back** returns only that picture to the call.
 **Stop watching** releases that subscription. Choose **Watch** again after the
 presenter stopped and shares anew. Leaving or losing the call stops sharing and
 clears selections. Recovery never resumes them. If a lost connection ended what you
@@ -1051,7 +1054,7 @@ sharing HD text can keep the same dimensions and update less often.
 Motion and smaller captures use a lower resolution. Without it, the browser still
 reduces the requested quality when more packets are lost than it can repair, and
 says so over the picture. Microphone loss
-affects both screens. Video loss affects only that screen. The relay can
+affects all automatic screens. Video loss affects only that screen. The relay can
 lower the delivered quality further. **Picture quality** also shows received
 dimensions, decoded frames per second, incoming video payload rate and packet
 loss when available. These measurements stay on your device.

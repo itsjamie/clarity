@@ -1520,6 +1520,16 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect(mutedPeople).toHaveCount(1);
     await expect(callView(page).locator('.person-tile[data-speaking]')).toContainText('Mara', { timeout: 10_000 });
     await expect(calls.locator('.ui-avatar[data-speaking]')).toHaveCount(1, { timeout: 10_000 });
+    // An active publisher must go dark for just the listener who muted them.
+    const speaker = await soundOf(page, 'Mara');
+    await speaker.mute.click();
+    await expect(speaker.mute).toBeChecked();
+    await expect(callView(page).locator('.person-tile[data-speaking]')).toHaveCount(0);
+    await expect(calls.locator('.ui-avatar[data-speaking]')).toHaveCount(0);
+    expect(await liveMics(friend)).toBe(1);
+    await speaker.mute.click();
+    await closePopups(page);
+    await expect(callView(page).locator('.person-tile[data-speaking]')).toContainText('Mara', { timeout: 10_000 });
     await deafen(friend).click();
     await expect(people(friend).getByText('Deafened', { exact: true })).toHaveCount(1);
     await expect(mutedPeople).toHaveCount(2);
@@ -2102,6 +2112,69 @@ async function observeSinks(viewer: Page) {
   return { sinks, tone, expectMic, expectIsolated, measure };
 }
 
+test('private voice plays four independent screen windows and returns one at a time', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(150_000);
+  const clients = [page];
+  try {
+    await observeVoice(page);
+    await openCreator(page);
+    const group = randomUUID();
+    await createGroup(page, group);
+    await joinCall(page, group);
+    for (let i = 1; i <= 4; i++) {
+      const client = await browser.newPage({ baseURL });
+      clients.push(client);
+      await observeVoice(client);
+      const invitation = await invite(page, group);
+      await start(client, 'Presenter ' + i);
+      await joinGroup(client, invitation);
+      await joinCall(client, group);
+    }
+    const viewer = clients[4]!;
+    const colors = ['red', 'lime', 'blue', 'magenta'];
+    const channels = [0, 1, 2, 0] as const;
+    const names: string[] = [];
+    for (const [i, color] of colors.entries()) {
+      const sender = clients[i]!;
+      await installDisplay(sender, color);
+      await share(sender);
+      names.push(await watchNewShare(viewer));
+      await decodedScreen(viewer, names[i]!, channels[i]!);
+    }
+    expect(new Set(names).size).toBe(4);
+    const windows: Page[] = [];
+    for (const name of names) {
+      await viewer.bringToFront();
+      const tool = await screenTool(viewer, name, 'Open in a window');
+      const [child] = await Promise.all([viewer.waitForEvent('popup'), tool.click()]);
+      windows.push(child);
+      await expect(child.locator('main')).toHaveCSS('display', 'grid');
+      await expect(screenFrom(child, name)).toHaveJSProperty('muted', true);
+    }
+    await Promise.all(windows.map((child, i) => decodedScreen(child, names[i]!, channels[i]!)));
+    await expect(callView(viewer).getByRole('figure')).toHaveCount(0);
+    await pauseShare(clients[2]!);
+    await expect(windows[2]!.getByText('Screen paused')).toBeVisible();
+    await resumeShare(clients[2]!);
+    await decodedScreen(windows[2]!, names[2]!, 2);
+    await windows[1]!.close();
+    await decodedScreen(viewer, names[1]!, 1);
+    await expect(callView(viewer).getByRole('figure')).toHaveCount(1);
+    await windows[0]!.getByRole('button', { name: 'Bring back to the call' }).click();
+    await decodedScreen(viewer, names[0]!, 0);
+    await windows[2]!.getByRole('button', { name: 'Stop watching' }).click();
+    await expect.poll(() => windows[2]!.isClosed()).toBe(true);
+    await expect(watchButtons(viewer)).toHaveCount(1);
+    await decodedScreen(windows[3]!, names[3]!, 0);
+    await stopShare(clients[3]!);
+    await expect.poll(() => windows[3]!.isClosed()).toBe(true);
+    await expect(callView(viewer).getByRole('figure')).toHaveCount(2);
+  } finally {
+    await Promise.all(clients.slice(1).map(client => client.context().close()));
+  }
+});
+
 test('ten profiles exchange audio and watch simultaneous shares after the first speaker leaves', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
   const duration = process.env.CLARITY_SOAK_ID ? Number(process.env.CLARITY_VOICE_SOAK_SECONDS) : 0;
@@ -2325,7 +2398,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     if (process.env.CLARITY_REQUIRE_PIP === '1') expect(pip, 'Picture-in-picture support is required').toBe(true);
     const popOutFirst = async () => {
       await viewer.bringToFront();
-      await (await screenTool(viewer, firstAccount, 'Open in a window')).click();
+      await (await screenTool(viewer, firstAccount, 'Picture in picture')).click();
       await expect.poll(() => viewer.evaluate(() => document.pictureInPictureElement?.getAttribute('aria-label')))
         .toBe('Screen from ' + firstAccount);
     };

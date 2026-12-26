@@ -32,7 +32,7 @@ because LiveKit derives its bundled codec map from that line even
 after it becomes inactive. Capture supports up to 1080p, targeting 30 fps
 for Text and 60 fps for Motion. A separate capture pipeline isolates
 source loss from the microphone. Each viewer
-selects up to two video publication IDs. Both clients pair audio by
+selects up to four video publication IDs. Both clients pair audio by
 the presenter's call identity and mix it separately from speech. Native
 viewers request VP8 or AV1 video and optional Opus sound only for watched
 screens. The native mixer checks each audio publication against the

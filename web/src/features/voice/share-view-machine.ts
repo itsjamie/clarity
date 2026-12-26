@@ -1,6 +1,6 @@
-export const WATCH_LIMIT = 2;
+export const WATCH_LIMIT = 4;
 
-/** One call starts empty. Watch selects up to two published screen SIDs, which
+/** One call starts empty. Watch selects up to four published screen SIDs, which
  * stay in the order they were chosen. One that is watched instead of another
  * takes its place, or the free one if the other ended meanwhile. Stop or a
  * roster change removes selections. Stale buttons cannot select replacement

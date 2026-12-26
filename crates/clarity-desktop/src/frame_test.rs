@@ -5,6 +5,61 @@ use clarity_client::voice::{RemoteMic, RemoteScreen, VoicePeer};
 use clarity_protocol::GroupRole;
 use egui::PointerButton;
 
+fn hold(bench: &mut Bench<Window>, at: egui::Pos2, pressed: bool) {
+    bench.step(vec![egui::Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }]);
+}
+
+#[test]
+fn the_borderless_window_resizes_from_every_edge_and_corner_on_press() {
+    use egui::{CursorIcon as Cursor, ViewportCommand::BeginResize, viewport::ResizeDirection::*};
+    let mut bench = window(NORMAL);
+    for (at, direction, cursor) in [
+        (pos2(600.0, 2.0), North, Cursor::ResizeVertical),
+        (pos2(600.0, 798.0), South, Cursor::ResizeVertical),
+        (pos2(2.0, 450.0), West, Cursor::ResizeHorizontal),
+        (pos2(1278.0, 450.0), East, Cursor::ResizeHorizontal),
+        (pos2(8.0, 2.0), NorthWest, Cursor::ResizeNwSe),
+        (pos2(1272.0, 2.0), NorthEast, Cursor::ResizeNeSw),
+        (pos2(9.0, 791.0), SouthWest, Cursor::ResizeNeSw),
+        (pos2(1271.0, 791.0), SouthEast, Cursor::ResizeNwSe),
+    ] {
+        bench.point_at(at);
+        assert_eq!(bench.cursor(), cursor, "{at:?}");
+        bench.asked();
+        hold(&mut bench, at, true);
+        assert_eq!(bench.asked(), [BeginResize(direction)], "{at:?}");
+        bench.point_at(at + vec2(1.0, 1.0));
+        hold(&mut bench, at, false);
+        assert!(bench.asked().is_empty(), "one native resize per press");
+    }
+}
+
+#[test]
+fn the_title_moves_the_window_but_search_and_caption_buttons_do_not() {
+    use egui::ViewportCommand::{Maximized, StartDrag};
+    let mut bench = window(NORMAL);
+    let at = pos2(244.0, 22.0);
+    bench.asked();
+    bench.point_at(at);
+    hold(&mut bench, at, true);
+    bench.point_at(at + vec2(24.0, 0.0));
+    bench.point_at(at + vec2(48.0, 0.0));
+    hold(&mut bench, at + vec2(48.0, 0.0), false);
+    assert_eq!(bench.asked(), [StartDrag]);
+    bench.click_at(at);
+    bench.click_at(at);
+    assert_eq!(bench.asked(), [Maximized(true)]);
+    bench.tap("Maximize");
+    assert_eq!(bench.asked(), [Maximized(true)]);
+    bench.tap("Search");
+    assert!(bench.asked().is_empty());
+}
+
 /// Sums up the red numbers of the rows in one part of the window.
 fn calls(bench: &Bench<Window>, part: Part) -> u32 {
     let rows = bench.seen().filter(|seen| part.holds(seen));

@@ -175,7 +175,7 @@ export function fit(ratio: number, room: Size): Size {
 
 /** Where these pictures go from the corner at zero, and the room they take. Side
  * by side they are equally high and below each other equally wide, whichever
- * shows more. */
+ * shows more. For three or four also consider a grid, centering a lone last picture. */
 export function pictures(room: Size, ratios: number[]): { boxes: Box[]; used: Size } {
   const gaps = GAP * (ratios.length - 1);
   const wide = ratios.reduce((sum, ratio) => sum + ratio, 0);
@@ -185,13 +185,29 @@ export function pictures(room: Size, ratios: number[]): { boxes: Box[]; used: Si
   const beside = 1.02 * height * height * wide >= width * width * tall;
   let left = 0;
   let top = 0;
-  const boxes = ratios.map(ratio => {
+  let boxes = ratios.map(ratio => {
     const box = beside ? { left, top, width: Math.floor(height * ratio), height: Math.floor(height) }
       : { left, top, width: Math.floor(width), height: Math.floor(width / ratio) };
     if (beside) left += box.width + GAP;
     else top += box.height + GAP;
     return box;
   });
+  if (ratios.length > 2) {
+    const cell = { width: Math.max(1, (room.width - GAP) / 2), height: Math.max(1, (room.height - GAP) / 2) };
+    const grid = ratios.map((ratio, index) => {
+      const column = index === 2 && ratios.length === 3 ? 0.5 : index % 2;
+      const height = Math.min(cell.height, cell.width / ratio);
+      return {
+        left: Math.floor(column * (cell.width + GAP) + (cell.width - height * ratio) / 2),
+        top: Math.floor(Math.floor(index / 2) * (cell.height + GAP) + (cell.height - height) / 2),
+        width: Math.floor(height * ratio), height: Math.floor(height),
+      };
+    });
+    const area = (screens: Box[]) => screens.reduce((sum, box) => sum + box.width * box.height, 0);
+    if (area(grid) >= area(boxes)) {
+      boxes = moved(grid, { left: -Math.min(...grid.map(box => box.left)), top: -Math.min(...grid.map(box => box.top)) });
+    }
+  }
   return { boxes, used: {
     width: Math.max(...boxes.map(box => box.left + box.width)),
     height: Math.max(...boxes.map(box => box.top + box.height)),

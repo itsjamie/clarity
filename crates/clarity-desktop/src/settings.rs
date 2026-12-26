@@ -76,7 +76,7 @@ pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: 
             SettingsSection::Server => server(ui, pal, state),
             #[cfg(windows)]
             SettingsSection::Startup => startup(ui, pal, state),
-            SettingsSection::About => about(ui, pal),
+            SettingsSection::About => about(ui, pal, state),
         });
     });
 }
@@ -715,8 +715,12 @@ fn startup(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     });
 }
 
-fn about(ui: &mut egui::Ui, pal: &Palette) {
+fn about(ui: &mut egui::Ui, pal: &Palette, _state: &mut AppState) {
     const LOGO: f32 = 40.0;
+    #[cfg(any(windows, test))]
+    let version = _state.updates.version();
+    #[cfg(not(any(windows, test)))]
+    let version = env!("CARGO_PKG_VERSION");
     settings_group(ui, pal, None, |ui| {
         settings_block(ui, pal, |ui| {
             ui.horizontal(|ui| {
@@ -725,13 +729,18 @@ fn about(ui: &mut egui::Ui, pal: &Palette) {
                 ui.add(egui::Image::new(logo).fit_to_exact_size(egui::Vec2::splat(LOGO)));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
                     ui.add(plain(strong("Clarity Share", 16.0, pal.text_bright)));
-                    ui.add(plain(text(version, 13.0, pal.text_muted)));
+                    ui.add(plain(text(
+                        format!("Version {version}"),
+                        13.0,
+                        pal.text_muted,
+                    )));
                 });
             });
         });
     });
+    #[cfg(any(windows, test))]
+    crate::updates::settings(ui, pal, _state);
 }
 
 /// What this computer can encode.

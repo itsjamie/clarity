@@ -167,6 +167,8 @@ pub struct Settings {
     pub keep_running: bool,
     /// Whether the user was told so. That happens the first time only.
     pub told_keeps_running: bool,
+    /// Check GitHub and download a signed Windows update. Restarting is always explicit.
+    pub automatic_updates: bool,
     /// Whether the user knows that others see the display name. It used to stay on this device, so
     /// the profile of an older version doesn't say.
     pub told_name_shows: bool,
@@ -246,6 +248,7 @@ impl Default for Settings {
             close_when_empty: false,
             keep_running: true,
             told_keeps_running: false,
+            automatic_updates: false,
             told_name_shows: false,
             room_access: RoomAccess::FriendsOnly,
             codec_ranking: Vec::new(),
@@ -369,6 +372,7 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"always_relay":true}"#).expect("parse");
         assert!(settings.always_relay);
         assert!(settings.keep_running);
+        assert!(!settings.automatic_updates);
         assert_eq!(settings.group_alerts, GroupAlerts::Off);
         assert!(settings.notify_requests && settings.play_gifs);
         assert_eq!(settings.quick_reactions, ["👍", "❤️", "😂"]);

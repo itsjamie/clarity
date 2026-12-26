@@ -1675,7 +1675,7 @@ impl Groups {
         let roster = self.roster();
         let news = self.call().map(|call| group_voice::about_sound(&call));
         let (names, news) = (roster.names(store), news.unwrap_or_default());
-        if let Some(act) = self.voice.windows(ctx, pal, names, &news) {
+        for act in self.voice.windows(ctx, pal, names, &news) {
             if matches!(act, CallAct::BringBack(_))
                 && let Some((group, channel)) = self.voice.place()
             {

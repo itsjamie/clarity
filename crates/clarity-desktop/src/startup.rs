@@ -1,13 +1,50 @@
-//! Whether Clarity starts when somebody signs in to Windows. Windows owns the
-//! setting, including any override in Task Manager.
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use windows::ApplicationModel::StartupTask;
-pub use windows::ApplicationModel::StartupTaskState as Status;
+//! Optional sign-in for a per-user desktop installation. Windows can
+//! disable the entry in Startup apps. Never write to that override.
+use std::{
+    path::Path,
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+use windows_registry::CURRENT_USER;
 
 use crate::{
     theme::Palette,
     ui::{Button, SettingsRow, settings_switch, spinner},
 };
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// These are also the AppUserModelIDs on the installed Start shortcuts.
+/// A checkout or a stray copy of the GUI must not register itself at login.
+pub fn installed() -> Option<(&'static str, std::path::PathBuf)> {
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    let launcher = bin.join("clarity-launcher.exe");
+    if !launcher.is_file() {
+        return None;
+    }
+    let ids = [
+        "ClarityShare.Desktop",
+        "ClarityShare.Desktop.Development",
+        "ClarityShare.Desktop.Unsigned",
+    ];
+    let id = ids.into_iter().find(|id| {
+        let key = format!(r"Software\ClarityShare\Installations\{id}");
+        CURRENT_USER
+            .open(key)
+            .and_then(|key| key.get_string("Bin"))
+            .is_ok_and(|path| Path::new(&path) == bin)
+    })?;
+    Some((id, launcher))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Disabled,
+    Enabled,
+    DisabledByUser,
+    Unavailable,
+}
 
 /// What Windows said last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,17 +89,62 @@ pub enum Startup {
     Known(Answer),
 }
 
-fn update(enable: Option<bool>) -> windows::core::Result<Status> {
-    let task = StartupTask::GetAsync(windows::core::h!("ClarityStartup"))?.join()?;
-    match enable {
-        Some(true) => return task.RequestEnableAsync()?.join(),
-        Some(false) => task.Disable()?,
-        None => {}
-    }
-    task.State()
+fn command(launcher: &Path) -> Option<String> {
+    let line = format!(r#""{}" --background"#, launcher.to_str()?);
+    (line.encode_utf16().count() < 260).then_some(line)
 }
 
-/// Asks on a thread, because Windows may take its time or ask the user.
+/// Only our exact command belongs to us. Startup apps marks an entry
+/// it has disabled with a 3 or 7 in the first byte of its binary value.
+fn status(ours: &str, value: Option<&str>, approved: &[u8]) -> Status {
+    match value {
+        None => Status::Disabled,
+        Some(line) if line != ours => Status::Unavailable,
+        Some(_) if matches!(approved.first(), Some(3 | 7)) => Status::DisabledByUser,
+        Some(_) => Status::Enabled,
+    }
+}
+
+fn update(enable: Option<bool>) -> Answer {
+    let Some((id, launcher)) = installed() else {
+        return Answer::Missing;
+    };
+    let Some(line) = command(&launcher) else {
+        return Answer::Is(Status::Unavailable);
+    };
+    let read = || {
+        let value = CURRENT_USER.open(RUN).and_then(|key| key.get_string(id));
+        // Only a missing key/value is an unused name. Leave an unreadable
+        // value or one of a different registry type alone.
+        if let Err(error) = &value
+            && error.code() != windows::core::HRESULT::from_win32(2)
+        {
+            return Status::Unavailable;
+        }
+        let approved = CURRENT_USER
+            .open(APPROVED)
+            .and_then(|key| key.get_value(id))
+            .ok();
+        status(
+            &line,
+            value.as_deref().ok(),
+            approved.as_ref().map_or(&[], AsRef::as_ref),
+        )
+    };
+    let before = read();
+    let result = match (before, enable) {
+        (Status::Disabled, Some(true)) => CURRENT_USER
+            .create(RUN)
+            .and_then(|key| key.set_string(id, &line)),
+        (Status::Enabled, Some(false)) => CURRENT_USER
+            .create(RUN)
+            .and_then(|key| key.remove_value(id)),
+        _ => return Answer::Is(before),
+    };
+    Answer::Is(result.map_or(Status::Unavailable, |()| read()))
+}
+
+/// Keep registry access off the UI thread.
 fn ask(ctx: &egui::Context, enable: Option<bool>) -> Receiver<Answer> {
     let (send, reply) = mpsc::channel();
     let ctx = ctx.clone();
@@ -70,7 +152,7 @@ fn ask(ctx: &egui::Context, enable: Option<bool>) -> Receiver<Answer> {
     let _ = std::thread::Builder::new()
         .name("clarity-startup".into())
         .spawn(move || {
-            let _ = send.send(update(enable).map_or(Answer::Missing, Answer::Is));
+            let _ = send.send(update(enable));
             ctx.request_repaint();
         });
     reply
@@ -170,10 +252,7 @@ impl Startup {
                 }
                 return;
             }
-            Some(Answer::Is(Status::EnabledByPolicy)) => {
-                "Your organization starts Clarity Share when you sign in."
-            }
-            Some(Answer::Is(_)) => "Your organization turned this off.",
+            Some(Answer::Is(Status::Unavailable)) => "Windows couldn't update this startup entry.",
             Some(Answer::Missing) => "This needs the installed version of Clarity Share.",
         };
         SettingsRow::new(TITLE).sub(why).show(ui, pal, |_| {});
@@ -210,6 +289,23 @@ mod tests {
 
     const ON: Answer = Answer::Is(Status::Enabled);
     const OFF: Answer = Answer::Is(Status::Disabled);
+
+    #[test]
+    fn login_quotes_the_launcher_and_respects_windows_startup_apps() {
+        let line = command(Path::new(r"C:\Clarity Share\bin\clarity-launcher.exe")).unwrap();
+        assert_eq!(
+            line,
+            r#""C:\Clarity Share\bin\clarity-launcher.exe" --background"#
+        );
+        assert_eq!(status(&line, None, &[]), Status::Disabled);
+        assert_eq!(status(&line, Some(&line), &[]), Status::Enabled);
+        assert_eq!(status(&line, Some(&line), &[2]), Status::Enabled);
+        for flag in [3, 7] {
+            assert_eq!(status(&line, Some(&line), &[flag]), Status::DisabledByUser);
+        }
+        assert_eq!(status(&line, Some("another.exe"), &[]), Status::Unavailable);
+        assert!(command(Path::new(&"a".repeat(260))).is_none());
+    }
 
     /// Windows, answered by hand. Holds what it was asked and where the answer goes.
     #[derive(Default)]

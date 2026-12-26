@@ -1,19 +1,21 @@
 import { WATCH_LIMIT } from '@/features/voice/share-view-machine';
 import type { VoiceSnapshot } from '@/features/voice/voice-engine';
 import type { CallPerson } from './call-people';
+import { floating, type Floating, type ScreenWindows } from './screen-window-machine';
 import type { Load } from './stage-layout';
 
 /** What a tile offers about the screen that someone shares. */
 export type Offer = { kind: 'none' }
   /** You watch it in a window of its own. */
-  | { kind: 'window'; id: string }
+  | { kind: 'window'; id: string; place: Floating }
   /** Instead of names the screens that can make room, when you watch as many as you can. */
   | { kind: 'watch'; id: string; instead: { id: string; name: string }[] };
 
-export function offerOf(person: Pick<CallPerson, 'identity'>, { screens, participants }: Pick<VoiceSnapshot, 'screens' | 'participants'>, popped: string | undefined): Offer {
+export function offerOf(person: Pick<CallPerson, 'identity'>, { screens, participants }: Pick<VoiceSnapshot, 'screens' | 'participants'>, popped: ScreenWindows | undefined): Offer {
   const screen = screens.find(item => item.identity === person.identity);
   if (!screen) return { kind: 'none' };
-  if (screen.watching) return screen.id === popped ? { kind: 'window', id: screen.id } : { kind: 'none' };
+  const place = floating(popped?.get(screen.id));
+  if (screen.watching) return place ? { kind: 'window', id: screen.id, place } : { kind: 'none' };
   const watched = screens.filter(item => item.watching);
   return { kind: 'watch', id: screen.id, instead: watched.length < WATCH_LIMIT ? []
     : watched.map(({ id, identity }) => ({ id, name: participants.find(item => item.identity === identity)?.name ?? identity })) };
