@@ -15,6 +15,8 @@ use crate::theme::{BUTTON_TEXT, CONTROL_RADIUS, NEUTRAL_TEXT, Palette};
 
 /// Somebody or something a list offers.
 pub struct Offer<'a> {
+    /// The friend code or emoji, even when the list only shows a name.
+    pub key: &'a str,
     pub name: &'a str,
     /// Stands in front of the name, where a person has a picture.
     pub emoji: Option<&'a str>,
@@ -92,9 +94,9 @@ fn row(ui: &mut Ui, pal: &Palette, offer: &Offer, chosen: bool) -> Response {
     const AVATAR: f32 = 24.0;
     const EDGE: f32 = 8.0;
     let size = vec2(ui.available_width(), HEIGHT);
-    let (id, rect) = ui.allocate_space(size);
+    let (_, rect) = ui.allocate_space(size);
     // A request to pick an earlier suggestion cannot pick its replacement at the same index.
-    let id = id.with((offer.name, offer.detail, offer.emoji));
+    let id = ui.unique_id().with(("suggestion", offer.key));
     let response = ui.interact(rect, id, Sense::CLICK);
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::SelectableLabel, true, chosen, offer.name)
@@ -156,6 +158,7 @@ mod tests {
         text: String,
         chosen: usize,
         pointed: Vec<Pointed>,
+        code: &'static str,
         detail: Option<&'static str>,
     }
 
@@ -166,11 +169,12 @@ mod tests {
             let field = ui.text_edit_singleline(&mut writing.text);
             field.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, "Message"));
             let offers = [
-                ("Dan", Some("clr-DANI-DANI")),
-                (LONG, None),
-                ("Mara", writing.detail),
+                ("clr-DANI-DANI", "Dan", Some("clr-DANI-DANI")),
+                ("clr-LONG-LONG", LONG, None),
+                (writing.code, "Mara", writing.detail),
             ];
-            let offers = offers.map(|(name, detail)| Offer {
+            let offers = offers.map(|(key, name, detail)| Offer {
+                key,
                 name,
                 emoji: None,
                 detail,
@@ -214,14 +218,18 @@ mod tests {
 
     #[test]
     fn a_late_press_cannot_choose_a_different_person_with_the_same_name() {
-        let mut bench = bench();
-        bench.state.detail = Some("clr-MARA-MARA");
-        bench.step(vec![]);
-        bench.state.detail = Some("clr-MARI-MARI");
-        bench.invoke("Mara");
-        assert!(bench.state.pointed.is_empty());
-        bench.invoke("Mara");
-        assert_eq!(bench.state.pointed, [Pointed::Picked(2)]);
+        for show_code in [false, true] {
+            let mut bench = bench();
+            bench.state.code = "clr-MARA-MARA";
+            bench.state.detail = show_code.then_some(bench.state.code);
+            bench.step(vec![]);
+            bench.state.code = "clr-MARI-MARI";
+            bench.state.detail = show_code.then_some(bench.state.code);
+            bench.invoke("Mara");
+            assert!(bench.state.pointed.is_empty());
+            bench.invoke("Mara");
+            assert_eq!(bench.state.pointed, [Pointed::Picked(2)]);
+        }
     }
 
     #[test]

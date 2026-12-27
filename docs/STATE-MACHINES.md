@@ -226,6 +226,7 @@ Settings was opened from. Back and Esc return there once.
 - Each desktop room message carries `ChatOrigin`. Local sends stay Sent. Incoming messages start Unread and become Read when the Chat tab shows the latest one in a focused window without a modal. The badge counts retained Unread entries. Eviction and session replacement discard those entries. What others write is also said once to somebody who listens, while the chat is open or when it opens again (`Told` in `room_panel.rs`).
 - The message field derives `Draft` (`Empty | Ready | TooLong(over)`) from what is typed. A message that is too long stays in the field, with how many characters it is over.
 - The host can answer only a current request in a connected, open room, above its stage or on Home. Both read the requests of `OpenRoom`. Each row binds input to its peer ID. Answering consumes the request through `RequestGone`, so a late click cannot approve a replacement, and the second click of a double click answers nobody.
+- On both surfaces, **Let in** and **Decline** describe the caller by their proven code or warn that their name is unverified. Only confirmed contacts are labeled **Friend**.
 
 **Room return, `RoomReturn`** (`state.rs`)
 - `Home | Conversation`. Entering the room from the groups screen remembers Conversation, and leaving the room uses it once. The groups keep their place meanwhile, so nothing else has to be stored.
@@ -596,7 +597,7 @@ A screen looks and works the same in a room and in a call. `screen_tools.rs` has
 
 **Shell overlay, search and room creation: `ShellOverlay`, `Palette`, `CreateRoomFormState`** (`features/shell/lib/overlay-machine.ts`, `features/shell/lib/palette-machine.ts`, `features/room-creation/components/create-room-form-machine.ts`)
 - One overlay at a time: `none | palette { entry } | create-room | add-friend { code }`. `entry` says whether the search opens for words, or for a link or a code. `code` is a friend code that was pasted into the search. Only an identity can ask somebody, so without one every way to add a friend leads to the first run instead, and a room doesn't offer it. While one of the two dialogs is open, the shortcuts for the search, the other dialog and other pages do nothing.
-- Inside the search, `Palette` moves from `search` to `link`. An `invalid` link stays editable. Clear edits the current field to empty and focuses it. Back and Esc clear the link and return to `search`, or close a search that was opened for a link. **Cancel** closes either view. The selection is the ID of a result, because results move while the search is open. When that one is gone, the first one takes its place. Closing discards the query.
+- Inside the search, `Palette` moves from `search` to `link`. An `invalid` link stays editable. Clear edits the current field to empty and focuses it. Back and Esc clear the link and return to `search`, or close a search that was opened for a link. **Cancel** closes either view. Room shortcuts and Esc affect only the palette while it is open. Ctrl/Cmd+K still toggles it. The selection is the ID of a result, because results move while the search is open. When that one is gone, the first one takes its place. Closing discards the query.
 - Phones and tablets omit **Create a room** from the suggested actions. Searching for it explains that sharing requires a computer.
 - What the search lists is worked out each time (`palette-items.ts`) and kept nowhere. Before anything is typed, that is where you were last, what is new, people, the rooms and calls that go on, and actions. Each stands there once, and the place on screen not at all. After a reload nothing knows where you were, and your groups take that part. A pasted link, the code of an invitation or a friend code is the only result. So is the short code of another device as that one shows it, and in any other form where a link is asked for. A link for another server opens there, in a new tab. Nobody is taken out of a room: the search says to leave it first.
 - The form runs `editing → submitting → created`, and `created` is final, so it closes its dialog. Closing the dialog before that gives up the request. The server may still make the room, but nothing opens it or keeps its secret, and it expires unused.
@@ -952,7 +953,7 @@ turned down.
 - A recording and a file on its way go with the page. `GroupsSession` has the browser ask before that.
 - The editor is `reading | editing { original, typed, body, failure } | saving { original, typed, body } | retired { typed }`. `typed` is what the text field shows, with the names of people, and `body` is the same for the server, with their friend codes. It moves to another message only while nothing was typed.
 - A page with another revision of the message, or without it where the history would show it, ends the edit. `retired` keeps the text to copy until dismissed, unless the message already reads as intended. The results of a search, and a history that begins after the message, tell nothing about it, so the edit stays open and the conversation offers the way back to it. A reply follows the same rule (`unchanged` in `channel-machine.ts`).
-- If the original changed or disappeared, the composer keeps the draft and blocks sending until **Cancel reply**, even for a file alone. The voice recorder warns that sending will post the recording on its own, so the microphone can finish its usual cleanup.
+- A draft's `ReplyChoice` starts as `plain`. Choosing Reply pins a revision in `replying`. Once a page shows that the original changed or disappeared, the draft keeps `unavailable` through searches, navigation and restoring a reply after canceling an upload. A cached history waits for its refresh before retiring a reply or an edit. Only **Cancel reply** or choosing another reply restores sending, even for a file alone. The voice recorder warns that sending will post the recording on its own, so the microphone can finish its usual cleanup.
 
 **Reactions to a message: `ReactionState`** (`features/groups/session/reaction-machine.ts`)
 
@@ -990,6 +991,7 @@ turned down.
 - The microphone is `off | opening { ticket } | on { ticket }`. It opens in the question, so the browser asks for it before the screen, and a refusal can be read there.
 - A recording ends with Stop, when the browser ends the screen, after two minutes, before the size limit, and when the microphone is gone. Each of them closes the screen and the microphone at once and leads to the look. The recorder has ten seconds to hand out the rest. Nothing is sent before someone says so.
 - Closing the look leaves the recording in the message box, and `show` brings it back from there. It goes out only from the look, and never along with a text. `show` also opens the look when its conversation goes away, so that it can be saved.
+- If the message being answered changed or disappeared, the preview offers **Cancel reply** before the recording can be sent on its own.
 - Recording again goes back to the question with the `last` film at hand. Until a new one has begun, every way back leads to the look at it.
 - `holds` says what a state has open: the screen, the microphone and a place in the [draft](#group-file-transfers). `ScreenRecorder` closes everything else after each step. Discard, a page that goes away and another account end it with `forget`, and what comes later changes nothing.
 
@@ -1473,7 +1475,9 @@ it. Transition tests are beside both machines.
   Enter, Tab and Esc, so Enter sends only while it is not. Settled remembers the
   sign that was dealt with, or the list would come back at once. The message box
   and an open edit have one each. A second colon after the exact name or keyword
-  of an emoji puts it in the place of the word without the list.
+  of an emoji puts it in the place of the word without the list. Each list
+  action targets the friend code or emoji, even when only the name is shown,
+  so a delayed click cannot pick a replacement with the same name.
 - `State` (`emoji_panel.rs`) is what the panel of emoji is for: Picking or
   Editing the quick reactions, both with the text of the search. Editing has
   five places. One that is taken out stays free, so nothing moves, and the next

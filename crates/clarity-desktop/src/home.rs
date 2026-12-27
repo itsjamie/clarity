@@ -362,10 +362,10 @@ fn join_request(
         let words = words.code(code.unwrap_or_default());
         let words = words.avatar(name, Presence::None);
         words.show(ui, pal, |ui| {
-            let button = Button::neutral("Decline").about(name).hint(detail);
+            let button = Button::neutral("Decline").about(name).hint(&detail);
             let button = button.enabled(entry != Entry::Unreachable);
             let no = answered(&button.show(ui, pal));
-            let button = Button::primary("Let in").about(name).hint(detail);
+            let button = Button::primary("Let in").about(name).hint(&detail);
             let yes = answered(&button.enabled(entry == Entry::Free).show(ui, pal));
             (yes || no).then_some(yes)
         })

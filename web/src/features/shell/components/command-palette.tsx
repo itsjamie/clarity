@@ -154,7 +154,11 @@ export function CommandPalette({ entry, onClose, onCreateRoom, onAddFriend }: Co
   const optionId = (item: PaletteItem) => list + '/' + item.id;
 
   return (
-    <dialog ref={dialog} className="palette" aria-label={linkMode ? 'Join with a link or code' : 'Search'} onCancel={event => {
+    <dialog ref={dialog} className="palette" aria-label={linkMode ? 'Join with a link or code' : 'Search'} onKeyDown={event => {
+      // Keep room shortcuts and Escape here. App-wide Ctrl/Cmd shortcuts
+      // still work, and the browser still sends the dialog's cancel event.
+      if (!event.ctrlKey && !event.metaKey) event.stopPropagation();
+    }} onCancel={event => {
       event.preventDefault();
       back();
     }} onClose={event => {

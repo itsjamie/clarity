@@ -78,6 +78,11 @@ impl<'a> Names<'a> {
         self.contacts.name_of(code).is_some()
     }
 
+    /// A pending invitation can supply a nickname but does not establish friendship.
+    pub fn is_confirmed_friend(&self, code: &str) -> bool {
+        self.contacts.active().any(|contact| contact.code == code)
+    }
+
     pub fn author(&self, group: &GroupSnapshot, code: &'a str) -> Author<'a> {
         let here = self.is_in(group, code);
         Author {

@@ -1,7 +1,7 @@
 import { IconButton } from '@/components/ui/button';
 import { Icon } from '@/components/ui/icon';
 import type { GroupSnapshot } from '@/generated/protocol';
-import type { resolveReply } from '../../session/channel-machine';
+import type { ReplyChoice } from '../../session/channel-machine';
 import { useGroups } from '../../session/groups-context';
 import { excerptOf } from './jump-machine';
 import { usePeople } from './use-people';
@@ -9,7 +9,7 @@ import { usePeople } from './use-people';
 interface ReplyRowProps {
   id: string;
   group: GroupSnapshot;
-  reply: ReturnType<typeof resolveReply>;
+  reply: ReplyChoice;
   /** Sending a voice message always closes the microphone, even if the original went away. */
   voice?: boolean;
   onCancel: () => void;

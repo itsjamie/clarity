@@ -790,15 +790,16 @@ fn request_row(
         let asks = ui.add(plain(text("wants to join", 13.5, pal.text_muted)));
         match code {
             _ if friend => {
-                tag(&mut ui, pal, detail);
+                let known = tag(&mut ui, pal, "Friend");
+                ui::tooltip(known, pal, &detail, None);
             }
             Some(code) => {
                 ui.add(plain(mono_text(code, 11.5, pal.text_dim)).truncate());
             }
             None => {
                 let unknown = tag(&mut ui, pal, "Unverified");
-                ui::tooltip(unknown, pal, detail, None);
-                ui::tooltip(asks, pal, detail, None);
+                ui::tooltip(unknown, pal, &detail, None);
+                ui::tooltip(asks, pal, &detail, None);
             }
         }
     };
@@ -807,8 +808,8 @@ fn request_row(
         let answer = |button: Response, admit| {
             // Someone with the link can type a friend's name. Make the distinction at each
             // answer, even when names are clipped or the screen reader skips the row.
-            describe(&button, |node| node.set_description(detail));
-            let button = ui::explained(button, pal, name, None, detail);
+            describe(&button, |node| node.set_description(detail.as_str()));
+            let button = ui::explained(button, pal, name, None, &detail);
             if focus == Some(admit) {
                 button.request_focus();
             }

@@ -1,5 +1,5 @@
 import type { ChannelMessage, GroupError } from '@/generated/protocol';
-import { conversationKey, conversationOf, unchanged, type Conversation, type Post, type ReplyChoice, type Shown } from './channel-machine';
+import { conversationKey, conversationOf, resolveReply, unchanged, type Conversation, type Post, type ReplyChoice, type Shown } from './channel-machine';
 import { canRetry, type Outcome } from './command-outcome';
 import { chooseFile, type PickEvent, type Selection } from './file-machine';
 
@@ -35,11 +35,13 @@ export type Outgoing =
  * What someone wrote in one conversation and has not finished: the text in
  * the composer with its reply, a file to share, posts on their way, and an open
  * message editor. The text has the names of people where a post has their
- * friend codes.
+ * friend codes. A page that invalidates the reply leaves the text and
+ * attachment in place. A search or a return to the conversation cannot
+ * undo that invalidation.
  * Submit moves the text and the reply into the outbox and empties the composer,
  * so typing can go on. A GIF, a voice message and a video take only the reply
- * along. When someone cancels the upload of a file, its reply comes back,
- * unless there is a newer one. The outcome of a post removes it when it is
+ * along. Canceling an upload brings back its reply, including any invalidation
+ * during the upload, unless there is a newer reply. The outcome of a post removes it when it is
  * done. If trying again can help, it waits in the outbox for that. Any other
  * refusal puts its text back in front of newer text and explains it in refusal,
  * which the next change to the text clears. A GIF has no text, so it waits with
@@ -83,11 +85,12 @@ export type EditorEvent =
 export type DraftEvent =
   | { kind: 'input'; body: string }
   | { kind: 'reply'; choice: ReplyChoice }
+  | { kind: 'page'; shown: Shown }
   | { kind: 'submit' | 'gif'; post: Post; at: number }
   | { kind: 'again' | 'discard'; nonce: string }
   | { kind: 'sent'; nonce: string; outcome: Outcome }
   | { kind: 'file'; event: PickEvent }
-  | { kind: 'editor'; event: EditorEvent };
+  | { kind: 'editor'; event: Exclude<EditorEvent, { kind: 'page' }> };
 
 const reading = { kind: 'reading' } as const;
 
@@ -123,6 +126,13 @@ export function draftTransition(draft: Draft, event: DraftEvent): Draft {
     }
     case 'reply':
       return { ...draft, reply: event.choice };
+    case 'page': {
+      const editor = editTransition(draft.editor, event);
+      const reply = resolveReply(draft.reply, event.shown);
+      const fileReply = draft.fileReply && resolveReply(draft.fileReply, event.shown);
+      if (editor === draft.editor && reply === draft.reply && fileReply === draft.fileReply) return draft;
+      return { ...draft, editor, reply, ...(fileReply && { fileReply }) };
+    }
     case 'submit': case 'gif': {
       const { post, at } = event;
       const { reply, body: typed } = draft;

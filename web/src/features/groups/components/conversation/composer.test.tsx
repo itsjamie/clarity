@@ -42,6 +42,20 @@ it('replies to a message that a search took off the screen', async () => {
   expect(socket.request.command).toMatchObject({ type: 'postMessage', body: 'Me', replyTo: { id: 'q', revision: 0 } });
 });
 
+it('does not retire a reply to a search result while cached history catches up', async () => {
+  const { socket } = await openGroups(crew);
+  socket.page([message('q', { body: 'Which day?' })]);
+  search('tent');
+  const changed = message('q', { body: 'Which tent?', revision: 1 });
+  socket.page([changed]);
+  press(within(screen.getByRole('article')).getByRole('button', { name: 'Reply' }));
+  write('The green one');
+  press(button('Close search'));
+  socket.page([changed]);
+  press(button('Send'));
+  expect(socket.request.command).toMatchObject({ type: 'postMessage', replyTo: { id: 'q', revision: 1 } });
+});
+
 it('edits the last own message with Up in an empty box, and goes on writing after it', async () => {
   const { socket } = await openGroups(crew);
   const messages = [message('a', { author: you, body: 'First' }), message('b', { author: you, body: 'Ask @' + dan }), message('c', { body: 'I did' })];
@@ -190,6 +204,26 @@ it('keeps an attached video local when the message it would answer changes', asy
   expect(button('Send')).toBeVisible();
   expect(screen.getByText('trip.mp4')).toBeVisible();
   expect(composer()).not.toHaveAccessibleDescription(/Cancel the reply/u);
+});
+
+it('keeps a file local when a search hides a reply already known to be stale', async () => {
+  const { socket } = await openGroups(crew);
+  const question = message('q', { body: 'Which trail?' });
+  socket.page([question]);
+  reply('Which trail?');
+  const file = new File(['trail'], 'map.txt');
+  fireEvent.change(screen.getByLabelText('Choose a file'), { target: { files: [file] } });
+  socket.push({ ...crew, channels: [{ ...crew.channels[0]!, unread: 1 }] });
+  socket.page([{ ...question, body: 'Which day?', revision: 1 }]);
+  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull();
+
+  search('tent');
+  socket.page([message('t', { body: 'The tent fits four' })]);
+  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull();
+  expect(composer()).toHaveAccessibleDescription(/Cancel the reply to send/u);
+  press(button('Cancel reply'));
+  expect(screen.getByText('map.txt')).toBeVisible();
+  expect(button('Send')).toBeVisible();
 });
 
 it('marks a draft that cannot be sent and explains the keys for the active choice', async () => {

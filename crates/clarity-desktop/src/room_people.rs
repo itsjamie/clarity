@@ -90,16 +90,16 @@ impl<'a> Caller<'a> {
         Self {
             name: called(names, code, request.name.as_deref().unwrap_or("Guest")),
             code,
-            friend: code.is_some_and(|code| names.is_contact(code)),
+            friend: code.is_some_and(|code| names.is_confirmed_friend(code)),
         }
     }
 
     /// What distinguishes callers with the same name when answering a request.
-    pub fn detail(&self) -> &'a str {
+    pub fn detail(&self) -> String {
         match self.code {
-            _ if self.friend => "Friend",
-            Some(code) => code,
-            None => Self::UNKNOWN,
+            Some(code) if self.friend => format!("Friend, {code}"),
+            Some(code) => code.to_owned(),
+            None => Self::UNKNOWN.to_owned(),
         }
     }
 }

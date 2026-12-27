@@ -1587,7 +1587,10 @@ fn answering_two_people_with_the_same_name_distinguishes_a_friend_from_a_guest()
         let mut answers: Vec<_> = bench.seen().filter(|seen| seen.name == action).collect();
         answers.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
         assert_eq!(answers.len(), 2);
-        assert_eq!(answers[0].description.as_deref(), Some("Friend"));
+        assert_eq!(
+            answers[0].description,
+            Some(format!("Friend, {}", Person::Mara.code()))
+        );
         assert_eq!(answers[1].description.as_deref(), Some(warning));
     }
     assert!(bench.paints("Unverified"));
@@ -1603,6 +1606,56 @@ fn answering_two_people_with_the_same_name_distinguishes_a_friend_from_a_guest()
     bench.press(Key::Enter);
     assert!(matches!(told.try_recv(), Ok(PresenterCommand::RejectViewer(id)) if id == "guest"));
     assert!(told.try_recv().is_err());
+}
+
+#[test]
+fn admission_actions_identify_same_named_friends_and_pending_contacts_in_the_room_and_on_home() {
+    let mut bench = window(NORMAL);
+    bench.host("alone");
+    let first = Person::Mara.code();
+    let second = Person::Priya.code();
+    let pending = Person::Dan.code();
+    let store = &mut bench.state().store;
+    let own = store.identity.as_ref().unwrap().friend_code();
+    store.contacts.rename(&first, "Mara");
+    store.contacts.rename(&second, "Mara");
+    store.contacts.add(&pending, "Mara", &own).unwrap();
+    for (index, code) in [&first, &second, &pending].into_iter().enumerate() {
+        bench
+            .hosting()
+            .on(HostEvent::JoinRequested(state::JoinRequest {
+                peer_id: format!("p{index}"),
+                name: Some("Mara".into()),
+                friend_code: Some(code.clone()),
+            }));
+    }
+    let expected = [
+        format!("Friend, {first}"),
+        format!("Friend, {second}"),
+        pending,
+    ];
+    for screen in [Screen::Room, Screen::Home] {
+        bench.state().go(screen);
+        bench.settle();
+        for action in ["Let in Mara", "Decline Mara"] {
+            let descriptions: Vec<_> = bench
+                .seen()
+                .filter(|seen| seen.name == action)
+                .map(|seen| seen.description.as_deref().unwrap())
+                .collect();
+            assert_eq!(
+                descriptions.len(),
+                expected.len(),
+                "{action}: {descriptions:?}"
+            );
+            for detail in &expected {
+                assert!(
+                    descriptions.contains(&detail.as_str()),
+                    "{action}: {descriptions:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

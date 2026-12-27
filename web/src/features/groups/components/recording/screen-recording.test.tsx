@@ -150,6 +150,24 @@ it('goes out only with Send, and answers what the next message would', async () 
   expect(box()).toHaveFocus();
 });
 
+it('keeps a screen recording local until a stale reply is canceled in the preview', async () => {
+  const { socket } = await open();
+  press(screen.getByRole('button', { name: /^Reply/ }));
+  await record();
+  press(button('Stop'));
+  await wait();
+  const [general, ...others] = crew.channels;
+  socket.push({ ...crew, channels: [{ ...general!, unread: 1 }, ...others] });
+  socket.page([]);
+  expect(look().getByRole('alert')).toHaveTextContent('The message you’re answering changed or is gone.');
+  expect(look().queryByRole('button', { name: 'Send to #general' })).toBeNull();
+  expect(transfer).not.toHaveBeenCalled();
+  press(look().getByRole('button', { name: 'Cancel reply' }));
+  press(look().getByRole('button', { name: 'Send to #general' }));
+  expect(transfer).toHaveBeenCalledOnce();
+  expect(transfer.mock.lastCall![1].action).toMatchObject({ type: 'uploadMedia', replyTo: undefined });
+});
+
 it('waits in the message box when someone closes the look, and stays there when a text goes out', async () => {
   const { socket } = await recorded();
   close();

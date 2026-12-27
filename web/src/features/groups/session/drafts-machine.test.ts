@@ -13,6 +13,27 @@ const plain = { kind: 'plain' } as const;
 const busy = { kind: 'refused', error: 'unavailable' } as const;
 
 describe('composer draft', () => {
+  it('keeps a changed or deleted reply unavailable until cancellation or reselection', () => {
+    const original = { id: 'm', author: 'mara', body: 'Who drives?', sentAt: 5, revision: 0 };
+    const choice = { kind: 'replying', original } as const;
+    const answering = draftTransition(typed, { kind: 'reply', choice });
+    const page = (messages: ChannelMessage[], query: Read = { type: 'history', ...at }) => ({
+      kind: 'page', shown: { query, page: { type: 'messages', ...at, messages, hasOlder: false } },
+    } as const);
+    const search = page([], { type: 'searchMessages', query: 'tent', ...at });
+    expect(draftTransition(answering, search)).toBe(answering);
+    const changed = { ...original, revision: 1 };
+    for (const update of [page([]), page([changed])]) {
+      const stale = draftTransition(answering, update);
+      expect(stale).toEqual({ ...typed, reply: { kind: 'unavailable' } });
+      expect(draftTransition(stale, search)).toBe(stale);
+      expect(draftTransition(stale, page([original]))).toBe(stale);
+      expect(draftTransition(stale, { kind: 'reply', choice: plain })).toEqual(typed);
+      const newer = { kind: 'replying', original: changed } as const;
+      expect(draftTransition(stale, { kind: 'reply', choice: newer }).reply).toBe(newer);
+    }
+  });
+
   it('holds a chosen file until it was shared, and says once how that went', () => {
     const file = new File(['text'], 'plans.txt');
     const step = (draft: Draft, event: PickEvent) => draftTransition(draft, { kind: 'file', event });
@@ -55,6 +76,15 @@ describe('composer draft', () => {
       expect(step(uploading, { kind: 'cancel' })).toEqual(chosen);
       expect(step(failed, { kind: 'cancel' })).toEqual(chosen);
       expect(step(failed, { kind: 'send' }, { kind: 'cancel' })).toEqual(chosen);
+    });
+
+    it('remembers a deletion during the upload when cancel brings back the reply', () => {
+      const deleted = draftTransition(uploading, { kind: 'page', shown: {
+        query: { type: 'history', ...at }, page: { type: 'messages', ...at, messages: [], hasOlder: false },
+      } });
+      expect(deleted.file).toBe(uploading.file);
+      expect(step(deleted, { kind: 'cancel' }).reply).toEqual({ kind: 'unavailable' });
+      expect(step(newer(deleted), { kind: 'cancel' }).reply).toEqual(choice('k'));
     });
 
     it('is done with it once it arrived', () => {

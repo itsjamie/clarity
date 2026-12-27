@@ -180,6 +180,7 @@ pub(super) fn offer(
         .zip(&called)
         .map(|(choice, called)| match typed.sign {
             Sign::Emoji => Offer {
+                key: choice,
                 name: called,
                 emoji: Some(choice),
                 detail: None,
@@ -189,6 +190,7 @@ pub(super) fn offer(
                 // Two people can have one name. The code tells who is who.
                 let twins = fits.iter().filter(|other| here.names.of(other) == name);
                 Offer {
+                    key: choice,
                     name,
                     emoji: None,
                     detail: (twins.count() > 1).then_some(*choice),

@@ -506,6 +506,7 @@ impl Gallery {
             (LONG, None),
         ];
         let offers = offers.map(|(name, detail)| Offer {
+            key: name,
             name,
             emoji: None,
             detail,

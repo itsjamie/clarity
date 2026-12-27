@@ -178,7 +178,26 @@ test.describe('Clarity Share browser mesh', () => {
     await expect(quality).toBeFocused();
     await expect(header).toHaveCount(0);
     await chat.click();
-    await expect(page.getByPlaceholder('Message the room')).toBeFocused();
+    const message = page.getByPlaceholder('Message the room');
+    await expect(message).toBeFocused();
+    await test.step('the search palette keeps room shortcuts and Escape inside its own layer', async () => {
+      const palette = page.getByRole('dialog', { name: 'Search' });
+      await page.keyboard.press('Control+k');
+      await expect(palette.getByRole('combobox')).toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(palette.getByRole('button', { name: 'Cancel' })).toBeFocused();
+      await page.keyboard.press('t');
+      await page.keyboard.press('Control+k');
+      await expect(palette).toHaveCount(0);
+      await expect(header).toHaveCount(0);
+      await expect(message).toBeFocused();
+
+      await page.keyboard.press('Control+k');
+      await expect(palette.getByRole('combobox')).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(palette).toHaveCount(0);
+      await expect(message).toBeFocused();
+    });
     await page.keyboard.press('Escape');
     await expect(page.getByRole('log')).toHaveCount(0);
     await expect(chat).toBeFocused();
