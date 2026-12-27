@@ -1013,7 +1013,7 @@ async fn whoever_watches_hears_that_sharing_stopped_when_the_presenter_leaves() 
     let invitation = parse_invitation(&room.viewer_url).expect("parse invitation");
     let (presenter, _updates, session) =
         start_presenter(&room, &endpoints, Some(synthetic_source()), true);
-    let (_viewer, mut viewer_rx, _viewer_task) = start_viewer(invitation, "Viewer", None);
+    let (viewer, mut viewer_rx, viewer_task) = start_viewer(invitation, "Viewer", None);
     let shares = |wanted| move |update: &ViewerUpdate| matches!(update, ViewerUpdate::SharingState(now) if *now == wanted);
     assert!(
         wait_update(&mut viewer_rx, 20, shares(SharingState::Live)).await,
@@ -1025,6 +1025,21 @@ async fn whoever_watches_hears_that_sharing_stopped_when_the_presenter_leaves() 
     assert!(
         wait_update(&mut viewer_rx, 5, shares(SharingState::Idle)).await,
         "the viewer still waits for the picture"
+    );
+
+    // Idle leaves the viewer in the room. Let it register its teardown
+    // before draining both sessions' media workers and exiting this process.
+    viewer.send(ViewerCommand::Leave).expect("leave the room");
+    let end = tokio::time::timeout(std::time::Duration::from_secs(10), viewer_task)
+        .await
+        .expect("viewer finished")
+        .expect("viewer task")
+        .expect("viewer end");
+    assert_eq!(end, EndReason::Left);
+    let drain = || clarity_media::drain_teardowns(std::time::Duration::from_secs(20));
+    assert!(
+        tokio::task::spawn_blocking(drain).await.unwrap(),
+        "media teardown did not finish before process exit"
     );
 }
 
