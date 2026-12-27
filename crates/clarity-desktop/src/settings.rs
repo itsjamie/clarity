@@ -452,16 +452,18 @@ fn notifications(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups:
 
 #[cfg(windows)]
 fn notification_sounds(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: &Groups) {
-    use crate::notification_sound::Cue;
+    use crate::notification_sound::{Alert, Cue, Sounds};
     use clarity_identity::NotificationSounds::{Normal, Off, Soft};
     let options = [(Off, "Off"), (Soft, "Soft"), (Normal, "Normal")];
     let level = state.store.settings.notification_sounds;
     let title = "Notification sounds";
     let quiet = crate::notification_sound::quiet(state, groups);
     let sub = match state.tray.sounds {
-        crate::notification_sound::Sounds::PreviewFailed => {
-            "Couldn't play the preview. Check Voice and audio."
-        }
+        Sounds::Waiting {
+            alert: Alert::Preview(_),
+            ..
+        } => "Loading preview…",
+        Sounds::PreviewFailed => "Couldn't play the preview. Check Voice and audio.",
         _ => quiet.unwrap_or("Alerts and Quick Share use your call speakers."),
     };
     let ready = quiet.is_none() && !state.tray.sounds.busy();
@@ -472,8 +474,10 @@ fn notification_sounds(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, g
         let preview = settings_row(ui, pal, "Sound to preview", "", |ui| {
             if let Some(cue) =
                 Select::new("Sound to preview").show(ui, pal, &Cue::CHOICES, state.settings.preview)
+                && cue != state.settings.preview
             {
                 state.settings.preview = cue;
+                state.tray.sounds.preview_changed();
             }
             Button::neutral("Preview")
                 .enabled(ready)

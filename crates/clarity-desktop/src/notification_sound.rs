@@ -156,6 +156,8 @@ impl Cue {
 
 /// The tray may have a menu open. A sound that late would be misleading.
 const FRESH: Duration = Duration::from_secs(1);
+/// A first explicit preview can include GStreamer's initial plugin scan.
+const PREVIEW_LOAD: Duration = Duration::from_secs(10);
 const BETWEEN: Duration = Duration::from_secs(2);
 // Even a player that fails early should not trigger a burst of attempts.
 const SEPARATION: Duration = Duration::from_millis(650);
@@ -268,8 +270,9 @@ pub(crate) fn quiet(state: &AppState, groups: &Groups) -> Option<&'static str> {
 ///
 /// * Silent at first and whenever output is suppressed. Listening makes it Ready.
 /// * Ready accepts one alert, entering Waiting with its own reply channel.
-/// * Waiting accepts only that reply within FRESH. A clip starts Playing,
-///   a refusal, timeout or cancellation returns to Ready.
+/// * Waiting accepts only that reply within FRESH for automatic alerts or
+///   PREVIEW_LOAD for an explicit preview. A clip starts Playing. A refused
+///   or expired automatic alert returns to Ready.
 /// * Playing protects the whole sound, including its release. When an automatic
 ///   player ends or fails, Cooling keeps the rest of the two-second interval.
 ///   Both return to Ready at the deadline, even if the player stalls.
@@ -277,7 +280,8 @@ pub(crate) fn quiet(state: &AppState, groups: &Groups) -> Option<&'static str> {
 ///   or during Cooling after SEPARATION. Other bursts are dropped, never queued.
 /// * A preview returns to Ready as soon as it ends. A timeout, missing clip
 ///   or failed preview leads to PreviewFailed, which accepts a retry or any
-///   other alert just like Ready. Automatic alerts never show errors.
+///   other alert just like Ready. Changing the preview selection cancels
+///   a pending preview or clears its error. Automatic alerts never show errors.
 /// * Muting retires the reply or player immediately. Choosing other speakers
 ///   retires the old player. Replacing a room retires its sounds, leaving
 ///   unrelated alerts alone. No terminal state.
@@ -348,6 +352,18 @@ impl<P> Sounds<P> {
         }
     }
 
+    pub fn preview_changed(&mut self) {
+        if matches!(
+            self,
+            Self::Waiting {
+                alert: Alert::Preview(_),
+                ..
+            } | Self::PreviewFailed
+        ) {
+            *self = Self::Ready;
+        }
+    }
+
     pub fn room_changed(&mut self) {
         if let Some((alert, _)) = self.active()
             && matches!(
@@ -405,7 +421,7 @@ impl<P> Sounds<P> {
         let (reply, answer) = oneshot::channel();
         *self = Self::Waiting {
             alert,
-            until: now + FRESH,
+            until: now + if alert.preview() { PREVIEW_LOAD } else { FRESH },
             answer,
         };
         Some(Request { alert, reply })

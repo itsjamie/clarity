@@ -293,14 +293,61 @@ fn a_change_of_speakers_retires_the_sound() {
 }
 
 #[test]
+fn only_a_preview_can_wait_for_a_first_run_plugin_scan() {
+    let now = Instant::now();
+    let settings = Settings::default();
+    let mut sounds = Sounds::<()>::Ready;
+    let automatic = sounds.request(Alert::Copied, now).unwrap();
+    sounds.follow(false, &settings, now + Duration::from_secs(1));
+    assert!(automatic.reply.is_closed());
+    assert!(matches!(sounds, Sounds::Ready));
+
+    let now = now + Duration::from_secs(1);
+    let preview = sounds.request(Alert::Preview(Cue::Ready), now).unwrap();
+    let loaded = now + Duration::from_secs(7);
+    sounds.follow(false, &settings, loaded);
+    assert!(!preview.reply.is_closed());
+    assert!(sounds.request(Alert::Failed, loaded).is_none());
+    sounds.answered(Some(()), &settings, loaded);
+    assert!(matches!(sounds, Sounds::Playing { .. }));
+    sounds.playback_result(PlayerState::Ended);
+    assert!(matches!(sounds, Sounds::Ready));
+}
+
+#[test]
+fn changing_the_selection_cancels_only_the_pending_preview_and_its_error() {
+    let now = Instant::now();
+    let mut sounds = Sounds::<()>::Ready;
+    let preview = Alert::Preview(Cue::Message);
+    let pending = sounds.request(preview, now).unwrap();
+    sounds.preview_changed();
+    assert!(pending.reply.is_closed());
+    assert!(matches!(sounds, Sounds::Ready));
+
+    let _missing = sounds.request(preview, now).unwrap();
+    sounds.answered(None, &Settings::default(), now);
+    sounds.preview_changed();
+    assert!(matches!(sounds, Sounds::Ready));
+
+    let automatic = sounds.request(Alert::Copied, now).unwrap();
+    sounds.preview_changed();
+    assert!(!automatic.reply.is_closed());
+    let _playing = sounds.request(preview, now + FRESH).unwrap();
+    sounds.answered(Some(()), &Settings::default(), now + FRESH);
+    sounds.preview_changed();
+    assert!(matches!(sounds, Sounds::Playing { .. }));
+}
+
+#[test]
 fn only_an_explicit_preview_reports_a_problem_and_always_allows_retry() {
     let now = Instant::now();
     let settings = Settings::default();
     let mut sounds = Sounds::<()>::Ready;
-    let _pending = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
-    sounds.follow(false, &settings, now + FRESH);
+    let pending = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
+    sounds.follow(false, &settings, now + PREVIEW_LOAD);
+    assert!(pending.reply.is_closed());
     assert!(matches!(sounds, Sounds::PreviewFailed));
-    let now = now + FRESH;
+    let now = now + PREVIEW_LOAD;
     let _missing = sounds.request(Alert::Preview(Cue::Message), now).unwrap();
     sounds.answered(None, &settings, now);
     assert!(matches!(sounds, Sounds::PreviewFailed));
@@ -332,7 +379,7 @@ fn the_app_can_preview_again_as_soon_as_playback_finishes() {
     let start = Instant::now();
     while state.tray.sounds.busy() {
         drive(&mut state, &groups, &ctx);
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < PREVIEW_LOAD + BETWEEN + Duration::from_secs(1));
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(state.tray.sounds, Sounds::Ready));

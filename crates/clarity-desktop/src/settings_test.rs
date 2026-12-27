@@ -1428,6 +1428,39 @@ fn a_setting_that_was_not_saved_says_so_on_every_page_until_it_is() {
 
 #[cfg(windows)]
 #[test]
+fn picking_another_sound_dismisses_a_loading_preview() {
+    use crate::notification_sound::{self, Alert, Cue};
+    let mut bench = app_settings("Notifications");
+    let app = &mut bench.state.app;
+    notification_sound::sync(&mut app.state, &app.groups);
+    let state = &mut app.state;
+    let _pending = state
+        .tray
+        .sounds
+        .request(
+            Alert::Preview(state.settings.preview),
+            std::time::Instant::now(),
+        )
+        .expect("ready for a preview");
+    let loading = |bench: &Bench<Window>| {
+        bench.seen().any(|row| {
+            row.name == "Notification sounds"
+                && row.description.as_deref() == Some("Loading preview…")
+        })
+    };
+    bench.settle();
+    assert!(loading(&bench));
+    assert!(!bench.get("Preview").enabled);
+    bench.focus_and_enter("Sound to preview");
+    bench.focus_and_enter("Viewer joined");
+    bench.settle();
+    assert_eq!(bench.state().settings.preview, Cue::Watch);
+    assert!(!loading(&bench));
+    assert!(bench.get("Preview").enabled);
+}
+
+#[cfg(windows)]
+#[test]
 fn notification_sound_levels_persist_without_changing_which_notices_arrive() {
     use clarity_identity::{GroupAlerts, NotificationSounds};
     let mut bench = app_settings("Notifications");

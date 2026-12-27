@@ -342,7 +342,10 @@ the room, let somebody leave and unmute. No late sound should play.
 
 For an audible check on a disposable Windows desktop, select a known
 output under **Voice and audio**. In **Notifications**, try each sound with
-**Soft** and **Normal**. **Off** should disable **Preview** and keep visual alerts,
+**Soft** and **Normal**. On first use, the plugin scan may take several seconds.
+If **Loading preview…** is visible, select another sound. The earlier request
+should stay silent and **Preview** should become available again.
+**Off** should disable **Preview** and keep visual alerts,
 including Quick Share results. With sound on, minimize Clarity, ask to
 join its room and send a burst of matching messages a few seconds later.
 Expect a distinct doorbell and one message sound. Check that **Pause**,
