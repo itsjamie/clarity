@@ -2726,9 +2726,19 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     const { sinks, tone } = await observeSinks(viewer);
     await installDisplay(page, 'red');
     await installDisplay(second, 'lime');
+    const watch = async (publisher: Page, expected: string) => {
+      const account = await watchNewShare(viewer);
+      expect(account).toBe(expected);
+      // The selection is immediate. With 90 microphone links on this machine,
+      // allow one negotiation interval for the new video connection.
+      await expect(watchedScreen(viewer, account)).toBeVisible();
+      await expect.poll(() => sendingCopies(publisher, 'video'), {
+        timeout: 15_000, message: 'Expected one connected video sender for ' + account,
+      }).toBe(1);
+      return account;
+    };
     await share(page, { sound: true });
-    const firstAccount = await watchNewShare(viewer);
-    expect(firstAccount).toBe('Rowan');
+    const firstAccount = await watch(page, 'Rowan');
     await decodedScreen(viewer, firstAccount, 0);
     await expect.poll(() => liveDisplayTracks(page)).toBe(2);
     const voiceVolume = async () => (await soundOf(viewer, firstAccount)).volume.inputValue();
@@ -2774,8 +2784,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await expect.poll(() => sinks.evaluate(elements =>
       elements.some(element => element.srcObject && element.volume === 0 && element.muted))).toBe(true);
     await share(second, { motion: true });
-    const secondAccount = await watchNewShare(viewer);
-    expect(secondAccount).toBe('Speaker 2');
+    const secondAccount = await watch(second, 'Speaker 2');
     await decodedScreen(viewer, secondAccount, 1);
     await decodedScreen(viewer, firstAccount, 0);
     const text = screenFrom(viewer, firstAccount);
@@ -2947,7 +2956,7 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await decodedScreen(viewer, secondAccount, 1);
     await (await screenTool(viewer, secondAccount, 'Stop watching')).click();
     await expect(screenFrom(viewer, secondAccount)).toHaveCount(0);
-    expect(await watchNewShare(viewer)).toBe(secondAccount);
+    await watch(second, secondAccount);
     await decodedScreen(viewer, secondAccount, 1);
     if (pip) await popOutFirst();
     await leaveCall(page);
