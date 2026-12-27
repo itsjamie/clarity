@@ -36,7 +36,7 @@ futures-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["ApplicationModel", "UI_Notifications", "Data_Xml_Dom"] }
-windows-registry = "0.6.1"
+windows-registry = "0.101.0"
 serde.workspace = true
 sha2.workspace = true
 tempfile = "3"
