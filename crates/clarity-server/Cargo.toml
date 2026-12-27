@@ -17,7 +17,7 @@ clarity-protocol = { path = "../clarity-protocol" }
 futures-util.workspace = true
 http.workspace = true
 hmac.workspace = true
-livekit-protocol = "0.12"
+livekit-protocol = "0.13"
 prost = "0.14"
 reqwest.workspace = true
 tokio-tungstenite = "0.27"
