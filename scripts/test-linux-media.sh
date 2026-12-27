@@ -17,6 +17,11 @@ if [[ ! ${1##*/} =~ ^clarity_media-[0-9a-f]{16}$ ]]; then
     echo 'Expected the hashed Linux media unit test binary' >&2
     exit 1
   fi
+  # Each VP8 encoder uses four threads. Running multiple loopback tests
+  # together on a small runner can starve the first idle video frame.
+  if [[ ${1##*/} =~ ^loopback-[0-9a-f]{16}$ ]]; then
+    export RUST_TEST_THREADS=${RUST_TEST_THREADS:-1}
+  fi
   exec "$@"
 fi
 

@@ -61,4 +61,15 @@ test "$status" -eq 124
 grep -Eq '^#[0-9]+ .*media_wait' "$tmp/stall"
 bash "$runner" /bin/echo 'pass filter' >"$tmp/plain"
 test "$(cat "$tmp/plain")" = 'pass filter'
+
+# Only the loopback suite defaults to one test at a time. An explicit
+# thread count still lets developers reproduce a parallel run.
+loopback=$tmp/loopback-0123456789abcdef
+other=$tmp/other-0123456789abcdef
+ln -s "$(command -v bash)" "$loopback"
+ln -s "$(command -v bash)" "$other"
+probe='echo "${RUST_TEST_THREADS-unset}"'
+test "$(env -u RUST_TEST_THREADS bash "$runner" "$loopback" -c "$probe")" = 1
+test "$(RUST_TEST_THREADS=4 bash "$runner" "$loopback" -c "$probe")" = 4
+test "$(env -u RUST_TEST_THREADS bash "$runner" "$other" -c "$probe")" = unset
 echo 'Linux media runner checks passed'

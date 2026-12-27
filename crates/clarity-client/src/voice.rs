@@ -13,6 +13,7 @@ use livekit_protocol::{
 };
 use prost::Message as _;
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -354,12 +355,55 @@ enum Hearing {
     Deafened,
 }
 
+/// One listener's committed microphone sliders. The desktop and its worker
+/// share these across calls. Local mute and screen audio never go here.
+#[derive(Clone, Default)]
+pub struct VoiceVolumes(Arc<Mutex<BTreeMap<String, u16>>>);
+
+impl VoiceVolumes {
+    /// Seed this account before its first call.
+    pub fn restore(&self, saved: &BTreeMap<String, u16>) {
+        let mut volumes = self.0.lock().expect("voice volumes");
+        if volumes.is_empty() {
+            volumes.clone_from(saved);
+        }
+    }
+
+    /// Copy the sliders back to the profile only after a change.
+    pub fn changes(&self, saved: Option<&BTreeMap<String, u16>>) -> Option<BTreeMap<String, u16>> {
+        let volumes = self.0.lock().expect("voice volumes");
+        let same = saved.map_or(volumes.is_empty(), |saved| saved == &*volumes);
+        (!same).then(|| volumes.clone())
+    }
+
+    pub fn percent(&self, code: &str) -> u16 {
+        self.0
+            .lock()
+            .expect("voice volumes")
+            .get(code)
+            .copied()
+            .filter(|v| *v <= 200)
+            .unwrap_or(100)
+    }
+
+    pub fn set(&self, code: &str, percent: u16) {
+        let mut saved = self.0.lock().expect("voice volumes");
+        if percent == 100 {
+            saved.remove(code);
+        } else {
+            saved.insert(code.to_owned(), percent.min(200));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Playback {
     hearing: Hearing,
     preference: MediaPreference,
     routing: VoiceRouting,
-    levels: std::collections::BTreeMap<String, (String, f64)>,
+    volumes: VoiceVolumes,
+    /// The effective level (including local mute) for this exact participant.
+    levels: BTreeMap<String, (String, f64)>,
 }
 
 impl Playback {
@@ -387,12 +431,33 @@ impl Playback {
         self.levels
             .get(&peer.sid)
             .filter(|(code, _)| *code == peer.code)
-            .map_or(1.0, |(_, level)| *level)
+            .map_or_else(
+                || f64::from(self.volumes.percent(&peer.code)) / 100.0,
+                |(_, level)| *level,
+            )
     }
 
-    fn reconcile(&mut self, roster: &Roster) {
-        self.levels
-            .retain(|sid, (code, _)| roster.peer(sid).is_some_and(|peer| peer.code == *code));
+    /// Install new speakers before subscribing. A replaced SID loses its old
+    /// mix even if its new owner has the usual 100% level.
+    fn reconcile(&mut self, roster: &Roster) -> Vec<(String, f64)> {
+        let mut changes = Vec::new();
+        self.levels.retain(|sid, _| roster.peer(sid).is_some());
+        for (sid, (peer, _)) in &roster.peers {
+            let prior = self.levels.get(sid);
+            if prior.is_some_and(|(code, _)| *code == peer.code) {
+                continue;
+            }
+            let level = self.level(peer);
+            if prior.is_some() || level != 1.0 {
+                changes.push((sid.clone(), level));
+            }
+            if level == 1.0 {
+                self.levels.remove(sid);
+            } else {
+                self.levels.insert(sid.clone(), (peer.code.clone(), level));
+            }
+        }
+        changes
     }
 }
 
@@ -464,6 +529,7 @@ impl<F: Fn()> Events<F> {
 pub struct VoiceLine {
     subscriber: Weak<tokio::sync::Mutex<()>>,
     preference: MediaPreference,
+    pub volumes: VoiceVolumes,
 }
 
 impl VoiceLine {
@@ -578,6 +644,7 @@ impl VoiceCall {
         let playback = Arc::new(Mutex::new(Playback {
             hearing,
             preference: line.preference,
+            volumes: line.volumes.clone(),
             ..Default::default()
         }));
         let events = Events {
@@ -672,7 +739,7 @@ impl VoiceCall {
         )
     }
 
-    /// Last accepted setting for this exact participant, including local mute.
+    /// The effective level, falling back to the slider for this friend code.
     pub fn level(&self, peer: &VoicePeer) -> f64 {
         self.playback.lock().expect("voice playback").level(peer)
     }
@@ -2010,20 +2077,31 @@ async fn drive(
                             receiver.retire_participant(&p.sid);
                         }
                     }
-                    if let Signaling::Peers(peers) = &mut routing {
-                        peers.update(&mut roster, update.participants);
-                    } else if let Signaling::Forwarded { audience, .. } = &mut routing {
-                        let prior = roster.screen_tracks();
-                        // A local publication update says nothing about the next batch of viewers.
-                        let remote = update.participants.iter().any(|p| p.sid != roster.local);
-                        let microphones = roster.update(update.participants);
-                        if remote && audience.roster(!roster.peers.is_empty()) {
-                            audience.apply(&share);
+                    let forwarded = match &mut routing {
+                        Signaling::Peers(peers) => {
+                            peers.update(&mut roster, update.participants);
+                            None
                         }
+                        Signaling::Forwarded { audience, .. } => {
+                            let prior = roster.screen_tracks();
+                            // A local publication update says nothing about the next batch of viewers.
+                            let remote = update.participants.iter().any(|p| p.sid != roster.local);
+                            let microphones = roster.update(update.participants);
+                            if remote && audience.roster(!roster.peers.is_empty()) {
+                                audience.apply(&share);
+                            }
+                            Some((prior, microphones))
+                        }
+                    };
+                    // Apply the mix before either route can subscribe to a new microphone.
+                    let changes = events.playback.lock().expect("voice playback").reconcile(&roster);
+                    for (sid, level) in changes {
+                        receiver.set_volume(&sid, level);
+                    }
+                    if let Some((prior, microphones)) = forwarded {
                         roster.reconcile_screens(socket, &receiver, prior).await?;
                         subscriptions(socket, microphones, true).await?;
                     }
-                    events.playback.lock().expect("voice playback").reconcile(&roster);
                     events.emit(VoiceEvent::Roster(roster.snapshot()));
                 }
                 In::Offer(offer) => {
@@ -2371,6 +2449,56 @@ mod tests {
         track.muted = false;
         track.source = lk::TrackSource::ScreenShareAudio.into();
         assert_eq!(RemoteMic::from_tracks(&[track]), RemoteMic::Silent);
+    }
+
+    #[test]
+    fn saved_sliders_reach_new_and_late_speakers_without_carrying_over_a_local_mute() {
+        let mut playback = Playback::default();
+        playback.volumes.restore(&BTreeMap::from([
+            ("alice".into(), 35),
+            ("bob".into(), 0),
+            ("corrupt".into(), 201),
+        ]));
+        let people = |members: &[(&str, &str)]| Roster {
+            catalog: Default::default(),
+            local: "me".into(),
+            peers: members
+                .iter()
+                .map(|&(sid, code)| {
+                    let peer = VoicePeer {
+                        sid: sid.into(),
+                        code: code.into(),
+                        microphone: RemoteMic::Open,
+                        screen: RemoteScreen::None,
+                    };
+                    (sid.into(), (peer, Vec::new()))
+                })
+                .collect(),
+        };
+        let first = people(&[("a", "alice"), ("c", "corrupt")]);
+        let alice = first.peer("a").unwrap();
+        assert_eq!(playback.level(alice), 0.35);
+        assert_eq!(playback.reconcile(&first), vec![("a".into(), 0.35)]);
+        playback.remember(&VoiceCommand::Volume {
+            peer: alice.clone(),
+            level: 0.0,
+        });
+        let late = people(&[("a", "alice"), ("b", "bob")]);
+        assert_eq!(playback.reconcile(&late), vec![("b".into(), 0.0)]);
+        assert_eq!(playback.level(alice), 0.0);
+        assert!(playback.reconcile(&late).is_empty());
+        let next = people(&[("a", "new"), ("d", "alice")]);
+        assert_eq!(
+            playback.reconcile(&next),
+            vec![("a".into(), 1.0), ("d".into(), 0.35)]
+        );
+        playback.volumes.set("alice", 155);
+        let next_call = Playback {
+            volumes: playback.volumes.clone(),
+            ..Playback::default()
+        };
+        assert_eq!(next_call.level(next.peer("d").unwrap()), 1.55);
+        assert_eq!(next_call.level(next.peer("a").unwrap()), 1.0);
     }
 
     #[test]

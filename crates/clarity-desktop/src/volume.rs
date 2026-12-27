@@ -10,12 +10,13 @@ use crate::{
 
 /// Each microphone and each watched screen owns an independent volume.
 ///
-/// - `Playing` starts at 100 percent.
+/// - `Playing` starts at the saved percentage for a friend's microphone, otherwise 100.
 /// - `Dragging` previews the slider until its release commits the level.
 /// - `Muted` is silent and keeps the last percentage for when it is over.
 ///
 /// No terminal states. A volume goes with whom it belongs to. A new sound of the same screen keeps
-/// it, but drops an unfinished drag.
+/// it, but drops an unfinished drag. Only committed microphone percentages follow
+/// a friend into another call. Mutes and screen levels stay with this participant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Volume {
     Playing(u16),
