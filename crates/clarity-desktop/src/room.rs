@@ -206,7 +206,7 @@ pub fn view(ui: &mut Ui, pal: &Palette, state: &mut AppState, groups: &mut Group
     if !alone {
         let bounds = cut_top(&mut rest, HEADER);
         region(ui, "header", bounds, pal.window, |ui| {
-            header(ui, pal, state, side, parts, place);
+            header(ui, pal, state, side, parts, place, &people);
         });
     }
     let beside = (panel && place == Place::Beside).then(|| cut_right(&mut rest, PANEL));
@@ -425,14 +425,46 @@ fn header(
     side: &dyn Side,
     parts: Parts,
     place: Place,
+    people: &Roster,
 ) {
     let title = side.title(state);
+    let budget = (ui.available_width() - 840.0).clamp(52.0, 310.0);
     let (asks, ()) = pane_header(
         ui,
         pal,
         |ui| heading(ui, pal, &title),
         |ui| {
             side.invite(ui, pal, state);
+            if let Some(view) = state.session.hosting()
+                && matches!(view.stage(), crate::host::HostStage::Live { .. })
+            {
+                let viewers: Vec<_> = room_people::watching(view, people.names(&state.store))
+                    .into_iter()
+                    .filter_map(|(_, name, viewer)| viewer.connected.then_some(name))
+                    .collect();
+                crate::audience::show(ui, pal, Some(&viewers), budget);
+            }
+            if state.session.can_chat() {
+                let (icon, label, hint) = if state.room.alerts.muted() {
+                    (
+                        Icon::BellOff,
+                        "Unmute room notifications",
+                        "Resume notifications for this room",
+                    )
+                } else {
+                    (
+                        Icon::Bell,
+                        "Mute room notifications",
+                        "Mute notifications until you leave. Room audio stays on.",
+                    )
+                };
+                let bell = Button::ghost(label).icon(icon).short(true).hint(hint);
+                if keyed(ui, "room alerts", |ui| bell.show(ui, pal)).clicked() {
+                    state.room.alerts.toggle(state.session.messages());
+                    #[cfg(windows)]
+                    state.tray.sounds.room_changed();
+                }
+            }
             if parts.controls {
                 let button = IconButton::new(Icon::Theatre, "Theatre").shortcut("T");
                 if keyed(ui, "theatre", |ui| button.show(ui, pal)).clicked() {
@@ -486,7 +518,12 @@ fn heading(ui: &mut Ui, pal: &Palette, title: &Title) -> bool {
         );
         galley.size().x
     };
-    icons::show(ui, Icon::Monitor, 18.0, pal.text_muted);
+    if ui.available_width() < 420.0 {
+        // Leave room for the sharing status and access control on narrow windows.
+        ui.spacing_mut().item_spacing.x = 4.0;
+    } else {
+        icons::show(ui, Icon::Monitor, 18.0, pal.text_muted);
+    }
     let whole = ui.available_width();
     let name = strong(&title.name, NAME, pal.text_bright);
     let name = ui.scope(|ui| {

@@ -41,7 +41,7 @@ use crate::share_check::Gap;
 use crate::state::{ChatOrigin, JoinRequest, RoomCountdown, ViewerCard, push_chat_message};
 use crate::ui::Motion;
 #[cfg(windows)]
-use crate::{quick_share::Awaits, state::UNREACHABLE};
+use crate::{notification_sound::Alert, quick_share::Awaits, state::UNREACHABLE};
 
 /// The capture the presenter shares: the portal picker normally, a synthetic
 /// pattern behind `CLARITY_PRESENT_SYNTHETIC` (dev/screenshot aid).
@@ -164,6 +164,10 @@ enum Event {
         name: Option<String>,
         friend_code: Option<String>,
     },
+    ViewerName {
+        peer_id: String,
+        name: Option<String>,
+    },
     ViewerLeft {
         peer_id: String,
     },
@@ -208,7 +212,7 @@ pub struct PresenterLink {
     #[cfg(windows)]
     pub notify_first_frame: bool,
     #[cfg(windows)]
-    pub feedback: Option<String>,
+    pub feedback: Option<(Alert, String)>,
     pub source_label: String,
     /// The self-preview sink the broadcast writes captured frames into.
     frames: FrameSink,
@@ -260,7 +264,8 @@ impl PresenterLink {
         let copied = crate::quick_share::copy_invite(&open.viewer_url);
         let audience = (!view.offline()).then(|| audience(self.access_policy));
         let what = (open.share.sharing(), &*along, &*self.source_label);
-        self.feedback = Some(copy_receipt(copied, audience.as_deref(), what));
+        let alert = if copied { Alert::Copied } else { Alert::Failed };
+        self.feedback = Some((alert, copy_receipt(copied, audience.as_deref(), what)));
     }
 
     /// Says that a press of Quick Share worked, once others can join and it is known what they
@@ -286,8 +291,7 @@ impl PresenterLink {
     #[cfg(windows)]
     fn press_delayed(&mut self, words: &str) {
         if self.awaits != Awaits::Nothing {
-            crate::quick_share::sound(false);
-            self.feedback = Some(words.to_owned());
+            self.feedback = Some((Alert::Failed, words.to_owned()));
         }
     }
 
@@ -514,17 +518,25 @@ impl PresenterLink {
                     let card = view.viewers.entry(peer_id).or_default();
                     card.name = name.unwrap_or_else(|| "Guest".to_owned());
                     card.friend_code = friend_code;
-                    card.connected = true;
+                }
+                Event::ViewerName { peer_id, name } => {
+                    if let Some(card) = view.viewers.get_mut(&peer_id) {
+                        card.name = name.unwrap_or_else(|| "Guest".to_owned());
+                    }
                 }
                 Event::ViewerLeft { peer_id } => {
                     view.on(HostEvent::RequestGone(peer_id.clone()));
                     view.viewers.remove(&peer_id);
                 }
                 Event::ViewerConnection { peer_id, connected } => {
-                    view.viewers.entry(peer_id).or_default().connected = connected;
+                    if let Some(card) = view.viewers.get_mut(&peer_id) {
+                        card.connected = connected;
+                    }
                 }
                 Event::ViewerStats(peer_id, stats) => {
-                    let card = view.viewers.entry(peer_id).or_default();
+                    let Some(card) = view.viewers.get_mut(&peer_id) else {
+                        continue;
+                    };
                     let name = std::mem::take(&mut card.name);
                     let connected = card.connected;
                     *card = ViewerCard {
@@ -549,7 +561,7 @@ impl PresenterLink {
                     if view.sharing() != Some(SharingState::Live) {
                         continue;
                     }
-                    let Some(viewer) = view.viewers.get(&peer_id) else {
+                    let Some(viewer) = view.viewers.get_mut(&peer_id) else {
                         continue;
                     };
                     let name = viewer.name.clone();
@@ -565,14 +577,22 @@ impl PresenterLink {
                             }));
                             ctx.request_repaint_after(Duration::from_secs(2));
                         }
-                        StageSignal::FirstFrame if view.receipt.confirm(&name, now) => {
+                        StageSignal::FirstFrame => {
+                            viewer.connected = true;
+                            if !view.receipt.confirm(&peer_id, now) {
+                                continue;
+                            }
                             // The header says it for a while, and then goes back.
                             ctx.request_repaint_after(Receipt::NEWS);
                             #[cfg(windows)]
                             {
                                 self.feedback = self.feedback.take().or_else(|| {
-                                    self.notify_first_frame
-                                        .then(|| format!("{name} can see your screen"))
+                                    self.notify_first_frame.then(|| {
+                                        (
+                                            Alert::FirstFrame,
+                                            "A viewer can see your screen.".to_owned(),
+                                        )
+                                    })
                                 });
                             }
                         }
@@ -823,6 +843,13 @@ fn forward_update(update: PresenterUpdate, emit: &impl Fn(Event)) {
             peer_id,
             name: display_name,
             friend_code,
+        }),
+        PresenterUpdate::ViewerName {
+            peer_id,
+            display_name,
+        } => emit(Event::ViewerName {
+            peer_id,
+            name: display_name,
         }),
         PresenterUpdate::ViewerLeft { peer_id } => emit(Event::ViewerLeft { peer_id }),
         PresenterUpdate::ViewerConnection { peer_id, state } => emit(Event::ViewerConnection {
@@ -1230,7 +1257,7 @@ mod tests {
             let (mut link, _told, mut view) = pressed(&runtime, &ctx);
             events.into_iter().for_each(|event| link.receive(event));
             link.pump(&ctx, &mut view);
-            assert_eq!(link.feedback.take().as_deref(), Some(words));
+            assert_eq!(link.feedback.take(), Some((Alert::Failed, words.into())));
             // Whatever fails in the window later is told there.
             link.receive(failed());
             link.pump(&ctx, &mut view);
@@ -1273,13 +1300,13 @@ mod tests {
         const SHARED: &str = "Use the tray icon to stop. You're sharing Display 1.";
         let along = "Sound from your apps goes along, except Discord.";
         let words = format!("{LINK} {along} {SHARED}");
-        assert_eq!(link.feedback.take(), Some(words));
+        assert_eq!(link.feedback.take(), Some((Alert::Copied, words)));
         // The next press says what is true by then.
         link.receive(plays(&[], 1));
         link.pump(&ctx, &mut view);
         assert_eq!(link.feedback, None, "one press, one notice");
         link.copy(&view);
-        let silent = Some(format!("{LINK} {SHARED}"));
+        let silent = Some((Alert::Copied, format!("{LINK} {SHARED}")));
         assert_eq!(link.feedback.take(), silent, "what plays can't be shared");
         view.sound = RoomSound::Off;
         link.copy(&view);
@@ -1317,14 +1344,14 @@ mod tests {
         let none = clarity_client::OutgoingAudio::Unavailable("no sound device".into());
         link.receive(Event::Audio(none));
         link.pump(&ctx, &mut view);
-        assert_eq!(link.feedback.as_deref(), Some(SHARED));
+        assert_eq!(link.feedback, Some((Alert::Copied, SHARED.into())));
 
         // This computer doesn't say what plays.
         let (mut link, _told, mut view) = shares();
         let moment = Instant::now().checked_sub(Awaits::MOMENT);
         link.awaits = Awaits::Sound(moment.expect("this computer runs for longer"));
         link.pump(&ctx, &mut view);
-        assert_eq!(link.feedback.as_deref(), Some(SHARED));
+        assert_eq!(link.feedback, Some((Alert::Copied, SHARED.into())));
     }
 
     #[cfg(windows)]
@@ -1340,13 +1367,14 @@ mod tests {
         };
         assert_eq!(hears(&mut link, opened()), None);
         let lost = hears(&mut link, Event::Reconnecting(true));
-        assert_eq!(lost.as_deref(), Some(UNREACHABLE));
+        assert_eq!(lost, Some((Alert::Failed, UNREACHABLE.into())));
         let again = hears(&mut link, Event::Reconnecting(true));
         assert_eq!(again, None, "it is still away");
         for event in [Event::Sharing(SharingState::Live), plays(&["Halo"], 0)] {
             assert_eq!(hears(&mut link, event), None);
         }
-        let shared = hears(&mut link, Event::Reconnecting(false)).expect("a notice");
+        let (alert, shared) = hears(&mut link, Event::Reconnecting(false)).expect("a notice");
+        assert_eq!(alert, Alert::Copied);
         assert!(shared.starts_with("Invite link copied. Anyone with the link can watch."));
 
         // Whoever wants the link gets it, and hears that it leads nowhere yet.
@@ -1354,7 +1382,7 @@ mod tests {
         assert_eq!(lost, None, "that press was answered");
         link.copy(&view);
         let words = format!("Invite link copied. {UNREACHABLE}");
-        assert_eq!(link.feedback, Some(words));
+        assert_eq!(link.feedback, Some((Alert::Copied, words)));
     }
 
     #[test]
@@ -1478,6 +1506,81 @@ mod tests {
         assert_eq!(view.stage(), HostStage::Starting);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_first_frame_notice_carries_one_sound_only_when_enabled() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let ctx = egui::Context::default();
+        for enabled in [true, false] {
+            let (mut link, _told) =
+                PresenterLink::channels(runtime.handle(), &ctx, CaptureProfile::Text);
+            link.notify_first_frame = enabled;
+            let mut view = PresenterView::creating(12_000);
+            link.receive(opened());
+            link.receive(Event::Sharing(SharingState::Live));
+            link.receive(Event::ViewerJoined {
+                peer_id: "p1".into(),
+                name: Some("Mara".into()),
+                friend_code: None,
+            });
+            for first in [true, false] {
+                link.receive(Event::Stage {
+                    peer_id: "p1".into(),
+                    signal: clarity_protocol::StageSignal::FirstFrame,
+                });
+                link.pump(&ctx, &mut view);
+                let expected = (enabled && first)
+                    .then(|| (Alert::FirstFrame, "A viewer can see your screen.".into()));
+                assert_eq!(link.feedback.take(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_departed_viewer_cannot_return_through_a_late_name_connection_or_measurement() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let (mut link, _told) =
+            PresenterLink::channels(runtime.handle(), &ctx, CaptureProfile::Text);
+        let mut view = PresenterView::creating(12_000);
+        link.receive(opened());
+        link.receive(Event::ViewerJoined {
+            peer_id: "p".into(),
+            name: None,
+            friend_code: None,
+        });
+        link.pump(&ctx, &mut view);
+        assert!(!view.viewers["p"].connected);
+        let rename = || Event::ViewerName {
+            peer_id: "p".into(),
+            name: Some("New name".into()),
+        };
+        let connection = |connected| Event::ViewerConnection {
+            peer_id: "p".into(),
+            connected,
+        };
+        link.receive(rename());
+        link.receive(connection(true));
+        link.pump(&ctx, &mut view);
+        assert!(view.viewers["p"].connected);
+        assert_eq!(view.viewers["p"].name, "New name");
+        link.receive(connection(false));
+        link.pump(&ctx, &mut view);
+        assert!(!view.viewers["p"].connected);
+        link.receive(Event::ViewerLeft {
+            peer_id: "p".into(),
+        });
+        link.receive(connection(true));
+        link.receive(rename());
+        link.receive(Event::ViewerStats("p".into(), ViewerCard::default()));
+        link.receive(Event::Stage {
+            peer_id: "p".into(),
+            signal: clarity_protocol::StageSignal::FirstFrame,
+        });
+        link.pump(&ctx, &mut view);
+        assert!(view.viewers.is_empty());
+    }
+
     #[test]
     fn measurements_never_change_who_someone_is() {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
@@ -1490,6 +1593,10 @@ mod tests {
             peer_id: "p1".into(),
             name: Some("Mara".into()),
             friend_code: code.clone(),
+        });
+        link.receive(Event::ViewerConnection {
+            peer_id: "p1".into(),
+            connected: true,
         });
         let sample = ViewerCard {
             bitrate_kbps: Some(2_000),

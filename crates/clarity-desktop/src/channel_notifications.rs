@@ -1,15 +1,15 @@
-//! Notification controls render only acknowledged server projections. No
-//! event queue, previews, or private message bodies are persisted here.
+//! A local group mute overrides the acknowledged choices of its channels.
+//! No event queue, previews, or private message bodies are persisted here.
 use super::{Groups, direct, explanation};
 use crate::{
     icons::Icon,
     theme::Palette,
     ui::{
         IconButton, MenuItem, Presence, Select, SettingsGroup, SettingsRow, keyed, menu,
-        menu_heading, menu_separator,
+        menu_heading, menu_separator, settings_switch,
     },
 };
-use clarity_identity::Store;
+use clarity_identity::{Settings, Store};
 use clarity_protocol::{ChannelKind, GroupChannel, GroupCommand, GroupSnapshot, NotificationMode};
 
 const MODES: [NotificationMode; 3] = [
@@ -73,27 +73,71 @@ fn change(group: &GroupSnapshot, channel: &GroupChannel, mode: NotificationMode)
 }
 
 impl Groups {
+    pub(super) fn group_muted(&self, prefs: &Settings, group: &str) -> bool {
+        prefs
+            .notification_rules
+            .muted(&prefs.signaling_server, &self.me, group, None)
+    }
+
+    pub fn mute_group(&self, prefs: &mut Settings, group: &str, muted: bool) {
+        prefs
+            .notification_rules
+            .set_muted(&prefs.signaling_server, &self.me, group, None, muted);
+    }
+
     pub fn has_notification_choices(&self) -> bool {
         channels(&self.roster()).next().is_some()
     }
 
     /// The setting of every conversation in one place: a card for each group, and one for direct
     /// messages.
-    pub fn notification_choices(&mut self, ui: &mut egui::Ui, pal: &Palette, store: &Store) {
+    pub fn notification_choices(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        store: &mut Store,
+    ) -> bool {
         let roster = self.roster();
         let names = roster.names(store);
-        let (groups, direct): (Vec<_>, Vec<_>) =
-            channels(&roster).partition(|(group, _)| group.direct.is_none());
-        let cards = groups.chunk_by(|(a, _), (b, _)| a.id == b.id);
+        let settings = &store.settings;
+        let mut mute = None;
         let mut chosen = None;
-        for card in cards.chain([&*direct]).filter(|card| !card.is_empty()) {
-            let (title, key) = match &card[0].0 {
-                group if group.direct.is_none() => (&*group.name, &*group.id),
-                _ => ("Direct messages", "direct"),
+        let groups = roster.iter().filter(|group| group.direct.is_none());
+        let mut direct: Vec<_> = channels(&roster)
+            .filter(|(g, _)| g.direct.is_some())
+            .collect();
+        for group in groups.map(Some).chain((!direct.is_empty()).then_some(None)) {
+            let (title, key) = group.map_or(("Direct messages", "direct"), |g| {
+                (g.name.as_str(), g.id.as_str())
+            });
+            let card: Vec<_> = match group {
+                Some(group) => channels(std::slice::from_ref(group)).collect(),
+                None => std::mem::take(&mut direct),
             };
             let running = |(_, channel): &(_, &GroupChannel)| self.task(changes(channel)).running();
             let list = SettingsGroup::new().title(title).key(key);
             list.busy(card.iter().any(running)).show(ui, pal, |ui| {
+                let mut local =
+                    |ui: &mut egui::Ui, voice: Option<&GroupChannel>, label: &str, sub: &str| {
+                        let channel = voice.map(|v| v.id.as_str());
+                        let muted = settings.notification_rules.muted(
+                            &settings.signaling_server,
+                            &self.me,
+                            key,
+                            channel,
+                        );
+                        if let Some(on) = settings_switch(ui, pal, label, sub, muted) {
+                            mute = Some((key, channel.map(str::to_owned), on));
+                        }
+                    };
+                if group.is_some() {
+                    local(
+                        ui,
+                        None,
+                        &format!("Mute {title}"),
+                        "Silence this group on this device. Keep the channel choices below.",
+                    );
+                }
                 for (group, channel) in card {
                     let error = self.task(changes(channel)).error();
                     let peer = group.direct.as_ref().map(|direct| names.of(&direct.peer));
@@ -116,11 +160,40 @@ impl Groups {
                         chosen = Some(change(group, channel, mode));
                     }
                 }
+                #[cfg(windows)]
+                if let Some(group) = group {
+                    for channel in group
+                        .channels
+                        .iter()
+                        .filter(|c| c.kind == ChannelKind::Voice)
+                    {
+                        keyed(ui, &channel.id, |ui| {
+                            local(
+                                ui,
+                                Some(channel),
+                                &format!("Mute alerts in {}", channel.name),
+                                "Voice channel. Call audio stays on.",
+                            )
+                        });
+                    }
+                }
             });
         }
         if let Some(command) = chosen {
             self.issue(command);
         }
+        if let Some((group, voice, on)) = mute {
+            let prefs = &mut store.settings;
+            prefs.notification_rules.set_muted(
+                &prefs.signaling_server,
+                &self.me,
+                group,
+                voice.as_deref(),
+                on,
+            );
+            return true;
+        }
+        false
     }
 
     /// What counts as new activity in one conversation, and an end to what is new.
@@ -130,17 +203,23 @@ impl Groups {
         pal: &Palette,
         group: &GroupSnapshot,
         channel: &GroupChannel,
+        group_muted: bool,
     ) {
         // Nothing new comes to a conversation that is over.
         let over = direct::archive(group).is_some();
         let Some(mode) = channel.notification_mode.filter(|_| !over) else {
             return;
         };
-        let bell = IconButton::new(look(mode).0, "Notifications")
+        let (icon, description) = if group_muted {
+            (Icon::BellOff, "This group is muted on this device")
+        } else {
+            look(mode)
+        };
+        let bell = IconButton::new(icon, "Notifications")
             .busy(self.task(changes(channel)).running())
             .show(ui, pal);
         ui.ctx()
-            .accesskit_node_builder(bell.id, |node| node.set_description(look(mode).1));
+            .accesskit_node_builder(bell.id, |node| node.set_description(description));
         let mut chosen = None;
         menu(ui, pal, &bell, |ui| {
             menu_heading(ui, pal, "Notifications");
@@ -151,6 +230,19 @@ impl Groups {
                 }
             }
             menu_separator(ui, pal);
+            if group.direct.is_none() {
+                let label = if group_muted {
+                    "Unmute group on this device"
+                } else {
+                    "Mute group on this device"
+                };
+                if MenuItem::new(label).show(ui, pal).clicked() {
+                    self.intents.push(super::Intent::MuteGroup {
+                        group: group.id.clone(),
+                        muted: !group_muted,
+                    });
+                }
+            }
             let unread = self.chats.can_mark_read(&group.id, channel);
             let read = MenuItem::new("Mark as read").enabled(unread);
             if read.show(ui, pal).clicked() {

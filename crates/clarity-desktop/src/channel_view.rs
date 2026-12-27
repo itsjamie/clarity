@@ -119,8 +119,9 @@ impl Groups {
         names: Names,
         group: &GroupSnapshot,
         channel: &GroupChannel,
+        group_muted: bool,
     ) {
-        self.conversation_header(ui, pal, names, group, channel);
+        self.conversation_header(ui, pal, names, group, channel, group_muted);
         let changing = channel_notifications::changes(channel);
         if matches!(self.task(&changing), Task::Failed(_)) {
             egui::Frame::NONE
@@ -155,6 +156,7 @@ impl Groups {
         names: Names,
         group: &GroupSnapshot,
         channel: &GroupChannel,
+        group_muted: bool,
     ) {
         // When the groups lost the server too, the page says so.
         let alone = self.link.trouble().is_none();
@@ -202,7 +204,7 @@ impl Groups {
                     }
                 }
             }
-            self.notifications(ui, pal, group, channel);
+            self.notifications(ui, pal, group, channel, group_muted);
             match &group.direct {
                 Some(direct) => self.direct_menu(ui, pal, names, group, direct),
                 None => self.members_toggle(ui, pal),
@@ -3736,7 +3738,7 @@ mod tests {
             let mut bench = Bench::sized(PAGE, groups, move |ui, groups| {
                 let names = Names::new(&contacts, &[]);
                 let channel = &group.channels[0];
-                groups.conversation_page(ui, &Palette::clarity(), names, &group, channel);
+                groups.conversation_page(ui, &Palette::clarity(), names, &group, channel, false);
             });
             let now = Instant::now();
             let lose = |bench: &mut Bench<Groups>| {

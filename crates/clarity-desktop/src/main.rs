@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod again;
+mod audience;
 mod capture;
 mod chrome;
 mod closing;
@@ -37,6 +38,8 @@ mod main_window;
 mod message_parts;
 mod names;
 mod notice;
+#[cfg(windows)]
+mod notification_sound;
 mod onboarding;
 mod page;
 mod palette;
@@ -504,6 +507,8 @@ impl ClarityApp {
             keys: self.state.overlay.is_none(),
         };
         let lost = self.groups.connection() == groups::Connection::Retrying;
+        // A lost call no longer has a group or channel after this frame.
+        let call_muted = self.groups.call_muted(&self.state.store.settings);
         self.groups.drive(ctx, drive);
         if lost
             && self.groups.connection() == groups::Connection::Ready
@@ -530,7 +535,18 @@ impl ClarityApp {
                     self.state.open_settings(SettingsSection::Devices);
                 }
                 groups::Intent::EnterCode => self.state.open_join(),
-                groups::Intent::ShareOver(how) => self.share_over(ctx, how),
+                groups::Intent::ShareOver(how) => {
+                    if !call_muted {
+                        self.share_over(ctx, how);
+                    }
+                }
+                #[cfg(windows)]
+                groups::Intent::CallSound(id, change) => notification_sound::play(
+                    &mut self.state,
+                    &self.groups,
+                    ctx,
+                    notification_sound::Alert::Call(id, change),
+                ),
                 groups::Intent::AudioSettings => {
                     self.state.open_settings(SettingsSection::VoiceAudio);
                 }
@@ -539,6 +555,16 @@ impl ClarityApp {
                     self.state.save_settings();
                 }
                 groups::Intent::AddFriend(code) => self.state.add_friend(&code),
+                groups::Intent::MuteGroup { group, muted } => {
+                    self.groups
+                        .mute_group(&mut self.state.store.settings, &group, muted);
+                    #[cfg(windows)]
+                    {
+                        self.state.tray.sounds.messages_changed();
+                        notification_sound::sync(&mut self.state, &self.groups);
+                    }
+                    self.state.save_settings();
+                }
                 groups::Intent::Tell(notice) => self.tell(notice),
                 groups::Intent::Emoji(keep) => {
                     keep.save(&mut self.state.store.settings);
@@ -713,9 +739,12 @@ impl ClarityApp {
             Session::Hosting { link, view } => {
                 #[cfg(windows)]
                 {
-                    link.notify_first_frame = self.state.store.settings.notify_first_frame;
+                    link.notify_first_frame = self.state.store.settings.notify_first_frame
+                        && !self.state.room.alerts.muted();
                 }
-                if let Some(how) = link.pump(ctx, view) {
+                if let Some(how) = link.pump(ctx, view)
+                    && !self.state.room.alerts.muted()
+                {
                     self.share_over(ctx, how);
                 }
             }
@@ -819,8 +848,9 @@ impl ClarityApp {
         match Press::now(&self.state) {
             Press::Wait => {}
             Press::Refuse(why) => {
-                quick_share::sound(false);
-                self.state.tray.notify(why.into());
+                self.state
+                    .tray
+                    .alert(why.into(), notification_sound::Alert::Failed);
             }
             Press::Copy => {
                 if let Session::Hosting { link, view } = &mut self.state.session {
@@ -889,16 +919,32 @@ impl ClarityApp {
     }
 
     /// Nobody sees the screen of whoever shared it in a room or a call. The window says so, too.
-    fn share_over(&self, ctx: &egui::Context, how: Notice) {
+    fn share_over(&mut self, ctx: &egui::Context, how: Notice) {
         if !notice::in_front(ctx) {
             self.tell(how);
+        } else {
+            #[cfg(windows)]
+            notification_sound::play(
+                &mut self.state,
+                &self.groups,
+                ctx,
+                notification_sound::Alert::Notice(how),
+            );
         }
     }
 
     /// Says something outside the window.
-    fn tell(&self, notice: Notice) {
+    fn tell(&mut self, notice: Notice) {
         #[cfg(windows)]
-        self.state.tray.notify(notice.words().into());
+        {
+            notification_sound::sync(&mut self.state, &self.groups);
+            let alert = notification_sound::Alert::Notice(notice);
+            if alert.wanted(&self.state.store.settings) {
+                self.state.tray.alert(notice.words().into(), alert);
+            } else {
+                self.state.tray.notify(notice.words().into());
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Some(rt) = &self.runtime {
             rt.spawn(notice.send());
@@ -1012,6 +1058,8 @@ impl eframe::App for ClarityApp {
         // Apply a queued Pause before polling unread changes on this frame.
         #[cfg(windows)]
         tray::pump(&mut self.state, &mut self.groups, ctx);
+        #[cfg(windows)]
+        notification_sound::drive(&mut self.state, &self.groups, ctx);
         if !self.offline
             && let Some(rt) = self.runtime.as_ref()
             && self
@@ -1019,6 +1067,21 @@ impl eframe::App for ClarityApp {
                 .check_alerts(ctx, &self.state.store, rt.handle())
         {
             self.tell(Notice::Messages);
+        }
+        let settings = &self.state.store.settings;
+        let chat = !self.offline
+            && self.state.session.can_chat()
+            && settings.group_alerts == clarity_identity::GroupAlerts::Enabled
+            && settings.notification_rules.room_chat;
+        if self.state.room.alerts.observe(
+            self.state.session.messages(),
+            chat,
+            notice::in_front(ctx),
+        ) {
+            self.tell(Notice::RoomChat);
+        }
+        if matches!(self.state.room.alerts, notice::RoomAlerts::Review(_)) {
+            ctx.request_repaint();
         }
         if !self.offline
             && self

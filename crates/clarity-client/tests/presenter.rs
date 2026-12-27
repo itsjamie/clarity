@@ -27,7 +27,7 @@ use clarity_client::viewer::{
 };
 use clarity_client::{AudioCapture, OutgoingAudio, SourceConfig, SyntheticSource, VideoCodecId};
 use clarity_core::{RoomActorConfig, TurnConfig};
-use clarity_protocol::{CreateRoomResponse, RoomAccessPolicy, SharingState};
+use clarity_protocol::{CreateRoomResponse, RoomAccessPolicy, SharingState, StageSignal};
 use clarity_server::{AppConfig, AppState, build_router, config::Environment};
 use secrecy::SecretString;
 use time::Duration;
@@ -1011,20 +1011,47 @@ async fn whoever_watches_hears_that_sharing_stopped_when_the_presenter_leaves() 
     let room = create_test_room(&base, public_room()).await;
     let endpoints = server_endpoints(&base).expect("endpoints");
     let invitation = parse_invitation(&room.viewer_url).expect("parse invitation");
-    let (presenter, _updates, session) =
+    let (presenter, mut updates, session) =
         start_presenter(&room, &endpoints, Some(synthetic_source()), true);
-    let (_viewer, mut viewer_rx, _viewer_task) = start_viewer(invitation, "Viewer", None);
+    let (viewer, mut viewer_rx, viewer_task) = start_viewer(invitation, "Viewer", None);
     let shares = |wanted| move |update: &ViewerUpdate| matches!(update, ViewerUpdate::SharingState(now) if *now == wanted);
-    assert!(
-        wait_update(&mut viewer_rx, 20, shares(SharingState::Live)).await,
-        "the viewer did not hear of the share"
+    // The room can announce Live before WebRTC has even made its offer.
+    // Leave while the viewer has a picture, as witnessed by its receipt.
+    let (announced, watching) = tokio::join!(
+        wait_update(&mut viewer_rx, 20, shares(SharingState::Live)),
+        wait_update(&mut updates, 20, |update| matches!(
+            update,
+            PresenterUpdate::Stage {
+                signal: StageSignal::FirstFrame,
+                ..
+            }
+        )),
     );
+    assert!(announced, "the viewer did not hear of the share");
+    assert!(watching, "the viewer never acknowledged its first picture");
 
-    let _ = presenter.send(PresenterCommand::Leave);
+    presenter
+        .send(PresenterCommand::Leave)
+        .expect("leave the room");
     assert_eq!(session.await.unwrap().unwrap(), PresenterEnd::Left);
     assert!(
         wait_update(&mut viewer_rx, 5, shares(SharingState::Idle)).await,
         "the viewer still waits for the picture"
+    );
+
+    // Idle leaves the viewer in the room. Let it register its teardown
+    // before draining both sessions' media workers and exiting this process.
+    viewer.send(ViewerCommand::Leave).expect("leave the room");
+    let end = tokio::time::timeout(std::time::Duration::from_secs(10), viewer_task)
+        .await
+        .expect("viewer finished")
+        .expect("viewer task")
+        .expect("viewer end");
+    assert_eq!(end, EndReason::Left);
+    let drain = || clarity_media::drain_teardowns(std::time::Duration::from_secs(20));
+    assert!(
+        tokio::task::spawn_blocking(drain).await.unwrap(),
+        "media teardown did not finish before process exit"
     );
 }
 

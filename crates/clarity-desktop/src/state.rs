@@ -856,6 +856,8 @@ impl SettingsSection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsPlace {
     pub section: SettingsSection,
+    #[cfg(windows)]
+    pub(crate) preview: crate::notification_sound::Cue,
     back: Screen,
     /// The address under Server and network. Another section drops what was
     /// typed there.
@@ -866,6 +868,8 @@ impl Default for SettingsPlace {
     fn default() -> Self {
         Self {
             section: SettingsSection::default(),
+            #[cfg(windows)]
+            preview: Default::default(),
             back: Screen::Home,
             address: Default::default(),
         }
@@ -1368,7 +1372,7 @@ impl AppState {
             self.doorbell = Doorbell::default();
             return false;
         };
-        self.doorbell.observe(&room.room_id, asking, seen, now)
+        self.doorbell.observe(&room.room_id, asking, seen, now) && !self.room.alerts.muted()
     }
 
     /// Adds somebody by code, without a nickname. That sends a friend
@@ -1558,6 +1562,8 @@ impl AppState {
 
     /// Replaces the session, dropping (and so leaving) the old one.
     pub fn set_session(&mut self, session: Session) {
+        #[cfg(windows)]
+        self.tray.sounds.room_changed();
         self.stage_fit = StageFit::Fit;
         self.session = session;
         self.room.restart();

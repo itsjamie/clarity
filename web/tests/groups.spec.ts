@@ -3044,8 +3044,10 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await leaveCall(page);
     await expect.poll(() => liveMics(page)).toBe(0);
     await expect.poll(() => liveDisplayTracks(page)).toBe(0);
+    // Capture stops locally before the viewer learns of the departure.
+    // Once the viewer removes the video, its window must close on its own.
+    await expect(screenFrom(viewer, firstAccount)).toHaveCount(0, { timeout: 12_000 });
     if (pip) await expectInline();
-    await expect(screenFrom(viewer, firstAccount)).toHaveCount(0);
     await decodedScreen(viewer, secondAccount, 1);
     await stopShare(second);
     await expect.poll(() => liveDisplayTracks(second)).toBe(0);
@@ -3303,6 +3305,8 @@ test('isolated native channel switches with live audio', async ({ page }) => {
   }
 });
 
+const screenAudience = (count: number) => `Audience(ScreenAudience { count: ${count} })`;
+
 test('native voice peer routes a screen to an older viewer only after Watch', async ({ page }) => {
   test.skip(process.env.CLARITY_VOICE_NATIVE !== '1' || !!process.env.CLARITY_VOICE_RELAY || !!process.env.CLARITY_TEST_PICKER,
     'Requires the synthetic GStreamer peer');
@@ -3316,12 +3320,14 @@ test('native voice peer routes a screen to an older viewer only after Watch', as
     await wait('Connected');
     peer.stdin.write('server\nsound\n');
     await wait('Sharing(Live(');
+    await wait(screenAudience(0));
     await expect(watchButtons(page)).toHaveCount(1, { timeout: 12_000 });
     expect(await mediaPaths(page, 'inbound')).toEqual({ direct: [], server: [] });
     for (const end of ['stop', 'leave']) {
       const mark = read().length;
       const account = await watchNewShare(page);
       await wait('Routing Server', mark);
+      await wait(screenAudience(1), mark);
       const video = screenFrom(page, account);
       await expect.poll(() => video.evaluate((v: HTMLVideoElement) =>
         v.getVideoPlaybackQuality().totalVideoFrames), { timeout: 12_000 }).toBeGreaterThan(2);
@@ -3330,6 +3336,7 @@ test('native voice peer routes a screen to an older viewer only after Watch', as
       if (end === 'stop') await (await screenTool(page, account, 'Stop watching')).click();
       else await leaveCall(page);
       await wait('Routing Idle', stop);
+      await wait(screenAudience(0), stop);
     }
     peer.stdin.write('stop-screen\n');
     await wait('Sharing(Idle)');
@@ -3459,7 +3466,10 @@ test('native voice peer routes both microphones and watched screens across a liv
     await wait('Sharing(Live(');
     await expect(watchButtons(page)).toHaveCount(1);
     await expect.poll(() => mediaPaths(page, 'inbound')).toEqual({ direct: ['audio'], server: [] });
+    await wait(screenAudience(0));
     const account = await watchNewShare(page);
+    await wait(screenAudience(1));
+    const watching = read().length;
     await installDisplay(page, 'red');
     await share(page, { sound: true });
     await wait('Screen available');
@@ -3487,7 +3497,11 @@ test('native voice peer routes both microphones and watched screens across a liv
       await expect.poll(played, { timeout: 10_000 }).toBeGreaterThan(await played());
       expect(read().slice(mark)).not.toContain('Recovering');
     }
+    // Switching between direct and forwarded routes must not announce another viewer.
+    expect(read().slice(watching)).not.toContain('Audience(');
+    const stop = read().length;
     await (await screenTool(page, account, 'Stop watching')).click();
+    await wait(screenAudience(0), stop);
     await expect.poll(() => mediaPaths(page, 'inbound')).toEqual({ direct: ['audio'], server: [] });
     peer.stdin.write('stop-screen\n');
     await stopShare(page);
@@ -3526,6 +3540,7 @@ test('native voice peer and browser exchange audio, recover muted and enforce re
     const frames = () => video.evaluate((v: HTMLVideoElement) => v.getVideoPlaybackQuality().totalVideoFrames);
     await expect(video).toBeVisible();
     await expect.poll(frames, { timeout: 12_000 }).toBeGreaterThan(2);
+    await wait(screenAudience(1), mark);
     await expect.poll(() => video.evaluate(async (v: HTMLVideoElement) => {
       const stream = v.srcObject;
       if (!(stream instanceof MediaStream)) return;

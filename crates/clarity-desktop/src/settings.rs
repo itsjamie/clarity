@@ -319,34 +319,8 @@ fn appearance(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
 }
 
 fn notifications(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: &mut Groups) {
-    settings_group(ui, pal, Some("Rooms"), |ui| {
-        let prefs = &mut state.store.settings;
-        let notices = [
-            ("Somebody asks to join my room", &mut prefs.notify_requests),
-            #[cfg(windows)]
-            (
-                "A pinned friend starts sharing",
-                &mut prefs.notify_favorites,
-            ),
-            #[cfg(windows)]
-            (
-                "Somebody joins or leaves my room",
-                &mut prefs.notify_viewers,
-            ),
-            #[cfg(windows)]
-            (
-                "Tell me when the first person sees my screen",
-                &mut prefs.notify_first_frame,
-            ),
-        ];
-        let mut changed = false;
-        for (title, on) in notices {
-            changed |= toggle(ui, pal, title, "", on);
-        }
-        if changed {
-            state.save_settings();
-        }
-    });
+    #[cfg(windows)]
+    notification_sounds(ui, pal, state, groups);
     let mode = state.store.settings.group_alerts;
     let mut next = None;
     let note = match groups.has_notification_choices() {
@@ -357,10 +331,11 @@ fn notifications(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups:
         false => "",
     };
     SettingsGroup::new()
-        .title("Groups and direct messages")
+        .title("Messages")
         .note(note)
         .show(ui, pal, |ui| {
-            let sub = "A notification never shows names or messages.";
+            let sub =
+                "Group and direct messages, with optional room chat. Alerts hide names and text.";
             let on = mode != GroupAlerts::Off;
             next = settings_switch(ui, pal, "New messages", sub, on).map(|on| match on {
                 true => GroupAlerts::Enabled,
@@ -377,7 +352,7 @@ fn notifications(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups:
                 GroupAlerts::Quiet => Some((paused, "Resume", GroupAlerts::Enabled)),
             };
             if let Some((row, label, other)) = other {
-                let row = row.sub("This device stays quiet until you resume.");
+                let row = row.sub("Message notifications stay paused until you resume.");
                 let button = Button::neutral(label);
                 if row.show(ui, pal, |ui| button.show(ui, pal).clicked()) {
                     next = Some(other);
@@ -391,7 +366,134 @@ fn notifications(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups:
     if let Some(next) = next {
         state.set_group_alerts(next);
     }
-    groups.notification_choices(ui, pal, &state.store);
+    let mut changed = false;
+    if state.store.settings.group_alerts != GroupAlerts::Off {
+        settings_group(ui, pal, None, |ui| {
+            let rules = &mut state.store.settings.notification_rules;
+            #[cfg(windows)]
+            {
+                changed |= toggle(
+                    ui,
+                    pal,
+                    "Play message sounds",
+                    "Turn off to keep just the visual alerts.",
+                    &mut rules.message_sound,
+                );
+            }
+            changed |= toggle(
+                ui,
+                pal,
+                "Include room chat",
+                "Only when you aren't reading the latest messages.",
+                &mut rules.room_chat,
+            );
+        });
+    }
+    #[cfg(windows)]
+    settings_group(ui, pal, Some("Call and sharing sounds"), |ui| {
+        let rules = &mut state.store.settings.notification_rules;
+        changed |= toggle(
+            ui,
+            pal,
+            "Somebody starts or stops watching my screen",
+            "When viewers join or leave a live room or watch your screen in a call.",
+            &mut rules.audience,
+        );
+        changed |= toggle(
+            ui,
+            pal,
+            "Somebody joins or leaves my call",
+            "",
+            &mut rules.call_members,
+        );
+        changed |= toggle(
+            ui,
+            pal,
+            "Shared screens in my call",
+            "When someone shares or a screen I'm watching ends.",
+            &mut rules.shared_screens,
+        );
+    });
+    settings_group(ui, pal, Some("Rooms"), |ui| {
+        let prefs = &mut state.store.settings;
+        let notices = [
+            ("Somebody asks to join my room", &mut prefs.notify_requests),
+            #[cfg(windows)]
+            (
+                "A pinned friend starts sharing",
+                &mut prefs.notify_favorites,
+            ),
+            #[cfg(windows)]
+            (
+                "Show a banner when someone joins or leaves my room",
+                &mut prefs.notify_viewers,
+            ),
+            #[cfg(windows)]
+            (
+                "Show a banner when the first viewer sees my screen",
+                &mut prefs.notify_first_frame,
+            ),
+        ];
+        for (title, on) in notices {
+            changed |= toggle(ui, pal, title, "", on);
+        }
+    });
+    if groups.notification_choices(ui, pal, &mut state.store) {
+        #[cfg(windows)]
+        state.tray.sounds.messages_changed();
+        changed = true;
+    }
+    if changed {
+        #[cfg(windows)]
+        crate::notification_sound::sync(state, groups);
+        state.save_settings();
+    }
+}
+
+#[cfg(windows)]
+fn notification_sounds(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: &Groups) {
+    use crate::notification_sound::{Alert, Cue, Sounds};
+    use clarity_identity::NotificationSounds::{Normal, Off, Soft};
+    let options = [(Off, "Off"), (Soft, "Soft"), (Normal, "Normal")];
+    let level = state.store.settings.notification_sounds;
+    let title = "Notification sounds";
+    let quiet = crate::notification_sound::quiet(state, groups);
+    let sub = match state.tray.sounds {
+        Sounds::Waiting {
+            alert: Alert::Preview(_),
+            ..
+        } => "Loading preview…",
+        Sounds::PreviewFailed => "Couldn't play the preview. Check Voice and audio.",
+        _ => quiet.unwrap_or("Alerts and Quick Share use your call speakers."),
+    };
+    let ready = quiet.is_none() && !state.tray.sounds.busy();
+    let (picked, preview) = settings_group(ui, pal, None, |ui| {
+        let picked = settings_row(ui, pal, title, sub, |ui| {
+            segmented(ui, pal, title, &options, level)
+        });
+        let preview = settings_row(ui, pal, "Sound to preview", "", |ui| {
+            if let Some(cue) =
+                Select::new("Sound to preview").show(ui, pal, &Cue::CHOICES, state.settings.preview)
+                && cue != state.settings.preview
+            {
+                state.settings.preview = cue;
+                state.tray.sounds.preview_changed();
+            }
+            Button::neutral("Preview")
+                .enabled(ready)
+                .show(ui, pal)
+                .clicked()
+        });
+        (picked, preview)
+    });
+    if let Some(level) = picked {
+        state.store.settings.notification_sounds = level;
+        crate::notification_sound::sync(state, groups);
+        state.save_settings();
+    }
+    if preview {
+        crate::notification_sound::preview(state, groups, ui.ctx());
+    }
 }
 
 /// A switch over a saved setting. True when it changed.
@@ -919,6 +1021,8 @@ fn video(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: &Groups
         Some("Not during a room or a call.")
     } else {
         let busy = groups.uses_media();
+        #[cfg(windows)]
+        let busy = busy || state.tray.sounds.busy();
         busy.then_some("Not while you record or play something.")
     };
     let (mut moved, mut again) = (None, false);

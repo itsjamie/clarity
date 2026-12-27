@@ -250,8 +250,26 @@ async fn subscriptions(
     Ok(())
 }
 
+/// Subscribers to the local video in this call's authorized route plan.
+/// The desktop resolves connection IDs against its roster. Diagnostics
+/// report only the count, never the video or participant IDs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScreenAudience {
+    pub video: String,
+    pub viewers: Vec<String>,
+}
+
+impl std::fmt::Debug for ScreenAudience {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenAudience")
+            .field("count", &self.viewers.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
+    Audience(ScreenAudience),
     Sharing(ShareStatus),
     ShareNotice(ShareNotice),
     /// A relay-only candidate was signaled. This does not imply ICE success.

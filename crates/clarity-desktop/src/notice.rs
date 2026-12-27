@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::state::{ChatMessage, ChatOrigin};
 use eframe::egui;
 
 /// What a notice is about. It names nobody, because others may see the desktop, too.
@@ -10,6 +11,8 @@ use eframe::egui;
 pub(crate) enum Notice {
     /// Something new in a group or a direct conversation.
     Messages,
+    /// A new unread post in the current temporary room.
+    RoomChat,
     /// Somebody asks to come into the user's room.
     Request,
     /// The display or window that was shared in a room or a call is gone.
@@ -27,6 +30,7 @@ impl Notice {
     pub(crate) const fn words(self) -> &'static str {
         match self {
             Self::Messages => "You have new messages. Open Clarity Share to read them.",
+            Self::RoomChat => "New message in your room. Open Clarity Share to read it.",
             Self::Request => "Somebody wants to join your room. Open Clarity Share to answer.",
             Self::SourceGone => "What you shared was closed. Nobody sees your screen now.",
             Self::ShareEnded => {
@@ -44,7 +48,7 @@ impl Notice {
         use ashpd::desktop::notification::{Notification, NotificationProxy};
         // The next one of a kind takes the place of the one before it.
         let id = match self {
-            Self::Messages => "clarity-groups",
+            Self::Messages | Self::RoomChat => "clarity-groups",
             Self::Request => "clarity-room",
             Self::SourceGone | Self::ShareEnded => "clarity-share",
             Self::Recorded | Self::NotRecorded => "clarity-recording",
@@ -65,6 +69,62 @@ pub(crate) fn in_front(ctx: &egui::Context) -> bool {
             && i.viewport().focused != Some(false)
             && i.viewport().visible() != Some(false)
     })
+}
+
+/// Notification policy for one visit to a room. A new visit starts in
+/// Listening at message zero. In the foreground, Review gives the chat
+/// one paint to mark new posts read. Still unread on the next frame, or
+/// already in the background, they produce one alert. Sent posts never do.
+/// Pausing messages advances the cursor silently. Muted suppresses all
+/// automatic notices for this room until the user resumes at the current
+/// end. Leaving discards this machine. No terminal state.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) enum RoomAlerts {
+    #[default]
+    Listening,
+    CaughtUp(usize),
+    Review(usize),
+    Muted,
+}
+
+impl RoomAlerts {
+    pub fn muted(&self) -> bool {
+        *self == Self::Muted
+    }
+
+    pub fn toggle(&mut self, messages: &[ChatMessage]) {
+        *self = if self.muted() {
+            Self::end(messages)
+        } else {
+            Self::Muted
+        };
+    }
+
+    fn end(messages: &[ChatMessage]) -> Self {
+        messages
+            .last()
+            .map_or(Self::Listening, |last| Self::CaughtUp(last.number + 1))
+    }
+
+    pub fn observe(&mut self, messages: &[ChatMessage], enabled: bool, focused: bool) -> bool {
+        let from = match self {
+            Self::Muted => return false,
+            Self::Listening => 0,
+            Self::CaughtUp(n) | Self::Review(n) => *n,
+        };
+        let new = enabled
+            && messages
+                .iter()
+                .rev()
+                .take_while(|m| m.number >= from)
+                .any(|m| m.origin == ChatOrigin::Unread);
+        if new && focused && !matches!(self, Self::Review(_)) {
+            *self = Self::Review(from);
+            return false;
+        }
+        *self = Self::end(messages);
+        new
+    }
 }
 
 /// Rings outside the window when somebody asks to come into the user's room: once, until the user
@@ -132,6 +192,37 @@ mod tests {
 
     const AWAY: bool = false;
     const SEEN: bool = true;
+
+    #[test]
+    fn room_chat_only_announces_unread_incoming_posts_once_even_after_eviction() {
+        let mut alerts = RoomAlerts::default();
+        let post = |number, origin| ChatMessage {
+            number,
+            origin,
+            from: "Guest".into(),
+            text: String::new(),
+        };
+        let unread = |n| post(n, ChatOrigin::Unread);
+        assert!(!alerts.observe(&[], true, SEEN));
+        assert!(!alerts.observe(&[post(0, ChatOrigin::Sent)], true, AWAY));
+        assert!(!alerts.observe(&[unread(1)], true, SEEN));
+        assert_eq!(alerts, RoomAlerts::Review(1));
+        assert!(!alerts.observe(&[post(1, ChatOrigin::Read)], true, SEEN));
+        assert!(!alerts.observe(&[unread(2)], true, SEEN));
+        assert!(alerts.observe(&[unread(2), unread(3)], true, SEEN));
+        assert!(!alerts.observe(&[unread(3)], true, AWAY));
+        assert!(alerts.observe(&[unread(100)], true, AWAY));
+        assert!(!alerts.observe(&[unread(101)], true, SEEN));
+        assert!(!alerts.observe(&[unread(101)], false, AWAY));
+        assert!(!alerts.observe(&[unread(101)], true, AWAY));
+        assert!(!alerts.observe(&[unread(102)], true, SEEN));
+        alerts.toggle(&[unread(102)]);
+        assert!(alerts.muted());
+        assert!(!alerts.observe(&[unread(103)], true, AWAY));
+        alerts.toggle(&[unread(103)]);
+        assert!(!alerts.observe(&[unread(103)], true, AWAY));
+        assert!(alerts.observe(&[unread(104)], true, AWAY));
+    }
 
     #[test]
     fn the_bell_rings_once_for_everybody_who_asks_while_the_window_is_away() {

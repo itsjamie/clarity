@@ -237,3 +237,72 @@ fn unknown_and_older_clients_never_authorize_implicit_subscriptions() {
         BTreeSet::from(["TR_mic".into()])
     );
 }
+
+#[test]
+fn screen_audience_counts_each_watcher_once_across_direct_and_forwarded_routes() {
+    let mut plan = plan();
+    let people = ["me", "other", "listener"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                lk::ParticipantInfo {
+                    sid: format!("PA_{name}"),
+                    identity: name.into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let screen = CallScreen::Live {
+        id: "v".into(),
+        sound: true,
+    };
+    let audience = |plan: &Plan| plan.audience("p", &screen, &people).unwrap();
+    let first = audience(&plan);
+    assert_eq!(first.video, "v");
+    assert_eq!(first.viewers, ["PA_me"]);
+    assert_eq!(format!("{first:?}"), "ScreenAudience { count: 1 }");
+    let mut other = plan.links[1].clone();
+    other.subscriber = "other".into();
+    other.route = MediaRoute::Capacity;
+    plan.links.push(other.clone());
+    assert_eq!(audience(&plan).viewers, ["PA_me", "PA_other"]);
+    plan.links[1].route = MediaRoute::Requested;
+    other.route = MediaRoute::Legacy;
+    plan.links.push(other);
+    assert_eq!(audience(&plan).viewers, ["PA_me", "PA_other"]);
+    plan.links
+        .retain(|link| matches!(link.source, PeerSource::Microphone));
+    assert!(audience(&plan).viewers.is_empty());
+}
+
+#[test]
+fn a_stale_layout_or_paused_video_cannot_replace_the_current_audience() {
+    let mut plan = plan();
+    let people = BTreeMap::new();
+    let live = CallScreen::Live {
+        id: "v".into(),
+        sound: true,
+    };
+    for screen in [
+        CallScreen::Off,
+        CallScreen::Paused {
+            id: "v".into(),
+            sound: true,
+        },
+        CallScreen::Live {
+            id: "new".into(),
+            sound: true,
+        },
+    ] {
+        assert!(plan.audience("p", &screen, &people).is_none());
+    }
+    plan.members[0].media.screen = CallScreen::Paused {
+        id: "p/v".into(),
+        sound: true,
+    };
+    assert!(plan.audience("p", &live, &people).is_none());
+    plan.members.clear();
+    assert!(plan.audience("p", &live, &people).is_none());
+}

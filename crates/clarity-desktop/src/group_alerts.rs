@@ -56,7 +56,8 @@ fn counts(groups: &[GroupSnapshot]) -> Counts {
 /// Subsequent snapshots replace all counts and emit at most
 /// one alert on a same-mode increase in count or alert revision with
 /// matching unread activity. The conversation being read in the focused
-/// window never alerts, but its counts still replace the old ones.
+/// window and locally muted groups never alert. Their counts still replace
+/// the old ones, so unmuting cannot replay them.
 /// Older servers supply counts alone.
 /// An authorization denial during List enters Denied until disabled or
 /// rebound. Other failure retires the session and waits 30 seconds in Backoff. Quiet,
@@ -96,7 +97,7 @@ impl<S> Monitor<S> {
         }
         match result {
             Ok(GroupReply::Snapshot { groups }) => {
-                self.observe(&groups, None);
+                self.observe(&groups, |_, _| false);
             }
             Err(clarity_protocol::GroupError::Conflict) => {
                 if let Self::Opening(s, _) = std::mem::take(self) {
@@ -114,17 +115,17 @@ impl<S> Monitor<S> {
         &mut self,
         baseline: Option<Vec<GroupSnapshot>>,
         latest: Option<Vec<GroupSnapshot>>,
-        reading: Option<(&str, &str)>,
+        allows: impl Fn(&str, &str) -> bool,
         closed: bool,
         now: Instant,
     ) -> bool {
         if let Some(groups) = baseline
             && matches!(self, Self::Standby(_))
         {
-            self.observe(&groups, None);
+            self.observe(&groups, |_, _| false);
         }
         let alert = match latest {
-            Some(groups) if matches!(self, Self::Following(..)) => self.observe(&groups, reading),
+            Some(groups) if matches!(self, Self::Following(..)) => self.observe(&groups, allows),
             _ => false,
         };
         if closed && matches!(self, Self::Standby(_) | Self::Following(..)) {
@@ -149,7 +150,7 @@ impl<S> Monitor<S> {
         }
     }
 
-    fn observe(&mut self, groups: &[GroupSnapshot], reading: Option<(&str, &str)>) -> bool {
+    fn observe(&mut self, groups: &[GroupSnapshot], allows: impl Fn(&str, &str) -> bool) -> bool {
         match std::mem::take(self) {
             Self::Opening(s, _) | Self::Standby(s) => {
                 *self = Self::Following(s, counts(groups));
@@ -158,7 +159,7 @@ impl<S> Monitor<S> {
             Self::Following(s, old) => {
                 let next = counts(groups);
                 let alert = next.iter().any(|(key, activity)| {
-                    reading != Some((&key.0, &key.1))
+                    allows(&key.0, &key.1)
                         && old.get(key).is_some_and(|prior| activity.advanced(prior))
                 });
                 *self = Self::Following(s, next);
@@ -179,7 +180,7 @@ impl Monitor {
         store: &Store,
         rt: &Handle,
         primary: Option<[u8; 32]>,
-        reading: Option<(&str, &str)>,
+        allows: impl Fn(&str, &str) -> bool,
     ) -> bool {
         let now = Instant::now();
         if self.due(store.settings.group_alerts, now) {
@@ -209,12 +210,12 @@ impl Monitor {
                 let baseline = session.take_promotion();
                 // Without a promotion the roster must wait for its baseline.
                 let latest = baseline.as_ref().and_then(|_| session.take_roster());
-                self.receive(baseline, latest, reading, closed, now)
+                self.receive(baseline, latest, allows, closed, now)
             }
             Self::Following(session, _) => {
                 let closed = session.is_closed();
                 let latest = session.take_roster();
-                self.receive(None, latest, reading, closed, now)
+                self.receive(None, latest, allows, closed, now)
             }
             _ => false,
         };
@@ -241,10 +242,10 @@ mod tests {
         let mut g = group();
         g.channels[0].notification_mode = Some(NotificationMode::All);
         g.channels[0].unread = Some(3);
-        assert!(!m.observe(std::slice::from_ref(&g), None));
+        assert!(!m.observe(std::slice::from_ref(&g), |_, _| true));
         assert!(matches!(m, Monitor::Following(..)));
         g.channels[0].unread = Some(4);
-        assert!(m.observe(&[g], None));
+        assert!(m.observe(&[g], |_, _| true));
         let mut m = Monitor::Standby(());
         assert!(!m.due(GroupAlerts::Quiet, now));
         assert!(matches!(m, Monitor::Dormant));
@@ -263,17 +264,39 @@ mod tests {
             vec![g]
         };
         let mut m = Monitor::Following((), counts(&roster(1)));
-        assert!(m.receive(None, Some(roster(2)), None, true, now));
+        assert!(m.receive(None, Some(roster(2)), |_, _| true, true, now));
         assert!(matches!(m, Monitor::Backoff(_)));
-        assert!(!m.receive(None, Some(roster(3)), None, true, now));
+        assert!(!m.receive(None, Some(roster(3)), |_, _| true, true, now));
         let mut m = Monitor::Standby(());
-        assert!(m.receive(Some(roster(1)), Some(roster(2)), None, true, now));
+        assert!(m.receive(Some(roster(1)), Some(roster(2)), |_, _| true, true, now));
         assert!(matches!(m, Monitor::Backoff(_)));
         let mut m = Monitor::Standby(());
-        assert!(!m.receive(None, None, None, false, now));
+        assert!(!m.receive(None, None, |_, _| true, false, now));
         assert!(matches!(m, Monitor::Standby(())));
-        assert!(!m.receive(None, None, None, true, now));
+        assert!(!m.receive(None, None, |_, _| true, true, now));
         assert!(matches!(m, Monitor::Backoff(_)));
+    }
+
+    #[test]
+    fn a_muted_group_advances_silently_without_suppressing_another_group_or_replaying() {
+        let mut m = Monitor::Standby(());
+        let mut groups = [group(), group()];
+        groups[1].id = "other".into();
+        let mut rules = clarity_identity::NotificationRules::default();
+        // Both groups deliberately have the same channel ID.
+        let mut update = |first, second, muted| {
+            rules.set_muted("server", "me", "g", None, muted);
+            for (g, count) in groups.iter_mut().zip([first, second]) {
+                g.channels[0].unread = Some(count);
+                g.channels[0].alert_revision = Some(count);
+            }
+            m.observe(&groups, |g, _| !rules.muted("server", "me", g, None))
+        };
+        assert!(!update(8, 1, false));
+        assert!(!update(9, 1, true));
+        assert!(update(10, 2, true));
+        assert!(!update(10, 2, false));
+        assert!(update(11, 2, false));
     }
 
     #[test]
@@ -285,7 +308,7 @@ mod tests {
         let (id, channel) = (g.id.clone(), g.channels[0].id.clone());
         let mut update = |count, reading: Option<(&str, &str)>| {
             g.channels[0].unread = Some(count);
-            m.observe(std::slice::from_ref(&g), reading)
+            m.observe(std::slice::from_ref(&g), |g, c| reading != Some((g, c)))
         };
         assert!(!update(0, None));
         assert!(!update(1, Some((&id, &channel))));
@@ -329,15 +352,15 @@ mod tests {
         assert!(!m.due(GroupAlerts::Enabled, time));
         assert!(!m.due(GroupAlerts::Quiet, time));
         assert!(tx.is_closed());
-        assert!(!m.observe(&[group()], None));
+        assert!(!m.observe(&[group()], |_, _| true));
         assert!(m.due(GroupAlerts::Enabled, time));
         m.open((), oneshot::channel().1);
         m.fail(time);
         assert!(!m.due(GroupAlerts::Enabled, time));
-        assert!(!m.observe(&[group()], None));
+        assert!(!m.observe(&[group()], |_, _| true));
         assert!(m.due(GroupAlerts::Enabled, time + Duration::from_secs(30)));
         m.open((), oneshot::channel().1);
-        assert!(!m.observe(&[group()], None));
+        assert!(!m.observe(&[group()], |_, _| true));
         assert!(!m.due(GroupAlerts::Enabled, time));
         m.fail(time);
         assert!(!m.due(GroupAlerts::Off, time));
@@ -354,7 +377,7 @@ mod tests {
             channel.notification_mode = Some(NotificationMode::All);
             channel.unread = Some(count);
             channel.alert_revision = revision;
-            m.observe(std::slice::from_ref(&g), None)
+            m.observe(std::slice::from_ref(&g), |_, _| true)
         };
         assert!(!update(100, Some(0)));
         assert!(update(100, Some(1)));
@@ -377,7 +400,7 @@ mod tests {
             g.channels[0].notification_mode = Some(mode);
             g.channels[0].unread = Some(unread);
             g.channels[0].mentions = Some(mentions);
-            m.observe(std::slice::from_ref(&g), None)
+            m.observe(std::slice::from_ref(&g), |_, _| true)
         };
         assert!(!update(All, 3, 0));
         assert!(update(All, 4, 0));
@@ -390,8 +413,8 @@ mod tests {
         assert!(!update(Mentions, 4, 2));
         assert!(update(Mentions, 5, 3));
         assert!(!update(All, 5, 3));
-        assert!(!m.observe(&[], None));
-        assert!(!m.observe(&[group()], None));
+        assert!(!m.observe(&[], |_, _| true));
+        assert!(!m.observe(&[group()], |_, _| true));
         assert!(!m.due(GroupAlerts::Quiet, Instant::now()));
         assert!(matches!(m, Monitor::Dormant));
     }

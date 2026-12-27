@@ -113,6 +113,7 @@ impl Pending {
             test,
             plan: Plan::new(&self.identity, preference, members, legacy, links)?,
             people: BTreeMap::new(),
+            last_audience: None,
             media: PeerMedia::default(),
             watching: BTreeMap::new(),
             outputs: None,
@@ -148,6 +149,7 @@ pub(super) struct PeerCall {
     test: bool,
     plan: Plan,
     people: BTreeMap<String, lk::ParticipantInfo>,
+    last_audience: Option<ScreenAudience>,
     media: PeerMedia,
     watching: BTreeMap<String, bool>,
     outputs: Option<PeerOutputs>,
@@ -276,6 +278,15 @@ impl PeerCall {
             microphone: matches!(call, Call::Sending(sender) if matches!(sender.state, Publication::Active { .. })),
             screen,
         };
+        let audience = self
+            .plan
+            .audience(&self.identity, &media.screen, &self.people);
+        if audience != self.last_audience {
+            self.last_audience = audience.clone();
+            if let Some(snapshot) = audience {
+                events.emit(VoiceEvent::Audience(snapshot));
+            }
+        }
         let watching = self.plan.watching(roster);
         let wanted = self.plan.wanted(&self.identity, &media, &watching);
         let mut direct = BTreeMap::new();

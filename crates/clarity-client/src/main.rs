@@ -662,7 +662,7 @@ fn report_presenter(update: PresenterUpdate) {
             );
         }
         PresenterUpdate::ViewerLeft { peer_id } => info!(viewer = %peer_id, "viewer left"),
-        PresenterUpdate::Stage { .. } => {}
+        PresenterUpdate::Stage { .. } | PresenterUpdate::ViewerName { .. } => {}
         PresenterUpdate::Chat {
             peer_id,
             sender,

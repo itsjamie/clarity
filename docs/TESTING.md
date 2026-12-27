@@ -296,7 +296,7 @@ The test runs in a temporary profile and sends no Windows notifications.
 
 ```sh
 cargo build --locked -p clarity-server
-cargo test --locked -p clarity-desktop --bin clarity-gui linked_desktops_sync -- --ignored
+cargo test --locked -p clarity-desktop --bin clarity-gui linked_desktops_ -- --ignored --test-threads=1
 ```
 
 In the same way, follow an invitation and the code of a device from the button that
@@ -306,13 +306,56 @@ copies them to the group and to the list of devices:
 cargo test --locked -p clarity-desktop --bin clarity-gui a_link_brings_in_a_friend -- --ignored
 ```
 
-In the first test, both readers must see the post, read marker, edit and deletion. The
+The mute test covers a device-local group mute and a server-acknowledged
+text channel mute, including unread counts and the next post after unmuting.
+In the handoff test, both readers must see the post, read marker, edit and deletion. The
 linked reader keeps its draft until revocation. Alert requests must
 move from the primary to the linked reader and back to the primary
 without replaying old activity. The test withholds linked desktop frames
 until the socket has received both the handoff and a subsequent post.
 The first frame must request one alert. Check actual notification delivery,
 suppression and lock-screen visibility separately on installed clients.
+
+The Windows notification sound tests use a disposable profile and silent
+speakers. They exercise the controls, late replies, suppression and playback
+of all nine embedded clips. They never post a desktop notice.
+
+```sh
+cargo test --locked -p clarity-desktop --bin clarity-gui -- notification audience room_chat channel_bell muted_group group_alerts live_room_viewer departed_viewer swapping_viewers the_first_frame_notice
+cargo test --locked -p clarity-identity notification
+cargo test --locked -p clarity-client -- audience screen_sound_requires
+cargo test --locked -p clarity-server -- peer_routes
+```
+
+The native route tests check direct and forwarded viewers, changes of route,
+and rejection of stale layouts. The server tests cover routing on Watch,
+Stop and disconnect.
+The [native voice lab](VOICE-LAB.md#native-interoperability) also checks
+the publisher's reports against real browser subscriptions. Watching, stopping
+and watching again must report one, zero and one viewer without leaving the call.
+
+In a live call, share with two other people. Ask only one to watch. The eye
+button should show that person's name and remove it when they stop. Check
+that an older server reports the list as unavailable. In a guest room,
+check that a pending guest is absent and a connected guest is listed. Mute
+the room, let somebody leave and unmute. No late sound should play.
+
+For an audible check on a disposable Windows desktop, select a known
+output under **Voice and audio**. In **Notifications**, try each sound with
+**Soft** and **Normal**. On first use, the plugin scan may take several seconds.
+If **Loading preview…** is visible, select another sound. The earlier request
+should stay silent and **Preview** should become available again.
+**Off** should disable **Preview** and keep visual alerts,
+including Quick Share results. With sound on, minimize Clarity, ask to
+join its room and send a burst of matching messages a few seconds later.
+Expect a distinct doorbell and one message sound. Check that **Pause**,
+a muted group, a muted conversation and a focused conversation at the
+latest message produce no message sound. With **Play message sounds**
+off, alerts should still appear for eligible messages. Test **Include room
+chat** with the chat panel open, closed and scrolled up. Try a pinned friend's live notification with
+no extra Windows chime. Repeat with Do Not Disturb on, then while
+deafened and while sharing the whole computer's sound. Automatic cues
+should stay silent and there should be no catch-up sound afterwards.
 
 Use an unlocked Windows desktop with Explorer running and notifications
 allowed for the tray checks. The menu test invokes the real popup via

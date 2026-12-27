@@ -256,7 +256,7 @@ Settings was opened from. Back and Esc return there once.
 - Only one app can have a shortcut. A refused one is tried again every ten seconds, and at once when the binding changes, so Clarity takes over by itself when the other app quits. The refusal says whether another app has it.
 - `Press` is what a press does now: `Share | Copy | Wait | Refuse(why)`. It shares in a new room, or in the open one once nothing is shared there. While something is shared or paused, it copies the invite again. While the press before is still at work it adds nothing, because that one says how it went. Whatever else is in the way a notice says: a question open in the window, a room that you watch, a server that can't be reached, or a room that is busy with something else. During a group call it brings the window to the front and asks, like every other start.
 - `Awaits` is what a press that shares still waits for: `Nothing | Share | Sound(since)`. Once its share is on, it waits for the first measurement of the sound that goes along, two seconds at most. Then it copies the invite, and the notice says who can watch and what they get. So the notice never promises sound that nobody hears. While the server is out of reach nobody could join: a notice says that once, and the press goes on waiting.
-- Whatever somebody decides in the window meanwhile, such as another source or Stop, takes the place of the press. A room that can't be opened or a capture that fails ends it too, and then a notice says so. Every press that comes to nothing has the sound for a failure.
+- Whatever somebody decides in the window meanwhile, such as another source or Stop, takes the place of the press. A room that can't be opened or a capture that fails ends it too, and then a notice says so. The copy result or failure travels with the notice so it follows the same sound preference as other notifications.
 
 **Closing the window and quitting: `Exit`** (`closing.rs`)
 - States: `Stays | Leaves`. `Leaves` is terminal, and the only state that lets the window go.
@@ -273,14 +273,14 @@ Settings was opened from. Back and Esc return there once.
 - With Quick Share enabled, a separate stop listener follows the live or paused room. A room change retires the old receiver. Idle releases it. A background launch requires an identity and a working tray before hiding. Taskbar recreation restores the current snapshot. Losing the icon makes the window visible.
 - `Startup` (startup.rs): `Stale(before) | Asking { shown, then, reply } | Known(answer)`. Windows owns this setting, so Known becomes Stale when the section opens again and when the window gets the focus, and the row then asks. Every request has a reply channel of its own and only one runs. The switch shows a choice at once. One made during a request waits in `then` and goes out after the answer, so the last choice stays. What Windows answers has the final say. On Windows only the registered installation can offer the switch. It writes its own per-user Run entry for the launcher with `--background` and respects the user's Windows startup override. A portable copy stays unavailable.
 - The main window delegates primary title-bar drags to the OS. A double-click toggles maximization. In a restored window the four edges and four corners each request a native resize in their own direction. The bottom-right grip marks the larger corner target. Maximizing or going full screen removes these targets.
-- Attendance (tray.rs) starts Waiting. A nonzero viewer count enters Occupied for this room. Losing the last viewer with auto-close enabled enters Grace for five minutes. Rejoining cancels the deadline. Pending approvals, reconnecting, room replacement or disabling auto-close invalidate the timer. Expiry emits one close and returns to Waiting.
+- Attendance (tray.rs) starts Waiting. The first admission enters Occupied with this room and its peer IDs. A new ID wins over simultaneous departures. Renames and statistics do nothing. Muting suppresses alerts while the list keeps changing. Reconnecting takes a silent baseline on return. Losing the last viewer with auto-close enabled enters Grace for five minutes. Rejoining, a pending approval, reconnecting, another room or disabling auto-close cancels the deadline. Expiry emits one close and returns to Waiting. There is no terminal state.
 - A live notification carries the contact and room IDs. Activation rechecks presence, friendship, pin, notification preference, current room and local session before joining.
 - AudioScope selects Off, Filtered, All, Unsupported or one Application executable on Windows. The presenter resolves the filter against current processes. SoundCheck (sound_check.rs) moves from Idle or Reading to Measuring on request. The current channel supplies the Reading: how loud the loudest moment was, or why viewers would hear nothing and what to do about it. A scope change or dismissal drops the token and invalidates late results.
 - CodecScan (settings.rs) starts when Settings > Video opens. A worker's private channel settles it into Ready or Failed. Opening Video again or **Try again** repeats a scan that failed. Ready stays until Clarity quits, or until **Check again**, which also finds what was installed since the start (`look_for_plugins` in `clarity-media`). A look that somebody asked for remembers what there was before, and its Ready says whether that changed until Video opens again. Nothing may use GStreamer while its list of plugins changes, so **Check again** is offered only outside of calls and of rooms that go on, and what starts meanwhile waits for the list.
 
 **Stage interactions** (host.rs, room.rs, watch.rs)
 - StageFit selects Fit, Fill or Native with a normalized focal point. Click selects Native, another click or F returns to Fit. With Pointer on, or with Shift, a click sends a point without changing zoom, and dragging draws. Only a picture that plays takes clicks, so nobody points at an old one.
-- Pointer accepts points while enabled, replaces a visible marker after a short cooldown, and hides it after two seconds. Disabling or a share that stops drops the marker. Receipt accepts the first decoded-frame report once per hosted room.
+- Pointer accepts points while enabled, replaces a visible marker after a short cooldown, and hides it after two seconds. Disabling or a share that stops drops the marker. Receipt accepts the first decoded-frame report once per hosted room. It holds the peer ID. The header resolves that peer's current name while connected. The audience button lists only connected viewers during a share. Admission creates a named card, connection or a first frame marks it connected, and departure removes it. Renames, measurements and connection updates for a departed peer are ignored.
 - The optional StageSignal envelope travels on the peer data channel. Viewers can submit coordinates or acknowledge a frame. Only a presenter stamps and broadcasts a marker.
 
 **Can this computer share: `ShareCheck`** (`share_check.rs`)
@@ -319,6 +319,10 @@ Settings was opened from. Back and Esc return there once.
 - Chat opens after admission. Idle clears the last picture and its marker, and late frames are dropped, so a new share never starts under the old one.
 - Joining the same room again after it failed keeps the presenter's name, the name this user goes by there and the message that was being written.
 - A friend's room goes by the friend's name, which stays after the end, when the friend no longer lists it. After the end their direct messages are one click away, unless the way back leads there already.
+
+**Room notifications** ([`RoomAlerts`](../crates/clarity-desktop/src/notice.rs))
+- Each visit begins in `Listening`. `CaughtUp(next)` remembers the next message number even when the chat drops old entries. An unread incoming post produces one alert for the batch. In a focused window `Review(next)` first gives the visible chat one frame to mark it read. Sent and read posts stay silent. Pause, opt-out or disabling room chat advances the cursor silently.
+- The bell switches to `Muted` for this visit. Returning to the end forgets everything received while muted. Room requests, audience changes, first-frame notices and automatic share interruptions also stay quiet. The room's audio, people, messages and unread state keep working. Leaving discards the machine.
 
 **Room screen: `Panel`, `Sheet`, `Focus`, `DataSaver`** (`room_layout.rs`)
 - One layout serves presenter and viewer. `RoomUi` holds what it remembers between frames, with the [`Placement`](#shared-screens-in-rooms-and-calls) of the picture. A new session starts it over.
@@ -403,6 +407,15 @@ A screen looks and works the same in a room and in a call. `screen_tools.rs` has
 - `Alone` means that nobody asks any more. The next one rings, but not sooner than a minute after the last time, so nobody can keep a computer ringing by asking over and over.
 - The window in front of you and another room lead back to `Quiet`.
 - Like the notice for new messages it has fixed words, because others may see the desktop, too. **Somebody asks to join my room** under Settings > Notifications turns it off.
+
+**Windows notification sounds** ([`Sounds`](../crates/clarity-desktop/src/notification_sound.rs))
+- `Silent | Ready | Waiting(alert, deadline, reply) | Playing(alert, deadline, speakers, player) | Cooling(alert, deadline, speakers) | PreviewFailed`. No terminal state. It starts `Silent`. Allowing sound brings it to `Ready`. **Off**, deafen, a call still connecting, a silent room being watched, recording and sharing the full output mix return it to `Silent`, retiring any reply or player.
+- A tray notice, an in-app event or **Preview** takes `Ready` to `Waiting`. Windows audio is disabled on visual notices. A refused notice cancels its associated sound. Audience, call and in-window interruption cues can play without a balloon. The Shell must allow automatic sounds, as must the notification mode and app setting where available. **Preview** plays the selected cue locally and sends no notice.
+- Each request has a private reply channel. A worker reads an embedded clip. Only the current reply can start `Playing`, on the selected call speakers. Automatic alerts expire after one second. An explicit **Preview** allows up to ten seconds for the first GStreamer plugin scan. A refused, lost, expired or disabled automatic alert returns to `Ready`. A change of speakers retires the player. Replacing a room retires its sounds, including a late answer for its doorbell. Unrelated alerts keep their turn.
+- When the current player ends or fails, an automatic sound enters `Cooling` for the rest of the two seconds from playback start. At the deadline both `Cooling` and a stalled automatic player return to `Ready`. A change of speakers clears the interval.
+- A viewer change, join request or interruption can replace a lower-priority alert while `Waiting`, or during `Cooling` at least 650 ms after playback started. A new alert never cuts off a playing melody. A first frame within two seconds of the join stays silent. Other bursts are discarded. Visual notices, message subscriptions and the doorbell keep their own rules. Nothing replays on resume.
+- Turning off message sounds leaves visual alerts on. A change of group scope retires an anonymous pending message sound. The call ID, connection, local group and voice mutes and category switches are checked before playback. A watch cue for a call also requires a live local screen.
+- Settings shows **Loading preview…** while a preview waits. Selecting a different sound cancels the pending preview or clears its error. A preview that has started plays through to the end and returns to `Ready`. If it fails or times out, `PreviewFailed` explains the problem in Settings. It accepts a retry or a new alert just like `Ready`.
 
 **Color emoji: `SystemFont`** (`color_emoji.rs`)
 - `Reading | Ready(font) | Missing`. A thread reads the emoji font of the system at the start, so no frame waits for the file. It answers once, and the answer is final.
@@ -1072,6 +1085,12 @@ it. Transition tests are beside both machines.
   cannot opt in. The desktop processes the tray command before polling
   unread activity so a Pause applied in that frame silences the update.
   A save failure keeps the local choice and offers retry.
+- [NotificationRules](../crates/clarity-identity/src/settings.rs) keeps local
+  group and voice mutes scoped to server, account, group and optional voice
+  channel. Muting a group overrides its individual choices without changing
+  the server's notification modes or read markers. The channel bell and
+  Settings use the same group preference. Direct messages keep their own
+  conversation modes.
 - [Liveness](../crates/clarity-client/src/presence/liveness.rs) watches an
   idle GroupSession or presence connection. Every 30 seconds Heard sends a
   ping and enters Asked. Any frame returns to Heard. A check that finds
@@ -1087,9 +1106,9 @@ it. Transition tests are beside both machines.
   Following compares counts and optional alert revisions per group,
   channel and mode. A positive matching count with a count increase
   or an advancing revision emits one generic alert per update. A
-  conversation whose newest message is in view in the focused window never
-  alerts, but its counts are still replaced. Both
-  snapshots must supply the revision for that comparison. Snapshot
+  conversation whose newest message is in view in the focused window and
+  every channel of a locally muted group stay silent. Their counts still
+  advance. Comparing revisions requires one in each snapshot. Snapshot
   replacement forgets removed or muted channels.
   An initial denial enters Denied. Other failures enter Backoff for 30
   seconds. Quiet, Off or a change of server, signer or primary account
@@ -1699,6 +1718,23 @@ it. Transition tests are beside both machines.
   one whole picture and enters Sent. The next request at least 300 ms later
   can ask again. Dropping the link or replacing the encoder invalidates
   its outstanding callbacks.
+- The native publisher gets the local viewer list from the authorized
+  [route plan](../crates/clarity-client/src/voice/peers/plan.rs). Only a
+  live publication matching both the publisher and video ID reports a
+  snapshot. Each direct or forwarded watcher counts once, regardless of
+  route or picture quality. An old layout cannot clear a new audience.
+- [Subscribers](../crates/clarity-desktop/src/audience.rs) starts `Unknown`.
+  A snapshot makes it `Known` even if empty. Each snapshot replaces the last.
+  A new watcher takes precedence over someone leaving. Pause and in-place
+  changes keep the list. Starting again, stopping, failure, recovery and
+  leaving clear it silently. A server without reports stays Unknown.
+- [Call sounds](../crates/clarity-desktop/src/group_voice.rs) compare
+  successive media rosters only while connected and listening. The initial
+  and recovery rosters set silent baselines. A watched screen ending, a new
+  screen, a new participant and a departure take precedence in that order.
+  A viewer already subscribed during startup is announced once when the
+  share becomes live. Local watch, pause, volume and statistics
+  changes stay quiet.
 - [Desktop audio setup](../crates/clarity-desktop/src/voice_setup.rs) shows
   the saved choices, which a running call takes over in every frame. A chosen
   device that isn't connected stays the choice and says so.

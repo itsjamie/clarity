@@ -59,8 +59,13 @@ impl Side for Presenter {
         };
         let stage = view.stage();
         let phrase = match stage {
-            HostStage::Live { .. } => match view.receipt.news(Instant::now()) {
-                Some(name) => format!("{name} can see your screen"),
+            HostStage::Live { .. } => match view
+                .receipt
+                .news(Instant::now())
+                .and_then(|id| view.viewers.get(id))
+                .filter(|card| card.connected)
+            {
+                Some(card) => format!("{} can see your screen", card.name),
                 None => format!("Sharing {}", source(link)),
             },
             HostStage::Idle | HostStage::Choosing | HostStage::Starting => "Not sharing".to_owned(),
@@ -127,6 +132,11 @@ impl Side for Presenter {
         } else {
             Kind::Neutral
         });
+        let copy = if ui.ctx().content_rect().width() < 1100.0 {
+            copy.icon_only()
+        } else {
+            copy
+        };
         keyed(ui, "invite", |ui| copy.show(ui, pal));
     }
 

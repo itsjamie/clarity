@@ -163,6 +163,11 @@ pub enum PresenterUpdate {
         display_name: Option<String>,
         friend_code: Option<String>,
     },
+    /// An existing viewer changed their name, or a snapshot refreshed it.
+    ViewerName {
+        peer_id: String,
+        display_name: Option<String>,
+    },
     /// A viewer is gone: its connection was removed, or its join request was
     /// withdrawn before an answer (the viewer left, or the request expired).
     ViewerLeft {
@@ -1210,6 +1215,10 @@ impl PresenterSession {
             } => {
                 if let Some(broadcast) = self.broadcast() {
                     broadcast.set_viewer_display_name(&peer_id, display_name.as_deref());
+                    let _ = self.updates.send(PresenterUpdate::ViewerName {
+                        peer_id,
+                        display_name,
+                    });
                 }
             }
             ServerMessage::ViewerResumed {
@@ -1516,6 +1525,10 @@ impl PresenterSession {
             // broadcast's map current even for viewers already connected.
             broadcast.set_viewer_display_name(peer_id, viewer.display_name.as_deref());
             if !self.viewers.admit(peer_id) {
+                let _ = self.updates.send(PresenterUpdate::ViewerName {
+                    peer_id: peer_id.clone(),
+                    display_name: viewer.display_name.clone(),
+                });
                 continue;
             }
             match broadcast.add_viewer(peer_id, settings) {

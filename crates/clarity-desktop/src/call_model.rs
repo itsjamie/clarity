@@ -23,6 +23,8 @@ pub struct CallModel {
     pub share: Share,
     /// And as the others see it.
     pub on_air: OnAir,
+    /// Participant IDs watching our screen. None until the server reports.
+    pub audience: Option<Vec<String>>,
     /// What it shows or is about to, such as "Display 1". None when the
     /// picker of the desktop chose it, which does not say.
     pub source: Option<String>,
@@ -282,6 +284,7 @@ impl Panel {
             people,
             share: session.share.state(),
             on_air: session.share.on_air(),
+            audience: session.audience.ids().map(<[String]>::to_vec),
             source: session.share.source().map(str::to_owned),
             sound: session.share.sound(),
             preview: session.share.picture().cloned(),
@@ -322,6 +325,7 @@ pub(super) mod testing {
             people,
             share: Share::Off,
             on_air: OnAir::No,
+            audience: None,
             source: None,
             sound: None,
             preview: None,

@@ -240,6 +240,7 @@ impl DataSaver {
 /// Everything the room screen remembers between frames. A new session starts it over.
 #[derive(Default)]
 pub struct RoomUi {
+    pub(crate) alerts: crate::notice::RoomAlerts,
     pub panel: Panel,
     pub card: Card,
     /// Where the picture is shown. Kept by [`Self::keep_place`].

@@ -383,6 +383,41 @@ fn what_you_share_is_in_front_of_you_wherever_there_is_room() {
 }
 
 #[test]
+fn the_screen_audience_reports_watchers_instead_of_everybody_in_the_call() {
+    for size in [SMALL, NORMAL] {
+        let mut bench = call(size, "call-watching.call-sharing");
+        let model = bench.model();
+        assert!(model.people.len() > 1);
+        assert_eq!(model.audience, None);
+        bench.press_enter_on("Viewers");
+        assert!(bench.has("Viewer list unavailable on this server."));
+        bench.key(Key::Escape);
+        let update = |viewers| {
+            VoiceEvent::Audience(clarity_client::voice::ScreenAudience {
+                video: "my-video".into(),
+                viewers,
+            })
+        };
+        bench.says(vec![update(vec![])]);
+        assert!(bench.has("0 watching"));
+        let dan = model.watched().next().expect("watching Dan").0;
+        bench.says(vec![update(vec![dan.id.clone()])]);
+        let watchers = bench.on_page("1 watching");
+        assert_eq!(
+            watchers.description.as_deref(),
+            Some("Watching your screen · Dan Reyes")
+        );
+        assert!(!watchers.rect.intersects(bench.on_page("Members").rect));
+        bench.press_enter_on("1 watching");
+        assert!(bench.has("Watching your screen"));
+        bench.key(Key::Escape);
+        bench.says(vec![VoiceEvent::Recovering]);
+        assert!(bench.model().audience.is_none());
+        assert!(!bench.has("1 watching"));
+    }
+}
+
+#[test]
 fn your_own_screen_can_be_changed_from_its_tile_while_you_watch_another() {
     let mut bench = call(NORMAL, "call-watching.call-sharing");
     let me = bench.state().own_display_name();

@@ -158,6 +158,40 @@ impl Plan {
             .collect()
     }
 
+    /// Match the live local publication before reporting any viewers.
+    /// Both direct and forwarded routes represent a watch. A missing or
+    /// paused publication cannot establish an empty audience.
+    pub fn audience(
+        &self,
+        me: &str,
+        screen: &CallScreen,
+        people: &BTreeMap<String, lk::ParticipantInfo>,
+    ) -> Option<ScreenAudience> {
+        let CallScreen::Live { id, .. } = screen else {
+            return None;
+        };
+        let video = format!("{me}/{id}");
+        if !matches!(&self.media(me)?.screen, CallScreen::Live { id, .. } if id == &video) {
+            return None;
+        }
+        let mut viewers: Vec<_> = self
+            .links
+            .iter()
+            .filter(|link| {
+                link.publisher == me
+                    && link.subscriber != me
+                    && matches!(&link.source, PeerSource::Screen { id, .. } if id == &video)
+            })
+            .filter_map(|link| people.get(&link.subscriber).map(|who| who.sid.clone()))
+            .collect();
+        viewers.sort_unstable();
+        viewers.dedup();
+        Some(ScreenAudience {
+            video: id.clone(),
+            viewers,
+        })
+    }
+
     /// A delayed layout cannot revive a muted source or a discarded watch.
     pub fn wanted<'a>(
         &'a self,

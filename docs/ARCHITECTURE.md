@@ -68,6 +68,13 @@ four screens. The SFU grant permits subscription to forwarded media in
 the channel. A screen announcement is visible to later arrivals without
 starting a media upload.
 
+The native publisher derives its [screen audience](../crates/clarity-client/src/voice/peers/plan.rs)
+from the existing routing plan. It matches outgoing screen links to the
+current video and counts each subscriber once across direct and forwarded
+routes. Names come from the call roster and diagnostics include only the
+count. The list describes subscriptions. It cannot confirm playback or
+attention. On older servers without a routing plan the list is unavailable.
+
 ## Group storage
 
 The [optional group service](GROUPS.md) uses a separate authenticated
