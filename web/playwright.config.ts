@@ -63,6 +63,8 @@ export default defineConfig({
         APP_BIND_ADDRESS: `127.0.0.1:${testServerPort}`,
         PUBLIC_BASE_URL: testServerOrigin,
         ALLOWED_ORIGINS: allowedOrigins.join(','),
+        // The native and sharing suites can create 13 rooms on loopback in under a minute.
+        ROOM_CREATION_RATE_LIMIT: process.env.ROOM_CREATION_RATE_LIMIT ?? '30',
         AUTH_RATE_LIMIT: '100',
         ...(voiceTest && process.env.CLARITY_EVICTION_OUTAGE === '1'
           ? { METRICS_BIND_ADDRESS: '127.0.0.1:3189' } : {}),
