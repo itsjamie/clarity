@@ -975,7 +975,7 @@ impl ClarityApp {
     /// Injects a presenter session for demo screenshots of the Room
     /// (`CLARITY_SEED_PRESENT`), without a running server. The value picks
     /// the state, see [`room::demo::presenter_view`].
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     fn seed_demo_presenter(&mut self, ctx: &egui::Context, scene: &str) {
         let Some(handle) = self.runtime() else {
             return;

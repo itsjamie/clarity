@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 #[path = "frame_test.rs"]
 mod frame;
+#[path = "frame_benchmark.rs"]
+mod frame_benchmark;
 #[path = "pages_test.rs"]
 mod pages;
 #[path = "room_test.rs"]

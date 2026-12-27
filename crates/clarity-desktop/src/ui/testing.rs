@@ -174,8 +174,8 @@ impl<S> Bench<S> {
         bench
     }
 
-    /// Draws exactly one frame, in which these things happen.
-    pub fn step(&mut self, events: Vec<Event>) {
+    /// Draw just the app, before the test driver walks the widget and accessibility trees.
+    pub fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.time += 1.0 / 60.0;
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -194,9 +194,13 @@ impl<S> Bench<S> {
             let close = std::mem::take(&mut self.closing).then_some(ViewportEvent::Close);
             window.events.extend(close);
         }
-        let mut output = self
-            .ctx
-            .run_ui(input, |ui| (self.show)(ui, &mut self.state));
+        self.ctx
+            .run_ui(input, |ui| (self.show)(ui, &mut self.state))
+    }
+
+    /// Draws exactly one frame, in which these things happen.
+    pub fn step(&mut self, events: Vec<Event>) {
+        let mut output = self.draw(events);
         // Nothing here draws them, and egui insists that someone does.
         output.textures_delta.clear();
         // A test can turn accesskit off to see what everybody else gets.

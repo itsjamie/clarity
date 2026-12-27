@@ -1,0 +1,21 @@
+# This experiment has its own lockfile. GPUI is not a Clarity dependency.
+[workspace]
+
+[package]
+name = "clarity-ui-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+egui = "=0.36.1"
+egui-wgpu = "=0.36.1"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
