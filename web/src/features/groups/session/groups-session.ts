@@ -257,7 +257,7 @@ export class GroupsSession {
     this.#client = this.#create(selection.kind === 'own' ? undefined : selection.primary);
     previous.close();
     const account = this.#accountKey;
-    this.media.forget();
+    this.media.forget(account);
     this.recorder.forget();
     this.#places = placeTransition(this.#places, account ? { kind: 'restore', channels: loadChannels(account) } : { kind: 'clear' });
     this.#keep({});

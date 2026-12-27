@@ -1277,7 +1277,9 @@ impl Groups {
                 peer: peer.clone(),
                 at: long(),
             });
-        self.voice.join((CREW, LOUNGE), |_| Port::demo());
+        self.voice.join((CREW, LOUNGE), |_| {
+            Port::demo_with(self.voice_line.volumes.clone())
+        });
         self.called = Some((CREW.into(), LOUNGE.into()));
         if scene != "joining" {
             let connected = [VoiceEvent::Connected, VoiceEvent::Roster(people)];
@@ -1314,8 +1316,12 @@ impl Groups {
             "reconnecting" => self.voice.says(ctx, vec![E::Recovering]),
             "ended" => self.voice.says(ctx, vec![E::Ended(VoiceEnd::Lost)]),
             "no-audio" => self.voice.says(ctx, vec![E::AudioUnavailable]),
-            "full" => self.voice.act(CallAct::FullScreen(dan())),
-            "own-window" => self.voice.act(CallAct::PopOut(dan())),
+            "full" => {
+                self.voice.act(CallAct::FullScreen(dan()));
+            }
+            "own-window" => {
+                self.voice.act(CallAct::PopOut(dan()));
+            }
             "chat" => self.panels.call = Some(CallSide::Chat),
             "members" => self.panels.call = Some(CallSide::Members),
             "sharing" => self.voice.pose_share(shared()),

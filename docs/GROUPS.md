@@ -968,12 +968,14 @@ system decides where audio goes when you unplug a headset.
 - Choose a person in the call, or below the voice channel in the list, for their
   card. Both show people in the order of the group, with you first. **Voice
   volume** and **Mute for me** on the card change only what you hear. A changed
-  volume shows beside their name. A block prevents joining the same channel.
+  volume shows beside their name. This browser remembers the level for their
+  friend code across calls and reloads, separately for each of your accounts.
+  Choose 100% to restore the default. A block prevents joining the same channel.
 - Switching channels starts muted. If an established connection drops,
   Clarity retries for up to one minute. You can keep reading and writing
   messages while Groups itself stays connected. Each retry checks access and
-  obtains a new ticket. Rejoining never starts your microphone. Deafen,
-  individual mute and volumes stay in memory until the tab closes. Press the
+  obtains a new ticket. Rejoining never starts your microphone. Deafen and
+  individual mute stay in memory until you change accounts or close the tab. Press the
   talk key again or unmute explicitly after recovery. If your microphone was
   open before, the call says that you are back and muted, with **Unmute**.
 - **Leave call** cancels recovery. The call goes on while you use Home,

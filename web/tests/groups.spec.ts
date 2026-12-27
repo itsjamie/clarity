@@ -1913,6 +1913,88 @@ test('private voice shares a microphone only for constrained listeners and keeps
   }
 });
 
+test('private voice remembers a friend’s volume across groups and a reload without automatically joining', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
+  test.setTimeout(75_000);
+  const friend = await browser.newPage({ baseURL });
+  try {
+    await observeVoice(page);
+    await openCreator(page);
+    await start(friend, 'Mara');
+    const first = randomUUID();
+    const second = randomUUID();
+    for (const name of [first, second]) {
+      await createGroup(page, name);
+      await joinGroup(friend, await invite(page, name));
+    }
+    await addChannel(page, second, 'Studio', 'voice');
+    await joinCall(page, second, 'Studio');
+    await joinCall(friend, second, 'Studio');
+    const sound = await soundOf(page, 'Mara');
+    await expect(sound.volume).toHaveValue('100');
+    await sound.volume.fill('35');
+    await expect(sound.volume).toHaveValue('35');
+    await sound.mute.click();
+    await expect(sound.mute).toBeChecked();
+    await expect(sound.volume).toHaveValue('35');
+    await closePopups(page);
+    await groupTile(page, first).click();
+    await expect(messages(page, 'general')).toBeVisible();
+    await groupTile(page, second).click();
+    await expect(callView(page).getByRole('heading', { name: 'Studio', exact: true })).toBeVisible();
+    await expect(inCall(page)).toBeVisible();
+    for (const caller of [page, friend]) {
+      await leaveCall(caller);
+      await expect(callPanel(caller)).toHaveCount(0);
+    }
+
+    await page.reload();
+    await groupTile(page, second).click();
+    await expect(channelRow(page, second, 'Studio')).toHaveAttribute('aria-current', 'true');
+    await expect(page.getByRole('button', { name: 'Join call', exact: true })).toBeVisible();
+    await expect(callPanel(page)).toHaveCount(0);
+    const { sinks } = await observeSinks(page);
+    await joinCall(page, first);
+    await joinCall(friend, first);
+    await unmute(friend);
+    const later = await soundOf(page, 'Mara');
+    await expect(later.volume).toHaveValue('35');
+    await expect(later.mute).not.toBeChecked();
+    await closePopups(page);
+    const playingVolume = () => sinks.evaluate(elements => {
+      const playing = elements.filter(element => element.srcObject && !element.paused && !element.muted);
+      return playing.length === 1 ? playing[0]?.volume : undefined;
+    });
+    await expect.poll(() => receivedEnergy(page), { timeout: 12_000 }).toBeGreaterThan(0);
+    await expect.poll(() => mediaPaths(page, 'inbound')).toEqual({ direct: ['audio'], server: [] });
+    await expect.poll(playingVolume).toBeCloseTo(0.35);
+
+    // Switching routes replaces the microphone track in the same call.
+    await chooseServerForCall(page);
+    await expect.poll(() => mediaPaths(page, 'inbound'), { timeout: 15_000 }).toEqual({ direct: [], server: ['audio'] });
+    await expect.poll(playingVolume).toBeCloseTo(0.35);
+
+    // Looking at the other group's saved voice channel must not switch calls.
+    await groupTile(page, second).click();
+    await expect(page.getByRole('heading', { name: 'Studio', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Join call', exact: true })).toBeVisible();
+    await expect(callPanel(page).getByRole('button', { name: 'Open the call in Lounge' })).toBeVisible();
+    await expect(inCall(page)).toBeVisible();
+
+    // The lab shares one creator with a limit of 16 memberships.
+    await leaveCall(page);
+    await expect(callPanel(page)).toHaveCount(0);
+    for (const name of [first, second]) {
+      await groupSettings(page, name, 'Overview');
+      await page.getByRole('button', { name: 'Delete group', exact: true }).click();
+      await confirm(page, 'Delete group');
+      await expect(groupTile(page, name)).toHaveCount(0);
+    }
+  } finally {
+    await friend.close();
+  }
+});
+
 test('private voice carries audio and a ban stops capture', async ({ page, browser, baseURL }) => {
   test.skip(process.env.CLARITY_TEST_VOICE !== '1', 'Requires the isolated voice lab');
   test.setTimeout(60_000);
