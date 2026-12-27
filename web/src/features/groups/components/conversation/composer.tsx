@@ -88,6 +88,8 @@ function TextComposer({ group, channel, at, chat, draft, writer, quiet, startSho
   const picker = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const list = useId();
+  const noteId = useId();
+  const replyId = useId();
   const [suggestions, suggest] = useReducer(suggestionTransition, { kind: 'closed' });
   const [crowded, setCrowded] = useState(false);
   const { body, file } = draft;
@@ -105,8 +107,8 @@ function TextComposer({ group, channel, at, chat, draft, writer, quiet, startSho
   const spoken = 'media' in file && file.media?.kind === 'voice' ? file.media : undefined;
   /** What someone answers may be gone. Then nothing goes out, and there is no button for it. */
   const lost = reply.kind === 'unavailable';
-  const holdsText = validMessage(text) && !lost;
-  const ready = holdsText || (holdsFile && !body.trim());
+  const holdsText = validMessage(text);
+  const ready = !lost && (holdsText || (holdsFile && !body.trim()));
   const replyTo = reply.kind === 'replying' ? replyTarget(reply) : undefined;
 
   const people = suggestions.kind === 'open' && suggestions.sign === '@';
@@ -225,8 +227,8 @@ function TextComposer({ group, channel, at, chat, draft, writer, quiet, startSho
           </> : <><span className="composer__emoji" aria-hidden="true">{option}</span> {emojiName(option)}</>}
         </li>)}
       </ul>}
-      <MessageBox ref={box} ready={ready} above={<>
-        <ReplyRow group={group} reply={reply} onCancel={answerNobody} />
+      <MessageBox ref={box} ready={ready} above={<div className="composer__extras" data-pair={(reply.kind === 'replying' && file.kind === 'chosen' && !kept) || undefined}>
+        <ReplyRow id={replyId} group={group} reply={reply} onCancel={answerNobody} />
         {'file' in file && <div className="composer__extra">
           {spoken ? <Icon name="mic" size={16} /> : <ChosenPicture file={file} />}
           <span className="composer__extra-text"><bdi>{spoken ? mediaWords('voice', spoken.milliseconds) : file.file.name}</bdi> <span className="quiet"><FileState file={file} /></span></span>
@@ -238,7 +240,7 @@ function TextComposer({ group, channel, at, chat, draft, writer, quiet, startSho
           {kept && !filming && <Button size="sm" onClick={() => session.recorder.show(at, file)}>Review and send</Button>}
           <IconButton icon="close" label={file.kind === 'sending' || (file.kind === 'retry' && file.media?.recorded) ? 'Cancel upload' : 'Remove file'} size="sm" onClick={() => drop({ kind: 'file', event: { kind: 'cancel' } })} />
         </div>}
-      </>}>
+      </div>}>
         <input hidden ref={picker} type="file" aria-label="Choose a file" accept={'.png,.jpg,.jpeg,.txt' + (group.media ? VIDEOS : '')} onChange={event => {
           const picked = event.target.files?.[0];
           if (picked) session.choose(at, picked);
@@ -250,7 +252,9 @@ function TextComposer({ group, channel, at, chat, draft, writer, quiet, startSho
           filming={filming} onScreen={filmsScreen(group.media?.size ?? 0) ? () => session.recorder.ask(at) : undefined} />
         <TextArea bare autoGrow maxRows={8} ref={input} aria-label={label} placeholder={label} value={body}
           enterKeyHint={touchFirst() ? 'enter' : 'send'} aria-autocomplete="list" aria-controls={open ? list : undefined}
-          aria-activedescendant={open && choice ? list + choice : undefined} aria-describedby={list + 'note'}
+          aria-activedescendant={open && choice ? list + choice : undefined}
+          aria-describedby={reply.kind === 'plain' ? noteId : replyId + ' ' + noteId}
+          aria-invalid={(!!text.trim() && !holdsText) || undefined}
           onChange={event => {
             write(event.target.value);
             look(event.target);
@@ -275,10 +279,15 @@ function TextComposer({ group, channel, at, chat, draft, writer, quiet, startSho
           }} />}
         </Picker>
       </MessageBox>
-      <p id={list + 'note'} className="composer__note" data-told={(startShown && !problem && !files) || undefined}>
-        {problem && <span className="composer__problem">{problem} </span>}
-        {(!problem || files) && <Audience group={group} file={files} />}
-      </p>
+      <div className="composer__note">
+        <p id={noteId} data-told={(startShown && !problem && !files) || undefined}>
+          {problem && <span className="composer__problem">{problem} </span>}
+          {(!problem || files) && <Audience group={group} file={files} />}
+        </p>
+        {!files && !problem && !lost && <p className="composer__keys">
+          {open ? 'Enter to choose · Esc to dismiss' : 'Enter to send · Shift+Enter for a new line'}
+        </p>}
+      </div>
       {/* The message with the file says it to everyone who sees it. */}
       <p className="sr-only" role="status">{file.kind === 'sent' && 'File shared.'}</p>
     </form>

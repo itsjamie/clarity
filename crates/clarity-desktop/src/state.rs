@@ -984,7 +984,8 @@ pub enum Overlay {
     None,
     /// Editing marks the first result. Arrow keys and a moving pointer mark
     /// another. The mark stays with its row while the list changes. If that
-    /// is gone, or before there was one, the first row has it.
+    /// is gone, or before there was one, the first row has it. Clearing
+    /// returns to the empty search. Cancel and Esc close the overlay.
     Palette {
         selected: Option<crate::palette::RowId>,
         query: String,
@@ -1232,6 +1233,7 @@ pub struct AppState {
     pub friend_code_draft: String,
     pub friend_name_draft: String,
     pub friend_form: FriendForm,
+    pub home_unread: crate::home::UnreadList,
 
     /// Live friend presence, written each frame from the presence connection.
     pub presence_view: PresenceView,
@@ -1493,6 +1495,7 @@ impl AppState {
             friend_code_draft: String::new(),
             friend_name_draft: String::new(),
             friend_form: FriendForm::Open,
+            home_unread: Default::default(),
             presence_view: PresenceView::default(),
             session: Session::None,
             left_rooms: LeftRooms::default(),
@@ -1903,6 +1906,7 @@ impl AppState {
             self.room_return.visit(from, screen);
             if from != screen {
                 self.friend_form = FriendForm::Open;
+                self.home_unread = Default::default();
             }
             if screen == Screen::Settings && from != Screen::Settings {
                 self.settings.back = from;

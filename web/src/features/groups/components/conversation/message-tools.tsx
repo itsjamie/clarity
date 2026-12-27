@@ -47,7 +47,9 @@ export function MessageTools({ over, onCopy, onCopyLink, onShow, reacting, onRep
   return (
     <div className="message__side">
       <div className="message__tools" role="group" aria-label="Message actions">
-        {onShow && <Button variant="ghost" size="sm" tabIndex={tabIndex} onClick={onShow}>Show in conversation</Button>}
+        {onShow && <Tooltip label="Show in conversation" whenCut>
+          <Button className="message__show" variant="ghost" size="sm" icon="chat" tabIndex={tabIndex} onClick={onShow}>Show in conversation</Button>
+        </Tooltip>}
         {/* The results of a search already have a long button here. */}
         {!onShow && quick.map(({ emoji, name, mine, off, press }) => <Tooltip key={emoji} label={name}>
           <button type="button" tabIndex={tabIndex} className="message__quick" aria-label={name} aria-pressed={mine} aria-disabled={off || undefined} onClick={press}>{emoji}</button>

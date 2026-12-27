@@ -348,7 +348,11 @@ export class GroupsSession {
     if (state.kind === 'recovered') return void this.select('recovered', state.publicKey);
     if (chat.kind === 'page' && chat.page !== this.#page) {
       this.#page = chat.page;
-      this.#keep(draftsAfter(this.#drafts, chat.query, { kind: 'editor', event: { kind: 'page', shown: chat } }));
+      // A history already in memory can predate a reply chosen in search.
+      // Only a new page can permanently retire a reply or an edit.
+      if (!this.#pages.includes(chat.page)) {
+        this.#keep(draftsAfter(this.#drafts, chat.query, { kind: 'page', shown: chat }));
+      }
       if (this.#lost(chat)) this.player.stop();
     }
     const { pages } = this.#client;

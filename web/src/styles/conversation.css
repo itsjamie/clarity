@@ -16,7 +16,7 @@
 .history > .ui-banner { flex: none; margin: 8px 12px 0; }
 
 .conversation__columns { position: relative; display: flex; flex: 1; min-height: 0; }
-.conversation__main { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.conversation__main { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; container: conversation / size; }
 
 /* Where a file goes that someone holds over the window. The file still reaches what is behind. */
 .conversation__drop {
@@ -60,7 +60,9 @@
   background: var(--clarity-card);
 }
 
-.conversation__search { width: 320px; max-width: 100%; }
+.conversation__search { display: flex; align-items: center; gap: 8px; width: 352px; max-width: 100%; min-width: 0; }
+.conversation__search > .ui-control { flex: 1; min-width: 0; }
+.conversation__search > .ui-button { flex: none; }
 
 /* On a phone and beside a call. */
 @container (max-width: 520px) {
@@ -70,12 +72,21 @@
   .conversation__search { flex: 1; width: auto; }
 }
 
+/* At larger text sizes leave room for the query beside the Search button. */
+@container (max-width: 22rem) {
+  .conversation > .ui-pane-header .ui-icon-button { max-width: 44px; }
+  .conversation__search .ui-control > .ui-icon { display: none; }
+  .conversation__search .ui-control > .ui-icon + input { padding-left: 12px; }
+}
+
 /* History: it touches the composer, however short it is. */
 
 .history { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
 
-.history__results { flex: none; padding: 8px 16px; overflow: hidden; border-bottom: 1px solid var(--clarity-border-soft); color: var(--clarity-text-muted); text-overflow: ellipsis; white-space: nowrap; }
-.history__results > bdi { color: var(--clarity-text-bright); }
+.history__results { display: flex; flex: none; justify-content: space-between; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--clarity-border-soft); color: var(--clarity-text-muted); white-space: nowrap; }
+.history__results > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.history__results bdi { color: var(--clarity-text-bright); }
+.history__results > :last-child { font-variant-numeric: tabular-nums; }
 
 /* The page keeps its own place, because the browser's guess fights with it. What gets the focus
  * stands clear of the button at the bottom. */
@@ -272,6 +283,12 @@ button.message__quote { cursor: pointer; }
   .message__quick { display: none; }
 }
 
+/* A full-width toolbar would hide the author of the search result. */
+@container conversation (max-width: 26rem) {
+  .message__show { width: min(var(--ui-sm), 44px); padding: 0; }
+  .message__show > .ui-button__label { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+}
+
 /* Hidden, they are no stops for the keyboard. Only those of the one message where Tab stops are,
  * unseen until the focus is there. */
 :is(.message__tools, .reactions__add) { visibility: hidden; }
@@ -386,6 +403,9 @@ button.reactions__chip { cursor: pointer; }
 }
 
 @media (pointer: coarse) {
+  .message__side { top: -46px; right: 8px; }
+  .message__tools > .ui-button { min-width: 44px; height: 44px; }
+  .message__tools > .ui-icon-button { width: 44px; }
   .reactions__add > .ui-icon-button { width: 44px; height: 32px; border-radius: 16px; }
   .quick-places__place { width: 44px; height: 44px; }
   /* A finger on the words means the message, and not the chips below or the name above. Chromium
@@ -458,10 +478,80 @@ button.reactions__chip { cursor: pointer; }
 
 /* The composer */
 
-.composer { position: relative; flex: none; padding: 0 16px max(8px, env(safe-area-inset-bottom)); }
+/* Fit the composer to what is left above the keyboard, including any attachment,
+ * reply and audience. A long draft scrolls inside the field, keeping Send in reach. */
+.composer {
+  --composer-button: var(--ui-md);
+  --composer-controls: calc(var(--composer-button) + 8px);
+
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(100%, max(15rem, 100% - 5rem));
+  padding: 0 16px max(8px, env(safe-area-inset-bottom));
+}
+
+/* Shrink the writing space first, then let the previews scroll. Only a very
+ * short window needs to scroll the audience note itself. */
+.composer > .ui-message-box { display: flex; flex-shrink: 9999; flex-direction: column; min-height: calc(var(--composer-controls) + 2px); }
+.composer .ui-message-box__row { --ui-md: var(--composer-button); flex-shrink: 9999; min-height: var(--composer-controls); }
+.composer .ui-text-area { align-self: stretch; min-height: var(--ui-md); }
+.composer__extras { overflow-y: auto; overscroll-behavior: contain; }
+
+@media (pointer: coarse) {
+  .composer { --composer-button: max(44px, 1.25rem); }
+}
+
+@container conversation (max-width: 26rem) {
+  .composer .ui-icon-button { max-width: 44px; }
+  .composer .composer__audience { display: block; white-space: normal; }
+}
+
+/* A phone with all four tools otherwise leaves about ten letters for the draft.
+ * Give the text a line of its own when there is room above the keyboard. */
+@container conversation (max-width: 26rem) and (min-height: 17rem) {
+  .composer:has(textarea) { --composer-controls: calc(var(--composer-button) + 1.25rem + 20px); }
+  .composer .ui-message-box__row:has(textarea) {
+    display: grid;
+    grid-template: minmax(0, 1fr) auto / auto auto auto 1fr auto;
+  }
+  .composer .ui-text-area {
+    --ui-pad: 4px;
+    grid-area: 1 / 1 / auto / -1;
+    min-height: calc(var(--ui-line) + 2 * var(--ui-pad));
+    margin: 0 8px;
+  }
+  .composer button[type="submit"] { grid-column: -2; }
+}
+
+@container conversation (max-height: 19rem) {
+  .history { overflow: clip; }
+  .history__results { padding-block: 4px; }
+}
+
+/* In landscape both previews share a row. Keep full width for warnings and
+ * for a recording that needs a review button. */
+@container conversation (max-height: 15rem) {
+  .composer { padding-bottom: env(safe-area-inset-bottom); }
+  .composer__extras[data-pair] { display: flex; }
+  .composer__extras[data-pair] > .composer__extra { flex: 1; min-width: 0; gap: 4px; padding-inline: 4px; }
+  .composer__extras[data-pair] > .composer__extra + .composer__extra { border-left: 1px solid var(--clarity-border-soft); }
+  .composer__extras[data-pair] :is(.composer__picture, .composer__extra > .ui-icon) { display: none; }
+  .composer__extras[data-pair] .composer__extra-text {
+    display: -webkit-box;
+    line-height: 1rem;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+}
 
 .composer__extra {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   padding: 4px 4px 4px 12px;
@@ -470,15 +560,25 @@ button.reactions__chip { cursor: pointer; }
 }
 
 .composer__extra > .ui-icon { color: var(--clarity-text-dim); }
+.composer__missing { flex: 1; color: var(--clarity-amber); }
 .composer__picture { flex: none; height: 40px; max-width: 80px; overflow: hidden; border-radius: 4px; }
 .composer__picture > canvas { display: block; width: auto; height: 100%; }
 .composer__extra-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.composer__note { min-height: 1.25rem; padding: 4px 4px 0; color: var(--clarity-text-dim); font-size: var(--ui-text-caption); line-height: 1rem; }
+.composer__note { min-height: 1.25rem; padding: 4px 4px 0; overflow-y: auto; color: var(--clarity-text-dim); font-size: var(--ui-text-caption); line-height: 1rem; overflow-wrap: anywhere; }
+div.composer__note { display: flex; justify-content: space-between; gap: 12px; }
+.composer__note > p { min-width: 0; }
+.composer__note > [data-told] { visibility: hidden; }
 .composer__problem { color: var(--ui-red-text); }
 .composer__audience { display: flex; white-space: pre; }
 .composer__audience > bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.composer__note[data-told] { visibility: hidden; }
+.composer__keys { display: none; flex: none; }
+
+@media (pointer: fine) {
+  @container conversation (min-width: 40rem) {
+    .composer:has(textarea:focus) .composer__keys { display: block; }
+  }
+}
 
 .composer__suggestions {
   position: absolute;

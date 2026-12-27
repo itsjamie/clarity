@@ -1,5 +1,8 @@
-import { useCallback, type ReactNode, type UIEvent } from 'react';
+import { useCallback, useRef, type ReactNode, type UIEvent } from 'react';
 import { useLocation } from 'react-router-dom';
+import { Icon } from '@/components/ui/icon';
+import { Keys } from '@/components/ui/keys';
+import { ariaKeys } from '@/components/ui/shortcut';
 import { CallView } from '@/features/groups/components/call/call-view';
 import { GroupsNeeded } from '@/features/groups/components/groups-needed';
 import { CallPanel } from '@/features/groups/components/sidebar/call-panel';
@@ -14,6 +17,7 @@ import { usePhone } from '@/hooks/use-media';
 import { useSessionState } from '@/hooks/use-session-state';
 import { identityStore } from '@/lib/presence/presence-service';
 import { levelOf } from '../lib/level';
+import { shortcutKeys } from '../lib/shortcut-keys';
 import { HomeSidebar } from './home-sidebar';
 import { Rail } from './rail';
 import { ShellNotices } from './shell-notices';
@@ -32,6 +36,7 @@ export function ShellFrame({ children, ...open }: FrameProps & { children: React
   const { pathname } = location;
   const { unavailable, place, roster, go, atCall: callSelected } = useGroups();
   const phone = usePhone();
+  const main = useRef<HTMLElement>(null);
   const guest = useSessionState(identityStore).status === 'unsupported';
   useKeptFocus();
   useBackTrail();
@@ -43,20 +48,32 @@ export function ShellFrame({ children, ...open }: FrameProps & { children: React
   const notices = <div className="shell__notices"><ShellNotices /></div>;
   return (
     <div className="shell" data-level={level} data-guest={guest || undefined}>
+      {!phone && <button type="button" className="shell__skip" onClick={() => main.current?.focus()}>Skip to content</button>}
       {phone && notices}
       {!guest && (!phone || (listOnly && pathname === '/groups')) && <Rail />}
       <div className="shell__side">
+        {!phone && <SearchButton onSearch={open.onSearch} />}
         {(!phone || listOnly) && <List {...open} />}
         {!(phone && atCall) && <CallPanel quiet={atCall} />}
         {!phone && !guest && <YouCard />}
       </div>
       {!phone && notices}
-      <main className="shell__main" hidden={listOnly}>
+      <main className="shell__main" ref={main} tabIndex={-1} hidden={listOnly}>
         {children}
         <CallView shown={atCall} onBack={phone ? back : undefined} />
       </main>
       {phone && !contentOnly && !guest && <TabBar />}
     </div>
+  );
+}
+
+/** Search stays in reach even when a long channel list has scrolled. */
+function SearchButton({ onSearch }: { onSearch: () => void }) {
+  const keys = shortcutKeys('palette')!;
+  return (
+    <button type="button" className="shell__search" aria-haspopup="dialog" aria-keyshortcuts={ariaKeys(keys)} onClick={onSearch}>
+      <Icon name="search" size={16} /> Search <Keys shortcut={keys} />
+    </button>
   );
 }
 
@@ -71,10 +88,11 @@ function List(open: FrameProps) {
   const scroll = useKeptScroll(key);
   return (
     <div className="shell__list" {...scroll}>
+      {phone && pathname === '/groups' && <SearchButton onSearch={open.onSearch} />}
       {settings ? <SettingsSidebar />
         : shown ? place.kind === 'group-settings' ? <GroupSettingsSidebar group={shown} /> : <GroupSidebar group={shown} />
         : pathname === '/groups' && !unavailable && (phone || !known) ? <nav className="sidebar" aria-label="Groups"><GroupsNeeded rows={8} /></nav>
-        : <HomeSidebar {...open} />}
+        : <HomeSidebar onAddFriend={open.onAddFriend} />}
     </div>
   );
 }

@@ -1,13 +1,14 @@
 import { useEffect, useRef, type ReactNode, type Ref, type RefObject } from 'react';
 import { Avatar } from '@/components/ui/avatar';
-import { IconButton } from '@/components/ui/button';
+import { Button, IconButton } from '@/components/ui/button';
 import { SearchInput } from '@/components/ui/field';
 import { Menu, MenuGroup, MenuItem } from '@/components/ui/menu';
 import { PaneHeader } from '@/components/ui/pane-header';
 import type { GroupChannel, GroupSnapshot } from '@/generated/protocol';
 import { touchFirst, usePhone } from '@/hooks/use-media';
 import { usePageTitle } from '@/hooks/use-page-title';
-import { searchTerm, type ChannelState, type Conversation } from '../../session/channel-machine';
+import { isComposing } from '@/utils/composition';
+import { searchTerm, wantedRead, type ChannelState, type Conversation } from '../../session/channel-machine';
 import type { CommandView } from '../../session/command-control';
 import { useGroups, useGroupsSession } from '../../session/groups-context';
 import type { LocalCommand } from '../../session/groups-machine';
@@ -66,7 +67,8 @@ export function ConversationHeader({ group, channel, at, chat, titleRef, writer,
     const open = (event: KeyboardEvent) => {
       // A second press belongs to the browser's own search.
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'f' ||
-          document.activeElement === field.current) return;
+          event.defaultPrevented || isComposing(event) || document.activeElement === field.current ||
+          document.activeElement?.closest('dialog, [popover]')) return;
       event.preventDefault();
       if (!field.current) {
         before.current = document.activeElement === document.body ? writer.current : document.activeElement;
@@ -80,22 +82,24 @@ export function ConversationHeader({ group, channel, at, chat, titleRef, writer,
 
   const mode = notificationModes.find(item => item.mode === channel.notificationMode);
   // Earlier messages show it where they come in.
-  const busy = connection.kind === 'online' && chat.kind === 'page' && chat.next.kind === 'loading' && chat.next.query.before === undefined;
+  const pending = wantedRead(chat);
+  const query = searchTerm(typed ?? '');
+  const busy = connection.kind === 'online' && pending && pending.before === undefined;
+  const finding = busy && pending.type === 'searchMessages' && pending.query === query;
   return (
-    <PaneHeader title={name} level={beside ? 2 : 1} titleRef={titleRef} onBack={onBack} busy={busy}
+    <PaneHeader title={name} level={beside ? 2 : 1} titleRef={titleRef} onBack={onBack} busy={chat.kind === 'page' && busy && !finding}
       {...(direct ? { avatar: <Avatar name={name} size={24} presence={presence} /> } : { icon: 'hash' })}
       meta={archived ? 'Ended' : direct ? presenceWord[presence] : phone && !beside && <bdi>{group.name}</bdi>}>
       {searching ? <form className="conversation__search" role="search" onSubmit={event => {
         event.preventDefault();
-        const query = searchTerm(typed);
-        if (query) session.turn({ type: 'searchMessages', groupId: at.groupId, channelId: at.channelId, query });
+        if (query && !finding) session.turn({ type: 'searchMessages', groupId: at.groupId, channelId: at.channelId, query });
+      }} onKeyDown={event => {
+        if (event.key !== 'Escape' || isComposing(event.nativeEvent)) return;
+        event.stopPropagation();
+        leave();
       }}>
-        <SearchInput ref={field} autoFocus={typed === ''} label="Search messages" placeholder="Words or phrase" maxLength={128} value={typed} onChange={type} onClose={leave}
-          onKeyDown={event => {
-            if (event.key !== 'Escape') return;
-            event.stopPropagation();
-            leave();
-          }} />
+        <SearchInput ref={field} autoFocus={typed === ''} label="Search messages" placeholder="Words or phrase" maxLength={128} value={typed} onChange={type} onClose={leave} />
+        <Button type="submit" disabled={!query} busy={finding}>Search</Button>
       </form> : <>
         <IconButton ref={opener} icon="search" label="Search messages" shortcut="Ctrl F" onClick={event => {
           // The keyboard comes back to this button. On a touch screen the message box would open another one.

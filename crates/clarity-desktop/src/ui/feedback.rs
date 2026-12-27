@@ -276,7 +276,7 @@ pub fn heard(words: &Response) {
 
 /// A code or a link that copies itself when it is used, for places too small for a button. `label`
 /// says what that does: "Copy friend code". It says "Copied" for two seconds and keeps its width.
-/// A copy icon shows under the pointer if there is room for it beside the whole text. In a centered
+/// A copy icon shows whenever there is room for it beside the whole text. In a centered
 /// layout the text is in the middle, not the text with its icon.
 pub fn copy_text(ui: &mut Ui, pal: &Palette, label: &str, text: &str) -> Response {
     const HEIGHT: f32 = 18.0;
@@ -290,7 +290,13 @@ pub fn copy_text(ui: &mut Ui, pal: &Palette, label: &str, text: &str) -> Respons
     };
     let natural = before + whole.size().x + GAP + ICON;
     let width = natural.min(ui.available_width());
-    let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
+    // Keep the two lines of the profile together. The space above and below this line is
+    // part of the target too, so a click anywhere in its 24-point height copies the code.
+    let size = vec2(width, HEIGHT);
+    let (id, outer) = ui.allocate_space(size);
+    let rect = ui.layout().align_size_within_rect(size, outer);
+    let target = rect.expand2(vec2(0.0, (24.0 - HEIGHT) / 2.0));
+    let response = ui.interact(target, id, Sense::click());
     let done = copied(ui, response.id, response.clicked(), text);
     let name = if done { DONE } else { label };
     let enabled = ui.is_enabled();
@@ -320,10 +326,14 @@ pub fn copy_text(ui: &mut Ui, pal: &Palette, label: &str, text: &str) -> Respons
     let end = start + line.size().x + GAP;
     paint::put(ui, pos2(start, rect.center().y), line);
     if marks {
-        let seen = if done || marked { 1.0 } else { look.hover };
+        let ink = if done || marked {
+            color
+        } else {
+            pal.text_faint.lerp_to_gamma(color, look.hover)
+        };
         let middle = pos2(end + ICON / 2.0, rect.center().y);
         let square = Rect::from_center_size(middle, Vec2::splat(ICON));
-        icons::paint(ui, icon, square, color.gamma_multiply(seen));
+        icons::paint(ui, icon, square, ink);
     }
     paint::focus_ring(ui, rect, 4.0, &response);
     let response = paint::finish(ui, response);

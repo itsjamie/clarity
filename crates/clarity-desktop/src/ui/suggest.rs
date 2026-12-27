@@ -15,6 +15,8 @@ use crate::theme::{BUTTON_TEXT, CONTROL_RADIUS, NEUTRAL_TEXT, Palette};
 
 /// Somebody or something a list offers.
 pub struct Offer<'a> {
+    /// The friend code or emoji, even when the list only shows a name.
+    pub key: &'a str,
     pub name: &'a str,
     /// Stands in front of the name, where a person has a picture.
     pub emoji: Option<&'a str>,
@@ -63,15 +65,15 @@ pub fn suggest(
                     if place == chosen {
                         current = Some(row.id);
                     }
-                    if !row.contains_pointer() {
-                        continue;
-                    }
-                    let moved = ui.input(|input| input.pointer.delta() != Vec2::ZERO);
-                    // Not with the press. The click that follows takes the cursor out of the field.
+                    // A screen reader can pick any suggestion without moving the pointer.
                     if row.clicked() {
                         layer::ignore_second_press(ui.ctx());
                         pointed = Some(Pointed::Picked(place));
-                    } else if moved && place != chosen {
+                    } else if pointed.is_none()
+                        && place != chosen
+                        && row.contains_pointer()
+                        && ui.input(|input| input.pointer.delta() != Vec2::ZERO)
+                    {
                         pointed = Some(Pointed::Over(place));
                     }
                 }
@@ -92,16 +94,17 @@ fn row(ui: &mut Ui, pal: &Palette, offer: &Offer, chosen: bool) -> Response {
     const AVATAR: f32 = 24.0;
     const EDGE: f32 = 8.0;
     let size = vec2(ui.available_width(), HEIGHT);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::CLICK);
+    let (_, rect) = ui.allocate_space(size);
+    // A request to pick an earlier suggestion cannot pick its replacement at the same index.
+    let id = ui.unique_id().with(("suggestion", offer.key));
+    let response = ui.interact(rect, id, Sense::CLICK);
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::SelectableLabel, true, chosen, offer.name)
     });
-    paint::describe(&response, |node| {
-        node.set_role(accesskit::Role::ListBoxOption);
-        if let Some(detail) = offer.detail {
-            node.set_description(detail);
-        }
-    });
+    paint::list_option(&response, chosen);
+    if let Some(detail) = offer.detail {
+        paint::describe(&response, |node| node.set_description(detail));
+    }
     let below = if chosen {
         let fill = paint::lighten(pal.raised, 0.08);
         let round = CornerRadius::same(CONTROL_RADIUS - 1);
@@ -155,6 +158,8 @@ mod tests {
         text: String,
         chosen: usize,
         pointed: Vec<Pointed>,
+        code: &'static str,
+        detail: Option<&'static str>,
     }
 
     /// A field with the cursor in it, and the people it offers.
@@ -163,8 +168,13 @@ mod tests {
             ui.add_space(300.0);
             let field = ui.text_edit_singleline(&mut writing.text);
             field.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, "Message"));
-            let offers = [("Dan", Some("clr-DANI-DANI")), (LONG, None), ("Mara", None)];
-            let offers = offers.map(|(name, detail)| Offer {
+            let offers = [
+                ("clr-DANI-DANI", "Dan", Some("clr-DANI-DANI")),
+                ("clr-LONG-LONG", LONG, None),
+                (writing.code, "Mara", writing.detail),
+            ];
+            let offers = offers.map(|(key, name, detail)| Offer {
+                key,
                 name,
                 emoji: None,
                 detail,
@@ -196,6 +206,30 @@ mod tests {
         // Tab belongs to the field, so nothing in the list is a stop.
         bench.key(egui::Key::Tab);
         assert!(["", "Message"].contains(&bench.focused()));
+    }
+
+    #[test]
+    fn an_assistive_press_picks_a_suggestion_without_the_pointer() {
+        let mut bench = bench();
+        bench.invoke("Mara");
+        assert_eq!(bench.state.pointed, [Pointed::Picked(2)]);
+        assert_eq!(bench.focused(), "Message");
+    }
+
+    #[test]
+    fn a_late_press_cannot_choose_a_different_person_with_the_same_name() {
+        for show_code in [false, true] {
+            let mut bench = bench();
+            bench.state.code = "clr-MARA-MARA";
+            bench.state.detail = show_code.then_some(bench.state.code);
+            bench.step(vec![]);
+            bench.state.code = "clr-MARI-MARI";
+            bench.state.detail = show_code.then_some(bench.state.code);
+            bench.invoke("Mara");
+            assert!(bench.state.pointed.is_empty());
+            bench.invoke("Mara");
+            assert_eq!(bench.state.pointed, [Pointed::Picked(2)]);
+        }
     }
 
     #[test]

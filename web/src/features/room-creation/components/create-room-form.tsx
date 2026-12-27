@@ -28,7 +28,7 @@ import {
 } from './create-room-form-machine';
 
 const ACCESS: Record<RoomAccessPolicy, { label: string; detail: string }> = {
-  public: { label: 'Anyone', detail: 'Anyone with the link can join right away.' },
+  public: { label: 'Anyone', detail: `Anyone with the link can join right away. Up to ${MAXIMUM_VIEWERS} viewers at once.` },
   approvalRequired: { label: 'Ask me first', detail: 'People wait until you let them in.' },
   friendsOnly: { label: 'Friends only', detail: 'Only the friends you pick can join.' },
 };
@@ -40,11 +40,20 @@ const LIMITS: Record<RoomAccessPolicy, number> = {
 
 const HOURS = [1, 2, 4, 8];
 
+function accessSummary(policy: RoomAccessPolicy, friends: number, selected: number): string {
+  if (policy !== 'friendsOnly' || friends === 0) return ACCESS[policy].detail;
+  if (selected === 0) return 'Choose at least one friend. Only selected friends can join.';
+  return selected === 1 ? 'Only the selected friend can join.' : `Only the ${selected} selected friends can join.`;
+}
+
+/** A confirmation may wait. Only leave the current call after rechecking the selection. */
+export type SubmitRoom = (beforeCreate?: () => void) => void;
+
 interface CreateRoomFormProps {
   /** What to call a friend. Otherwise it is your own name for them, or their code. */
   nameOf?: (code: string) => string;
   /** Somebody sent the form. Calling `create` goes on, now or after a question. */
-  onSubmit?: (create: () => void) => void;
+  onSubmit?: (create: SubmitRoom) => void;
   /** Runs once the app has moved to the new room, so a dialog hosting the form can close. */
   onCreated?: () => void;
   /** Lays out the fields and the button. Where no screen can be shared there is no button, and the
@@ -74,12 +83,27 @@ export function CreateRoomForm({ nameOf, onSubmit = create => create(), onCreate
     setForm((current) => createRoomFormTransition(current, event));
   const request = useRef<AbortController>(undefined);
   useEffect(() => () => request.current?.abort(), []);
-  const everyone = friends.length > 0 && friends.every(({ code }) => picked.includes(code));
+  // A friend can be removed in another tab while this form is open. Only the names
+  // still on the checklist count, both on screen and in the request.
+  const selected = friends.filter(({ code }) => picked.includes(code)).map(({ code }) => code);
+  const everyone = friends.length > 0 && selected.length === friends.length;
+  const needsFriend = accessPolicy === 'friendsOnly' && selected.length === 0;
+  const busy = form.kind !== 'editing';
 
   const toggle = (code: string) =>
     setPicked((codes) => codes.includes(code) ? codes.filter((existing) => existing !== code) : [...codes, code]);
 
-  const create = async () => {
+  const create = async (beforeCreate?: () => void) => {
+    if (accessPolicy === 'friendsOnly') {
+      // A second tab can remove a friend while the question about leaving a call is open.
+      const { contacts } = contactsStore.getSnapshot();
+      const confirmed = new Set(contacts.filter(friend => friend.confirmed).map(friend => friend.code));
+      if (selected.some(code => !confirmed.has(code))) {
+        dispatch({ type: 'selectionChanged' });
+        return;
+      }
+    }
+    beforeCreate?.();
     const { signal } = (request.current = new AbortController());
     const expiresInSeconds = hours * 3_600;
     dispatch({ type: 'submit' });
@@ -89,7 +113,7 @@ export function CreateRoomForm({ nameOf, onSubmit = create => create(), onCreate
         maximumViewers: limits[accessPolicy],
         expiresInSeconds,
         accessPolicy,
-        ...(accessPolicy === 'friendsOnly' ? { allowedFriendCodes: [...picked] } : {}),
+        ...(accessPolicy === 'friendsOnly' ? { allowedFriendCodes: selected } : {}),
       }, signal);
       if (signal.aborted) return;
       storePresenterCredentials(room.roomId, {
@@ -116,7 +140,7 @@ export function CreateRoomForm({ nameOf, onSubmit = create => create(), onCreate
   // Friends belong to an identity, so a guest has none to pick.
   const policies: RoomAccessPolicy[] = ['public', 'approvalRequired', ...(status === 'ready' ? ['friendsOnly' as const] : [])];
   const fields = (
-    <div className="create-room">
+    <fieldset className="create-room" disabled={busy} aria-label="Room settings">
       <fieldset>
         <legend>Who can join</legend>
         <Segmented
@@ -126,7 +150,9 @@ export function CreateRoomForm({ nameOf, onSubmit = create => create(), onCreate
           options={policies.map((value) => ({ value, label: ACCESS[value].label }))}
           onChange={setAccessPolicy}
         />
-        <p aria-live="polite">{ACCESS[accessPolicy].detail}</p>
+        <p id={`${id}-access`} aria-live="polite">
+          {accessSummary(accessPolicy, friends.length, selected.length)}
+        </p>
       </fieldset>
 
       {accessPolicy === 'friendsOnly' && (friends.length === 0 ? (
@@ -174,12 +200,12 @@ export function CreateRoomForm({ nameOf, onSubmit = create => create(), onCreate
       </SettingsGroup>
 
       {form.kind === 'editing' && form.error && <Banner tone="error">{form.error}</Banner>}
-    </div>
+    </fieldset>
   );
   return (
     <form onSubmit={(event) => {
       event.preventDefault();
-      if (form.kind === 'editing') onSubmit(() => void create());
+      if (!busy && !needsFriend) onSubmit(beforeCreate => void create(beforeCreate));
     }}>
       {children({
         fields,
@@ -188,8 +214,9 @@ export function CreateRoomForm({ nameOf, onSubmit = create => create(), onCreate
             type="submit"
             variant="primary"
             size="lg"
-            busy={form.kind !== 'editing'}
-            disabled={accessPolicy === 'friendsOnly' && picked.length === 0}
+            aria-describedby={`${id}-access`}
+            busy={busy}
+            disabled={needsFriend}
           >
             Create room
           </Button>

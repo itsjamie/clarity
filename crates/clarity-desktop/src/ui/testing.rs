@@ -77,10 +77,14 @@ impl Seen {
             enabled: !node.is_disabled(),
             focused,
             control: node.supports_action(Action::Click) || node.supports_action(Action::Focus),
-            on: node
-                .toggled()
-                .map(|toggled| toggled == Toggled::True)
-                .or(node.is_selected()),
+            on: match node.role() {
+                // Windows exposes list selection only on options that declare this property.
+                Role::ListBoxOption => node.is_selected(),
+                _ => node
+                    .toggled()
+                    .map(|toggled| toggled == Toggled::True)
+                    .or(node.is_selected()),
+            },
             expanded: node.is_expanded(),
             role_text: owned(node.role_description()),
             busy: node.is_busy(),

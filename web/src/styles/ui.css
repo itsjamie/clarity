@@ -739,7 +739,7 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   height: var(--ui-control-height, var(--ui-lg));
-  border: 1px solid var(--clarity-border-strong);
+  border: 1px solid var(--clarity-text-faint);
   border-radius: var(--clarity-control-radius);
   background: var(--clarity-input);
   color: var(--clarity-text-bright);
@@ -790,7 +790,7 @@
 
 @media (hover: hover) {
   .ui-control:not(:has(> :is(:focus-visible, :disabled, [aria-invalid="true"]))):hover {
-    border-color: oklch(1 0 0 / 0.26);
+    border-color: var(--clarity-text-dim);
   }
 }
 
@@ -856,7 +856,7 @@
 
 /* Where a message is written. It has the focus most of the time, so one thin line says so. */
 .ui-message-box {
-  border: 1px solid var(--clarity-border-strong);
+  border: 1px solid var(--clarity-text-faint);
   border-radius: var(--clarity-card-radius);
   background: var(--clarity-input);
 }
@@ -886,6 +886,7 @@
   margin: 0;
   border-radius: 11px;
   background: var(--clarity-border-strong);
+  box-shadow: inset 0 0 0 1px var(--clarity-text-dim);
   appearance: none;
   cursor: inherit;
   transition: background-color 140ms ease-out;
@@ -903,7 +904,7 @@
   transition: translate 140ms ease-out, background-color 140ms ease-out;
 }
 
-.ui-switch__track:checked { background: var(--clarity-accent); }
+.ui-switch__track:checked { background: var(--clarity-accent); box-shadow: none; }
 .ui-switch__track:checked::before { background: var(--clarity-on-accent); translate: 18px 0; }
 .ui-switch__track[aria-busy="true"] { opacity: 0.6; }
 
@@ -969,7 +970,11 @@
   cursor: inherit;
 }
 
-.ui-segmented__option:has(:checked) { background: var(--ui-fill); color: var(--clarity-text-bright); }
+.ui-segmented__option:has(:checked) {
+  background: var(--ui-fill);
+  box-shadow: inset 0 0 0 1px var(--clarity-accent);
+  color: var(--clarity-text-bright);
+}
 .ui-segmented__option:has(:disabled) { opacity: 0.45; cursor: default; }
 
 @media (hover: hover) {
@@ -991,10 +996,10 @@
 /* slider.tsx reads the width of the thumb, for a finger. */
 .ui-slider > input {
   --thumb: 16px;
-  --track: linear-gradient(to right, var(--clarity-accent) calc(var(--thumb) / 2 + var(--ui-filled) * (100% - var(--thumb))), oklch(1 0 0 / 0.18) 0);
+  --track: linear-gradient(to right, var(--clarity-accent) calc(var(--thumb) / 2 + var(--ui-filled) * (100% - var(--thumb))), var(--clarity-text-faint) 0);
 
   width: 100%;
-  height: 20px;
+  height: 24px;
   margin: 0;
   outline: none;
   background: transparent;
@@ -1262,6 +1267,16 @@
 .ui-nav-row:has(> .ui-nav-row__actions [aria-expanded="true"]) { background: var(--ui-hover); }
 .ui-nav-row--selected,
 .ui-nav-row--selected:hover { background: var(--ui-fill); color: var(--clarity-text-bright); }
+.ui-nav-row--selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  width: 3px;
+  height: 54%;
+  border-radius: 2px;
+  background: var(--clarity-accent);
+  pointer-events: none;
+}
 
 .ui-nav-section { display: grid; }
 .ui-nav-section:not(:first-child) { margin-top: 16px; }

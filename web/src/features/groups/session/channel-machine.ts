@@ -436,18 +436,18 @@ export function unchanged(original: ChannelMessage, { query, page: { messages, h
   return !onLatest(query) || (hasOlder && (messages[0]?.sentAt ?? Infinity) >= original.sentAt);
 }
 
-/** Plain, or replying to one revision of a message. The choice keeps that
- * message, because the history may let go of it while someone writes. A
- * replacement or a deletion that the page shows makes it unavailable, which
- * disables sending until canceled or reselected. */
-export type ReplyChoice = { kind: 'plain' } | { kind: 'replying'; original: ChannelMessage };
+/** A draft starts plain. Reply pins one revision, even when the history lets
+ * go of it. A page showing an edit or deletion makes the reply unavailable.
+ * No later page revives it. Only Cancel or a new selection replaces it. */
+export type ReplyChoice = { kind: 'plain' } | { kind: 'replying'; original: ChannelMessage } | { kind: 'unavailable' };
 
 export function replyTarget({ original: { id, revision } }: Extract<ReplyChoice, { kind: 'replying' }>): ReplyTarget {
   return { id, revision: revision! };
 }
 
-export function resolveReply(choice: ReplyChoice, chat: ChannelState) {
-  return choice.kind === 'plain' || chat.kind !== 'page' || unchanged(choice.original, chat) ? choice : { kind: 'unavailable' as const };
+export function resolveReply(choice: ReplyChoice, chat: ChannelState | Shown): ReplyChoice {
+  return choice.kind === 'replying' && 'page' in chat && !unchanged(choice.original, chat)
+    ? { kind: 'unavailable' } : choice;
 }
 
 /** An emoji that someone puts under a message, or takes back. */

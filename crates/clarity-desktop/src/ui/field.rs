@@ -307,7 +307,7 @@ impl Input<'_> {
         let line = if self.wrong {
             pal.red
         } else {
-            pal.border.lerp_to_gamma(pal.border_strong, hover)
+            paint::input_edge(pal).lerp_to_gamma(pal.text_muted, hover)
         };
         ui.painter().set(below, paint::well(pal, rect, line));
         // A field shows where typing goes however it got focus.
@@ -369,7 +369,6 @@ pub(super) fn search_field_with(
     hint: &str,
     id: Id,
 ) -> Response {
-    const SIDE: f32 = 24.0;
     let input = Input {
         id: Some(id),
         name: hint,
@@ -388,23 +387,36 @@ pub(super) fn search_field_with(
         },
         boxed: true,
     };
-    let mut response = input.show(ui, pal, buffer);
+    let response = input.show(ui, pal, buffer);
+    let rect = response.rect;
+    let icon = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), Vec2::splat(16.0));
+    icons::paint(ui, Icon::Search, icon, pal.text_dim);
+    clearable(ui, pal, buffer, response, "Clear", 24.0)
+}
+
+/// A single action clears a search and leaves the cursor in it, ready for another query.
+fn clearable(
+    ui: &mut Ui,
+    pal: &Palette,
+    buffer: &mut String,
+    mut response: Response,
+    label: &str,
+    side: f32,
+) -> Response {
     paint::describe(&response, |node| {
         node.set_role(accesskit::Role::SearchInput);
     });
     let rect = response.rect;
-    let icon = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), Vec2::splat(16.0));
-    icons::paint(ui, Icon::Search, icon, pal.text_dim);
     let corner = Rect::from_center_size(
-        pos2(rect.right() - 4.0 - SIDE / 2.0, rect.center().y),
-        Vec2::splat(SIDE),
+        rect.right_center() - vec2(rect.height() / 2.0, 0.0),
+        Vec2::splat(side),
     );
     // Always made, so that later widgets keep their ids when it comes and goes.
     let mut child = ui.new_child(UiBuilder::new().max_rect(corner));
     if !buffer.is_empty() {
-        let clear = IconButton::new(Icon::Close, "Clear")
+        let clear = IconButton::new(Icon::Close, label)
             .kind(Kind::Ghost)
-            .size(SIDE)
+            .size(side)
             .show(&mut child, pal);
         if clear.clicked() {
             buffer.clear();
@@ -416,8 +428,8 @@ pub(super) fn search_field_with(
 }
 
 /// The field on top of a [`Sheet::finder`](super::Sheet::finder), 52 tall. It has no box and no
-/// ring, because typing always goes there. The marked row below it has the ring. `secret` hides
-/// what is typed, like [`Field::secret`].
+/// ring. The marked row shows the ring while typing. Tab can reach Clear search when there
+/// is text. `secret` hides what is typed, like [`Field::secret`].
 pub fn finder_field(
     ui: &mut Ui,
     pal: &Palette,
@@ -427,7 +439,7 @@ pub fn finder_field(
 ) -> Response {
     const ROOM: Margin = Margin {
         left: 46,
-        right: 16,
+        right: 46,
         top: 0,
         bottom: 0,
     };
@@ -445,11 +457,8 @@ pub fn finder_field(
         boxed: false,
     };
     let response = input.show(ui, pal, buffer);
-    paint::describe(&response, |node| {
-        node.set_role(accesskit::Role::SearchInput);
-    });
     let left = response.rect.left_center() + vec2(26.0, 0.0);
     let icon = Rect::from_center_size(left, Vec2::splat(18.0));
     icons::paint(ui, Icon::Search, icon, pal.text_dim);
-    response
+    clearable(ui, pal, buffer, response, "Clear search", 32.0)
 }

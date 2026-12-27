@@ -2,6 +2,7 @@
  * The create-room form's submission.
  *
  *   editing ──submit──▶ submitting ──created──▶ created
+ *   editing ──selectionChanged──▶ editing (review who can join)
  *   submitting ──failed──▶ editing (with the error)
  *
  * Terminal: `created`. The form stays disabled while the app moves to the new
@@ -17,6 +18,7 @@ export type CreateRoomFormState =
   | { kind: 'created' };
 
 export type CreateRoomFormEvent =
+  | { type: 'selectionChanged' }
   | { type: 'submit' }
   | { type: 'created' }
   | { type: 'failed'; error: string };
@@ -29,6 +31,10 @@ export function createRoomFormTransition(
   event: CreateRoomFormEvent,
 ): CreateRoomFormState {
   switch (event.type) {
+    case 'selectionChanged':
+      return state.kind === 'editing'
+        ? { kind: 'editing', error: 'Your friends list changed. Review who can join and try again.' }
+        : state;
     case 'submit':
       return state.kind === 'editing' ? { kind: 'submitting' } : state;
     case 'created':

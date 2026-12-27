@@ -13,7 +13,8 @@ export function useKeptFocus() {
     const enter = (event: FocusEvent) => {
       last = event.target as Element;
       around = [];
-      for (let node = last.parentElement; node; node = node.parentElement) if (node.matches('[tabindex]')) around.push(node);
+      // The main landmark is a skip target. Its heading names the page when a row goes away.
+      for (let node = last.parentElement; node; node = node.parentElement) if (node.matches('[tabindex]:not(main)')) around.push(node);
     };
     // Focus that the user drops, such as with a press on the background, stays dropped.
     const leave = () => queueMicrotask(() => { if (last?.isConnected && document.activeElement !== last) last = null; });

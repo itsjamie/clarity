@@ -100,6 +100,42 @@ fn the_arrow_keys_show_where_the_keyboard_is_and_keep_it_in_view() {
 }
 
 #[test]
+fn clearing_a_search_or_cancelling_it_never_opens_the_highlighted_result() {
+    let mut bench = open(SMALL, "home");
+    bench.write("trail");
+    bench.settle();
+    assert_eq!(marked(&bench), "trail-maps");
+    bench.key(Key::Tab);
+    bench.settle();
+    assert_eq!(bench.focused(), "Clear search");
+    assert_eq!(bench.rings().len(), 1);
+    bench.key(Key::Enter);
+    bench.settle();
+    assert!(!bench.has("Clear search"));
+    assert_eq!(marked(&bench), "general");
+    bench.key(Key::Tab);
+    bench.settle();
+    assert_eq!(bench.focused(), "Cancel");
+    assert_eq!(bench.rings().len(), 1);
+    bench.key(Key::Enter);
+    bench.settle();
+    assert!(matches!(bench.state().overlay, Overlay::None));
+    assert!(bench.state().on_screen(Screen::Home));
+}
+
+#[test]
+fn a_pointer_can_cancel_search_with_a_private_link_in_the_field() {
+    let mut bench = open(NORMAL, "home");
+    bench.write(ROOM);
+    bench.settle();
+    assert_eq!(marked(&bench), "Join this room");
+    bench.click("Cancel");
+    bench.settle();
+    assert!(matches!(bench.state().overlay, Overlay::None));
+    assert!(bench.state().starting.is_none());
+}
+
+#[test]
 fn enter_alone_goes_back_and_forth_between_the_last_two_places() {
     let mut bench = open(NORMAL, "home");
     bench.key(Key::Enter);

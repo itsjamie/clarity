@@ -34,11 +34,26 @@ it('replies to a message that a search took off the screen', async () => {
   reply(/Who asks/u);
   // Names, not codes.
   expect(screen.getByText(/^Replying to/u).textContent).toBe('Replying to Mara: Who asks @Dan?');
+  expect(composer()).toHaveAccessibleDescription(/Replying to Mara.*Who asks @Dan\?/u);
   search('tent');
   socket.page([message('t', { body: 'The tent fits four' })]);
   write('Me');
   press(button('Send'));
   expect(socket.request.command).toMatchObject({ type: 'postMessage', body: 'Me', replyTo: { id: 'q', revision: 0 } });
+});
+
+it('does not retire a reply to a search result while cached history catches up', async () => {
+  const { socket } = await openGroups(crew);
+  socket.page([message('q', { body: 'Which day?' })]);
+  search('tent');
+  const changed = message('q', { body: 'Which tent?', revision: 1 });
+  socket.page([changed]);
+  press(within(screen.getByRole('article')).getByRole('button', { name: 'Reply' }));
+  write('The green one');
+  press(button('Close search'));
+  socket.page([changed]);
+  press(button('Send'));
+  expect(socket.request.command).toMatchObject({ type: 'postMessage', replyTo: { id: 'q', revision: 1 } });
 });
 
 it('edits the last own message with Up in an empty box, and goes on writing after it', async () => {
@@ -164,6 +179,65 @@ it('says when the message to answer changed or went, and sends nothing then', as
   expect(socket.request.command).toMatchObject({ type: 'postMessage', body: 'Me' });
   expect(socket.request.command).not.toHaveProperty('replyTo');
   expect(commands.some(({ type }) => type === 'postMessage')).toBe(false);
+});
+
+it('keeps an attached video local when the message it would answer changes', async () => {
+  const group = { ...crew, media: { size: 50 * 1024 * 1024 } };
+  const { socket } = await openGroups(group);
+  const question = message('q', { body: 'Which trail?' });
+  socket.page([question]);
+  reply('Which trail?');
+  const file = new File(['film'], 'trip.mp4');
+  vi.mocked(readVideo).mockResolvedValueOnce({ file, media: { kind: 'video', milliseconds: 2_000 } });
+  fireEvent.change(screen.getByLabelText('Choose a file'), { target: { files: [file] } });
+  await settled();
+  expect(button('Send')).toBeVisible();
+
+  socket.push({ ...group, channels: [{ ...group.channels[0]!, unread: 1 }] });
+  socket.page([{ ...question, body: 'Which day?', revision: 1 }]);
+  expect(screen.getByRole('alert')).toHaveTextContent('Cancel the reply to send.');
+  expect(composer()).toHaveAccessibleDescription(/Cancel the reply to send\./u);
+  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull();
+  fireEvent.keyDown(composer(), { key: 'Enter' });
+  expect(button('Remove file')).toBeVisible();
+  press(button('Cancel reply'));
+  expect(button('Send')).toBeVisible();
+  expect(screen.getByText('trip.mp4')).toBeVisible();
+  expect(composer()).not.toHaveAccessibleDescription(/Cancel the reply/u);
+});
+
+it('keeps a file local when a search hides a reply already known to be stale', async () => {
+  const { socket } = await openGroups(crew);
+  const question = message('q', { body: 'Which trail?' });
+  socket.page([question]);
+  reply('Which trail?');
+  const file = new File(['trail'], 'map.txt');
+  fireEvent.change(screen.getByLabelText('Choose a file'), { target: { files: [file] } });
+  socket.push({ ...crew, channels: [{ ...crew.channels[0]!, unread: 1 }] });
+  socket.page([{ ...question, body: 'Which day?', revision: 1 }]);
+  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull();
+
+  search('tent');
+  socket.page([message('t', { body: 'The tent fits four' })]);
+  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull();
+  expect(composer()).toHaveAccessibleDescription(/Cancel the reply to send/u);
+  press(button('Cancel reply'));
+  expect(screen.getByText('map.txt')).toBeVisible();
+  expect(button('Send')).toBeVisible();
+});
+
+it('marks a draft that cannot be sent and explains the keys for the active choice', async () => {
+  const { socket } = await openGroups(crew);
+  socket.page([]);
+  write('Pack @Ma');
+  expect(screen.getByText(/Enter to choose/u)).toBeInTheDocument();
+  fireEvent.keyDown(composer(), { key: 'Escape' });
+  expect(screen.getByText(/Shift\+Enter for a new line/u)).toBeInTheDocument();
+  write('x'.repeat(3073));
+  expect(composer()).toBeInvalid();
+  expect(screen.queryByText(/Enter to send/u)).toBeNull();
+  write('Fixed');
+  expect(composer()).toBeValid();
 });
 
 it('drops a reply with Esc, and goes on in the message box after it drops something', async () => {

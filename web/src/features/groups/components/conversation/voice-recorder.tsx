@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from 'react';
 import { isTyping } from '@/components/room/typing';
 import { IconButton } from '@/components/ui/button';
 import { MessageBox } from '@/components/ui/message-box';
@@ -66,6 +66,7 @@ export function VoiceRecorder({ group, at, chat, draft, voice, writer, quiet }: 
   useLayoutEffect(() => records ? recording.show(row.current!) : undefined, [recording, records]);
 
   const reply = resolveReply(draft.reply, chat);
+  const replyId = useId();
   // What it answers may be gone. It goes out all the same, because after a Send
   // that does nothing the microphone would still be open.
   const replyTo = reply.kind === 'replying' ? replyTarget(reply) : undefined;
@@ -117,9 +118,12 @@ export function VoiceRecorder({ group, at, chat, draft, voice, writer, quiet }: 
     event.preventDefault();
     send();
   }}>
-    <MessageBox ready={!records || canSend(state) || 'soon'} above={<ReplyRow group={group} reply={reply}
-      onCancel={() => session.draft(at, { kind: 'reply', choice: { kind: 'plain' } })} />}>
-      <div ref={row} className="recorder" role="group" aria-label="Voice message" tabIndex={-1} data-recording={records || undefined}>
+    <MessageBox ready={!records || canSend(state) || 'soon'} above={<div className="composer__extras">
+      <ReplyRow id={replyId} group={group} reply={reply} voice
+        onCancel={() => session.draft(at, { kind: 'reply', choice: { kind: 'plain' } })} />
+    </div>}>
+      <div ref={row} className="recorder" role="group" aria-label="Voice message" aria-describedby={reply.kind === 'plain' ? undefined : replyId}
+        tabIndex={-1} data-recording={records || undefined}>
         <IconButton icon="close" label="Cancel" onClick={cancel} />
         {!records ? <VoiceControls clip={{ id: nonce, milliseconds: voice.media.milliseconds, from: voice.file }} waveform={voice.media.waveform} />
           : 'levels' in state ? <>

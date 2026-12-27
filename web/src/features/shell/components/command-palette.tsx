@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 
 import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
+import { Button, IconButton } from '@/components/ui/button';
 import { Icon } from '@/components/ui/icon';
 import { Keys } from '@/components/ui/keys';
 import { canShare } from '@/features/groups/components/call/can-share';
@@ -12,6 +13,7 @@ import { useCallMedia, useChooseShare, useEnterCall, useGroups } from '@/feature
 import { useLive } from '@/features/groups/session/live-context';
 import { usePeerPresence } from '@/features/groups/session/peer-presence';
 import { useOpenDirect } from '@/features/groups/session/use-direct';
+import { onPhoneOrTablet } from '@/features/room-creation/sharing-problem';
 import { notSharing } from '@/features/voice/share-publisher-machine';
 import type { VoiceSnapshot } from '@/features/voice/voice-engine';
 import { touchFirst, usePhone } from '@/hooks/use-media';
@@ -60,12 +62,14 @@ export function CommandPalette({ entry, onClose, onCreateRoom, onAddFriend }: Co
   const [palette, change] = useReducer(paletteTransition, entry, openPalette);
   const { query } = palette;
   const linkMode = palette.kind !== 'search';
+  const nested = linkMode && entry === 'search';
 
   const [, page, id] = pathname.split('/');
   const room = (page === 'present' || page === 'r') && id ? { id } : undefined;
   const engine = callTarget(call) && media?.snapshot.kind === 'connected' ? media : undefined;
   const controls = engine && controlsOf(engine.snapshot);
-  const sources = { you, identity, roster, recent, channels, friends, requests, nameOf, presenceOf, stale, call, ...(controls && { controls }), ...(room && { room }) };
+  const sources = { you, identity, roster, recent, channels, friends, requests, nameOf, presenceOf, stale, call,
+    watchOnly: onPhoneOrTablet(), ...(controls && { controls }), ...(room && { room }) };
   // Nobody and no place to find, only commands.
   const commands = !!room || roomsOnly(sources);
   const here = pathname === '/groups' ? placeId(place, roster) : undefined;
@@ -125,7 +129,15 @@ export function CommandPalette({ entry, onClose, onCreateRoom, onAddFriend }: Co
       case 'page': return void navigate(action.path);
     }
   };
-  const back = () => linkMode && entry === 'search' ? change({ kind: 'back' }) : onClose();
+  const back = () => {
+    if (!nested) return onClose();
+    change({ kind: 'back' });
+    input.current?.focus();
+  };
+  const clear = () => {
+    change({ kind: 'edit', query: '' });
+    input.current?.focus();
+  };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (isComposing(event.nativeEvent)) return;
@@ -142,7 +154,11 @@ export function CommandPalette({ entry, onClose, onCreateRoom, onAddFriend }: Co
   const optionId = (item: PaletteItem) => list + '/' + item.id;
 
   return (
-    <dialog ref={dialog} className="palette" aria-label={linkMode ? 'Join with a link or code' : 'Search'} onCancel={event => {
+    <dialog ref={dialog} className="palette" aria-label={linkMode ? 'Join with a link or code' : 'Search'} onKeyDown={event => {
+      // Keep room shortcuts and Escape here. App-wide Ctrl/Cmd shortcuts
+      // still work, and the browser still sends the dialog's cancel event.
+      if (!event.ctrlKey && !event.metaKey) event.stopPropagation();
+    }} onCancel={event => {
       event.preventDefault();
       back();
     }} onClose={event => {
@@ -151,7 +167,8 @@ export function CommandPalette({ entry, onClose, onCreateRoom, onAddFriend }: Co
     }} onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="palette__card">
         <div className="palette__field">
-          <Icon name={linkMode ? 'link' : 'search'} size={18} />
+          {nested ? <IconButton icon="arrow-left" label="Back to search" shortcut="Esc" onClick={back} />
+            : <Icon name={linkMode ? 'link' : 'search'} size={18} />}
           <input
             ref={input}
             type={isSecret(query, linkMode) ? 'password' : 'text'}
@@ -160,17 +177,21 @@ export function CommandPalette({ entry, onClose, onCreateRoom, onAddFriend }: Co
             aria-controls={list}
             aria-autocomplete="list"
             aria-activedescendant={selected && optionId(selected)}
+            aria-describedby={items.length === 0 ? list + '-empty' : undefined}
+            aria-invalid={palette.kind === 'invalid' || pasted?.kind === 'broken-link' || undefined}
             aria-label={linkMode ? 'Link or code' : 'Search'}
             autoComplete="off"
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
             enterKeyHint="go"
-            placeholder={linkMode ? 'Link or code' : commands ? 'Find a command, or paste a link' : 'Find a place or person' + (phone ? '' : ', or paste a link or code')}
+            placeholder={linkMode ? 'Link or code' : phone ? 'Search or paste' : commands ? 'Find a command, or paste a link' : 'Find a place or person, or paste a link or code'}
             value={query}
             onChange={event => change({ kind: 'edit', query: event.target.value })}
             onKeyDown={onKeyDown}
           />
+          {query && <IconButton icon="close" label={linkMode ? 'Clear link or code' : 'Clear search'} onClick={clear} />}
+          <Button variant="ghost" className="palette__cancel" onClick={onClose}>Cancel</Button>
         </div>
         {/* A press on a result leaves the focus, and a phone's keyboard, with the field. */}
         <div className="palette__list" id={list} role="listbox" aria-label="Results" onPointerDown={event => event.preventDefault()}>
@@ -180,12 +201,18 @@ export function CommandPalette({ entry, onClose, onCreateRoom, onAddFriend }: Co
               {rows.map(item => {
                 const chosen = item === selected;
                 return <div key={item.id} id={optionId(item)} role="option" aria-selected={chosen} ref={chosen ? active : undefined} className="palette__item"
-                  onPointerMove={() => change({ kind: 'select', id: item.id })} onClick={() => run(item)}><Row item={item} /></div>;
+                  onPointerMove={event => { if (event.pointerType !== 'touch') change({ kind: 'select', id: item.id }); }}
+                  onClick={() => run(item)}><Row item={item} /></div>;
               })}
             </div>
           ))}
         </div>
-        {items.length === 0 && <Nothing palette={palette} pasted={pasted} commands={commands} />}
+        {items.length === 0 && <Nothing id={list + '-empty'} palette={palette} pasted={pasted} commands={commands} />}
+        {items.length > 0 && !phone && <div className="palette__keys" aria-hidden="true">
+          {items.length > 1 && <span><Keys shortcut="↑ ↓" /> Move</span>}
+          <span><Keys shortcut="Enter" /> Choose</span>
+          <span><Keys shortcut="Esc" /> {nested ? 'Back' : 'Cancel'}</span>
+        </div>}
       </div>
     </dialog>
   );
@@ -206,8 +233,10 @@ function Row({ item: { icon, presence, live, label, context, keys, mark, muted }
     <span className="palette__lead" data-live={live || undefined}>
       {presence ? <Avatar name={label} size={24} presence={presence} quiet /> : <Icon name={icon} size={18} />}
     </span>
-    <span className="palette__label" data-unread={!!mark || undefined}><bdi>{label}</bdi></span>
-    {context && <span className="palette__context"><bdi>{context}</bdi></span>}
+    <span className="palette__text">
+      <span className="palette__label" data-unread={!!mark || undefined}><bdi>{label}</bdi></span>
+      {context && <span className="palette__context"><bdi>{context}</bdi></span>}
+    </span>
     {presence === 'online' && <span className="sr-only">Online</span>}
     {keys && <Keys shortcut={keys} />}
     {mark && <Badge {...mark} />}
@@ -216,12 +245,12 @@ function Row({ item: { icon, presence, live, label, context, keys, mark, muted }
 }
 
 /** Why there is no result, and what to do about it. */
-function Nothing({ palette: { kind }, pasted, commands }: { palette: Palette; pasted?: Pasted; commands: boolean }) {
+function Nothing({ id, palette: { kind }, pasted, commands }: { id: string; palette: Palette; pasted?: Pasted; commands: boolean }) {
   const [title, text] = pasted?.kind === 'broken-link' ? ['This link doesn’t work here', 'Some of it may be missing. Copy the whole link.']
     : pasted?.kind === 'leave-first' ? ['This doesn’t open a room', 'Leave this room first. Then paste it again.']
     : pasted?.kind === 'own-code' ? ['That’s your own friend code', 'Send it to a friend, so that they can add you.']
     : kind === 'invalid' ? ['That isn’t a whole link or code', 'Copy all of it, and paste it here.']
     : kind === 'link' ? ['Join with a link or code', 'Paste what a friend sent you.']
     : ['Nothing matches', commands ? 'Look for a command or a setting by its name.' : 'Look for a group, a channel, a person or a setting by its name.'];
-  return <div className="palette__empty" role={pasted || kind === 'invalid' ? 'alert' : 'status'}><strong>{title}</strong><p>{text}</p></div>;
+  return <div id={id} className="palette__empty" role={pasted || kind === 'invalid' ? 'alert' : 'status'}><strong>{title}</strong><p>{text}</p></div>;
 }

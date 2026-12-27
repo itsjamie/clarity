@@ -14,7 +14,9 @@ import { useRoomView } from './use-room-view';
 
 const PICTURE = { width: 1280, height: 720 };
 
-function Room({ log, inside = true, picture = true }: { log: ChatLog; inside?: boolean; picture?: boolean }) {
+function Room({ log, inside = true, picture = true, pinned = false }: {
+  log: ChatLog; inside?: boolean; picture?: boolean; pinned?: boolean;
+}) {
   const view = useRoomView({ chat: log, inside, picture });
   const [asking, setAsking] = useState(false);
   return (
@@ -26,6 +28,7 @@ function Room({ log, inside = true, picture = true }: { log: ChatLog; inside?: b
         actions={<Button onClick={() => setAsking(true)}>Close room</Button>}
         bar={{
           label: 'Sharing controls',
+          pinned,
           start: (
             <Popover label="Quality" trigger={(props) => <Button {...props}>Quality</Button>}>
               <input aria-label="Resolution" />
@@ -206,5 +209,38 @@ describe('the room frame', () => {
     open(1000, { touch: true });
     press(button('Chat'));
     expect(field()).not.toHaveFocus();
+  });
+
+  it('keeps controls available in theatre while a tap places a pointer instead of restoring them', () => {
+    vi.useFakeTimers();
+    try {
+      const { log, rerender, container } = open(390, { touch: true });
+      press(button('Theatre'));
+      button('Theatre').blur();
+      rerender(<Room log={log} pinned />);
+      act(() => { vi.advanceTimersByTime(4_000); });
+      expect(container.querySelector('.room')).not.toHaveAttribute('data-bar-hidden');
+      rerender(<Room log={log} />);
+      act(() => { vi.advanceTimersByTime(4_000); });
+      expect(container.querySelector('.room')).toHaveAttribute('data-bar-hidden');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('can reopen a dismissed chat on a phone after resizing and keeps the draft', () => {
+    open(1400, { touch: true });
+    fireEvent.change(field(), { target: { value: 'one more thing' } });
+    press(button('Chat'));
+    expect(panel()).toBeNull();
+    vi.stubGlobal('innerWidth', 390);
+    fireEvent.resize(window);
+    expect(panel()).toBeNull();
+    press(button('Chat'));
+    expect(field()).toHaveValue('one more thing');
+    expect(field()).not.toHaveFocus();
+    expect(button('Chat')).toHaveAttribute('aria-pressed', 'true');
+    press(button('Chat'));
+    expect(panel()).toBeNull();
   });
 });

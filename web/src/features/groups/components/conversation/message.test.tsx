@@ -21,12 +21,34 @@ it('keeps the focus in the editor until the edit is saved, and then returns to t
   socket.refuse('unavailable');
   await settled();
   expect(screen.getByText('Not saved. The server is busy. Try again in a moment.')).toBeVisible();
+  expect(editor()).toHaveAccessibleDescription('Not saved. The server is busy. Try again in a moment.');
   expect(editor()).toHaveFocus();
   fireEvent.keyDown(editor(), { key: 'Enter' });
   socket.page([{ ...typo, body: 'Hello', revision: 1 }]);
   await settled();
   expect(screen.queryByRole('textbox', { name: 'Edit message' })).toBeNull();
   expect(screen.getByRole('article')).toHaveFocus();
+});
+
+it('explains why an edit cannot be saved and leaves Escape to an input method', async () => {
+  const { socket } = await openGroups(group());
+  socket.page([message('m', { author: you, body: 'Hello' })]);
+  pick('Edit', within(article('Hello')).getByRole('button', { name: 'More actions' }));
+  const write = (value: string) => fireEvent.change(editor(), { target: { value } });
+  write(' ');
+  expect(button('Save')).toBeDisabled();
+  expect(editor()).toBeInvalid();
+  expect(editor()).toHaveAccessibleDescription('Enter a message or cancel the edit.');
+  write('x'.repeat(3073));
+  expect(editor()).toHaveAccessibleDescription('Too long by 1. Shorten it to save it.');
+  write('Control\u001b');
+  expect(editor()).toHaveAccessibleDescription('This message has characters that can’t be sent.');
+  write('Corrected');
+  expect(editor()).toBeValid();
+  expect(editor()).not.toHaveAccessibleDescription();
+  expect(button('Save')).toBeEnabled();
+  fireEvent.keyDown(editor(), { key: 'Escape', isComposing: true });
+  expect(editor()).toHaveFocus();
 });
 
 it('lets someone say something about a file, and leave it without words again', async () => {

@@ -178,7 +178,26 @@ test.describe('Clarity Share browser mesh', () => {
     await expect(quality).toBeFocused();
     await expect(header).toHaveCount(0);
     await chat.click();
-    await expect(page.getByPlaceholder('Message the room')).toBeFocused();
+    const message = page.getByPlaceholder('Message the room');
+    await expect(message).toBeFocused();
+    await test.step('the search palette keeps room shortcuts and Escape inside its own layer', async () => {
+      const palette = page.getByRole('dialog', { name: 'Search' });
+      await page.keyboard.press('Control+k');
+      await expect(palette.getByRole('combobox')).toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(palette.getByRole('button', { name: 'Cancel' })).toBeFocused();
+      await page.keyboard.press('t');
+      await page.keyboard.press('Control+k');
+      await expect(palette).toHaveCount(0);
+      await expect(header).toHaveCount(0);
+      await expect(message).toBeFocused();
+
+      await page.keyboard.press('Control+k');
+      await expect(palette.getByRole('combobox')).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(palette).toHaveCount(0);
+      await expect(message).toBeFocused();
+    });
     await page.keyboard.press('Escape');
     await expect(page.getByRole('log')).toHaveCount(0);
     await expect(chat).toBeFocused();
@@ -189,6 +208,51 @@ test.describe('Clarity Share browser mesh', () => {
     // Beside the picture the panel stays. Closing it there would take nothing out of the way.
     await page.keyboard.press('Escape');
     await expect(page.getByRole('log')).toBeVisible();
+  });
+
+  test('keeps joining and theatre controls accessible on short and narrow screens', async ({ browser, page, baseURL }) => {
+    await enableSyntheticCapture(page);
+    await openRoom(page, { askFirst: true });
+    const viewer = await browser.newPage({ hasTouch: true, viewport: { width: 568, height: 260 } });
+    try {
+      await viewer.goto(await viewerInvite(page, baseURL));
+      const join = viewer.getByRole('button', { name: 'Join room' });
+      await expect(join).toBeInViewport({ ratio: 1 });
+      await expect(join).toHaveAccessibleDescription(/network address/u);
+      await expect(viewer.getByText(/network address/u)).toBeInViewport({ ratio: 1 });
+      const name = 'Nora, from the design team';
+      await page.setViewportSize({ width: 320, height: 560 });
+      await askToJoin(viewer, name);
+      const who = joinRequests(page).getByText(name, { exact: true });
+      await expect(who).toBeInViewport({ ratio: 1 });
+      expect(await who.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+      await letIn(page, name);
+      await shareScreen(page);
+      await expectWatching(viewer);
+
+      await page.setViewportSize({ width: 390, height: 640 });
+      await page.getByRole('button', { name: 'Theatre' }).click();
+      // In a narrow theatre, Chat used to cover Quality.
+      await page.getByRole('button', { name: 'Quality' }).click();
+      await expect(page.getByRole('dialog', { name: 'Quality' })).toBeVisible();
+      await page.keyboard.press('Escape');
+      await page.getByRole('button', { name: 'Stop sharing' }).click({ trial: true });
+
+      await viewer.setViewportSize({ width: 320, height: 560 });
+      await viewer.getByRole('button', { name: 'Theatre' }).tap();
+      const pointer = viewer.getByRole('button', { name: 'Pointer' });
+      await pointer.tap();
+      await expect(pointer).toHaveAttribute('aria-pressed', 'true');
+      await viewer.getByRole('button', { name: 'Chat' }).tap();
+      await expect(viewer.getByPlaceholder('Message the room')).toBeInViewport({ ratio: 1 });
+      // The panel stays out of the way of both rows of touch controls.
+      await pointer.tap();
+      await expect(pointer).toHaveAttribute('aria-pressed', 'false');
+      await viewer.getByRole('button', { name: 'Leave room' }).tap();
+      await expect(viewer.getByRole('group', { name: 'Viewing controls' })).toHaveCount(0);
+    } finally {
+      await viewer.close();
+    }
   });
 
   test('defaults to public admission and connects an invited viewer without approval', async ({ browser, page, baseURL }) => {
@@ -234,6 +298,10 @@ test.describe('Clarity Share browser mesh', () => {
     await expect(joinRequests(page)).toHaveCount(0);
     const picture = viewer.page.getByRole('group', { name: 'Shared screen' });
     const video = picture.locator('video');
+    await picture.press('Enter');
+    await expect(picture).toHaveAttribute('data-mode', 'actual');
+    await picture.press('Space');
+    await expect(picture).toHaveAttribute('data-mode', 'fit');
     await video.click();
     await expect(picture).toHaveAttribute('data-mode', 'actual');
     await viewer.page.getByRole('button', { name: 'Chat' }).focus();
@@ -508,9 +576,12 @@ test.describe('Clarity Share browser mesh', () => {
     await toggle.click();
     await expect(composer).toHaveCount(0);
 
-    // A phone shows it under the stage from the start, also with the keyboard open.
+    // A phone shows it under the stage from the start and can hide it to make more room.
     await first.page.setViewportSize({ width: 390, height: 844 });
-    await expect(toggle).toHaveCount(0);
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    await toggle.click();
+    await expect(composer).toHaveCount(0);
+    await toggle.click();
     await expect(composer).toBeInViewport({ ratio: 1 });
     await expect(composer).toHaveValue('unsent');
     await first.page.setViewportSize({ width: 390, height: 440 });
@@ -524,6 +595,15 @@ test.describe('Clarity Share browser mesh', () => {
     await first.page.getByRole('button', { name: 'Theatre' }).click();
     await expect(composer).toHaveCount(0);
     await toggle.click();
+    await expect(composer).toHaveValue('unsent');
+    const move = first.page.getByRole('button', { name: 'Move panel' });
+    await move.press('ArrowDown');
+    await expect(first.page.getByRole('menuitem', { name: 'Top left' })).toBeFocused();
+    await first.page.keyboard.press('Enter');
+    await expect(move).toBeFocused();
+    const card = first.page.getByRole('complementary', { name: 'Room panel' });
+    await expect.poll(async () => (await card.boundingBox())!.x).toBeLessThan(16);
+    await expect.poll(async () => (await card.boundingBox())!.y).toBeLessThan(16);
     await expect(composer).toHaveValue('unsent');
     await first.page.getByRole('button', { name: 'Close panel' }).click();
     await first.page.getByRole('button', { name: 'Theatre' }).click();

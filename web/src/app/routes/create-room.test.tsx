@@ -79,13 +79,51 @@ it('lets in the friends you pick, all of them at once if you like', async () => 
   // A request that nobody answered yet makes no friend.
   expect(form().getAllByRole('checkbox').map(box => box.closest('label')!.textContent)).toEqual(['DDan', 'MMara']);
   expect(button('Create room')).toBeDisabled();
+  expect(button('Create room')).toHaveAccessibleDescription(/Choose at least one friend/);
   press(button('Select all'));
+  expect(button('Create room')).toHaveAccessibleDescription('Only the 2 selected friends can join.');
   press(form().getByRole('checkbox', { name: /Dan/ }));
   expect(button('Select all')).toBeVisible();
   fireEvent.change(form().getByLabelText('Viewer limit'), { target: { value: '2' } });
   press(button('Create room'));
   expect(asked()).toMatchObject({ accessPolicy: 'friendsOnly', allowedFriendCodes: [mara], maximumViewers: 2 });
   await settled();
+});
+
+it('never invites someone who has disappeared from the checklist', async () => {
+  const contacts = vi.spyOn(contactsStore, 'getSnapshot').mockReturnValue({
+    contacts: [contact(mara, 'Mara'), contact(dan, 'Dan')],
+  });
+  await open();
+  choose('Friends only');
+  press(form().getByRole('checkbox', { name: /Dan/ }));
+  contacts.mockReturnValue({ contacts: [contact(mara, 'Mara')] });
+  fireEvent.change(form().getByLabelText('Closes after'), { target: { value: '4' } });
+  expect(form().queryByRole('checkbox', { name: /Dan/ })).toBeNull();
+  expect(button('Create room')).toBeDisabled();
+  fireEvent.submit(button('Create room').closest('form')!);
+  expect(server).not.toHaveBeenCalled();
+  press(form().getByRole('checkbox', { name: /Mara/ }));
+  press(button('Create room'));
+  expect(asked()).toMatchObject({ accessPolicy: 'friendsOnly', allowedFriendCodes: [mara] });
+  await settled();
+});
+
+it('keeps the requested access and quality visible until the server answers, with Cancel available', async () => {
+  let answer!: (response: Response) => void;
+  server.mockImplementation(() => new Promise(resolve => { answer = resolve; }));
+  await open();
+  choose('Ask me first');
+  press(button('Create room'));
+  expect(form().getByRole('radio', { name: 'Anyone' })).toBeDisabled();
+  expect(form().getByRole('radio', { name: 'Ask me first' })).toBeChecked();
+  expect(form().getByRole('radio', { name: 'Motion' })).toBeDisabled();
+  expect(form().getByLabelText('Viewer limit')).toBeDisabled();
+  expect(button('Cancel')).toBeEnabled();
+  answer(new Response(JSON.stringify({ message: 'No room is free.' }), { status: 503 }));
+  expect(await form().findByRole('alert')).toHaveTextContent('No room is free.');
+  expect(form().getByRole('radio', { name: 'Anyone' })).toBeEnabled();
+  expect(form().getByLabelText('Viewer limit')).toBeEnabled();
 });
 
 it('says that nobody could join a room for friends without any', async () => {
@@ -135,8 +173,12 @@ it('is not offered on a phone, and explains itself where someone finds it anyway
   await openAt('/');
   expect(screen.queryByRole('button', { name: 'Create a room' })).toBeNull();
   fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true });
+  expect(screen.queryByRole('option', { name: /Create a room/ })).toBeNull();
+  expect(screen.getByRole('option', { selected: true })).toHaveAccessibleName('Join with a link or code');
   fireEvent.change(screen.getByRole('combobox', { name: 'Search' }), { target: { value: 'create a room' } });
-  press(screen.getByRole('option', { name: /Create a room/ }));
+  const help = screen.getByRole('option', { name: /Create a room/ });
+  expect(within(help).getByText('Requires a computer')).toBeVisible();
+  press(help);
   expect(form().getByText('Phones and tablets can watch a room, but can’t share their screen. Create the room on a computer.')).toBeVisible();
   expect(form().queryByRole('button', { name: 'Create room' })).toBeNull();
   press(button('Close'));

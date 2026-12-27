@@ -16,6 +16,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 /// Where the page starts: right of the rail and the sidebar, below the title bar and the header.
 const PAGE: Pos2 = pos2(304.0, 92.0);
 const PANEL: f32 = 300.0;
+const MINIMUM: Vec2 = vec2(940.0, 480.0);
 const COMPOSER: &str = "Message the room";
 /// The button that opens the panel.
 const OPENER: &str = "Chat and people";
@@ -255,7 +256,7 @@ const HOST_BAR: &str = "Pause, Change source, Pointers, Sound, Quality, Stop sha
 fn every_state_of_your_room_says_one_thing_and_offers_what_applies() {
     let asked = format!("Decline Priya, Let in Priya, {HOST_BAR}");
     let kept = format!("Dismiss, {HOST_BAR}");
-    let many = format!("Show, {HOST_BAR}");
+    let many = format!("Show who wants to join, {HOST_BAR}");
     let live = "Sharing Display 1";
     // The state in the header, whether it is live, the message on the stage, and what to do there.
     let states: [(&str, &str, bool, &str, &str); 21] = [
@@ -546,6 +547,7 @@ fn every_state_of_a_watched_room_says_one_thing_and_offers_what_applies() {
 #[test]
 fn everything_fits_at_every_size() {
     let sizes = [
+        MINIMUM,
         SMALL,
         vec2(1099.0, 620.0),
         vec2(1100.0, 620.0),
@@ -1263,6 +1265,12 @@ fn a_screen_reader_hears_who_is_at_the_door_before_the_answers() {
         let row = [asks, "Decline Priya", "Let in Priya"];
         let at = row.map(|name| names.iter().position(|seen| *seen == name));
         assert!(at[0].is_some() && at.is_sorted(), "{names:?}");
+        for button in &row[1..] {
+            assert_eq!(
+                bench.get(button).description.as_deref(),
+                Some(crate::room::Caller::UNKNOWN)
+            );
+        }
     };
     order(&bench, "Priya wants to join");
     bench.theatre(true);
@@ -1429,20 +1437,56 @@ fn the_keyboard_goes_on_to_the_next_person_and_then_back_to_the_room() {
 }
 
 #[test]
+fn the_keyboard_reaches_every_answer_in_a_long_list_of_requests() {
+    let mut bench = window(MINIMUM);
+    let mut told = bench.host("requests");
+    let open = "Show who wants to join";
+    let close = "Hide who wants to join";
+    assert_eq!(bench.get(open).expanded, Some(false));
+    bench.focus(open);
+    bench.press(Key::Enter);
+    assert_eq!(bench.focused(), close);
+    assert_eq!(bench.get(close).expanded, Some(true));
+    assert_eq!(
+        bench.get("Let in Tom").description.as_deref(),
+        Some("clr-Q7F2-XKLM"),
+        "someone with a code who isn't a friend"
+    );
+    for who in ["Priya", "Tom", "Noor", "Ivan", "Lena"] {
+        for action in ["Decline", "Let in"] {
+            bench.press(Key::Tab);
+            let name = format!("{action} {who}");
+            assert_eq!(bench.focused(), name);
+            bench.wait(0.3);
+            bench.settle();
+            let button = bench.get(&name);
+            assert!(
+                button.visible.expand(0.5).contains_rect(button.rect),
+                "{button:?}"
+            );
+        }
+    }
+    bench.press(Key::Enter);
+    assert!(matches!(told.try_recv(), Ok(PresenterCommand::ApproveViewer(id)) if id == "p4"));
+    assert!(told.try_recv().is_err());
+    assert_eq!(bench.focused(), "Let in Ivan");
+}
+
+#[test]
 fn many_requests_take_one_line_until_they_are_wanted() {
     let mut bench = window(SMALL);
     let mut told = bench.host("requests");
     assert!(bench.has("5 people want to join"));
     assert!(!bench.has("Let in Priya"));
     let closed = bench.pictures()[0];
-    bench.choose("Show");
+    bench.choose("Show who wants to join");
     assert!(bench.has("Let in Priya"));
     let open = bench.pictures()[0];
     assert!(open.height() > 150.0, "the picture stays worth looking at");
     assert!(open.height() < closed.height());
     bench.choose("Decline Priya");
     assert!(matches!(told.try_recv(), Ok(PresenterCommand::RejectViewer(id)) if id == "p0"));
-    bench.choose("Hide");
+    bench.choose("Hide who wants to join");
     assert!(!bench.has("Let in Tom"));
 }
 
@@ -1521,6 +1565,96 @@ fn people_go_by_the_name_they_have_in_this_app() {
         };
         assert!(listed("Mara Kovács"), "{tab}");
         assert!(!listed("Your boss"), "{tab}");
+    }
+}
+
+#[test]
+fn answering_two_people_with_the_same_name_distinguishes_a_friend_from_a_guest() {
+    let mut bench = window(MINIMUM);
+    let mut told = bench.host("alone");
+    for (peer_id, code) in [("friend", Some(Person::Mara.code())), ("guest", None)] {
+        bench
+            .hosting()
+            .on(HostEvent::JoinRequested(state::JoinRequest {
+                peer_id: peer_id.into(),
+                name: Some("Mara Kovács".into()),
+                friend_code: code,
+            }));
+    }
+    bench.settle();
+    let warning = "Anyone with the link can ask, under any name.";
+    for action in ["Let in Mara Kovács", "Decline Mara Kovács"] {
+        let mut answers: Vec<_> = bench.seen().filter(|seen| seen.name == action).collect();
+        answers.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+        assert_eq!(answers.len(), 2);
+        assert_eq!(
+            answers[0].description,
+            Some(format!("Friend, {}", Person::Mara.code()))
+        );
+        assert_eq!(answers[1].description.as_deref(), Some(warning));
+    }
+    assert!(bench.paints("Unverified"));
+    bench.assert_tidy("a friend and a guest at the door");
+    for _ in 0..60 {
+        bench.press(Key::Tab);
+        if bench.focused() == "Decline Mara Kovács" && bench.paints(warning) {
+            break;
+        }
+    }
+    assert_eq!(bench.focused(), "Decline Mara Kovács");
+    assert!(bench.paints(warning));
+    bench.press(Key::Enter);
+    assert!(matches!(told.try_recv(), Ok(PresenterCommand::RejectViewer(id)) if id == "guest"));
+    assert!(told.try_recv().is_err());
+}
+
+#[test]
+fn admission_actions_identify_same_named_friends_and_pending_contacts_in_the_room_and_on_home() {
+    let mut bench = window(NORMAL);
+    bench.host("alone");
+    let first = Person::Mara.code();
+    let second = Person::Priya.code();
+    let pending = Person::Dan.code();
+    let store = &mut bench.state().store;
+    let own = store.identity.as_ref().unwrap().friend_code();
+    store.contacts.rename(&first, "Mara");
+    store.contacts.rename(&second, "Mara");
+    store.contacts.add(&pending, "Mara", &own).unwrap();
+    for (index, code) in [&first, &second, &pending].into_iter().enumerate() {
+        bench
+            .hosting()
+            .on(HostEvent::JoinRequested(state::JoinRequest {
+                peer_id: format!("p{index}"),
+                name: Some("Mara".into()),
+                friend_code: Some(code.clone()),
+            }));
+    }
+    let expected = [
+        format!("Friend, {first}"),
+        format!("Friend, {second}"),
+        pending,
+    ];
+    for screen in [Screen::Room, Screen::Home] {
+        bench.state().go(screen);
+        bench.settle();
+        for action in ["Let in Mara", "Decline Mara"] {
+            let descriptions: Vec<_> = bench
+                .seen()
+                .filter(|seen| seen.name == action)
+                .map(|seen| seen.description.as_deref().unwrap())
+                .collect();
+            assert_eq!(
+                descriptions.len(),
+                expected.len(),
+                "{action}: {descriptions:?}"
+            );
+            for detail in &expected {
+                assert!(
+                    descriptions.contains(&detail.as_str()),
+                    "{action}: {descriptions:?}"
+                );
+            }
+        }
     }
 }
 
@@ -2604,7 +2738,7 @@ mod picker {
 
     #[test]
     fn the_keyboard_opens_it_and_leaves_without_a_capture() {
-        let mut bench = window(SMALL);
+        let mut bench = window(MINIMUM);
         let mut told = bench.host("idle");
         for _ in 0..60 {
             if bench.focused() == "Share screen" {
@@ -2620,12 +2754,23 @@ mod picker {
         }
         assert!(!bench.get("Start sharing").enabled, "nothing is chosen yet");
         let screen = "Display 2, 1920 × 1080 · 60 Hz";
-        while bench.focused() != screen {
+        for _ in 0..30 {
+            if bench.focused() == screen {
+                break;
+            }
             bench.key(Key::Tab);
         }
+        assert_eq!(bench.focused(), screen);
         bench.press(Key::Enter);
         assert_eq!(bench.get(screen).on, Some(true));
         assert_eq!(bench.focused(), "Start sharing");
+        for name in ["Start sharing", screen] {
+            let item = bench.get(name);
+            assert!(
+                item.visible.expand(0.5).contains_rect(item.rect),
+                "{name}: {item:?}"
+            );
+        }
         bench.press(Key::Escape);
         assert!(bench.state().overlay.is_none());
         let share = bench.hosting().open().expect("open").share;

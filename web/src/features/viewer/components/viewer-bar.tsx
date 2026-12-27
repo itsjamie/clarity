@@ -51,7 +51,10 @@ export function PictureControls({ sound, onSound, framing, onFraming, pointing, 
             onChange={(zoom) => onFraming({ kind: 'zoomed', zoom: zoom / 100 })}
           />
         )}
-        <p className="room-note">{(touch ? TOUCH_HINTS : HINTS)[framing.kind]}</p>
+        <p className="room-note">
+          {pointing ? 'Pointer is on. Choose a size here, or turn off Pointer to interact with the picture.'
+            : (touch ? TOUCH_HINTS : HINTS)[framing.kind]}
+        </p>
       </Popover>
       <BarButton
         icon="pointer"
@@ -76,9 +79,9 @@ function sizeName(framing: Framing): string {
 }
 
 const HINTS: Record<Framing['kind'], string> = {
-  fit: 'Click the screen for its actual size. Click again or press F to go back.',
-  fill: 'Cuts off the edges. Click the screen for its actual size, or press F to fit.',
-  actual: 'Scroll or use the arrow keys to move. Click the screen to go back, or press F to fit.',
+  fit: 'Click the screen or use Enter for actual size. Click again or press F to fit.',
+  fill: 'Crops the edges. Click the screen or use Enter for actual size, or press F to fit.',
+  actual: 'Use the arrow keys to move. Click the screen or use Enter to go back, or press F to fit.',
 };
 
 /** A finger on the picture shows and hides the controls. */

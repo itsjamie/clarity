@@ -34,6 +34,7 @@ export function SharingControls({ session, state }: BarProps) {
           <BarButton
             icon="pointer"
             label="Pointers"
+            note="Let viewers point and draw on the shared screen for everyone to see."
             pressed={pointer.kind !== 'disabled'}
             onClick={() => session.togglePointers()}
           />

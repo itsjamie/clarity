@@ -3,6 +3,7 @@ import { presenceStore } from '@/lib/presence/presence-service';
 import { openGroups, pick, settled } from '@/testing/app';
 import { call, crew, crewMembers as members, devices, grant, inCall, join, lounge, panel, person, screenOf, shared, sidebar, stubPlayback, tell } from '@/testing/call';
 import { dan, GroupsSocket, mara, member, stubServer, you } from '@/testing/groups-server';
+import { allowScreenSharing } from '@/testing/media';
 import { press } from '@/testing/press';
 import { audio } from '@/testing/voice';
 
@@ -439,6 +440,51 @@ it('asks before it creates a room, and keeps the form while you stay in the call
   expect(audio.stop).toHaveBeenCalledOnce();
   const [, request] = server.mock.calls[0] as [string, { body: string }];
   expect(JSON.parse(request.body)).toMatchObject({ accessPolicy: 'approvalRequired' });
+  expect(await form.findByText('No room is free.')).toBeVisible();
+});
+
+it.each([
+  ['the only selected friend', false],
+  ['one of two selected friends', true],
+])('stays in the call when another tab removes %s during confirmation', async (_, both) => {
+  allowScreenSharing();
+  const server = vi.fn().mockResolvedValue(new Response(JSON.stringify({ message: 'No room is free.' }), { status: 503 }));
+  vi.stubGlobal('fetch', server);
+  const fromOtherTab = (...codes: string[]) => {
+    const key = 'clarity:contacts';
+    localStorage.setItem(key, JSON.stringify(codes.map(code => ({
+      code, name: code === mara ? 'Mara' : 'Dan', addedAt: 1, confirmed: true,
+    }))));
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key, storageArea: localStorage })); });
+  };
+  onTestFinished(() => fromOtherTab());
+  fromOtherTab(mara, dan);
+  const { socket } = await inCall();
+  press(screen.getByRole('link', { name: 'Home' }));
+  await settled();
+  press(button('Create a room'));
+  const form = within(screen.getByRole('dialog', { name: 'Create a room' }));
+  press(form.getByRole('radio', { name: 'Friends only' }));
+  press(both ? form.getByRole('button', { name: 'Select all' }) : form.getByRole('checkbox', { name: /Dan/ }));
+  press(form.getByRole('button', { name: 'Create room' }));
+  fromOtherTab(mara);
+  press(button('Leave and open room'));
+  expect(audio.stop).not.toHaveBeenCalled();
+  expect(socket.commands).not.toContainEqual({ type: 'leaveVoice' });
+  expect(server).not.toHaveBeenCalled();
+  expect(form.getByRole('alert')).toHaveTextContent('Your friends list changed. Review who can join and try again.');
+  expect(form.queryByRole('checkbox', { name: /Dan/ })).toBeNull();
+  const remaining = form.getByRole('checkbox', { name: /Mara/ });
+  if (both) expect(remaining).toBeChecked();
+  else {
+    expect(form.getByRole('button', { name: 'Create room' })).toBeDisabled();
+    press(remaining);
+  }
+  press(form.getByRole('button', { name: 'Create room' }));
+  press(button('Leave and open room'));
+  expect(audio.stop).toHaveBeenCalledOnce();
+  const [, request] = server.mock.calls[0] as [string, { body: string }];
+  expect(JSON.parse(request.body)).toMatchObject({ accessPolicy: 'friendsOnly', allowedFriendCodes: [mara] });
   expect(await form.findByText('No room is free.')).toBeVisible();
 });
 

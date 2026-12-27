@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { TextArea } from '@/components/ui/field';
 import type { ChannelMessage } from '@/generated/protocol';
@@ -43,6 +43,11 @@ export function MessageEditor({ at, editor, original, names, focus, onDone }: Me
   const wordless = wordsOfFile(original);
   const failure = editor.kind === 'editing' ? editor.failure : undefined;
   const over = excess(body);
+  const valid = validMessage(body);
+  const note = useId();
+  const problem = !body.trim() ? 'Enter a message or cancel the edit.'
+    : !valid ? 'This message has characters that can’t be sent.'
+      : failure && 'Not saved. ' + explain({ type: 'editMessage' }, failure);
   useEffect(() => {
     const field = input.current;
     if (!focus || !field) return;
@@ -52,7 +57,7 @@ export function MessageEditor({ at, editor, original, names, focus, onDone }: Me
   }, [focus]);
   const cancel = () => session.draft(at, { kind: 'editor', event: { kind: 'cancel' } });
   const save = () => {
-    if (saving || !validMessage(body)) return;
+    if (saving || !valid) return;
     if (body === original.body) return cancel();
     session.saveEdit(at);
   };
@@ -62,6 +67,7 @@ export function MessageEditor({ at, editor, original, names, focus, onDone }: Me
       save();
     }}>
       <TextArea ref={input} autoGrow aria-label="Edit message" placeholder={wordless && 'Say something about this file'} value={typed} readOnly={saving}
+        aria-invalid={!valid || undefined} aria-describedby={over || problem ? note : undefined}
         onChange={({ target: { value } }) => session.draft(at, { kind: 'editor', event: {
           kind: 'input', typed: value, body: wordless && !value.trim() ? wordless : coded(value, names),
         } })}
@@ -76,10 +82,10 @@ export function MessageEditor({ at, editor, original, names, focus, onDone }: Me
           }
         }} />
       <div className="actions">
-        <Button type="submit" size="sm" variant="primary" busy={saving} disabled={!validMessage(body)}>Save</Button>
+        <Button type="submit" size="sm" variant="primary" busy={saving} disabled={!valid}>Save</Button>
         <Button size="sm" disabled={saving} onClick={cancel}>Cancel</Button>
-        {over ? <span className="message-editor__note"><span role="alert">Too long</span> by {over}. Shorten it to save it.</span>
-          : failure && <span className="message-editor__note" role="alert">Not saved. {explain({ type: 'editMessage' }, failure)}</span>}
+        {over ? <span id={note} className="message-editor__note"><span role="alert">Too long</span> by {over}. Shorten it to save it.</span>
+          : problem && <span id={note} className="message-editor__note" role="alert">{problem}</span>}
       </div>
     </form>
   );

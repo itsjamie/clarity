@@ -480,7 +480,6 @@ pub struct MenuItem<'a> {
     checked: Option<bool>,
     danger: bool,
     enabled: bool,
-    role: Option<accesskit::Role>,
     caption: Option<&'a str>,
 }
 
@@ -492,7 +491,6 @@ impl<'a> MenuItem<'a> {
             checked: None,
             danger: false,
             enabled: true,
-            role: None,
             caption: None,
         }
     }
@@ -522,11 +520,6 @@ impl<'a> MenuItem<'a> {
     /// Quiet text at the end: a shortcut or a detail.
     pub fn caption(mut self, caption: &'a str) -> Self {
         self.caption = Some(caption);
-        self
-    }
-
-    pub(super) fn role(mut self, role: accesskit::Role) -> Self {
-        self.role = Some(role);
         self
     }
 
@@ -561,11 +554,11 @@ impl<'a> MenuItem<'a> {
             None => WidgetInfo::labeled(WidgetType::Button, enabled, self.label),
         });
         paint::describe(&response, |node| {
-            node.set_role(self.role.unwrap_or(if self.checked.is_some() {
+            node.set_role(if self.checked.is_some() {
                 accesskit::Role::MenuItemCheckBox
             } else {
                 accesskit::Role::MenuItem
-            }));
+            });
             if let Some(caption) = self.caption {
                 node.set_description(caption);
             }

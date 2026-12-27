@@ -26,6 +26,74 @@ import { randomUUID } from 'node:crypto';
 test.skip(process.env.CLARITY_TEST_GROUPS !== '1', 'Requires an isolated groups database');
 test.use({ video: 'off', trace: 'off' });
 
+test('a keyboard can skip the sidebar and return from search without losing its place', async ({ page }) => {
+  await openCreator(page);
+  await page.goto('/settings/privacy');
+  const skip = page.getByRole('button', { name: 'Skip to content' });
+  await skip.focus();
+  await expect(skip).toBeInViewport();
+  await page.keyboard.press('Enter');
+  const main = page.getByRole('main');
+  await expect(main).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(main.locator(':focus')).toHaveCount(1);
+  const search = page.getByRole('button', { name: 'Search', exact: true });
+  await search.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('combobox', { name: 'Search' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(search).toBeFocused();
+});
+
+test('the smallest phone can get started without opening the keyboard or sharing a screen', async ({ browser, baseURL }) => {
+  const phone = await browser.newPage({ baseURL, isMobile: true, hasTouch: true, viewport: { width: 320, height: 640 },
+    userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/125.0.0.0 Mobile Safari/537.36' });
+  try {
+    await phone.goto('/onboarding');
+    const name = phone.getByLabel('Your name');
+    await expect(name).toBeInViewport();
+    await expect(name).not.toBeFocused();
+    for (const entry of ['Continue as guest', 'Link this browser']) {
+      const link = phone.getByRole('link', { name: entry });
+      await expect(link).toBeInViewport();
+      // The link's pseudo-element extends over the icon and caption.
+      expect(await link.evaluate(element => {
+        const row = element.closest('.ui-nav-row')!.getBoundingClientRect();
+        const middle = row.y + row.height / 2;
+        return [-21.5, 21.5].every(offset => element.contains(document.elementFromPoint(row.x + 20, middle + offset)));
+      })).toBe(true);
+    }
+    await name.fill('Rowan');
+    await phone.getByRole('button', { name: 'Continue', exact: true }).tap();
+    const copy = phone.getByRole('button', { name: 'Copy friend code' });
+    await expect(copy).toBeVisible();
+    await phone.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+    expect(await copy.locator('.ui-button__label').evaluate(label => label.scrollWidth <= label.clientWidth)).toBe(true);
+    await phone.getByRole('button', { name: 'Go to Home' }).tap();
+    const navigation = tabs(phone);
+    await expect(navigation).toBeInViewport();
+    expect(await navigation.evaluate(bar => Array.from(bar.children).every(tab => {
+      const bounds = tab.getBoundingClientRect();
+      return Array.from(tab.children).every(child => {
+        const rect = child.getBoundingClientRect();
+        return rect.left >= bounds.left && rect.right <= bounds.right;
+      });
+    }))).toBe(true);
+    await phone.addStyleTag({ content: 'html { font-size: 100% !important; }' });
+    await expect(phone.getByRole('button', { name: 'Join with a link or code' })).toBeInViewport();
+    await expect(phone.getByRole('button', { name: 'Create a room' })).toHaveCount(0);
+    await expect(phone.getByRole('button', { name: 'Add a friend' })).toBeInViewport();
+    expect(await phone.locator('main').evaluate(main => main.scrollWidth <= main.clientWidth)).toBe(true);
+    await phone.getByRole('button', { name: 'Search', exact: true }).tap();
+    await expect(phone.getByRole('option', { selected: true })).toHaveAccessibleName('Join with a link or code');
+    await expect(phone.getByRole('option', { name: /Create a room/ })).toHaveCount(0);
+    await phone.getByRole('combobox', { name: 'Search' }).fill('Create a room');
+    await expect(phone.getByRole('option', { name: 'Create a room Requires a computer' })).toBeVisible();
+  } finally {
+    await phone.close();
+  }
+});
+
 test('misplaced room links stay out of group commands and searched codes wait for review', async ({ page }) => {
   await openCreator(page);
   await openAddGroup(page);
@@ -43,8 +111,12 @@ test('misplaced room links stay out of group commands and searched codes wait fo
   await expect(invitationReview(page).getByRole('heading', { name: 'This invitation no longer works' })).toBeVisible();
   await expect(page).toHaveURL('/groups');
   await page.reload();
-  await expect(field).toHaveValue('');
+  // This test account may already have a group. On reload that group's
+  // conversation then takes the place of the empty Add a group page.
+  await expect(field.or(page.getByRole('region', { name: /^Messages in /u }))).toBeVisible();
   await expect(invitationReview(page)).toHaveCount(0);
+  await openAddGroup(page);
+  await expect(field).toHaveValue('');
 });
 
 test('search opens a channel, and Home and a room return to it', async ({ page }) => {
@@ -159,6 +231,11 @@ test('touch search opens the right general and keeps Send above a visual keyboar
     await link.fill('bad link');
     await link.press('Enter');
     await expect(dialog.getByRole('alert')).toBeVisible();
+    await expect(link).toHaveAttribute('aria-invalid', 'true');
+    await dialog.getByRole('button', { name: 'Clear link or code' }).tap();
+    await expect(link).toBeFocused();
+    await expect(link).toHaveValue('');
+    await expect(dialog.getByRole('alert')).toHaveCount(0);
     await phone.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);
     await page.getByRole('button', { name: 'Search', exact: true }).tap();
@@ -166,6 +243,16 @@ test('touch search opens the right general and keeps Send above a visual keyboar
     await expect(search).toBeFocused();
     await dialog.getByRole('option', { name: 'Join with a link or code' }).tap();
     await expect(link).toBeFocused();
+    await dialog.getByRole('button', { name: 'Back to search' }).tap();
+    await expect(search).toBeFocused();
+    await search.fill('No such channel');
+    await dialog.getByRole('button', { name: 'Clear search' }).tap();
+    await expect(search).toHaveValue('');
+    await expect(search).toBeFocused();
+    await dialog.getByRole('button', { name: 'Cancel' }).tap();
+    await expect(dialog).toHaveCount(0);
+    await page.getByRole('button', { name: 'Search', exact: true }).tap();
+    await dialog.getByRole('option', { name: 'Join with a link or code' }).tap();
     await phone.keyboard.press('Escape');
     await expect(search).toBeFocused();
     await search.fill('#general');

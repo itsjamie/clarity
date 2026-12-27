@@ -10,10 +10,10 @@ const person = (name: string): PeerSnapshot => ({
   joinedAt: '2026-01-01T00:00:00Z', friendCode: null,
 });
 
-function page(names: string[], more: { full?: boolean; connected?: boolean; answered?: string[] } = {}) {
+function page(people: (string | PeerSnapshot)[], more: { full?: boolean; connected?: boolean; answered?: string[] } = {}) {
   return (
     <JoinRequests
-      people={names.map(person)}
+      people={people.map(entry => typeof entry === 'string' ? person(entry) : entry)}
       full={more.full ?? false}
       connected={more.connected ?? true}
       answered={new Set(more.answered)}
@@ -36,6 +36,17 @@ describe('people who want to join', () => {
     expect(rows()).toHaveLength(3);
     expect(within(rows()[0]!).getAllByRole('button').map((button) => button.textContent)).toEqual(['Decline', 'Let in']);
     expect(screen.queryByText(/are waiting/u)).toBeNull();
+  });
+
+  it('distinguishes people with the same name on both admission controls', () => {
+    const known = { ...person('June'), peerId: 'known', friendCode: 'clr-ABCD-EFGH' };
+    render(page(['June', known]));
+    const [guest, member] = rows();
+    expect(within(guest!).getByText(/Unverified/)).toBeVisible();
+    for (const action of ['Decline June', 'Let in June']) {
+      expect(within(guest!).getByRole('button', { name: action })).toHaveAccessibleDescription(/Unverified.*any name/);
+      expect(within(member!).getByRole('button', { name: action })).toHaveAccessibleDescription('Friend code clr-ABCD-EFGH');
+    }
   });
 
   it('puts more than three into one line, with a list on request', () => {

@@ -159,10 +159,15 @@ pub fn passed_going_back<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -
 pub fn moves_to<T: Copy>(ui: &Ui, keys: &[(Key, T)]) -> Option<T> {
     let pressed = |key: Key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
     let (_, to) = keys.iter().find(|(key, _)| pressed(*key))?;
-    layer::with(ui.ctx(), |stack, _| stack.keep_arrows());
-    // egui looks in that direction by itself, too.
-    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    keep_arrows(ui);
     Some(*to)
+}
+
+/// A control took an arrow key. Both the current layer and egui may already have queued
+/// a focus move, even on the first key after Tab.
+pub(super) fn keep_arrows(ui: &Ui) {
+    layer::with(ui.ctx(), |stack, _| stack.keep_arrows());
+    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
 }
 
 /// Whether Tab does not stop at what is drawn here.

@@ -97,6 +97,7 @@ it('goes out although what it answers is gone, so Send always closes the microph
   socket.push({ ...crew, channels: [{ ...general!, unread: 1 }, ...others] });
   socket.page([]);
   expect(screen.getByText('The message you’re answering changed or is gone.')).toBeVisible();
+  expect(recorder()).toHaveAccessibleDescription(/Sending will post your recording on its own\./u);
   press(button('Send'));
   await wait(200);
   expect(microphone.listens).toBe(false);
