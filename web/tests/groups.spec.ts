@@ -2962,8 +2962,10 @@ test('ten profiles exchange audio and watch simultaneous shares after the first 
     await leaveCall(page);
     await expect.poll(() => liveMics(page)).toBe(0);
     await expect.poll(() => liveDisplayTracks(page)).toBe(0);
+    // Capture stops locally before the viewer learns of the departure.
+    // Once the viewer removes the video, its window must close on its own.
+    await expect(screenFrom(viewer, firstAccount)).toHaveCount(0, { timeout: 12_000 });
     if (pip) await expectInline();
-    await expect(screenFrom(viewer, firstAccount)).toHaveCount(0);
     await decodedScreen(viewer, secondAccount, 1);
     await stopShare(second);
     await expect.poll(() => liveDisplayTracks(second)).toBe(0);
