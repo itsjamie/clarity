@@ -23,7 +23,7 @@ jobs:
           toolchain: 1.96.0
           components: rustfmt, clippy
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 11.9.0
 

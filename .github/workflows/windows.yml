@@ -42,7 +42,7 @@ jobs:
           "$root\bin" >> $env:GITHUB_PATH
           "GSTREAMER_1_0_ROOT_MSVC_X86_64=$root" >> $env:GITHUB_ENV
           "PKG_CONFIG_PATH=$root\lib\pkgconfig" >> $env:GITHUB_ENV
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 11.9.0
       - uses: actions/setup-node@v7
@@ -224,7 +224,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 11.9.0
       - uses: actions/setup-node@v7
