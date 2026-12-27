@@ -232,14 +232,9 @@ impl Groups {
                 .as_ref()
                 .filter(|c| c.group == group.id && c.channel == channel.id);
             let mine = call.is_some();
-            let shown = mine
-                && matches!(
-                    self.place(),
-                    Some(Place::Group {
-                        pane: Pane::Call,
-                        ..
-                    })
-                );
+            let shown = matches!(self.place(), Some(Place::Group {
+                group: id, pane: Pane::Voice(selected),
+            }) if *id == group.id && *selected == channel.id);
             let joins = self.can_join_call(&group.id, &channel.id);
             let row = NavRow::new(&channel.name)
                 .id_salt(&channel.id)

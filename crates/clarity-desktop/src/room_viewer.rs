@@ -162,9 +162,11 @@ fn tools<'a>(state: &AppState, who: &'a str) -> Option<Tools<'a>> {
         saving: state.room.data_saver.on,
         reduced: false,
         readout,
-        // The system draws native video below the window of the app.
-        pops_out: !view.native_video,
-        home: "the room",
+        home: if view.native_video {
+            screen_tools::Home::NativeRoom
+        } else {
+            screen_tools::Home::Room
+        },
         stop: (Icon::Leave, LEAVE),
     })
 }
@@ -173,11 +175,18 @@ fn does(state: &mut AppState, act: screen_tools::Act) {
     use screen_tools::Act;
     match act {
         Act::FullScreen => state.room.place(Move::FullScreen),
-        Act::PopOut => {
+        Act::PopOut | Act::PictureInPicture => {
             let pixels = state.session.watching().and_then(ViewerView::pixels);
             let ratio = pixels.map_or(16.0 / 9.0, |(width, height)| width as f32 / height as f32);
             let ratio = ratio.clamp(0.25, 4.0);
-            state.room.place(Move::PopOut { ratio });
+            state.room.place(if act == Act::PictureInPicture {
+                Move::PictureInPicture {
+                    ratio,
+                    corner: egui::Align2::RIGHT_BOTTOM,
+                }
+            } else {
+                Move::PopOut { ratio }
+            });
         }
         Act::BringBack => {
             state.room.place(Move::Back);

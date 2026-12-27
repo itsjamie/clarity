@@ -8,24 +8,6 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub const IDENTITY_CONTEXT_GROUPS: &str = "groups";
-
-/// An opt-in text frame on the native voice proxy, sent only to the screen
-/// publisher. These are connection-local media IDs, never names or codes.
-/// The video ID makes a delayed update harmless after a new publication.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScreenAudience {
-    pub video: String,
-    pub viewers: Vec<String>,
-}
-
-impl std::fmt::Debug for ScreenAudience {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ScreenAudience")
-            .field("count", &self.viewers.len())
-            .finish()
-    }
-}
-
 pub const MIN_GROUP_INVITE_TTL_SECONDS: u32 = 60;
 pub const MAX_GROUP_INVITE_TTL_SECONDS: u32 = 604_800;
 pub const MAX_GROUP_NAME_CHARS: usize = 48;
@@ -743,6 +725,22 @@ pub enum GroupReply {
         ice: crate::IceConfiguration,
     },
     VoiceJoined {
+        // Separate one-use credential for the media routing socket. Missing on older servers.
+        #[serde(
+            rename = "peerTicket",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[ts(optional)]
+        peer_ticket: Option<String>,
+        // Previous clients claim the same grant on the screen control socket instead.
+        #[serde(
+            rename = "screenTicket",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[ts(optional)]
+        screen_ticket: Option<String>,
         #[serde(
             rename = "serverTimestamp",
             default,

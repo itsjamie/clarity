@@ -393,7 +393,7 @@ fn the_screen_audience_reports_watchers_instead_of_everybody_in_the_call() {
         assert!(bench.has("Viewer list unavailable on this server."));
         bench.key(Key::Escape);
         let update = |viewers| {
-            VoiceEvent::Audience(clarity_protocol::ScreenAudience {
+            VoiceEvent::Audience(clarity_client::voice::ScreenAudience {
                 video: "my-video".into(),
                 viewers,
             })

@@ -12,7 +12,7 @@ export function WatchButton({ offer: { instead }, onWatch, align, variant, ...lo
   const { nameOf } = useGroups();
   if (instead.length === 0) return <Button {...look} variant={variant} onClick={() => onWatch()} />;
   return <Menu align={align} trigger={props => <Button {...props} {...look} />}>
-    <MenuGroup label="Two at a time is the most. Watch it instead of:">
+    <MenuGroup label="You're watching four screens. Choose one to replace.">
       {instead.map(({ id, name }) => <MenuItem key={id} icon="eye-off" onSelect={() => onWatch(id)}>{nameOf(name)}</MenuItem>)}
     </MenuGroup>
   </Menu>;

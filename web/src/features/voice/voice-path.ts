@@ -2,7 +2,7 @@ import { classifyCandidatePair, type BrowserRtcReport } from '@/lib/webrtc/candi
 
 export type VoicePath = 'direct' | 'relay' | 'mixed' | 'unknown' | 'interrupted';
 
-// Report only selected paths to the SFU. Never store addresses, candidate
+// Report only selected paths carrying media. Never store addresses, candidate
 // IDs or the underlying RTC stats in a view, telemetry event or log.
 export function voicePath(reports: RTCStatsReport[], states: RTCPeerConnectionState[] = []): VoicePath {
   // A selected pair can remain in the report after UDP stops working.

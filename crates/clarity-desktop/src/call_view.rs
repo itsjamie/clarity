@@ -6,7 +6,7 @@ use super::{
     call_stage::Stage,
 };
 use crate::{
-    groups::{CallEnd, CallSide, EndReason, Groups, Intent, ROOMY, place::Pane},
+    groups::{CallEnd, CallSide, EndReason, Groups, Intent, ROOMY},
     icons::{self, Icon},
     names::Names,
     page::{page_header, side_panel},
@@ -67,10 +67,7 @@ impl Groups {
         group: &GroupSnapshot,
         call: &CallModel,
     ) -> Option<CallAct> {
-        let chat = match self.places.landing(group) {
-            Pane::Conversation(id) => group.channels.iter().find(|c| c.id == id),
-            _ => None,
-        };
+        let chat = self.places.chat(group);
         let wide = ui.ctx().content_rect().width() >= ROOMY;
         let side = side(self.panels.call, chat.is_some(), wide, on_stage(call));
         let (_, chosen) = page_header(
@@ -238,12 +235,39 @@ impl Groups {
             act = Some(CallAct::AudioSettings);
             close_layer(ui);
         }
-        note(
-            ui,
-            pal,
-            Tone::Info,
-            "Whoever runs the voice server can access audio and video.",
-        );
+        if let Some((server, route)) = self.voice.routing() {
+            use clarity_client::voice::VoiceRouting;
+            if route != VoiceRouting::Legacy
+                && switch_row(
+                    ui,
+                    pal,
+                    server,
+                    "Use the server for this call",
+                    "Forward microphones and watched screens through your server.",
+                )
+            {
+                act = Some(CallAct::Server(!server));
+            }
+            let description = match route {
+                VoiceRouting::Idle => "No media is being sent yet.",
+                VoiceRouting::Peer => "Media is peer to peer.",
+                VoiceRouting::Server { capacity: true } => {
+                    "The server is forwarding media to reduce upload."
+                }
+                VoiceRouting::Server { capacity: false } => "Media goes through the server.",
+                VoiceRouting::Mixed { capacity: true } => {
+                    "Some media goes through the server to reduce upload."
+                }
+                VoiceRouting::Mixed { capacity: false } => {
+                    "Some media goes peer to peer and some through the server."
+                }
+                VoiceRouting::OlderParticipant => {
+                    "An older app needs forwarding. Turn it on to include that person."
+                }
+                VoiceRouting::Legacy => "This server only supports forwarded calls.",
+            };
+            note(ui, pal, Tone::Info, description);
+        }
         act
     }
 
@@ -822,7 +846,9 @@ pub(in crate::groups) fn follow(ctx: &Context, act: &CallAct) {
         CallAct::Watch(who) | CallAct::BringBack(who) | CallAct::FullScreen(who) => {
             (who, Spot::Screen)
         }
-        CallAct::PopOut(who) | CallAct::StopWatching(who) => (who, Spot::Person),
+        CallAct::PopOut(who) | CallAct::PictureInPicture(who) | CallAct::StopWatching(who) => {
+            (who, Spot::Person)
+        }
         _ => return,
     };
     let next = NextFocus {

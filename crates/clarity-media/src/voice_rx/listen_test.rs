@@ -110,6 +110,98 @@ fn begin(number: u64) -> u64 {
     number * 1_400
 }
 
+/// Hold a voice back at exactly the point where Follow places a decoded
+/// frame. A meter attached ahead of that pad would light up during silence.
+#[test]
+fn the_speaker_highlight_waits_for_the_playback_timestamp_and_skips_discarded_audio() {
+    const DELAY: u64 = 320;
+    let playing = Playing::new(&Echo::new());
+    let input = playing.add(&format!(
+        "audiotestsrc is-live=true samplesperbuffer=960 wave=silence name=source ! {MONO} \
+         ! opusenc bitrate=32000 audio-type=voice ! rtpopuspay pt=111"
+    ));
+    let words = crate::voice_speech::testing::voice(48_000);
+    on_pcm(&playing.src("source"), move |ms, buffer| {
+        fill(buffer, |i| words[((ms * RATE + i) as usize) % words.len()]);
+        gst::PadProbeReturn::Ok
+    });
+    let branch = decoder().unwrap();
+    playing.0.add(&branch).unwrap();
+    input.link(&branch).unwrap();
+    link_mixer(&playing.0, &branch).unwrap();
+    on_pcm(&playing.src("mixed"), |ms, buffer| {
+        if ms >= 1_200 {
+            return gst::PadProbeReturn::Drop;
+        }
+        buffer.set_pts(ClockTime::from_mseconds(ms + DELAY));
+        gst::PadProbeReturn::Ok
+    });
+    let (played, audible) = std::sync::mpsc::channel();
+    let pipe = playing.0.downgrade();
+    // Observe when the sink renders each buffer, after its wait on the
+    // pipeline clock. A probe on its input pad would see it arrive early.
+    let speakers = playing
+        .src("played")
+        .peer()
+        .unwrap()
+        .parent_element()
+        .unwrap();
+    speakers.set_property("sync", true);
+    speakers.set_property("signal-handoffs", true);
+    speakers.connect("handoff", false, move |args| {
+        let buffer = args[1].get::<gst::Buffer>().unwrap();
+        let map = buffer.map_readable().unwrap();
+        if map
+            .as_slice()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|&sample| i16::from_le_bytes(sample).unsigned_abs() > 1_000)
+            && let Some(pipe) = pipe.upgrade()
+        {
+            let _ = played.send(running(&pipe));
+        }
+        None
+    });
+    let (sender, reports) = std::sync::mpsc::channel();
+    let route = super::audio::MonitorRoute::install(&branch).unwrap();
+    let playing_route = route.clone();
+    let pipe = playing.0.downgrade();
+    crate::voice_speech::monitor(
+        &branch,
+        move || playing_route.current().then_some(()),
+        move |(), _| {
+            if let Some(pipe) = pipe.upgrade() {
+                let _ = sender.send(running(&pipe));
+            }
+        },
+    )
+    .unwrap();
+    playing.start();
+    // A new participant takes the line. Already queued samples should
+    // disappear from the meter until the new participant can be heard.
+    playing.wait_until(750);
+    assert!(playing.src("gain").push_event(route.changed()));
+    playing.wait_until(2_100);
+    assert!(route.current());
+    let reports: Vec<_> = reports.try_iter().collect();
+    let heard: Vec<_> = audible.try_iter().collect();
+    let first = heard[0];
+    let last = *heard.last().unwrap();
+    println!("audible from {first} to {last} ms, speech reports at {reports:?} ms");
+    assert!(reports.len() >= 5, "{reports:?}");
+    assert!(
+        (first.saturating_sub(30)..first + 200).contains(&reports[0]),
+        "{reports:?}"
+    );
+    assert!(
+        reports.iter().all(|ms| !(800..750 + DELAY).contains(ms)),
+        "{reports:?}"
+    );
+    assert!(reports.iter().all(|&ms| ms < last + 100), "{reports:?}");
+    assert!(*reports.last().unwrap() + 200 >= last, "{reports:?}");
+}
+
 /// The first word begins with the first packet, and has to be on time. In the
 /// next one some packets get lost, which delays nothing. Then the network lets
 /// nothing through in the middle of some words. The first time that is heard,

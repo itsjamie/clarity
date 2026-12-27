@@ -1,6 +1,6 @@
 import { ClientConfigSetting } from '@livekit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RoomEvent, Track } from 'livekit-client';
+import { EngineEvent, RoomEvent, Track } from 'livekit-client';
 import type * as LiveKit from 'livekit-client';
 import { VoiceEngine } from './voice-engine';
 import { VoicePreferences } from './voice-preferences';
@@ -26,10 +26,10 @@ function newConfig(): RTCConfiguration {
 vi.mock('livekit-client', async (importOriginal) => ({
   ...await importOriginal<typeof LiveKit>(),
   Room: class {
-    engine = Object.assign(sdk.transport, { pcManager: { publisher: sdk.publisher, subscriber: sdk.subscriber } });
+    engine = Object.assign(sdk.transport, { on: this.on.bind(this), pcManager: { publisher: sdk.publisher, subscriber: sdk.subscriber } });
     connect = sdk.connect;
     disconnect = sdk.disconnect;
-    localParticipant = { ...sdk, identity: 'me' };
+    localParticipant = { ...sdk, identity: 'me', on: vi.fn(), off: vi.fn() };
     remoteParticipants = sdk.peers;
     on(name: string, listener: (...args: unknown[]) => void) {
       sdk.events.set(name, listener);
@@ -595,6 +595,32 @@ describe('voice engine', () => {
     expect(engine.snapshot.notice).toBeUndefined();
   });
 
+  it('keeps an early Watch until the viewer arrives and forgets it when the last viewer leaves', async () => {
+    const peer = sdk.peers.get('peer')!;
+    sdk.peers.clear();
+    const video = Object.assign(new EventTarget(), { contentHint: '', readyState: 'live', getSettings: () => ({ width: 1920, height: 1080 }), stop: vi.fn() });
+    const stream = { getTracks: () => [video], getVideoTracks: () => [video], getAudioTracks: () => [] };
+    Object.assign(navigator.mediaDevices, { getDisplayMedia: () => Promise.resolve(stream) });
+    const sender = { replaceTrack: vi.fn().mockResolvedValue(undefined), getParameters: () => ({ encodings: [] }) };
+    sdk.publishTrack.mockResolvedValueOnce({ trackSid: 'screen', videoTrack: { sender, mediaStreamTrack: video }, unmute: sdk.unmute });
+    await engine.join('wss://voice', 'ticket');
+    engine.share('text', false);
+    await vi.advanceTimersByTimeAsync(0);
+    sdk.events.get(EngineEvent.SubscribedQualityUpdate)?.({
+      trackSid: 'screen', subscribedCodecs: [], subscribedQualities: [{ enabled: true }],
+    });
+    expect(sender.replaceTrack).not.toHaveBeenCalledWith(video);
+    sdk.peers.set('peer', peer);
+    sdk.events.get(RoomEvent.ParticipantConnected)?.(peer);
+    expect(sender.replaceTrack).toHaveBeenLastCalledWith(video);
+    sdk.peers.clear();
+    sdk.events.get(RoomEvent.ParticipantDisconnected)?.(peer);
+    expect(sender.replaceTrack).toHaveBeenLastCalledWith(null);
+    sdk.peers.set('peer', peer);
+    sdk.events.get(RoomEvent.ParticipantConnected)?.(peer);
+    expect(sender.replaceTrack).toHaveBeenLastCalledWith(null);
+  });
+
   it('says after a lost connection that it ended what was shared, until that was read', async () => {
     const preferences = new VoicePreferences();
     const video = Object.assign(new EventTarget(), { contentHint: '', readyState: 'live', getSettings: () => ({ width: 1920, height: 1080 }), stop: vi.fn() });
@@ -679,7 +705,7 @@ describe('voice engine', () => {
     engine.volume('peer', 42);
     engine.localMute('peer', true);
     engine.deafen(true);
-    expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: true, speaking: true });
+    expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: true, speaking: false });
     engine.localMute('peer', false);
     engine.deafen(false);
     expect(engine.snapshot.participants[1]).toMatchObject({ volume: 42, locallyMuted: false });

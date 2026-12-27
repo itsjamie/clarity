@@ -343,8 +343,12 @@ async fn every_answer_says_that_this_server_knows_links_but_a_push_does_not() {
     send(&mut watching, list).await;
     let refused = serde_json::json!({"requestId":8, "command":{"type":"listDevices"}});
     send(&mut watching, refused).await;
-    create(&mut login(&server, &owner).await).await;
     for (request_id, links) in [(7, Some(true)), (8, Some(true)), (0, None)] {
+        if request_id == 0 {
+            // A push from another socket can arrive between the two answers.
+            // Trigger it only once both answers have been checked.
+            create(&mut login(&server, &owner).await).await;
+        }
         let text = profiles::next_text(&mut watching).await.unwrap();
         let response: GroupResponse = serde_json::from_str(&text).unwrap();
         assert_eq!((response.request_id, response.links), (request_id, links));

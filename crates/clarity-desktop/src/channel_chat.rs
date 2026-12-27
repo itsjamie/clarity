@@ -1694,6 +1694,7 @@ impl Conversation {
         let words = || valid(body) && self.answers();
         self.access == Access::Writable
             && !matches!(self.state, State::Denied(_))
+            && !self.files.pasting()
             && (words() || (body.is_empty() && self.files.chosen().is_some()))
     }
 

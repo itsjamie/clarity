@@ -38,10 +38,10 @@ async function connect(options?: Options) {
   return lab;
 }
 
-async function call() {
+async function call(screenTicket?: string, peerTicket?: string) {
   const lab = await connect();
   void lab.client.join(lounge);
-  lab.socket.ok(grant());
+  lab.socket.ok({ ...grant(), screenTicket, peerTicket });
   lab.sound.connected();
   expect(lab.client.call).toEqual({ kind: 'connected', ...lounge });
   return lab;
@@ -448,9 +448,15 @@ describe('Reading again', () => {
 
 describe('Calls', () => {
   it('starts media with the grant, and never keeps the token', async () => {
-    const { client, sound } = await call();
-    expect(sound.start).toHaveBeenCalledWith('ws://' + location.host + '/api/v1/voice', 'secret-token', expect.any(Function), undefined, false);
-    expect(JSON.stringify([client.state, client.call, client.connection])).not.toContain('secret-token');
+    const { client, sound } = await call('secret-screen-ticket');
+    expect(sound.start).toHaveBeenCalledWith('ws://' + location.host + '/api/v1/voice', 'secret-token', expect.any(Function), undefined, false, { kind: 'screens', ticket: 'secret-screen-ticket' });
+    expect(JSON.stringify([client.state, client.call, client.connection])).not.toContain('secret-');
+  });
+
+  it('passes only the peer ticket to an updated caller and keeps both tickets out of state', async () => {
+    const { client, sound } = await call('secret-screen-ticket', 'secret-peer-ticket');
+    expect(sound.start).toHaveBeenCalledWith('ws://' + location.host + '/api/v1/voice', 'secret-token', expect.any(Function), undefined, false, { kind: 'peers', ticket: 'secret-peer-ticket' });
+    expect(JSON.stringify([client.state, client.call, client.connection])).not.toContain('secret-');
   });
 
   it('gives back a grant that came after leaving, and explains a refusal', async () => {

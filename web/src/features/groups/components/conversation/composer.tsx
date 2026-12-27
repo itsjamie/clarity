@@ -19,7 +19,7 @@ import { recipients } from '../../notifications';
 import { messageRoom, replyTarget, resolveReply, validMessage, type ChannelState, type Conversation } from '../../session/channel-machine';
 import type { Draft, DraftEvent } from '../../session/drafts-machine';
 import { explain } from '../../session/errors';
-import { replaceable, type Selection } from '../../session/file-machine';
+import { replaceable, sharedFileName, type Selection } from '../../session/file-machine';
 import { useGroups, useGroupsSession } from '../../session/groups-context';
 import { lengthOf, mediaWords } from '../../session/media-words';
 import { gifWord, type GifLink } from '../gifs/gif-link';
@@ -259,8 +259,9 @@ function TextComposer({ group, channel, at, chat, draft, writer, quiet, startSho
           onSelect={event => look(event.currentTarget)} onBlur={() => suggest({ kind: 'close' })} onKeyDown={keyDown}
           onPaste={event => {
             const { clipboardData } = event;
-            const pasted = clipboardData.files[0];
-            if (!pasted || !replaceable(file) || hasWords(clipboardData.getData('text/html'))) return;
+            if (!replaceable(file)) return;
+            const pasted = pastedFile(clipboardData);
+            if (!pasted || hasWords(clipboardData.getData('text/html'))) return;
             event.preventDefault();
             session.choose(at, pasted);
           }} />
@@ -303,6 +304,21 @@ function problemWith({ file, refusal }: Draft, text: string, crowded: boolean): 
       : text.trim() && !validMessage(text) ? 'This message has characters that can’t be sent.'
         : (file.kind === 'invalid' || file.kind === 'retry') && file.error;
   return words && <span role="alert">{words}</span>;
+}
+
+/** A screenshot can arrive as a clipboard item alone, with no filename. The
+ * server needs an extension matching the bytes, even when the browser gives
+ * the picture a generic name such as "blob". */
+function pastedFile({ files, items }: DataTransfer) {
+  const file = files?.[0] ?? Array.from(items ?? []).find(item => item.kind === 'file' && item.type.startsWith('image/'))?.getAsFile();
+  if (!file) return;
+  const own = file.name.match(/\.(?:png|jpe?g)$/iu)?.[0];
+  let ending = own;
+  if (file.type === 'image/png') ending = '.png';
+  if (file.type === 'image/jpeg' && !/\.jpe?g$/iu.test(file.name)) ending = '.jpg';
+  if (!ending) return file;
+  const name = sharedFileName(own ? file.name.slice(0, -own.length) : '', ending, 'Pasted image');
+  return name === file.name ? file : new File([file], name, { type: file.type });
 }
 
 /** Word and Excel add a picture of the text that someone copied. A picture from

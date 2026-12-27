@@ -107,6 +107,7 @@ impl Call {
                 wake: || {},
             };
             let roster = Roster {
+                catalog: Default::default(),
                 local: "me".into(),
                 peers: Default::default(),
             };
@@ -120,7 +121,13 @@ impl Call {
                 &events,
                 roster,
                 &groups,
-                false,
+                (
+                    false,
+                    Signaling::Forwarded {
+                        control: None,
+                        audience: audience::Audience::default(),
+                    },
+                ),
             );
             panic!("the call ended: {:?}", end.await);
         });

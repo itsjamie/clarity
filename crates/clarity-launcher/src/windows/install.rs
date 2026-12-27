@@ -252,10 +252,18 @@ mod tests {
             Some(path) => PathBuf::from(path),
             None => {
                 let path = attempt.path("installer.exe");
-                tokio::runtime::Runtime::new()
+                let started = std::time::Instant::now();
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
                     .unwrap()
                     .block_on(download(&package, &path, &tx))
                     .unwrap();
+                eprintln!(
+                    "Downloaded {} bytes in {:?}",
+                    package.size,
+                    started.elapsed()
+                );
                 path
             }
         };

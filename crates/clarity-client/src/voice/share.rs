@@ -168,6 +168,13 @@ impl Pending {
             ..Default::default()
         };
         if kind == lk::TrackType::Video {
+            // LiveKit maps subscriptions to advertised spatial layers.
+            // Without one it reports OFF even when a viewer selects this
+            // single-encoding track before the first packet.
+            track.layers.push(lk::VideoLayer {
+                quality: lk::VideoQuality::High.into(),
+                ..Default::default()
+            });
             track.simulcast_codecs = vec![lk::SimulcastCodec {
                 cid: cid.clone(),
                 codec: codec.id().into(),
@@ -278,8 +285,8 @@ pub(super) enum Opened<T, S> {
 ///   source counts again once it is back in Live or Paused. What opens is
 ///   shown, also when the share was paused.
 /// - Announcing binds a track to its acknowledgement, and Offered waits for
-///   the matching answer. Only entry into Live releases the first packets of
-///   a new track.
+///   the matching answer. Live releases media only for a matching video
+///   subscription. The preview remains local while nobody watches.
 /// - Only one offer is open at a time. A stop during it shuts the gates,
 ///   finishes the exchange and then sends the removal offer.
 /// - A lost transport drops every source and never repeats the request.
@@ -377,9 +384,64 @@ impl<T, S> Share<T, S> {
         }
     }
 
-    // The first audience can arrive after video publication but before
-    // the audio track or SDP answer. A cancelled offer is already obsolete.
-    pub(super) fn audience_video(&self) -> Option<&str> {
+    /// Only these states carry a negotiated, unpaused video. A source
+    /// change and the addition of sound keep the original video SID.
+    pub(super) fn live_sender(&self) -> Option<&T> {
+        match self {
+            Self::Live(_, sender)
+            | Self::Changing {
+                track: Before::Live(sender),
+                ..
+            }
+            | Self::Announcing {
+                track: Intent::AddSound(sender),
+                ..
+            }
+            | Self::Offered {
+                track: Intent::AddSound(sender),
+                ..
+            } => Some(sender),
+            _ => None,
+        }
+    }
+
+    /// Keep the same watch while changing sources or adding sound. Pending
+    /// first publications and retiring captures never authorize a sender.
+    pub(super) fn peer_screen(&self) -> clarity_protocol::CallScreen {
+        use clarity_protocol::CallScreen;
+        let (tracks, paused) = match self {
+            Self::Live(tracks, _) => (tracks, false),
+            Self::Paused(tracks, _) => (tracks, true),
+            Self::Changing { sid, track, .. } => (sid, matches!(track, Before::Paused(_))),
+            Self::Announcing {
+                pending: Pending::Sound { video, .. },
+                track: Intent::AddSound(_),
+                ..
+            } => {
+                return CallScreen::Live {
+                    id: video.clone(),
+                    sound: false,
+                };
+            }
+            Self::Offered {
+                sid,
+                track: Intent::AddSound(_),
+                ..
+            } => (sid, false),
+            _ => return CallScreen::Off,
+        };
+        let id = tracks.video.clone();
+        let sound = matches!(tracks.sound, Sound::Heard(_));
+        if paused {
+            CallScreen::Paused { id, sound }
+        } else {
+            CallScreen::Live { id, sound }
+        }
+    }
+
+    /// Subscription feedback can race the first SDP answer. Remember it
+    /// for this video. Only live_sender() can release a legacy upload.
+    pub(super) fn video_sid(&self) -> Option<&str> {
         match self {
             Self::Live(sid, _)
             | Self::Paused(sid, _)
@@ -719,6 +781,7 @@ impl Share {
         socket: &mut Socket,
         publisher: &VoicePublisher,
         opened: Option<ScreenSource>,
+        watched: bool,
     ) -> Result<bool> {
         let Some(next) = opened else {
             self.kept()?;
@@ -731,7 +794,10 @@ impl Share {
         else {
             return Err(INVALID);
         };
-        let sound = publisher.change_screen(tx, next).await.map_err(|_| LOST)?;
+        let sound = publisher
+            .change_screen(tx, next, watched)
+            .await
+            .map_err(|_| LOST)?;
         for request in self.changed(sound, Instant::now())? {
             send(socket, request).await?;
         }
@@ -1053,6 +1119,7 @@ mod tests {
     fn only_a_matching_ack_and_answer_make_a_share_live() {
         let until = Instant::now() + WAIT;
         let mut share = announcing(until);
+        assert_eq!(share.video_sid(), None);
         assert!(!share.expired(Instant::now()));
         assert!(share.expired(until));
         assert!(share.published("old", "sid".into()).is_err());
@@ -1062,17 +1129,38 @@ mod tests {
         );
         assert!(share.expired(until));
         assert_eq!(share.status(), ShareStatus::Starting);
+        assert_eq!(share.video_sid(), Some("sid"));
+        assert_eq!(share.live_sender(), None);
+        assert_eq!(share.peer_screen(), clarity_protocol::CallScreen::Off);
         assert_eq!(share.answered().unwrap(), None);
         assert_eq!(share.status(), ShareStatus::Live(VideoCodecId::Vp8));
         assert!(share.owns("sid"));
         assert!(!share.owns("old"));
         assert!(!share.expired(until));
+        assert_eq!(share.live_sender(), Some(&7));
+        assert_eq!(
+            share.peer_screen(),
+            clarity_protocol::CallScreen::Live {
+                id: "sid".into(),
+                sound: false
+            }
+        );
         assert_eq!(share.pause(true), Some((&tracks(Sound::None), &7)));
+        assert_eq!(share.live_sender(), None);
+        assert_eq!(
+            share.peer_screen(),
+            clarity_protocol::CallScreen::Paused {
+                id: "sid".into(),
+                sound: false
+            }
+        );
+        assert_eq!(share.video_sid(), Some("sid"));
         assert_eq!(share.status(), ShareStatus::Paused(VideoCodecId::Vp8));
         assert_eq!(share.pause(true), None);
         assert_eq!(share.pause(false), Some((&tracks(Sound::None), &7)));
         assert_eq!(share.status(), ShareStatus::Live(VideoCodecId::Vp8));
         assert_eq!(share.cancel(), Some(7));
+        assert_eq!(share.video_sid(), None);
     }
 
     #[test]
@@ -1090,7 +1178,6 @@ mod tests {
                 until,
             };
             assert!(share.published("a", "early".into()).is_err());
-            assert_eq!(share.audience_video(), None);
             let Out::AddTrack(sound) = share.published("v", "video".into()).unwrap() else {
                 panic!("sound must be announced before SDP");
             };
@@ -1098,7 +1185,8 @@ mod tests {
             assert_eq!(sound.source(), lk::TrackSource::ScreenShareAudio);
             assert_eq!(sound.r#type(), lk::TrackType::Audio);
             assert!(share.owns("video"));
-            assert_eq!(share.audience_video(), Some("video"));
+            assert_eq!(share.video_sid(), Some("video"));
+            assert_eq!(share.live_sender(), None);
             assert!(share.expired(until));
             assert!(share.published("v", "video".into()).is_err());
             assert!(share.published("a", "video".into()).is_err());
@@ -1109,7 +1197,6 @@ mod tests {
                 matches!(share.published("a", "audio".into()).unwrap(), Out::Offer(packet) if packet.sdp == "combined")
             );
             assert!(share.owns("audio"));
-            assert_eq!(share.audience_video(), (!cancel).then_some("video"));
             if cancel {
                 assert_eq!(share.status(), ShareStatus::Stopping);
                 assert_eq!(share.answered().unwrap(), Some(7));
@@ -1121,7 +1208,6 @@ mod tests {
                     tracks.mutes(true),
                     [mute("video", true), mute("audio", true)]
                 );
-                assert_eq!(share.audience_video(), Some("video"));
                 let (tracks, _) = share.pause(false).unwrap();
                 assert_eq!(
                     tracks.mutes(false),
@@ -1166,6 +1252,7 @@ mod tests {
             });
             assert!(matches!(need, Need::Nothing));
             assert_eq!(share.status(), ShareStatus::Changing(VideoCodecId::Vp8));
+            assert_eq!(share.live_sender(), (!paused).then_some(&7));
             assert!(share.owns("sid"));
             assert!(!share.expired(Instant::now() + WAIT));
             assert_eq!(share.pause(!paused), None);
@@ -1212,6 +1299,21 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_advertises_one_subscribable_layer_before_any_media_is_sent() {
+        let picture = Pending::Video {
+            cid: "v".into(),
+            sound: None,
+        };
+        for codec in [VideoCodecId::Vp8, VideoCodecId::Av1] {
+            let Out::AddTrack(video) = picture.request(codec) else {
+                panic!("the picture needs a track");
+            };
+            assert_eq!(video.layers.len(), 1);
+            assert_eq!(video.layers[0].quality(), lk::VideoQuality::High);
+        }
+    }
+
+    #[test]
     fn the_sound_of_a_share_is_announced_in_stereo() {
         let sound = Pending::Sound {
             cid: "a".into(),
@@ -1223,6 +1325,7 @@ mod tests {
         let mut features = sound.audio_features();
         assert!(features.any(|feature| feature == lk::AudioTrackFeature::TfStereo));
         assert!(sound.simulcast_codecs.is_empty());
+        assert!(sound.layers.is_empty());
     }
 
     #[test]
@@ -1230,6 +1333,7 @@ mod tests {
         for cancel in [false, true] {
             let now = Instant::now();
             let mut share = changing(Before::Paused(7), Sound::None);
+            assert_eq!(share.video_sid(), Some("sid"));
             let offer = "a=ssrc:1 msid:clarity-sound tone\r\n";
             let requests = share.changed(SoundChange::Added(offer.into()), now);
             let requests = requests.unwrap();
@@ -1238,6 +1342,7 @@ mod tests {
                 panic!("the sound needs a track");
             };
             assert_eq!((sound.cid.as_str(), requests.len()), ("tone", 2));
+            assert_eq!(share.video_sid(), Some("sid"));
             assert_eq!(share.status(), ShareStatus::Changing(VideoCodecId::Vp8));
             assert!(share.owns("sid"));
             assert!(share.expired(now + WAIT));
@@ -1249,6 +1354,8 @@ mod tests {
             assert!(
                 matches!(share.published("tone", "audio".into()).unwrap(), Out::Offer(packet) if packet.sdp == offer)
             );
+            assert_eq!(share.video_sid(), (!cancel).then_some("sid"));
+            assert_eq!(share.live_sender(), (!cancel).then_some(&7));
             if cancel {
                 assert_eq!(share.answered().unwrap(), Some(7));
                 continue;

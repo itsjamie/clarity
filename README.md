@@ -68,7 +68,7 @@ System audio is included only when the browser and selected source provide it. G
 A server can also host private groups of up to 32 friends, in the browser and in the desktop app:
 
 - **Text channels and direct messages** with replies, mentions, reactions, GIFs, pictures, voice messages, videos and recordings of your screen.
-- **Voice channels** in which several people can share their screens at once. Everybody joins muted. They need a [LiveKit server](docs/VOICE-LAB.md#opt-in-clarity-integration) of your own.
+- **Voice channels** in which several people can share their screens at once. Everybody joins muted. Your screen and its sound stay on your device until someone selects **Watch**. When the last viewer stops watching, the upload stops and your preview stays open. Microphones and watched screens start peer to peer. Your [LiveKit server](docs/VOICE-LAB.md#opt-in-clarity-integration) manages presence and forwards media on request or under upload pressure.
 - **Getting in with a link.** An invitation works once, for one person. A QR code links your other devices.
 
 Groups are off until the operator [turns them on](docs/GROUPS.md#first-group). The operator can read what is written there and open the files.
@@ -109,7 +109,11 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Vite proxies API and WebSoc
 
 ### Native client on Windows
 
-Install the x64 MSIX and launch **Clarity Share** from Start. The package includes the Visual C++ runtime. Clarity uses a GStreamer 1.28 or newer (MSVC x64) installation when it finds one. Otherwise choose **Download and install**: Clarity downloads the official package (541 MB), verifies it and keeps a private copy for your account (352 MB), without an administrator password and without changing anything else on the PC. A development MSIX requires trust in its accompanying public signing certificate on the test machine. See [Windows packaging and release tests](docs/WINDOWS-RELEASE.md).
+Run the x64 `Setup.exe` as your usual Windows user and open **Clarity Share** from Start. For an upgrade from MSIX, quit the old app and leave it installed until you verify your identity, contacts and settings in the new copy. Setup imports a single old profile when no native profile exists. It does not require an administrator or a certificate import. Windows privacy controls and application security checks still apply.
+
+The installer includes the Visual C++ runtime. Clarity looks for GStreamer 1.28 or newer (MSVC x64). If needed, choose **Download and install**. Clarity verifies the official download and keeps a private runtime for your account. See [Windows packaging and release tests](docs/WINDOWS-RELEASE.md).
+
+In **Settings → About**, choose **Check for updates**, **Download update** and then **Restart and update**. Preview installs stay on the preview channel. **Download updates automatically** is optional. You decide when Clarity restarts. See [Windows self-updates](docs/WINDOWS-UPDATES.md) for the release format, verification steps and troubleshooting.
 
 To build the native desktop client (`clarity-gui`) and CLI from source on Windows 10 1903 or newer, use the MSVC Rust toolchain.
 
@@ -142,7 +146,7 @@ On Windows, **Settings → Notifications → Notification sounds** starts at **S
 
 Right-click a friend in the sidebar of Home to pin them, or to copy a share request that you paste into your chat. You can opt in to notifications when pinned friends go live.
 
-Click the shared video in the desktop or web viewer to inspect a detail at its actual size. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds or **Shift-drag** to draw a temporary trail. In the desktop app **F11** fills the display and **Open in a window** gives the video a window of its own. Turn on **Save bandwidth** under **Picture quality** there, or in the Stats of the web viewer, to request lower video quality just for your connection. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can turn this notification off under **Settings → Notifications**. **Settings → Video** shows which formats this computer can send and lets you put the best one first. After you installed a graphics driver or a codec, **Check again** finds it without a restart.
+Click the shared video in the desktop or web viewer to inspect a detail at its actual size. Click again or press **F** with the viewport focused to fit. **Shift-click** to point for two seconds or **Shift-drag** to draw a temporary trail. In the desktop app **F11** fills the display and **Open in a window** gives the video a window of its own. In a call, use **Picture in picture** on each of up to four watched screens for independent windows that start on top. Drag the title bar to move the app and any edge or corner to resize it. Turn on **Save bandwidth** under **Picture quality** there, or in the Stats of the web viewer, to request lower video quality just for your connection. The presenter can switch pointers off. Updated viewers acknowledge their first decoded frame. Windows presenters can turn this notification off under **Settings → Notifications**. **Settings → Video** shows which formats this computer can send and lets you put the best one first. After you installed a graphics driver or a codec, **Check again** finds it without a restart.
 
 How Windows differs from Linux:
 
@@ -209,7 +213,7 @@ This design does not provide verified viewer identity or application-layer end-t
 - Relayed sessions consume VPS ingress and egress and add latency.
 - Presentation requires a supported desktop browser or the native Linux or Windows client. Mobile browsers may view, but are not part of the tested support matrix.
 - Resolution, frame rate, codecs, hardware encoding, and system audio depend on the browser, operating system, source, and network.
-- Optional [private groups](docs/GROUPS.md) keep memberships, the names of members and their devices, channels, messages and moderation data in SQLite, and files for up to seven days. Guest rooms still expire. Experimental browser group voice requires a [private LiveKit server](docs/VOICE-LAB.md). The SFU can access audio and shared screens. There is no recording of calls, no remote control and no server-side transcoding.
+- Optional [private groups](docs/GROUPS.md) keep memberships, the names of members and their devices, channels, messages and moderation data in SQLite, and files for up to seven days. Guest rooms still expire. Experimental browser group voice requires a [private LiveKit server](docs/VOICE-LAB.md). The SFU can access the audio and screens it forwards. There is no recording of calls, no remote control and no server-side transcoding.
 
 ## Development
 

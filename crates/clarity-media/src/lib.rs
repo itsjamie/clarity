@@ -68,7 +68,9 @@ mod timers;
 #[path = "timers_windows.rs"]
 mod timers;
 mod voice_devices;
+mod voice_link;
 pub use voice_devices::{AudioDevice, VoiceDevices};
+pub use voice_link::{PeerOutputs, PeerTransport};
 mod voice_processing;
 pub use voice_processing::VoiceProcessing;
 mod voice_runtime;

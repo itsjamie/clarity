@@ -1,16 +1,26 @@
 import { Track, type RemoteTrack } from 'livekit-client';
+import { observeVoice } from './voice-level';
 import { outputRoute, transition, type Playback } from './voice-playback-machine';
 
 export type Settings = { volume: number; locallyMuted: boolean };
+export type PlaybackTrack = Pick<RemoteTrack, 'mediaStreamTrack' | 'source' | 'kind'> & Partial<Pick<RemoteTrack, 'receiver'>>;
 // Groups hold at most 32 members. Keep spare room for membership churn.
 const MAX_SETTINGS = 64;
-type Sink = { audio: HTMLAudioElement; identity: string; state: Playback; period: symbol };
+type Sink = {
+  audio: HTMLAudioElement; identity: string; state: Playback; period: symbol;
+  meter?: ReturnType<typeof observeVoice>;
+};
+
+function playing(sink: Sink, track: MediaStreamTrack) {
+  return sink.state.kind === 'playing' && !sink.audio.muted && !sink.audio.paused &&
+    track?.readyState !== 'ended' && !track?.muted && track?.enabled !== false;
+}
 
 /** Each mixer accepts one audio source. Sinks stay silent until routed to the chosen output. */
 export class VoicePlayback {
   readonly #source: Track.Source;
   readonly #settings: Map<string, Settings>;
-  readonly #sinks = new Map<RemoteTrack, Sink>();
+  readonly #sinks = new Map<PlaybackTrack, Sink>();
   readonly #changed: () => void;
   #route = outputRoute('');
 
@@ -30,17 +40,29 @@ export class VoicePlayback {
     return [...this.#sinks.values()].some((sink) => sink.state.kind === 'blocked');
   }
 
+  /** No remote speaking ring until a microphone actually reaches this listener. */
+  speaking(identity: string, fallback: boolean): boolean {
+    for (const [track, sink] of this.#sinks) {
+      if (sink.identity !== identity || !playing(sink, track.mediaStreamTrack)) continue;
+      if (sink.meter?.speaking(fallback) ?? fallback) return true;
+    }
+    return false;
+  }
+
   /** Identify uninterrupted playback even if a mute and resume both
    * happen between stats reads. A new sink always owns a new period. */
-  audiblePeriod(track: RemoteTrack) {
+  audiblePeriod(track: PlaybackTrack) {
     const sink = this.#sinks.get(track);
     return sink && !sink.audio.muted && !sink.audio.paused && this.settings(sink.identity).volume > 0
       ? sink.period : undefined;
   }
 
-  interrupt(track: RemoteTrack) {
+  interrupt(track: PlaybackTrack) {
     const sink = this.#sinks.get(track);
-    if (sink) sink.period = Symbol();
+    if (sink) {
+      sink.period = Symbol();
+      sink.meter?.reset();
+    }
   }
 
   update(identity: string, change: Partial<Settings>, deafened: boolean) {
@@ -63,12 +85,15 @@ export class VoicePlayback {
       audio.volume = volume / 100;
       const muted = deafened || locallyMuted || !volume ||
         (state.kind !== 'starting' && state.kind !== 'playing');
-      if (muted && !audio.muted) sink.period = Symbol();
+      if (muted !== audio.muted) {
+        if (muted) sink.period = Symbol();
+        sink.meter?.reset();
+      }
       audio.muted = muted;
     }
   }
 
-  attach(track: RemoteTrack, identity: string) {
+  attach(track: PlaybackTrack, identity: string) {
     if (track.kind !== Track.Kind.Audio || track.source !== this.#source ||
         this.#sinks.has(track)) return;
     const audio = new Audio();
@@ -80,17 +105,30 @@ export class VoicePlayback {
     audio.srcObject = new MediaStream([track.mediaStreamTrack]);
     const ticket = Symbol();
     const sink: Sink = { audio, identity, state: { kind: 'routing', ticket }, period: ticket };
-    audio.onpause = () => { sink.period = Symbol(); };
+    const current = () => this.#sinks.get(track) === sink;
+    if (this.#source === Track.Source.Microphone && track.receiver?.getSynchronizationSources) {
+      sink.meter = observeVoice(track.receiver, () => playing(sink, track.mediaStreamTrack),
+        () => { if (current()) this.#changed(); });
+    }
+    audio.onpause = () => {
+      if (!current()) return;
+      sink.period = Symbol();
+      sink.meter?.reset();
+      this.#changed();
+    };
+    audio.onplaying = () => { if (current() && sink.state.kind === 'playing') this.#changed(); };
     this.#sinks.set(track, sink);
     void this.#play(sink, ticket);
   }
 
-  detach(track: RemoteTrack) {
+  detach(track: PlaybackTrack) {
     const sink = this.#sinks.get(track);
     if (!sink) return;
     sink.state = transition(sink.state, { kind: 'detach' });
     sink.audio.muted = true;
+    sink.meter?.stop();
     sink.audio.onpause = null;
+    sink.audio.onplaying = null;
     sink.audio.pause();
     sink.audio.srcObject = null;
     this.#sinks.delete(track);
@@ -141,7 +179,11 @@ export class VoicePlayback {
       this.#changed();
       if (sink.state !== next) return;
       await sink.audio.play();
-      sink.state = transition(sink.state, { kind: 'started', ticket });
+      const started = transition(sink.state, { kind: 'started', ticket });
+      if (started === sink.state) return;
+      sink.state = started;
+      sink.meter?.reset();
+      this.#changed();
     } catch {
       const next = transition(sink.state, { kind: 'failed', ticket });
       if (next === sink.state) return;

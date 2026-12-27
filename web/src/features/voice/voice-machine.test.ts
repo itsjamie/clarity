@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { heard, resting, transition, type Mic, type VoiceEvent, type VoiceState } from './voice-machine';
+import { heard, resting, transition, voiceGrant, type Mic, type VoiceEvent, type VoiceState } from './voice-machine';
 
 const idle: VoiceState = { kind: 'idle' };
 const session = Symbol();
@@ -22,6 +22,13 @@ const reconnected = step(joining, { kind: 'connected', session, initial: { kind:
 const testing = (state: VoiceState) => step(state, { kind: 'test' });
 
 describe('voice session', () => {
+  it('chooses one control socket and gives peer signaling precedence over screen control', () => {
+    expect(voiceGrant({ peerTicket: 'a', screenTicket: 'b' })).toEqual({ kind: 'peers', ticket: 'a' });
+    expect(voiceGrant({ peerTicket: 'a' })).toEqual({ kind: 'peers', ticket: 'a' });
+    expect(voiceGrant({ screenTicket: 'b' })).toEqual({ kind: 'screens', ticket: 'b' });
+    expect(voiceGrant({})).toEqual({ kind: 'legacy' });
+  });
+
   it('hiding retires pending grants and PTT without interrupting an established manual call', () => {
     for (const state of [pending, held, talking, step(talking, { kind: 'input' })]) {
       const hidden = step(state, { kind: 'hidden' });

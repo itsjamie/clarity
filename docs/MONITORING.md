@@ -230,6 +230,25 @@ the intended instance is serving groups before interpreting a quiet graph.
   `clarity_group_voice_tasks` counts held permits out of 128 including
   admission and eviction work. Verify SFU health and eviction if it stays
   high after users leave. It cannot establish successful audio delivery.
+- Check the routing plan alongside the host's network graph. These gauges
+  sum all calls without participant or room labels. A link is one source
+  going to one recipient. A screen and its optional sound count together.
+  - `clarity_group_voice_peer_microphone_links` and
+    `clarity_group_voice_peer_screen_links` count peer deliveries. TURN can
+    still carry their encrypted packets through the host.
+  - `clarity_group_voice_requested_links` counts deliveries through LiveKit
+    by user choice. `clarity_group_voice_capacity_links` counts deliveries
+    moved after sustained pressure.
+  - `clarity_group_voice_sfu_microphone_sources` and
+    `clarity_group_voice_sfu_screen_sources` count distinct sources routed
+    through LiveKit. Two people speaking directly with one watched screen
+    produce two peer microphone links, one peer screen link and zero SFU
+    sources. Two viewers moved to LiveKit for the same screen produce two
+    capacity links and one SFU screen source.
+  - `clarity_group_voice_legacy_seats` counts connected clients without
+    peer signaling. Their own uploads are outside the plan. All gauges
+    describe authorized routes. Use transport counters to confirm actual
+    bytes, negotiated paths and successful playback.
 - `clarity_group_voice_unconfirmed_evictions_total` counts claimed voice
   grants for which all removal attempts failed to confirm departure.
   It includes follow-on removals when Clarity retires the rest of a room.

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     icons::{self, Icon},
     placement::Placement,
-    screen_tools::{Act, Fits, Look, Tools, pressed},
+    screen_tools::{Act, Fits, Home, Look, Tools, pressed},
     theme::Palette,
     ui::{Kind, PictureBar, Reach, context_menu, focus_ring, keyed, plain, spinner, strong, text},
     volume::Sound,
@@ -57,7 +57,12 @@ pub(super) fn show(
         |ui| {
             let mic = call.and_then(|call| mic_button(ui, pal, call, 32.0, Kind::Over));
             // A drag or an open menu does not carry over to another stream.
-            let look = (Look::Over, Fits::over(rect.width()));
+            let fits = match rect.width() {
+                width if width < 192.0 => Fits::Tiny,
+                width if width < 240.0 => Fits::Compact,
+                width => Fits::over(width),
+            };
+            let look = (Look::Over, fits);
             let chosen = keyed(ui, screen.stream, |ui| tools.show(ui, pal, look, |_| {}));
             chosen.map(does).or(mic)
         },
@@ -157,8 +162,7 @@ pub(super) fn tools<'a>(name: &'a str, screen: &Watched) -> Tools<'a> {
         saving: screen.saving,
         reduced: screen.reduced.is_some(),
         readout: screen.readout(),
-        pops_out: true,
-        home: "the call",
+        home: Home::Call,
         stop: (Icon::Close, "Stop watching"),
     }
 }
@@ -169,6 +173,7 @@ pub(super) fn does(who: &Caller, screen: &Watched, act: Act) -> CallAct {
     match act {
         Act::FullScreen => CallAct::FullScreen(id),
         Act::PopOut => CallAct::PopOut(id),
+        Act::PictureInPicture => CallAct::PictureInPicture(id),
         Act::BringBack => CallAct::BringBack(id),
         Act::KeepOnTop => CallAct::KeepOnTop(id),
         Act::Sound(Sound::Mute) => CallAct::MuteScreen(id),
@@ -260,6 +265,7 @@ mod tests {
         let both = [
             ("Full screen", CallAct::FullScreen(dan())),
             ("Open in a window", CallAct::PopOut(dan())),
+            ("Picture in picture", CallAct::PictureInPicture(dan())),
             ("Mute this screen", CallAct::MuteScreen(dan())),
             ("Stop watching", CallAct::StopWatching(dan())),
         ];
@@ -322,9 +328,34 @@ mod tests {
     }
 
     #[test]
+    fn picture_in_picture_is_one_click_even_on_a_small_tile_and_can_shrink_further() {
+        for width in [136., 190., 200., 240., 320., 640.] {
+            let mut bench = on_stage(vec2(width, 144.0));
+            bench.point_at(pos2(40.0, 40.0));
+            let pip = bench.get("Picture in picture").rect;
+            assert!(pip.left() >= 0.0 && pip.right() <= width, "{pip:?}");
+            bench.click("Picture in picture");
+            assert_eq!(bench.state.1, [CallAct::PictureInPicture(dan())]);
+        }
+        let pip = Placement::Stage.after(crate::placement::Move::PictureInPicture {
+            ratio: 16. / 9.,
+            corner: egui::Align2::RIGHT_BOTTOM,
+        });
+        let mut compact = bench(NARROW, watched(pip));
+        compact.click("Bring back to the call");
+        assert_eq!(compact.state.1, [CallAct::BringBack(dan())]);
+    }
+
+    #[test]
     fn a_narrow_picture_keeps_the_rest_behind_more() {
         let mut bench = on_stage(NARROW);
-        for shown in ["Volume", "More", "Full screen", "Stop watching"] {
+        for shown in [
+            "Volume",
+            "More",
+            "Full screen",
+            "Picture in picture",
+            "Stop watching",
+        ] {
             assert!(bench.has(shown), "{shown}");
         }
         assert!(!bench.has("Picture quality") && !bench.has("Open in a window"));

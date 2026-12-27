@@ -5,7 +5,6 @@ param(
     [Parameter(Mandatory)][string]$UpdatePackage
 )
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Read-ClarityPackage {
     param([string]$Path)
@@ -15,41 +14,46 @@ function Read-ClarityPackage {
     if (!$checksum -or $checksum.TrimEnd("`r","`n") -cne "$hash  $($file.Name)") {
         throw "Checksum mismatch for $($file.Name)"
     }
-    $archive = [IO.Compression.ZipFile]::OpenRead($file.FullName)
-    try {
-        $manifest = [xml]::new()
-        $manifest.XmlResolver = $null
-        $stream = $archive.GetEntry('AppxManifest.xml').Open()
-        try { $manifest.Load($stream) } finally { $stream.Dispose() }
-    } finally { $archive.Dispose() }
-    $id = $manifest.Package.Identity
-    $version = [version]$id.Version
-    if ($version.Revision -lt 0 -or $id.ProcessorArchitecture -cne 'x64' -or !$id.Publisher) {
-        throw 'Invalid x64 MSIX identity'
+    $info = $file.VersionInfo
+    $version = [version]$info.FileVersion.Trim()
+    $product = $info.ProductName.TrimEnd(' ')
+    if ($version.Revision -lt 0 -or $info.CompanyName.TrimEnd(' ') -cne 'Clarity Share' -or
+        $info.FileDescription.TrimEnd(' ') -cne "$product x64 Setup") {
+        throw 'Unexpected x64 installer metadata'
     }
     $label = if ($version.Revision) { $version.ToString() } else { $version.ToString(3) }
-    $suffix = switch -CaseSensitive ($id.Name) {
-        'ClarityShare.Desktop.Development' { '-development' }
-        'ClarityShare.Desktop' { if ($file.Name.EndsWith('-unsigned.msix')) { '-unsigned' } else { '' } }
-        default { throw 'Unexpected Clarity package identity' }
+    $suffix = switch -CaseSensitive ($product) {
+        'Clarity Share (Development)' { '-development' }
+        'Clarity Share (Unsigned)' { '-unsigned' }
+        'Clarity Share' { '' }
+        default { throw 'Unexpected Clarity installer' }
     }
-    if ($file.Name -cne "ClarityShare-$label-x64$suffix.msix") {
-        throw 'MSIX filename does not match the manifest'
+    if ($file.Name -cne "ClarityShare-$label-x64$suffix-Setup.exe") {
+        throw 'EXE filename does not match the installer version or channel'
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+    $signer = $signature.SignerCertificate.Thumbprint
+    if ($suffix -eq '-unsigned') {
+        if ($signature.Status -ne 'NotSigned') { throw 'Unexpected signer on an unsigned build' }
+    } elseif (!$signer -or $signature.Status -in @('HashMismatch','NotSigned')) {
+        throw 'Missing or damaged installer signature'
+    } elseif (!$suffix -and $signature.Status -ne 'Valid') {
+        throw 'Publisher verification failed'
     }
     [pscustomobject]@{
         Path = $file.FullName
         Version = $version
-        Name = $id.Name
-        Publisher = $id.Publisher
-        Suffix = $suffix
+        Name = $product
+        Signer = $signer
+        Hash = $hash
     }
 }
 
 $base = Read-ClarityPackage $BasePackage
 $update = Read-ClarityPackage $UpdatePackage
-if ($base.Name -cne $update.Name -or $base.Publisher -cne $update.Publisher -or $base.Suffix -cne $update.Suffix) {
-    throw 'MSIX identity or package type changed'
+if ($base.Name -cne $update.Name -or $base.Signer -cne $update.Signer) {
+    throw 'Installer channel or signer changed'
 }
-if ($update.Version -le $base.Version) { throw 'MSIX upgrade requires a higher version' }
+if ($update.Version -le $base.Version) { throw 'An upgrade requires a higher version' }
 $base
 $update

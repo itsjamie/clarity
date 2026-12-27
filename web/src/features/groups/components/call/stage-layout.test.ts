@@ -23,6 +23,22 @@ function apart(a: Box, b: Box) {
 }
 
 describe('the stage of a call', () => {
+  it('fits four undistorted streams and centers the third while a fourth is away', () => {
+    const room = { width: 1288, height: 728 };
+    expect(pictures(room, [wide, wide, wide, wide]).boxes[3]).toEqual({ left: 648, top: 368, width: 640, height: 360 });
+    expect(pictures(room, [wide, wide, wide]).boxes[2]!.left).toBe(324);
+    for (const stage of [room, desk, phone]) {
+      for (const ratios of [[wide, wide, wide], [wide, wide, wide, wide], [0.4, 1, 2, 3]]) {
+        const { boxes } = pictures(stage, ratios);
+        expect(boxes).toHaveLength(ratios.length);
+        boxes.forEach((box, i) => {
+          inside(stage, box);
+          expect(Math.abs(box.width / box.height - ratios[i]!)).toBeLessThan(0.05);
+          for (const other of boxes.slice(0, i)) apart(box, other);
+        });
+      }
+    }
+  });
   it.each([
     ['one person is large, but no poster', desk, 1, { columns: 1, width: 476, height: 400 }],
     ['one person is no poster in a large window either', large, 1, { columns: 1, width: 560, height: 400 }],

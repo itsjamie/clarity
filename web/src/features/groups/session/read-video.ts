@@ -1,12 +1,11 @@
 import { readMp4 } from '@/lib/media/mp4';
 import { indexed } from '@/lib/media/webm';
-import type { MediaFacts } from './file-machine';
+import { sharedFileName, type MediaFacts } from './file-machine';
 
-/** What the server takes: the length, a side, the still and a name. */
+/** What the server takes for the length, a side and the still. */
 const LONGEST = 6 * 3_600_000;
 const SIDE = 8192;
 const STILL_BYTES = 256 * 1024;
-const NAME_BYTES = 120;
 /** The server keeps a still of this size, so a larger one would be for nothing. */
 const STILL_SIDE = 640;
 /** A video that the browser neither opens nor refuses in this time goes
@@ -44,17 +43,12 @@ async function endingOf(file: Blob) {
   return /(?:moov|mdat|wide|free)$/u.test(start) ? ['.mov'] : [];
 }
 
-/** The name as the server takes it, with one of these endings. A Mac puts the
- * time with dots into the name of a recording, and writes an accent as a letter
- * of its own. Windows keeps a few names for devices. */
+/** The name as the server takes it, with one of these endings. */
 export function videoName(name: string, endings: string[] = []) {
   const at = name.lastIndexOf('.');
   const own = name.slice(at).toLowerCase();
   const ending = endings.includes(own) ? own : endings[0] ?? own;
-  let stem = name.slice(0, at).normalize('NFC').replace(/[^\p{Alphabetic}\p{N} _()-]+/gu, '-').trim();
-  while (new TextEncoder().encode(stem + ending).length > NAME_BYTES) stem = [...stem].slice(0, -1).join('').trimEnd();
-  if (/^(?:con|prn|aux|nul|(?:com|lpt)\p{N})$/iu.test(stem)) stem += '_';
-  return (stem || 'Video') + ending;
+  return sharedFileName(name.slice(0, at), ending, 'Video');
 }
 
 /** Opens a video as if to play it. */

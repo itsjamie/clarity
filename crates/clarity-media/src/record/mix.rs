@@ -28,7 +28,7 @@ pub(super) fn description(app: bool, microphone: Option<&VoiceInput>) -> String 
              ! mix.sink_2 voice. ! {}",
             input.source(),
             input.processing().chain(),
-            voice_speech::BRANCH,
+            voice_speech::capture(),
         );
     }
     mix

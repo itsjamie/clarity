@@ -22,7 +22,7 @@ export function TabBar() {
       <Link to="/" aria-current={current('/')}><Face icon="home" badge={waiting > 0 ? <Badge count={waiting} kind="waiting" /> : rooms && <RoomBadge />} rooms={rooms}>Home</Face></Link>
       <button type="button" aria-current={current('/groups')} onClick={() => {
         // Direct messages belong to Home, so this tab returns to the last group.
-        const here = place.kind === 'conversation' || place.kind === 'group' || place.kind === 'call' || place.kind === 'group-settings';
+        const here = place.kind === 'conversation' || place.kind === 'voice' || place.kind === 'group' || place.kind === 'call' || place.kind === 'group-settings';
         go(here ? place : arrival(places, roster), { list: true });
       }}><Face icon="chat" badge={mentions > 0 ? <Badge count={mentions} kind="mention" /> : unread && <Badge count={1} kind="dot" />}>Groups</Face></button>
       <Link to="/friends" aria-current={current('/friends')}><Face icon="people" badge={<Badge count={requests} kind="request" />}>Friends</Face></Link>

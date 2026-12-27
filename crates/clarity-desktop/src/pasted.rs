@@ -134,7 +134,7 @@ fn begins(text: &str, with: &str) -> bool {
     start.is_some_and(|start| start.eq_ignore_ascii_case(with))
 }
 
-/// The links that a computer opens in this app, as the package declares them,
+/// The links that a computer opens in this app, as the installer declares them,
 /// begin with this. Behind it is the link that a browser would open.
 const SCHEME: &str = "clarity-share:";
 
@@ -264,13 +264,25 @@ mod tests {
 
     #[test]
     fn windows_opens_such_links_in_this_app() {
-        let manifest = include_str!("../../../deploy/windows/AppxManifest.xml");
-        let name = format!("Name=\"{}\"", SCHEME.trim_end_matches(':'));
-        let scheme = manifest.split("<uap3:Protocol").nth(1).expect("a scheme");
-        let scheme = scheme.split('>').next().unwrap_or_default();
-        assert!(scheme.contains(&name), "{scheme}");
+        let setup = include_str!("../../../deploy/windows/Clarity.iss");
+        let key = format!(r"Software\Classes\{}", SCHEME.trim_end_matches(':'));
+        let command = setup
+            .lines()
+            .find(|line| {
+                line.starts_with("Root: HKCU;")
+                    && line.contains(&format!(r"{key}\shell\open\command"))
+            })
+            .expect("a per-user deep link handler");
+        assert!(
+            setup
+                .lines()
+                .any(|line| line.contains(&key) && line.contains("\"URL Protocol\""))
+        );
         // One argument, whatever the link holds.
-        assert!(scheme.contains("Parameters=\"&quot;%1&quot;\""), "{scheme}");
+        assert!(
+            command.contains(r#"ValueData: """{app}\bin\clarity-launcher.exe"" ""%1""""#),
+            "{command}"
+        );
     }
 
     #[test]

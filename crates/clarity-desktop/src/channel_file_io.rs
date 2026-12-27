@@ -21,7 +21,7 @@ mod picker_test;
 pub(crate) struct Draft {
     pub nonce: String,
     pub contents: Contents,
-    /// The still of a video, for whoever sends it.
+    /// A small preview of a pasted image or the still of a video, for whoever sends it.
     pub picture: Option<egui::TextureHandle>,
     /// Something that was recorded here, which is nowhere else.
     pub unique: bool,
@@ -232,6 +232,10 @@ pub(in crate::groups) fn thumbnail(bytes: &[u8]) -> Result<egui::ColorImage, ()>
     ))
 }
 
+/// What the server accepts for a picture.
+pub(super) const LONGEST: u32 = 8192;
+pub(super) const PIXELS: u64 = 12_500_000;
+
 /// A picture as it was shared, no larger than the graphics card takes. With it comes one for a
 /// window that is smaller.
 pub(in crate::groups) fn original(
@@ -239,9 +243,6 @@ pub(in crate::groups) fn original(
     card: usize,
     window: egui::Vec2,
 ) -> Result<(egui::ColorImage, Option<egui::ColorImage>), ()> {
-    /// What the server accepts.
-    const LONGEST: u32 = 8192;
-    const PIXELS: u64 = 12_500_000;
     let reader = ImageReader::new(std::io::Cursor::new(bytes));
     let mut reader = reader.with_guessed_format().map_err(|_| ())?;
     if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {

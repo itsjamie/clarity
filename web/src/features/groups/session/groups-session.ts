@@ -4,6 +4,7 @@ import { deviceName } from '@/lib/identity/device-name';
 import { identityStore } from '@/lib/presence/presence-service';
 import { accountOf, parseAccount, selectAccount, storedAccount, type Account, type AccountSelection, type LocalIdentity } from './account-machine';
 import { callTarget, type Call } from './call-state';
+import { loadChannels, saveChannels } from './channel-choices';
 import { accessChanged, conversationKey, onLatest, sameConversation, unchanged, type ChannelState, type Conversation, type Shown, type Step } from './channel-machine';
 import type { Outcome } from './command-outcome';
 import type { Connection } from './connection-machine';
@@ -55,6 +56,8 @@ export interface GroupsView {
   /** The channel of a call that failed, while it can still be joined. */
   again?: VoiceTarget;
   places: Places;
+  /** Only a selected voice channel matching this call shows its live controls. */
+  atCall: boolean;
   /** The group or DM that the current place belongs to. A call that was lost still
    * belongs to its channel, so nothing moves while someone reads why. */
   groupId?: string;
@@ -162,12 +165,14 @@ export class GroupsSession {
     const again = call.kind === 'failed' && this.#lastCall && voiceAvailable(roster?.groups ?? [], this.#lastCall)
       ? this.#lastCall : undefined;
     const { place } = this.#places;
-    const groupId = place.kind === 'call' ? (callTarget(call) ?? again)?.groupId : groupOf(place);
+    const target = callTarget(call) ?? again ?? (call.kind === 'leaving' ? this.#lastCall : undefined);
+    const atCall = place.kind === 'call' || (place.kind === 'voice' && sameConversation(place, target));
+    const groupId = place.kind === 'call' ? target?.groupId : groupOf(place);
     return {
       account: this.#account, connection, roster: this.#lists, known: !!roster,
       canCreate: this.#account.kind === 'own' && roster?.canCreateGroup !== false, links: roster?.links === true,
       notice: state.kind === 'ready' || state.kind === 'pending' ? state.notice : none,
-      chat, call, places: this.#places, ...(groupId && { groupId }), ...(again && { again }), ...(this.#alert && { alert: this.#alert }),
+      chat, call, atCall, places: this.#places, ...(groupId && { groupId }), ...(again && { again }), ...(this.#alert && { alert: this.#alert }),
     };
   }
 
@@ -187,6 +192,7 @@ export class GroupsSession {
   // Connection and account
 
   get #account() { return accountOf(this.#identity, this.#selection, this.#primary); }
+  get #accountKey() { return this.#selection.kind === 'own' ? this.#identity?.publicKey : this.#selection.primary; }
   /** The friend code that the current groups account acts as. */
   get #code() { const account = this.#account; return 'code' in account ? account.code : ''; }
 
@@ -250,9 +256,10 @@ export class GroupsSession {
     // From here on, whatever the previous client still says is ignored.
     this.#client = this.#create(selection.kind === 'own' ? undefined : selection.primary);
     previous.close();
+    const account = this.#accountKey;
     this.media.forget();
     this.recorder.forget();
-    this.#places = placeTransition(this.#places, { kind: 'clear' });
+    this.#places = placeTransition(this.#places, account ? { kind: 'restore', channels: loadChannels(account) } : { kind: 'clear' });
     this.#keep({});
     this.player.stop();
     this.#confirmed = [];
@@ -315,7 +322,8 @@ export class GroupsSession {
     this.#confirmed = next.groups;
     const answered = prior.kind === 'pending' && response?.requestId === prior.requestId ? prior.command : undefined;
     const own = answered && ownChanges.includes(answered.type);
-    this.#place({ kind: 'roster', groups: next.groups, code: this.#code, shown: this.#watched && !own });
+    const call = !own && this.#view.atCall ? this.#lastCall : undefined;
+    this.#place({ kind: 'roster', groups: next.groups, code: this.#code, shown: this.#watched && !own, call });
     const drafts = this.#drafts;
     this.#keep(retainDrafts(drafts, at => !accessChanged(before, next.groups, at)));
     for (const { at, file } of recordingsLost(drafts, this.#drafts)) this.recorder.show(at, file);
@@ -406,11 +414,15 @@ export class GroupsSession {
 
   // Places
 
-  #place(event: PlaceEvent) { this.#places = placeTransition(this.#places, event); }
+  #place(event: PlaceEvent) {
+    const { channels } = this.#places;
+    this.#places = placeTransition(this.#places, event);
+    if (this.#accountKey && channels !== this.#places.channels) saveChannels(this.#accountKey, channels, this.#places.channels);
+  }
   get #groups() { return this.#client.roster?.groups ?? []; }
 
   #returnFromCall() {
-    this.#place({ kind: 'callOver', groupId: this.#lastCall?.groupId, groups: this.#groups, code: this.#code });
+    this.#place({ kind: 'callOver', ...this.#lastCall, groups: this.#groups, code: this.#code });
   }
 
   /** Goes to a place, or to the default one, and returns the number of the
@@ -420,8 +432,9 @@ export class GroupsSession {
     const visit = ++this.#visit;
     const { place: last } = this.#places;
     const target = place ?? (last.kind === 'none' || last.kind === 'invitation' ? arrival(this.#places, this.#groups) : last);
-    this.#place({ kind: 'go', place: target, visit, groups: this.#groups, code: this.#code });
-    if (this.#client.call.kind === 'none') this.#returnFromCall();
+    const call = target.kind === 'call' && (callTarget(this.#client.call) ?? this.#view.again);
+    this.#place({ kind: 'go', place: call ? { kind: 'voice', ...call } : target, visit, groups: this.#groups, code: this.#code });
+    if (this.#places.place.kind === 'call' && this.#client.call.kind === 'none') this.#returnFromCall();
     this.#notify();
     return visit;
   };
@@ -431,7 +444,7 @@ export class GroupsSession {
     if (!(visit in this.#places.visits)) return false;
     const before = this.#places;
     this.#place({ kind: 'visit', visit, groups: this.#groups, code: this.#code });
-    if (this.#client.call.kind === 'none') this.#returnFromCall();
+    if (this.#places.place.kind === 'call' && this.#client.call.kind === 'none') this.#returnFromCall();
     if (this.#places !== before) this.#notify();
     return true;
   };

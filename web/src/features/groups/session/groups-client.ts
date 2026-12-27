@@ -1,3 +1,4 @@
+import { voiceGrant, type VoiceGrant } from '@/features/voice/voice-machine';
 import { groupsUrl, PROTOCOL_VERSION } from '@/config/environment';
 import validate from '@/generated/group-response-validator.js';
 import type { GroupError, GroupRequest, GroupResponse, IceConfiguration, PresenceServerMessage } from '@/generated/protocol';
@@ -19,7 +20,7 @@ const clock = () => ({ wall: Date.now(), monotonic: performance.now() });
 
 interface VoiceMedia {
   /** `back` tells a call that goes on after a lost connection from a new one. */
-  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean): void;
+  start(url: string, token: string, update: (report: MediaReport) => void, ice: IceConfiguration | undefined, back: boolean, grant: VoiceGrant): void;
   refreshIce(ice: IceConfiguration): boolean;
   stop(): void;
 }
@@ -73,6 +74,7 @@ export class GroupsClient {
   #poll?: number;
   readonly #waiting = new Map<LocalCommand, Waiting>();
   readonly #listeners = new Set<() => void>();
+  #updateDepth = 0;
   readonly #ice = new IceRefreshScheduler({
     retryMs: 3000,
     requestRefresh: () => {
@@ -105,7 +107,9 @@ export class GroupsClient {
     return () => this.#listeners.delete(listener);
   }
 
-  #notify() { this.#listeners.forEach(listener => listener()); }
+  #notify() {
+    if (this.#updateDepth === 0) this.#listeners.forEach(listener => listener());
+  }
 
   // Connection
 
@@ -453,6 +457,19 @@ export class GroupsClient {
   }
 
   #update(state: GroupsState, response?: GroupResponse) {
+    // Starting the next request can synchronously enter another step before
+    // the remaining commands are held again. A join must stay visible across
+    // that handoff, or the session will think the call ended.
+    this.#updateDepth++;
+    try {
+      this.#step(state, response);
+    } finally {
+      this.#updateDepth--;
+    }
+    this.#notify();
+  }
+
+  #step(state: GroupsState, response?: GroupResponse) {
     const prior = this.#state;
     const step: Step = { prior, next: state, response, before: this.roster?.groups ?? [] };
     this.#show(channelAfter(this.#chat, step));
@@ -474,7 +491,6 @@ export class GroupsClient {
     for (const command of held) this.#submit(command);
     this.#catchUp(prior, response);
     this.#shareName();
-    this.#notify();
   }
 
   /** Everything else that needs the socket goes first. */
@@ -569,11 +585,11 @@ export class GroupsClient {
     } else if (result.reply.type === 'voiceJoined') {
       this.#voiceEvent({ kind: 'grant', id });
       if (this.#voice.kind !== 'connecting' || this.#voice.id !== id) return;
-      const update = (report: MediaReport) => this.#voiceEvent(report === 'outdated' ? { kind: 'failure', id, reason: report } : { kind: report, id });
+      const update = (report: MediaReport) => this.#voiceEvent(report === 'outdated' || report === 'forwardingRequired' ? { kind: 'failure', id, reason: report } : { kind: report, id });
       const { ice, serverTimestamp, token } = result.reply;
       if (ice) this.#ice.schedule(ice.expiresAt, serverTimestamp ?? '');
       const back = this.#recovery.kind !== 'inactive';
-      if (this.options.media) this.options.media.start(new URL('/api/v1/voice', url).href, token, update, ice, back);
+      if (this.options.media) this.options.media.start(new URL('/api/v1/voice', url).href, token, update, ice, back, voiceGrant(result.reply));
       else update('failure');
     }
   }

@@ -55,7 +55,7 @@ interactive verification.
 )
 ```
 
-Signing produces a detached SHA256SUMS.asc over the manifest. Keep it beside SHA256SUMS and the exact files listed there. For a signed distribution require that file and verify the signer's fingerprint against the independently established publisher identity. Unsigned candidates only have integrity checks. Use the [Windows release procedure](WINDOWS-RELEASE.md) on the same commit to create and verify a publisher-signed MSIX. Retain its generated `.msix.sha256` separately and [check the upgrade pair](WINDOWS-RELEASE.md#check-an-upgrade). The Windows CI installer uses the development identity and is for testing only.
+Signing produces a detached SHA256SUMS.asc over the manifest. Keep it beside SHA256SUMS and the exact files listed there. For a signed distribution require that file and verify the signer's fingerprint against the independently established publisher identity. Unsigned candidates only have integrity checks. Use the [Windows release procedure](WINDOWS-RELEASE.md) on the same commit to create and verify a publisher-signed per-user EXE. Retain its generated `.exe.sha256` separately and [check the upgrade pair](WINDOWS-RELEASE.md#check-an-upgrade). The Windows CI installer uses the development identity and is for testing only.
 
 ## Running the reviewed server image
 

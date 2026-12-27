@@ -14,6 +14,9 @@ import { formatBitrate, formatPercent, formatResolution } from '@/utils/format';
 import { useGroups } from '../../session/groups-context';
 import { MicButtons } from './mic-buttons';
 import { SharePill } from './person-state';
+import { openScreenWindow } from './open-screen-window';
+import { ScreenWindow } from './screen-window';
+import { floating, freeCorner, type ScreenWindows, type WindowEvent } from './screen-window-machine';
 import { SharedScreen } from './shared-screen';
 import { placed, type Box } from './stage-layout';
 
@@ -26,15 +29,18 @@ function ignore() {}
 
 /** A screen that someone in the call shares and that you chose to watch. The
  * picture has all of the space, and the tools lie over it while you need them. */
-export function WatchedScreen({ engine, snapshot, screen, box, popped, onPopped, onShape }: {
+export function WatchedScreen({ engine, snapshot, screen, box, windows, onPopped, onShape }: {
   engine: VoiceEngine; snapshot: VoiceSnapshot; screen: Screen;
   /** Where the picture goes. There is no place while it has its own window. */
   box?: Box;
-  popped: boolean; onPopped: (id: string, popped: boolean) => void;
+  windows: ScreenWindows; onPopped: (event: WindowEvent) => void;
   onShape: (id: string, ratio: number) => void;
 }) {
   const { nameOf } = useGroups();
   const { id, identity, track, paused, quality } = screen;
+  const place = windows.get(id);
+  const popped = floating(place);
+  const popup = place?.kind === 'popup' ? place : undefined;
   const name = nameOf(snapshot.participants.find(entry => entry.identity === identity)?.name ?? identity);
   const figure = useRef<HTMLElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -47,7 +53,7 @@ export function WatchedScreen({ engine, snapshot, screen, box, popped, onPopped,
   const message = paused ? 'Screen paused' : cut ? 'Reconnecting the picture…'
     : !track || seen !== track ? 'Waiting for the picture…' : undefined;
   // Its own window stays open while there is no picture, and says why.
-  const shows = popped || (!!track && !paused);
+  const shows = !popup && (!!popped || (!!track && !paused));
   // Without a picture they are in nobody's way, and they say whose screen it is.
   const { hidden, tap } = useStageBar(!message, tools, figure);
   const picture = useCallback((of: MediaStreamTrack, ratio: number) => {
@@ -60,9 +66,9 @@ export function WatchedScreen({ engine, snapshot, screen, box, popped, onPopped,
     if (!element) return;
     const enter = () => {
       if (document.fullscreenElement === figure.current) void document.exitFullscreen().catch(ignore);
-      onPopped(id, true);
+      onPopped({ kind: 'open', id, place: { kind: 'native', host: element } });
     };
-    const leave = () => onPopped(id, false);
+    const leave = () => onPopped({ kind: 'back', id, host: element });
     element.addEventListener('enterpictureinpicture', enter);
     element.addEventListener('leavepictureinpicture', leave);
     return () => {
@@ -73,15 +79,51 @@ export function WatchedScreen({ engine, snapshot, screen, box, popped, onPopped,
     };
   }, [id, onPopped, shows]);
 
+  useEffect(() => {
+    if (!place || place.kind === 'native') return;
+    const { host } = place;
+    const back = () => onPopped({ kind: 'back', id, host });
+    if (place.kind === 'blocked') {
+      const timer = window.setTimeout(back, 5000);
+      return () => { window.clearTimeout(timer); back(); };
+    }
+    const child = place.host;
+    const close = () => { if (!child.closed) child.close(); };
+    child.addEventListener('pagehide', back);
+    window.addEventListener('pagehide', close);
+    // A closed or crashed window need not deliver pagehide.
+    const timer = window.setInterval(() => { if (child.closed) back(); }, 500);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', close);
+      child.removeEventListener('pagehide', back);
+      close();
+      back();
+    };
+  }, [id, onPopped, place]);
+
+  const popOut = () => {
+    const slot = freeCorner(windows);
+    if (slot === undefined) return;
+    const place = openScreenWindow(slot);
+    if (place.kind === 'popup' && document.fullscreenElement === figure.current) void document.exitFullscreen().catch(ignore);
+    onPopped({ kind: 'open', id, place });
+  };
+  if (popup) return <ScreenWindow place={popup} name={name} engine={engine} screen={screen}
+    interrupted={cut} message={message} onPicture={picture} />;
+
   return (
     <figure ref={figure} className="watched-screen" aria-label={'Screen of ' + name} tabIndex={-1} data-who={identity}
-      hidden={popped} data-quiet={hidden || undefined} style={box && placed(box)}
+      hidden={!!popped} data-quiet={hidden || undefined} style={box && placed(box)}
       onPointerDown={event => { finger.current = event.pointerType === 'touch'; }}
       onClick={event => { if (finger.current && !tools.current?.contains(event.target as Node)) tap(); }}
       onDoubleClick={event => { if (!finger.current && !tools.current?.contains(event.target as Node)) toggleFull(); }}>
       {shows && <SharedScreen track={paused || (popped && cut) ? undefined : track} words={message} video={video} label={'Screen from ' + name} onPicture={picture} />}
       {message && <p className="watched-screen__message" role="status">
         {paused ? <Icon name="pause" size={20} /> : <Spinner size={20} />}{message}</p>}
+      {place?.kind === 'blocked' && <p className="watched-screen__blocked" role="alert">
+        Allow pop-ups for Clarity to open this screen in a window.
+      </p>}
       <div ref={tools} className="watched-screen__tools">
         <span className="watched-screen__who">
           <strong><bdi>{name}</bdi></strong>
@@ -99,8 +141,14 @@ export function WatchedScreen({ engine, snapshot, screen, box, popped, onPopped,
             <Quality engine={engine} screen={screen} />
           </Popover>
           <IconButton icon={full ? 'collapse' : 'expand'} label={full ? 'Leave full screen' : 'Full screen'} tooltipSide="top" onClick={toggleFull} />
-          {document.pictureInPictureEnabled && !paused && <IconButton icon="popout" label="Open in a window" tooltipSide="top"
-            onClick={() => void video.current?.requestPictureInPicture().catch(ignore)} />}
+          {document.pictureInPictureEnabled && !paused && <IconButton icon="picture-in-picture" label="Picture in picture" tooltipSide="top"
+            onClick={() => {
+              // The browser has one native PiP slot. Never evict a screen
+              // already playing there when another person's picture opens.
+              if (document.pictureInPictureElement) popOut();
+              else void video.current?.requestPictureInPicture().catch(ignore);
+            }} />}
+          <IconButton icon="popout" label="Open in a window" tooltipSide="top" onClick={popOut} />
           <IconButton icon="close" label="Stop watching" tooltipSide="top" onClick={() => engine.watch(id, false)} />
         </span>
       </div>

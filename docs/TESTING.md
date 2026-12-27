@@ -229,7 +229,7 @@ screen or to `web/src/styles`, look at it in a window of 1280 by 800 and in one 
    A link into a group and one for a device, each also after it was used.
 2. A channel with unread messages, a picture, the member list and a search.
    Give one person and one channel a long name.
-3. A call without a screen, with your own share and with two watched screens.
+3. A call without a screen, with your own share, and with two and four watched screens.
 4. The settings of the app and of a group, down to their last row.
 5. A room as its host and as a guest, with the chat open, paused and closed.
 
@@ -241,10 +241,10 @@ is shown as online or offline while the server does not answer.
 ## Desktop acceptance
 
 On Linux, install the native and test dependencies from the CI workflow.
-Run the following from the repository root. The first test opens the
-two-share gallery on a private Xvfb display and sends WM_DELETE_WINDOW
-to its own visible child viewport. It requires both textures to keep
-consuming new frames after returning inline.
+Run the following from the repository root. The first test opens four
+picture-in-picture windows on a private Xvfb display and sends
+`WM_DELETE_WINDOW` to one of them. Only that screen returns to the
+gallery. All four textures must keep consuming new frames.
 
 ```bash
 bash scripts/test-linux-popout.sh
@@ -324,12 +324,12 @@ of all nine embedded clips. They never post a desktop notice.
 cargo test --locked -p clarity-desktop --bin clarity-gui -- notification audience room_chat channel_bell muted_group group_alerts live_room_viewer departed_viewer swapping_viewers the_first_frame_notice
 cargo test --locked -p clarity-identity notification
 cargo test --locked -p clarity-client -- audience screen_sound_requires
-cargo test --locked -p clarity-server -- voice_proxy
+cargo test --locked -p clarity-server -- peer_routes
 ```
 
-The voice proxy test uses two local WebSocket clients and a simulated SFU.
-It verifies the publisher's list on Watch, Stop and disconnect and checks
-that a client without the option continues to receive binary signals only.
+The native route tests check direct and forwarded viewers, changes of route,
+and rejection of stale layouts. The server tests cover routing on Watch,
+Stop and disconnect.
 The [native voice lab](VOICE-LAB.md#native-interoperability) also checks
 the publisher's reports against real browser subscriptions. Watching, stopping
 and watching again must report one, zero and one viewer without leaving the call.

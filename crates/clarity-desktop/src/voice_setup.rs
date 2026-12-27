@@ -549,7 +549,7 @@ impl Groups {
     pub fn audio_settings(&mut self, ui: &mut Ui, pal: &Palette, audio: &mut Audio) -> bool {
         let talk = (!self.voice.can_join()).then(|| self.voice.push_to_talk());
         let changed = self.setup.show(ui, pal, audio, talk.as_ref());
-        let sentence = "Whoever runs the voice server can access the audio and video of a call.";
+        let sentence = "Group calls start peer to peer. Your server can forward media on request or when upload is limited.";
         note(ui, pal, Tone::Info, sentence);
         changed
     }

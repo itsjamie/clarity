@@ -20,6 +20,7 @@ pub enum Act {
     /// Fill the display, or stop that.
     FullScreen,
     PopOut,
+    PictureInPicture,
     BringBack,
     KeepOnTop,
     Sound(Sound),
@@ -38,6 +39,14 @@ pub enum Look {
     Bar,
 }
 
+/// Native video in a room is drawn by the system below the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Home {
+    Call,
+    Room,
+    NativeRoom,
+}
+
 /// How many controls fit. The menu for a right click has all of them in any case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fits {
@@ -46,6 +55,10 @@ pub enum Fits {
     Buttons,
     /// What is used least is behind "More".
     Few,
+    /// Four or fewer buttons over a small tile.
+    Compact,
+    /// Only the menu and, where possible, picture in picture.
+    Tiny,
 }
 
 impl Fits {
@@ -74,15 +87,13 @@ pub struct Tools<'a> {
     pub reduced: bool,
     /// The picture in numbers, see [`readout`].
     pub readout: Option<String>,
-    /// Whether it can have a window of its own.
-    pub pops_out: bool,
-    /// Where it belongs: "the call".
-    pub home: &'a str,
+    pub home: Home,
     /// What ends it.
     pub stop: (Icon, &'a str),
 }
 
 const POP_OUT: &str = "Open in a window";
+const PIP: &str = "Picture in picture";
 const KEEP: &str = "Keep on top";
 /// What asks for a smaller picture.
 pub const SAVE: &str = "Save bandwidth";
@@ -151,8 +162,10 @@ impl Tools<'_> {
     ) -> Option<Act> {
         let mut act = None;
         if self.picture {
-            act = self.sound(ui, pal, (at, fits));
-            if fits == Fits::Few {
+            if fits != Fits::Tiny {
+                act = self.sound(ui, pal, (at, fits));
+            }
+            if matches!(fits, Fits::Few | Fits::Compact | Fits::Tiny) {
                 let trigger = button(at, Icon::More, "More").show(ui, pal);
                 menu(ui, pal, &trigger, |ui| {
                     act = self.menu(ui, pal).or(act.take());
@@ -177,17 +190,26 @@ impl Tools<'_> {
             let pin = button(at, Icon::Pin, KEEP).pressed(window.on_top);
             tool(ui, pin, Act::KeepOnTop);
         }
-        let (icon, label) = full_screen(self.placement.full());
-        let fill = button(at, icon, label).shortcut("F11");
-        tool(ui, fill, Act::FullScreen);
+        if !matches!(fits, Fits::Compact | Fits::Tiny) {
+            let (icon, label) = full_screen(self.placement.full());
+            let fill = button(at, icon, label).shortcut("F11");
+            tool(ui, fill, Act::FullScreen);
+        }
         if matches!(self.placement, Placement::Window(_)) {
             let back = self.back_label();
             tool(ui, button(at, Icon::ArrowLeft, &back), Act::BringBack);
         } else if self.picture {
-            if self.pops_out && fits != Fits::Few {
+            if self.home == Home::Call && (fits != Fits::Tiny || ui.max_rect().width() >= 68.0) {
+                tool(
+                    ui,
+                    button(at, Icon::PictureInPicture, PIP),
+                    Act::PictureInPicture,
+                );
+            }
+            if self.home != Home::NativeRoom && matches!(fits, Fits::All | Fits::Buttons) {
                 tool(ui, button(at, Icon::Popout, POP_OUT), Act::PopOut);
             }
-            if at == Look::Over {
+            if at == Look::Over && fits != Fits::Tiny {
                 let (icon, label) = self.stop;
                 tool(ui, button(at, icon, label), Act::Stop);
             }
@@ -202,7 +224,7 @@ impl Tools<'_> {
         let sound = match (fits, at) {
             (Fits::All, Look::Over) => row.over_picture().show(ui, pal, 170.0),
             (Fits::All, Look::Bar) => row.show(ui, pal, 150.0),
-            (Fits::Buttons | Fits::Few, _) => {
+            (Fits::Buttons | Fits::Few | Fits::Compact | Fits::Tiny, _) => {
                 let icon = match volume.silent() {
                     true => Icon::SpeakerOff,
                     false => Icon::Speaker,
@@ -233,7 +255,11 @@ impl Tools<'_> {
             item(MenuItem::new(&back).icon(Icon::ArrowLeft), Act::BringBack);
             let pin = MenuItem::new(KEEP).checked(window.on_top);
             item(pin, Act::KeepOnTop);
-        } else if self.pops_out {
+        } else if self.home != Home::NativeRoom {
+            item(
+                MenuItem::new(PIP).icon(Icon::PictureInPicture),
+                Act::PictureInPicture,
+            );
             item(MenuItem::new(POP_OUT).icon(Icon::Popout), Act::PopOut);
         }
         item(MenuItem::new(SAVE).checked(self.saving), Act::Save);
@@ -265,7 +291,11 @@ impl Tools<'_> {
     }
 
     fn back_label(&self) -> String {
-        format!("Bring back to {}", self.home)
+        match self.home {
+            Home::Call => "Bring back to the call",
+            Home::Room | Home::NativeRoom => "Bring back to the room",
+        }
+        .to_owned()
     }
 }
 

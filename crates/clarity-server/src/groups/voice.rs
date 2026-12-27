@@ -1,5 +1,7 @@
 //! Private LiveKit admission. Only the SQLite worker grants or changes
 //! membership. The proxy consumes an issued ticket exactly once.
+use super::peer_routes::RouteCounts;
+use super::peer_socket::{Access, Connection, MediaRoom, Viewer};
 use super::store::Store;
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -61,6 +63,8 @@ pub(super) struct Location {
 
 struct Seat {
     ticket: Admission,
+    access: Access,
+    media: MediaRoom,
     session: Session,
     stop: CancellationToken,
     signer: [u8; 32],
@@ -110,7 +114,6 @@ impl Seat {
 pub(crate) struct Voice(Arc<Inner>);
 struct Inner {
     changes: super::Changes,
-    audiences: super::voice_proxy::Audiences,
     addr: SocketAddr,
     key: String,
     secret: SecretString,
@@ -130,6 +133,25 @@ impl Voice {
 
     pub(super) fn tasks(&self) -> u64 {
         (TASK_BUDGET - self.0.budget.available_permits()) as u64
+    }
+
+    pub(super) fn route_counts(&self) -> RouteCounts {
+        // Every seat in a room shares its plan. Snapshot the distinct rooms
+        // and release the admission lock before examining any routes.
+        let rooms: HashMap<_, _> = self
+            .0
+            .seats
+            .lock()
+            .expect("voice seats")
+            .values()
+            .filter(|seat| seat.active() && matches!(seat.ticket, Admission::Connected))
+            .map(|seat| (seat.room.clone(), seat.media.clone()))
+            .collect();
+        let mut counts = RouteCounts::default();
+        for room in rooms.values() {
+            room.count_into(&mut counts);
+        }
+        counts
     }
 
     pub(super) fn changes(&self) -> super::Changes {
@@ -174,7 +196,6 @@ impl Voice {
         );
         Ok(Self(Arc::new(Inner {
             changes: Default::default(),
-            audiences: Default::default(),
             addr,
             key,
             secret: secret.into(),
@@ -194,9 +215,6 @@ impl Voice {
     }
     pub(super) fn address(&self) -> SocketAddr {
         self.0.addr
-    }
-    pub(super) fn audiences(&self) -> &super::voice_proxy::Audiences {
-        &self.0.audiences
     }
     fn sign(&self, mut claims: Value) -> String {
         claims["iss"] = json!(self.0.key);
@@ -246,17 +264,43 @@ impl Voice {
             .is_ok_and(|v| v == json!({"rooms":[]}) || v == json!({}))
     }
 
-    pub(super) fn authorize(&self, token: &str) -> Option<CancellationToken> {
+    pub(super) fn attach<T>(
+        &self,
+        ticket: &str,
+        claim: impl Fn(
+            &mut Access,
+            &[u8; 32],
+            &CancellationToken,
+        ) -> Option<tokio::sync::mpsc::Receiver<T>>,
+    ) -> Option<Connection<T>> {
+        let digest = Sha256::digest(ticket).into();
+        let mut seats = self.0.seats.lock().expect("voice seats");
+        seats.iter_mut().find_map(|(id, seat)| {
+            if !seat.active()
+                || !matches!(seat.ticket, Admission::Issued { until, .. } if Instant::now() < until)
+            {
+                return None;
+            }
+            let rx = claim(&mut seat.access, &digest, &seat.stop)?;
+            Some(Connection {
+                id: id.to_string(),
+                room: seat.media.clone(),
+                stop: seat.stop.clone(),
+                rx,
+            })
+        })
+    }
+
+    pub(super) fn authorize(&self, token: &str) -> Option<(CancellationToken, Viewer)> {
         let hash = Sha256::digest(token).into();
         let mut seats = self.0.seats.lock().expect("voice seats");
-        seats.values_mut().find_map(|s| {
-            (!s.session.end.is_cancelled()
-                && !s.stop.is_cancelled()
-                && s.ticket.claim(&hash, Instant::now()))
-            .then(|| {
-                self.0.changes.notify();
-                s.stop.clone()
-            })
+        seats.iter_mut().find_map(|(id, s)| {
+            if !s.active() || !s.ticket.claim(&hash, Instant::now()) {
+                return None;
+            }
+            let viewer = s.media.enter(*id, &mut s.access)?;
+            self.0.changes.notify();
+            Some((s.stop.clone(), viewer))
         })
     }
     fn credentials(&self, id: Uuid) -> Result<clarity_protocol::IceConfiguration, GroupError> {
@@ -355,14 +399,14 @@ impl Voice {
         // the lock through insertion so an eviction cannot finish and erase
         // the last evidence of a retired room while signing the ticket.
         let mut seats = self.0.seats.lock().expect("voice seats");
-        let room = {
+        let (room, media) = {
             let live = seats.values().find(|s| s.active() && s.command == command);
             match live {
                 Some(s) if seats.values().any(|x| x.room == s.room && !x.active()) => {
                     return Err(GroupError::Unavailable);
                 }
-                Some(s) => s.room.clone(),
-                None => Uuid::new_v4().to_string(),
+                Some(s) => (s.room.clone(), s.media.clone()),
+                None => (Uuid::new_v4().to_string(), MediaRoom::default()),
             }
         };
         let token = self.sign(json!({
@@ -373,7 +417,12 @@ impl Voice {
                 "canPublishData": false, "canUpdateOwnMetadata": false
             }
         }));
+        let peer_ticket = Uuid::new_v4().to_string();
         let reply = GroupReply::VoiceJoined {
+            // Both names refer to the same one-use credential. A caller
+            // can claim only one protocol before RTC admission.
+            peer_ticket: Some(peer_ticket.clone()),
+            screen_ticket: Some(peer_ticket.clone()),
             ice: Some(ice),
             server_timestamp: Some(crate::presence_ws::now_string()),
             group_id: group_id.clone(),
@@ -383,6 +432,8 @@ impl Voice {
         let stop = CancellationToken::new();
         let until = Instant::now() + Duration::from_secs(30);
         let seat = Seat {
+            access: Access::new(&peer_ticket),
+            media: media.clone(),
             ticket: Admission::Issued {
                 digest: Sha256::digest(token).into(),
                 until,
@@ -447,6 +498,7 @@ impl Voice {
                 .get(&id)
                 .is_some_and(|s| matches!(s.ticket, Admission::Connected));
             if claimed {
+                media.leave(id);
                 voice.0.changes.notify();
             }
             let removed = !claimed || voice.remove(&room, id).await;

@@ -21,7 +21,8 @@ jobs:
     timeout-minutes: 60
     outputs:
       version: ${{ steps.pack.outputs.version }}
-      certificate: ${{ steps.pack.outputs.certificate }}
+      base_hash: ${{ steps.pack.outputs.base_hash }}
+      update_hash: ${{ steps.pack.outputs.update_hash }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -91,20 +92,27 @@ jobs:
         env:
           CLARITY_MEDIA_HEADLESS: '1'
         run: cargo test --locked -p clarity-media --lib broadcast::audio_quality -- --ignored --skip wasapi --test-threads=1 --nocapture
-      - name: Validate update metadata and development isolation
+      - name: Check migration of a packaged profile to the desktop EXE
         run: |
-          ./deploy/windows/test-feed.ps1
-          ./deploy/windows/test-upgrade.ps1
+          $compiler = ./deploy/windows/get-compiler.ps1
+          & $compiler /Q "/O$env:RUNNER_TEMP" ./deploy/windows/test-profile.iss
+          if ($LASTEXITCODE) { throw 'Migration test did not compile' }
+          $log = Join-Path $env:RUNNER_TEMP 'profile.log'
+          $test = Start-Process "$env:RUNNER_TEMP\TestProfile.exe" -WindowStyle Hidden -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=""$log"""
+          if ($test.ExitCode -or !(Select-String -Path $log -Quiet -SimpleMatch 'Clarity profile checks passed')) { throw 'Profile migration failed' }
       - name: Build and self-sign consecutive test installers
         id: pack
         run: |
           ./deploy/windows/package.ps1 -SelfSign
-          ./deploy/windows/package.ps1 -SelfSign -Revision 1
+          ./deploy/windows/package.ps1 -SelfSign -Revision 1 -VerifyUpdate
           $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object name -eq clarity-desktop).version
-          $cert = Get-FileHash "target/windows-package/ClarityShare-$version-x64-development.cer" -Algorithm SHA256
+          $base = "target/windows-package/ClarityShare-$version-x64-development-Setup.exe"
+          $update = "target/windows-package/ClarityShare-$version.1-x64-development-Setup.exe"
+          ./deploy/windows/test-upgrade.ps1 $base $update
           "version=$version" >> $env:GITHUB_OUTPUT
-          "certificate=$($cert.Hash)" >> $env:GITHUB_OUTPUT
+          "base_hash=$((Get-FileHash $base).Hash)" >> $env:GITHUB_OUTPUT
+          "update_hash=$((Get-FileHash $update).Hash)" >> $env:GITHUB_OUTPUT
       - name: Nightly release peer channel switching and screen resume with Chromium
         if: github.event_name == 'schedule'
         timeout-minutes: 12
@@ -133,9 +141,8 @@ jobs:
         with:
           name: clarity-windows-x64-test
           path: |
-            target/windows-package/*-x64-development.msix
-            target/windows-package/*-x64-development.msix.sha256
-            target/windows-package/*-x64-development.cer
+            target/windows-package/*-x64-development-Setup.exe
+            target/windows-package/*-x64-development-Setup.exe.sha256
           if-no-files-found: error
 
   install:
@@ -154,59 +161,62 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ needs.native.outputs.version }}
-          CERTIFICATE_HASH: ${{ needs.native.outputs.certificate }}
+          BASE_HASH: ${{ needs.native.outputs.base_hash }}
+          UPDATE_HASH: ${{ needs.native.outputs.update_hash }}
         run: |
           $prefix = "installer/ClarityShare-$env:VERSION"
-          $pair = ./deploy/windows/check-upgrade.ps1 "$prefix-x64-development.msix" "$prefix.1-x64-development.msix"
-          $cert = Get-Item -LiteralPath "$prefix-x64-development.cer"
-          if ((Get-FileHash $cert.FullName -Algorithm SHA256).Hash -cne $env:CERTIFICATE_HASH) {
-            throw 'Unexpected development certificate'
-          }
-          $trusted = Import-Certificate -FilePath $cert.FullName -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+          $pair = ./deploy/windows/check-upgrade.ps1 "$prefix-x64-development-Setup.exe" "$prefix.1-x64-development-Setup.exe"
+          if ($pair[0].Hash -ne $env:BASE_HASH -or $pair[1].Hash -ne $env:UPDATE_HASH) { throw 'Installer differs from the build' }
+          $id = 'ClarityShare.Desktop.Development'
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($id)_is1"
+          $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
           foreach ($package in $pair) {
-            $signature = Get-AuthenticodeSignature -LiteralPath $package.Path
-            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $trusted.Thumbprint) {
-              throw 'Invalid package signature or signer'
+            $install = Start-Process -FilePath $package.Path -ArgumentList $silent -PassThru -Wait -WindowStyle Hidden
+            if ($install.ExitCode) { throw "Setup failed with $($install.ExitCode)" }
+            $installed = Get-ItemProperty -LiteralPath $key
+            if ([version]$installed.DisplayVersion -ne $package.Version) { throw 'Wrong installed version' }
+            $app = $installed.InstallLocation
+            $bin = Get-ItemPropertyValue -LiteralPath "HKCU:\Software\ClarityShare\Installations\$id" -Name Bin
+            if ($bin -ne (Join-Path $app 'bin')) { throw 'Wrong installation directory' }
+            $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Clarity Share (Development).lnk'
+            if (!(Test-Path -LiteralPath $shortcut)) { throw 'Missing per-user Start shortcut' }
+            $command = (Get-Item 'HKCU:\Software\Classes\clarity-share\shell\open\command').GetValue('')
+            if ($command -ne """$bin\clarity-launcher.exe"" ""%1""") { throw 'Invalid URL handler' }
+            foreach ($exe in @('clarity.exe','clarity-gui.exe','clarity-launcher.exe')) {
+              $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $bin $exe)
+              if ($sig.SignerCertificate.Thumbprint -ne $package.Signer -or $sig.Status -eq 'HashMismatch') { throw "Bad signature for $exe" }
             }
-            Add-AppxPackage -Path $package.Path
-            $installed = Get-AppxPackage -Name ClarityShare.Desktop.Development
-            if (!$installed -or [version]$installed.Version -ne $package.Version) { throw 'Wrong installed version' }
-            $appId = $installed.PackageFamilyName + '!Clarity'
-            if (!(Get-StartApps | Where-Object AppID -eq $appId)) { throw 'Missing Start menu entry' }
           }
-          # From the installed package, the way Start runs it: its libraries and its
-          # folders work differently there than for the unpacked files.
+          $older = Start-Process -FilePath $pair[0].Path -ArgumentList $silent -PassThru -Wait -WindowStyle Hidden
+          if (!$older.ExitCode -or [version](Get-ItemPropertyValue $key DisplayVersion) -ne $pair[1].Version) { throw 'Downgrade was not blocked' }
           $start = './deploy/windows/start-app.ps1'
           if ((& $start '--check-runtime') -ne 1) { throw 'Expected a missing runtime on the clean VM' }
           # The same download, verification and private installation as the setup window.
           if (& $start '--install-runtime' -Seconds 480) { throw 'The installed app could not install GStreamer' }
           if (& $start '--check-runtime') { throw 'The installed app failed to load its GStreamer' }
-          $root = Join-Path $env:LOCALAPPDATA "Packages\$($installed.PackageFamilyName)\LocalCache\Local\Clarity\gstreamer\1.28.9"
-          if (!(Test-Path "$root\bin\gstreamer-1.0-0.dll") -or (Test-Path "$env:LOCALAPPDATA\Clarity")) {
-            throw 'GStreamer is not in the folder that Windows removes with the package'
+          $root = Join-Path $env:LOCALAPPDATA 'Clarity\gstreamer\1.28.9'
+          if (!(Test-Path "$root\bin\gstreamer-1.0-0.dll")) {
+            throw 'GStreamer is missing from the per-user data folder'
           }
           if ((Test-Path 'HKLM:\SOFTWARE\GStreamer1.0') -or (Test-Path 'HKCU:\SOFTWARE\GStreamer1.0')) {
             throw 'The private installation changed the registry'
           }
-          # Only the launcher is registered for activation. WindowsApps can deny
-          # direct execution of the bundled CLI, so test the same signed payload.
-          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
-              Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-          if (!$sdk) { throw 'Missing Windows SDK packaging tools' }
-          $unpacked = Join-Path $env:RUNNER_TEMP 'clarity-unpacked'
-          & $sdk.FullName unpack /p ($pair[1].Path) /d $unpacked
-          if ($LASTEXITCODE) { throw 'Could not unpack the signed MSIX' }
-          if (Get-ChildItem $unpacked -Recurse -Include 'gst*.dll','gst*.exe','*264*.dll','*265*.dll','avcodec*.dll') {
-            throw 'Unexpected media runtime in the MSIX'
+          if (Get-ChildItem $app -Recurse -Include 'gst*.dll','gst*.exe','*264*.dll','*265*.dll','avcodec*.dll') {
+            throw 'Unexpected media runtime in the installer'
           }
           $env:GST_REGISTRY_1_0 = Join-Path $env:RUNNER_TEMP "voice-$([guid]::NewGuid()).bin"
           $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = $root
           # GStreamer's plugin scanner needs the folder on PATH.
           $env:PATH = "$root\bin;$env:SystemRoot\System32;$env:SystemRoot"
-          & (Join-Path $unpacked 'bin\clarity.exe') --help
+          & (Join-Path $bin 'clarity.exe') --help
           if ($LASTEXITCODE) { throw 'Packaged CLI failed to launch' }
-          & (Join-Path $unpacked 'bin\clarity.exe') check-voice
+          & (Join-Path $bin 'clarity.exe') check-voice
           if ($LASTEXITCODE) { throw 'Packaged voice runtime failed the offline Opus/RTP check' }
+          $remove = Start-Process -FilePath ($installed.UninstallString.Trim('"')) -ArgumentList $silent -Wait -PassThru -WindowStyle Hidden
+          if ($remove.ExitCode -or (Test-Path $key) -or (Test-Path $shortcut) -or (Test-Path "$bin\clarity-gui.exe")) {
+            throw 'Uninstall failed to remove Clarity'
+          }
+          if (!(Test-Path -LiteralPath $root)) { throw 'Uninstall removed data outside the program folder' }
 
   capture:
     if: github.event_name == 'workflow_dispatch' && inputs.interactive && github.ref == 'refs/heads/main'

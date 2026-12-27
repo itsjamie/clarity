@@ -37,12 +37,12 @@ describe('voice grant lifetime', () => {
     expect(step(failed, { kind: 'leave' })).toEqual(idle);
   });
 
-  it('keeps the reason that a failure names, before and after the sound began', () => {
-    const failure = { kind: 'failure', id: 1, reason: 'outdated' } as const;
+  it.each(['outdated', 'forwardingRequired'] as const)('keeps %s before and after the sound began', reason => {
+    const failure = { kind: 'failure', id: 1, reason } as const;
     for (const state of [connecting, connected]) {
       const releasing = step(state, failure);
-      expect(releasing).toEqual({ kind: 'releasing', id: 1, reason: 'outdated' });
-      expect(step(releasing, { kind: 'released' })).toEqual({ kind: 'failed', reason: 'outdated' });
+      expect(releasing).toEqual({ kind: 'releasing', id: 1, reason });
+      expect(step(releasing, { kind: 'released' })).toEqual({ kind: 'failed', reason });
     }
     expect(step(connected, { ...failure, id: 2 })).toBe(connected);
   });

@@ -36,6 +36,8 @@ services:
         bind_addresses: ["127.0.0.1"]
         keys:
           clarity: "${VOICE_API_SECRET:?Set a dedicated random hex voice secret}"
+        video:
+          dynacast_pause_delay: 100ms
         rtc:
           congestion_control:
             use_send_side_bwe: true

@@ -22,10 +22,8 @@ export interface VoiceChoices {
 }
 
 export interface AppSettings {
-  /**
-   * Route all WebRTC media through the TURN relay (`iceTransportPolicy:
-   * 'relay'`), hiding this browser's IP from peers at the cost of latency.
-   */
+  /** Require TURN in guest rooms and select LiveKit forwarding by default
+   * for group calls. A caller can override the group choice during a call. */
   forceRelay: boolean;
   /** Capture profile new presenter sessions start with. */
   captureMode: CaptureMode;
@@ -121,6 +119,16 @@ function voiceChoices(value: unknown): VoiceChoices {
 export function loadAppSettings(
   storage: SettingsStorage = browserStorage('localStorage'),
 ): AppSettings {
+  // Some browsers expose Storage but refuse the read. A groups session can
+  // still start with the default devices and keep its choices in memory.
+  try {
+    return readAppSettings(storage);
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function readAppSettings(storage: SettingsStorage): AppSettings {
   const raw = storage.getItem(APP_SETTINGS_STORAGE_KEY);
   if (!raw) return { ...DEFAULT_SETTINGS };
   try {
@@ -156,15 +164,15 @@ export function saveAppSettings(
   patch: Partial<AppSettings>,
   storage: SettingsStorage = browserStorage('localStorage'),
 ): AppSettings {
-  const next = { ...loadAppSettings(storage), ...patch };
+  // Never overwrite other choices with defaults after a failed read.
+  const next = { ...readAppSettings(storage), ...patch };
   storage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify(next));
   return next;
 }
 
 /**
- * Whether peer connections must use `iceTransportPolicy: 'relay'`. True when
- * the user setting is on, or when the Playwright force-relay test hook is
- * active in test builds.
+ * Whether new rooms and group calls should start with the server selected.
+ * Test builds also honor the Playwright force-relay hook.
  */
 export function forceRelayEnabled(): boolean {
   if (
@@ -173,5 +181,6 @@ export function forceRelayEnabled(): boolean {
   ) {
     return true;
   }
-  return loadAppSettings().forceRelay;
+  // A failed read must not silently allow a direct connection.
+  return readAppSettings(browserStorage('localStorage')).forceRelay;
 }

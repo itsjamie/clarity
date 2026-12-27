@@ -4,7 +4,7 @@ pub(crate) use screen::sound_source;
 pub use screen::{
     ScreenEncoder, ScreenEncoding, ScreenSender, ScreenSource, ScreenTracks, SoundChange,
 };
-mod rate;
+pub(crate) mod rate;
 use crate::voice_sdp::{self, Endpoint};
 use crate::{VoiceProcessing, broadcast::CandidateQueue, ice::ice_endpoints, repair::Again};
 use clarity_protocol::IceConfiguration;
@@ -511,6 +511,12 @@ const START_ERROR: &str = "Voice capture unavailable";
 const SDP_ERROR: &str = "Voice negotiation failed";
 
 impl VoicePublisher {
+    /// Before offering a group publisher, gate its RTP by the current
+    /// viewer plan. SDP and ICE still negotiate the standby SFU transport.
+    pub fn peer_outputs(&self) -> Result<crate::PeerOutputs, String> {
+        crate::PeerOutputs::install(&self.peer)
+    }
+
     pub fn new(
         ice: &IceConfiguration,
         input: VoiceInput,
@@ -553,7 +559,7 @@ impl VoicePublisher {
              ! rtpopuspay name=voice_pay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,payload=111 \
              ! peer.sink_0 \
              spoken. ! {}",
-            crate::voice_speech::BRANCH
+            crate::voice_speech::capture()
         );
         let pipeline = if shared.is_some() {
             gst::parse::bin_from_description(&description, false).map_err(|_| START_ERROR)?

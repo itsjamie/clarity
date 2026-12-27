@@ -5,8 +5,7 @@ use crate::{
     theme::Palette,
     ui::{Button, Size, describe, keyed, plain, popover, strong, text},
 };
-use clarity_client::voice::{ShareStatus, VoiceEvent};
-use clarity_protocol::ScreenAudience;
+use clarity_client::voice::{ScreenAudience, ShareStatus, VoiceEvent};
 use egui::{ScrollArea, Ui, accesskit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

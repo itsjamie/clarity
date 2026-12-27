@@ -81,10 +81,12 @@ measured. These are single-run observations.
 
 ## Integration decision
 
-Prefer LiveKit for the next private voice prototype. Keep guest screen
-sharing on its existing WebRTC path. The SFU operator has access to
-unencrypted audio inside the service and sees connection and track
-metadata. The experiment does not provide end-to-end encryption.
+The experiment above compared two fixed topologies. Current group calls
+keep a LiveKit presence connection and route microphones and watched
+screens peer to peer first. A server preference or sustained upload
+pressure can select one SFU upload for multiple receivers. The operator
+sees signaling metadata and has access to forwarded media. Guest rooms
+have their own signaling and media lifecycle.
 The native client uses LiveKit protocol bindings with GStreamer
 webrtcbin, separate Opus publisher and subscriber transports and the
 same Clarity proxy as the browser. This avoids an additional native
@@ -106,6 +108,61 @@ refreshed tokens, before exposing voice. Test the
 [deployment ports](https://docs.livekit.io/transport/self-hosting/ports-firewall/)
 and measure the real staging host before fixing the operating envelope.
 
+## Verifying the media path
+
+From `web/`, run `node scripts/test-voice.mjs --routing` for browser calls.
+Build `cargo build -p clarity-server --bin clarity-server -p clarity-client --example voice_peer`
+and set `CLARITY_VOICE_NATIVE=1` for the browser and GStreamer version.
+The test uses the selected peer address's port and increasing RTP byte
+counters inside the test browser. The lab SFU listens on UDP 17882.
+Its connection can remain open the whole time. No addresses, SDP or
+credentials are included in the results.
+
+The local `--routing` run also reserves loopback port 3189 for the
+[monitoring listener](MONITORING.md). It compares the planned delivery
+counts with actual browser RTP on the selected paths. The browser tests
+check two direct microphones, an unwatched screen, voluntary forwarding
+and one shared upload for two constrained viewers. A viewer watching four
+presenters keeps four peer connections while moving the screens into
+separate windows. Stopping two shares leaves two direct videos.
+
+The unwatched-screen cases mute the call microphone, keep a moving
+screen and display audio open locally, and count outbound RTP payload
+bytes. Starting, joining the call and changing the source must all
+leave both counts at zero. Watch must decode the selected picture and
+send sound. Stop and the last viewer leaving must return to idle, with
+the local preview still available. The lab withholds the peer ticket, or both control tickets, to
+exercise previous clients and servers. It checks both directions between
+a peer client and a screen-only client. The native media tests
+`peer_routing_withholds_screen_and_sound_from_livekit_until_forwarded` and
+`unwatched_screen_and_its_sound_send_no_rtp_to_the_server` count buffers at
+the server transport for both routing modes.
+
+Check audio, then a screen before and after Watch, a server choice and
+a return to direct. The native cases check decoded frames and screen
+audio in both directions, first between two desktop processes and then
+between desktop and browser. The two-desktop case prints each screen's
+negotiated codec and exercises both screens simultaneously. The
+three-browser case injects sustained
+bandwidth pressure into two direct screen connections. The four-browser
+case injects packet loss into two microphone reports, checks that both
+listeners receive audio through LiveKit and the third stays direct, then
+mutes and reopens the microphone. All three listeners start direct again.
+The congestion inputs are synthetic. Capture, ICE, RTP, playback and
+the handoffs use real WebRTC and LiveKit connections.
+
+Run `node scripts/test-voice.mjs --packet-loss` with the local Chromium
+lab to exercise unmodified RTCP reports. The test enables 12% packet
+loss and 5 ms latency at the publisher before it opens the call. It
+requires increasing loss counters at both listeners, confirms one
+microphone upload through LiveKit, clears the impairment and checks that
+the last listener returns to a peer connection after the other leaves.
+With `CLARITY_VOICE_NATIVE=1`, the same command applies loss to both
+viewers of a desktop screen. The GStreamer sender has to detect sustained
+loss from the receivers' reports. Both viewers must receive the screen
+and its sound via LiveKit, then the last viewer must return to the peer
+connection when the other stops watching.
+
 ## Opt-in Clarity integration
 
 Run `node scripts/test-voice.mjs` from `web/` with the verified server
@@ -123,10 +180,25 @@ microphone closed. A separate ban test exercises real server eviction.
 It disables traces and video recordings. The default lab splits group
 management and chat across eight sequential Playwright runs. Each gets
 a fresh database so the shared creator stays within the 16-group limit
-even when tests retry. Direct messages, voice calls and the ten-profile
-scenario each get their own server so earlier loopback connections
+even when tests retry. Direct messages, voice calls, screen compatibility tests and the
+ten-profile scenario get fresh servers so earlier loopback connections
 cannot exhaust their connection allowance.
 The benchmark's standalone SDK download is unnecessary for this test.
+
+### Screen uploads
+
+Current clients choose a screen on the authenticated
+`/api/v1/voice/peers` socket before the first video publication. The
+previous protocol uses `/api/v1/voice/screens` for discovery and LiveKit
+for media. Both ticket fields redeem the same single-use grant. When
+clients use different protocols, the current client must opt into
+forwarding before they can exchange media. The lab checks that two
+viewers can share one upload until the last viewer stops watching.
+An older viewer needs a single video encoding to discover the screen
+through SDP without a first frame. Multiple quality layers are available
+when the share starts with current clients. The voice overlay and the lab
+set `video.dynacast_pause_delay` to 100 ms so native publishers receive
+the final unsubscribe promptly.
 
 ### Relay process restart
 
@@ -231,9 +303,13 @@ recording friend codes, URLs, screenshots of private chat or raw audio.
 4. Repeat while changing from Wi-Fi to cellular. Check the selected
    route, resume playback and leave. Verify microphone release.
 
-Set `CLARITY_VOICE_TEN=1` to isolate the ten-profile test. Two synthetic
-640 × 360 canvas sources send changing frames through the SFU. The test
-checks decoded colors and advancing frames, independent volume controls,
+Set `CLARITY_VOICE_TEN=1` to isolate the ten-profile test. The ten profiles
+can open 90 microphone links on one machine. For this scenario Vite uses
+the production React runtime to reduce CPU load and keeps `--mode test`
+for the lab controls.
+
+Two synthetic 640 × 360 canvas sources send changing frames directly to the viewer.
+The test checks decoded colors and advancing frames, independent volume controls,
 zero inbound video bytes for an unselected listener, source replacement,
 presenter departure and voice continuity. Picture-in-picture runs where
 Chromium exposes it. Set `CLARITY_REQUIRE_PIP=1` to fail if unavailable.
@@ -309,10 +385,12 @@ fallback limits leave more of the constrained link available to audio.
 
 Set `CLARITY_VOICE_LINK=1` alongside `CLARITY_VOICE_TEN=1` and
 `CLARITY_VOICE_QUALITY=1`. Run `node scripts/test-voice.mjs` from
-`web/`. The local SFU uses ICE Lite. Only the third participant's
-browser redirects the lab's media candidates through loopback UDP
-sockets in [voice-link.ts](../web/tests/voice-link.ts). The test checks
-selected candidate pairs against the current set of proxy ports.
+`web/`. The local SFU uses ICE Lite. The third participant opts into
+forwarding and redirects its media candidates through loopback UDP
+sockets in [voice-link.ts](../web/tests/voice-link.ts). That participant
+receives nine microphones through LiveKit. Another listener receives
+eight directly and one through LiveKit. The test checks both paths
+against the selected candidate pairs and the current proxy ports.
 
 For a local comparison, set `CLARITY_VOICE_PROBE=padding` or
 `CLARITY_VOICE_PROBE=media` in that command's environment. Leave it
@@ -871,18 +949,20 @@ or HTTPS. The browser requires explicit microphone permission to speak.
 
 Keep the LiveKit HTTP, WebSocket and admin API listener on loopback
 with no public proxy or port mapping. Never record query strings, headers,
-frames or credentials in proxy or SFU logs. Only Clarity's two signaling
-upgrade routes are exposed. Clarity checks the group socket's signing key,
-device grant, channel, blocks and membership before issuing a 30-second
-single-use ticket. The SFU sees the account code, transport addresses,
-a random room and participant ID, track activity and decrypted audio and
-video. A source restriction cannot establish what a modified client
-actually captures. There is no end-to-end encryption.
+frames or credentials in proxy or SFU logs. Clarity checks the group
+socket's signing key, device grant, channel, blocks and membership before
+issuing a 30-second admission. A current client redeems its peer ticket
+on `/api/v1/voice/peers` before redeeming the separate LiveKit ticket
+through Clarity. Each ticket works once. LiveKit sees the account code,
+transport addresses, a random room and participant ID, and its track
+announcements. Direct media stays between the peers. LiveKit can access
+the audio and video it forwards. A source restriction cannot establish
+what a modified client actually captures.
 
 One account can occupy one active seat. Limits are ten per channel and
-64 across the process. Leaving Groups ends the call. Losing either
-socket stops capture and releases the media connection. For an established
-call the browser and native client retry transient failures with fresh
+64 across the process. Leaving Groups ends the call. Losing the group,
+peer or LiveKit socket stops capture and releases the media connections.
+For an established call both clients retry transient failures with fresh
 authorization for up to 60 seconds and rejoin muted. A block prevents sharing
 a channel and ends both affected sessions if already together. Removal
 from a group or loss of device authority closes affected group sockets.
@@ -1009,10 +1089,11 @@ On an unlocked desktop with the GStreamer environment configured, run
 cargo test --locked -p clarity-desktop --bin clarity-gui native_window_close_restores -- --ignored --test-threads=1
 ```
 
-The test opens two synthetic screens in the gallery, one in a separate
-window. It finds the visible shared screen on the test thread, sends
-a Windows close request and verifies that both textures still receive
-frames inline. It needs no account, network, microphone or capture grant.
+The test opens four synthetic screens in separate picture-in-picture
+windows. It checks that each window is resizable, stays on top and starts
+at a distinct position. Closing one returns that screen to the gallery
+while the other three remain open. All four textures keep receiving
+frames. It needs no account, network, microphone or capture grant.
 
 The separate `audio_exclusion` integration test checks the Windows
 process list and measures the guest broadcast path. To exercise the
@@ -1156,8 +1237,9 @@ For native relay testing on Linux, build the same peer, install the
     CLARITY_VOICE_NATIVE=1 bash deploy/coturn/test-relay.sh voice-udp
     CLARITY_VOICE_NATIVE=1 bash deploy/coturn/test-relay.sh voice-tcp
 
-Each fixture permits a single TURN transport. Only the synthetic native
-peer is forced through it. The test requires subscriber and publisher
+Each fixture permits a single TURN transport. The synthetic native
+peer opts into LiveKit forwarding and uses TURN for both of its
+LiveKit connections. The test requires subscriber and publisher
 relay candidates, bidirectional audio and fresh candidates after redial.
 A candidate alone does not prove media flowed. The browser's own relay
 path is covered separately below.
@@ -1266,13 +1348,20 @@ Voice uses the [deployment](DEPLOYMENT.md) TURN service. Match
 coturn. Keep the secret on the server. Check that coturn can reach
 the SFU's advertised media address under its peer restrictions.
 Keep loopback and private-network protections in place on public hosts.
-The browser can reach TURN over UDP, TCP or TLS. Clarity still proxies
-signaling separately and the SFU can access the audio.
+The browser can reach TURN over UDP, TCP or TLS. A TURN relay can carry
+an encrypted peer connection or a connection to LiveKit. Clarity proxies
+signaling separately. LiveKit can access the audio it forwards.
 
 The grant includes temporary credentials. The browser renews them
 on the authenticated Groups socket and updates the media transports
 in place. Revocation stops future renewals. Issued credentials can
 remain usable until expiry (`TURN_CREDENTIAL_TTL_SECONDS`).
+
+The lab runs once with peer audio and once with **Use the server for
+this call** enabled. It checks the relay protocol and the destination of
+the audio separately. On a rejoin, each direct microphone connection gets
+a new identity, while the uninterrupted listener keeps its LiveKit
+connection. With forwarding, that listener keeps both media transports.
 
 On Windows, two Chromium profiles used a loopback Pion relay with a
 20-second credential lifetime over UDP and then TCP. Both sent and
@@ -1368,12 +1457,16 @@ should be gone after exit. Check the host after interrupted runs.
 
 ## Native speech detection
 
-Each incoming track sends a bounded copy of post-volume audio to a local
-Earshot detector. The playback path retains its own format. The detector
-uses 16 kHz mono PCM and requires two consecutive 16 ms frames with a
-score of at least 0.95 and an absolute peak above 128 in signed 16-bit
-samples. The threshold favors fewer false positives. The indicator does
-not gate the call or send speech activity to the service.
+Each incoming microphone sends a bounded copy of post-volume audio to a
+local Earshot detector after the receiver decides when to play or drop it.
+The meter waits for the same clock and cannot delay the playback branch.
+Two consecutive 16 ms frames at 16 kHz mono must peak above 128 in signed
+16-bit samples and score at least 0.95, or 0.75 with a crest factor over
+2.5. Reports can refresh after 80 ms. The ring lasts 200 ms from the
+latest report. Detection has no effect on transmitted or received audio.
+
+Run `cargo test --locked -p clarity-media --lib the_speaker_highlight`
+for the delayed Opus playout and discard regression.
 
 Run `cargo test --locked -p clarity-media --lib voice_speech` for the
 frame tests. To check the complete Opus path, set

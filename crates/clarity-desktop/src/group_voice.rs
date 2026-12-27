@@ -239,21 +239,25 @@ struct Peer {
     activity: Activity,
 }
 
-/// Quiet becomes Speaking for 600 ms after confirmed post-gain speech.
-/// A newer sample extends the deadline. Late samples cannot bring back
-/// expired activity. A muted microphone and a lost connection end it at once.
+/// Quiet becomes Speaking for 200 ms from a confirmed speech sample, long
+/// enough to bridge the 80 ms reports and short pauses between syllables.
+/// Only a newer sample extends it. Interruptions enter Reset, which ignores
+/// queued samples from before playback resumed. No terminal state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Activity {
     #[default]
     Quiet,
+    Reset(Instant),
     Speaking(Instant),
 }
 
 impl Activity {
     fn sample(&mut self, at: Instant) {
-        let until = at + Duration::from_millis(600);
-        if !matches!(*self, Self::Speaking(deadline) if deadline >= until) {
-            *self = Self::Speaking(until);
+        let until = at + Duration::from_millis(200);
+        match *self {
+            Self::Reset(since) if at < since => {}
+            Self::Speaking(deadline) if deadline >= until => {}
+            _ => *self = Self::Speaking(until),
         }
     }
 
@@ -272,11 +276,16 @@ fn roster(previous: &[Peer], incoming: Vec<VoicePeer>) -> Vec<Peer> {
         .into_iter()
         .map(|member| {
             let prior = previous.iter().find(|p| p.member.same_participant(&member));
-            let activity = prior
-                .filter(|p| {
-                    p.member.microphone == member.microphone && member.microphone == RemoteMic::Open
-                })
-                .map_or(Activity::Quiet, |p| p.activity);
+            let activity = match prior {
+                Some(peer) if member.microphone == RemoteMic::Open => {
+                    if peer.member.microphone == RemoteMic::Open {
+                        peer.activity
+                    } else {
+                        Activity::Reset(Instant::now())
+                    }
+                }
+                _ => Activity::Quiet,
+            };
             Peer {
                 display: screens::Display::restore(prior, &member.screen),
                 member,
@@ -324,10 +333,18 @@ fn call_change(
 }
 
 impl Peer {
+    fn audible(&self, listening: bool) -> bool {
+        // A slider drag only previews the new level. The mixer applies it on release.
+        listening
+            && self.member.microphone == RemoteMic::Open
+            && !matches!(self.volume, Volume::Muted(_) | Volume::Playing(0))
+    }
+
     /// How long this person still counts as speaking, for someone who listens.
     fn speaking(&self, listening: bool, now: Instant) -> Option<Duration> {
-        let heard = listening && self.member.microphone == RemoteMic::Open && !self.volume.silent();
-        heard.then(|| self.activity.remaining(now)).flatten()
+        self.audible(listening)
+            .then(|| self.activity.remaining(now))
+            .flatten()
     }
 
     fn mic(&self, listening: bool, now: Instant) -> Mic {
@@ -640,6 +657,26 @@ impl Panel {
         Some((&session.group, &session.channel))
     }
 
+    pub(super) fn routing(&self) -> Option<(bool, clarity_client::voice::VoiceRouting)> {
+        let (phase, session) = self.active()?;
+        if !phase.connected() {
+            return None;
+        }
+        match &session.port {
+            Port::Live { call, .. } => Some(call.routing()),
+            Port::Demo { sent, .. } => Some((
+                sent.iter()
+                    .rev()
+                    .find_map(|command| match command {
+                        VoiceCommand::Server(server) => Some(*server),
+                        _ => None,
+                    })
+                    .unwrap_or(false),
+                clarity_client::voice::VoiceRouting::Idle,
+            )),
+        }
+    }
+
     /// This app captures a screen for the call, or is about to.
     pub(super) fn sharing(&self) -> bool {
         self.active().is_some_and(|(_, s)| s.share.active())
@@ -765,7 +802,7 @@ impl Panel {
                 let change = match &event {
                     VoiceEvent::Roster(next) => call_change(&session.peers, next),
                     VoiceEvent::Audience(_) => _audience.map(CallEvent::Viewer),
-                    // A viewer can subscribe before the SDP answer finishes startup.
+                    // Announce an early subscription only when the share becomes live.
                     VoiceEvent::Sharing(clarity_client::voice::ShareStatus::Live(_))
                         if session.share.state() == Share::Starting
                             && session.audience.ids().is_some_and(|ids| !ids.is_empty()) =>
@@ -791,7 +828,7 @@ impl Panel {
             session.activity = Activity::Quiet;
         }
         let now = Instant::now();
-        let listening = !phase.deafened();
+        let listening = session.listening(*phase);
         let others = session.peers.iter();
         if let Some(left) = others
             .filter_map(|peer| peer.speaking(listening, now))
@@ -829,7 +866,7 @@ impl Panel {
     }
 
     fn apply(&mut self, event: VoiceEvent) {
-        let Some(session) = self.session() else {
+        let Self::In(phase, session) = self else {
             return;
         };
         match event {
@@ -837,19 +874,34 @@ impl Panel {
             VoiceEvent::Sharing(status) => session.share.update(status),
             VoiceEvent::ShareNotice(notice) => session.share.notice(notice),
             VoiceEvent::SpeakersGone => session.speakers = Speakers::Gone,
-            VoiceEvent::SpeakersBack => session.speakers = Speakers::Fine,
+            VoiceEvent::SpeakersBack => {
+                if session.speakers.silent() {
+                    session.reset_speakers(Instant::now());
+                }
+                session.speakers = Speakers::Fine;
+            }
             VoiceEvent::Roster(peers) => session.peers = roster(&session.peers, peers),
             VoiceEvent::Speech { peer, at } => {
+                let listening = session.listening(*phase);
                 if let Some(row) = session.peers.iter_mut().find(|row| {
                     row.member.same_participant(&peer)
-                        && row.member.microphone == RemoteMic::Open
+                        && row.audible(listening)
                         && peer.microphone == RemoteMic::Open
                 }) {
                     row.activity.sample(at);
                 }
             }
-            VoiceEvent::OwnSpeech { at } => session.activity.sample(at),
+            VoiceEvent::OwnSpeech { at } if phase.mic_on() => session.activity.sample(at),
             event => {
+                if (event == VoiceEvent::Listening && *phase == Phase::Restoring)
+                    || (event == VoiceEvent::Connected
+                        && matches!(phase, Phase::Reconnecting | Phase::Interrupted))
+                {
+                    session.reset_speakers(Instant::now());
+                }
+                if event == VoiceEvent::Publishing && *phase == Phase::Opening {
+                    session.activity = Activity::Reset(Instant::now());
+                }
                 if event == VoiceEvent::Recovering {
                     let by_key = session.talk.enabled();
                     session.interrupted();
@@ -913,6 +965,16 @@ impl Panel {
 }
 
 impl Session {
+    fn listening(&self, phase: Phase) -> bool {
+        phase.connected() && !phase.deafened() && !self.speakers.silent()
+    }
+
+    fn reset_speakers(&mut self, now: Instant) {
+        for peer in &mut self.peers {
+            peer.activity = Activity::Reset(now);
+        }
+    }
+
     /// Everything that belonged to the lost connection goes.
     fn interrupted(&mut self) {
         self.talk.interrupt();
@@ -929,6 +991,9 @@ impl Session {
     fn act(&mut self, act: CallAct, phase: Phase) -> Option<VoiceCommand> {
         let peers = &mut self.peers;
         match act {
+            CallAct::Server(server) => {
+                return phase.connected().then_some(VoiceCommand::Server(server));
+            }
             CallAct::Volume {
                 id,
                 percent,
@@ -936,11 +1001,15 @@ impl Session {
             } => {
                 let peer = find(peers, &id)?;
                 let level = peer.volume.set(percent, dragging)?;
+                if level == 0.0 || matches!(peer.activity, Activity::Reset(_)) {
+                    peer.activity = Activity::Reset(Instant::now());
+                }
                 return Some(peer.level(level));
             }
             CallAct::MutePerson(id) => {
                 let peer = find(peers, &id)?;
                 let level = peer.volume.toggle();
+                peer.activity = Activity::Reset(Instant::now());
                 return Some(peer.level(level));
             }
             CallAct::Watch(id) => {
@@ -953,6 +1022,7 @@ impl Session {
             CallAct::StopWatching(id) => return find(peers, &id)?.watch(false),
             CallAct::FullScreen(id) => screens::full_screen(peers, &id),
             CallAct::PopOut(id) => find(peers, &id)?.pop_out(),
+            CallAct::PictureInPicture(id) => screens::picture_in_picture(peers, &id),
             CallAct::BringBack(id) => find(peers, &id)?.bring_back(),
             CallAct::KeepOnTop(id) => find(peers, &id)?.keep_on_top(),
             CallAct::SaveBandwidth { id, save } => return find(peers, &id)?.save(save),
@@ -1696,18 +1766,100 @@ mod tests {
     }
 
     #[test]
-    fn activity_expires_from_capture_time_and_old_reports_cannot_shorten_it() {
+    fn activity_expires_from_sample_time_and_old_reports_cannot_shorten_it() {
         let now = Instant::now();
         let mut activity = Activity::Quiet;
         assert_eq!(activity.remaining(now), None);
         activity.sample(now);
-        activity.sample(now + Duration::from_millis(250));
+        activity.sample(now + Duration::from_millis(80));
         activity.sample(now);
         assert_eq!(
-            activity.remaining(now + Duration::from_millis(600)),
-            Some(Duration::from_millis(250))
+            activity.remaining(now + Duration::from_millis(200)),
+            Some(Duration::from_millis(80))
         );
-        assert_eq!(activity.remaining(now + Duration::from_millis(850)), None);
+        assert_eq!(activity.remaining(now + Duration::from_millis(280)), None);
+        let resumed = now + Duration::from_millis(300);
+        activity = Activity::Reset(resumed);
+        activity.sample(resumed - Duration::from_millis(1));
+        assert_eq!(activity.remaining(resumed), None);
+        activity.sample(resumed);
+        assert_eq!(
+            activity.remaining(resumed),
+            Some(Duration::from_millis(200))
+        );
+    }
+
+    #[test]
+    fn the_green_ring_follows_only_current_audible_voices_and_never_returns_on_unmute() {
+        let (ctx, mut call) = talking();
+        let peer = |sid: &str| VoicePeer {
+            sid: sid.into(),
+            code: sid.into(),
+            microphone: RemoteMic::Open,
+            screen: RemoteScreen::None,
+        };
+        let speak = |sid, at| E::Speech {
+            peer: peer(sid),
+            at,
+        };
+        let mics = |call: &Panel| {
+            let model = call.model(&[]).unwrap();
+            [model.people[0].mic, model.people[1].mic]
+        };
+        let old = Instant::now();
+        let quiet = [Mic::On, Mic::On];
+        let first = [Mic::Speaking, Mic::On];
+        let second = [Mic::On, Mic::Speaking];
+        call.says(
+            &ctx,
+            vec![E::Roster(vec![peer("a"), peer("b")]), speak("a", old)],
+        );
+        assert_eq!(mics(&call), first);
+        call.act(CallAct::MutePerson("a".into()));
+        call.says(&ctx, vec![speak("a", old), speak("b", old)]);
+        assert_eq!(mics(&call), second);
+        call.act(CallAct::MutePerson("a".into()));
+        call.says(&ctx, vec![speak("a", old)]);
+        assert_eq!(mics(&call), second);
+        call.act(CallAct::Deafen);
+        call.says(&ctx, vec![E::Deafened, speak("b", Instant::now())]);
+        assert_eq!(mics(&call), quiet);
+        call.act(CallAct::Undeafen);
+        call.says(&ctx, vec![E::Listening, speak("b", old)]);
+        assert_eq!(mics(&call), quiet);
+        call.says(&ctx, vec![speak("a", Instant::now())]);
+        assert_eq!(mics(&call), first);
+        let set = |percent, dragging| CallAct::Volume {
+            id: "a".into(),
+            percent,
+            dragging,
+        };
+        call.act(set(0, true));
+        assert_eq!(mics(&call), first, "still audible during the preview");
+        call.act(set(0, false));
+        assert_eq!(mics(&call), quiet);
+        let silenced = Instant::now();
+        call.says(&ctx, vec![speak("a", Instant::now())]);
+        call.act(set(80, false));
+        call.says(&ctx, vec![speak("a", silenced)]);
+        assert_eq!(mics(&call), quiet);
+        call.says(&ctx, vec![speak("a", Instant::now()), E::SpeakersGone]);
+        assert_eq!(mics(&call), quiet);
+        call.act(CallAct::DismissSpeakers);
+        call.says(&ctx, vec![speak("a", Instant::now()), E::SpeakersBack]);
+        assert_eq!(mics(&call), quiet);
+        call.says(&ctx, vec![speak("b", Instant::now())]);
+        assert_eq!(mics(&call), second);
+        call.says(
+            &ctx,
+            vec![
+                E::Recovering,
+                speak("b", Instant::now()),
+                E::Connected,
+                speak("b", old),
+            ],
+        );
+        assert_eq!(mics(&call), quiet);
     }
 
     #[test]
@@ -1729,8 +1881,9 @@ mod tests {
         call.act(CallAct::Mute);
         call.says(&ctx, vec![E::Muted]);
         assert_eq!(yours(&call), Mic::Muted);
+        let muted = Instant::now();
         call.act(CallAct::Unmute);
-        call.says(&ctx, vec![E::Publishing]);
+        call.says(&ctx, vec![E::Publishing, E::OwnSpeech { at: muted }]);
         assert_eq!(yours(&call), Mic::On, "it was said before the mute");
         call.says(&ctx, vec![speech(), E::Recovering, E::Connected]);
         call.act(CallAct::Unmute);
@@ -1761,6 +1914,7 @@ mod tests {
         assert_eq!(rows[0].volume, Volume::Playing(45));
         peer.microphone = RemoteMic::Open;
         rows = roster(&rows, vec![peer]);
+        rows[0].activity.sample(now);
         assert_eq!(rows[0].mic(true, now), Mic::On);
         assert_eq!(rows[0].volume, Volume::Playing(45));
     }
@@ -1791,7 +1945,7 @@ mod tests {
             )])
         };
         let watch = |viewers| {
-            E::Audience(clarity_protocol::ScreenAudience {
+            E::Audience(clarity_client::voice::ScreenAudience {
                 video: "mine".into(),
                 viewers,
             })
@@ -1823,7 +1977,7 @@ mod tests {
             vec![shares(false), shares(true), shares(false)],
             vec![Sharing],
         );
-        // The proxy can know our first viewer before the SDP answer.
+        // A subscription update may arrive before the UI shows the live share.
         let Posed::Live(label, _, picture) = super::super::demo::shared() else {
             unreachable!()
         };

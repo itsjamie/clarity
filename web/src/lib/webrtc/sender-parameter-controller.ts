@@ -13,7 +13,7 @@ type EncodingKey = SenderParameterResult['applied'][number];
  * as 354 by 190 pixels on a perfect connection, and stayed there.
  */
 export class SenderParameterController {
-  public async apply(sender: RTCRtpSender, profile: EncodingProfile): Promise<SenderParameterResult> {
+  public async apply(sender: RTCRtpSender, profile: Pick<EncodingProfile, EncodingKey>): Promise<SenderParameterResult> {
     const requested: Record<EncodingKey, number> = {
       maxBitrate: profile.maxBitrate,
       maxFramerate: profile.maxFramerate,

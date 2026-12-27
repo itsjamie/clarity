@@ -31,6 +31,104 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('voice playback', () => {
+  it('lights up only a playing, audible microphone, even when the server says someone is speaking', async () => {
+    const active = () => playback.speaking('alice', true);
+    expect(active()).toBe(false);
+    Sink.play.mockRejectedValueOnce(Error('blocked'));
+    playback.attach(mic, 'alice');
+    expect(active()).toBe(false);
+    await Promise.resolve();
+    expect(active()).toBe(false);
+    playback.resume();
+    await Promise.resolve();
+    expect(active()).toBe(true);
+    expect(playback.speaking('elsewhere', true)).toBe(false);
+    playback.update('alice', { locallyMuted: true }, false);
+    expect(active()).toBe(false);
+    playback.update('alice', { locallyMuted: false, volume: 0 }, false);
+    expect(active()).toBe(false);
+    playback.update('alice', { volume: 100 }, true);
+    expect(active()).toBe(false);
+    playback.sync(false);
+    expect(active()).toBe(true);
+    Sink.instances[0]!.paused = true;
+    Sink.instances[0]!.onpause!();
+    expect(active()).toBe(false);
+    playback.detach(mic);
+    expect(active()).toBe(false);
+  });
+
+  it('uses the playing receiver instead of the network speaker list and retires it with the sink', async () => {
+    vi.useFakeTimers();
+    const reading = vi.fn(() => [{ audioLevel: 0.25, timestamp: performance.now() }]);
+    const track = { ...mic, receiver: { getSynchronizationSources: reading } } as unknown as RemoteTrack;
+    try {
+      playback.attach(track, 'alice');
+      await vi.advanceTimersByTimeAsync(50);
+      expect(playback.speaking('alice', false)).toBe(true);
+      reading.mockReturnValue([{ audioLevel: 0, timestamp: performance.now() }]);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(playback.speaking('alice', true)).toBe(false);
+      reading.mockImplementation(() => [{ audioLevel: 0.25, timestamp: performance.now() }]);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(playback.speaking('alice', false)).toBe(true);
+      playback.update('alice', { locallyMuted: true }, false);
+      playback.update('alice', { locallyMuted: false }, false);
+      expect(playback.speaking('alice', true)).toBe(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(playback.speaking('alice', false)).toBe(true);
+      playback.detach(track);
+      reading.mockClear();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(reading).not.toHaveBeenCalled();
+      expect(playback.speaking('alice', true)).toBe(false);
+    } finally {
+      playback.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses the matching decoded level and ignores a read that crossed a mute or detach', async () => {
+    vi.useFakeTimers();
+    const stats = vi.fn<() => Promise<unknown>>();
+    const report = (audioLevel: number) => [
+      { type: 'inbound-rtp', kind: 'audio', ssrc: 42, audioLevel },
+      { type: 'inbound-rtp', kind: 'audio', ssrc: 77, audioLevel: 0.4 },
+    ];
+    const track = { ...mic, receiver: {
+      getSynchronizationSources: () => [{ source: 42, timestamp: performance.timeOrigin + performance.now() }],
+      getStats: stats,
+    } } as unknown as RemoteTrack;
+    try {
+      let finish!: (rows: unknown) => void;
+      stats.mockResolvedValueOnce(report(0))
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce(report(0.25))
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      playback.attach(track, 'alice');
+      await vi.advanceTimersByTimeAsync(50);
+      expect(playback.speaking('alice', true)).toBe(false);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(stats).toHaveBeenCalledTimes(2);
+      playback.update('alice', { locallyMuted: true }, false);
+      playback.update('alice', { locallyMuted: false }, false);
+      finish(report(0.8));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(playback.speaking('alice', true)).toBe(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(playback.speaking('alice', false)).toBe(true);
+      await vi.advanceTimersByTimeAsync(50);
+      playback.detach(track);
+      finish(report(0.8));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(stats).toHaveBeenCalledTimes(4);
+      expect(playback.speaking('alice', true)).toBe(false);
+    } finally {
+      playback.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it('invalidates only the paused sink and isolates a replacement from old pause events', () => {
     const other = { ...mic } as RemoteTrack;
     playback.attach(mic, 'alice');

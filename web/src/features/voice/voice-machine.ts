@@ -1,3 +1,18 @@
+/** A call claims one control channel per grant. New servers advertise the
+ * peer protocol under its own name, alongside the previous screen socket.
+ * A server without a peer ticket requires a forwarding choice before joining.
+ * The selected grant lives only until this join completes or is abandoned. */
+export type VoiceGrant =
+  | { kind: 'peers'; ticket: string }
+  | { kind: 'screens'; ticket: string }
+  | { kind: 'legacy' };
+
+export function voiceGrant({ peerTicket, screenTicket }: { peerTicket?: string; screenTicket?: string }): VoiceGrant {
+  if (peerTicket) return { kind: 'peers', ticket: peerTicket };
+  if (screenTicket) return { kind: 'screens', ticket: screenTicket };
+  return { kind: 'legacy' };
+}
+
 /**
  * Join starts a fresh joining attempt. Only its own connected or failed
  * response can complete it. Disconnect is terminal until another explicit

@@ -1,17 +1,17 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.96-bookworm AS protocol-builder
+FROM rust:1.100-bookworm AS protocol-builder
 WORKDIR /workspace
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY web/src/generated ./web/src/generated
 RUN cargo run --locked -p clarity-xtask -- export-protocol
 
-FROM node:24-bookworm-slim AS web-builder
+FROM node:26-bookworm-slim AS web-builder
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 WORKDIR /workspace/web
-RUN corepack enable && corepack prepare pnpm@11.9.0 --activate
+RUN npm install --global --ignore-scripts pnpm@11.9.0
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 COPY web ./
@@ -22,7 +22,7 @@ COPY --from=protocol-builder /workspace/web/src/generated ./src/generated
 ARG VITE_PLAYBACK_METRICS=false
 RUN pnpm lint && pnpm typecheck && pnpm test && pnpm build
 
-FROM rust:1.96-alpine AS rust-builder
+FROM rust:1.100-alpine AS rust-builder
 RUN apk add --no-cache build-base
 RUN cargo install cargo-auditable --locked --version 0.7.8
 WORKDIR /workspace

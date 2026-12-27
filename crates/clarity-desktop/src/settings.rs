@@ -1,6 +1,8 @@
 //! App settings: one section at a time. `state.settings` remembers which, and
 //! the sidebar lists them.
 
+#[cfg(test)]
+use std::sync::mpsc::Sender;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Duration;
 
@@ -76,7 +78,7 @@ pub fn settings(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState, groups: 
             SettingsSection::Server => server(ui, pal, state),
             #[cfg(windows)]
             SettingsSection::Startup => startup(ui, pal, state),
-            SettingsSection::About => about(ui, pal),
+            SettingsSection::About => about(ui, pal, state),
         });
     });
 }
@@ -773,12 +775,12 @@ fn server(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     }
     let mut relay = false;
     SettingsGroup::new()
-        .title("Rooms")
-        .note("From the next room on. Calls in groups always go through your server.")
+        .title("Rooms and group calls")
+        .note("Applies when you next join a room or group call.")
         .show(ui, pal, |ui| {
             let title = "Always relay through my server";
-            let sub = "Hides your IP address from the people in a room. Adds delay, and uses \
-                       your server's bandwidth.";
+            let sub = "Send room and call media through your server. Otherwise calls start peer to peer \
+                       and can shift listeners or viewers to the server when upload is limited.";
             let on = &mut state.store.settings.always_relay;
             relay = toggle(ui, pal, title, sub, on);
         });
@@ -813,8 +815,12 @@ fn startup(ui: &mut egui::Ui, pal: &Palette, state: &mut AppState) {
     });
 }
 
-fn about(ui: &mut egui::Ui, pal: &Palette) {
+fn about(ui: &mut egui::Ui, pal: &Palette, _state: &mut AppState) {
     const LOGO: f32 = 40.0;
+    #[cfg(any(windows, test))]
+    let version = _state.updates.version();
+    #[cfg(not(any(windows, test)))]
+    let version = env!("CARGO_PKG_VERSION");
     settings_group(ui, pal, None, |ui| {
         settings_block(ui, pal, |ui| {
             ui.horizontal(|ui| {
@@ -823,13 +829,18 @@ fn about(ui: &mut egui::Ui, pal: &Palette) {
                 ui.add(egui::Image::new(logo).fit_to_exact_size(egui::Vec2::splat(LOGO)));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
                     ui.add(plain(strong("Clarity Share", 16.0, pal.text_bright)));
-                    ui.add(plain(text(version, 13.0, pal.text_muted)));
+                    ui.add(plain(text(
+                        format!("Version {version}"),
+                        13.0,
+                        pal.text_muted,
+                    )));
                 });
             });
         });
     });
+    #[cfg(any(windows, test))]
+    crate::updates::settings(ui, pal, _state);
 }
 
 /// What this computer can encode.
@@ -893,11 +904,26 @@ impl CodecScan {
         }
     }
 
+    /// Let a test window answer each scan when it has seen the busy button.
+    #[cfg(test)]
+    pub(crate) fn test_scans(ctx: &egui::Context) -> Receiver<Sender<Codecs>> {
+        let (requests, scans) = channel();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, requests));
+        scans
+    }
+
     /// Asks `look` on a thread of its own. None means that it failed.
     fn scan(&mut self, ctx: &egui::Context, look: fn() -> Option<Codecs>) {
         let (sender, answer) = channel();
         let ctx = ctx.clone();
         self.look(answer);
+        #[cfg(test)]
+        if let Some(requests) =
+            ctx.data(|data| data.get_temp::<Sender<Sender<Codecs>>>(egui::Id::NULL))
+        {
+            requests.send(sender).unwrap();
+            return;
+        }
         std::thread::spawn(move || {
             if let Some(codecs) = look() {
                 let _ = sender.send(codecs);

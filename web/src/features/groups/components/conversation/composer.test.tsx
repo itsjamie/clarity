@@ -448,6 +448,41 @@ it('gets a video ready before it can go, and says when it cannot be read', async
   expect(composer()).toHaveFocus();
 });
 
+it('keeps a pasted screenshot beside the draft until the user sends or removes it', async () => {
+  const { socket } = await openGroups(crew);
+  socket.page([]);
+  write('Our route');
+  const file = new File(['pixels'], 'blob', { type: 'image/png' });
+  const items = [{ kind: 'string', type: 'text/html' }, { kind: 'file', type: file.type, getAsFile: () => file }];
+  const clipboardData = { items, getData: () => '<img src="https://example.com/route">' };
+  expect(fireEvent.paste(composer(), { clipboardData })).toBe(false);
+  expect(screen.getByText('Pasted image.png')).toBeVisible();
+  expect(composer()).toHaveValue('Our route');
+  expect(composer()).toHaveFocus();
+  expect(screen.queryByText('Uploading…')).toBeNull();
+  press(button('Remove file'));
+  expect(screen.queryByText('Pasted image.png')).toBeNull();
+  expect(composer()).toHaveValue('Our route');
+  write('');
+  const files = [new File(['photo'], '', { type: 'image/jpeg' })];
+  expect(fireEvent.paste(composer(), { clipboardData: { files, getData: () => '' } })).toBe(false);
+  expect(screen.getByText('Pasted image.jpg')).toBeVisible();
+  press(button('Send'));
+  expect(screen.getByText('Uploading…')).toBeVisible();
+  press(button('Cancel upload'));
+});
+
+it('keeps a copied screenshot name safe for sharing and leaves plain text pastes alone', async () => {
+  const { socket } = await openGroups(crew);
+  socket.page([]);
+  const text = { files: [], items: [{ kind: 'string', type: 'text/plain' }], getData: () => 'a note' };
+  expect(fireEvent.paste(composer(), { clipboardData: text })).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Remove file' })).toBeNull();
+  const files = [new File(['pixels'], 'Screenshot at 10.20.30.png', { type: 'image/png' })];
+  expect(fireEvent.paste(composer(), { clipboardData: { files, getData: () => '' } })).toBe(false);
+  expect(screen.getByText('Screenshot at 10-20-30.png')).toBeVisible();
+});
+
 it('pastes the words that Word or Excel copied, and not the picture of them beside', async () => {
   const { socket } = await openGroups(crew);
   socket.page([message('m', { body: 'Old history' })]);

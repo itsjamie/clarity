@@ -191,7 +191,8 @@ impl Plan {
 
 /// Where these screens go from the corner at zero, and the room they take.
 /// Side by side they are equally high and below each other equally wide,
-/// whichever shows more. Side by side wins a tie.
+/// whichever shows more. Side by side wins a tie. For three and four
+/// pictures also try two rows, with a lone last picture centered.
 fn pictures(room: Vec2, ratios: &[f32]) -> (Vec<Rect>, Vec2) {
     let gaps = GAP * (ratios.len() - 1) as f32;
     let wide: f32 = ratios.iter().sum();
@@ -215,6 +216,30 @@ fn pictures(room: Vec2, ratios: &[f32]) -> (Vec<Rect>, Vec2) {
             rect
         })
         .collect();
+    if ratios.len() > 2 {
+        let cell = ((room - Vec2::splat(GAP)) / 2.0).max(Vec2::splat(1.0));
+        let mut grid = Vec::with_capacity(ratios.len());
+        for (i, &ratio) in ratios.iter().enumerate() {
+            let column = if i == 2 && ratios.len() == 3 {
+                0.5
+            } else {
+                (i % 2) as f32
+            };
+            let center = cell / 2.0 + vec2(column, (i / 2) as f32) * (cell + Vec2::splat(GAP));
+            let size = vec2(ratio, 1.0) * cell.y.min(cell.x / ratio);
+            grid.push(Rect::from_center_size(center.to_pos2(), size));
+        }
+        let area = |screens: &[Rect]| screens.iter().map(Rect::area).sum::<f32>();
+        if area(&grid) >= area(&rects) {
+            let bounds = grid
+                .iter()
+                .fold(Rect::NOTHING, |bounds, &rect| bounds.union(rect));
+            for rect in &mut grid {
+                *rect = rect.translate(-bounds.min.to_vec2());
+            }
+            return (grid, bounds.size());
+        }
+    }
     let used = rects
         .iter()
         .fold(Vec2::ZERO, |used, rect| used.max(rect.max.to_vec2()));
@@ -610,7 +635,7 @@ impl Stage<'_> {
                 let watch = Button::primary("Watch").size(Size::Compact).enabled(may);
                 let watch = match may {
                     true => watch,
-                    false => watch.hint("Two at a time is the most. Stop watching one first."),
+                    false => watch.hint("You're watching four screens. Stop watching one first."),
                 };
                 let clicked = watch.show(ui, self.pal).clicked();
                 clicked.then(|| CallAct::Watch(id()))
@@ -1422,15 +1447,44 @@ mod tests {
     }
 
     #[test]
-    fn a_third_screen_waits_until_one_of_two_is_closed() {
-        let on_stage = |code| person(code, Screen::Watched(watched(Placement::Stage)));
-        let people = vec![on_stage("dan"), on_stage("eve"), person("mara", OFFERED)];
+    fn a_fifth_screen_waits_until_one_of_four_is_closed_including_windows() {
+        let away = |code| person(code, Screen::Watched(watched(Placement::own_window())));
+        let people = vec![
+            away("dan"),
+            away("eve"),
+            away("uma"),
+            away("li"),
+            person("mara", OFFERED),
+        ];
         let mut bench = bench(STAGES[0], call(people));
         assert!(!bench.get("Watch").enabled);
         bench.state.0.people[0].screen = OFFERED;
         bench.step(vec![]);
         let mut offers = bench.seen().filter(|seen| seen.name == "Watch");
         assert!(offers.all(|watch| watch.enabled));
+    }
+
+    #[test]
+    fn three_and_four_pictures_fit_without_distortion_or_overlap() {
+        for size in STAGES {
+            for shapes in [&[FILM; 3][..], &[FILM; 4], &[0.35, 1.0, 2.0, 3.5]] {
+                let (screens, used) = pictures(size, shapes);
+                assert_eq!(screens.len(), shapes.len());
+                let bounds = Rect::from_min_size(egui::Pos2::ZERO, used);
+                assert!(used.x <= size.x + 0.5 && used.y <= size.y + 0.5);
+                for (i, screen) in screens.iter().enumerate() {
+                    assert!(bounds.expand(0.5).contains_rect(*screen));
+                    assert!((screen.aspect_ratio() - shapes[i]).abs() < 0.001);
+                    assert!(screens[..i].iter().all(|other| !other.intersects(*screen)));
+                }
+            }
+        }
+        let size = vec2(1288.0, 728.0);
+        let (four, _) = pictures(size, &[FILM; 4]);
+        assert_eq!(four[0].size(), vec2(640.0, 360.0));
+        assert_eq!(four[3].min, pos2(648.0, 368.0));
+        let (three, _) = pictures(size, &[FILM; 3]);
+        assert_eq!(three[2].center().x, size.x / 2.0);
     }
 
     #[test]

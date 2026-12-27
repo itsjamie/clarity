@@ -1,5 +1,6 @@
 import { Track, VideoQuality, type Room } from 'livekit-client';
 import { expect, it, vi } from 'vitest';
+import type { ScreenChannel } from './screen-channel';
 import { ShareViewer } from './share-viewer';
 
 function screen(id: string) {
@@ -83,6 +84,34 @@ it('silences a paused screen before its separate display audio mute arrives', ()
   expect(audio.isEnabled).toBe(true);
   expect(viewer.snapshot[0]?.volume).toBe(70);
   expect(audio.setSubscribed.mock.calls).toEqual([[true]]);
+});
+
+it('retires the previous audio path on handoff and ignores late tracks after Stop', () => {
+  const video = screen('a');
+  const peer = { mediaStreamTrack: { id: 'peer' } };
+  const forwarded = { mediaStreamTrack: { id: 'server' } };
+  const audio = {
+    source: Track.Source.ScreenShareAudio, kind: Track.Kind.Audio, isEnabled: true,
+    track: peer, setSubscribed: vi.fn(), setEnabled: vi.fn(),
+  };
+  const tracks = new Map<string, unknown>([['video', video], ['audio', audio]]);
+  const room = { remoteParticipants: new Map([['alice', { trackPublications: tracks }]]) } as unknown as Room;
+  const viewer = new ShareViewer(room, vi.fn());
+  const attach = vi.spyOn(viewer.audio, 'attach').mockImplementation(() => {});
+  const detach = vi.spyOn(viewer.audio, 'detach');
+  viewer.watch('a', true);
+  expect(attach).toHaveBeenLastCalledWith(peer, 'a');
+  audio.track = forwarded;
+  viewer.sync();
+  expect(detach).toHaveBeenLastCalledWith(peer);
+  expect(attach).toHaveBeenLastCalledWith(forwarded, 'a');
+  viewer.watch('a', false);
+  expect(detach).toHaveBeenLastCalledWith(forwarded);
+  attach.mockClear();
+  audio.track = peer;
+  viewer.sync();
+  expect(attach).not.toHaveBeenCalled();
+  expect(audio.setSubscribed.mock.calls).toEqual([[true], [false]]);
 });
 
 it('takes a screen whose sound alone is muted for one without sound', () => {
@@ -252,4 +281,36 @@ it.each([true, false])('ignores speech loss across a playback change (initially 
   for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.HIGH);
   viewer.sampler(audiblePeriod)!(report(4, [0, 0, 30]));
   for (const screen of [a, b]) expect(screen.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+});
+
+it('watches an offer before media exists, ignores stale publications and withdraws both selections', () => {
+  const tracks = new Map<string, unknown>();
+  const room = { remoteParticipants: new Map([['alice', { identity: 'alice', trackPublications: tracks }]]) } as unknown as Room;
+  const viewer = new ShareViewer(room, vi.fn());
+  const offer = vi.fn<ScreenChannel['offer']>(() => ({ kind: 'live', id: 'one', sound: true }));
+  const select = vi.fn();
+  viewer.screens = { offer, select } as unknown as ScreenChannel;
+  viewer.watch('alice/one', true);
+  expect(select).toHaveBeenCalledWith(['alice/one']);
+  expect(viewer.snapshot[0]).toMatchObject({ id: 'alice/one', watching: true, hasAudio: true, track: undefined });
+  const old = { ...screen('old'), trackName: 'clarity-screen-ended' };
+  tracks.set('old', old);
+  viewer.sync();
+  expect(old.setSubscribed).not.toHaveBeenCalled();
+  const video = { ...screen('video'), trackName: 'clarity-screen-one' };
+  tracks.set('video', video);
+  viewer.sync();
+  expect(video.setSubscribed).toHaveBeenCalledWith(true);
+  viewer.quality('alice/one', 'saving');
+  expect(video.setVideoQuality).toHaveBeenLastCalledWith(VideoQuality.LOW);
+  viewer.volume('alice/one', 25, false);
+  offer.mockReturnValue({ kind: 'paused', id: 'one', sound: true });
+  viewer.sync();
+  expect(viewer.snapshot[0]).toMatchObject({ watching: true, volume: 25, paused: true });
+  expect(select).toHaveBeenCalledOnce();
+  offer.mockReturnValue(undefined);
+  viewer.sync();
+  expect(video.setSubscribed).toHaveBeenLastCalledWith(false);
+  expect(select).toHaveBeenLastCalledWith([]);
+  expect(viewer.snapshot).toEqual([]);
 });

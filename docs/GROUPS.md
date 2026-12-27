@@ -156,7 +156,10 @@ Your personal playback volume and mute controls remain separate. Leaving
 returns you to the group-wide list. No speech updates go over Groups.
 
 In the browser, the bar at the left holds **Home** and your groups. Choosing a
-group opens the text channel you last used, with the other channels beside it.
+group reopens the text or voice channel you last selected in this browser.
+If it's gone, the group opens its first text channel or, when there are none,
+its first voice channel. Returning to a voice channel shows the call you're
+already in or offers **Join call**.
 Your direct messages are on Home. While you are elsewhere, Home gets a green
 mark when a friend has a room open that you could join. A number for messages and
 requests takes its place. **Members** beside a channel shows who is
@@ -348,8 +351,9 @@ told, and their view follows with the next refresh.
 
 In the browser, choose **+**, then **Attach a file**, check the selected name and
 send it. On a server that takes no voice messages, **+** opens the file dialog at
-once. You can also paste a file or drop it on the conversation, and you see a
-picture before you send it. The attachment gets its own message. Your text
+once. You can also paste a screenshot or a file into the message box or drop
+a file on the conversation. For a picture, check the preview, then choose
+**Send** or **Remove file**. The attachment gets its own message. Your text
 draft is separate. On the desktop the file
 [goes out with your text](NATIVE-GROUPS.md#files-in-chat). In both apps it can
 also be a [video](#videos), a [recording of your screen](#screen-recordings) or a
@@ -981,9 +985,18 @@ system decides where audio goes when you unplug a headset.
   A server policy eviction ends automatic retries. Other members can
   continue talking. If a group change was interrupted, check the refreshed
   snapshot before retrying it. Clarity never replays that change.
-- **Audio settings** says how the browser reaches the SFU: directly, through
-  the server's relay, or both, as sending and receiving can take different
-  paths. This can take a few seconds to update.
+- Microphones and watched screens start peer to peer. Sharing a screen
+  announces it to the group. The first viewer starts the upload, and the
+  last viewer leaving stops it. A TURN relay can carry an encrypted peer
+  connection if the devices cannot reach each other directly.
+- **Audio settings** shows which media uses the server. **Use the server for
+  this call** switches your incoming and outgoing media. **Always relay
+  through my server** sets the default for future calls. An older app
+  that only speaks to the server needs your explicit forwarding choice.
+- When several sends of the same microphone or screen have sustained
+  trouble, the server can forward one upload to those recipients. Other
+  sends can stay direct. A change of route keeps the selected screen
+  and its sound controls.
 
 ### Using a phone or tablet
 
@@ -1032,14 +1045,17 @@ question from the browser. If that cannot be shared,
 the old one stays. When the window you share closes, sharing ends and the call
 says so.
 
-Use **Watch** beside a presenter to select up to two screens. With two on the
-stage, **Watch** asks which of them makes room, and the new one takes its place.
+Use **Watch** beside a presenter to select up to four screens. A fifth asks
+which one to replace. Screens in their own windows still count.
 The controls of a screen lie over its picture while the pointer or the keyboard is
 there, or after a tap. They stay while there is no picture, for example because the
 screen is paused. Its **Volume** is separate from the voice of the person. Deafen
-silences both incoming mixes. **Open in a window** uses browser picture-in-picture
-where available. That window stays open while the screen is paused or its connection
-is lost, and says so. Closing it, or **Bring back**, returns to inline playback.
+silences both incoming mixes. **Picture in picture** uses the browser's
+floating player when available. **Open in a window** gives each picture its
+own resizable window. Allow pop-ups for Clarity to open up to four windows.
+If the browser's floating player is occupied, another picture opens in a
+separate window too. A pause keeps the window open. Closing it or choosing
+**Bring back** returns only that picture to the call.
 **Stop watching** releases that subscription. Choose **Watch** again after the
 presenter stopped and shares anew. Leaving or losing the call stops sharing and
 clears selections. Recovery never resumes them. If a lost connection ended what you
@@ -1051,7 +1067,7 @@ sharing HD text can keep the same dimensions and update less often.
 Motion and smaller captures use a lower resolution. Without it, the browser still
 reduces the requested quality when more packets are lost than it can repair, and
 says so over the picture. Microphone loss
-affects both screens. Video loss affects only that screen. The relay can
+affects all automatic screens. Video loss affects only that screen. The relay can
 lower the delivered quality further. **Picture quality** also shows received
 dimensions, decoded frames per second, incoming video payload rate and packet
 loss when available. These measurements stay on your device.
@@ -1060,5 +1076,5 @@ The [desktop client](NATIVE-GROUPS.md#share-a-screen) can share video
 with one selected application audio source and receive screens with sound. **Change source**
 there keeps the current share live while you choose as well. Upgrade older clients
 before enabling shares to avoid automatic screen downloads.
-- The SFU operator can access the audio. Avoid sharing system audio in
+- The SFU operator can access media forwarded by the SFU. Avoid sharing system audio in
   another tab or application during calls. It may capture other speakers.

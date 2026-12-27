@@ -6,7 +6,7 @@ pub use clarity_media::{
     VoiceProcessing,
 };
 use clarity_media::{Resumed, VoicePublisher, VoiceReceiver, VoiceRxEvent, VoiceTxEvent};
-use clarity_protocol::{GroupCommand, GroupReply, IceConfiguration};
+use clarity_protocol::{GroupCommand, GroupReply, IceConfiguration, MediaPreference};
 use futures_util::{SinkExt, StreamExt};
 use livekit_protocol::{
     self as lk, SignalTarget, signal_request::Message as Out, signal_response::Message as In,
@@ -31,6 +31,8 @@ use tracing::instrument::WithSubscriber;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 mod audio;
+mod screen_channel;
+use screen_channel::{Catalog, Control};
 mod recovery;
 use crate::session_guard::Sample;
 pub use recovery::VoiceEnd;
@@ -40,6 +42,7 @@ const LOST: Failure = Failure::Transport;
 const INVALID: Failure = Failure::Stop("unexpected voice signal");
 const WAIT: Duration = Duration::from_secs(15);
 
+mod audience;
 mod share;
 pub use clarity_media::ScreenEncoding;
 use share::Share;
@@ -47,6 +50,9 @@ pub use share::{ShareAudio, ShareNotice, ShareStatus, SoundGone, share_applicati
 mod quality;
 pub use clarity_media::{PacketLoss, ScreenStats};
 pub use quality::ScreenQuality;
+mod peers;
+use peers::PeerCall;
+pub use peers::VoiceRouting;
 mod screens;
 pub use screens::{FirstFrame, RefreshAttempt, RemoteScreen, WATCH_LIMIT};
 mod press;
@@ -54,6 +60,8 @@ use press::Transmission;
 pub use press::{VoicePress, VoiceRelease, voice_press};
 
 pub enum VoiceCommand {
+    /// Apply this call's routing choice to both directions and all sources.
+    Server(bool),
     /// Share this. It takes the place of what is shared, whose viewers go on
     /// watching unless the encoding needs another codec.
     Share {
@@ -90,7 +98,7 @@ pub enum VoiceCommand {
 pub struct VoicePeer {
     pub sid: String,
     pub code: String,
-    /// Latest microphone publication reported by the SFU. A listen-only
+    /// Latest advertised microphone publication. A listen-only
     /// participant and a muted publication are both silent.
     pub microphone: RemoteMic,
     pub screen: RemoteScreen,
@@ -132,6 +140,7 @@ impl std::fmt::Debug for VoicePeer {
 }
 
 struct Roster {
+    catalog: Catalog,
     local: String,
     peers: std::collections::BTreeMap<String, (VoicePeer, Vec<String>)>,
 }
@@ -152,6 +161,7 @@ impl Roster {
                 continue;
             }
             if participant.state() == lk::participant_info::State::Disconnected {
+                self.catalog.leave(sid);
                 self.peers.remove(sid);
             } else if let Some(code) = clarity_protocol::code::normalize(&participant.name)
                 && (self.peers.len() < 128 || self.peers.contains_key(sid))
@@ -171,7 +181,11 @@ impl Roster {
                         subscribe.push(track.clone());
                     }
                 }
-                let screen = RemoteScreen::update(self.peer(sid), &code, &participant.tracks);
+                let screen = self.catalog.update(
+                    &participant,
+                    self.peers.get(sid).map(|(peer, _)| peer),
+                    &code,
+                );
                 self.peers.insert(
                     sid.clone(),
                     (
@@ -235,10 +249,26 @@ async fn subscriptions(
     Ok(())
 }
 
+/// Subscribers to the local video in this call's authorized route plan.
+/// The desktop resolves connection IDs against its roster. Diagnostics
+/// report only the count, never the video or participant IDs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScreenAudience {
+    pub video: String,
+    pub viewers: Vec<String>,
+}
+
+impl std::fmt::Debug for ScreenAudience {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenAudience")
+            .field("count", &self.viewers.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
-    /// Subscriptions to our current screen video, keyed by participant SID.
-    Audience(clarity_protocol::ScreenAudience),
+    Audience(ScreenAudience),
     Sharing(ShareStatus),
     ShareNotice(ShareNotice),
     /// A relay-only candidate was signaled. This does not imply ICE success.
@@ -345,12 +375,15 @@ enum Hearing {
 #[derive(Default)]
 struct Playback {
     hearing: Hearing,
+    preference: MediaPreference,
+    routing: VoiceRouting,
     levels: std::collections::BTreeMap<String, (String, f64)>,
 }
 
 impl Playback {
     fn remember(&mut self, command: &VoiceCommand) {
         match command {
+            VoiceCommand::Server(server) => self.preference = peers::preference(*server),
             VoiceCommand::Deafen(value) => {
                 self.hearing = if *value {
                     Hearing::Deafened
@@ -366,6 +399,13 @@ impl Playback {
             }
             _ => {}
         }
+    }
+
+    fn level(&self, peer: &VoicePeer) -> f64 {
+        self.levels
+            .get(&peer.sid)
+            .filter(|(code, _)| *code == peer.code)
+            .map_or(1.0, |(_, level)| *level)
     }
 
     fn reconcile(&mut self, roster: &Roster) {
@@ -439,21 +479,29 @@ impl<F: Fn()> Events<F> {
 /// reference expires with the last worker or subscriber teardown and never
 /// keeps a call, account, microphone or output alive.
 #[derive(Default)]
-pub struct VoiceLine(Weak<tokio::sync::Mutex<()>>);
+pub struct VoiceLine {
+    subscriber: Weak<tokio::sync::Mutex<()>>,
+    preference: MediaPreference,
+}
 
 impl VoiceLine {
+    /// The persisted server preference is applied before any media can start.
+    pub fn prefer_server(&mut self, server: bool) {
+        self.preference = peers::preference(server);
+    }
+
     fn subscriber(
         &mut self,
         previous: Option<&VoiceCall>,
     ) -> (Arc<tokio::sync::Mutex<()>>, Admission) {
         let prior = previous
             .map(|call| call.subscriber.clone())
-            .or_else(|| self.0.upgrade());
+            .or_else(|| self.subscriber.upgrade());
         let (subscriber, admission) = match prior {
             Some(lock) => (lock, Admission::Switching),
             None => (Arc::default(), Admission::Fresh),
         };
-        self.0 = Arc::downgrade(&subscriber);
+        self.subscriber = Arc::downgrade(&subscriber);
         (subscriber, admission)
     }
 }
@@ -547,6 +595,7 @@ impl VoiceCall {
         let gate = MicGate::default();
         let playback = Arc::new(Mutex::new(Playback {
             hearing,
+            preference: line.preference,
             ..Default::default()
         }));
         let events = Events {
@@ -633,15 +682,17 @@ impl VoiceCall {
         Ok(self.accept(delivery))
     }
 
+    pub fn routing(&self) -> (bool, VoiceRouting) {
+        let playback = self.playback.lock().expect("voice playback");
+        (
+            playback.preference == MediaPreference::Server,
+            playback.routing,
+        )
+    }
+
     /// Last accepted setting for this exact participant, including local mute.
     pub fn level(&self, peer: &VoicePeer) -> f64 {
-        self.playback
-            .lock()
-            .expect("voice playback")
-            .levels
-            .get(&peer.sid)
-            .filter(|(code, _)| *code == peer.code)
-            .map_or(1.0, |(_, level)| *level)
+        self.playback.lock().expect("voice playback").level(peer)
     }
 
     /// An undeliverable mute must terminate the call. The port is unbounded
@@ -787,6 +838,9 @@ async fn run(
     };
     let GroupReply::VoiceJoined {
         token,
+        peer_ticket,
+        screen_ticket,
+        server_timestamp,
         ice: Some(ice),
         group_id: g,
         channel_id: c,
@@ -798,17 +852,40 @@ async fn run(
     if g != group_id || c != channel_id {
         return Err(INVALID);
     }
+    let refresh_at = Instant::now()
+        + crate::signaling::ice_refresh_delay(
+            server_timestamp.as_deref().unwrap_or_default(),
+            &ice.expires_at,
+        );
     url.set_path("/api/v1/voice/rtc");
     url.set_query(None);
     url.query_pairs_mut()
         .append_pair("access_token", &token)
         .append_pair("protocol", "12")
-        .append_pair("auto_subscribe", "0")
-        .append_pair("audience", "1");
+        .append_pair("auto_subscribe", "0");
     let mut req = url.as_str().into_client_request().map_err(|_| INVALID)?;
     req.headers_mut()
         .insert(ORIGIN, origin.parse().map_err(|_| INVALID)?);
     let connected = async {
+        let preference = events.playback.lock().expect("voice playback").preference;
+        let routing = match grant(peer_ticket, screen_ticket, preference)? {
+            Grant::Peers(ticket) => Signaling::Peers(Box::new(
+                timeout(
+                    WAIT,
+                    peers::Pending::open(url.clone(), &origin, ticket, preference),
+                )
+                .await
+                .map_err(|_| LOST)??,
+            )),
+            Grant::Screens(ticket) => Signaling::Forwarded {
+                control: Some(Box::new(Control::open(url.clone(), &origin, ticket).await?)),
+                audience: audience::Audience::default(),
+            },
+            Grant::Legacy => Signaling::Forwarded {
+                control: None,
+                audience: audience::Audience::default(),
+            },
+        };
         let (mut socket, _) = timeout(WAIT, tokio_tungstenite::connect_async(req))
             .await
             .map_err(|_| LOST)?
@@ -820,13 +897,10 @@ async fn run(
                 }
                 _ => LOST,
             })?;
-        let Input::Signal(first) = timeout(WAIT, receive(&mut socket))
+        let In::Join(join) = timeout(WAIT, receive(&mut socket))
             .await
             .map_err(|_| LOST)??
         else {
-            return Err(INVALID);
-        };
-        let In::Join(join) = *first else {
             return Err(Failure::Stop("voice join rejected"));
         };
         if !join.subscriber_primary || join.participant.is_none() {
@@ -837,11 +911,41 @@ async fn run(
             .client_configuration
             .is_some_and(|c| c.force_relay() == lk::ClientConfigSetting::Enabled)
             || (output == VoiceOutput::Test && std::env::var_os("CLARITY_VOICE_RELAY").is_some());
+        let local = join.participant.ok_or(INVALID)?;
         let mut roster = Roster {
-            local: join.participant.ok_or(INVALID)?.sid,
+            local: local.sid,
+            catalog: Catalog::Tracks,
             peers: Default::default(),
         };
-        subscriptions(&mut socket, roster.update(join.other_participants), true).await?;
+        let routing = match routing {
+            Signaling::Peers(pending) => {
+                let mut peers = timeout(
+                    WAIT,
+                    pending.start(
+                        &local.identity,
+                        ice.clone(),
+                        refresh_at,
+                        output == VoiceOutput::Test,
+                    ),
+                )
+                .await
+                .map_err(|_| LOST)??;
+                peers.update(&mut roster, join.other_participants);
+                peers.report(events);
+                Signaling::Peers(Box::new(peers))
+            }
+            Signaling::Forwarded { control, audience } => {
+                if let Some(screens) = &control {
+                    if screens.identity != local.identity {
+                        return Err(INVALID);
+                    }
+                    roster.catalog = Catalog::with_offers();
+                }
+                events.playback.lock().expect("voice playback").routing = VoiceRouting::Legacy;
+                subscriptions(&mut socket, roster.update(join.other_participants), true).await?;
+                Signaling::Forwarded { control, audience }
+            }
+        };
         events.emit(VoiceEvent::Roster(roster.snapshot()));
         drive(
             &mut socket,
@@ -850,7 +954,7 @@ async fn run(
             events,
             roster,
             &groups,
-            force_relay,
+            (force_relay, routing),
         )
         .await
     };
@@ -877,36 +981,14 @@ async fn explained(groups: &GroupSession, failure: Failure) -> Failure {
     }
 }
 
-// The proxy sends one small snapshot at a time. An unavailable or
-// unrecognised extension must never interrupt audio or the screen.
-fn audience(text: &str) -> Option<clarity_protocol::ScreenAudience> {
-    if text.len() > 32 * 1024 {
-        return None;
-    }
-    let mut update: clarity_protocol::ScreenAudience = serde_json::from_str(text).ok()?;
-    let valid = |id: &str| !id.is_empty() && id.len() <= 128;
-    if !valid(&update.video) || !update.viewers.iter().all(|id| valid(id)) {
-        return None;
-    }
-    update.viewers.sort_unstable();
-    update.viewers.dedup();
-    Some(update)
-}
-
-async fn receive(socket: &mut Socket) -> Result<Input> {
+async fn receive(socket: &mut Socket) -> Result<In> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Binary(data))) => {
                 return lk::SignalResponse::decode(data)
                     .ok()
                     .and_then(|s| s.message)
-                    .map(|message| Input::Signal(Box::new(message)))
                     .ok_or(INVALID);
-            }
-            Some(Ok(Message::Text(text))) => {
-                if let Some(update) = audience(&text) {
-                    return Ok(Input::Audience(update));
-                }
             }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             _ => return Err(LOST),
@@ -1050,13 +1132,19 @@ fn left(leave: &lk::LeaveRequest) -> Failure {
     }
 }
 
-/// Fresh relay settings for the first capture. None means the server is
-/// busy. The call can still listen, so only this request fails.
+/// Fresh relay settings for capture and new peer connections. A busy
+/// server can be retried without tearing down existing transports.
 fn renewed(
     reply: std::result::Result<GroupReply, clarity_protocol::GroupError>,
-) -> std::result::Result<Option<IceConfiguration>, Failure> {
+) -> Result<Option<(IceConfiguration, Instant)>> {
     match reply.map_err(Failure::Denied) {
-        Ok(GroupReply::VoiceRefreshed { ice, .. }) => Ok(Some(ice)),
+        Ok(GroupReply::VoiceRefreshed {
+            ice,
+            server_timestamp,
+        }) => {
+            let delay = crate::signaling::ice_refresh_delay(&server_timestamp, &ice.expires_at);
+            Ok(Some((ice, Instant::now() + delay)))
+        }
         Ok(_) => Err(Failure::Stop("voice renewal denied")),
         Err(busy) if busy.passes() => Ok(None),
         Err(reason) => Err(reason),
@@ -1283,7 +1371,75 @@ impl Heartbeat {
     }
 }
 
+/// One grant selects one control protocol for the lifetime of the call.
+/// Peers takes precedence when both tickets are offered. Older servers
+/// require explicit forwarding permission before any RTC connection opens.
+/// A reconnect starts with a fresh grant and the current preference.
+#[derive(Debug, PartialEq, Eq)]
+enum Grant {
+    Peers(String),
+    Screens(String),
+    Legacy,
+}
+
+fn grant(
+    peer: Option<String>,
+    screens: Option<String>,
+    preference: MediaPreference,
+) -> Result<Grant> {
+    match (peer, screens, preference) {
+        (Some(ticket), _, _) => Ok(Grant::Peers(ticket)),
+        (None, _, MediaPreference::Automatic) => Err(Failure::ForwardingRequired),
+        (None, Some(ticket), MediaPreference::Server) => Ok(Grant::Screens(ticket)),
+        (None, None, MediaPreference::Server) => Ok(Grant::Legacy),
+    }
+}
+
+/// The grant fixes the control protocol. The pending peer socket becomes
+/// active only for a matching RTC identity. Forwarded calls use LiveKit's
+/// audience reports and, where available, a screen catalog. Leaving or
+/// transport loss retires the whole session, including pending callbacks.
+enum Signaling<T> {
+    Peers(Box<T>),
+    Forwarded {
+        control: Option<Box<Control>>,
+        audience: audience::Audience,
+    },
+}
+
+impl Signaling<PeerCall> {
+    fn forwarded(&self) -> bool {
+        matches!(self, Self::Forwarded { .. })
+    }
+
+    // PeerOutputs owns the downstream gates for individual paths. Earlier
+    // servers have only one output and gate it at the source instead.
+    fn screen_open(&self, share: &Share) -> bool {
+        match self {
+            Self::Peers(_) => true,
+            Self::Forwarded { audience, .. } => audience.watching(share.video_sid()),
+        }
+    }
+
+    async fn next(&mut self, groups: &GroupSession) -> Result<ControlEvent> {
+        match self {
+            Self::Peers(peers) => peers::next(peers, groups).await.map(ControlEvent::Peer),
+            Self::Forwarded {
+                control: Some(screens),
+                ..
+            } => screens.update().await.map(ControlEvent::Offers),
+            Self::Forwarded { control: None, .. } => std::future::pending().await,
+        }
+    }
+}
+
+enum ControlEvent {
+    Peer(peers::Update),
+    Offers(Vec<clarity_protocol::ScreenOffer>),
+}
+
 enum Input {
+    Offers(Vec<clarity_protocol::ScreenOffer>),
     Tick,
     Feedback,
     RestoreScreens,
@@ -1294,7 +1450,6 @@ enum Input {
     Publisher(VoiceTxEvent),
     Subscriber(VoiceRxEvent),
     Signal(Box<In>),
-    Audience(clarity_protocol::ScreenAudience),
 }
 
 /// Follow the person's choice and what is connected, in the speakers and in the
@@ -1362,14 +1517,16 @@ async fn drive(
     events: &Events<impl Fn() + Sync>,
     mut roster: Roster,
     groups: &GroupSession,
-    force_relay: bool,
+    (force_relay, mut routing): (bool, Signaling<PeerCall>),
 ) -> Result<()> {
     let (receiver, mut incoming) =
         VoiceReceiver::with_subscription(&ice, output, force_relay, lease)
             .map_err(|_| Failure::Audio)?;
     // Do not play a single frame before restored preferences are installed.
     receiver.set_deafened(true);
-    roster.routes(&receiver);
+    if routing.forwarded() {
+        roster.routes(&receiver);
+    }
     let (port, mut commands) = mpsc::unbounded_channel();
     let mut call = Call::<Box<Sender>>::Joining(Instant::now() + WAIT);
     let mut share = Share::Idle;
@@ -1379,28 +1536,65 @@ async fn drive(
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut woke = Instant::now();
-    loop {
-        heartbeat.extend(woke.elapsed());
-        let input = tokio::select! {
-            _ = ping.tick() => Input::Tick,
-            _ = feedback.tick() => Input::Feedback,
-            // Recompute after every roster change. Nothing spawned here can
-            // outlive a pause, unwatch or replacement subscription.
-            _ = async {
-                match roster.next_screen_refresh() {
-                    Some(until) => tokio::time::sleep_until(until).await,
-                    None => std::future::pending().await,
-                }
-            } => Input::RestoreScreens,
-            command = commands.recv() => Input::Command(command.ok_or(LOST)?),
-            event = call.next() => event?,
-            event = devices.next() => Input::Devices(event),
-            opened = share.opened() => Input::Opened(Box::new(opened)),
-            event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
-            signal = receive(socket) => signal?,
+    'drive: loop {
+        if let Signaling::Peers(peers) = &mut routing {
+            peers
+                .reconcile(
+                    socket,
+                    &receiver,
+                    &roster,
+                    &call,
+                    share.peer_screen(),
+                    events,
+                )
+                .await?;
+        } else if let Signaling::Forwarded { audience, .. } = &mut routing {
+            audience.retain_video(share.video_sid());
+        }
+        // Direct ICE, level and speech events can be frequent in a busy
+        // call. Only a new layout changes the playback routes.
+        let input = loop {
+            heartbeat.extend(woke.elapsed());
+            break tokio::select! {
+                _ = ping.tick() => Input::Tick,
+                _ = feedback.tick() => Input::Feedback,
+                // Recompute after every roster change. Nothing spawned here can
+                // outlive a pause, unwatch or replacement subscription.
+                _ = async {
+                    match roster.next_screen_refresh() {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                } => Input::RestoreScreens,
+                command = commands.recv() => Input::Command(command.ok_or(LOST)?),
+                event = call.next() => event?,
+                event = devices.next() => Input::Devices(event),
+                opened = share.opened() => Input::Opened(Box::new(opened)),
+                event = incoming.recv() => Input::Subscriber(event.ok_or(LOST)?),
+                signal = receive(socket) => Input::Signal(Box::new(signal?)),
+                event = routing.next(groups) => {
+                    woke = Instant::now();
+                    match event? {
+                        ControlEvent::Peer(update) => {
+                            let Signaling::Peers(peers) = &mut routing else { return Err(INVALID) };
+                            if peers.handle(update, &mut roster, events).await? {
+                                continue 'drive;
+                            }
+                            continue;
+                        }
+                        ControlEvent::Offers(screens) => Input::Offers(screens),
+                    }
+                },
+            };
         };
         woke = Instant::now();
         match input {
+            Input::Offers(screens) => {
+                let prior = roster.screen_tracks();
+                roster.offers(screens);
+                roster.reconcile_screens(socket, &receiver, prior).await?;
+                events.emit(VoiceEvent::Roster(roster.snapshot()));
+            }
             Input::Opened(opened) => match *opened {
                 share::Opened::First(result) => {
                     let status = share.announce(socket, result).await?;
@@ -1408,7 +1602,8 @@ async fn drive(
                 }
                 share::Opened::Next(source) => {
                     let media = &call.sender()?.media;
-                    if !share.change(socket, media, source).await? {
+                    let watched = routing.screen_open(&share);
+                    if !share.change(socket, media, source, watched).await? {
                         events.emit(VoiceEvent::ShareNotice(ShareNotice::NotChanged));
                     }
                     events.emit(VoiceEvent::Sharing(share.status()));
@@ -1417,7 +1612,7 @@ async fn drive(
             Input::RestoreScreens => {
                 let prior = roster.screen_tracks();
                 if roster.restore_due_screens(Instant::now()) {
-                    roster.reconcile_screens(socket, &receiver, prior).await?;
+                    if routing.forwarded() { roster.reconcile_screens(socket, &receiver, prior).await?; }
                     events.emit(VoiceEvent::Roster(roster.snapshot()));
                 }
             }
@@ -1430,14 +1625,19 @@ async fn drive(
                     events.emit(VoiceEvent::ShareNotice(ShareNotice::SourceGone));
                     events.emit(VoiceEvent::Sharing(share.status()));
                 }
-                let (speech, readings) = receiver.screen_stats();
+                let (mut speech, mut readings) = receiver.screen_stats();
+                if let Signaling::Peers(peers) = &mut routing {
+                    peers.sample(&mut speech, &mut readings).await?;
+                }
                 let prior = roster.screen_tracks();
                 let (changed, requests) = roster.sample_screens(speech, &readings, Instant::now());
-                if prior != roster.screen_tracks() {
-                    roster.reconcile_screens(socket, &receiver, prior).await?;
-                }
-                for request in requests {
-                    send(socket, request).await?;
+                if routing.forwarded() {
+                    if prior != roster.screen_tracks() {
+                        roster.reconcile_screens(socket, &receiver, prior).await?;
+                    }
+                    for request in requests {
+                        send(socket, request).await?;
+                    }
                 }
                 if changed {
                     events.emit(VoiceEvent::Roster(roster.snapshot()));
@@ -1455,13 +1655,19 @@ async fn drive(
                 }
             }
             Input::Command(command) => match command {
+                VoiceCommand::Server(server) => {
+                    if let Signaling::Peers(peers) = &mut routing {
+                        peers.prefer(server).await?;
+                    }
+                }
                 VoiceCommand::StopShare => {
                     share.stop(socket, &mut call).await?;
                     events.emit(VoiceEvent::Sharing(share.status()));
                 }
                 VoiceCommand::PauseShare(paused) => {
+                    let watched = routing.screen_open(&share);
                     if let Some((tracks, track)) = share.pause(paused) {
-                        track.pause(paused);
+                        track.pause(paused || !watched);
                         for request in tracks.mutes(paused) {
                             send(socket, request).await?;
                         }
@@ -1532,7 +1738,7 @@ async fn drive(
                         .submit(GroupCommand::RefreshVoice, tx)
                         .map_err(|_| LOST)?;
                     let reply = timeout(WAIT, rx).await.map_err(|_| LOST)?.map_err(|_| LOST)?;
-                    let Some(ice) = renewed(reply)? else {
+                    let Some((ice, refresh_at)) = renewed(reply)? else {
                         events.not_opened(dormant, &mut share);
                         continue;
                     };
@@ -1563,6 +1769,9 @@ async fn drive(
                         continue;
                     };
                     let media = Arc::new(media);
+                    if let Signaling::Peers(peers) = &mut routing {
+                        peers.bind(&media, ice, refresh_at)?;
+                    }
                     if !events.gate.bind(&media) {
                         return Err(Failure::Stop("voice retired"));
                     }
@@ -1615,23 +1824,28 @@ async fn drive(
                 VoiceCommand::Watch { peer, enable } => {
                     let prior = roster.screen_tracks();
                     if let Some(sid) = roster.watch(&peer, enable) {
-                        roster.reconcile_screens(socket, &receiver, prior).await?;
-                        if enable {
-                            // The SFU can remember a cap after unsubscribing.
-                            send(socket, ScreenQuality::Auto.request(sid)).await?;
+                        if let Signaling::Forwarded { control, .. } = &mut routing {
+                            if let Some(control) = control {
+                                control.select(&roster).await?;
+                            }
+                            roster.reconcile_screens(socket, &receiver, prior).await?;
+                            if enable && let Some(video) = roster.catalog.video(&sid) {
+                                // The SFU can remember a cap after unsubscribing.
+                                send(socket, ScreenQuality::Auto.request(video.into())).await?;
+                            }
                         }
                         events.emit(VoiceEvent::Roster(roster.snapshot()));
                     }
                 }
                 VoiceCommand::ScreenQuality { peer, save } => {
                     if let Some(request) = roster.quality(&peer, save) {
-                        send(socket, request).await?;
+                        if routing.forwarded() { send(socket, request).await?; }
                         events.emit(VoiceEvent::Roster(roster.snapshot()));
                     }
                 }
                 VoiceCommand::ScreenVolume { peer, percent } => {
                     if roster.screen_volume(&peer, percent) {
-                        roster.routes(&receiver);
+                        if routing.forwarded() { roster.routes(&receiver); }
                         events.emit(VoiceEvent::Roster(roster.snapshot()));
                     }
                 }
@@ -1777,9 +1991,12 @@ async fn drive(
                             peer: peer.clone(),
                             at,
                         });
-                    } else if roster.peers.values().any(|(peer, _)| {
-                        matches!(&peer.screen, RemoteScreen::Watching { audio: Some(id), .. } if id == &track)
-                    }) {
+                    } else if match &routing {
+                        Signaling::Peers(peers) => peers.hearing_screen(&track),
+                        Signaling::Forwarded { .. } => roster.peers.values().any(|(peer, _)| {
+                            matches!(&peer.screen, RemoteScreen::Watching { audio: Some(id), .. } if id == &track)
+                        }),
+                    } {
                         events.emit(VoiceEvent::ScreenSound);
                     }
                 }
@@ -1795,12 +2012,13 @@ async fn drive(
                 VoiceRxEvent::TransportLost => return Err(LOST),
                 VoiceRxEvent::Failed => return Err(Failure::Audio),
             },
-            Input::Audience(update) => {
-                if share.audience_video() == Some(&update.video) {
-                    events.emit(VoiceEvent::Audience(update));
-                }
-            }
             Input::Signal(signal) => match *signal {
+                In::SubscribedQualityUpdate(update) => {
+                    if let Signaling::Forwarded { audience, .. } = &mut routing {
+                        audience.feedback(share.video_sid(), &update, !roster.peers.is_empty());
+                        audience.apply(&share);
+                    }
+                }
                 In::PongResp(response) => {
                     heartbeat.pong(Instant::now(), response.last_ping_timestamp)
                 }
@@ -1810,17 +2028,21 @@ async fn drive(
                             receiver.retire_participant(&p.sid);
                         }
                     }
-                    let prior = roster.screen_tracks();
-                    let microphones = roster.update(update.participants);
-                    roster.reconcile_screens(socket, &receiver, prior).await?;
-                    subscriptions(socket, microphones, true).await?;
-                    let peers = roster.snapshot();
-                    events
-                        .playback
-                        .lock()
-                        .expect("voice playback")
-                        .reconcile(&roster);
-                    events.emit(VoiceEvent::Roster(peers));
+                    if let Signaling::Peers(peers) = &mut routing {
+                        peers.update(&mut roster, update.participants);
+                    } else if let Signaling::Forwarded { audience, .. } = &mut routing {
+                        let prior = roster.screen_tracks();
+                        // A local publication update says nothing about the next batch of viewers.
+                        let remote = update.participants.iter().any(|p| p.sid != roster.local);
+                        let microphones = roster.update(update.participants);
+                        if remote && audience.roster(!roster.peers.is_empty()) {
+                            audience.apply(&share);
+                        }
+                        roster.reconcile_screens(socket, &receiver, prior).await?;
+                        subscriptions(socket, microphones, true).await?;
+                    }
+                    events.playback.lock().expect("voice playback").reconcile(&roster);
+                    events.emit(VoiceEvent::Roster(roster.snapshot()));
                 }
                 In::Offer(offer) => {
                     let sdp = receiver
@@ -1855,9 +2077,11 @@ async fn drive(
                     }
                     sender.media.answer(&answer.sdp).await.map_err(|_| "publisher answer rejected")?;
                     if screen {
+                        let watched = routing.screen_open(&share);
                         if let Some(tx) = share.answered()? {
                             share.remove(socket, &sender.media, tx, None).await?;
                         } else if let Share::Live(_, tx) = &mut share {
+                            tx.pause(!watched);
                             tx.begin();
                         } else if matches!(share, Share::Waiting(_)) {
                             share.start(&sender.media)?;
@@ -1896,20 +2120,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_audience_snapshot_is_bounded_deduplicated_and_scoped_to_a_video() {
-        for invalid in [
-            "{}",
-            r#"{"video":"","viewers":[]}"#,
-            r#"{"video":"v","viewers":[""]}"#,
-        ] {
-            assert!(audience(invalid).is_none());
+    fn only_an_explicit_server_choice_allows_older_voice_grants() {
+        for preference in [MediaPreference::Automatic, MediaPreference::Server] {
+            for previous in [None, Some("screen".to_owned())] {
+                assert_eq!(
+                    grant(Some("peer".into()), previous, preference),
+                    Ok(Grant::Peers("peer".into()))
+                );
+            }
         }
-        assert!(audience(&" ".repeat(33_000)).is_none());
-        let update = audience(r#"{"video":"track1","viewers":["bob","ada","bob"]}"#).unwrap();
-        assert_eq!(update.video, "track1");
-        assert_eq!(update.viewers, ["ada", "bob"]);
-        let debug = format!("{update:?}");
-        assert!(!debug.contains("bob") && !debug.contains("track1"));
+        for previous in [None, Some("screen".to_owned())] {
+            assert_eq!(
+                grant(None, previous, MediaPreference::Automatic),
+                Err(Failure::ForwardingRequired)
+            );
+        }
+        assert_eq!(
+            grant(None, Some("screen".into()), MediaPreference::Server),
+            Ok(Grant::Screens("screen".into()))
+        );
+        assert_eq!(
+            grant(None, None, MediaPreference::Server),
+            Ok(Grant::Legacy)
+        );
     }
 
     #[tokio::test]
@@ -2096,6 +2329,7 @@ mod tests {
         use lk::TrackSource::{Microphone, ScreenShare, ScreenShareAudio};
         use lk::TrackType::{Audio, Video};
         let fresh = || Roster {
+            catalog: Default::default(),
             local: "me".into(),
             peers: Default::default(),
         };
@@ -2175,6 +2409,7 @@ mod tests {
         }
         playback.remember(&VoiceCommand::Deafen(true));
         let roster = Roster {
+            catalog: Default::default(),
             local: "me".into(),
             peers: [alice, peer("b", "dan"), peer("d", "cara")]
                 .into_iter()
@@ -2290,7 +2525,7 @@ mod tests {
             ice,
             server_timestamp: "now".into(),
         };
-        assert!(matches!(renewed(Ok(reply)), Ok(Some(ice)) if ice.expires_at == "soon"));
+        assert!(matches!(renewed(Ok(reply)), Ok(Some((ice, _))) if ice.expires_at == "soon"));
     }
 
     #[test]

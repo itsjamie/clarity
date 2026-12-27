@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureProfile {
@@ -158,6 +159,21 @@ pub struct UsedInvitation {
     pub group: String,
 }
 
+/// The channel selected in a group. A voice choice never grants call access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelChoice {
+    Text(String),
+    Voice(String),
+}
+
+/// Device-local choices for one groups account.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupPreferences {
+    /// Server address, then group ID. Channel IDs are local to one server.
+    pub channels: BTreeMap<String, BTreeMap<String, ChannelChoice>>,
+}
+
 /// What this version understands of saved values. One that it can't read, such
 /// as the choice of a newer version, counts as never chosen. So it costs only
 /// that choice, and nobody their friends and calls.
@@ -241,6 +257,8 @@ pub struct Settings {
     pub first_run: bool,
     /// None is the account of this device.
     pub linked_account: Option<LinkedAccount>,
+    /// The active groups account's friend code selects its own preferences.
+    pub group_preferences: BTreeMap<String, GroupPreferences>,
     /// The latest first.
     pub used_invitations: Vec<UsedInvitation>,
     pub close_when_empty: bool,
@@ -248,6 +266,8 @@ pub struct Settings {
     pub keep_running: bool,
     /// Whether the user was told so. That happens the first time only.
     pub told_keeps_running: bool,
+    /// Check GitHub and download a signed Windows update. Restarting is always explicit.
+    pub automatic_updates: bool,
     /// Whether the user knows that others see the display name. It used to stay on this device, so
     /// the profile of an older version doesn't say.
     pub told_name_shows: bool,
@@ -325,10 +345,12 @@ impl Default for Settings {
             group_alerts: GroupAlerts::Off,
             first_run: false,
             linked_account: None,
+            group_preferences: BTreeMap::new(),
             used_invitations: Vec::new(),
             close_when_empty: false,
             keep_running: true,
             told_keeps_running: false,
+            automatic_updates: false,
             told_name_shows: false,
             room_access: RoomAccess::FriendsOnly,
             codec_ranking: Vec::new(),
@@ -452,6 +474,7 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"always_relay":true}"#).expect("parse");
         assert!(settings.always_relay);
         assert!(settings.keep_running);
+        assert!(!settings.automatic_updates);
         assert_eq!(settings.group_alerts, GroupAlerts::Off);
         assert!(settings.notify_requests && settings.play_gifs);
         assert_eq!(settings.quick_reactions, ["👍", "❤️", "😂"]);

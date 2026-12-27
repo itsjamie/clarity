@@ -1885,6 +1885,44 @@ const QUITS: [(&str, Way); 3] = [
 ];
 
 #[test]
+fn only_a_confirmed_restart_hands_off_the_update_after_leaving_the_call() {
+    for restart in [true, false] {
+        let mut bench = window(NORMAL);
+        bench.scene("call-away");
+        let (sender, receiver) = channel();
+        bench.state.app.on_update = sender;
+        bench.state().updates = updates::tests::ready();
+        bench.state().open_settings(state::SettingsSection::About);
+        bench.settle();
+        bench.click("Restart and update");
+        bench.settle();
+        assert!(bench.has("Restart Clarity Share to update?"));
+        bench.click("Stay in call");
+        bench.settle();
+        assert!(bench.groups().call().is_some());
+        assert_eq!(bench.state().exit, Exit::Stays);
+        assert!(receiver.try_recv().is_err());
+        if restart {
+            bench.click("Restart and update");
+        } else {
+            bench.state().quit();
+        }
+        bench.settle();
+        assert!(receiver.try_recv().is_err());
+        bench.click(if restart {
+            "Leave and restart"
+        } else {
+            "Leave and quit"
+        });
+        bench.settle();
+        assert!(bench.groups().call().is_none());
+        assert_eq!(bench.state().exit, Exit::Leaves);
+        assert_eq!(receiver.try_recv().is_ok(), restart);
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
 fn quitting_asks_before_it_ends_a_call_and_only_then_lets_the_window_go() {
     for (from, quit) in QUITS {
         let mut bench = window(NORMAL);
@@ -1905,6 +1943,42 @@ fn quitting_asks_before_it_ends_a_call_and_only_then_lets_the_window_go() {
         assert!(bench.asked().contains(&egui::ViewportCommand::Close));
         assert!(bench.close(), "nothing keeps the window any more");
     }
+}
+
+#[test]
+fn an_update_waits_for_explicit_consent_before_discarding_an_unsent_recording() {
+    let mut bench = window(NORMAL);
+    bench.scene("groups.record-running");
+    let (sender, receiver) = channel();
+    bench.state.app.on_update = sender;
+    bench.state().updates = updates::tests::ready();
+    bench.state().open_settings(state::SettingsSection::About);
+    bench.settle();
+    bench.click("Restart and update");
+    bench.settle();
+    assert!(bench.has("Restart Clarity Share to update?"));
+    assert!(bench.has("Discard and restart"));
+    bench.key(Key::Enter);
+    bench.settle();
+    assert!(bench.groups().has_recording());
+    assert_eq!(bench.state().exit, Exit::Stays);
+    assert!(receiver.try_recv().is_err());
+    if !bench.has("Keep it") {
+        bench.click("Restart and update");
+        bench.settle();
+    }
+    bench.click("Keep it");
+    bench.settle();
+    assert!(bench.groups().has_recording());
+    assert_eq!(bench.state().exit, Exit::Stays);
+    assert!(receiver.try_recv().is_err());
+    bench.click("Restart and update");
+    bench.settle();
+    bench.click("Discard and restart");
+    bench.settle();
+    assert_eq!(bench.state().exit, Exit::Leaves);
+    assert!(receiver.try_recv().is_ok());
+    assert!(receiver.try_recv().is_err());
 }
 
 #[test]

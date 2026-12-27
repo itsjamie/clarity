@@ -18,6 +18,8 @@ pub enum VoiceEnd {
     TooManyTries,
     /// The server answers, but it has no call to give right now.
     Unavailable,
+    /// A server without peer support needs an explicit forwarding choice.
+    ForwardingRequired,
     /// The server turned the join away.
     Refused,
     /// No connection came about.
@@ -32,6 +34,7 @@ pub enum VoiceEnd {
 pub(super) enum Failure {
     Audio,
     Transport,
+    ForwardingRequired,
     /// The group server's answer.
     Denied(GroupError),
     /// The call server told this device to leave.
@@ -52,6 +55,7 @@ impl Failure {
             Self::Transport => "voice transport unavailable",
             Self::Denied(_) => "voice admission denied",
             Self::Removed => "voice policy changed",
+            Self::ForwardingRequired => "voice server requires forwarding",
             Self::Stop(reason) => reason,
         }
     }
@@ -78,6 +82,7 @@ impl Failure {
     fn end(self, joined: bool) -> VoiceEnd {
         use GroupError::{Conflict, LimitReached, RateLimited, Unavailable};
         match self {
+            Self::ForwardingRequired => VoiceEnd::ForwardingRequired,
             Self::Denied(LimitReached) => VoiceEnd::Full,
             passing if joined && passing.passes() => VoiceEnd::Lost,
             Self::Denied(Conflict) => VoiceEnd::OtherDevice,
@@ -213,6 +218,7 @@ mod tests {
     async fn a_call_that_never_connected_says_why() {
         use GroupError::*;
         for (failure, end) in [
+            (Failure::ForwardingRequired, VoiceEnd::ForwardingRequired),
             (Failure::Denied(LimitReached), VoiceEnd::Full),
             (Failure::Denied(Conflict), VoiceEnd::OtherDevice),
             (Failure::Denied(RateLimited), VoiceEnd::TooManyTries),

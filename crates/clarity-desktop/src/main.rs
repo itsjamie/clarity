@@ -69,6 +69,8 @@ mod theme;
 #[cfg(windows)]
 mod tray;
 mod ui;
+#[cfg(any(windows, test))]
+mod updates;
 mod video_file;
 mod viewer;
 mod volume;
@@ -196,6 +198,8 @@ fn prepare(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    tray::identify_app();
     if let Err(problem) = clarity_client::use_runtime() {
         // The launcher reads the code and says what to do.
         eprintln!("clarity: {problem}");
@@ -240,6 +244,8 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
     let (links, opened) = channel();
+    #[cfg(windows)]
+    let (on_update, update) = channel();
     if let Some(link) = link {
         let _ = links.send(link);
     }
@@ -248,6 +254,7 @@ fn main() -> eframe::Result<()> {
             .with_icon(logo())
             .with_inner_size(capture::window_size())
             .with_min_inner_size(main_window::LEAST)
+            .with_resizable(true)
             .with_decorations(false)
             .with_transparent(true)
             // Nobody asked for one that opens after a fault.
@@ -281,6 +288,10 @@ fn main() -> eframe::Result<()> {
                 }
                 let mut app = ClarityApp::new(state);
                 app.links = opened;
+                #[cfg(windows)]
+                {
+                    app.on_update = on_update;
+                }
                 #[cfg(debug_assertions)]
                 if app.offline && crate::development_env("CLARITY_SEED_DEMO").is_some() {
                     app.groups.seed_demo(&cc.egui_ctx, &app.state.store);
@@ -334,6 +345,12 @@ fn main() -> eframe::Result<()> {
     if !clarity_client::drain_teardowns(std::time::Duration::from_secs(10)) {
         eprintln!("Clarity Share timed out waiting for media shutdown");
     }
+    #[cfg(windows)]
+    if end == again::End::Quit
+        && let Ok(setup) = update.try_recv()
+    {
+        updates::install(setup);
+    }
     result
 }
 
@@ -368,6 +385,9 @@ struct ClarityApp {
     groups: groups::Groups,
     /// Those that were opened outside of the app.
     links: Receiver<AppLink>,
+    /// Only a confirmed restart can hand Setup to main, after the window closes.
+    #[cfg(any(windows, test))]
+    on_update: std::sync::mpsc::Sender<updates::Prepared>,
     /// What the window system was last told: that the app fills the display.
     full: bool,
     window: main_window::MainWindow,
@@ -388,6 +408,8 @@ impl ClarityApp {
             presence_binding: presence::Binding::default(),
             groups: groups::Groups::default(),
             links: channel().1,
+            #[cfg(any(windows, test))]
+            on_update: channel().0,
             full: false,
             window: Default::default(),
             #[cfg(debug_assertions)]
@@ -582,7 +604,10 @@ impl ClarityApp {
     fn remember_account(&mut self) {
         let store = &mut self.state.store;
         let linked = self.groups.linked_account();
-        if store.identity.is_some() && store.settings.linked_account != linked {
+        if store.identity.is_some()
+            && (self.groups.remember_preferences(&mut store.settings)
+                || store.settings.linked_account != linked)
+        {
             store.settings.linked_account = linked;
             self.state.save_settings();
         }
@@ -633,7 +658,11 @@ impl ClarityApp {
     /// mode must not open network connections, except to join a room
     /// explicitly named for a live capture.
     fn start(&mut self, ctx: &egui::Context, frame: &eframe::Frame, start: SessionStart) {
-        if start == SessionStart::Quit {
+        if start.quits() {
+            #[cfg(any(windows, test))]
+            if start == SessionStart::Update && !self.state.updates.handoff(&self.on_update) {
+                return;
+            }
             self.state.exit = Exit::Leaves;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -674,6 +703,8 @@ impl ClarityApp {
                 self.state.go(Screen::Groups);
             }
             SessionStart::Quit => unreachable!("it needs no connection"),
+            #[cfg(any(windows, test))]
+            SessionStart::Update => unreachable!("it needs no connection"),
         }
     }
 
@@ -1018,6 +1049,12 @@ impl eframe::App for ClarityApp {
         self.drive_presence(ctx);
         self.drive_groups(ctx);
         self.drive_session(ctx, frame);
+        #[cfg(any(windows, test))]
+        if !self.offline && matches!(self.state.mode, Mode::Main { .. }) {
+            self.state
+                .updates
+                .drive(ctx, self.state.store.settings.automatic_updates);
+        }
         // Apply a queued Pause before polling unread changes on this frame.
         #[cfg(windows)]
         tray::pump(&mut self.state, &mut self.groups, ctx);
@@ -1235,6 +1272,9 @@ impl eframe::App for ClarityApp {
             }
         }
 
+        if !full {
+            chrome::resize_frame(ui, &self.pal, window);
+        }
         self.window.show(&ctx, &self.pal);
         if self.capture.tick(&ctx) {
             self.state.exit = Exit::Leaves;

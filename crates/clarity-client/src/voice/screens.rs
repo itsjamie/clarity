@@ -1,8 +1,7 @@
 use super::{Duration, Instant, Roster, ScreenQuality, ScreenStats, VoicePeer, lk};
 use clarity_media::FrameSink;
+pub use clarity_protocol::SCREEN_WATCH_LIMIT as WATCH_LIMIT;
 use std::sync::Arc;
-
-pub const WATCH_LIMIT: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RefreshAttempt {
@@ -79,7 +78,9 @@ impl FirstFrame {
     }
 }
 
-/// A participant starts with None. A screen publication becomes Available.
+/// A participant starts with None. An offer or a native publication becomes Available.
+/// The SID of a browser offer is its stable publisher/share ID. Its media
+/// can come and go without losing the selection or the latest-frame slot.
 /// A matching Watch allocates one latest-frame slot. Participant updates
 /// retain it across SFU mute changes only for the same account and track.
 /// Pause still occupies a watch slot but suspends frame delivery and
@@ -184,6 +185,16 @@ impl RemoteScreen {
                     && (track.muted || !t.muted)
             })
             .map(|t| t.sid.clone());
+        Self::advertised(previous, code, &track.sid, track.muted, audio)
+    }
+
+    pub(super) fn advertised(
+        previous: Option<&VoicePeer>,
+        code: &str,
+        id: &str,
+        paused: bool,
+        audio: Option<String>,
+    ) -> Self {
         if let Some(peer) = previous
             && peer.code == code
             && let Self::Watching {
@@ -195,31 +206,27 @@ impl RemoteScreen {
                 stats,
                 ..
             } = &peer.screen
-            && sid == &track.sid
+            && sid == id
         {
             return Self::Watching {
-                startup: if track.muted {
+                startup: if paused {
                     FirstFrame::Waiting
                 } else {
                     *startup
                 },
                 sid: sid.clone(),
-                paused: track.muted,
+                paused,
                 frames: frames.clone(),
                 audio,
                 volume: *volume,
-                quality: if track.muted {
-                    quality.paused()
-                } else {
-                    *quality
-                },
-                stats: if track.muted { None } else { *stats },
+                quality: if paused { quality.paused() } else { *quality },
+                stats: if paused { None } else { *stats },
             };
         }
         Self::Available {
-            sid: track.sid.clone(),
+            sid: id.into(),
             audio,
-            paused: track.muted,
+            paused,
         }
     }
 }
@@ -268,8 +275,11 @@ impl Roster {
             {
                 // A fresh SFU subscription supplies a keyframe when the
                 // decoder rejoins a screen already in progress.
-                if !paused && !startup.refreshing() {
-                    tracks.push(sid.clone());
+                if !paused
+                    && !startup.refreshing()
+                    && let Some(video) = self.catalog.video(sid)
+                {
+                    tracks.push(video.to_owned());
                 }
                 tracks.extend(audio.iter().cloned());
             }
@@ -336,7 +346,10 @@ impl Roster {
                     startup,
                     paused: false,
                     ..
-                } if !startup.refreshing() => Some((peer.sid.clone(), sid.clone(), frames.clone())),
+                } if !startup.refreshing() => self
+                    .catalog
+                    .video(sid)
+                    .map(|video| (peer.sid.clone(), video.to_owned(), frames.clone())),
                 _ => None,
             })
             .collect()
@@ -494,6 +507,7 @@ mod tests {
     #[test]
     fn replacing_a_watch_cancels_its_timer_without_advancing_the_other_screen() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -531,6 +545,7 @@ mod tests {
     #[test]
     fn stalled_start_refreshes_only_video_and_pause_cancels_the_pending_return() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -604,6 +619,7 @@ mod tests {
     #[test]
     fn brief_pause_keeps_the_watch_slot_but_restarts_quality_recovery() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -661,6 +677,7 @@ mod tests {
     #[test]
     fn a_stalled_decoder_cannot_upgrade_on_lossless_packets_alone() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -689,6 +706,7 @@ mod tests {
     fn automatic_layer_requests_are_scoped_to_each_current_publication() {
         use super::super::Out;
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -754,6 +772,7 @@ mod tests {
     #[test]
     fn late_display_audio_follows_only_the_watched_video_and_keeps_its_level() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -805,6 +824,7 @@ mod tests {
     #[test]
     fn a_source_without_sound_leaves_a_muted_track_that_viewers_take_for_none() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -834,8 +854,9 @@ mod tests {
     }
 
     #[test]
-    fn two_view_limit_and_late_stop_cannot_retire_a_reopened_screen() {
+    fn four_view_limit_includes_pauses_and_late_stop_cannot_retire_a_reopened_screen() {
         let mut roster = Roster {
+            catalog: Default::default(),
             local: "local".into(),
             peers: Default::default(),
         };
@@ -845,13 +866,17 @@ mod tests {
                 .update(vec![
                     a.clone(),
                     participant("bob", "two"),
-                    participant("cara", "three")
+                    participant("cara", "three"),
+                    participant("dan", "four"),
+                    participant("eve", "five"),
                 ])
                 .is_empty()
         );
         let first = roster.peer("alice").unwrap().clone();
         let second = roster.peer("bob").unwrap().clone();
         let third = roster.peer("cara").unwrap().clone();
+        let fourth = roster.peer("dan").unwrap().clone();
+        let fifth = roster.peer("eve").unwrap().clone();
         assert_eq!(roster.watch(&first, true).as_deref(), Some("one"));
         assert!(roster.watch(&first, true).is_none());
         let active = roster.peer("alice").unwrap().clone();
@@ -864,15 +889,21 @@ mod tests {
             RemoteScreen::Watching { paused: true, .. }
         ));
         assert_eq!(roster.watch(&second, true).as_deref(), Some("two"));
-        assert!(roster.watch(&third, true).is_none());
+        assert_eq!(roster.watch(&third, true).as_deref(), Some("three"));
+        assert_eq!(roster.watch(&fourth, true).as_deref(), Some("four"));
+        assert!(roster.watch(&fifth, true).is_none());
+        a.tracks[0].muted = false;
+        roster.update(vec![a.clone()]);
+        assert_eq!(roster.screens().len(), 4);
+        assert!(roster.watch(&fifth, true).is_none());
         assert_eq!(roster.watch(&active, false).as_deref(), Some("one"));
         assert!(roster.watch(&first, true).is_some());
         assert!(roster.watch(&active, false).is_none());
         a.tracks[0].sid = "new".into();
         roster.update(vec![a.clone()]);
         assert!(roster.watch(&first, true).is_none());
-        assert_eq!(roster.screens().len(), 1);
-        assert!(roster.watch(&third, true).is_some());
+        assert_eq!(roster.screens().len(), 3);
+        assert!(roster.watch(&fifth, true).is_some());
         a.tracks.clear();
         roster.update(vec![a]);
         assert!(matches!(
@@ -882,7 +913,7 @@ mod tests {
         let mut left = participant("bob", "two");
         left.state = lk::participant_info::State::Disconnected.into();
         roster.update(vec![left]);
-        assert_eq!(roster.screens().len(), 1);
+        assert_eq!(roster.screens().len(), 3);
         assert!(roster.watch(&second, true).is_none());
     }
 }

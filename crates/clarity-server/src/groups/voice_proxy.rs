@@ -1,6 +1,7 @@
 //! The public voice endpoint terminates both WebSockets. Never forward
 //! client headers, log handshake errors (they may contain a JWT), or expose
 //! the SFU's RPC routes. The group lease controls the entire socket lifetime.
+use super::{peer_socket::Viewer, screen_demand::LegacyEvent};
 use crate::{
     AppConfig, AppState,
     app::{AppError, validate_origin},
@@ -25,11 +26,6 @@ use tokio_tungstenite::{
 };
 use tracing::instrument::WithSubscriber;
 use url::{Url, form_urlencoded};
-
-#[path = "screen_audience.rs"]
-mod screen_audience;
-pub(super) use screen_audience::Audiences;
-use screen_audience::{Feed, Publication};
 
 const MAX_QUERY: usize = 16 * 1024;
 
@@ -91,15 +87,6 @@ fn valid_join(value: &str) -> bool {
     !value.is_empty() && URL_SAFE.decode(value).is_ok()
 }
 
-// Only the opt-in native publisher accepts Clarity text frames. Never
-// forward this option to the SFU or alter the SDK's /rtc/v1 framing.
-fn wants_audience(uri: &Uri) -> bool {
-    uri.path() == "/api/v1/voice/rtc"
-        && uri.query().is_some_and(|query| {
-            form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "audience" && v == "1")
-        })
-}
-
 pub(crate) async fn upgrade(
     State(state): State<AppState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
@@ -135,10 +122,9 @@ pub(crate) async fn upgrade(
     let (token, url) = destination(&uri, voice.address()).ok_or_else(denied)?;
     let handshake = state.sockets.reserve(false)?;
     let admission = state.lifecycle.admit().await.ok_or_else(denied)?;
-    let revoked = voice.authorize(&token).ok_or_else(denied)?;
+    let (revoked, viewer) = voice.authorize(&token).ok_or_else(denied)?;
     let revoke_on_drop = revoked.clone().drop_guard();
     drop(admission);
-    let audience = voice.audiences().open(wants_audience(&uri));
     let size = state.config.websocket_max_message_bytes.min(262_144);
     Ok(websocket
         .max_message_size(size)
@@ -148,7 +134,7 @@ pub(crate) async fn upgrade(
             let _permit = handshake.authenticated();
             // Tungstenite traces the complete client handshake and payloads.
             // Suppress those records even when the operator enables trace.
-            let forward = relay(socket, url, size, &state.config, audience)
+            let forward = relay(socket, url, size, &state.config, viewer)
                 .with_subscriber(tracing::Dispatch::none());
             tokio::select! {
                 biased;
@@ -164,7 +150,7 @@ async fn relay(
     url: Url,
     size: usize,
     config: &AppConfig,
-    (mut feed, mut updates): (Feed, tokio::sync::watch::Receiver<Publication>),
+    viewer: Viewer,
 ) -> Option<()> {
     let limits = WebSocketConfig::default()
         .max_message_size(Some(size))
@@ -189,13 +175,6 @@ async fn relay(
                 timeout(wait, client.send(Message::Ping(Default::default()))).await.ok()?.ok()?;
                 timeout(wait, server.send(Signal::Ping(Default::default()))).await.ok()?.ok()?;
             }
-            Ok(()) = updates.changed() => {
-                let current = updates.borrow_and_update().clone();
-                if let Publication::Publishing(screen) = current {
-                    let text = serde_json::to_string(&screen).ok()?;
-                    timeout(wait, client.send(Message::Text(text.into()))).await.ok()?.ok()?;
-                }
-            }
             incoming = client.recv() => {
                 client_deadline = Instant::now() + idle;
                 if !limiter.check() {
@@ -203,7 +182,7 @@ async fn relay(
                 }
                 match incoming?.ok()? {
                     Message::Binary(data) => {
-                        feed.observe_viewer(&data);
+                        viewer.observe(&data, LegacyEvent::from_viewer);
                         timeout(wait, server.send(Signal::Binary(data))).await.ok()?.ok()?;
                     }
                     Message::Ping(_) | Message::Pong(_) => {},
@@ -214,7 +193,7 @@ async fn relay(
                 server_deadline = Instant::now() + idle;
                 match incoming?.ok()? {
                     Signal::Binary(data) => {
-                        feed.observe_server(&data);
+                        viewer.observe(&data, LegacyEvent::from_server);
                         timeout(wait, client.send(Message::Binary(data))).await.ok()?.ok()?;
                     }
                     Signal::Ping(_) | Signal::Pong(_) => {},
@@ -248,7 +227,12 @@ mod tests {
                         upstream,
                         1024,
                         &AppConfig::from_env().unwrap(),
-                        Audiences::default().open(false),
+                        crate::groups::peer_socket::MediaRoom::default()
+                            .enter(
+                                uuid::Uuid::new_v4(),
+                                &mut crate::groups::peer_socket::Access::new("test"),
+                            )
+                            .unwrap(),
                     )
                     .await;
                 })
@@ -293,17 +277,6 @@ mod tests {
             &format!("/api/v1/voice/{suffix}").parse().unwrap(),
             "127.0.0.1:17880".parse().unwrap(),
         )
-    }
-
-    #[test]
-    fn audience_reports_are_explicit_and_never_forwarded_to_the_sfu() {
-        let uri = |suffix: &str| format!("/api/v1/voice/{suffix}").parse::<Uri>().unwrap();
-        assert!(!wants_audience(&uri("rtc?access_token=a")));
-        assert!(!wants_audience(&uri("rtc/v1?audience=1")));
-        assert!(!wants_audience(&uri("rtc?audience=0")));
-        assert!(wants_audience(&uri("rtc?access_token=a&audience=1")));
-        let (_, url) = parse("rtc?access_token=a&audience=1").unwrap();
-        assert_eq!(url.query().unwrap(), "access_token=a");
     }
 
     #[test]

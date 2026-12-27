@@ -11,8 +11,9 @@ use std::{
 
 /// Quiet needs two consecutive voiced frames (Confirming, then Reported)
 /// to notify the UI. A miss before confirmation returns to Quiet. Reported
-/// suppresses further notifications for 250 ms and then requires a new
-/// pair. Stream discontinuity clears the detector and all partial frames.
+/// refreshes every 80 ms while speech continues. A quiet frame ends the
+/// run, so a fresh word needs its own confirmation. No terminal state.
+/// A gap, a discontinuity or a new owner also clears all partial frames.
 #[derive(Default, Debug, PartialEq, Eq)]
 enum Detection {
     #[default]
@@ -24,13 +25,13 @@ enum Detection {
 impl Detection {
     fn observe(&mut self, speech: bool, now: Instant) -> bool {
         *self = match (&*self, speech) {
-            (Self::Reported(until), _) if now < *until => return false,
             (_, false) => Self::Quiet,
-            (Self::Confirming, true) => {
-                *self = Self::Reported(now + Duration::from_millis(250));
+            (Self::Reported(until), true) if now < *until => return false,
+            (Self::Confirming | Self::Reported(_), true) => {
+                *self = Self::Reported(now + Duration::from_millis(80));
                 return true;
             }
-            (_, true) => Self::Confirming,
+            (Self::Quiet, true) => Self::Confirming,
         };
         false
     }
@@ -56,11 +57,7 @@ impl Speech {
             self.frame.push(i16::from_le_bytes(*bytes));
             if self.frame.len() == FRAME_SIZE {
                 let score = self.model.predict(self.frame.as_slice());
-                // A detector's context can persist into silence after local mute.
-                // Require high confidence to reject transient predictions at
-                // the start of a steady tone or a burst of stationary noise.
-                let voiced =
-                    score.as_f32() >= 0.95 && self.frame.iter().any(|s| s.unsigned_abs() > 128);
+                let voiced = voiced(&self.frame, score.as_f32());
                 report |= self.state.observe(voiced, now);
                 self.frame.clear();
             }
@@ -69,25 +66,51 @@ impl Speech {
     }
 }
 
-// A slow classifier may lose old frames but must never back up the sound.
-pub(crate) const BRANCH: &str = "queue max-size-time=80000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,channels=1,rate=16000,layout=interleaved ! fakesink name=speech sync=false async=false enable-last-sample=false";
+/// The model can carry confidence into silence and can take several syllables
+/// to reach full confidence. Accept a likely onset when it also has distinct
+/// peaks (a crest factor above 2.5). Steady tones and flat noise need the
+/// higher confidence even at the start of a new stream.
+fn voiced(frame: &[i16], confidence: f32) -> bool {
+    if confidence < 0.75 {
+        return false;
+    }
+    let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    if peak <= 128 || confidence >= 0.95 {
+        return peak > 128;
+    }
+    let energy = frame.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>();
+    f32::from(peak).powi(2) * frame.len() as f32 > 2.5_f32.powi(2) * energy
+}
+
+// Both callers isolate this work behind a leaky queue. Only the receiving
+// branch synchronizes to playout. Local detection follows capture directly.
+pub(crate) const METER: &str = "audioconvert ! audioresample ! audio/x-raw,format=S16LE,channels=1,rate=16000,layout=interleaved ! fakesink name=speech sync=false async=false enable-last-sample=false";
+
+pub(crate) fn capture() -> String {
+    format!("queue max-size-time=80000000 leaky=downstream ! {METER}")
+}
 
 /// The branch can pass to another speaker, or to nobody whose speech counts.
-pub(crate) fn monitor<T>(
+pub(crate) fn monitor<T: Clone + PartialEq + Send + 'static>(
     bin: &gst::Bin,
     owner: impl Fn() -> Option<T> + Send + Sync + 'static,
     speaks: impl Fn(T, Instant) + Send + Sync + 'static,
 ) -> Result<(), ()> {
-    let speech = Mutex::new(Speech::default());
+    let speech = Mutex::new((None, Speech::default()));
     bin.by_name("speech")
         .and_then(|e| e.static_pad("sink"))
         .ok_or(())?
         .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             if let Some(buffer) = info.buffer() {
                 let now = Instant::now();
-                let mut detector = speech.lock().expect("speech detector");
-                let Some(owner) = owner() else {
+                let mut meter = speech.lock().expect("speech detector");
+                let (previous, detector) = &mut *meter;
+                let current = owner();
+                if *previous != current {
                     detector.reset();
+                    *previous = current.clone();
+                }
+                let Some(owner) = current else {
                     return gst::PadProbeReturn::Ok;
                 };
                 if buffer
@@ -166,7 +189,7 @@ mod tests {
             }
         }
         assert!(
-            first.is_some_and(|at| at < Duration::from_millis(500)),
+            first.is_some_and(|at| at < Duration::from_millis(150)),
             "{first:?}"
         );
     }
@@ -182,11 +205,13 @@ mod tests {
         assert!(!state.observe(true, now));
         assert!(state.observe(true, now));
         assert!(!state.observe(true, now));
-        assert!(!state.observe(false, now));
-        let next = now + Duration::from_millis(250);
+        let next = now + Duration::from_millis(80);
+        assert!(!state.observe(true, next - Duration::from_millis(1)));
+        assert!(state.observe(true, next));
+        assert!(!state.observe(false, next));
         assert!(!state.observe(true, next));
         assert!(state.observe(true, next));
-        assert!(!state.observe(false, next + Duration::from_millis(250)));
+        assert!(!state.observe(false, next));
         assert_eq!(state, Detection::Quiet);
     }
 

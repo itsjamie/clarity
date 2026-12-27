@@ -1,0 +1,356 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PeerEvent",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "const": "welcome"
+        }
+      },
+      "required": [
+        "kind",
+        "identity"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "layout"
+        },
+        "legacy": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PeerLink"
+          }
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PeerMember"
+          }
+        },
+        "preference": {
+          "$ref": "#/$defs/MediaPreference"
+        }
+      },
+      "required": [
+        "kind",
+        "preference",
+        "members",
+        "legacy",
+        "links"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "signal"
+        },
+        "link": {
+          "type": "string"
+        },
+        "signal": {
+          "$ref": "#/$defs/PeerSignal"
+        }
+      },
+      "required": [
+        "kind",
+        "link",
+        "signal"
+      ]
+    }
+  ],
+  "$defs": {
+    "CallScreen": {
+      "description": "A screen ID survives a pause and an in-place source change. Stopping\nretires the ID and all its viewers. Only live screens carry media.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "off"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "live"
+            },
+            "sound": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "sound"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "paused"
+            },
+            "sound": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "sound"
+          ]
+        }
+      ]
+    },
+    "MediaPreference": {
+      "type": "string",
+      "enum": [
+        "automatic",
+        "server"
+      ]
+    },
+    "MediaRoute": {
+      "description": "Peer owns one unidirectional connection. Requested and capacity use\nthe same SFU publication for all recipients of that source. Legacy\nidentifies a server route explicitly requested for an older client.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "peer"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "requested"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "capacity"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "legacy"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "PeerLink": {
+      "type": "object",
+      "properties": {
+        "publisher": {
+          "type": "string"
+        },
+        "route": {
+          "$ref": "#/$defs/MediaRoute"
+        },
+        "saving": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/PeerSource"
+        },
+        "subscriber": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "publisher",
+        "subscriber",
+        "source",
+        "route",
+        "saving"
+      ]
+    },
+    "PeerMedia": {
+      "type": "object",
+      "properties": {
+        "microphone": {
+          "type": "boolean"
+        },
+        "screen": {
+          "$ref": "#/$defs/CallScreen"
+        }
+      },
+      "required": [
+        "microphone",
+        "screen"
+      ]
+    },
+    "PeerMember": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "type": "string"
+        },
+        "media": {
+          "$ref": "#/$defs/PeerMedia"
+        }
+      },
+      "required": [
+        "identity",
+        "media"
+      ]
+    },
+    "PeerSignal": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "offer"
+            },
+            "sdp": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "sdp"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "answer"
+            },
+            "sdp": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "sdp"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "candidate"
+            },
+            "line": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "line",
+            "value"
+          ]
+        }
+      ]
+    },
+    "PeerSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "microphone"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "screen"
+            },
+            "sound": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "sound"
+          ]
+        }
+      ]
+    }
+  }
+}

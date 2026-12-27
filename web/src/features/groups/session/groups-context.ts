@@ -12,7 +12,7 @@ import type { LocalCommand } from './groups-machine';
 import type { GroupsSession } from './groups-session';
 import { ReactionControl } from './reaction-control';
 import { useLive } from './live-context';
-import { samePlace, type Place } from './place-machine';
+import { alreadySelected, type Place } from './place-machine';
 import type { VoiceTarget } from './voice-session-machine';
 
 export const GroupsContext = createContext<GroupsSession | null>(null);
@@ -68,7 +68,7 @@ export function useGroups() {
    * page in the browser history. */
   const go = useCallback((place?: Place, { list = false, replace = false }: { list?: boolean | 'under'; replace?: boolean } = {}) => {
     // The address is ahead of what React shows while it renders another page.
-    if (place && window.location.pathname === '/groups' && list === level && samePlace(place, session.getSnapshot().places.place)) return;
+    if (place && window.location.pathname === '/groups' && list === level && alreadySelected(session.getSnapshot().places, place)) return;
     const visit = session.go(place);
     const stops = list && session.getSnapshot().places.place.kind !== 'add';
     const opened = navigate('/groups', { replace, state: { visit, ...(stops && { list: true }) } satisfies Entry });

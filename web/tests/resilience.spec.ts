@@ -122,6 +122,23 @@ function connections(page: Page): Promise<number> {
   return page.evaluate(() => window.connections.length);
 }
 
+test('a guest screen has no media connection until someone watches or after they leave', async ({ page, browser, baseURL }) => {
+  const viewer = await browser.newPage();
+  try {
+    await rememberConnections(page);
+    const invite = await present(page, baseURL);
+    expect(await connections(page)).toBe(0);
+    await watch(viewer, invite);
+    expect(await connections(page)).toBe(1);
+    await viewer.getByRole('button', { name: 'Leave room' }).click();
+    await expect.poll(() => page.evaluate(() =>
+      window.connections.every(pc => pc.signalingState === 'closed'))).toBe(true);
+    expect(await page.evaluate(() => window.captureTrack.readyState)).toBe('live');
+  } finally {
+    await viewer.close();
+  }
+});
+
 test('the picture comes back after the computer of the presenter or a viewer slept', async ({ page, browser, baseURL }) => {
   const viewer = await browser.newPage();
   try {

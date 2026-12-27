@@ -1,6 +1,43 @@
 /** The computer keeps the browser from its screens, or it just did not work. */
 export type ShareProblem = 'blocked' | 'failed';
 
+/** Older servers can report Watch before the first viewer appears in the
+ * roster. An enabled layer enters Waiting until that viewer arrives, or
+ * Watching immediately in an occupied room. Only Watching for the current
+ * video SID permits upload, even if feedback preceded publication. All
+ * layers off, last departure or withdrawal returns either to Unwatched.
+ * Disposal discards the whole session. */
+export type Audience = { kind: 'unwatched' } | { kind: 'waiting'; id: string } | { kind: 'watching'; id: string };
+
+type Quality = { enabled: boolean };
+type Subscription = {
+  trackSid: string;
+  subscribedCodecs: { qualities: Quality[] }[];
+  subscribedQualities: Quality[];
+};
+
+export type AudienceEvent =
+  | { kind: 'quality'; update: Subscription; occupied: boolean }
+  | { kind: 'joined' }
+  | { kind: 'clear' };
+
+export function audience(state: Audience, video: string | undefined, event: AudienceEvent): Audience {
+  if (event.kind === 'clear') return { kind: 'unwatched' };
+  if (event.kind === 'joined') {
+    if (state.kind !== 'waiting') return state;
+    if (video && video !== state.id) return { kind: 'unwatched' };
+    return { kind: 'watching', id: state.id };
+  }
+  const { update, occupied } = event;
+  if (video && video !== update.trackSid) return state;
+  const { subscribedCodecs, subscribedQualities, trackSid } = update;
+  const enabled = subscribedCodecs.length
+    ? subscribedCodecs.some(c => c.qualities.some(q => q.enabled))
+    : subscribedQualities.some(q => q.enabled);
+  if (!enabled) return { kind: 'unwatched' };
+  return { kind: occupied ? 'watching' : 'waiting', id: trackSid };
+}
+
 /** Nothing is shared. All but idle say why it ended or never began, until that was read. */
 export type NotSharing = { kind: 'idle' | 'closed' | 'lost' } | { kind: 'failed'; reason: ShareProblem };
 

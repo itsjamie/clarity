@@ -38,8 +38,11 @@ call, because groups belong to the server they are on.
 
 ## Finding your way
 
-The rail on the left holds Home and your groups. A group opens on the text
-channel you had open there last. The column beside it lists the group's text
+The rail on the left holds Home and your groups. Each group reopens the text or
+voice channel you last selected on this device. If it's gone, the first text
+channel opens, or the first voice channel when there are no text channels.
+Returning to a voice channel shows your current call there or offers **Join call**.
+The column beside it lists the group's text
 and voice channels, and who is in a call. On Home it lists your direct messages
 and friends.
 
@@ -247,9 +250,16 @@ copies the address of the GIF.
 Choose **+**, then **Attach a file**, for a PNG, JPEG or text file of up to 4 MB
 or a [video](#videos). On a server that takes no recordings, **+** opens the file
 window at once. You can also drop one file on the window, for the conversation that is
-open. Linux desktops with Wayland do not support that yet, so choose the file
-there. It waits in the message box
-with its size and who can open it. **Enter** sends it, with or without text.
+open. Linux desktops with Wayland do not support dropping files yet.
+
+To share a screenshot or copied picture, put the cursor in the message box
+of a direct message or group channel and press **Ctrl+V**. Clarity shows a
+preview. Screenshots become PNGs. If your file manager supplies a PNG or JPEG
+file, Clarity keeps its format.
+
+The message box shows the file size and who can open it. A message takes
+one attachment. **Remove file** discards it and keeps your text. When the
+file is ready, press **Enter** or choose **Send**, with or without text.
 When you answer somebody, the text and the file go as two messages. Linux
 requires a desktop file chooser portal. The app keeps a copy in memory until the
 file is sent or removed, also while you look at another conversation. **Try
@@ -445,10 +455,20 @@ running on every screen, with its controls at the foot of the sidebar. Choose
 another voice channel to move there. Deafen stays on if you enabled it.
 Volumes start over. Clarity asks first if moving stops a screen you share, and
 before a room ends your call or a call ends your room.
-If access is denied or the channel is full, you stay disconnected. The voice
-server can access call audio and video. Avoid capturing system audio from
-another app during a call because it can include the call. Your server has to
-[enable voice](VOICE-LAB.md#opt-in-clarity-integration).
+If access is denied or the channel is full, you stay disconnected. Your server
+has to [enable voice](VOICE-LAB.md#opt-in-clarity-integration).
+
+Microphones and watched screens start peer to peer. The first viewer starts
+the screen upload, including its sound. The last viewer leaving stops it.
+When several copies strain your upload, Clarity can send one copy through
+the server to those listeners or viewers. Other connections can stay direct.
+
+Open the call's audio settings to see how media travels. **Use the server
+for this call** selects forwarding in both directions, including for people
+with older apps. **Always relay through my server** in Settings sets the
+default for future calls. The server operator can access forwarded media.
+Avoid capturing system audio from another app during a call because it can
+include the call.
 
 **Leave call**, changing the server or switching accounts ends the call. So does
 leaving or deleting its group, and the question before that says so. If a
@@ -471,7 +491,9 @@ playback and reset when you or the participant leave. Names come from your
 contacts when available. A muted microphone includes listen-only participants.
 A highlighted person is speaking. You are highlighted too, as soon as the others
 can hear you speak. Speech is detected locally after your volume
-adjustment, and the highlight fades after 600 ms. Quiet voices can go
+adjustment and follows the audio playback clock. The highlight fades after
+200 ms without speech. Muting someone, setting their volume to zero or
+deafening clears it. Quiet voices can go
 undetected and background voices can trigger it. Detection never controls
 microphone access or suppresses playback.
 
@@ -585,7 +607,7 @@ choose it.
 #### Watch a screen
 
 Choose **Watch** on a participant who shares their screen. You can
-watch two screens at once. The desktop client receives VP8 or AV1 video and
+watch up to four screens at once. Watching a fifth asks which one to replace. The desktop client receives VP8 or AV1 video and
 optional shared sound alongside the call's microphone audio.
 
 Chrome and Edge show VP8 from a call in slightly different colors, whoever sent it.
@@ -603,7 +625,7 @@ controls come back with any movement or key.
 When the presenter includes sound, its volume goes from 0% to 100%, and
 **Mute this screen** silences it. Release the slider to apply changes. **Unmute this
 screen** restores the previous level. These controls affect only that screen.
-**Deafen** silences both screens and incoming voice.
+**Deafen** silences all watched screens and incoming voice.
 The level survives a pause or replacement of the audio track.
 Starting a new viewing session resets it to 100%.
 
@@ -611,7 +633,7 @@ Starting a new viewing session resets it to 100%.
 available video layer. Browser HD text may keep the same dimensions
 and reduce the frame rate. Without it the relay chooses up to full size.
 The desktop client can temporarily lower that ceiling for an individual
-screen after video loss that it couldn't repair, or for both automatic
+screen after video loss that it couldn't repair, or for all automatic
 screens when an audible microphone loses packets. The controls show the
 reason. A source with only one layer may stay at the same size.
 
@@ -621,13 +643,19 @@ after the jitter buffer, so a packet that was sent again in time doesn't
 count. Short samples omit the percentage. These measurements stay on
 your device.
 
-**Open in a window** moves a screen to its own window, which stays open on
+**Picture in picture** opens a small resizable window that starts on top.
+Choose it on each person's screen to float up to four pictures at once. They
+start in separate corners. Move them wherever you like. Each has its own
+**Keep on top**, **Bring back to the call** and **Stop watching** controls.
+Choose **More** or use the screen's menu if space is tight.
+
+**Open in a window** moves a screen to a larger window, which stays open on
 every screen of the app. It can fill the display too, and **Keep on top** holds it
 above other windows. Close that window or choose **Bring back to the call** to return
 it. The person in the call has **Bring back** and **Stop watching** too. **Stop watching** releases the video subscription. A pause
 and another source of the same share keep your selection. After a call reconnect, or
 when somebody stopped and shares anew, choose **Watch** again. Leaving a channel clears
-both selections.
+all selections.
 
 #### Device availability
 

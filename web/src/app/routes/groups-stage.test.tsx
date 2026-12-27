@@ -10,6 +10,8 @@ import { audio } from '@/testing/voice';
 vi.mock('@/features/voice/voice-engine', () => import('@/testing/voice'));
 
 const eve = 'clr-GGGG-HHHH';
+const alex = 'clr-JJJJ-KKKK';
+const sam = 'clr-MMMM-NNNN';
 const others = [...crewMembers, member(dan, { name: 'Dan' }), member(eve, { name: 'Eve' })];
 const people = [person(you), person(mara, { muted: false }), person(dan), person(eve)];
 
@@ -26,9 +28,9 @@ const arrives = (name: string) => {
   fireEvent(video, new Event('loadeddata'));
 };
 
-async function together(change: Parameters<typeof tell>[0] = {}) {
+async function together(change: Parameters<typeof tell>[0] = {}, extra: typeof others = []) {
   const app = await inCall();
-  app.socket.push({ ...crew, members: others });
+  app.socket.push({ ...crew, members: [...others, ...extra] });
   tell({ participants: people, ...change });
   return app;
 }
@@ -163,13 +165,16 @@ describe('a screen that someone shares', () => {
       press(sidebar().getByRole('button', { name: 'Eve' }));
       press(card('Eve').getByRole('button', { name: 'Watch screen' }));
     }],
-  ])('takes the place of another one when you watch two, which it asks %s', async (_, ask) => {
-    await together({ screens: [watching(mara), watching(dan), screenOf(eve)] });
-    expect(call().getAllByRole('figure')).toHaveLength(2);
+  ])('takes the place of another one when you watch four, which it asks %s', async (_, ask) => {
+    await together({
+      participants: [...people, person(alex), person(sam)],
+      screens: [watching(mara), watching(dan), watching(alex), watching(sam), screenOf(eve)],
+    }, [member(alex, { name: 'Alex' }), member(sam, { name: 'Sam' })]);
+    expect(call().getAllByRole('figure')).toHaveLength(4);
     ask();
     const menu = within(screen.getByRole('menu'));
-    expect(menu.getByText('Two at a time is the most. Watch it instead of:')).toBeVisible();
-    expect(menu.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Mara', 'Dan']);
+    expect(menu.getByText("You're watching four screens. Choose one to replace.")).toBeVisible();
+    expect(menu.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Mara', 'Dan', 'Alex', 'Sam']);
     press(menu.getByRole('menuitem', { name: 'Dan' }));
     expect(audio.watch).toHaveBeenCalledExactlyOnceWith('screen-' + eve, true, 'screen-' + dan);
     expect(screen.queryByRole('dialog', { name: 'Eve' })).toBeNull();
@@ -236,7 +241,60 @@ describe('a screen that someone shares', () => {
     expect(tools()).toEqual([true, false]);
   });
 
-  it('plays in a window of its own, and comes back from there', async () => {
+  it('leaves the screen inline and explains when the browser blocks a window', async () => {
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    giveRoom();
+    await together({ screens: [watching(mara)] });
+    press(picture('Mara').getByRole('button', { name: 'Open in a window' }));
+    expect(picture('Mara').getByRole('alert')).toHaveTextContent('Allow pop-ups');
+    expect(picture('Mara').getByLabelText('Screen from Mara')).toBeVisible();
+  });
+
+  it('keeps four separate windows, brings back just one and closes the rest on leave', async () => {
+    const frames: HTMLIFrameElement[] = [];
+    const opened = vi.spyOn(window, 'open').mockImplementation(() => {
+      const frame = document.createElement('iframe');
+      frames.push(frame);
+      document.body.appendChild(frame);
+      const child = frame.contentWindow!;
+      vi.spyOn(child.document.createElement('video').constructor.prototype as HTMLVideoElement, 'play').mockResolvedValue();
+      vi.spyOn(child, 'close').mockImplementation(() => {
+        Object.defineProperty(child, 'closed', { value: true });
+        child.dispatchEvent(new Event('pagehide'));
+      });
+      return child;
+    });
+    try {
+      giveRoom();
+      const screens = [watching(mara), watching(dan, { hasAudio: true }), watching(eve), watching(alex)];
+      await together({ participants: [...people, person(alex)], screens }, [member(alex, { name: 'Alex' })]);
+      for (const name of ['Mara', 'Dan', 'Eve', 'Alex']) {
+        press(picture(name).getByRole('button', { name: 'Open in a window' }));
+        const body = frames.at(-1)!.contentDocument!.body;
+        const video = within(body).getByLabelText<HTMLVideoElement>('Screen from ' + name);
+        expect(video.srcObject).toMatchObject({ tracks: [screens[frames.length - 1]!.track] });
+        expect(video.muted).toBe(true);
+      }
+      expect(new Set(opened.mock.calls.map(args => args[2])).size).toBe(4);
+      expect(call().queryByRole('figure')).toBeNull();
+      const danWindow = within(frames[1]!.contentDocument!.body);
+      fireEvent.change(danWindow.getByRole('slider'), { target: { value: '42' } });
+      expect(audio.screenVolume).toHaveBeenCalledWith('screen-' + dan, 42);
+      tell({ screens: screens.map((s, i) => i === 1 ? { ...s, paused: true } : s) });
+      expect(danWindow.getByRole('status')).toHaveTextContent('Screen paused');
+      press(danWindow.getByRole('button', { name: 'Bring back to the call' }));
+      expect(picture('Dan').getByRole('status')).toHaveTextContent('Screen paused');
+      expect(call().getAllByRole('figure')).toHaveLength(1);
+      expect(frames.map(frame => !!frame.contentWindow!.closed)).toEqual([false, true, false, false]);
+      expect(audio.watch).not.toHaveBeenCalled();
+      tell({ screens: [] });
+      expect(frames.every(frame => frame.contentWindow!.closed)).toBe(true);
+    } finally {
+      for (const frame of frames) frame.remove();
+    }
+  });
+
+  it('plays in native picture in picture, and comes back from there', async () => {
     Object.defineProperty(document, 'pictureInPictureEnabled', { configurable: true, value: true });
     const request = vi.fn(() => Promise.resolve());
     const exit = vi.fn(() => Promise.resolve());
@@ -244,7 +302,7 @@ describe('a screen that someone shares', () => {
     Object.assign(document, { exitPictureInPicture: exit });
     giveRoom();
     await together({ screens: [watching(mara)] });
-    press(picture('Mara').getByRole('button', { name: 'Open in a window' }));
+    press(picture('Mara').getByRole('button', { name: 'Picture in picture' }));
     expect(request).toHaveBeenCalledOnce();
     const video = picture('Mara').getByLabelText('Screen from Mara');
     fireEvent(video, new Event('enterpictureinpicture'));

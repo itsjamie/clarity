@@ -14,8 +14,9 @@ export function voiceAvailable(groups: GroupSnapshot[], target: VoiceTarget) {
 
 /** Why a call is over that the user did not leave. Refused and notConnected are
  * calls that never began, removed and lost ones that had. Outdated is a page that
- * was open while the server was updated: its code for calls is gone. */
-export type CallEnd = 'full' | 'otherDevice' | 'tooManyTries' | 'unavailable' | 'refused' | 'notConnected' | 'lost' | 'removed' | 'outdated';
+ * was open while the server was updated. ForwardingRequired is a server
+ * without peer support when forwarding has not been selected. */
+export type CallEnd = 'full' | 'otherDevice' | 'tooManyTries' | 'unavailable' | 'refused' | 'notConnected' | 'lost' | 'removed' | 'outdated' | 'forwardingRequired';
 
 /**
  * Join/switch requests a new grant. The group request id identifies the media
@@ -51,7 +52,7 @@ export type VoiceSession =
 export type VoiceEvent =
   | ({ kind: 'join'; id: number } & VoiceTarget)
   | { kind: 'grant' | 'connected'; id: number }
-  | { kind: 'failure'; id: number; reason?: 'outdated' }
+  | { kind: 'failure'; id: number; reason?: 'outdated' | 'forwardingRequired' }
   | { kind: 'denied'; id: number; reason: CallEnd; busy?: boolean }
   | { kind: 'revoked'; reason: CallEnd }
   | { kind: 'due'; id: number }

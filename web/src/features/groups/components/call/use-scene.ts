@@ -6,6 +6,7 @@ import { inPlace } from '../../calls';
 import { callPeople, type CallPerson } from './call-people';
 import { loadOf, noteOf, offerOf, type Offer } from './offer';
 import { runningShare, type RunningShare } from './own-share-words';
+import { floating, type ScreenWindows } from './screen-window-machine';
 import { planStage, type StagePlan } from './stage-layout';
 
 const common = 16 / 9;
@@ -22,7 +23,7 @@ export interface Scene {
   people: Entry[];
   /** Who stands in the bar when the stage has no place for people. */
   bar: { shown: Entry[]; more: number };
-  popped: string | undefined;
+  popped: ScreenWindows;
 }
 
 /** What someone takes up in the bar, with the gap to the next one. */
@@ -41,11 +42,11 @@ export function inBar(people: Entry[], room: number) {
 /** Who and what is on the stage, and where. People stand in the same order as in the sidebar. */
 export function useScene({ snapshot, group, you, size, ratios, popped }: {
   snapshot: VoiceSnapshot | undefined; group: GroupSnapshot | undefined; you: string; size: Size;
-  ratios: Record<string, number>; popped: string | undefined;
+  ratios: Record<string, number>; popped: ScreenWindows;
 }): Scene | undefined {
   return useMemo(() => {
     if (!snapshot) return undefined;
-    const pictures = snapshot.screens.filter(screen => screen.watching && screen.id !== popped);
+    const pictures = snapshot.screens.filter(screen => screen.watching && !floating(popped.get(screen.id)));
     const sharing = runningShare(snapshot.sharing);
     const own = pictures.length === 0 && !!sharing;
     const met = callPeople(snapshot);
