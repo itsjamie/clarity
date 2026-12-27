@@ -119,6 +119,16 @@ function voiceChoices(value: unknown): VoiceChoices {
 export function loadAppSettings(
   storage: SettingsStorage = browserStorage('localStorage'),
 ): AppSettings {
+  // Some browsers expose Storage but refuse the read. A groups session can
+  // still start with the default devices and keep its choices in memory.
+  try {
+    return readAppSettings(storage);
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function readAppSettings(storage: SettingsStorage): AppSettings {
   const raw = storage.getItem(APP_SETTINGS_STORAGE_KEY);
   if (!raw) return { ...DEFAULT_SETTINGS };
   try {
@@ -154,7 +164,8 @@ export function saveAppSettings(
   patch: Partial<AppSettings>,
   storage: SettingsStorage = browserStorage('localStorage'),
 ): AppSettings {
-  const next = { ...loadAppSettings(storage), ...patch };
+  // Never overwrite other choices with defaults after a failed read.
+  const next = { ...readAppSettings(storage), ...patch };
   storage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify(next));
   return next;
 }
@@ -170,5 +181,6 @@ export function forceRelayEnabled(): boolean {
   ) {
     return true;
   }
-  return loadAppSettings().forceRelay;
+  // A failed read must not silently allow a direct connection.
+  return readAppSettings(browserStorage('localStorage')).forceRelay;
 }

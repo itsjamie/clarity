@@ -720,8 +720,9 @@ projections of the machines below. They are not stored.
 - The server lists the devices of an account only for the one that looks after it. That answer turns Linked into Recovered and a refusal turns it back, so whoever enters the account code after recovering was cut off is asked as well.
 
 **Place, `Places`** (`group_place.rs`)
-- `Place`: `Add | Invitation | Group { group, pane } | Direct { group }`. `Pane`: `Conversation(channel) | Empty | Call | Settings { section, back }`. No place means Home.
-- Only the user and access move it. Opening a group goes to the text channel last open there, else its first, else `Empty` until a channel appears. Settings go back to the pane they were opened from, and Call to the text channel.
+- `Place` has `Add | Invitation | Group { group, pane } | Direct { group }`. The panes are `Conversation(channel) | Voice(channel) | Empty | Settings { section, back }`. No place means Home.
+- Opening a group uses its last selected channel on this device, scoped to the account and signaling server. The channel ID and kind must still match. Otherwise choose the first text channel, the first voice channel, or `Empty` in that order. A group absent from the roster can be rejoined later with its choice intact.
+- A voice pane shows the matching call or offers to join. Restoring it never requests access. Settings go back to the previous pane. Ending a call returns to the group's chat when available. Neither action changes the saved choice.
 - A place opened before the first roster waits for it.
 - Every confirmed roster checks the place. A lost channel falls back to the group's landing channel, a lost group or conversation to Home, and a settings section the role no longer has to Overview. One line says why, until the next page opens or it is dismissed. What the user gave up with a command needs no explanation.
 - `recent` lists the conversations opened last, each once and the latest first, for the palette. One that is gone or whose person was blocked leaves the list. It is never saved.
@@ -785,7 +786,7 @@ projections of the machines below. They are not stored.
 
 **A new channel, `NewChannel`** (`group_new_channel.rs`)
 - `Closed | Open { group, kind, name }`. The sheet asks for the name over the page that is there. `Requests` knows how the command for the name in the field is doing, so a failure shows there and an edited name is a new entry.
-- It closes when a roster that answers the user's own command has the channel. A text channel then opens. A voice channel only appears, because opening it would join a call.
+- It closes when a roster that answers the user's own command has the channel. A text channel then opens. A new voice channel appears in the list and leaves the current selection alone.
 - Cancel, another page, a lost group and a lost right to change channels close it too. A command that went out may still succeed.
 
 **Marks: `mark`, `Tile`** (`group_lists.rs`)
@@ -912,6 +913,7 @@ turned down.
 
 - Each socket moves from `connecting` through `authenticating` and `loading` to `ready`. Only a matching list response reveals group data. Socket identity guards retired signatures, responses and timers.
 - `pending` keeps the view while one request is in flight. Its ID guards the response. Commands given meanwhile wait in `held`, in the order they were given, so no control has to be disabled. The next `ready` checks each one again. Voice commands go first, then held commands, reads and the [shared name](#shared-names).
+- Listeners see the next request together with the commands still waiting. A queued join keeps the call view open while earlier commands finish. Leaving or losing the channel can still cancel it.
 - A roster comes every 30 seconds, when the network or the tab returns, and by itself as snapshot zero. That one updates groups and retires private replies they no longer allow. It never completes a command or extends its deadline.
 - Creating or joining a group carries the choice whether its members may see this device. The server gets that choice as a request of its own, once the answer has brought the group. The session sends it wherever the user is by then, and the shell says so if it fails.
 - A matching authenticated reply can supply `canCreateGroup`. `ready` and `pending` keep it through roster pushes and commands. Omission means that the own account may try. Replacing the socket discards it.
@@ -928,11 +930,13 @@ turned down.
 
 **Where you are: `Place`, `Places`** (`features/groups/session/place-machine.ts`)
 
-- Places: `none | add | invitation { code } | group | conversation | direct | call | group-settings { section }`. Every place of a group is checked against the last roster, and one that fails falls back to another channel of its group, or to `none`.
-- A browser history entry holds the number of a visit and whether a phone shows the list at that point. `Places` maps the number to the place in memory, so Back and Forward work and nothing private leaves the tab. A number from before a reload is unknown and leads to the first group.
+- The places are `none | add | invitation { code } | group | conversation | voice | direct | call | group-settings { section }`. Each group opens to its last selected channel on this origin and account. Restore reads only channel IDs and kinds from local storage. A missing or changed channel falls back to the first text channel, then the first voice channel, then the empty group. Leaving a group keeps its choice for a later rejoin.
+- A `voice` place names the channel. It shows the matching call or offers to join. Restoring a choice sends no join request. A call whose channel disappears uses `call` to show its own end notice once.
+- The last text channel of each group stays available beside its call even after it leaves the recent conversations list. Only the selected channel is saved across reloads.
+- A browser history entry holds the number of a visit and whether a phone shows the list at that point. `Places` maps the number to the place in memory for Back and Forward. A number from before a reload is unknown and leads to the first group.
 - The Back button of a page takes one step back in the history. It goes up to the list when nothing of the app is before the page, or when a window became as narrow as a phone. While that window was wide, the list stood beside the page, so no step leads to it (`hooks/use-back.ts`).
 - `levelOf` (`features/shell/lib/level.ts`) turns the path and that entry into what a phone shows: `page`, `list` or `content`. The first two keep the tabs. Someone without a group has no channels to list, so the Groups tab is the page that adds one, or the one that says why there are none. The bar with the groups stands beside the channels of a group only.
-- A roster that takes away the place on screen says so once in `loss`. The user's own change does not. The end of a call returns to the visit before it.
+- A roster that takes away the place on screen says so once in `loss`. The user's own change does not. Ending the selected call returns to the previous non-voice visit when available. The saved channel stays the same until the user makes another selection.
 
 **The call in one word: `Call`** (`features/groups/session/call-state.ts`)
 
@@ -1880,11 +1884,13 @@ it. Transition tests are beside both machines.
   On older servers the publisher's
   [Audience](../crates/clarity-client/src/voice/audience.rs) starts Unwatched.
   An enabled quality for this video SID enters Watching, including during
-  negotiation. A sender goes out only while both Live and Watching. The
+  negotiation. If it precedes the first viewer's batched roster update,
+  it stays Waiting until a peer appears. Updates about the publisher
+  alone leave it Waiting. A sender goes out only while both Live and Watching. The
   negotiation barrier precedes the output gate so an idle start discards
   even the first held packets. Pause closes picture and sound together and
-  keeps the Watch. All qualities off, an empty call, withdrawal or a new
-  SID clear it. A cancelled offer unlinks capture before releasing the barrier.
+  keeps the Watch. All qualities off, the last departure, withdrawal or a new
+  SID clear either state. A cancelled offer unlinks capture before releasing the barrier.
   The local preview stays available without a viewer.
 - [Native screen catalog](../crates/clarity-client/src/voice/screen_channel.rs)
   uses Tracks for plain LiveKit IDs or logical IDs from the peer plan.
@@ -2234,8 +2240,12 @@ it. Transition tests are beside both machines.
   takes priority over earlier permission. The capture feeds the preview.
   Only a matching Sending decision puts picture and sound on LiveKit.
   Stopping an upload stops its copies even during a pending publication.
-  Without either ticket the browser's Audience follows enabled LiveKit video
-  qualities for the current SID, just as the native sender does.
+  Without either ticket the browser's [Audience](../web/src/features/voice/share-publisher-machine.ts)
+  starts Unwatched. LiveKit can send an enabled quality for a video SID
+  before its batched roster. That Watch stays Waiting with picture and
+  sound detached until someone appears. Only Watching for the current SID
+  can start an upload. All layers off, the last departure or withdrawal
+  clears pending and active watches.
 - [Browser share](../web/src/features/voice/share-publisher-machine.ts)
   starts idle. A press opens the browser's picker, which has no time limit.
   Cancelling it goes back to what was there before, without a word. A chosen

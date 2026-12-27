@@ -1,27 +1,41 @@
 /** The computer keeps the browser from its screens, or it just did not work. */
 export type ShareProblem = 'blocked' | 'failed';
 
-/** On older servers only, the first enabled video quality moves Unwatched
- * to Watching. All layers disabled, an empty room or withdrawal clears it.
- * A quality update may precede publication, so the remembered SID must
- * also match at delivery. Disposal discards the whole session. */
-export type Audience = { kind: 'unwatched' } | { kind: 'watching'; id: string };
+/** Older servers can report Watch before the first viewer appears in the
+ * roster. An enabled layer enters Waiting until that viewer arrives, or
+ * Watching immediately in an occupied room. Only Watching for the current
+ * video SID permits upload, even if feedback preceded publication. All
+ * layers off, last departure or withdrawal returns either to Unwatched.
+ * Disposal discards the whole session. */
+export type Audience = { kind: 'unwatched' } | { kind: 'waiting'; id: string } | { kind: 'watching'; id: string };
 
 type Quality = { enabled: boolean };
-export type Subscription = {
+type Subscription = {
   trackSid: string;
   subscribedCodecs: { qualities: Quality[] }[];
   subscribedQualities: Quality[];
 };
 
-export function audience(state: Audience, video?: string, update?: Subscription): Audience {
-  if (!update) return { kind: 'unwatched' };
+export type AudienceEvent =
+  | { kind: 'quality'; update: Subscription; occupied: boolean }
+  | { kind: 'joined' }
+  | { kind: 'clear' };
+
+export function audience(state: Audience, video: string | undefined, event: AudienceEvent): Audience {
+  if (event.kind === 'clear') return { kind: 'unwatched' };
+  if (event.kind === 'joined') {
+    if (state.kind !== 'waiting') return state;
+    if (video && video !== state.id) return { kind: 'unwatched' };
+    return { kind: 'watching', id: state.id };
+  }
+  const { update, occupied } = event;
   if (video && video !== update.trackSid) return state;
   const { subscribedCodecs, subscribedQualities, trackSid } = update;
   const enabled = subscribedCodecs.length
     ? subscribedCodecs.some(c => c.qualities.some(q => q.enabled))
     : subscribedQualities.some(q => q.enabled);
-  return enabled ? { kind: 'watching', id: trackSid } : { kind: 'unwatched' };
+  if (!enabled) return { kind: 'unwatched' };
+  return { kind: occupied ? 'watching' : 'waiting', id: trackSid };
 }
 
 /** Nothing is shared. All but idle say why it ended or never began, until that was read. */

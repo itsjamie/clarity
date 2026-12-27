@@ -90,14 +90,14 @@ export const invitationReview = (page: Page) => page.getByRole('region', { name:
 
 /** Uses an invitation, which opens the first channel of the group. Its members
  * see you, unless you ask to stay hidden. */
-export async function joinGroup(page: Page, link: string, { hidden = false } = {}) {
+export async function joinGroup(page: Page, link: string, { hidden = false, channel = 'general' } = {}) {
   await openAddGroup(page);
   await page.getByLabel('Invitation link or code', { exact: true }).fill(link);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
   const review = invitationReview(page);
   if (hidden) await review.getByRole('switch', { name: 'Show when I’m online or in a call' }).setChecked(false);
   await review.getByRole('button', { name: 'Join group', exact: true }).click();
-  await expect(messages(page)).toBeVisible({ timeout: 12_000 });
+  await expect(messages(page, channel)).toBeVisible({ timeout: 12_000 });
 }
 
 /** Shows the channels of a group. */
@@ -390,7 +390,7 @@ export async function watchNewShare(page: Page) {
   return label.slice('Watch '.length);
 }
 
-const watchedScreen = (page: Page, person: string) => callView(page).getByRole('figure', { name: 'Screen of ' + person, exact: true });
+export const watchedScreen = (page: Page, person: string) => callView(page).getByRole('figure', { name: 'Screen of ' + person, exact: true });
 
 /** A tool of a screen that you watch. They lie over the picture, and show while
  * the pointer moves over it. */

@@ -109,8 +109,8 @@ describe('sharing a screen', () => {
       Object.assign(publication.track, { sender: raw === video ? picture : audio });
       return { ...publication, trackSid: raw === video ? 'screen' : 'sound' };
     });
-    const watch = (trackSid: string, enabled: boolean) => publisher.subscription({
-      trackSid, subscribedCodecs: [{ qualities: [{ enabled }] }], subscribedQualities: [],
+    const watch = (trackSid: string, enabled: boolean, occupied = true) => publisher.subscription({
+      kind: 'quality', occupied, update: { trackSid, subscribedCodecs: [{ qualities: [{ enabled }] }], subscribedQualities: [] },
     });
     const sent = (visible: boolean, audible: boolean) => {
       expect(picture.replaceTrack).toHaveBeenLastCalledWith(visible ? video : null);
@@ -121,7 +121,9 @@ describe('sharing a screen', () => {
     sent(false, false);
     watch('sound', true);
     sent(false, false);
-    watch('screen', true);
+    watch('screen', true, false);
+    sent(false, false);
+    publisher.subscription({ kind: 'joined' });
     sent(true, true);
     publisher.shareSound(false);
     sent(true, false);
@@ -133,7 +135,7 @@ describe('sharing a screen', () => {
     sent(false, false);
     watch('screen', true);
     sent(true, true);
-    publisher.subscription(); // The last other participant left.
+    publisher.subscription({ kind: 'clear' }); // The last other participant left.
     sent(false, false);
     expect(video.stop).not.toHaveBeenCalled();
     expect(sound.stop).not.toHaveBeenCalled();

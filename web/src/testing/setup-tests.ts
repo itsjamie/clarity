@@ -15,4 +15,6 @@ document.elementFromPoint = () => null;
 // It draws nothing either, and complains each time.
 HTMLCanvasElement.prototype.getContext = () => null;
 
+// A new test starts with a fresh profile. A reload within a test keeps it.
+beforeEach(() => localStorage.clear());
 afterEach(() => setMedia());

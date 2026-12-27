@@ -38,8 +38,11 @@ call, because groups belong to the server they are on.
 
 ## Finding your way
 
-The rail on the left holds Home and your groups. A group opens on the text
-channel you had open there last. The column beside it lists the group's text
+The rail on the left holds Home and your groups. Each group reopens the text or
+voice channel you last selected on this device. If it's gone, the first text
+channel opens, or the first voice channel when there are no text channels.
+Returning to a voice channel shows your current call there or offers **Join call**.
+The column beside it lists the group's text
 and voice channels, and who is in a call. On Home it lists your direct messages
 and friends.
 

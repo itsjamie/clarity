@@ -2,25 +2,49 @@ import { describe, expect, it } from 'vitest';
 import { afterLoss, audience, notSharing, transition, wants, type ShareEvent, type ShareState } from './share-publisher-machine';
 
 describe('screen demand', () => {
-  const waiting = { kind: 'unwatched' } as const;
+  const idle = { kind: 'unwatched' } as const;
+  const waiting = { kind: 'waiting', id: 'screen' } as const;
   const watching = { kind: 'watching', id: 'screen' } as const;
+  const joined = { kind: 'joined' } as const;
+  const clear = { kind: 'clear' } as const;
   const update = (enabled: boolean) => ({
     trackSid: 'screen', subscribedCodecs: [{ qualities: [{ enabled: false }] }, { qualities: [{ enabled }] }],
     subscribedQualities: [{ enabled: false }],
   });
+  const quality = (enabled: boolean, occupied = true) => ({ kind: 'quality', update: update(enabled), occupied } as const);
 
   it('opens for any subscribed layer and stops on the last layer or an empty room', () => {
-    expect(audience(waiting, 'screen', update(false))).toEqual(waiting);
-    expect(audience(waiting, 'screen', update(true))).toEqual(watching);
-    expect(audience(watching, 'screen', update(false))).toEqual(waiting);
-    expect(audience(watching)).toEqual(waiting);
+    expect(audience(idle, 'screen', quality(false))).toEqual(idle);
+    expect(audience(idle, 'screen', quality(true))).toEqual(watching);
+    expect(audience(watching, 'screen', quality(false))).toEqual(idle);
+    expect(audience(watching, 'screen', clear)).toEqual(idle);
+    expect(audience(watching, 'screen', joined)).toBe(watching);
+  });
+
+  it('keeps Watch before the first roster update without sending until a viewer arrives', () => {
+    expect(audience(idle, 'screen', joined)).toBe(idle);
+    expect(audience(idle, 'screen', quality(true, false))).toEqual(waiting);
+    expect(audience(waiting, 'screen', joined)).toEqual(watching);
+    expect(audience(waiting, 'screen', quality(true))).toEqual(watching);
+    expect(audience(waiting, undefined, joined)).toEqual(watching);
+  });
+
+  it('cancels an early Watch on Stop, withdrawal or replacement before the roster arrives', () => {
+    for (const cancel of [quality(false, false), clear]) {
+      const stopped = audience(waiting, 'screen', cancel);
+      expect(stopped).toEqual(idle);
+      expect(audience(stopped, 'screen', joined)).toEqual(idle);
+    }
+    expect(audience(waiting, 'another', joined)).toEqual(idle);
   });
 
   it('remembers early legacy feedback and ignores stale and audio SIDs', () => {
     const old = { ...update(false), subscribedCodecs: [], subscribedQualities: [{ enabled: true }] };
-    expect(audience(waiting, undefined, old)).toEqual(watching);
-    expect(audience(waiting, 'another', old)).toBe(waiting);
-    expect(audience(watching, 'screen', { ...update(false), trackSid: 'audio' })).toBe(watching);
+    expect(audience(idle, undefined, { ...quality(false), update: old })).toEqual(watching);
+    expect(audience(idle, 'another', quality(true))).toBe(idle);
+    const sound = { ...quality(false), update: { ...update(false), trackSid: 'audio' } };
+    expect(audience(watching, 'screen', sound)).toBe(watching);
+    expect(audience(waiting, 'screen', sound)).toBe(waiting);
   });
 });
 

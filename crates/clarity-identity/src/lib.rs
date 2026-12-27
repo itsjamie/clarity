@@ -22,8 +22,8 @@ mod store;
 pub use contacts::{Contact, ContactError, Contacts, INVITE_TTL_SECONDS};
 pub use identity::{Identity, IdentityError};
 pub use settings::{
-    Audio, CaptureProfile, GroupAlerts, LinkedAccount, QUICK_REACTIONS, RoomAccess, Settings,
-    SoundDevice, TalkKey, UsedInvitation, WindowPlace,
+    Audio, CaptureProfile, ChannelChoice, GroupAlerts, GroupPreferences, LinkedAccount,
+    QUICK_REACTIONS, RoomAccess, Settings, SoundDevice, TalkKey, UsedInvitation, WindowPlace,
 };
 pub use store::{Store, StoreError};
 

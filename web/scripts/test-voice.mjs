@@ -193,6 +193,9 @@ try {
   for (const selection of runs) {
     const suite = spawn(process.execPath, ['node_modules/@playwright/test/cli.js', 'test', 'groups.spec.ts', '--reporter=list', ...selection], {
       windowsHide: true, stdio: 'inherit', env: { ...process.env, CLARITY_TEST_VOICE: '1', CLARITY_TEST_WAVE: microphone,
+        // Ten profiles negotiate 90 microphone links on one machine. Use the
+        // production React runtime for this load. Vite keeps --mode test.
+        ...(selection.includes(ten) && !remote && !duration && { NODE_ENV: 'production' }),
         CLARITY_TEST_SWITCH_ONLY: switchOnly ? '1' : '',
         CLARITY_TEST_RESUME_ONLY: resumeOnly ? '1' : '',
         ...(process.argv.includes('--routing') && !remote ? { METRICS_BIND_ADDRESS: '127.0.0.1:3189' } : {}),

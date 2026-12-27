@@ -12,7 +12,6 @@ import { callTarget } from '../../session/call-state';
 import { conversationKey } from '../../session/channel-machine';
 import { callEnds } from '../../session/errors';
 import { useCallMedia, useCallStatus, useGroups } from '../../session/groups-context';
-import type { Destination } from '../../session/place-machine';
 import { ConversationPane } from '../conversation/conversation-pane';
 import { MembersPanel, membersPanel } from '../conversation/members-panel';
 import { CallAgain } from './call-again';
@@ -69,7 +68,7 @@ export function CallView({ shown, onBack }: { shown: boolean; onBack?: () => voi
             {live && scene && !scene.plan.people && <PeopleInBar engine={live.engine} group={group} {...scene.bar} />}
           </CallBar>}
         </div>
-        {shown && !phone && group && side === 'chat' && <Chat group={group} recent={places.recent} />}
+        {shown && !phone && group && side === 'chat' && <Chat group={group} last={places.chats[group.id]} />}
         {shown && !phone && group && side === 'members' && <MembersPanel group={group} onClose={wide ? undefined : () => setSide(undefined)} />}
       </div>
     </section>
@@ -77,10 +76,9 @@ export function CallView({ shown, onBack }: { shown: boolean; onBack?: () => voi
 }
 
 /** The last open text channel of the group, next to its call. */
-function Chat({ group, recent }: { group: GroupSnapshot; recent: readonly Destination[] }) {
-  const last = recent.find(place => place.groupId === group.id);
+function Chat({ group, last }: { group: GroupSnapshot; last?: string }) {
   const texts = group.channels.filter(item => item.kind === 'text');
-  const channel = (last?.kind === 'conversation' ? texts.find(item => item.id === last.channelId) : undefined) ?? texts[0];
+  const channel = texts.find(item => item.id === last) ?? texts[0];
   return <div className="call__side">
     {channel ? <ConversationPane key={conversationKey({ groupId: group.id, channelId: channel.id })} group={group} channel={channel} beside />
       : <EmptyState icon="hash" title="No text channels yet">Messages go in channels.</EmptyState>}

@@ -519,6 +519,7 @@ pub(crate) const SCENES: &[&str] = &[
     "draft",
     "unsent",
     "no-channels",
+    "voice-only",
     "add-channel",
     "add-channel-taken",
     "crowd",
@@ -724,7 +725,8 @@ impl Groups {
             }
             "draft" => self.chats.demo_draft("I'll bring the big tent, and"),
             "unsent" => self.chats.demo_unsent("The tent fits four."),
-            "no-channels" => self.change_demo(|crew| {
+            "no-channels" => self.change_demo(|crew| crew.channels.clear()),
+            "voice-only" => self.change_demo(|crew| {
                 crew.channels.retain(|c| c.kind == ChannelKind::Voice);
             }),
             "add-channel" => self.add_channel(CREW, false),

@@ -17,7 +17,7 @@ import {
   createGroup, deafen, directRows,
   goHome, goneGroup, groupMenu, groupSettings, groupTile, inCall, invitationLink, invitationReview, invite, joinCall, joinGroup, leaveCall, mention, messageMenu, messages, messageTools, messageWith,
   mic, micIn, muted, open, openAddGroup, openCreator, others, pauseShare, people, pushToTalk, react, reactions, resumeShare, say, screenFrom, screenStats, screenTool, screenVolume, sendButton, share,
-  showCall, showDeviceCode, showGroup, sidebar, soundOf, start, stopShare, tabs, unmute, useDeviceCode, watchButtons, watchNewShare,
+  showCall, showDeviceCode, showGroup, sidebar, soundOf, start, stopShare, tabs, unmute, useDeviceCode, watchButtons, watchedScreen, watchNewShare,
 } from './groups-helper';
 import { startGifService } from './gif-service';
 import { chromium, expect, test, type Locator, type Page } from '@playwright/test';
@@ -217,6 +217,59 @@ test('touch search opens the right general and keeps Send above a visual keyboar
     await expect(send).toBeInViewport({ ratio: 1 });
   } finally {
     await phone.close();
+  }
+});
+
+test('each group reopens its own channel after reload and falls back when that channel is deleted', async ({ page }) => {
+  await openCreator(page);
+  const first = randomUUID();
+  const second = randomUUID();
+  await createGroup(page, first);
+  await addChannel(page, first, 'plans');
+  await expect(messages(page, 'plans')).toBeVisible();
+  await createGroup(page, second);
+  await addChannel(page, second, 'photos');
+  await expect(messages(page, 'photos')).toBeVisible();
+  await page.reload();
+  for (const [group, channel] of [[first, 'plans'], [second, 'photos'], [first, 'plans']] as const) {
+    await groupTile(page, group).click();
+    await expect(channelRow(page, group, channel)).toHaveAttribute('aria-current', 'true');
+    await expect(messages(page, channel)).toBeVisible();
+  }
+  const remove = async (channel: string) => {
+    await groupSettings(page, first, 'Channels');
+    await page.getByRole('button', { name: 'Options for ' + channel, exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Delete channel' }).click();
+    await confirm(page, 'Delete channel');
+    await groupTile(page, first).click();
+  };
+  await remove('plans');
+  await expect(messages(page, 'general')).toBeVisible();
+  await remove('general');
+  // On servers where calls are disabled the sidebar row is plain text.
+  await expect(page.getByRole('heading', { name: 'Lounge', level: 1, exact: true })).toBeVisible();
+  await expect(callPanel(page)).toHaveCount(0);
+});
+
+test('leaving and rejoining a group reopens the channel selected on this device', async ({ page, browser, baseURL }) => {
+  await openCreator(page);
+  const group = randomUUID();
+  await createGroup(page, group);
+  await addChannel(page, group, 'plans');
+  const friend = await browser.newPage({ baseURL });
+  try {
+    await start(friend, 'Mara');
+    await joinGroup(friend, await invite(page, group));
+    await channelRow(friend, group, 'plans').click();
+    await expect(messages(friend, 'plans')).toBeVisible();
+    await groupMenu(friend, group, 'Leave group');
+    await confirm(friend, 'Leave group');
+    await expect(groupTile(friend, group)).toHaveCount(0);
+    await friend.reload();
+    await joinGroup(friend, await invite(page, group), { channel: 'plans' });
+    await expect(channelRow(friend, group, 'plans')).toHaveAttribute('aria-current', 'true');
+  } finally {
+    await friend.close();
   }
 });
 
@@ -1552,9 +1605,14 @@ for (const mode of [
       expect(await screenUpload(page)).toEqual(silent);
       for (const end of ['stop', 'leave']) {
         const account = await watchNewShare(friend);
-        await expect.poll(() => mediaPaths(page), {
+        await expect(watchedScreen(friend, account)).toBeVisible();
+        // Show whether the publisher attached both tracks if the RTP check times out.
+        await expect.poll(async () => ({
+          ...await mediaPaths(page),
+          senders: (await screenUpload(page)).senders,
+        }), {
           timeout: 12_000, message: 'Expected new picture and sound bytes on the ' + (end === 'stop' ? 'first watch' : 'rewatch'),
-        }).toEqual({ direct: [], server: ['audio', 'video'] });
+        }).toEqual({ direct: [], server: ['audio', 'video'], senders: 2 });
         await decodedScreen(friend, account, 2);
         await expect.poll(async () => (await screenUpload(page)).audio).toBeGreaterThan(0);
         expect((await screenUpload(page)).video).toBeGreaterThan(0);
@@ -1955,7 +2013,7 @@ test('private voice carries audio and a ban stops capture', async ({ page, brows
     await expect(page.getByRole('button', { name: 'Unban Mara' })).toBeVisible();
     await expect.poll(() => liveMics(friend)).toBe(0);
     await expect(inCall(friend)).toHaveCount(0);
-    await expect(callView(friend).getByRole('alert')).toContainText('you no longer have access');
+    await expect(friend.getByRole('alert').filter({ hasText: 'you no longer have access' })).toBeVisible();
     await expect(groupTile(friend, name)).toHaveCount(0);
     await expect(inCall(page)).toBeVisible();
     await leaveCall(page);
@@ -1971,7 +2029,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
   // Keep ListRooms and signaling healthy while removal fails.
   // Never record headers, tokens or messages.
   let attempts = 0;
-  let rejectRemoval = true;
+  let rejectRemoval = false;
   const proxy = createServer((request, response) => {
     const removal = request.url === '/twirp/livekit.RoomService/RemoveParticipant';
     if (request.method === 'POST' &&
@@ -2027,6 +2085,14 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
   }
   try {
     await once(proxy.listen(17881, '127.0.0.1'), 'listening');
+    // Playwright retries share the server. Let it finish any removals from
+    // the previous call before failing and counting this call's removals.
+    let priorFailures = 0;
+    if (test.info().retry) {
+      await expect.poll(voiceMetrics, { timeout: 8000 }).toMatchObject({ idle: true });
+      priorFailures = (await voiceMetrics()).failures;
+    }
+    rejectRemoval = true;
     await observeVoice(page);
     await observeSignaling(page);
     await openCreator(page);
@@ -2041,10 +2107,10 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
     const remove = await askToBan(page, name, 'Mara');
     const before = await recoveryCounts(page);
     expect(attempts).toBe(0);
-    expect(await voiceMetrics()).toEqual({ failures: 0, idle: false });
+    expect(await voiceMetrics()).toEqual({ failures: priorFailures, idle: false });
     const start = performance.now();
     await remove();
-    await expect(callView(banned).getByRole('alert')).toContainText('you no longer have access');
+    await expect(banned.getByRole('alert').filter({ hasText: 'you no longer have access' })).toBeVisible();
     await expect.poll(() => liveMics(banned)).toBe(0);
     const revoked = performance.now();
     await expect.poll(() => liveMics(page), { intervals: [25, 50, 100], timeout: 8000 }).toBe(0);
@@ -2052,7 +2118,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
     expect(attempts).toBeGreaterThanOrEqual(3);
     await expect(inCall(page)).toBeVisible({ timeout: 20_000 });
     const after = await recoveryCounts(page);
-    await expect.poll(voiceMetrics).toEqual({ failures: 2, idle: false });
+    await expect.poll(voiceMetrics).toEqual({ failures: priorFailures + 2, idle: false });
     expect(attempts).toBe(6);
     expect(after.sockets).toBe(before.sockets);
     expect(after.peers).toBeGreaterThan(before.peers);
@@ -2068,7 +2134,7 @@ test('voice eviction outage retires the call and lets the owner rejoin muted', a
       await leaveCall(user);
       await expect(callPanel(user)).toHaveCount(0);
     }
-    await expect.poll(voiceMetrics, { timeout: 8000 }).toEqual({ failures: 2, idle: true });
+    await expect.poll(voiceMetrics, { timeout: 8000 }).toEqual({ failures: priorFailures + 2, idle: true });
   } finally {
     proxy.close();
     proxy.closeAllConnections();
@@ -2289,6 +2355,7 @@ test('voice reauthorizes after signaling loss, stays muted and lets the caller c
     await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 2300)));
     await expect.poll(async () => (await recoveryCounts(page)).sockets, { timeout: 12_000 }).toBeGreaterThan(cancelled.sockets);
     await groupTile(page, name).click();
+    await channelRow(page, name, 'general').click();
     await say(messages(page), 'Back without a call');
     await expect(messageWith(messages(page), 'Back without a call')).toBeVisible({ timeout: 12_000 });
     expect(await recoveryCounts(page)).toMatchObject({ peers: cancelled.peers, captures: cancelled.captures });

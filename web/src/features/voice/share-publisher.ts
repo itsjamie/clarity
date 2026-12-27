@@ -1,8 +1,8 @@
 import { Track, VideoPreset, type LocalTrack, type LocalTrackPublication, type Room, type TrackPublishOptions } from 'livekit-client';
 import { captureProblem } from '@/lib/media/capture-problem';
 import { onSoundEnded } from '@/lib/media/sound-ended';
-import { afterLoss, audience, transition, wants, type Audience, type NotSharing, type ShareEvent,
-  type ShareState, type Subscription } from './share-publisher-machine';
+import { afterLoss, audience, transition, wants, type Audience, type AudienceEvent, type NotSharing,
+  type ShareEvent, type ShareState } from './share-publisher-machine';
 import type { ScreenChannel } from './screen-channel';
 import { publishScreenTrack, replaceScreenTrack, sendScreenTrack } from './server-feed';
 
@@ -112,10 +112,12 @@ export class SharePublisher {
   stop() { this.#send({ kind: 'stop' }); }
   dispose() { this.#send({ kind: 'dispose' }); }
 
-  /** Only calls with no peer socket use LiveKit subscription feedback. */
-  subscription(update?: Subscription) {
+  /** Only calls without a control socket use LiveKit subscription feedback. */
+  subscription(event: AudienceEvent) {
     if (this.screens || (!this.#onAir() && this.#state.kind !== 'starting')) return;
-    this.#audience = audience(this.#audience, this.#published.picture?.trackSid, update);
+    const next = audience(this.#audience, this.#published.picture?.trackSid, event);
+    if (this.#audience === next) return;
+    this.#audience = next;
     this.#upload();
   }
 
@@ -322,7 +324,7 @@ export class SharePublisher {
     if (this.#onAir()) return;
     const { picture, sound } = this.#published;
     this.#published = {};
-    this.#audience = audience(this.#audience);
+    this.#audience = audience(this.#audience, undefined, { kind: 'clear' });
     for (const publication of [picture, sound]) {
       // The captures stop on their own. This one may be on its way into another publication.
       if (publication?.track) await this.#room.localParticipant.unpublishTrack(publication.track, false).catch(() => {});
