@@ -10,6 +10,7 @@ use scene::{HEIGHT, Scene, Video, WIDTH};
 use std::{
     fs::File,
     io::{BufWriter, Write},
+    ops::Range,
     path::PathBuf,
     time::Instant,
 };
@@ -38,6 +39,16 @@ struct Run {
 
 fn percentile(sorted: &[u128], q: usize) -> u128 {
     sorted[(sorted.len() * q).div_ceil(100) - 1]
+}
+
+/// Warm-up and measurement follow one trace so the first timed frame is a normal update.
+fn frame_ranges(quick: bool, read: bool) -> (Range<usize>, Range<usize>) {
+    let (warm, count) = match (quick, read) {
+        (true, _) => (3, 8),
+        (false, true) => (40, 240),
+        (false, false) => (200, 1200),
+    };
+    (0..warm, warm..warm + count)
 }
 
 impl Run {
@@ -113,20 +124,13 @@ impl Run {
                 continue;
             }
             let phase = if read { "readback" } else { "prepare" };
-            let count = if self.quick {
-                8
-            } else if read {
-                240
-            } else {
-                1200
-            };
-            let warm = if self.quick { 3 } else { count / 6 };
-            for i in 0..warm {
+            let (warm, timed) = frame_ranges(self.quick, read);
+            for i in warm {
                 draw(i, read);
             }
-            let mut samples = Vec::with_capacity(count);
-            let mut staged = Vec::with_capacity(count);
-            for n in 0..count {
+            let mut samples = Vec::with_capacity(timed.len());
+            let mut staged = Vec::with_capacity(timed.len());
+            for n in timed {
                 let start = Instant::now();
                 let capture = draw(n, read);
                 samples.push(start.elapsed().as_nanos());
@@ -249,6 +253,30 @@ mod tests {
         assert_eq!(percentile(&data, 95), 190);
         assert_eq!(percentile(&data, 99), 198);
         assert_eq!(percentile(&data[..3], 95), 3);
+    }
+
+    #[test]
+    fn first_timed_frame_continues_scrolling_and_alternating_video_after_warmup() {
+        for (quick, read, warmup, count) in [
+            (true, true, 3, 8),
+            (true, false, 3, 8),
+            (false, true, 40, 240),
+            (false, false, 200, 1200),
+        ] {
+            let (warm, timed) = frame_ranges(quick, read);
+            assert_eq!((warm.len(), timed.len()), (warmup, count));
+            let last = warm.end - 1;
+            let first = timed.start;
+            assert_eq!(first, last + 1);
+            assert_eq!(
+                Scene::Scroll
+                    .chat(last)
+                    .first
+                    .abs_diff(Scene::Scroll.chat(first).first),
+                1
+            );
+            assert_ne!(Video::COLORS[last % 2], Video::COLORS[first % 2]);
+        }
     }
 
     #[test]

@@ -17,6 +17,8 @@ The layout, screen and desktop tables use the six primary runs. Times are per re
 | Vulkan cross-check with load recording | 2 | Same as primary | [Paired CSV](../scripts/ui-bench/results/vulkan-repeat.csv) and [desktop CSV](../scripts/ui-bench/results/desktop-repeat.csv) |
 | egui D3D12 and GPUI D3D11 | 4 + 4 | Same as primary | [Repeat](../scripts/ui-bench/results/dx12.csv) and [initial batch with concurrent builds](../scripts/ui-bench/results/dx12-contended.csv) |
 
+The recorded paired runs restarted the input sequence at frame zero after warm-up. That made the first timed scroll jump several rows, for example from row 11 to 188 in the preparation phase. The runner now continues the sequence across that boundary. The CSVs and tables preserve the original measurements.
+
 ## The actual layout helper
 
 The desktop test and the GPUI prototype laid out [the same 12 names and statuses](../crates/clarity-desktop/src/benchmark_rows.rs) in 600 × 52 point rows. The right column says “In call” except for one “Sharing screen” label. The changing case moves that label to the next person every frame, a deliberate stress test. Each cell shows **median / p95 in µs** for all 12 rows. The steady case forces a full redraw, so there is no separate cached GPUI result.
